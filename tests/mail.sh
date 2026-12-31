@@ -77,3 +77,6 @@ grep -q '2.1    text/html' "$tmp/display"
 test "$(cat "$tmp/body")" = 'One message.'
 printf '1P\nq\n' | "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/display"
 grep -q 'One=20message' "$tmp/display"
+printf 'From abc Wed\nTo: bob\nSubject: FREE!!!\n\nHello World! 123\n' | "$nine" upas/msgtok >"$tmp/tokens"
+grep -q '^Subject\*FREE!!!$' "$tmp/tokens"
+grep -q '^stem\*world$' "$tmp/tokens"
