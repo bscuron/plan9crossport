@@ -203,11 +203,38 @@ const Diff = struct {
         if (!d.multiple) return error.ComparisonFailed;
     }
 
-    fn files(d: *Diff, a: Allocator, x: Str, y: Str) !void {
-        const left = Io.Dir.cwd().readFileAlloc(d.io, x, a, .unlimited) catch |err| return d.problem("open", x, err);
-        const right = Io.Dir.cwd().readFileAlloc(d.io, y, a, .unlimited) catch |err| return d.problem("open", y, err);
+    const Input = struct { text: Str, is_binary: bool, directory: bool = false };
+
+    fn readInput(d: *Diff, a: Allocator, path: Str, stdin: bool, probe: bool) !Input {
+        const file = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(d.io, path, .{});
+        defer if (!stdin) file.close(d.io);
+        const kind = if (stdin) .file else (try file.stat(d.io)).kind;
+        if (kind == .directory) return .{ .text = "", .is_binary = false, .directory = true };
+        var buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(d.io, &buf);
+        const data = try reader.interface.allocRemaining(a, .unlimited);
+        const is_binary = probe and binary(data);
+        // prepare() reads a 1024-byte sample, then tries to rewind. A
+        // short pipe reaches EOF during that read and cannot rewind. For
+        // longer pipes preserve the snapshot instead of fetching bytes
+        // from a failed seek. An explicit "-" is already a snapshot.
+        const pipe = probe and data.len < 1024 and kind == .named_pipe;
+        return .{ .text = if (pipe) "" else data, .is_binary = is_binary };
+    }
+
+    fn files(d: *Diff, a: Allocator, x: Str, y: Str, stdin: bool) !void {
+        // Multi-file statfile() snapshots "-" in a temporary file.
+        // Keep it in this comparison's arena under its original label.
+        const first = d.readInput(a, x, stdin, true) catch |err| return d.problem(if (stdin) "read" else "open", x, err);
+        const second = d.readInput(a, y, false, !first.is_binary) catch |err| return d.problem("open", y, err);
+        const left = first.text;
+        const right = second.text;
+        // If a constructed file path names another directory, Bio treats
+        // its read as EOF and reports an inactive stream on the text rewind.
+        const is_binary = first.is_binary or second.is_binary;
+        if (!is_binary and (first.directory or second.directory)) std.debug.print("Bseek: unknown state 0\n", .{});
         if (std.mem.eql(u8, left, right)) return;
-        if (binary(left) or binary(right)) {
+        if (is_binary) {
             // Upstream's binary comparison reports differences without changing status.
             try d.out.print("binary files {s} {s} differ\n", .{ x, y });
             return;
@@ -236,16 +263,34 @@ const Diff = struct {
         return list.items;
     }
 
+    fn pathname(d: *Diff, a: Allocator, path: Str, name: Str) !?Str {
+        // mkpathname always appends a separator, including when the
+        // operand already ends with one. This spelling appears in output.
+        if (path.len + name.len > 1024) {
+            try d.out.flush();
+            std.debug.print("diff: pathname {s}/{s} too long\n", .{ path, name });
+            return null;
+        }
+        return try std.fmt.allocPrint(a, "{s}{c}{s}", .{ path, std.fs.path.sep, name });
+    }
+
     fn compare(d: *Diff, x: Str, y: Str, nested: bool) anyerror!void {
         var arena = std.heap.ArenaAllocator.init(d.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const xs = Io.Dir.cwd().statFile(d.io, x, .{}) catch |err| return d.problem("stat", x, err);
+        const xs = Io.Dir.cwd().statFile(d.io, x, .{}) catch |err| {
+            // Two-operand comparisons already passed main's stat checks.
+            // Only a missing top-level "-" in a longer list means stdin.
+            if (!nested and err == error.FileNotFound and std.mem.eql(u8, x, "-")) {
+                return d.files(a, x, try d.pathname(a, y, x) orelse return, true);
+            }
+            return d.problem("stat", x, err);
+        };
         const ys = Io.Dir.cwd().statFile(d.io, y, .{}) catch |err| return d.problem("stat", y, err);
         if (xs.kind != .directory or ys.kind != .directory) {
-            const left = if (xs.kind == .directory) try std.fs.path.join(a, &.{ x, std.fs.path.basename(y) }) else x;
-            const right = if (ys.kind == .directory) try std.fs.path.join(a, &.{ y, std.fs.path.basename(x) }) else y;
-            return d.files(a, left, right);
+            const left = if (xs.kind == .directory) try d.pathname(a, x, std.fs.path.basename(y)) orelse return else x;
+            const right = if (ys.kind == .directory) try d.pathname(a, y, std.fs.path.basename(x)) orelse return else y;
+            return d.files(a, left, right, false);
         }
         d.multiple = true;
         if (nested and !d.recurse) return d.out.print("Common subdirectories: {s} and {s}\n", .{ x, y });
@@ -257,7 +302,9 @@ const Diff = struct {
         while (l.len != 0 or r.len != 0) {
             const cmp = if (l.len == 0) std.math.Order.gt else if (r.len == 0) std.math.Order.lt else std.mem.order(u8, l[0], r[0]);
             if (cmp == .eq) {
-                try d.compare(try std.fs.path.join(a, &.{ x, l[0] }), try std.fs.path.join(a, &.{ y, r[0] }), true);
+                if (try d.pathname(a, x, l[0])) |left| {
+                    if (try d.pathname(a, y, r[0])) |right| try d.compare(left, right, true);
+                }
             } else if (d.mode == 0 or d.mode == 'n') {
                 try d.out.print("Only in {s}: {s}\n", .{ if (cmp == .lt) x else y, if (cmp == .lt) l[0] else r[0] });
             }
