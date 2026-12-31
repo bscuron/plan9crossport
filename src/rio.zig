@@ -389,7 +389,7 @@ const Manager = struct {
         try m.w.request(6, 0, &.{id}, "");
         // PropertyChangeMask tracks 9term entering or leaving hold mode.
         // Enter and pointer motion reveal a crossing onto the native border.
-        try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | 0x50 }, "");
+        try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | (1 << 21) | 0x50 }, "");
         for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
         try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hints = Drag.Hints.parse(normal), .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
         if (iconic and m.history.push(id)) {
@@ -426,13 +426,25 @@ const Manager = struct {
     fn configure(m: *Manager, msg: Str) !void {
         const id = X.word(msg, 8);
         var mask = X.half(msg, 26) & 127;
-        const g = if (m.find(id)) |i| blk: {
-            if (mask & 16 != 0) m.clients.items[i].border = X.half(msg, 24);
+        var x = X.signed(msg, 16);
+        var y = X.signed(msg, 18);
+        var border = X.half(msg, 24);
+        if (m.find(id)) |i| {
+            if (mask & 16 != 0) m.clients.items[i].border = border;
             mask &= ~@as(u16, 16);
-            break :blk try m.q.dimensions(id);
-        } else std.mem.zeroes(X.Message);
-        const border: i32 = X.half(&g, 20);
-        const values = [_]u32{ @bitCast(X.signed(msg, 16) - border), @bitCast(X.signed(msg, 18) - border), X.half(msg, 20), X.half(msg, 22), X.half(msg, 24), X.word(msg, 12), msg[1] };
+            const g = try m.q.dimensions(id);
+            const width = if (mask & 4 != 0) X.half(msg, 20) else X.half(&g, 16);
+            const height = if (mask & 8 != 0) X.half(msg, 22) else X.half(&g, 18);
+            const previous = X.half(&g, 20);
+            border = if (width >= m.w.root_width and height >= m.w.root_height) 0 else Frame.thickness;
+            // Preserve the client origin even when resizing without moving.
+            if (mask & 1 == 0) x = X.signed(&g, 12) + previous;
+            if (mask & 2 == 0) y = X.signed(&g, 14) + previous;
+            x -= border;
+            y -= border;
+            if (border != previous) mask |= 19;
+        }
+        const values = [_]u32{ @bitCast(x), @bitCast(y), X.half(msg, 20), X.half(msg, 22), border, X.word(msg, 12), msg[1] };
         var req: [9]u32 = undefined;
         req[0] = id;
         req[1] = mask;
@@ -456,6 +468,7 @@ const Manager = struct {
             if (!keep_hidden) try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
             try m.w.request(6, 1, &.{c.id}, "");
         }
+        try m.w.request(2, 0, &.{ m.w.root, 1 << 14, 0 }, "");
         for ([_]u32{ m.atoms.active, m.atoms.number, m.atoms.current }) |atom| try m.w.request(19, 0, &.{ m.w.root, atom }, "");
         try m.w.request(42, 1, &.{ 1, 0 }, "");
         try m.w.request(43, 0, &.{}, "");
@@ -491,6 +504,12 @@ const Manager = struct {
                 }
             },
             8 => try m.frame.leave(m.w, X.word(msg, 12)),
+            9 => if (msg[1] == 4) { // FocusIn, NotifyNonlinearVirtual
+                const window = X.word(msg, 4);
+                if (window != m.focused) if (m.find(window)) |i| {
+                    if (m.clients.items[i].visible(m.desktop)) try m.focus(window, true);
+                };
+            },
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
             20 => try m.manage(id, false),
             22 => if (m.find(id)) |i| {

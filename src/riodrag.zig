@@ -103,13 +103,16 @@ pub fn init(w: *Window) !void {
     const gc = w.id + 17;
     for ([_]u32{ src, mask }) |id| try w.request(53, 1, &.{ id, w.root, 16 | (16 << 16) }, "");
     try w.request(55, 0, &.{ gc, src, 0 }, "");
-    for ([_]shapes.Shape{ shapes.target, shapes.aim, shapes.box }, 0..) |shape, index| {
+    for ([_]shapes.Shape{ shapes.target, shapes.aim, shapes.box, shapes.arrow }, 0..) |shape, index| {
         for ([_]u32{ src, mask }, [_][32]u8{ shape.fore, shape.mask }) |id, image| {
             var bits: [64]u8 = @splat(0);
             for (image, 0..) |byte, k| bits[(k / 2) * 4 + k % 2] = if (w.bitmap_msb) @bitReverse(byte) else byte;
             try w.request(72, 2, &.{ id, gc, 16 | (16 << 16), 0, 1 << 8 }, &bits);
         }
-        try w.request(93, 0, &.{ w.id + 12 + @as(u32, @intCast(index)), src, mask, 0, 0xffff0000, 0xffffffff, 7 | (7 << 16) }, "");
+        const cursor_id = if (index == 3) w.id + 33 else w.id + 12 + @as(u32, @intCast(index));
+        const hotspot: u32 = if (index == 3) 0 else 7 | (7 << 16);
+        try w.request(93, 0, &.{ cursor_id, src, mask, 0, 0xffff0000, 0xffffffff, hotspot }, "");
+        if (index == 3) try w.request(2, 0, &.{ w.root, 1 << 14, cursor_id }, "");
     }
     try w.request(60, 0, &.{gc}, "");
     for ([_]u32{ src, mask }) |id| try w.request(54, 0, &.{id}, "");

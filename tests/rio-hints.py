@@ -90,6 +90,10 @@ def exercise(manager):
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
+            s.move(850, 500)
+            s.pointer("box")
+            cursor = (s.output / "cursor-box.txt").read_text().splitlines()
+            assert len(cursor) == 201 and cursor[0].startswith("0 0 "), cursor[:2]
             first = probe("first", 0, 0, expected=(4, 4))
             second = probe("second", 0, 0, expected=(24, 24))
             probe("position", 350, 180, active=second)
@@ -104,6 +108,28 @@ def exercise(manager):
                 time.sleep(.4)
                 actual, _ = dimensions(limited)
                 assert actual == [800, 100, width, height], actual
+            window = int(second, 0)
+            def sync():
+                s.x.XSync(s.display, 0)
+                time.sleep(.35)
+            def frame(name):
+                return s.snapshot(name).color(22, 80)
+            assert frame("initial") == "9eeeee"
+            child = s.x.XCreateSimpleWindow(s.display, window, 10, 10, 20, 20, 0, 0, 0)
+            s.x.XMapWindow(s.display, child)
+            sync()
+            s.x.XSetInputFocus(s.display, child, 1, 0)
+            sync()
+            assert focus() == second and frame("taken") == "55aaaa"
+            s.x.XMoveResizeWindow(s.display, window, 0, 0, 1280, 800)
+            sync()
+            assert dimensions(second) == ([0, 0, 1280, 800], True)
+            info = sp.check_output(["xwininfo", "-id", second], env=env, text=True)
+            assert int(info.split("Border width:")[1].splitlines()[0]) == 0
+            s.x.XMoveResizeWindow(s.display, window, 159, 233, 360, 230)
+            sync()
+            assert dimensions(second) == ([159, 233, 360, 230], True)
+            assert s.snapshot("restore").color(157, 246) == "55aaaa"
         finally:
             for proc in reversed(procs):
                 if proc.poll() is None:
