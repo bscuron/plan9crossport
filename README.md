@@ -634,6 +634,24 @@ captures in UTF-8 replacements.
 
 ## Verification
 
+Build the x86-64 Windows executables and the desktop test together.
+On Unix with Wine, Python 3, Xvfb, xauth, OpenSSL and xdpyinfo, run
+
+```sh
+zig build windows-tests -Dtarget=x86_64-windows -p zig-out/windows -j1
+sh tests/wine.sh zig-out/windows
+```
+
+The runner creates a private X display and a temporary Wine prefix.
+For command tests alone run `python3 tests/windows.py zig-out/windows`.
+To exercise the same files on a Windows desktop, copy the installation
+and `tests/windows.py`, then run `py -3 tests/windows.py zig-out/windows --desktop`.
+Run `python3 tests/windows.py --host zig-out` for a native Unix control.
+The shared fixtures cover binary pipes, Unicode paths, arguments, file
+effects, exit status, rc subprocesses and offscreen devdraw. The desktop
+test adds GDI readback, input and window resizing. Keep Wine results
+separate from native Windows validation.
+
 On a Windows desktop, run `zig test src/win32_smoke.zig -luser32 -lgdi32`
 to check color order, scanline orientation, Unicode input, mouse events and
 window closure. The test opens its own window. Cross-compilation checks the
