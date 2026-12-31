@@ -10,6 +10,7 @@ pub const Command = enum {
     getflags,
     ramfs,
     rc,
+    p,
     @"9p",
     date,
     calendar,
