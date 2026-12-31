@@ -47,6 +47,10 @@ compare echo
     compare doctype -n "$tmp/lines"
     printf ".so %s\n.nx %s\nignored\n" "$tmp/lines" "$tmp/lines" > "$tmp/created"
     compare soelim "$tmp/created"
+    printf ".   x\n.  xx\n'\tZ\n.    €\na\000b\n" > "$tmp/lines"
+    printf ".so %s\n . so %s\n.nx %s\nignored\n" "$tmp/absent" "$tmp/lines" "$tmp/absent" > "$tmp/created"
+    compare soelim "$tmp/created"
+    compare soelim "$tmp/lines" "$tmp/absent" "$tmp/created"
     rm -f "$tmp/created"
 )
 compare rc -c 'echo hello | cat'
