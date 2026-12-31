@@ -62,6 +62,7 @@ pub const Command = enum {
     tee,
     tail,
     dump9660,
+    @"9660srv",
     mk9660,
     unzip,
     zip,

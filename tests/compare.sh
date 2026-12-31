@@ -163,7 +163,20 @@ for which in ref got; do
     dd if="$tmp/$which" bs=1 skip=38980 2>/dev/null >> "$tmp/$which.data"
 done
 cmp "$tmp/ref.data" "$tmp/got.data"
-rm "$tmp/ref.data" "$tmp/got.data" "$tmp/cdsrc/hello.txt"
+# Read a slice of the reference image over 9P and reject write access.
+{
+    printf '\023\000\000\000d\377\377\000\040\000\000\006\0009P2000'
+    printf '\024\000\000\000h\001\000\001\000\000\000\377\377\377\377\001\000u\000\000'
+    printf '\034\000\000\000n\002\000\001\000\000\000\002\000\000\000\001\000\011\000hello.txt'
+    printf '\014\000\000\000p\003\000\002\000\000\000\002'
+    printf '\014\000\000\000p\004\000\002\000\000\000\000'
+    printf '\027\000\000\000t\005\000\002\000\000\000\003\000\000\000\000\000\000\000\012\000\000\000'
+} > "$tmp/isoreq"
+"$nine" 9660srv -s -f "$tmp/ref" < "$tmp/isoreq" > "$tmp/isorep"
+grep -a -q 'permission denied' "$tmp/isorep"
+test "$(tail -c 10 "$tmp/isorep")" = 'image test'
+if "$nine" 9660srv -s -f "$tmp/isoreq" </dev/null 2>/dev/null; then exit 1; fi
+rm "$tmp/isoreq" "$tmp/isorep" "$tmp/ref.data" "$tmp/got.data" "$tmp/cdsrc/hello.txt"
 rmdir "$tmp/cdsrc"
 compare compress
 compare compress -cC -b12 src/main.zig
