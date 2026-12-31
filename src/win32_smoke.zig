@@ -125,13 +125,39 @@ fn acmeFileTags(dc: win.HDC, x: i32) usize {
     return count;
 }
 
+test "installed acme sizes its initial window from the desktop without an explicit display" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const api = struct {
+        const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+        extern "user32" fn GetClientRect(win.HWND, *Rect) callconv(.winapi) i32;
+    };
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const size = try @import("window.zig").initialSize(io, t.allocator, &env);
+    var editor = try std.process.spawn(io, .{ .argv = &.{".\\acme.exe"} });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try editorWindow(editor.id.?, "acme");
+    var rect: api.Rect = undefined;
+    try t.expect(api.GetClientRect(h, &rect) != 0);
+    try t.expectEqual(@as(i32, size.w), rect.right);
+    try t.expectEqual(@as(i32, size.h), rect.bottom);
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
+    try t.expect((try editor.wait(io)).success());
+}
+
 test "installed acme opens a visible window without a namespace or explicit display" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
     // The suite runs from the install bin directory. Standalone zig test
     // remains usable when the installation is elsewhere.
     std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
-    var editor = try std.process.spawn(io, .{ .argv = &.{".\\acme.exe"} });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-W", "800x600" } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};

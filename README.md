@@ -365,7 +365,8 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   the middle button on the command, click the left button and release
   both. The selection may come from another file. A local
   middle-button release can run a command immediately, so check the
-  selected text first. Replayed 9P events cannot launch external commands.
+  selected text first. A 9P event reader can delegate a completed button 2 gesture back
+  to Acme once if the command text still matches.
   Tab and Enter insert a tab and a line break in the tag.
   The blue square marks a modified file. Acme adds `Undo`, `Redo` and
   `Put` to the tag when available. A discard warning appears in `+Errors`.

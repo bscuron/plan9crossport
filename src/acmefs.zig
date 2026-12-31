@@ -169,6 +169,9 @@ const Window = struct {
     edit_output: ?Buffer = null,
     edit_busy: bool = false,
     events: Buffer = .empty,
+    // A reply can return the click range or the expansion (libacme).
+    // Keep local gestures separate from data supplied by the 9P writer.
+    delegated: std.ArrayList(Delegated) = .empty,
     addr: Range = zero,
     search_limit: ?Range = null,
     addr_open: usize = 0,
@@ -193,6 +196,16 @@ const Window = struct {
     join_next: bool = false,
 
     const CustomFont = struct { face: Font, name: Str, tab: i32 };
+    const Delegated = struct {
+        op: u8,
+        original: Range,
+        expanded: Range,
+        command: Range,
+        argument: ?View.Argument,
+        generation: u64,
+        tag_version: u64,
+        unread: usize,
+    };
     const Change = struct {
         at: usize,
         continued: bool = false,
@@ -395,6 +408,7 @@ const Window = struct {
         w.detach(a);
         w.tag.deinit(a);
         w.events.deinit(a);
+        w.delegated.deinit(a);
         a.free(w.number);
         a.destroy(w);
     }
@@ -751,6 +765,7 @@ const Window = struct {
                 w.endFilter(h.a);
                 w.tag.clearAndFree(h.a);
                 w.events.clearAndFree(h.a);
+                w.delegated.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
                 return;
             } else if (eq(line, "mark") or eq(line, "nomark")) {
@@ -880,6 +895,17 @@ const Window = struct {
             if (h.replies.items.len >= 256) return error.TooManyEvents;
             try h.replies.append(h.a, .{ .id = w.id, .op = line[1], .q0 = q0, .q1 = q1 });
         }
+        // Validate every record before consuming any pending gestures.
+        for (h.replies.items[saved..]) |*event| {
+            const r = Range{ .start = event.q0, .end = event.q1 };
+            for (w.delegated.items, 0..) |click, i| {
+                if (click.unread != 0) break;
+                if (event.op != click.op) continue;
+                if (!std.meta.eql(click.original, r) and !std.meta.eql(click.expanded, r)) continue;
+                event.delegated = w.delegated.orderedRemove(i);
+                break;
+            }
+        }
     }
     fn write(w: *Window, h: *Host, kind: Kind, bytes: Str) !void {
         h.changed = true;
@@ -942,6 +968,7 @@ const Host = struct {
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
+    explicit_size: bool = false,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
     // IDs and open 9P fids index windows. Reordering the panes must leave
     // those identities alone, including the slots for deleted windows.
@@ -950,7 +977,7 @@ const Host = struct {
     // One column is laid out at a time under the host lock. Reserve all
     // three work arrays together before publishing a new window.
     layout: std.MultiArrayList(struct { window: *Window, weight: i32, measured: i32 }) = .empty,
-    replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
+    replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize, delegated: ?Window.Delegated = null }) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     // The log is a broadcast stream. Each open starts at the current end.
@@ -1315,6 +1342,7 @@ const Session = struct {
             w.readers -= 1;
             if (w.readers == 0) {
                 w.events.clearRetainingCapacity();
+                w.delegated.clearRetainingCapacity();
                 w.clearDump(s.h.a);
             }
         }
@@ -1413,6 +1441,7 @@ const Session = struct {
                 const len = @min(w.events.items.len, buf.len);
                 @memcpy(buf[0..len], w.events.items[0..len]);
                 w.events.replaceRangeAssumeCapacity(0, len, &.{});
+                for (w.delegated.items) |*click| click.unread -|= len;
                 return buf[0..len];
             },
             else => return error.PermissionDenied,
@@ -1592,7 +1621,7 @@ const Command = struct {
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
         const where = address orelse if (owner) |w| w.dot else zero;
-        if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
+        if (script.len == 0 or std.mem.findScalar(u8, script, 0) != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
         const job = try std.heap.page_allocator.create(Command);
         job.* = .{ .host = h, .id = if (owner) |w| w.id else 0 };
@@ -1762,7 +1791,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
                 switch (flag) {
                     'f', 'F' => h.fonts[@intFromBool(flag == 'F')] = value,
                     'l' => load_file = value,
-                    'W' => h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage,
+                    'W' => {
+                        h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage;
+                        h.explicit_size = true;
+                    },
                     'c' => {
                         const count = std.fmt.parseInt(usize, value, 10) catch return error.Usage;
                         if (count == 0) return error.Usage;
@@ -1879,6 +1911,7 @@ const View = struct {
     target: Image,
     warp: ?draw.Point = null,
     pointer: ?draw.Point = null,
+    compose: @import("compose.zig") = .{},
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
@@ -1888,11 +1921,13 @@ const View = struct {
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
-    last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
+    click_time: ?u32 = null,
+    last_click: ?struct { id: u32, pos: usize, time: u32, tag: bool, header: ?usize } = null,
     chord: bool = false,
     chord_op: u32 = 0,
     chord_change: ?struct { id: u32, generation: u64 } = null,
     buttons: u32 = 0,
+    primary_map: ?u32 = null,
     shift: bool = false,
     clip: @import("clipboard.zig") = .{},
 
@@ -2320,6 +2355,7 @@ const View = struct {
                 v.header = index;
                 v.selection_header = index;
                 tagstate.dot = .{ .start = @min(v.cursor, v.tag_anchor), .end = @max(v.cursor, v.tag_anchor) };
+                v.tagDoubleClick(0, index, text, at, &tagstate.dot);
                 return;
             }
             if (v.buttons & 2 != 0) {
@@ -2458,6 +2494,7 @@ const View = struct {
                 v.selection_tag = true;
                 v.selection_header = null;
                 w.tag_dot = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
+                v.tagDoubleClick(w.id, null, commands, at, &w.tag_dot);
                 return;
             }
             if (v.sweep) |*sweep| {
@@ -2534,10 +2571,10 @@ const View = struct {
         return false;
     }
     fn selectedCommand(v: *View, owner: ?*Window, selected: Str) !void {
-        const text = std.mem.trim(u8, selected, " \t");
-        const end = std.mem.findAny(u8, text, " \t") orelse text.len;
+        const text = std.mem.trim(u8, selected, " \t\r\n");
+        const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
         const cmd = text[0..end];
-        const arg = std.mem.trimStart(u8, text[end..], " \t");
+        const arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
         if (eq(cmd, "Kill")) return Command.kill(v.host, arg);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "New")) {
@@ -2950,6 +2987,19 @@ const View = struct {
             const text = if (std.ascii.isLower(event.op)) w.tag.items else w.doc.body.items;
             if (event.q1 > runes(text)) continue;
             v.activate(w.id);
+            if (event.delegated) |click| {
+                if (w.doc.generation != click.generation or Sweep.version(w, true) != click.tag_version or click.command.end > text.len) continue;
+                const needle = text[click.command.start..click.command.end];
+                if (click.argument) |argument| {
+                    const src = argument.resolve(v.host) catch |err| switch (err) {
+                        error.SelectionChanged => continue,
+                        else => return err,
+                    };
+                    defer v.host.a.free(src.location);
+                    try v.executeArgument(w, needle, src);
+                } else if (std.mem.findScalar(u8, needle, 0) == null) try v.selectedCommand(w, needle);
+                continue;
+            }
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
         }
     }
@@ -3046,6 +3096,21 @@ const View = struct {
                 try w.record(v.host, 'M', op, 0, 0, 0, argtext);
                 try w.record(v.host, 'M', op, 0, 0, 0, location);
             }
+            if (!lookup) {
+                const q0 = runes(text[0..lo]);
+                // Bound pending history just as for the reply queue.
+                if (w.delegated.items.len == 256) _ = w.delegated.orderedRemove(0);
+                try w.delegated.append(v.host.a, .{
+                    .op = op,
+                    .original = .{ .start = start, .end = start + runes(input) },
+                    .expanded = .{ .start = q0, .end = q0 + runes(needle) },
+                    .command = .{ .start = lo, .end = hi },
+                    .argument = argument,
+                    .generation = w.doc.generation,
+                    .tag_version = Sweep.version(w, true),
+                    .unread = w.events.items.len,
+                });
+            }
             return;
         }
         if (!lookup) {
@@ -3057,7 +3122,7 @@ const View = struct {
                 return v.execute(w, needle);
             }
             const selected = std.mem.trim(u8, needle, " \t\r\n");
-            if (selected.len == 0 or std.mem.findAny(u8, selected, "\r\n\x00") != null) return;
+            if (selected.len == 0 or std.mem.findScalar(u8, selected, 0) != null) return;
             return v.selectedCommand(w, selected);
         }
         // A click inside a selected tag expression leaves the pointer
@@ -3644,6 +3709,20 @@ const View = struct {
         const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
         w.origin = advance(w.doc.body.items, w.origin, n);
     }
+    fn keyboardInput(v: *View, k: u32) !void {
+        const keyboard = @import("keyboard.zig");
+        if (v.buttons & 7 != 0 and (k == keyboard.Kctl or k == keyboard.Kalt)) {
+            const button: u32 = if (k == keyboard.Kctl) 2 else 4;
+            if (v.buttons & 1 != 0 and (v.anchor != null or v.tagging)) return v.mouseChord(button);
+            // An opposite modifier cancels an in-progress execute or lookup.
+            const point = v.pointer orelse return;
+            const m = XWindow.Mouse{ .x = point.x, .y = point.y, .buttons = v.buttons | button, .time = 0 };
+            if (v.sweep != null) try v.sweepMouse(m);
+            if (v.header_sweep != null) try v.headerSweepMouse(m);
+            return;
+        }
+        for (v.compose.feed(k)) |r| try v.typeKey(r);
+    }
     // rowtype chooses a Text at key time. Pointer motion changes neither
     // the selection nor the keyboard insertion point within that Text.
     fn typeKey(v: *View, k: u32) !void {
@@ -4173,7 +4252,73 @@ const View = struct {
     fn word(c: u8) bool {
         return c >= 128 or std.ascii.isAlphanumeric(c) or c == '_';
     }
+    fn secondClick(v: *View, id: u32, is_tag: bool, header: ?usize, pos: usize) bool {
+        const time = v.click_time orelse return false;
+        if (v.last_click) |c| if (c.id == id and c.tag == is_tag and c.header == header and c.pos == pos and time -% c.time < 500) {
+            v.last_click = null;
+            return true;
+        };
+        v.last_click = .{ .id = id, .tag = is_tag, .header = header, .pos = pos, .time = time };
+        return false;
+    }
+    fn tagDoubleClick(v: *View, id: u32, header: ?usize, text: Str, at: usize, dot: *Range) void {
+        if (!v.secondClick(id, true, header, at)) return;
+        dot.* = doubleClick(text, at);
+        v.tag_anchor = dot.start;
+        v.cursor = dot.end;
+    }
+    // Acme counts opening and closing tags by depth, without comparing names.
+    fn htmlKind(markup: Str) i32 {
+        if (markup.len < 3) return 0;
+        if (markup[1] == '/') return -1;
+        return switch (markup[markup.len - 2]) {
+            '/', '!' => 0,
+            else => 1,
+        };
+    }
+    fn htmlSelection(text: Str, at: usize) ?Range {
+        var depth: i32 = 0;
+        if (at > 0 and text[at - 1] == '>') {
+            var i = std.mem.findScalarLast(u8, text[0..at], '<') orelse return null;
+            if (htmlKind(text[i..at]) == 1) {
+                depth = 1;
+                i = at;
+                while (std.mem.findScalarPos(u8, text, i, '<')) |open| {
+                    const end = (std.mem.findScalarPos(u8, text, open, '>') orelse break) + 1;
+                    depth += htmlKind(text[open..end]);
+                    if (depth == 0) return .{ .start = at, .end = open };
+                    i = end;
+                }
+            }
+        }
+        if (std.mem.startsWith(u8, text[at..], "</") and std.mem.findScalar(u8, text[at..], '>') != null) {
+            depth = 1;
+            var i = at;
+            while (std.mem.findScalarLast(u8, text[0..i], '>')) |close| {
+                i = std.mem.findScalarLast(u8, text[0..close], '<') orelse break;
+                depth -= htmlKind(text[i .. close + 1]);
+                if (depth == 0) return .{ .start = close + 1, .end = at };
+            }
+        }
+        return null;
+    }
+    fn guillemets(text: Str, at: usize, forward: bool) ?Range {
+        var depth: usize = 1;
+        var i = at;
+        while (if (forward) i < text.len else i > 0) {
+            const j = if (forward) cursorRight(text, i) else previous(text, i);
+            const c = text[@min(i, j)..@max(i, j)];
+            if (eq(c, if (forward) "«" else "»")) depth += 1;
+            if (eq(c, if (forward) "»" else "«")) depth -= 1;
+            if (depth == 0) return .{ .start = @min(i, at), .end = @max(i, at) };
+            i = j;
+        }
+        return null;
+    }
     fn doubleClick(text: Str, at: usize) Range {
+        if (htmlSelection(text, at)) |r| return r;
+        if (std.mem.endsWith(u8, text[0..at], "«")) if (guillemets(text, at, true)) |r| return r;
+        if (std.mem.startsWith(u8, text[at..], "»")) if (guillemets(text, at, false)) |r| return r;
         var lo = at;
         var hi = at;
         const before = if (at > 0) text[at - 1] else '\n';
@@ -4337,6 +4482,7 @@ const View = struct {
             v.warp = null;
             v.anchor = null;
             v.buttons = 0;
+            v.primary_map = null;
             v.chord = false;
             v.chord_op = 0;
             v.chord_change = null;
@@ -4344,8 +4490,14 @@ const View = struct {
         }
         v.pointer = draw.Pt(event.x, event.y);
         var m = event;
-        if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
+        // Map button 1 once on press. A modifier pressed during the
+        // gesture adds a chord instead of changing the drag into Execute.
+        if (m.buttons & 1 != 0) {
+            if (v.primary_map == null) v.primary_map = m.primary;
+            m.buttons = (m.buttons & ~@as(u32, 1)) | v.primary_map.?;
+        } else v.primary_map = null;
         const pressed = m.buttons & ~v.buttons;
+        v.click_time = if (pressed == 1) m.time else null;
         if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
         v.shift = m.shift;
@@ -4447,14 +4599,12 @@ const View = struct {
                 v.selection_owner = w.id;
                 v.selection_tag = false;
                 v.selection_header = null;
-                if (v.last_click) |click| if (click.id == w.id and click.pos == pos and m.time -% click.time < 500) {
-                    v.last_click = null;
+                if (v.secondClick(w.id, false, null, pos)) {
                     w.dot = doubleClick(text, pos);
                     v.anchor = w.dot.start;
                     v.chord = true;
                     return;
-                };
-                v.last_click = .{ .id = w.id, .pos = pos, .time = m.time };
+                }
             }
             const anchor = @min(text.len, v.anchor orelse pos);
             v.anchor = anchor;
@@ -4470,9 +4620,11 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     const a = h.a;
     if (font.height > 290 or alternate.height > 290) return error.FontTooLarge;
     var x: XWindow = undefined;
+    if (!h.explicit_size) h.size = try @import("window.zig").initialSize(io, a, env);
     try x.openResizable(io, a, env, "acme", h.size.w, h.size.h);
     if (@import("builtin").os.tag == .windows) x.notify_capture_loss = true;
     defer x.close();
+    try x.enableEditorKeys();
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, h.size.w, h.size.h), draw.XRGB32) };
     defer view.target.deinit();
     defer view.entry.deinit(a);
@@ -4510,7 +4662,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             switch (event) {
                 .key => |k| {
-                    try view.typeKey(k);
+                    try view.keyboardInput(k);
                     repaint = true;
                 },
                 .mouse => |m| {
@@ -5173,7 +5325,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     try t.expectEqual(first, try v.current());
 }
 
-test "Acme B2 submits local commands and never executes external 9P event replies" {
+test "Acme B2 submits local commands and never executes unsolicited external 9P event replies" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -7292,6 +7444,13 @@ test "Acme honors acmeshell, merges stderr with stdout, and reports command exit
     try Command.startArg(&h, owner, "echo \"$acmeaddr\"", null, null, "other:#1,#2");
     try h.commands.await(t.io);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "other:#1,#2\n"));
+
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    try owner.doc.body.appendSlice(a, "echo first\necho second\n");
+    try v.action(owner, 'X', .{ .start = 0, .end = owner.doc.body.items.len }, false);
+    try h.commands.await(t.io);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "first\nsecond\n"));
 }
 test "Acme file and header tags accept tabs, line breaks and multiline paste" {
     const t = std.testing;
@@ -7350,4 +7509,125 @@ test "Acme Kill targets its own live commands by basename and removes their row 
     try t.expect(h.running == null and h.active_commands == 0);
     const errors = h.get(h.error_window.?).?;
     try t.expectEqualStrings("Kill: no process missing\nsleep: exit signal: kill\n", errors.doc.body.items);
+}
+
+test "Acme delegates B2 once per completed 9P event, accepting either click or expansion and rejecting stale text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "echo replay");
+    w.dot = .{ .start = 0, .end = 11 };
+    w.readers = 1;
+    var fid = Fid{ .node = .{ .kind = .event, .id = w.id } };
+    const click = Range{ .start = 2, .end = 2 };
+    try v.action(w, 'X', click, false);
+    try v.action(w, 'X', click, false);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 2 });
+    try w.write(&h, .event, "MX2 2\n");
+    try v.replay();
+    try t.expectEqual(0, v.entry.items.len);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    for ([_]Str{ "MX2 2\n", "MX0 11\n" }) |line| {
+        try w.write(&h, .event, line);
+        try v.replay();
+        try t.expectEqualStrings("echo replay", v.entry.items);
+        v.entry.clearRetainingCapacity();
+    }
+    try w.write(&h, .event, "MX2 2\n");
+    try v.replay();
+    try t.expectEqual(0, v.entry.items.len);
+    try v.action(w, 'X', click, false);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX2 2\n");
+    try w.replace(&h, w.dot, "echo stale!");
+    try v.replay();
+    try t.expectEqual(0, v.entry.items.len);
+}
+
+test "Acme delegated Send and argument chords reuse the completed local gesture" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    const argument = try h.create("other");
+    try argument.doc.body.appendSlice(a, "arg");
+    argument.dot = .{ .start = 0, .end = 3 };
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "echo Send");
+    w.dot = .{ .start = 0, .end = 4 };
+    w.readers = 1;
+    var fid = Fid{ .node = .{ .kind = .event, .id = w.id } };
+    const arg = View.Argument.capture(&v, argument);
+    try v.actionWithArg(w, 'X', w.dot, false, arg);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX0 4\n");
+    try v.replay();
+    try t.expect(std.mem.startsWith(u8, v.entry.items, "echo "));
+    try t.expect(std.mem.find(u8, v.entry.items, "arg") != null);
+    try v.action(w, 'X', .{ .start = 5, .end = 9 }, false);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX5 9\n");
+    try v.replay();
+    try t.expectEqualStrings("echo Sendecho\n", w.doc.body.items);
+}
+
+test "Acme selects nested markup and guillemets in either direction" {
+    for ([_]Str{ "<a>hey <b>yo</b><br/></a>", "«abc «xyz» def»" }, [_]Str{ "hey <b>yo</b><br/>", "abc «xyz» def" }) |text, content| {
+        const i = std.mem.find(u8, text, content).?;
+        for ([_]usize{ i, i + content.len }) |at| {
+            const r = View.doubleClick(text, at);
+            try std.testing.expectEqualStrings(content, text[r.start..r.end]);
+        }
+    }
+}
+
+test "Acme modifier taps chord during a held selection and never start Execute" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    const keyboard = @import("keyboard.zig");
+    const y = v.bodyArea(0, w).min.y + 4;
+    try w.replace(&h, zero, "abc");
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 200, .y = y, .time = 2 });
+    try v.keyboardInput(keyboard.Kctl);
+    try t.expectEqualStrings("abc", try v.clip.read(a));
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.mouse(.{ .buttons = 1, .primary = 2, .x = 202, .y = y, .time = 3 });
+    try t.expect(v.sweep == null);
+    try v.mouse(.{ .buttons = 0, .x = 202, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1000 });
+    try v.keyboardInput(keyboard.Kalt);
+    try v.mouse(.{ .buttons = 0, .x = View.gutter, .y = y, .time = 1001 });
+    try t.expectEqualStrings("abc", w.doc.body.items);
+    try t.expect(!v.compose.active);
+    try v.mouse(.{ .buttons = 1, .primary = 2, .x = View.gutter, .y = y, .time = 2000 });
+    try v.mouse(.{ .buttons = 1, .x = 100, .y = y, .time = 2001 });
+    try t.expect(v.sweep != null);
+    try v.keyboardInput(keyboard.Kalt);
+    try t.expect(v.sweep == null);
+    try v.mouse(.{ .buttons = 0, .x = 100, .y = y, .time = 2002 });
+    try t.expectEqual(0, h.active_commands);
 }
