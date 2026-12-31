@@ -136,42 +136,105 @@ pub fn inlineImage(p: anytype, l: *pdf.Lexer) !void {
 pub fn paint(p: anytype, obj: pdf.Object) !void {
     return paintData(p, obj, null);
 }
-fn paintData(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !void {
-    const meta = obj.value;
-    const width = try std.fmt.parseInt(usize, get(meta, "/Width"), 10);
-    const height = try std.fmt.parseInt(usize, get(meta, "/Height"), 10);
-    if (width == 0 or height == 0 or width > 65536 or height > 65536) return error.InvalidImageSize;
-    const mask = eq(get(meta, "/ImageMask"), "true");
-    const bits = if (mask) 1 else try std.fmt.parseInt(u8, get(meta, "/BitsPerComponent"), 10);
-    if (bits != 1 and bits != 2 and bits != 4 and bits != 8 and bits != 16) return error.UnsupportedImageDepth;
-    const color = try Color.load(p, meta, mask, bits);
-    const samples = color.samples;
-    const stride = (width * samples * bits + 7) / 8;
-    const result = try @import("filters.zig").decode(p.a, obj);
-    var source = result.data;
-    var image: ?@import("../memdraw.zig").Image = null;
-    defer if (image) |*im| im.deinit();
-    const data = if (result.jpeg) blk: {
-        if (bits != 8 or samples == 4) return error.UnsupportedColorSpace;
-        image = try @import("../jpeg.zig").next(p.a, &source, .{ .chan = if (samples == 1) draw.GREY8 else draw.RGB24, .force_rgb = true }, .{});
-        if (draw.Dx(image.?.r) != width or draw.Dy(image.?.r) != height) return error.InvalidImageSize;
-        // Native RGB24 stores blue first. PDF's color sample order is RGB.
-        const pixels = image.?.data;
-        if (samples == 3) for (0..pixels.len / 3) |i| std.mem.swap(u8, &pixels[i * 3], &pixels[i * 3 + 2]);
-        break :blk pixels;
-    } else result.data;
-    // Consume exactly the encoded stream. The byte sequence " EI " can
-    // occur inside raw samples and must not terminate an inline image.
-    if (tail) |l| {
-        const n = result.encoded orelse if (result.jpeg)
-            result.data.len - source.len
-        else
-            try std.math.mul(usize, stride, height);
-        if (n > l.data.len) return error.TruncatedImage;
-        l.data = l.data[n..];
-        if (!eq(l.next() orelse return error.InvalidInlineImage, "EI")) return error.InvalidInlineImage;
+const Samples = struct {
+    width: usize,
+    height: usize,
+    stride: usize,
+    mask: bool,
+    color: Color,
+    data: Str,
+    image: ?@import("../memdraw.zig").Image,
+
+    fn load(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !Samples {
+        const meta = obj.value;
+        const width = try std.fmt.parseInt(usize, p.doc.resolve(get(meta, "/Width")), 10);
+        const height = try std.fmt.parseInt(usize, p.doc.resolve(get(meta, "/Height")), 10);
+        if (width == 0 or height == 0 or width > 65536 or height > 65536) return error.InvalidImageSize;
+        const mask = eq(get(meta, "/ImageMask"), "true");
+        const bits = if (mask) 1 else try std.fmt.parseInt(u8, p.doc.resolve(get(meta, "/BitsPerComponent")), 10);
+        if (bits != 1 and bits != 2 and bits != 4 and bits != 8 and bits != 16) return error.UnsupportedImageDepth;
+        const color = try Color.load(p, meta, mask, bits);
+        const samples = color.samples;
+        const stride = (width * samples * bits + 7) / 8;
+        const result = try @import("filters.zig").decode(p.a, obj);
+        var source = result.data;
+        var image: ?@import("../memdraw.zig").Image = null;
+        errdefer if (image) |*im| im.deinit();
+        const data = if (result.jpeg) blk: {
+            if (bits != 8 or samples == 4) return error.UnsupportedColorSpace;
+            image = try @import("../jpeg.zig").next(p.a, &source, .{ .chan = if (samples == 1) draw.GREY8 else draw.RGB24, .force_rgb = true }, .{});
+            if (draw.Dx(image.?.r) != width or draw.Dy(image.?.r) != height) return error.InvalidImageSize;
+            // Native RGB24 stores blue first. PDF's color sample order is RGB.
+            const pixels = image.?.data;
+            if (samples == 3) for (0..pixels.len / 3) |i| std.mem.swap(u8, &pixels[i * 3], &pixels[i * 3 + 2]);
+            break :blk pixels;
+        } else result.data;
+        // Consume exactly the encoded stream. The byte sequence " EI " can
+        // occur inside raw samples and must not terminate an inline image.
+        if (tail) |l| {
+            const n = result.encoded orelse if (result.jpeg)
+                result.data.len - source.len
+            else
+                try std.math.mul(usize, stride, height);
+            if (n > l.data.len) return error.TruncatedImage;
+            l.data = l.data[n..];
+            if (!eq(l.next() orelse return error.InvalidInlineImage, "EI")) return error.InvalidInlineImage;
+        }
+        if (data.len / stride < height) return error.TruncatedImage;
+
+        return .{ .width = width, .height = height, .stride = stride, .mask = mask, .color = color, .data = data, .image = image };
     }
-    if (data.len / stride < height) return error.TruncatedImage;
+    fn deinit(s: *Samples) void {
+        if (s.image) |*im| im.deinit();
+    }
+    fn sample(s: *const Samples, tx: f64, ty: f64) ?u32 {
+        const sx: usize = @intFromFloat(tx * real(s.width));
+        const sy: usize = @intFromFloat(ty * real(s.height));
+        return s.color.value(s.data[sy * s.stride ..], sx);
+    }
+};
+
+// Masks map independently to the image unit square. A soft mask replaces
+// both explicit and color-key masks, even when it uses a different grid.
+const Opacity = struct {
+    samples: Samples,
+    matte: ?u32 = null,
+    fn load(p: anytype, meta: Str, color: *const Color) !?Opacity {
+        const soft = pdf.ref(get(meta, "/SMask"));
+        const source = get(meta, "/Mask");
+        if (soft == null and pdf.starts(p.doc.resolve(source), "[")) return null;
+        const id = soft orelse pdf.ref(source) orelse return null;
+        const obj = p.doc.objects.get(id) orelse return error.InvalidMask;
+        var result = Opacity{ .samples = try Samples.load(p, obj, null) };
+        errdefer result.samples.deinit();
+        if (result.samples.color.samples != 1 or result.samples.color.palette != null or result.samples.mask != (soft == null)) return error.InvalidMask;
+        const matte = p.doc.resolve(get(obj.value, "/Matte"));
+        if (soft != null and matte.len != 0) {
+            var it = pdf.Lexer.array(matte);
+            var v: [4]u8 = undefined;
+            for (v[0..color.samples]) |*component| {
+                const x = try pdf.num(it.next() orelse return error.InvalidMatte);
+                component.* = @intFromFloat(@round(std.math.clamp(x, 0, 1) * 255));
+            }
+            result.matte = grey(v[0..color.samples]);
+        }
+        return result;
+    }
+    fn blend(o: *const Opacity, tx: f64, ty: f64, src: u32, dst: u32) u32 {
+        const alpha = o.samples.sample(tx, ty) orelse return dst;
+        if (o.samples.mask) return if (alpha == 0) src else dst;
+        if (alpha == 0) return dst;
+        // With Matte the source already contains a background contribution.
+        const premult = if (o.matte) |matte| src * 255 -| matte * (255 - alpha) else src * alpha;
+        return @min(255, (premult + dst * (255 - alpha) + 127) / 255);
+    }
+};
+
+fn paintData(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !void {
+    var samples = try Samples.load(p, obj, tail);
+    defer samples.deinit();
+    var opacity = try Opacity.load(p, obj.value, &samples.color);
+    defer if (opacity) |*o| o.samples.deinit();
     const raster = p.raster;
     const scale = real(raster.dpi) / 72;
     const m = p.state.ctm;
@@ -203,10 +266,12 @@ fn paintData(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !void {
             const tx = (u * m.d - v * m.c) / det;
             const ty = 1 - (v * m.a - u * m.b) / det;
             if (!(tx >= 0 and ty >= 0 and tx < 1 and ty < 1)) continue;
-            const sx: usize = @intFromFloat(tx * real(width));
-            const sy: usize = @intFromFloat(ty * real(height));
-            const value = color.value(data[sy * stride ..], sx) orelse continue;
-            if ((!mask or value == 0) and @import("../scanclip.zig").visible(p.state.clip, x, y)) raster.image.put(draw.Pt(x, y), if (mask) p.state.fill else value);
+            if (!@import("../scanclip.zig").visible(p.state.clip, x, y)) continue;
+            const value = samples.sample(tx, ty) orelse continue;
+            if (samples.mask and value != 0) continue;
+            const src = if (samples.mask) p.state.fill else value;
+            const pt = draw.Pt(x, y);
+            raster.image.put(pt, if (opacity) |*o| o.blend(tx, ty, src, raster.image.pixel(pt)) else src);
         }
     }
 }
