@@ -10562,7 +10562,7 @@ test "Acme mixed file and shell groups share original addresses and a single und
     try h.commands.await(t.io);
     try t.expectEqualStrings("ONE\none\nthree\n", w.doc.body.items);
     try t.expectEqualStrings("one\ntwo", w.doc.changes.items[w.doc.revision - 1].before);
-    try t.expect(std.mem.endsWith(u8, h.windows.items[1].doc.body.items, "warning: changes out of sequence\n"));
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "warning: changes out of sequence\n"));
     try w.history(&h, false);
     try t.expectEqualStrings("one\ntwo\nthree\n", w.doc.body.items);
 }
