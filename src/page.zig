@@ -260,3 +260,27 @@ test "tr2post forms rotate, outline and flush a partial last sheet" {
     }
     try t.expectEqual(0, reader.bufferedLen());
 }
+
+test "selected dpost picture pages scale and clip without DSC page markers" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = "%!PS\n% Version 3.3.2 prologue for troff files.\n%%Page: 1 1\n" ++
+        "%ps_include: begin\n%ps_include: variables begin\n" ++
+        "/llx 0 def\n/lly 0 def\n/urx 612 def\n/ury 792 def\n/w 0 def\n/o 0 def\n/s 0 def\n" ++
+        "/cx 2250 def\n/cy -2700 def\n/sx 3060 def\n/sy 3960 def\n/ax 0.5 def\n/ay 0.5 def\n/rot 0 def\n" ++
+        "%ps_include: variables end\n%ps_include: inclusion begin\n" ++
+        " % Version 3.3.2 prologue for troff files.\n %%EndSetup\n720 720 3600 720 Dl\n %%EndPage: 1 1\n" ++
+        "%ps_include: inclusion end\n%ps_include: end\n%%EndPage: 1 1\n";
+    var images = Io.Writer.Allocating.init(a);
+    try document(a, .{ .ppi = 72 }, source, "embedded", &images.writer);
+    var reader = Io.Reader.fixed(images.written());
+    var im = try mem.readmemimage(a, &reader);
+    defer im.deinit();
+    try t.expectEqual(0, im.pixel(draw.Pt(108, 108)));
+    try t.expectEqual(0, im.pixel(draw.Pt(252, 108)));
+    try t.expectEqual(255, im.pixel(draw.Pt(253, 108)));
+    try t.expectEqual(255, im.pixel(draw.Pt(72, 72)));
+    try t.expectEqual(0, reader.bufferedLen());
+}

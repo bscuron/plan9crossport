@@ -361,6 +361,10 @@ const TextPage = struct {
     }
 };
 pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void {
+    return renderDocument(a, input, dpi, out, 0);
+}
+
+fn renderDocument(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer, depth: u8) anyerror!void {
     const marker = "% Version 3.3.2 prologue for troff files.";
     const troff = std.mem.find(u8, input, marker);
     const index = troff orelse std.mem.find(u8, input, "% Version 3.3.2 prologue for text files.") orelse return error.UnsupportedPostScript;
@@ -373,16 +377,28 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
     var pages: usize = 0;
     var active = false;
     var setup = true;
-    var embedded = false;
+    var embedded: usize = 0;
+    var picture: usize = 0;
     var metrics: Metrics = .{};
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \r\t");
-        if (eq(line, "%ps_include: begin")) embedded = true;
-        if (eq(line, "%ps_include: end")) embedded = false;
-        if (embedded or line.len == 0) continue;
+        if (eq(line, "%ps_include: begin")) {
+            if (embedded == 0) picture = @intFromPtr(raw.ptr) - @intFromPtr(input.ptr);
+            embedded += 1;
+        }
+        if (eq(line, "%ps_include: end") and embedded > 0) {
+            embedded -= 1;
+            if (embedded == 0 and active and depth < 4) {
+                const end = @intFromPtr(raw.ptr) - @intFromPtr(input.ptr);
+                try @import("inclusion.zig").composite(&d, input[picture..end], depth, renderDocument);
+            }
+            continue;
+        }
+        if (embedded != 0 or line.len == 0) continue;
         if (eq(line, "setup")) setup = false;
         if (setup and pages == 0 and line[0] == '/') try layout.setup(line);
-        if (starts(line, "%%Page: ")) {
+        if (starts(line, "%%Page: ") or (depth != 0 and eq(line, "%%EndSetup"))) {
+            if (depth != 0 and pages != 0) break;
             try layout.finish(&d);
             pages += 1;
             try layout.begin(&d, dpi, troff == null);
