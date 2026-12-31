@@ -16,6 +16,7 @@ fn eq(a: Str, b: Str) bool {
 }
 const Options = struct {
     reverse: bool = false,
+    search: ?@import("dvi.zig").Search = null,
     ppi: ?i32 = null,
     exact: bool = false,
     fn parse(opt: *Options, args: []const [:0]const u8) !usize {
@@ -73,7 +74,7 @@ fn document(a: Alloc, options: Options, bytes: Str, name: Str, out: *Io.Writer) 
         var rendered = Io.Writer.Allocating.init(a);
         defer rendered.deinit();
         const target = if (options.reverse) &rendered.writer else out;
-        if (dvi) try @import("dvi.zig").render(a, bytes, dpi, target) else if (post) try @import("postscript/dpost.zig").render(a, bytes, dpi, target) else try proof.render(a, bytes, dpi, target);
+        if (dvi) try @import("dvi.zig").render(a, bytes, dpi, target, options.search) else if (post) try @import("postscript/dpost.zig").render(a, bytes, dpi, target) else try proof.render(a, bytes, dpi, target);
         if (options.reverse) try native(a, rendered.written(), true, out);
         return;
     }
@@ -96,8 +97,13 @@ fn document(a: Alloc, options: Options, bytes: Str, name: Str, out: *Io.Writer) 
     defer image.deinit();
     try mem.writememimage(image, out);
 }
-pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer, title: Str) !u8 {
     var opt: Options = .{};
+    if (env.get("TEXFONTS")) |dirs| opt.search = .{ .io = io, .dirs = dirs };
+    const interactive = @import("window.zig").enabled(env);
+    var data = Io.Writer.Allocating.init(a);
+    defer data.deinit();
+    const target = if (interactive) &data.writer else out;
     const files = args[try opt.parse(args)..];
     const count = @max(files.len, 1);
     for (0..count) |index| {
@@ -108,11 +114,12 @@ pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
         var reader = file.readerStreaming(io, &buf);
         const bytes = try reader.interface.allocRemaining(a, .unlimited);
         defer a.free(bytes);
-        document(a, opt, bytes, name, out) catch |err| {
+        document(a, opt, bytes, name, target) catch |err| {
             if (err == error.ResolutionOnGraphics) std.debug.print("page: you can't specify -p with graphic files\n", .{}) else std.debug.print("page: {s}: {s}\n", .{ name, @errorName(err) });
             return 1;
         };
     }
+    if (interactive) try @import("pageview.zig").run(io, a, env, title, data.written(), args);
     return 0;
 }
 test "reverse native stream and preserve truecolor PPM values" {

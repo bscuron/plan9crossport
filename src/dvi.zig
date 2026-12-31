@@ -21,10 +21,54 @@ fn family(name: Str) Str {
     }) |pair| if (std.mem.startsWith(u8, name, pair[0])) return pair[1];
     return "Times-Roman";
 }
+pub const Search = struct {
+    io: Io,
+    dirs: Str,
+    fn lookup(s: Search, a: Alloc, name: Str, f: *Font) !void {
+        if (name.len == 0) return;
+        // Font definitions may include a TeX installation path. Resolve
+        // only the base name and only in explicitly configured directories.
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-_.+", c) == null) return;
+        const leaf = try std.fmt.allocPrint(a, "{s}.tfm", .{name});
+        defer a.free(leaf);
+        var paths = std.mem.tokenizeScalar(u8, s.dirs, std.fs.path.delimiter);
+        while (paths.next()) |dir| {
+            const file = try std.fs.path.join(a, &.{ dir, leaf });
+            defer a.free(file);
+            const data = Io.Dir.cwd().readFileAlloc(s.io, file, a, .limited(262144)) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => return err,
+            };
+            defer a.free(data);
+            try f.widths(data);
+            return;
+        }
+    }
+};
 const Font = struct {
     size: i64,
     metrics: Metrics = .{},
-    fn read(r: *Io.Reader) !Font {
+    fn widths(f: *Font, data: Str) !void {
+        if (data.len < 24) return error.TruncatedMetricFile;
+        const total: usize = std.mem.readInt(u16, data[0..2], .big);
+        const header: usize = std.mem.readInt(u16, data[2..4], .big);
+        const first: usize = std.mem.readInt(u16, data[4..6], .big);
+        const last: usize = std.mem.readInt(u16, data[6..8], .big);
+        const count: usize = std.mem.readInt(u16, data[8..10], .big);
+        if (total * 4 > data.len or last > 255 or first > last or count == 0 or count > 256) return error.InvalidMetricFile;
+        const chars = 6 + header;
+        const table = chars + last - first + 1;
+        if (table + count > total) return error.TruncatedMetricFile;
+        for (first..last + 1) |i| {
+            const index: usize = data[4 * (chars + i - first)];
+            if (index >= count) return error.InvalidMetricFile;
+            if (index == 0) continue;
+            const fraction: i64 = std.mem.readInt(i32, data[4 * (table + index) ..][0..4], .big);
+            // TFM widths are signed 12.20 fixed point multiples of the em.
+            f.metrics.widths[i] = @divFloor(fraction * f.size, 1 << 20);
+        }
+    }
+    fn read(r: *Io.Reader, a: Alloc, search: ?Search) !Font {
         try r.discardAll(4);
         const size = try field(r, 4, true);
         if (size <= 0) return error.InvalidFontSize;
@@ -33,7 +77,10 @@ const Font = struct {
         const count = try r.takeByte();
         try r.discardAll(area);
         var f = Font{ .size = size };
-        f.metrics.load(family(try r.take(count)));
+        const name = try r.take(count);
+        f.metrics.load(family(name));
+        for (&f.metrics.widths) |*w| w.* = @divTrunc(w.* * size, 100);
+        if (search) |s| try s.lookup(a, name, &f);
         return f;
     }
     fn glyph(f: *const Font, r: *Raster, scale: f64, p: Position, n: i64) !i64 {
@@ -58,7 +105,7 @@ const Font = struct {
                 try r.glyph(&.{ch}, face, @intFromFloat(@round(size)), x + shift, y);
             }
         }
-        return @divTrunc(f.metrics.widths[code] * f.size, 100);
+        return f.metrics.widths[code];
     }
 };
 fn units(v: i64, scale: f64, dpi: i32) i32 {
@@ -79,7 +126,7 @@ fn rule(r: *Raster, scale: f64, p: Position, w: i64, h: i64) void {
         @memset(row[@intCast(rect.min.x)..@intCast(rect.max.x)], 0);
     }
 }
-pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer) !void {
+pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !void {
     var src = Io.Reader.fixed(data);
     if (try src.takeByte() != 247 or try src.takeByte() != 2) return error.InvalidDvi;
     const num = try field(&src, 4, true);
@@ -111,7 +158,7 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer) !void {
             243...246 => {
                 const id = try field(&src, op - 242, false);
                 if (fonts.count() >= 4096) return error.TooManyFonts;
-                try fonts.put(a, id, try Font.read(&src));
+                try fonts.put(a, id, try Font.read(&src, a, search));
                 continue;
             },
             248 => if (page != null) return error.UnclosedPage else return,
@@ -173,7 +220,7 @@ test "DVI signed movement, stack, rules, text, skipped special and page reset" {
     const doc = pre ++ font ++ bop ++ "\x8d\x8f\xfe\x9d\x0a" ++ rectangle ++ "\x8e\xef\x03abc" ++ rectangle ++ "\x8c" ++ bop ++ "\xabA\x8c\xf8";
     var bytes = Io.Writer.Allocating.init(t.allocator);
     defer bytes.deinit();
-    try render(t.allocator, doc, 100, &bytes.writer);
+    try render(t.allocator, doc, 100, &bytes.writer, null);
     var reader = Io.Reader.fixed(bytes.written());
     var a = try mem.readmemimage(t.allocator, &reader);
     defer a.deinit();
@@ -183,5 +230,22 @@ test "DVI signed movement, stack, rules, text, skipped special and page reset" {
     var b = try mem.readmemimage(t.allocator, &reader);
     defer b.deinit();
     try t.expect(std.mem.min(u8, b.data) < 128);
-    try t.expectError(error.StackUnderflow, render(t.allocator, pre ++ bop ++ "\x8e", 100, &bytes.writer));
+    try t.expectError(error.StackUnderflow, render(t.allocator, pre ++ bop ++ "\x8e", 100, &bytes.writer, null));
+}
+
+test "TFM widths use big endian character indices and signed em fractions" {
+    const t = std.testing;
+    var metrics = [_]u8{ 0, 13, 0, 2, 0, 65, 0, 66, 0, 3 } ++ @as([22]u8, @splat(0)) ++ [_]u8{ 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 255, 252, 0, 0 };
+    var f = Font{ .size = 655360 };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cmr10.tfm", .data = &metrics });
+    const dir = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(dir);
+    const search = Search{ .io = t.io, .dirs = dir };
+    try search.lookup(t.allocator, "cmr10", &f);
+    try t.expectEqual(327680, f.metrics.widths['A']);
+    try t.expectEqual(-163840, f.metrics.widths['B']);
+    metrics[32] = 3;
+    try t.expectError(error.InvalidMetricFile, f.widths(&metrics));
 }
