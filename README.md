@@ -254,7 +254,7 @@ are separate processes and require an installation of their own.
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme [-a] [-f font] [-F alternate] [files ...]` | Edit files in stacked windows and resizable columns. Use -a for automatic indentation. New lines follow the first LF or CRLF in the file.and serve window files over 9P when a namespace is available. Drag a tag square to resize a column or file pane, or move a file across columns. Middle-click Newcol to split, Put or Get to save or reload, or Font to switch typefaces. Ctrl-N creates a buffer, Ctrl-W cycles buffers, Ctrl-O opens and Ctrl-S saves. For a new buffer enter a path and press Enter, or Escape to cancel. Right-click a directory entry to open it, or a word in text to look it up. Use Ctrl-A/C/X/V to select all, copy, cut or paste and Ctrl-Z/Y to undo or redo. |
+| `acme [-a] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |
@@ -315,6 +315,26 @@ are separate processes and require an installation of their own.
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
+
+### Acme
+
+On Windows, opening `acme.exe` starts the graphical editor even without a 9P
+namespace. Pass files or directories on the command line. Use `-a` for
+automatic indentation. New lines follow the first LF or CRLF in each file.
+
+- **Layout.** Middle-click `Newcol` to split the editor or `New` to stack
+  another file in a column. Drag the square on a column or file tag to
+  resize it. Drag a file square across columns to move the file.
+- **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle
+  buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
+  press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
+  or reload. Right-click a directory entry to open it.
+- **Text.** Double-click a word, a line boundary or inside paired brackets
+  to select text. Right-click a word to look it up. Hold the left button
+  and click the middle or right button to cut or paste. Ctrl-A/C/X/V
+  select all, copy, cut and paste. Ctrl-Z/Y undo and redo.
+- **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
+  `Font` to switch the current file between them.
 
 ### Windows rio
 
