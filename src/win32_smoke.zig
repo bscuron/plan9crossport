@@ -328,9 +328,14 @@ test "installed sam resizes and saves addressed edits without an explicit displa
     // Undo a replacement and append a non-BMP character after End.
     for ([_]u16{ ',', 'c', '/', 0x03bb, '/', 13, 'w', 13, 27, 1, 'x', 26 }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
     try t.expect(PostMessageW(hwnd, 0x100, 0x23, 0) != 0);
-    for ([_]u16{ 0xd83d, 0xde80, 19, 27, 'q', 13 }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
+    for ([_]u16{ 0xd83d, 0xde80, 19, '!' }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
+    // Drag from new to write on the right-button file menu.
+    try t.expect(PostMessageW(hwnd, 0x204, 2, (160 << 16) | 150) != 0);
+    try t.expect(PostMessageW(hwnd, 0x200, 2, (196 << 16) | 150) != 0);
+    try t.expect(PostMessageW(hwnd, 0x205, 0, (196 << 16) | 150) != 0);
+    for ([_]u16{ 27, 'q', 13 }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
     if (WaitForSingleObject(editor.id.?, 15000) != 0) return error.SamWriteQuitTimeout;
     try t.expect((try editor.wait(io)).success());
     var buf: [128]u8 = undefined;
-    try t.expectEqualStrings("λ🚀", try tmp.dir.readFile(io, file, &buf));
+    try t.expectEqualStrings("λ🚀!", try tmp.dir.readFile(io, file, &buf));
 }
