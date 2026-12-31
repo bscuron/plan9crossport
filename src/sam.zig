@@ -305,24 +305,23 @@ const Editor = struct {
     fn searchAddress(e: *Editor, p: *Parser, dot: Range, negative: bool) !Range {
         const delim = p.take();
         const reverse = negative != (delim == '?');
-        var r = try e.regex(p, delim);
+        var r = re.EditorMatcher{ .re = try e.regex(p, delim) };
         defer r.deinit();
         const bounds = e.limit orelse span(0, e.text.len);
         const region = if (reverse) span(bounds.start, @min(dot.start, bounds.end)) else span(@max(bounds.start, dot.end), bounds.end);
-        if (try r.findWithin(e.text, region, reverse)) |m| {
-            const match = m.groups[0].?;
+        if (try r.findAddress(e.text, region, reverse, e.acme_address)) |match| {
             const at = if (reverse) dot.start else dot.end;
             // sam steps past an empty match at the current address.
             // Advance a whole rune before trying the remaining interval.
             if (e.acme_address or match.start != at or match.end != at) return match;
             if (reverse and at != 0) {
-                if (try r.findWithin(e.text, span(0, back(e.text, at)), true)) |prev| return prev.groups[0].?;
+                if (try r.findAddress(e.text, span(0, back(e.text, at)), true, false)) |prev| return prev;
             } else if (!reverse and at < e.text.len) {
-                if (try r.findWithin(e.text, span(next(e.text, at), e.text.len), false)) |after| return after.groups[0].?;
+                if (try r.findAddress(e.text, span(next(e.text, at), e.text.len), false, false)) |after| return after;
             }
         }
         if (e.limit == null) {
-            if (try r.findWithin(e.text, bounds, reverse)) |m| return m.groups[0].?;
+            if (try r.findAddress(e.text, bounds, reverse, e.acme_address)) |m| return m;
         }
         return error.Search;
     }
