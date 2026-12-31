@@ -102,12 +102,62 @@ const Pixels = struct {
         return .{ p.table[off], p.table[off + 1], p.table[off + 2] };
     }
 };
+pub const Animation = struct {
+    out: *std.Io.Writer,
+    delays: std.ArrayList(i32) = .empty,
+    loops: u16 = 1,
+    fn frame(anim: *Animation, a: Alloc, canvas: mem.Image, image: mem.Image, desc: Str, disposal: u3, delay: i32, background: u32) !void {
+        const origin = d.Pt(std.mem.readInt(u16, desc[0..2], .little), std.mem.readInt(u16, desc[2..4], .little));
+        const area = d.rectaddpt(image.r, origin);
+        var snapshot: ?mem.Image = null;
+        defer if (snapshot) |*saved| saved.deinit();
+        if (disposal == 3) {
+            snapshot = try mem.Image.init(a, canvas.r, canvas.chan);
+            @memcpy(snapshot.?.data, canvas.data);
+        }
+        try mem.memimagedraw(canvas, area, image, d.ZP, null, d.ZP, .SoverD);
+        try mem.writememimage(canvas, anim.out);
+        try anim.delays.append(a, delay);
+        switch (disposal) {
+            2 => {
+                var clear = area;
+                if (!d.rectclip(&clear, canvas.r)) return;
+                var y = clear.min.y;
+                while (y < clear.max.y) : (y += 1) {
+                    var x = clear.min.x;
+                    while (x < clear.max.x) : (x += 1) canvas.put(d.Pt(x, y), background);
+                }
+            },
+            3 => @memcpy(canvas.data, snapshot.?.data),
+            else => {},
+        }
+    }
+};
+pub fn animate(a: Alloc, bytes: Str, opt: ppm.Options, anim: *Animation) !void {
+    _ = try parse(a, bytes, opt, "", anim);
+}
 pub fn read(a: Alloc, bytes: Str, opt: ppm.Options, name: Str) !mem.Image {
+    return (try parse(a, bytes, opt, name, null)) orelse error.NoImage;
+}
+fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: Str, animation: ?*Animation) !?mem.Image {
     var c = Cursor{ .bytes = bytes };
     const hdr = try c.take(13);
     if (!std.mem.eql(u8, hdr[0..6], "GIF87a") and !std.mem.eql(u8, hdr[0..6], "GIF89a")) return error.BadSignature;
     const global = try c.table(hdr[10]);
     var transparent: ?u8 = null;
+    var delay: i32 = 50;
+    var disposal: u3 = 0;
+    const bg = @as(usize, hdr[11]) * 3;
+    const background: u32 = if (bg + 3 <= global.len) std.mem.readInt(u24, global[bg..][0..3], .big) else 0xffffff;
+    var screen: ?mem.Image = null;
+    defer if (screen) |*im| im.deinit();
+    if (animation != null) {
+        const width = std.mem.readInt(u16, hdr[6..8], .little);
+        const height = std.mem.readInt(u16, hdr[8..10], .little);
+        if (@as(usize, width) * height > 64 * 1024 * 1024) return error.ImageTooLarge;
+        screen = try mem.Image.init(a, d.Rect(0, 0, width, height), d.XRGB32);
+        screen.?.fill((background << 8) | 255);
+    }
     var count: usize = 0;
     var result: ?mem.Image = null;
     errdefer if (result) |*im| im.deinit();
@@ -119,7 +169,17 @@ pub fn read(a: Alloc, bytes: Str, opt: ppm.Options, name: Str) !mem.Image {
                 if (id == 0xf9) {
                     const ctl = try c.take(try c.byte());
                     if (ctl.len != 4) return error.BadControl;
+                    delay = @max(50, @as(i32, std.mem.readInt(u16, ctl[1..3], .little)) * 10);
+                    disposal = @truncate(ctl[0] >> 2);
                     transparent = if (ctl[0] & 1 != 0) ctl[3] else null;
+                }
+                if (id == 0xff and animation != null) {
+                    const app = try c.take(try c.byte());
+                    if (std.mem.eql(u8, app, "NETSCAPE2.0") or std.mem.eql(u8, app, "ANIMEXTS1.0")) {
+                        const loop = try c.take(try c.byte());
+                        if (loop.len != 3 or loop[0] != 1) return error.BadControl;
+                        animation.?.loops = std.mem.readInt(u16, loop[1..3], .little);
+                    }
                 }
                 try c.blocks(a, null);
             },
@@ -132,7 +192,7 @@ pub fn read(a: Alloc, bytes: Str, opt: ppm.Options, name: Str) !mem.Image {
                 const table = if (local.len != 0) local else global;
                 const min = try c.byte();
                 count += 1;
-                if (count > 1) {
+                if (count > 1 and animation == null) {
                     try c.blocks(a, null);
                     continue;
                 }
@@ -164,10 +224,20 @@ pub fn read(a: Alloc, bytes: Str, opt: ppm.Options, name: Str) !mem.Image {
                     }
                     result = alpha;
                 } else result = im;
+                if (animation) |anim| {
+                    try anim.frame(a, screen.?, result.?, desc, disposal, delay, background);
+                    result.?.deinit();
+                    result = null;
+                    delay = 50;
+                    disposal = 0;
+                    transparent = null;
+                }
             },
             else => return error.BadBlock,
         }
     }
+    if (count == 0) return error.NoImage;
+    if (animation != null) return null;
     if (count > 1) std.debug.print("gif: warning: only writing first image in {d}-image GIF {s}\n", .{ count, name });
     return result orelse error.NoImage;
 }
@@ -175,4 +245,27 @@ test "GIF clear and repeated pattern codes" {
     var out: [3]u8 = undefined;
     try decode(&.{ 0x84, 0x0b }, 2, &out);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, &out);
+}
+test "GIF transparent partial frames restore the prior canvas and reset control flags" {
+    const a = std.testing.allocator;
+    const hdr = "GIF89a\x02\x00\x01\x00\x80\x00\x00\xff\xff\xff\xff\x00\x00";
+    const loop = "\x21\xff\x0bNETSCAPE2.0\x03\x01\x03\x00\x00";
+    const red = "\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+    const left = "\x2c\x00\x00\x00\x00" ++ red;
+    const right = "\x2c\x01\x00\x00\x00" ++ red;
+    const data = hdr ++ loop ++ "\x21\xf9\x04\x0c\x07\x00\x00\x00" ++ left ++ right ++ "\x21\xf9\x04\x01\x00\x00\x01\x00" ++ left ++ "\x3b";
+    var out = std.Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var anim = Animation{ .out = &out.writer };
+    defer anim.delays.deinit(a);
+    try animate(a, data, .{ .chan = d.RGB24 }, &anim);
+    try std.testing.expectEqual(3, anim.loops);
+    try std.testing.expectEqualSlices(i32, &.{ 70, 50, 50 }, anim.delays.items);
+    var r = std.Io.Reader.fixed(out.written());
+    for (0..3) |i| {
+        var im = try mem.readmemimage(a, &r);
+        defer im.deinit();
+        try std.testing.expectEqual(@as(u32, if (i == 0) 0xff0000 else 0xffffff), im.pixel(d.ZP));
+        try std.testing.expectEqual(@as(u32, if (i != 0) 0xff0000 else 0xffffff), im.pixel(d.Pt(1, 0)));
+    }
 }

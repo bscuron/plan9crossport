@@ -268,6 +268,7 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
     var compressed = false;
     var direct = false;
     var fields = false;
+    var movie = false;
     var decode_only = false;
     var quiet = false;
     const viewer = @import("imageview.zig");
@@ -308,9 +309,10 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
             'r', 'y' => {
                 if (format == .jpg) direct = c == 'r' else if (format != .png or c != 'r') return ppmUsage(format);
             },
-            'f', 'J' => {
+            'f', 'F', 'J' => {
                 if (format != .jpg) return ppmUsage(format);
-                if (c == 'f') fields = true else decode_only = true;
+                if (c == 'J') decode_only = true else fields = true;
+                if (c == 'F') movie = true;
             },
             else => return ppmUsage(format),
         };
@@ -319,6 +321,8 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
     if (display and !selected) opt.chan = d.RGB24;
     var pages = Io.Writer.Allocating.init(a);
     defer pages.deinit();
+    var delays: std.ArrayList(i32) = .empty;
+    defer delays.deinit(a);
     for (0..@max(1, args.len)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
         defer if (args.len != 0) file.close(io);
@@ -326,30 +330,42 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
         var reader = file.readerStreaming(io, &buf);
         const data = try reader.interface.allocRemaining(a, .unlimited);
         defer a.free(data);
-        var im = switch (format) {
-            .ppm => try read(a, data, opt),
-            .png => try @import("png.zig").read(a, data, opt),
-            .jpg => try @import("jpeg.zig").read(a, data, opt, .{ .direct = direct, .fields = fields, .legacy = true }),
-            .yuv => try @import("yuv.zig").read(a, data, opt),
-            .bmp => try @import("bmp.zig").read(a, data, opt),
-            .gif => try @import("gif.zig").read(a, data, opt, if (args.len == 0) "<stdin>" else args[i]),
-        };
-        defer im.deinit();
-        if (decode_only) continue;
-        if (display) {
-            try mem.writememimage(im, &pages.writer);
+        if (format == .gif and display) {
+            const gif = @import("gif.zig");
+            var frames = Io.Writer.Allocating.init(a);
+            defer frames.deinit();
+            var anim = gif.Animation{ .out = &frames.writer };
+            defer anim.delays.deinit(a);
+            try gif.animate(a, data, opt, &anim);
+            if (try viewer.play(io, a, env, "gif", frames.written(), size, anim.delays.items, anim.loops)) return 0;
             continue;
         }
-        if (raw) {
-            var desc: [8]u8 = undefined;
-            try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif or format == .jpg) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
-            try out.writeAll(im.data);
-        } else if (compressed) try mem.writememimage(im, out);
+        var remaining: Str = data;
+        while (true) {
+            var im = switch (format) {
+                .ppm => try read(a, data, opt),
+                .png => try @import("png.zig").read(a, data, opt),
+                .jpg => try @import("jpeg.zig").next(a, &remaining, opt, .{ .direct = direct, .fields = fields, .legacy = true }),
+                .yuv => try @import("yuv.zig").read(a, data, opt),
+                .bmp => try @import("bmp.zig").read(a, data, opt),
+                .gif => try @import("gif.zig").read(a, data, opt, if (args.len == 0) "<stdin>" else args[i]),
+            };
+            defer im.deinit();
+            if (display) {
+                try mem.writememimage(im, &pages.writer);
+                if (movie) try delays.append(a, 40);
+            } else if (raw and !decode_only) {
+                var desc: [8]u8 = undefined;
+                try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif or format == .jpg) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
+                try out.writeAll(im.data);
+            } else if (compressed and !decode_only) try mem.writememimage(im, out);
+            if (!movie or remaining.len == 0) break;
+        }
         if (raw or compressed) {
             if (args.len > 1) std.debug.print("{s}: exiting after one file\n", .{@tagName(format)});
             break;
         }
     }
-    if (display) _ = try viewer.display(io, a, env, @tagName(format), pages.written(), size);
+    if (display) _ = try viewer.play(io, a, env, @tagName(format), pages.written(), size, delays.items, 1);
     return 0;
 }

@@ -49,7 +49,7 @@ int main(int argc, char **argv){
                 XImage *im=XGetImage(d,w,a.width/2,a.height/2,1,1,AllPlanes,ZPixmap);
                 unsigned long pixel=XGetPixel(im,0,0);
                 XDestroyImage(im);
-                if(pixel==0x68372b){
+                if(pixel==(!strcmp(s,"gif") ? 0xff0000 : 0x68372b)){
                     key(d,w,'n');
                     key(d,w,'p');
                     key(d,w,'q');
@@ -100,8 +100,16 @@ with tempfile.TemporaryDirectory() as tmp:
     ppm=tmp+'/test.ppm'
     with open(ppm,'wb') as f:
         f.write(b'P3\n1 1\n255\n104 55 43\n')
+    gif=tmp+'/test.gif'
+    with open(gif,'wb') as f:
+        f.write(b'GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\xff\x00\x00')
+        for pixel in [0x44,0x4c]:
+            f.write(b'\x21\xf9\x04\x00\x0a\x00\x00\x00')
+            f.write(b'\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02')
+            f.write(bytes([pixel,1,0]))
+        f.write(b'\x3b')
     import os
-    for args in [["page",path,path],["ppm","-W","200x100",ppm,ppm]]:
+    for args in [["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
         p=subprocess.Popen([sys.argv[1]]+args,env=dict(os.environ,PLAN9_DISPLAY="x11"))
         try:
             subprocess.run([sys.argv[2],args[0]],check=True,timeout=5)
