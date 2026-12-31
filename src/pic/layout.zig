@@ -174,7 +174,7 @@ pub const Layout = struct {
     fn named(self: *Layout, w: Str) bool {
         return eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.places.contains(w);
     }
-    fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
+    pub fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
         if (self.depth >= 100) return error.TooDeep;
         self.depth += 1;
         defer self.depth -= 1;

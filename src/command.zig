@@ -32,6 +32,7 @@ pub const Command = enum {
     calendar,
     units,
     plot,
+    grap,
     graph,
     hoc,
     bc,
