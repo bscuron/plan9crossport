@@ -705,7 +705,10 @@ and default to TCP port 17034. A Unix socket can be specified as
 padding in the fixed-width name and type fields.
 `plan9.venti.writeFile` streams blocks from a reader. `plan9.venti.File`
 supports random access and sequential copies, caching a single block per
-level of the pointer tree. `plan9.diskfs.VentiDisk.open` exposes a
+level of the pointer tree. Its `writeAt` and `resize` methods return a new
+entry, preserving the original snapshot and sharing unchanged subtrees.
+Gaps read as zeros. Sync the client before publishing the new entry.
+`plan9.diskfs.VentiDisk.open` exposes a
 single-file Venti disk as a read-only disk view, including partitions and
 block caching. Keep the client open for the lifetime of the disk.
 

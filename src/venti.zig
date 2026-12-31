@@ -378,7 +378,7 @@ test "version 04 write and sync requests" {
 
 const Alloc = mem.Allocator;
 
-/// A read-only stream described by one VtEntry. Cache the last block at
+/// A snapshot described by one VtEntry. Cache the last block at
 /// each depth so adjacent reads reuse the path through the pointer tree.
 pub const File = struct {
     client: *Client,
@@ -459,6 +459,104 @@ pub const File = struct {
             try out.writeAll(data[0..n]);
             pos += n;
         }
+    }
+
+    /// Return a new entry, preserving this snapshot. Gaps are zero-filled.
+    /// Call Client.sync before publishing the result on a queued server.
+    pub fn writeAt(f: *File, a: Alloc, offset: u64, data: Str) !Entry {
+        if (data.len == 0) return f.entry;
+        const end = std.math.cast(u48, offset +| data.len) orelse return error.FileTooBig;
+        return Edit.apply(a, f, @max(end, f.entry.size), offset, data);
+    }
+
+    /// Return a new truncated or zero-extended entry, retaining earlier blocks.
+    pub fn resize(f: *File, a: Alloc, size: u64) !Entry {
+        if (size == f.entry.size) return f.entry;
+        return Edit.apply(a, f, std.math.cast(u48, size) orelse return error.FileTooBig, 0, "");
+    }
+};
+
+// Copy only paths touched by a write or by a partial EOF block. A missing
+// subtree represents a hole, so growing across many levels costs one
+// buffer per level, even for a sparse file.
+const Edit = struct {
+    source: *File,
+    size: u48,
+    offset: u64,
+    bytes: Str,
+    span: [8]u64 = undefined,
+    scratch: []u8 = undefined,
+
+    fn apply(a: Alloc, f: *File, size: u48, offset: u64, bytes: Str) !Entry {
+        var x = Edit{ .source = f, .size = size, .offset = offset, .bytes = bytes };
+        var result = f.entry;
+        result.kind &= dir_type;
+        result.size = size;
+        if (size == 0) {
+            result.link = empty;
+            return result;
+        }
+        var depth: u8 = 0;
+        x.span[0] = result.dsize;
+        while (x.span[depth] < size) {
+            if (depth == 7) return error.FileTooBig;
+            x.span[depth + 1] = x.span[depth] *| (result.psize / 20);
+            depth += 1;
+        }
+        result.kind |= depth;
+        // When shrinking, bypass levels no longer needed in the new tree.
+        var old_depth = f.entry.kind & 7;
+        while (old_depth > depth) : (old_depth -= 1) {
+            result.link = (try f.load(old_depth, result.link))[0..20].*;
+        }
+        const need = @as(u64, depth) * result.psize + result.dsize;
+        x.scratch = try a.alloc(u8, std.math.cast(usize, need) orelse return error.FileTooBig);
+        defer a.free(x.scratch);
+        result.link = try x.update(depth, 0, result.link);
+        return result;
+    }
+
+    fn update(x: *Edit, depth: u8, pos: u64, prior: Score) anyerror!Score {
+        const f = x.source;
+        const e = f.entry;
+        const end = pos +| x.span[depth];
+        const lo = @max(pos, x.offset);
+        const hi = @min(end, x.offset + x.bytes.len);
+        if (lo >= hi) {
+            if (pos >= e.size or mem.eql(u8, &prior, &empty)) return empty;
+            if (depth <= (e.kind & 7) and (e.size == x.size or end <= @min(e.size, x.size))) return prior;
+        }
+        const kind = (e.kind & dir_type) | depth;
+        if (depth == 0) {
+            const block = x.scratch[0..e.dsize];
+            const old: usize = @intCast(@min(e.dsize, e.size -| pos));
+            if (old != 0 and !(lo == pos and hi >= pos + old)) {
+                @memcpy(block[0..old], (try f.load(0, prior))[0..old]);
+            }
+            @memset(block[old..], 0);
+            if (lo < hi) {
+                const dst: usize = @intCast(lo - pos);
+                const src: usize = @intCast(lo - x.offset);
+                const n: usize = @intCast(hi - lo);
+                @memcpy(block[dst..][0..n], x.bytes[src..][0..n]);
+            }
+            const n: usize = @intCast(@min(x.size - pos, block.len));
+            return f.client.write(kind, truncate(kind, block[0..n]));
+        }
+        const start = @as(usize, depth - 1) * e.psize + e.dsize;
+        const ptrs = x.scratch[start..][0..e.psize];
+        if (pos >= e.size or depth > (e.kind & 7)) {
+            extend(kind, ptrs, 0);
+            if (pos == 0 and e.size != 0) @memcpy(ptrs[0..20], &prior);
+        } else @memcpy(ptrs, try f.load(depth, prior));
+        var child = pos;
+        var i: usize = 0;
+        while (child < x.size and i + 20 <= ptrs.len) : (i += 20) {
+            const slot = ptrs[i..][0..20];
+            slot.* = try x.update(depth - 1, child, slot.*);
+            child +|= x.span[depth - 1];
+        }
+        return f.client.write(kind, truncate(kind, ptrs[0..i]));
     }
 };
 
@@ -573,4 +671,25 @@ test "writing an all-zero file past the first pointer block stores no payload" {
     try t.expectEqual(2, e.kind);
     try t.expectEqual(bytes.len, e.size);
     try t.expectEqual(empty, e.link);
+}
+
+test "libventi sparse resize and writes cross pointer levels without payloads" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("");
+    var out = Io.Writer.fixed(&.{});
+    var client = Client{ .in = &in, .out = &out };
+    var f = try File.open(t.allocator, &client, .{ .dsize = 256, .psize = 256, .kind = dir_type, .gen = 7 }, 256);
+    defer f.close(t.allocator);
+    const bytes: [3]u8 = @splat(0);
+    const expanded = try f.writeAt(t.allocator, 256 * 12 * 12, &bytes);
+    try t.expectEqual(dir_type + 3, expanded.kind);
+    try t.expectEqual(7, expanded.gen);
+    try t.expectEqual(empty, expanded.link);
+    try t.expectEqual(0, f.entry.size);
+    var g = try File.open(t.allocator, &client, expanded, 256);
+    defer g.close(t.allocator);
+    try t.expectEqual(dir_type, (try g.resize(t.allocator, 1)).kind);
+    try t.expectEqual(f.entry, try g.resize(t.allocator, 0));
+    try t.expectError(error.FileTooBig, f.resize(t.allocator, std.math.maxInt(u48)));
+    try t.expectError(error.FileTooBig, f.writeAt(t.allocator, std.math.maxInt(u48), &bytes));
 }

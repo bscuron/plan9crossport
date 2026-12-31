@@ -580,3 +580,81 @@ test "queued Venti reports failed write on sync and rejects later writes" {
     try t.expectError(error.WriteFailed, q.sync());
     try t.expectError(error.WriteFailed, q.write(0, "next"));
 }
+
+test "libventi random edits and truncation preserve old snapshots through a local store" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(io, "arena", .{ .read = true });
+        defer file.close(io);
+        try file.setLength(io, 2 * 1024 * 1024);
+        _ = try (va.Layout{ .block = 512 }).format(io, a, file, "edits");
+    }
+    var s = Store{ .io = io, .a = a, .readonly = false };
+    defer s.deinit();
+    try s.load(tmp.dir, "arena");
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "venti" });
+    defer a.free(path);
+    const addr = try std.mem.concat(a, u8, &.{ "unix!", path });
+    defer a.free(addr);
+    const Listener = @import("post9p.zig").Listener;
+    var listener = try Listener.init(io, a, addr);
+    defer listener.deinit(io);
+    var task = try io.concurrent(struct {
+        fn run(l: *Listener, store: *Store) !void {
+            try l.run(t.io, store, Store.session);
+        }
+    }.run, .{ &listener, &s });
+    defer task.cancel(io) catch {};
+    var session: vt.Session = undefined;
+    try session.connect(io, addr);
+    defer session.close(io);
+    const client = &session.client;
+    var f = try vt.File.open(a, client, .{ .dsize = 256, .psize = 256, .kind = 0 }, 256);
+    defer f.close(a);
+    var original = try vt.File.open(a, client, try f.writeAt(a, 251, "start-block"), 256);
+    defer original.close(a);
+    var large = try vt.File.open(a, client, try original.writeAt(a, 12 * 256 - 3, "across"), 256);
+    defer large.close(a);
+    var edited = try vt.File.open(a, client, try large.writeAt(a, 255, "XX"), 256);
+    defer edited.close(a);
+    var short = try vt.File.open(a, client, try edited.resize(a, 258), 256);
+    defer short.close(a);
+    var expanded = try vt.File.open(a, client, try short.resize(a, 3200), 256);
+    defer expanded.close(a);
+    try client.sync();
+    var buf: [3200]u8 = undefined;
+    try t.expectEqual(11, try original.readAt(251, &buf));
+    try t.expectEqualStrings("start-block", buf[0..11]);
+    try t.expectEqual(3075, try edited.readAt(0, &buf));
+    try t.expectEqualStrings("starXXblock", buf[251..262]);
+    try t.expectEqualStrings("across", buf[3069..3075]);
+    try t.expectEqual(try large.blockScore(12), try edited.blockScore(12));
+    try t.expectEqual(3200, try expanded.readAt(0, &buf));
+    try t.expectEqualStrings("starXXb", buf[251..258]);
+    try t.expect(std.mem.allEqual(u8, buf[258..], 0));
+    // Compare a sequence of edits against freshly streamed snapshots.
+    var expected: [4800]u8 = @splat(0);
+    var entry = f.entry;
+    for (0..16) |i| {
+        var input = try vt.File.open(a, client, entry, 256);
+        defer input.close(a);
+        const off = (i * 1547 + 230) % 4150;
+        if (i % 4 == 3) {
+            entry = try input.resize(a, off);
+            @memset(expected[off..], 0);
+        } else {
+            const patch: [557]u8 = @splat(@intCast(i + 1));
+            @memcpy(expected[off..][0..patch.len], &patch);
+            entry = try input.writeAt(a, off, &patch);
+        }
+        var stream = Io.Reader.fixed(expected[0..@intCast(entry.size)]);
+        const copy = try vt.writeFile(a, client, &stream, vt.data_type, 256, 256);
+        try t.expectEqual(copy.kind, entry.kind);
+        try t.expectEqual(copy.link, entry.link);
+    }
+}
