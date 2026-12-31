@@ -10593,6 +10593,12 @@ test "Acme groups stage substitutions, deletions and insertions around external 
     try t.expectEqualStrings("one\nthree\n", w.doc.body.items);
     try w.history(&h, false);
     try t.expectEqualStrings(body, w.doc.body.items);
+    // The substitution runs first during reverse playback. Its extra
+    // UTF-8 bytes must not move the read into the middle of a rune.
+    try v.editCommand(w, ",{\n2r original\n1s/o/🚀/\n}");
+    try t.expectEqualStrings("🚀ne\none\nthree\n", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings(body, w.doc.body.items);
     if (@import("builtin").os.tag == .windows) return;
     try v.editCommand(w, ",{\n1i/λ/\n2|tr a-z A-Z\n3d\n}");
     try h.commands.await(t.io);
