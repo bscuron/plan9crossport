@@ -754,3 +754,8 @@ compare gif -9
 compare gif -k9
 compare togif -c comment -t 0 -d 100 "$tmp/lines"
 compare togif -l 2 "$tmp/lines" -d 100 "$tmp/lines"
+printf 'Hello world.\nMore text!\n.br\nTest\n' > "$tmp/input"
+compare htmlroff
+printf '.ce\nTitle\nHello \\fIitalics\\fP <&> café\n.sp\n.nf\nA  B\n' > "$tmp/input"
+compare htmlroff
+compare htmlroff -u

@@ -182,7 +182,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/hist.c` | 1 | Pending |
 | `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
 | `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
-| `src/cmd/htmlroff` | 28 | Pending |
+| `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |
 | `src/cmd/idiff.c` | 1 | Pending |
 | `src/cmd/import.c` | 1 | Pending |
 | `src/cmd/index` | 20 | Partial (make.index in memory. Standalone stages and intermediate files pending) |
