@@ -10,6 +10,7 @@ const get = pdf.get;
 const eq = pdf.eq;
 const num = pdf.num;
 const dpost = @import("../postscript/dpost.zig");
+const Span = @import("../scanclip.zig").Span;
 const Raster = @import("../raster.zig").Raster;
 const mem = @import("../memdraw.zig");
 const draw = @import("../draw.zig");
@@ -80,7 +81,7 @@ const State = struct {
     leading: f64 = 0,
     stretch: f64 = 1,
     rise: f64 = 0,
-    mode: f64 = 0,
+    mode: u3 = 0,
     fill: u32 = 0,
     stroke: u32 = 0,
     clip: @import("../scanclip.zig").Mask = null,
@@ -97,6 +98,7 @@ const Page = struct {
     path: @import("paths.zig").Path = .{},
     stack: std.ArrayList(State) = .empty,
     fonts: std.StringHashMapUnmanaged(*Font) = .empty,
+    text_clip: ?std.ArrayList(Span) = null,
     tm: Matrix = .{},
     line: Matrix = .{},
     fn select(p: *Page, key: Str, size: f64) !void {
@@ -113,16 +115,52 @@ const Page = struct {
         p.line.translate(x, y);
         p.tm = p.line;
     }
+    pub fn cover(p: *Page, x: i32, y: i32, density: u32) !void {
+        if (p.state.mode != 7) try p.raster.cover(x, y, density);
+        if (p.state.mode < 4) return;
+        const spans = &p.text_clip.?;
+        if (spans.items.len != 0) {
+            const last = &spans.items[spans.items.len - 1];
+            if (last.y == y and last.right == x) {
+                last.right += 1;
+                return;
+            }
+        }
+        if (p.clip_budget.* == 0) return error.ClipTooComplex;
+        p.clip_budget.* -= 1;
+        try spans.append(p.a, .{ .y = y, .left = x, .right = x + 1 });
+    }
+    fn spanOrder(_: void, a: Span, b: Span) bool {
+        return a.y < b.y or (a.y == b.y and a.left < b.left);
+    }
+    fn endText(p: *Page) void {
+        const runs = (p.text_clip orelse return).items;
+        p.text_clip = null;
+        // Each glyph is already intersected with the parent clip. ET makes
+        // the union of the glyph shapes the new clipping path, even if empty.
+        std.mem.sort(Span, runs, {}, spanOrder);
+        var n: usize = 0;
+        for (runs) |span| {
+            if (n > 0 and runs[n - 1].y == span.y and span.left <= runs[n - 1].right) {
+                runs[n - 1].right = @max(runs[n - 1].right, span.right);
+            } else {
+                runs[n] = span;
+                n += 1;
+            }
+        }
+        p.state.clip = runs[0..n];
+    }
     fn showByte(p: *Page, c: u8) !void {
         const s = p.state;
         const m = s.ctm.concat(p.tm);
         const pt = m.point(0, s.rise);
         const size = @abs(s.size) * @sqrt(m.c * m.c + m.d * m.d);
-        if (s.mode != 3 and s.mode != 7 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
+        if (s.mode >= 4 and p.text_clip == null) p.text_clip = .empty;
+        if (s.mode != 3 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
             const code = if (c == 173) "-" else if (c >= 128) "?" else &[_]u8{c};
             p.raster.clip = s.clip;
             p.raster.ink = if (s.mode == 1 or s.mode == 5) s.stroke else s.fill;
-            try p.raster.glyph(code, s.font.face, @intFromFloat(@round(size)), @intFromFloat(@round(pt.x * 10)), @intFromFloat(@round(pt.y * 10)));
+            try p.raster.glyphInto(p, code, s.font.face, @intFromFloat(@round(size)), @intFromFloat(@round(pt.x * 10)), @intFromFloat(@round(pt.y * 10)));
         }
         const step = s.size * s.font.widths[c] + s.spacing + (if (c == ' ') s.word_spacing else 0);
         p.tm.translate(s.stretch * step, 0);
@@ -192,6 +230,9 @@ const Page = struct {
         } else if (eq(key, "BT")) {
             p.tm = .{};
             p.line = .{};
+            p.text_clip = null;
+        } else if (eq(key, "ET")) {
+            p.endText();
         } else if (eq(key, "Tm")) {
             p.tm = try Matrix.parse(args);
             p.line = p.tm;
@@ -226,7 +267,11 @@ const Page = struct {
                 'L' => s.leading = try num(args[0]),
                 'z' => s.stretch = (try num(args[0])) / 100,
                 's' => s.rise = try num(args[0]),
-                'r' => s.mode = try num(args[0]),
+                'r' => {
+                    const mode = try num(args[0]);
+                    if (mode < 0 or mode > 7 or @trunc(mode) != mode) return error.InvalidTextMode;
+                    s.mode = @intFromFloat(mode);
+                },
                 else => {},
             }
         } else try p.path.op(p, key, args);
@@ -399,4 +444,29 @@ test "inline PNG-style Flate, hex RGB, raw EI bytes and following operators" {
     try t.expectEqual(76, im.pixel(draw.Pt(13, 5)));
     try t.expectEqual(0, im.pixel(draw.Pt(23, 5)));
     try t.expectEqual(128, im.pixel(draw.Pt(33, 5)));
+}
+
+test "PDF text clips combine glyphs at ET, intersect the parent clip and restore on Q" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 100 40]>>endobj\n3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "q 0 0 60 40 re W n BT /F 24 Tf 7 Tr 5 10 Td (A) Tj 0 0 Td (A) Tj 30 0 Td (B) Tj 35 0 Td (C) Tj ET " ++
+        "0.5 g 0 0 100 40 re f Q q BT /F 15 Tf 7 Tr ( ) Tj ET 0 0 100 40 re f Q 90 0 10 40 re f\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var reader = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    var ink: [2]usize = .{ 0, 0 };
+    for (im.data, 0..) |value, i| {
+        const x = i % 100;
+        if (x >= 90) {
+            try t.expectEqual(0, value);
+        } else if (value != 255) {
+            try t.expect(x < 60);
+            try t.expectEqual(128, value);
+            ink[x / 30] += 1;
+        }
+    }
+    for (ink) |count| try t.expect(count > 5 and count < 300);
 }
