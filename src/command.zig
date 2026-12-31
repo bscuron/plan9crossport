@@ -19,6 +19,7 @@ pub const Command = enum {
     plumb,
     B,
     E,
+    Getdir,
     plumber,
     acmeevent,
     wintext,

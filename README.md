@@ -154,6 +154,7 @@ are separate processes and require an installation of their own.
 | `9ar`, `9c`, `9l` | Invoke the native archiver, compiler and linker with Plan 9 options |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
 | `B`, `E` | Open paths at an optional line in sam or via plumbing. E waits for the first file to change. |
+| `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |

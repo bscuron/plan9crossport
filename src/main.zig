@@ -66,6 +66,10 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .namespace => return @import("namespace.zig").run(io, alloc, user, env, args, out),
         .plumb => return @import("plumb.zig").run(io, alloc, user, env, args),
         .B, .E => return @import("edit.zig").run(io, alloc, user, env, args, out, cmd == .E),
+        .Getdir => return @import("acme.zig").getdir(io, alloc, user, env) catch {
+            std.debug.print("9p failed\n", .{});
+            return 1;
+        },
         .plumber => return @import("plumber.zig").run(io, alloc, user, env, args),
         .acmeevent => return @import("acme.zig").run(io, out),
         .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),

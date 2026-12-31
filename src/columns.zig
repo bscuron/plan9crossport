@@ -114,3 +114,10 @@ test "column width counts runes, fills down and ignores incomplete lines" {
     try c.flush();
     try std.testing.expectEqualStrings("a 日\nb d\n", out.buffered());
 }
+
+pub fn arrange(a: Alloc, data: Str, out: *Io.Writer) !void {
+    var c = Columns{ .a = a, .out = out };
+    var r = Io.Reader.fixed(data);
+    try c.add(&r);
+    try c.flush();
+}
