@@ -151,6 +151,7 @@ pub const Page = struct {
         var heading = false;
         var indent: usize = 5;
         var width: usize = 5;
+        var tag_width: Str = "3.6m";
         var paragraph_space = true;
         var before: [32]usize = undefined;
         var widths: [32]usize = undefined;
@@ -206,6 +207,7 @@ pub const Page = struct {
                 section = true;
                 indent = 5;
                 width = 5;
+                tag_width = "3.6m";
                 paragraph_space = true;
                 try w.writeAll(".nr PD 1\n");
                 level = 0;
@@ -215,6 +217,7 @@ pub const Page = struct {
                 } else {
                     try w.writeAll(".fi\n.in 3.6m\n");
                     if (!heading) try w.writeAll(".sp 0.4v\n");
+                    try w.writeAll(".ne 1.1v\n");
                     try w.print(".ti {d}n\n.ft 3\n\\&\\X\x07html <H4>\x07", .{if (eq(cmd, "SS")) @as(usize, 3) else 0});
                     for (0..6) |i| {
                         if (i != 0) try w.writeAll(" \\|");
@@ -228,11 +231,13 @@ pub const Page = struct {
             }
             if (starts(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
                 width = 5;
+                tag_width = "3.6m";
                 if (!terminal and indent == 5) try w.writeAll(".in 3.6m\n") else try w.print(".in {d}n\n", .{indent});
                 if (definition_heading != null) {
                     // A custom macro reads the paragraph distance at invocation.
                     try w.writeAll(".sp \\\\n(PD\n");
                 } else if (!heading and paragraph_space) try w.writeAll(if (terminal) ".sp\n" else ".sp 0.4v\n");
+                if (!terminal) try w.writeAll(".ne 1.1v\n");
                 heading = true;
                 continue;
             }
@@ -291,6 +296,13 @@ pub const Page = struct {
                 continue;
             }
             if (eq(cmd, "TF")) {
+                if (!terminal) {
+                    tag_width = try std.fmt.allocPrint(a, "\\w'\\f5{s}\\ \\ \\fP'u", .{arg(&rest)});
+                    if (!heading and paragraph_space) try w.writeAll(".sp 0.4v\n");
+                    try w.print(".in 3.6m+{s}\n", .{tag_width});
+                    paragraph_space = false;
+                    continue;
+                }
                 width = terminalWidth(arg(&rest)) + 2;
                 if (!heading and paragraph_space) try w.writeAll(".sp\n");
                 try w.print(".in {d}n\n", .{indent + width});
@@ -306,7 +318,13 @@ pub const Page = struct {
                 const insert_space = !heading and paragraph_space;
                 var label: Str = "";
                 if (eq(cmd, "IP")) label = arg(&rest);
-                width = if (starts(rest, "\\n(") and rest.len >= 5) registers.get(rest[3..5]) orelse width else tagWidth(if (starts(rest, "\\w")) rest else arg(&rest), width);
+                if (!terminal and rest.len > 0) {
+                    const size = arg(&rest);
+                    if (eq(size, "0")) tag_width = "3.6m" else if (size.len != 0) {
+                        tag_width = if (std.ascii.isDigit(size[size.len - 1])) try std.mem.concat(a, u8, &.{ size, "n" }) else size;
+                    }
+                }
+                if (terminal) width = if (starts(rest, "\\n(") and rest.len >= 5) registers.get(rest[3..5]) orelse width else tagWidth(if (starts(rest, "\\w")) rest else arg(&rest), width);
                 if (eq(cmd, "TP")) {
                     var raw_label = lines.next() orelse break;
                     while (eq(raw_label, ".PD0") or eq(raw_label, ".PD 0")) {
@@ -329,7 +347,19 @@ pub const Page = struct {
                     }
                 }
                 if (insert_space) try w.writeAll(if (terminal) ".sp\n" else ".sp 0.4v\n");
-                if (!terminal and indent == 5 and width == 5) try w.writeAll(".in 7.2m\n") else try w.print(".in {d}n\n", .{indent + width});
+                if (!terminal) {
+                    const base = if (indent == 5) "3.6m" else try std.fmt.allocPrint(a, "{d}n", .{indent});
+                    try w.print(".ne 1.1v\n.in {s}+{s}\n", .{ base, tag_width });
+                    if (label.len > 0 or eq(cmd, "HP")) try w.print(".ti {s}\n", .{base});
+                    if (label.len > 0) {
+                        try w.print(".nr ]w \\w\x06{s}\x06u\n.ie \\n(]wu+3p<{s} \\&{s}\\h\x07|{s}\x07\\c\n", .{ label, tag_width, label, tag_width });
+                        try w.print(".el \\&{s}\n", .{label});
+                        try w.print(".if !\\n(]wu+3p<{s} .br\n", .{tag_width});
+                    }
+                    heading = false;
+                    continue;
+                }
+                try w.print(".in {d}n\n", .{indent + width});
                 if (label.len > 0 or eq(cmd, "HP")) try w.print(".ti {d}n\n", .{indent});
                 if (label.len > 0) {
                     try w.print("\\&{s}", .{label});

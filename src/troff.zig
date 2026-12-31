@@ -399,6 +399,25 @@ const Formatter = struct {
         for (keys, vals) |k, v| if (eq(k, key)) return v;
         return f.regs.get(key) orelse 0;
     }
+    fn measure(f: *Formatter, input: Str) anyerror!i64 {
+        // Process the same glyphs and font escapes without consuming the
+        // current line or emitting the measured text.
+        if (input.len == 0) return 0;
+        var probe = f.*;
+        probe.word = .empty;
+        probe.line = .empty;
+        probe.regs = .empty;
+        probe.position = 0;
+        probe.pending = 0;
+        probe.inner_gap = 0;
+        probe.continued = false;
+        probe.fill = true;
+        probe.center = 0;
+        probe.length = std.math.maxInt(i64) / 2;
+        probe.no_break = true;
+        try probe.text(try std.mem.concat(f.d.a, u8, &.{ input, "\\c" }));
+        return probe.input_x;
+    }
     fn expand(f: *Formatter, input: Str, depth: u8, copy: bool) !Str {
         if (depth > 32) return error.StringRecursion;
         if (std.mem.findScalar(u8, input, '\\') == null) return input;
@@ -416,6 +435,16 @@ const Formatter = struct {
             s = s[2..];
             switch (c) {
                 '"' => break,
+                'w' => {
+                    if (copy or s.len == 0) {
+                        try w.writeAll("\\w");
+                        continue;
+                    }
+                    const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse break;
+                    const content = try f.expand(s[1..][0..stop], depth + 1, false);
+                    try w.print("{d}", .{try f.measure(content)});
+                    s = s[stop + 2 ..];
+                },
                 'n' => {
                     var increment: i64 = 0;
                     if (s.len > 0 and (s[0] == '-' or s[0] == '+')) {
@@ -705,7 +734,7 @@ const Formatter = struct {
         word[0].word = (f.position > 0 or (word[0].control and f.line.items.len != 0)) and f.pending != 0;
         // Preserve word boundaries preceding a device control, even for
         // successive zero-width words separated by narrow spaces.
-        if (f.fill and word[0].control and f.pending > 0) {
+        if (f.fill and word[0].control and word[0].gap > 0 and f.pending > 0) {
             const space = try f.d.width(word[0].style, " ", false);
             if (space > 0) word[0].space_count = @intCast(std.math.clamp(@divTrunc(f.pending, space), 1, 255));
         }
@@ -860,6 +889,13 @@ const Formatter = struct {
                         if (s.len == 0) break;
                         const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse break;
                         if (c == 'h') {
+                            if (stop > 0 and s[1] == '|') {
+                                const target = f.value(s[2 .. stop + 1], 'm');
+                                f.inner_gap += target - f.input_x;
+                                f.input_x = target;
+                                s = s[stop + 2 ..];
+                                continue;
+                            }
                             try f.appendWord();
                             var expr = s[1 .. stop + 1];
                             f.pending += f.readValue(&expr, 'm');
@@ -1173,7 +1209,16 @@ const Formatter = struct {
             if (!f.no_space and amount > 0) try f.output(&.{}, 0, amount);
             return;
         }
-        if (eq(cmd, "bp") or (eq(cmd, "ne") and f.d.y + f.value(arg, 'v') > f.d.page_len)) {
+        if (eq(cmd, "ne")) {
+            const need = if (arg.len == 0) f.spacing else f.value(arg, 'v');
+            if (f.nextTrap()) |t| {
+                const remaining = t.absolute(f.d.page_len) - f.d.y;
+                if (need > remaining) try f.output(&.{}, 0, remaining);
+                return;
+            }
+            if (f.d.y + need <= f.d.page_len) return;
+        }
+        if (eq(cmd, "bp") or eq(cmd, "ne")) {
             try f.d.startPage(f.style);
             try f.pageTraps(true);
             try f.d.pageEnd(false);
