@@ -207,22 +207,7 @@ fn decode(a: Alloc, bytes: Str, opt: ppm.Options, mode: Mode) !mem.Image {
     const rows = try a.alloc(u8, try std.math.mul(usize, stride, height));
     defer a.free(rows);
     if (try flate.inflatezlibblock(a, rows, z.items) != rows.len) return error.Truncated;
-    for (0..height) |y| {
-        const off = y * stride;
-        for (1..stride) |i| {
-            const left = if (i > step) rows[off + i - step] else 0;
-            const up = if (y != 0) rows[off + i - stride] else 0;
-            const corner = if (y != 0 and i > step) rows[off + i - stride - step] else 0;
-            rows[off + i] +%= switch (rows[off]) {
-                0 => @as(u8, 0),
-                1 => left,
-                2 => up,
-                3 => @intCast((@as(u16, left) + up) / 2),
-                4 => paeth(left, up, corner),
-                else => return error.BadFilter,
-            };
-        }
-    }
+    try unfilter(rows, stride, step);
     const pix = Pixels{ .rows = rows, .stride = stride, .channels = channels, .depth = depth, .indexed = header[9] == 3, .palette = palette };
     if (mode != .normal) {
         const im = if (mode == .mask) try mem.Image.init(a, d.Rect(0, 0, @intCast(width), @intCast(height)), d.GREY1) else try ppm.convert(a, width, height, false, opt, pix);
@@ -266,4 +251,23 @@ test "icon mask retains nonzero alpha and indexed PNG transparency" {
     const indexed = Pixels{ .rows = "\x00\x1b", .stride = 2, .channels = 1, .depth = 2, .palette = "", .indexed = true };
     try t.expect(!indexed.visible(1, 0, "\xff\x00"));
     try t.expect(indexed.visible(3, 0, "\xff\x00"));
+}
+
+pub fn unfilter(rows: []u8, stride: usize, step: usize) !void {
+    for (0..rows.len / stride) |y| {
+        const off = y * stride;
+        for (1..stride) |i| {
+            const left = if (i > step) rows[off + i - step] else 0;
+            const up = if (y != 0) rows[off + i - stride] else 0;
+            const corner = if (y != 0 and i > step) rows[off + i - stride - step] else 0;
+            rows[off + i] +%= switch (rows[off]) {
+                0 => @as(u8, 0),
+                1 => left,
+                2 => up,
+                3 => @intCast((@as(u16, left) + up) / 2),
+                4 => paeth(left, up, corner),
+                else => return error.BadFilter,
+            };
+        }
+    }
 }
