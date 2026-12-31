@@ -221,8 +221,8 @@ const Axis = struct {
     fn caption(axis: Axis, letter: u8, out: *Writer) !void {
         const direction: Str = if (axis.low < axis.high) "<=" else ">=";
         var buf: [600]u8 = undefined;
-        try out.print(" {s} {s} {c}{s} {s} ", .{ try (Format{}).render(&buf, axis.low / axis.mult), direction, letter, if (axis.log) " (log)" else "", direction });
-        try out.writeAll(try (Format{}).render(&buf, axis.high / axis.mult));
+        try out.print(" {s} {s} {c}{s} {s} ", .{ try (Format{ .printf = true }).render(&buf, axis.low / axis.mult), direction, letter, if (axis.log) " (log)" else "", direction });
+        try out.writeAll(try (Format{ .printf = true }).render(&buf, axis.high / axis.mult));
     }
 };
 

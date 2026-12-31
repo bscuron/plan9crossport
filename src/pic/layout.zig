@@ -327,6 +327,38 @@ pub const Layout = struct {
         if (!std.math.isFinite(v)) return error.BadNumber;
         return v;
     }
+    pub fn sprintf(self: *Layout, l: *Lexer, raw_without_args: bool) !Str {
+        try l.expect("(");
+        const token = l.take();
+        if (!quoted(token)) return error.InvalidFormat;
+        const fmt = token[1 .. token.len - 1];
+        if (raw_without_args and l.accept(")")) return fmt;
+        var out = std.Io.Writer.Allocating.init(self.a);
+        var i: usize = 0;
+        while (i < fmt.len) {
+            if (fmt[i] != '%' or (i + 1 < fmt.len and fmt[i + 1] == '%')) {
+                try out.writer.writeByte(fmt[i]);
+                i += if (fmt[i] == '%') @as(usize, 2) else 1;
+                continue;
+            }
+            const start = i;
+            i += 1;
+            while (i < fmt.len and std.mem.findScalar(u8, "-+ #0123456789.", fmt[i]) != null) i += 1;
+            if (i == fmt.len) return error.InvalidFormat;
+            i += 1;
+            try l.expect(",");
+            try out.writer.writeAll(try self.formatted(fmt[start..i], try self.value(l, 1)));
+        }
+        try l.expect(")");
+        return out.written();
+    }
+    pub fn formatted(self: *Layout, format: Str, v: f64) !Str {
+        var buffer = std.Io.Writer.Allocating.init(self.a);
+        var fmt = try @import("../floatfmt.zig").Format.parse(format);
+        fmt.printf = true;
+        try fmt.print(&buffer.writer, v, false);
+        return std.mem.trimEnd(u8, buffer.written(), "\n");
+    }
     fn optional(self: *Layout, l: *Lexer, fallback: f64) !f64 {
         const word = l.peek();
         if (word.len == 0) return fallback;
@@ -411,8 +443,9 @@ pub const Layout = struct {
         var cw = false;
         while (!ends(l.peek())) {
             const w = l.take();
-            if (quoted(w)) {
-                try labels.append(self.a, .{ .value = w[1 .. w.len - 1] });
+            if (quoted(w) or eq(w, "sprintf")) {
+                const label = if (quoted(w)) w[1 .. w.len - 1] else try self.sprintf(l, false);
+                try labels.append(self.a, .{ .value = label });
             } else if (eq(w, "above") or eq(w, "below") or eq(w, "ljust") or eq(w, "rjust") or eq(w, "center")) {
                 if (labels.items.len == 0) return error.MissingLabel;
                 const t = &labels.items[labels.items.len - 1];
@@ -660,7 +693,7 @@ pub const Layout = struct {
                 }
                 continue;
             }
-            if (quoted(word)) {
+            if (quoted(word) or eq(word, "sprintf")) {
                 l.* = saved;
                 try self.primitive(l, name, .text, null);
                 continue;
@@ -746,4 +779,15 @@ test "block-local names and variables survive placement without replacing outer 
     try std.testing.expectEqual(P{ .x = 1.125, .y = -0.5 }, layout.objects.items[5].path[1]);
     try std.testing.expectEqual(1, layout.objects.items[6].size.y);
     try std.testing.expect(!vars.map.contains("foo"));
+}
+
+test "numeric sprintf accepts multiple expressions and literal percent signs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "A: box sprintf(\"load=%.1f%%\", 12.5); sprintf(\"%g x %g\", A.wid, A.ht) at A.n" };
+    try layout.parse(&l, 0);
+    try std.testing.expectEqualStrings("load=12.5%", layout.objects.items[0].labels[0].value);
+    try std.testing.expectEqualStrings("0.75 x 0.5", layout.objects.items[1].labels[0].value);
 }

@@ -13,7 +13,7 @@ const G = struct {
     pub fn format(self: G, w: *Writer) !void {
         var buf: [600]u8 = undefined;
         if (std.math.signbit(self.v)) try w.writeByte('-');
-        try w.writeAll((Format{}).render(&buf, @abs(self.v)) catch return error.WriteFailed);
+        try w.writeAll((Format{ .printf = true }).render(&buf, @abs(self.v)) catch return error.WriteFailed);
     }
 };
 fn g(v: f64) G {
@@ -293,7 +293,7 @@ const Graph = struct {
         const styles = [_]Str{ "rjust", "ljust", "above", "below" };
         const base = if (graph.expr.vars.map.get("pointsize")) |v| try textSize(v) else null;
         while (string(l.peek()) or eq(l.peek(), "sprintf")) {
-            const raw = if (l.accept("sprintf")) try graph.sprintf(l) else unquote(l.take());
+            const raw = if (l.accept("sprintf")) try graph.expr.sprintf(l, true) else unquote(l.take());
             count += 1;
             width = @max(width, raw.len);
             var current: u8 = 0;
@@ -341,31 +341,6 @@ const Graph = struct {
     fn unquote(s: Str) Str {
         return s[1 .. s.len - 1];
     }
-    fn sprintf(graph: *Graph, l: *Lexer) !Str {
-        try l.expect("(");
-        const token = l.take();
-        if (!string(token)) return error.InvalidFormat;
-        const fmt = unquote(token);
-        if (l.accept(")")) return fmt;
-        var out = Writer.Allocating.init(graph.alloc);
-        var i: usize = 0;
-        while (i < fmt.len) {
-            if (fmt[i] != '%' or (i + 1 < fmt.len and fmt[i + 1] == '%')) {
-                try out.writer.writeByte(fmt[i]);
-                i += if (fmt[i] == '%') @as(usize, 2) else 1;
-                continue;
-            }
-            const start = i;
-            i += 1;
-            while (i < fmt.len and std.mem.findScalar(u8, "-+ #0123456789.", fmt[i]) != null) i += 1;
-            if (i == fmt.len) return error.InvalidFormat;
-            i += 1;
-            try l.expect(",");
-            try out.writer.writeAll(try graph.formatted(fmt[start..i], try graph.val(l)));
-        }
-        try l.expect(")");
-        return out.written();
-    }
     fn axisLabel(graph: *Graph, l: *Lexer) !void {
         const bit = side(l.peek());
         if (bit != 0) _ = l.take();
@@ -393,12 +368,6 @@ const Graph = struct {
         const d = l.take();
         const amount = try graph.val(l);
         if (eq(d, "left")) shift.x -= amount else if (eq(d, "right")) shift.x += amount else if (eq(d, "up")) shift.y += amount else if (eq(d, "down")) shift.y -= amount else return error.InvalidShift;
-    }
-    fn formatted(graph: *Graph, format: Str, v: f64) !Str {
-        var buffer = Writer.Allocating.init(graph.alloc);
-        const fmt = try Format.parse(format);
-        try fmt.print(&buffer.writer, v, false);
-        return std.mem.trimEnd(u8, buffer.written(), "\n");
     }
     fn ticks(graph: *Graph, l: *Lexer, grid: bool) !void {
         var sides: u8 = 0;
@@ -462,7 +431,7 @@ const Graph = struct {
                 const limit = if (op == '*') 1.001 * end else end + 0.001 * step;
                 while (if (descending) x >= end else x <= limit) {
                     if (list.items.len >= 200) return error.TooManyTicks;
-                    const label = if (format.len != 0) try graph.formatted(unquote(format), x) else try std.fmt.allocPrint(graph.alloc, "{s}{f}", .{ if (x < 0) "\\" else "", g(x) });
+                    const label = if (format.len != 0) try graph.expr.formatted(unquote(format), x) else try std.fmt.allocPrint(graph.alloc, "{s}{f}", .{ if (x < 0) "\\" else "", g(x) });
                     try list.append(graph.alloc, .{ .v = x, .label = label, .shift = shift });
                     const next_x = switch (op) {
                         '*' => x * step,
@@ -481,7 +450,7 @@ const Graph = struct {
                     const v = try graph.val(l);
                     if (list.items.len >= 200) return error.TooManyTicks;
                     const tag = if (string(l.peek())) l.take() else "";
-                    try list.append(graph.alloc, .{ .v = v, .shift = shift, .label = if (tag.len == 0) null else try graph.formatted(unquote(tag), v) });
+                    try list.append(graph.alloc, .{ .v = v, .shift = shift, .label = if (tag.len == 0) null else try graph.expr.formatted(unquote(tag), v) });
                     if (!l.accept(",")) break;
                 }
                 continue;
@@ -627,7 +596,7 @@ const Graph = struct {
                 try l.expect("at");
                 const xy = try graph.pair(&l);
                 if (format.len > 0) {
-                    return graph.body.print("\"{s}\" at {s}\n", .{ try graph.formatted(unquote(format), v), xy });
+                    return graph.body.print("\"{s}\" at {s}\n", .{ try graph.expr.formatted(unquote(format), v), xy });
                 }
                 try graph.body.print("\"{s}{f}\" at {s}\n", .{ if (v < 0) "\\" else "", g(v), xy });
             }

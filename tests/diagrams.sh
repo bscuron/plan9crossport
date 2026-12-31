@@ -1,0 +1,122 @@
+#!/bin/sh
+# Optional exact output checks against the installed diagram tools.
+set -eu
+: "${PLAN9:?set PLAN9 to a built plan9port tree}"
+nine=${NINE:-zig-out/bin/9}
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/input" "$tmp/ref" "$tmp/got" "$tmp/points" "$tmp/shapes"; rmdir "$tmp"' EXIT
+
+compare_diagram() {
+    command_name=$1
+    shift
+    "$PLAN9/bin/$command_name" "$@" <"$tmp/input" >"$tmp/ref"
+    "$nine" "$command_name" "$@" <"$tmp/input" >"$tmp/got"
+    if ! cmp -s "$tmp/ref" "$tmp/got"; then
+        echo "$command_name $* produced different output for" >&2
+        cat "$tmp/input" >&2
+        diff -u "$tmp/ref" "$tmp/got" >&2
+        exit 1
+    fi
+}
+
+check_pictures() {
+    for renderer in pic svgpic tpic; do
+        compare_diagram "$renderer"
+    done
+}
+
+while IFS= read -r picture; do
+    printf '.PS\n%s\n.PE\n' "$picture" >"$tmp/input"
+    check_pictures
+done <<'PICTURES'
+arc
+arc cw
+arc up
+arc left cw
+arc to 2,0
+arc from 1,0 to 0,-1 at 0,0
+arc from 0,0 to 2,0 rad 1
+arc cw ->
+arc cw <- from 1,0 to 0,1 at 0,0
+A: arc cw; line from A.start to A.end
+arc at 1,1
+arc rad 0 from 0,0 to 2,0
+arc <-> cw from 0,0 to 1,1 rad 1
+A: arc; line from A.ne to A.sw
+arc from 1,1 to 2,2 cw; arc; arc cw
+arc -> from 0,1 to 1,0 at 0,0
+box; box; line from 1st box.n to 2nd box.s
+A: box; B: circle; line from top of A to right of B
+A: box; B: circle at 2,1; line from (A,B) to (B,A)
+box; box; box; arrow from 2nd last box.n to last box.n
+A: box; B: circle at 2,1; arrow from .3<A,B> to .9<A,B>
+box; box; box; arrow from last last box.n to last box.n
+A: box; B: circle at 2,1; line from (A.e,B.n) to (B,A)
+A: line from 0,0 to 1,1; arrow from A.n to A.s
+A: box; B: circle; line from A.ne.x,A.ne.y to B.x,B.y
+A: box; B: box wid A.width ht A.height
+Z: [ A: box; B: circle ]; line from Z.A.n to Z.B.s
+A: box; Z: [ A: circle ]; line from A.w to Z.A.e
+A: box; Z: [ B: circle; C: box ] with .B.e at A.e; arrow from A.w to Z.C.n
+Z: [ A: box; B: circle ] at 2,2; line from last [].A.n to first [].B.s
+Z: [ h=1; A: box ht h ]; box ht Z.h
+Z: [ A: box; B: circle ] with .nw at 2,2; line from Z.A.ne to Z.B.sw
+circle sprintf("%g+%g=%g",1,2,3)
+box sprintf("Load %.1f%%", 12.5) above
+A: box; sprintf("height=%g", A.height) at A.n
+box sprintf("%+04.1f %.3e",1.2,3.4)
+A: circle; B: box; line from A to B sprintf("width=%g", B.wid) above
+PICTURES
+
+printf '1,2 "hello, world"\n3 4 "cool"\n' >"$tmp/points"
+printf 'define icon @box "first"\ncircle "second"@\nicon\n' >"$tmp/shapes"
+printf '.PS\ncopy "%s"\n.PE\n' "$tmp/shapes" >"$tmp/input"
+check_pictures
+printf '.PS\ncopy "%s" thru {box $3 at $1,$2}\n.PE\n' "$tmp/points" >"$tmp/input"
+check_pictures
+cat >"$tmp/input" <<'PICTURE'
+.PS
+copy thru {box $3 at $1,$2} until "end"
+1,2 "red, yellow"
+end extra
+circle
+.PE
+PICTURE
+check_pictures
+printf '.PS\n.ps 14\nline dotted .1 right .2\n.PE\n.PS\nbox dashed\n.PE\n' >"$tmp/input"
+compare_diagram tpic
+printf '.PS 4 5\nbox dashed\n.PE\n' >"$tmp/input"
+compare_diagram tpic
+printf '.G1\ncopy "%s" thru {$3 at $1,$2}\n.G2\n' "$tmp/points" >"$tmp/input"
+compare_diagram grap -l
+cat >"$tmp/input" <<'GRAPH'
+.G1
+coord A x 0,10 y 0,20
+coord B x 0,100 y 0,200
+draw A dashed
+draw B dotted
+next A at A 1,2
+next B at B 30,40
+next A at A 3,4
+next B at B 40,50
+.G2
+GRAPH
+compare_diagram grap -l
+while IFS= read -r statement; do
+    printf '.G1\ncoord x 0,100 y 0,100\n%s\n.G2\n' "$statement" >"$tmp/input"
+    compare_diagram grap -l
+done <<'GRAPH'
+ticks bottom from 10 to 2 by - 2 "%.1f"
+ticks right from 64 to 1 by / 2 "r=%g"
+ticks bottom from 10 to 80 by * 2
+ticks left at 5 "first", 10, 15 "X=%.2f"
+grid x dotted from 0 to 20 by 5
+grid y ticks off dashed from 0 to 20 by 5
+grid y dashed at 5 "ABC", 6, 7 "Y=%g"
+label top "hi" above "there" ljust size + 2 "test" down 0.4
+label left "a" width 1
+plot sprintf("x=%.1f, y=%g",1.2,3) at 5,10
+ticks top left 0.4 up 0.1 from 0 to 2
+GRAPH
+printf '1 2 3 4 5\n2 3 4 5 6\n' >"$tmp/input"
+compare_diagram graph -o 4 -p rbrg
