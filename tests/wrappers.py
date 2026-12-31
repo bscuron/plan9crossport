@@ -128,3 +128,33 @@ with tempfile.TemporaryDirectory() as home:
     finally:
         editor.terminate()
         editor.wait(timeout=10)
+
+# Run the original rc scripts with a synthetic installation. Only the
+# executables, rc startup script and font declarations come from the reference.
+with tempfile.TemporaryDirectory() as home:
+    root = Path(home)
+    (root / "rcmain").symlink_to(ref.parent / "rcmain")
+    (root / "bin").symlink_to(ref, target_is_directory=True)
+    man = root / "man"
+    man.mkdir()
+    (man / "fonts").symlink_to(ref.parent / "man" / "fonts")
+    for section in ("1", "2", "3p", "10"):
+        d = man / ("man" + section)
+        d.mkdir()
+        (d / "INDEX").write_text(f"item item.{section}\nwrong lost.{section}\n")
+        for page in [f"item.{section}", f"local.{section}", "alternate.5x"]:
+            (d / page).write_text("test\n")
+    env.update(PLAN9=home, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
+    for opt in [(), ("-j",), ("--",), ("-w", "-x")]:
+        compare("man", *opt)
+    for names in [("item",), ("2", "item"), ("3p", "item"), ("10", "item"),
+                  ("local",), ("1", "alternate"), ("wrong",), ("--", "item")]:
+        compare("man", "-w", *names)
+    compare("lookman", "alpha")
+    (man / "lookman.index").write_text(
+        f"alpha\t{man}/man1/foo.1\nalpha\t{man}/man3p/custom.3p\n"
+        f"alpha\tother/hello.3p\nbeta\t{man}/man1/foo.1\nbeta\tunknown\ntest last\n")
+    compare("lookman", "Alpha!")
+    compare("lookman", "alpha", "be")
+    compare("lookman", "beta")
+    compare("lookman", "test")
