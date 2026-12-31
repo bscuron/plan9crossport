@@ -16,6 +16,14 @@ extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
 extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
 extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
 
+const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+extern "user32" fn GetWindowRect(HWND, *Rect) callconv(.winapi) i32;
+
+fn mouse(manager: HWND, msg: u32, x: u16, y: u16) !void {
+    const coords = (@as(isize, y) << 16) | x;
+    if (PostMessageW(manager, msg, if (msg == 0x205) 0 else 2, coords) == 0) return error.MouseFailed;
+}
+
 fn owner(h: HWND) u32 {
     var pid: u32 = 0;
     _ = GetWindowThreadProcessId(h, &pid);
@@ -53,7 +61,13 @@ pub fn main(init: std.process.Init) !void {
     };
     const pid = GetProcessId(rio.id.?);
     const manager = try find(pid, false);
-    if (PostMessageW(manager, 0x111, 1, 0) == 0) return error.NewFailed;
+    // Exercise the actual button-3 menu and sweep handlers. Posting to
+    // the manager confines test input to our own window on hosted CI.
+    try mouse(manager, 0x204, 150, 100);
+    try mouse(manager, 0x205, 150, 100);
+    try mouse(manager, 0x204, 40, 60);
+    try mouse(manager, 0x200, 340, 240);
+    try mouse(manager, 0x205, 540, 380);
     const term = try find(pid, true);
     const client = owner(term);
     defer if (owner(term) == client) {
@@ -61,6 +75,15 @@ pub fn main(init: std.process.Init) !void {
     };
     // Exercise both keyboard input and shell environment expansion. A shell
     // which never sees this line stays open and fails the timeout below.
+    var desktop: Rect = undefined;
+    var box: Rect = undefined;
+    if (GetWindowRect(manager, &desktop) == 0) return error.NoWorkArea;
+    for (0..100) |_| {
+        if (GetWindowRect(term, &box) != 0 and
+            box.left == desktop.left + 44 and box.top == desktop.top + 64 and
+            box.right == desktop.left + 536 and box.bottom == desktop.top + 376) break;
+        Sleep(50);
+    } else return error.SweepGeometry;
     Sleep(700);
     for ("if (~ $TERM_PROGRAM 9term) exit\r") |c| {
         if (owner(term) != client or PostMessageW(term, 0x102, c, 0) == 0) return error.KeyFailed;
@@ -71,5 +94,5 @@ pub fn main(init: std.process.Init) !void {
     } else return error.ShellDidNotExit;
     if (owner(manager) != pid or PostMessageW(manager, 0x111, 7, 0) == 0) return error.ExitFailed;
     if (WaitForSingleObject(rio.id.?, 5000) != 0 or !(try rio.wait(init.io)).success()) return error.RioFailed;
-    std.debug.print("rio default 9term and interactive rc input passed\n", .{});
+    std.debug.print("rio right-button New, sweep geometry, default 9term and interactive rc input passed\n", .{});
 }
