@@ -122,6 +122,9 @@ nesting as an error at 32 open files.
 
 The `plan9.disk.rdproto` reader expands Plan 9 filesystem prototypes into an
 arena-owned tree with paths, permissions and owner information.
+`plan9.disk.opendisk` reads disk geometry from consistent MBR entries,
+Plan 9 controller files or the BIOS geometry fallback. Call `Disk.close`
+when finished with the file.
 
 The `plan9.flate` module provides raw and zlib DEFLATE streams using Zig
 readers and writers, bounded block operations, CRC tables and Adler-32.
