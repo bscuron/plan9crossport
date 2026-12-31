@@ -167,7 +167,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/faces` | 7 | Pending |
 | `src/cmd/factor.c` | 1 | Pending |
 | `src/cmd/file.c` | 1 | Pending |
-| `src/cmd/fmt.c` | 1 | Pending |
+| `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/fontsrv` | 9 | Pending |
 | `src/cmd/fortune.c` | 1 | Pending |
 | `src/cmd/fossil` | 49 | Pending |

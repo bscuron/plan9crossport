@@ -213,3 +213,8 @@ compare grep -cl 'Foo' "$tmp/input" "$tmp/created"
 compare grep -L 'notfound' "$tmp/input" "$tmp/created"
 compare grep -q 'Foo'
 compare grep -hvn 'other' "$tmp/input" "$tmp/created"
+
+printf '日本 語\nother   text\n\n\tfoo\n    bar\n\n\nend' > "$tmp/input"
+compare fmt -l 10
+compare fmt -ji 2 -w8 "$tmp/input" "$tmp/input"
+tabstop=4 compare fmt -i3 -l20
