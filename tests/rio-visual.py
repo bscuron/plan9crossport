@@ -276,18 +276,22 @@ class Screen:
                 self.pointer("box")
             if preview in DRAG_CURSORS:
                 self.pointer(preview)
-            shot = self.snapshot(preview)
-            # XSync on the input connection cannot flush the manager's drawing.
-            # Keep the button down for at most another half second if the
-            # screen still lacks even one four-pixel segment of the outline.
-            for _ in range(5):
-                if b"\xdd\x00\x00" * 4 in shot.data:
-                    break
-                time.sleep(.1)
-                shot = self.snapshot(preview)
+            shot = self.outline_snapshot(preview)
         self.button(button, False)
         if preview:
             return shot
+
+    def outline_snapshot(self, preview):
+        shot = self.snapshot(preview)
+        # XSync on the input connection cannot flush the manager's drawing.
+        # Keep the button down for at most another half second if the
+        # screen still lacks even one four-pixel segment of the outline.
+        for _ in range(5):
+            if b"\xdd\x00\x00" * 4 in shot.data:
+                break
+            time.sleep(.1)
+            shot = self.snapshot(preview)
+        return shot
 
     def escape(self):
         code = self.x.XKeysymToKeycode(self.display, C.c_ulong(0xff1b))
@@ -442,7 +446,7 @@ def reshape_checks(screen):
     screen.button(3, True)
     screen.move(715, 265)
     cursor("abort-box", "box")
-    check_outline(screen.snapshot("reshape-cancelling"), *smaller)
+    check_outline(screen.outline_snapshot("reshape-cancelling"), *smaller)
     screen.button(1, True)
     screen.button(1, False)
     screen.button(3, False)
@@ -465,7 +469,7 @@ def reshape_checks(screen):
         screen.move(915, 420)
         screen.move(715, 265)
         cursor("reverse", "box")
-        preview = screen.snapshot("reshape-reverse")
+        preview = screen.outline_snapshot("reshape-reverse")
         check_outline(preview, *smaller)
         check_frame(preview, *second, False)
     screen.button(3, False)
