@@ -68,9 +68,11 @@ static void drag(Display *d,int b,int x,int y,int x1,int y1){
     XTestFakeMotionEvent(d,0,x1,y1,50);
     XSync(d,False);
     usleep(100000);
-    if(b==3){
-        // The left edge of alpha moves from x=146 to x=151.
-        XImage *im=XGetImage(d,DefaultRootWindow(d),150,144,6,1,AllPlanes,ZPixmap);
+    {
+        // Move grabs two pixels inside the left edge. Resize sets the right
+        // edge to the final pointer coordinate, irrespective of grab offset.
+        int edge=b==3 ? x1-2 : x1-4;
+        XImage *im=XGetImage(d,DefaultRootWindow(d),edge-1,144,6,1,AllPlanes,ZPixmap);
         if(!im) exit(12);
         for(int i=0;i<6;i++)
             if((XGetPixel(im,i,0)==0xdd0000)!=(i>=1 && i<=4)) exit(13);
@@ -180,6 +182,16 @@ int main(int argc,char **argv) {
             drag(d,3,148,134,153,144);
             XGetWindowAttributes(d,target,&a);
             if(a.x+a.border_width!=155 || a.y+a.border_width!=82) return 11;
+            const char *cycles=getenv("RIO_DRAG_CYCLES");
+            int n=cycles ? atoi(cycles) : 1;
+            for(int j=0;j<n;j++){
+                drag(d,3,153,144,148,134);
+                drag(d,3,148,134,153,144);
+                drag(d,2,371,144,390,144);
+                drag(d,1,388,144,373,144);
+            }
+            XGetWindowAttributes(d,target,&a);
+            if(a.x!=151 || a.y!=78 || a.width!=214 || a.height!=132) return 14;
             selectitem(d,root,1);
             button(d,root,target,ButtonPress,180,90);
             button(d,root,target,ButtonRelease,180,90);
