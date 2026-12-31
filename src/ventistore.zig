@@ -239,7 +239,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         };
     }
     store.readonly = readonly;
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, config, a, .limited(1024 * 1024));
+    const bytes = try @import("partconf.zig").ventiConfig(io, a, config);
     defer a.free(bytes);
     var indexed = false;
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');

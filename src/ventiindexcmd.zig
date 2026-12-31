@@ -131,7 +131,7 @@ const Index = struct {
         idx.end = stop;
     }
     fn configure(idx: *Index, path: Str) !void {
-        const bytes = try Io.Dir.cwd().readFileAlloc(idx.io, path, idx.a, .limited(1024 * 1024));
+        const bytes = try @import("partconf.zig").ventiConfig(idx.io, idx.a, path);
         defer idx.a.free(bytes);
         try idx.parseConfig(bytes, false);
     }

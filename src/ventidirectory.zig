@@ -56,7 +56,7 @@ const Report = struct {
         for (p.arenas) |*ar| try r.arena(ar);
     }
     fn stats(r: *Report, path: Str, out: *Io.Writer) !void {
-        const data = try Io.Dir.cwd().readFileAlloc(r.io, path, r.a, .limited(1024 * 1024));
+        const data = try @import("partconf.zig").ventiConfig(r.io, r.a, path);
         defer r.a.free(data);
         r.counts = try r.a.alloc(Counts, 65536);
         defer r.a.free(r.counts);

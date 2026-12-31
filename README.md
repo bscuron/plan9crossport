@@ -281,6 +281,7 @@ are separate processes and require an installation of their own.
 | `venti/fmtindex [-a] config` | Write index and arena range tables or extend an existing map |
 | `venti/fmtbloom [-n blocks] [-N hashes] [-s size] file` | Initialize a Bloom filter with a block count or hash count |
 | `venti/mirrorarenas [-Fv] source destination [ranges]` | Mirror selected arenas between matching regular-file partitions |
+| `venti/conf [-w] image [config]` | Read or replace the configuration stored in a partition |
 | `venti/checkarenas [-av] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
 | `venti/findscore [-v] file score` | Locate a block score in arena directories |
 | `venti/clumpstats config` | Count clumps by length and Venti type |
@@ -440,6 +441,11 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
 `venti/venti` runs in the foreground, reading `venti.conf` by default.
+Use `venti/conf -w image [config]` to replace the 8 KiB configuration
+sector at offset 248 KiB in an offline regular file. It reads stdin
+when the config path is omitted. `venti/conf image` prints the stored
+text. The server, index commands and `clumpstats` also accept such an
+image in place of the configuration path.
 Specify each regular partition file with an `arenas path` line and choose
 a listener with `addr address` or `-a`. Without either it listens on all
 IPv4 interfaces on port 17034. Use a private Unix socket or loopback
