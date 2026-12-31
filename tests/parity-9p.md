@@ -39,3 +39,12 @@ close the socket before starting Acme. The reference started normally.
 The old port exited with AddressInUse. The listener now retries only
 after a refused connection and a second check of the socket inode and
 file type. The service tests cover live listeners and ordinary files.
+
+FS-19 and FS-20. On an 800×600 private display, move to the first file,
+execute Zerox, then move between the two files. Both editors log
+`1 focus`, `2 zerox`, `2 focus` and `1 focus` with the file name.
+The port previously emitted an extra new entry and no focus entries.
+Index now lists only view 2 after cloning and omits text after the first
+newline in a tag. Open log, create 265 windows with walks to new/ctl,
+then read log. Both editors return the first new record. The old ring
+buffer returned a read error.

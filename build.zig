@@ -16,6 +16,8 @@ pub fn build(b: *std.Build) void {
         mod.linkSystemLibrary("user32", .{});
         mod.linkSystemLibrary("gdi32", .{});
         mod.linkSystemLibrary("advapi32", .{});
+        mod.linkSystemLibrary("ws2_32", .{});
+        library.linkSystemLibrary("ws2_32", .{});
     }
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     const installed = b.addInstallArtifact(exe, .{});
