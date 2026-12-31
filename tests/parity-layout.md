@@ -16,5 +16,9 @@ Positions are client pixels counted from zero. XTest supplied the clicks.
 | VIS-17 | Confirmed. With `-W 390x300 -c3 one` the reference showed columns at 0, 234 and 327. Zig showed only one. The reference splits the last column if it is at least 100 pixels wide. The reported 160-pixel minimum did not reproduce. The Zig cutoff was 200. |
 | VIS-16 | Confirmed crowded growth. Open four 50-line files with `-W 800x134 -c1`. Middle-click the first file square, then left-click the second twice. The reference showed one, two, then one body. The first window kept its tag after donating its last line. The Zig test exercises this sequence and a later 9P show on a collapsed pane. |
 
-The original eight-column and sixteen-window stack array limits in Zig
-remain. The changes above address actual window sizes where tags fit.
+A second VIS-17 check opened 20 files at 800×600 in one column.
+Both 9P indexes contained 20 files, but the reference showed 20 tags
+while Zig stopped at 16. The layout workspace now grows with the window
+list. A test checks every tag pixel, position and mouse target. Columns
+still have an eight-column limit and a short display still needs room
+for the requested tags and one body line.
