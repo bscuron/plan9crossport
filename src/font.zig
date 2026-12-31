@@ -63,11 +63,22 @@ pub const Font = struct {
     height: i32,
     ascent: i32,
     ranges: []Range,
+    pcf: ?@import("pcf.zig") = null,
 
     pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        if (std.mem.endsWith(u8, path, ".pcf") or std.mem.endsWith(u8, path, ".pcf.gz")) {
+            const pcf = try @import("pcf.zig").open(io, a, path);
+            var ranges: std.ArrayList(Range) = .empty;
+            for (0..pcf.encoding.len / 32) |i| {
+                const lo: u21 = @intCast(i * 32);
+                if (std.mem.min(u16, pcf.encoding[lo..][0..32]) != 65535)
+                    try ranges.append(a, .{ .low = lo, .high = lo + 31, .offset = 0, .path = path });
+            }
+            return .{ .io = io, .arena = arena, .pcf = pcf, .ranges = ranges.items, .height = pcf.height, .ascent = pcf.ascent };
+        }
         const descriptor = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
         var lines = std.mem.splitScalar(u8, descriptor, '\n');
         var height: i32 = 0;
@@ -115,6 +126,7 @@ pub const Font = struct {
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
         for (f.ranges) |*r| {
             if (rune < r.low or rune > r.high or r.missing) continue;
+            if (r.sub == null and f.pcf != null) r.sub = try f.pcf.?.block(f.arena.allocator(), r.low);
             if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {
                 error.FileNotFound => {
                     r.missing = true;
@@ -160,4 +172,13 @@ test "fixed Unicode subfonts, measurement and clipped rendering" {
         ink += 1;
     };
     try std.testing.expect(ink != 0);
+}
+test "read X11 9x15 when installed" {
+    const t = std.testing;
+    var f = Font.open(t.io, t.allocator, "/usr/X11R6/lib/X11/fonts/misc/9x15.pcf.gz") catch |err| if (err == error.FileNotFound) return error.SkipZigTest else return err;
+    defer f.deinit();
+    try t.expectEqual(15, f.height);
+    try t.expectEqual(9, try f.runeWidth('A'));
+    const glyph = (try f.glyphExact('A')).?;
+    try t.expect(std.mem.max(u8, glyph.image.data) > 0);
 }

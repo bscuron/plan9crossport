@@ -26,3 +26,9 @@ for file in Fixed/15/font Fixed/15/x000040.bit Fixed/61a/x000040.bit Lucida/17a/
     test -s "$tmp/file"
     cmp "$tmp/file" "$tmp/remote"
 done
+if test -f /usr/X11R6/lib/X11/fonts/misc/9x15.pcf.gz; then
+    "$nine" fontsrv -p 9x15/19a/x000040.bit > "$tmp/file"
+    "$nine" 9p read testfont/9x15/19a/x000040.bit > "$tmp/remote"
+    test -s "$tmp/file"
+    cmp "$tmp/file" "$tmp/remote"
+fi

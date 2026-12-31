@@ -18,8 +18,17 @@ fn eq(a: Str, b: Str) bool {
 }
 const Face = struct {
     name: Str,
-    source: font.Font,
-    blocks: []const u21,
+    source: font.Font = undefined,
+    disk: ?struct { a: Alloc, io: Io, path: Str } = null,
+    blocks: []const u21 = &.{},
+    fn load(f: *Face) !void {
+        const d = f.disk orelse return;
+        const source = try font.Font.open(d.io, d.a, d.path);
+        f.* = try init(d.a, f.name, source);
+    }
+    fn less(_: void, l: Face, r: Face) bool {
+        return std.mem.lessThan(u8, l.name, r.name);
+    }
     fn init(a: Alloc, name: Str, source: font.Font) !Face {
         var map = std.StaticBitSet(0x110000 / 32).empty;
         for (source.ranges) |range| {
@@ -126,6 +135,7 @@ const Path = struct {
             .face => {
                 const aa = std.mem.endsWith(u8, name, "a");
                 const n = try std.fmt.parseInt(u8, name[0 .. name.len - @as(usize, @intFromBool(aa))], 10);
+                try faces[path.face].load();
                 if (n != 0) return .{ .kind = .size, .face = path.face, .size = n, .aa = aa };
             },
             .size => {
@@ -288,7 +298,22 @@ const Session = struct {
         }
     }
 };
-fn catalogue(io: Io, a: Alloc, root: Str) ![]Face {
+fn discover(io: Io, a: Alloc, faces: *std.ArrayList(Face), path: Str) !void {
+    const dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or faces.items.len >= 65536) continue;
+        const n = entry.name;
+        const suffix: usize = if (std.mem.endsWith(u8, n, ".pcf.gz")) 7 else if (std.mem.endsWith(u8, n, ".pcf")) 4 else continue;
+        const name = n[0 .. n.len - suffix];
+        if (name.len == 0 or eq(name, ".") or eq(name, "..")) continue;
+        for (faces.items) |face| {
+            if (eq(face.name, name)) break;
+        } else try faces.append(a, .{ .name = try a.dupe(u8, name), .disk = .{ .a = a, .io = io, .path = try std.fs.path.join(a, &.{ path, n }) } });
+    }
+}
+fn catalogue(io: Io, a: Alloc, root: Str, system: bool) ![]Face {
     var faces: std.ArrayList(Face) = .empty;
     for ([_]struct { Str, Str }{
         .{ "Fixed", "fixed/unicode.9x15.font" },        .{ "Fixed-Bold", "fixed/unicode.9x15B.font" },
@@ -300,6 +325,10 @@ fn catalogue(io: Io, a: Alloc, root: Str) ![]Face {
         const path = try std.fs.path.join(a, &.{ root, "font", spec[1] });
         const source = font.Font.open(io, a, path) catch continue;
         try faces.append(a, try Face.init(a, spec[0], source));
+    }
+    if (system) {
+        for ([_]Str{ "/usr/X11R6/lib/X11/fonts/misc", "/usr/share/fonts/X11/misc", "/usr/share/fonts/misc", "/usr/local/share/fonts/misc", "/opt/X11/share/fonts/misc" }) |dir| try discover(io, a, &faces, dir);
+        std.mem.sort(Face, faces.items, {}, Face.less);
     }
     return faces.items;
 }
@@ -327,7 +356,7 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const Env, argv: Args, out: *Io.
     defer arena.deinit();
     const a = arena.allocator();
     const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
-    const faces = try catalogue(io, a, root);
+    const faces = try catalogue(io, a, root, true);
     if (print > 0) {
         var path = Path{};
         var parts = std.mem.tokenizeScalar(u8, args[0], '/');
@@ -346,7 +375,7 @@ test "font catalogue scales bitmap and grayscale blocks with packed metrics" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const faces = try catalogue(t.io, a, "src");
+    const faces = try catalogue(t.io, a, "src", false);
     try t.expectEqual(10, faces.len);
     for (faces) |*f| for ([_]bool{ false, true }) |aa| {
         var w = Io.Writer.Allocating.init(a);
