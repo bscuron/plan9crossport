@@ -356,3 +356,14 @@ creating a client gives it keyboard focus. After a fresh button 1 click in
 the original file, another client's show does not take that focus. The
 Netfiles fixture now clicks its tag below the two-line starter file at
 y=90, within the tag starting at y=82 on both editors.
+
+### Layout and focus of +Errors
+
+At 800×600 with two short files, writes to `cons` and `1/errors` opened
+two windows at y=130 and 163 upstream. The port put them at 431 and 516.
+Both now reuse the blank lines after each file, leave the pointer alone
+on a subsequent `cons` write, and put the pointer just below the tag on
+creation. On a two-column display the second tag wraps and the pointer
+ends at (495,100). With `-b` in either editor, typing x after the first
+`cons` write appends x to +Errors. The X11 filter fixture now selects
+the intended client again before running its next command.

@@ -180,6 +180,19 @@ def main(prefix):
         wait("client-close", lambda im: tags(im) == [34, 322] and screen.pointer_state()[1] == 333)
         assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1, 4, 2]
 
+    # cons and window/errors open distinct +Errors windows. Each one
+    # takes unused text lines at the bottom of the last column.
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one", "two"], "a\n"*2) as (screen, wait, ninep):
+        screen.click(1, 26, 55)
+        ninep("cons", b"first\n")
+        positions("cons", {0: [34, 82, 130]}, (15, 148), [1, 2, 3])
+        ninep("1/errors", b"second\n")
+        positions("errors", {0: [34, 82, 130, 163]}, (15, 181), [1, 2, 3, 4])
+        screen.move(26, 55)
+        ninep("cons", b"again\n")
+        assert ninep("3/body") == b"first\nagain\n"
+        positions("reuse", {0: [34, 82, 130, 163]}, (26, 55), [1, 2, 3, 4])
+
     # devdraw reads Xft.dpi only in the absence of explicit geometry.
     if shutil.which("xrdb"):
         for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),
@@ -217,7 +230,7 @@ def main(prefix):
             wait(f"look-{i}", lambda im: screen.pointer_state()[:2] == (20, y)
                  and im.color(1, thumb) == "ffffea" and im.color(1, thumb-1) != "ffffea")
 
-        # Console writes follow the end without moving focus to +Errors.
+        # Console writes follow the end of the +Errors window.
         for i, (data, thumb) in enumerate(((b"warning\n", 50), (b"second\n"*50, 503),
                                            (b"last\n", 496))):
             ninep("cons", data)

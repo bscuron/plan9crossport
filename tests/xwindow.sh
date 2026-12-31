@@ -408,6 +408,9 @@ with tempfile.TemporaryDirectory() as root:
         assert result,index
         output=subprocess.check_output([sys.argv[1],"9p","read","acme/"+result+"/body"])
         assert output==b"ready\n",output
+        # Creating +Errors takes click-to-type focus. Return to the client.
+        subprocess.run([sys.argv[2],"focus","20","120"],check=True)
+        time.sleep(.2)
         # Drive a real selection pipe through the command entry field.
         # Supply enough input to fill the child process's pipe buffer.
         data=b"abc\n"*50000
