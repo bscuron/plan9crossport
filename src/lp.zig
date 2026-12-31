@@ -325,7 +325,12 @@ pub fn submit(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Arg
             return 0;
         }
     }
-    if (opt.reset) return error.UnsupportedDaemonRestart;
+    if (opt.reset) {
+        if (q == null or !eq(dev.daemon, "psdev")) return error.UnsupportedDaemonRestart;
+        try release(io, q.?.dir);
+        try drain(q.?, lib, root, dev, out);
+        return 0;
+    }
     const inputs: Args = if (files.len == 0) &.{"-"} else files;
     var serial: u32 = undefined;
     io.random(std.mem.asBytes(&serial));
@@ -344,8 +349,79 @@ pub fn submit(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Arg
             try (Request{ .options = line }).send(io, b, dev.host, data, out);
         } else if (q) |queue| try queue.enqueue(opt, serial, index, data) else try deliver(io, dev, data, out);
     }
-    if (!opt.queue_only and !eq(dev.daemon, "-")) {
+    if (!opt.queue_only and q != null and !eq(dev.daemon, "-")) {
+        if (eq(dev.daemon, "psdev")) {
+            try drain(q.?, lib, root, dev, out);
+            return 0;
+        }
         std.debug.print("lp: queued for {s}, daemon {s} requires manual start\n", .{ dev.name, dev.daemon });
     }
     return 0;
+}
+
+// The queue owner keeps an exclusive descriptor while delivering. Standalone
+// LOCK also leaves a durable record for an rc script to release with UNLOCK.
+fn claim(io: Io, dir: Io.Dir, path: Str, host: Str, pid: Str) !Io.File {
+    if (!component(host)) return error.InvalidOwner;
+    _ = try std.fmt.parseInt(u32, pid, 10);
+    const file = try dir.createFile(io, path, .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true });
+    errdefer {
+        file.close(io);
+        dir.deleteFile(io, path) catch {};
+    }
+    for ([_]Str{ host, " ", pid, "\n" }) |piece| try file.writeStreamingAll(io, piece);
+    return file;
+}
+fn release(io: Io, dir: Io.Dir) !void {
+    const file = dir.openFile(io, "LOCK", .{ .mode = .read_write, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    file.close(io);
+    try dir.deleteFile(io, "LOCK");
+}
+pub fn lock(io: Io, args: Args, unlock: bool) !u8 {
+    if (unlock) {
+        if (args.len != 1) return error.Usage;
+        const dir = try Io.Dir.cwd().openDir(io, args[0], .{});
+        defer dir.close(io);
+        try release(io, dir);
+    } else {
+        if (args.len != 3) return error.Usage;
+        const file = claim(io, .cwd(), args[0], args[1], args[2]) catch |err| switch (err) {
+            error.PathAlreadyExists, error.WouldBlock => return 1,
+            else => return err,
+        };
+        file.close(io);
+    }
+    return 0;
+}
+fn drain(q: Queue, lib: Io.Dir, root: Str, dev: Device, out: *Io.Writer) !void {
+    if (!eq(dev.sched, "FIFO")) return error.UnsupportedScheduler;
+    const file = claim(q.io, q.dir, "LOCK", dev.host, "0") catch |err| switch (err) {
+        error.PathAlreadyExists, error.WouldBlock => return,
+        else => return err,
+    };
+    defer {
+        file.close(q.io);
+        q.dir.deleteFile(q.io, "LOCK") catch {};
+    }
+    const perm = try std.fs.path.join(q.a, &.{ "perm", dev.name });
+    const denied = lib.readFileAlloc(q.io, perm, q.a, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+    const jobs = try q.jobs();
+    for (jobs) |job| {
+        var users = std.mem.tokenizeAny(u8, denied, " \r\n\t");
+        while (users.next()) |user| if (eq(user, job.user)) return error.PrintPermissionDenied;
+        const path = try std.fs.path.join(q.a, &.{ root, "lp", "queue", dev.name, job.name });
+        const arg = try q.a.dupeSentinel(u8, path, 0);
+        var output = Io.Writer.Allocating.init(q.a);
+        defer output.deinit();
+        if (try @import("psdownload.zig").run(q.io, q.a, root, &.{ "-f", "-mfontmap", "-plw+", "--", arg }, false, &output.writer) != 0) return error.PrintFailed;
+        try deliver(q.io, dev, output.written(), out);
+        try out.flush();
+        try q.remove(job);
+    }
 }

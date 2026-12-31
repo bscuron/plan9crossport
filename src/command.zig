@@ -51,6 +51,8 @@ pub const Command = enum {
     lpsend,
     lpdsend,
     lpdaemon,
+    LOCK,
+    UNLOCK,
     lp,
     tr2post,
     psdownload,

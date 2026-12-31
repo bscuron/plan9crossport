@@ -12,6 +12,7 @@ cat > "$PLAN9/lp/devices" <<'EOF'
 # device location host output speed class process spooler status kill daemon sched
 local desk testhost - - post noproc generic generic generic - FIFO
 stream desk testhost - - post noproc nospool - - - -
+ps desk testhost - - post noproc generic generic generic psdev FIFO
 EOF
 echo local > "$PLAN9/lp/default"
 unset LPDEST LPPROC
@@ -43,3 +44,13 @@ printf '\004local\n' | "$nine" lpdaemon > "$PLAN9/status"
 test "$(grep -c '^host[0-9].*user[[:space:]]0[[:space:]]3$' "$PLAN9/status")" -eq 2
 printf 'a\000b' > "$PLAN9/expected"
 for file in "$PLAN9"/lp/queue/local/*.1; do cmp "$PLAN9/expected" "$file"; done
+
+printf '%%!PS\n%%%%DocumentFonts: LuxiMono00\nshowpage\n' | "$nine" lp -Q -dps > /dev/null
+"$nine" LOCK "$PLAN9/lp/queue/ps/LOCK" testhost 123
+if "$nine" LOCK "$PLAN9/lp/queue/ps/LOCK" testhost 456; then exit 1; fi
+test "$(cat "$PLAN9/lp/queue/ps/LOCK")" = "testhost 123"
+"$nine" UNLOCK "$PLAN9/lp/queue/ps"
+"$nine" lp -R -dps > "$PLAN9/result"
+grep -q '^showpage$' "$PLAN9/result"
+test "$(wc -c < "$PLAN9/result")" -gt 1000
+test -z "$("$nine" lp -q -dps)"
