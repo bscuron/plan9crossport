@@ -533,7 +533,7 @@ image in place of the configuration path.
 Specify each regular partition file with an `arenas path` line and choose
 a listener with `addr address` or `-a`. Without either it listens on all
 IPv4 interfaces on port 17034. Use a private Unix socket or loopback
-address for local access. The server scans the clump log on startup
+address for local access. By default the server scans the clump log on startup
 to build an in-memory index and verifies each block on read. With
 `index` and `isect` lines, the writable server also checks the on-disk
 index and optional `bloom` file before listening. This startup check has
@@ -560,8 +560,11 @@ Automatic crash recovery is pending. Use `-r` for read-only access.
 When index sections are configured, `icmem` or `-I` selects disk-based
 lookup and sets the byte limit for cached index entries. Use `-I 0` for
 direct bucket reads. Both writable and read-only servers validate the
-index on startup in this mode. The startup check still needs temporary
-memory proportional to the number of clumps. With no index cache setting,
+index on startup in this mode. The check looks up each clump on disk
+using one directory block and one index bucket. It verifies the optional
+Bloom filter in windows of up to 8 MiB, scanning the index once per
+window. This limits memory use at the cost of extra disk reads.
+With no index cache setting,
 the server retains the full in-memory map and `-r` skips external indexes.
 
 `plan9.ventiIndex` encodes section headers, buckets, index entries and

@@ -358,7 +358,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     for (paths.items) |path| try store.load(.cwd(), path);
     store.limit = lump_bytes orelse 0;
     if (block_bytes) |n| try store.initBlocks(n);
-    if (indexed and (!readonly or store.paged)) store.online = try @import("ventiindexcmd.zig").Online.open(io, a, bytes, store.volumes.items, readonly, index_bytes orelse 0);
+    if (indexed and (!readonly or store.paged)) store.online = try @import("ventiindexcmd.zig").Online.open(io, a, bytes, store.volumes.items, readonly, index_bytes);
     var listener = try @import("post9p.zig").Listener.init(io, a, address orelse "tcp!*!venti");
     defer listener.deinit(io);
     try listener.run(io, &store, Store.session);
