@@ -57,8 +57,17 @@ sleep 1
 listing 0 '100,60,300,170'
 cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
+#include <X11/extensions/XTest.h>
 #include <string.h>
 #include <unistd.h>
+static void drag(Display *d,int b,int x,int y,int x1,int y1){
+    XTestFakeMotionEvent(d,0,x,y,0);
+    XTestFakeButtonEvent(d,b,True,10);
+    XTestFakeMotionEvent(d,0,x1,y1,50);
+    XTestFakeButtonEvent(d,b,False,50);
+    XSync(d,False);
+    usleep(100000);
+}
 static void button(Display *d, Window root,Window child,int type,int x,int y){
     XEvent e={0};
     e.xbutton.type=type;
@@ -143,6 +152,12 @@ int main(int argc,char **argv) {
             button(d,root,target,ButtonRelease,200,92);
             XGetWindowAttributes(d,target,&a);
             if(a.x+a.border_width!=150 || a.y+a.border_width!=72) return 8;
+            drag(d,1,351,183,365,205);
+            XGetWindowAttributes(d,target,&a);
+            if(a.width!=214 || a.height!=132) return 10;
+            drag(d,3,148,134,153,144);
+            XGetWindowAttributes(d,target,&a);
+            if(a.x+a.border_width!=155 || a.y+a.border_width!=82) return 11;
             selectitem(d,root,1);
             button(d,root,target,ButtonPress,180,90);
             button(d,root,target,ButtonRelease,180,90);
@@ -164,7 +179,7 @@ int main(int argc,char **argv) {
     return 3;
 }
 C
-cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
+cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -lXtst -o "$tmp/probe"
 "$nine" winwatch -sn -W 170x90@60,40 -e '^winwatch$' &
 watch=$!
 sleep 1

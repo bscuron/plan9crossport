@@ -224,7 +224,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
-| `src/cmd/rio` | 29 | Partial (xshove window listing and geometry updates on local X11 screens. winwatch labels, filtering, ASCII case-insensitive sorting and activation. rio root window management, focus, borders, activation, iconification, virtual desktop switching, exit and restart. X font menus support New, Reshape, Move, Delete, Hide and restore. Border drags, multi-screen management, winwatch live resize and Unicode label sorting pending) |
+| `src/cmd/rio` | 29 | Partial (xshove window listing and geometry updates on local X11 screens. winwatch labels, filtering, ASCII case-insensitive sorting and activation. rio root window management, focus, borders, activation, iconification, virtual desktop switching, exit and restart. X font menus support New, Reshape, Move, Delete, Hide and restore. Border drags support moving and resizing with outline feedback. Multi-screen management, winwatch live resize and Unicode label sorting pending) |
 | `src/cmd/rm.c` | 1 | Partial |
 | `src/cmd/sam` | 26 | Partial (sam graphical and -d interactive edits across named buffers, groups, file reads and writes, addressed loops, substitution and undo. Pipes and terminal protocol pending) |
 | `src/cmd/samterm` | 14 | Partial (in-process graphical command and editing panes, mouse selection, typing and scrolling. Separate wire protocol and menus pending) |

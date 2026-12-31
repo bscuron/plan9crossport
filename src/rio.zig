@@ -2,6 +2,7 @@
 // See LICENSE.rio. Keep clients directly under the root, using their own
 // borders so they survive a lost manager connection without reparenting.
 const std = @import("std");
+const Drag = @import("riodrag.zig");
 const Menu = @import("riomenu.zig").Menu;
 const Action = @import("riomenu.zig").Action;
 const Point = @import("draw.zig").Point;
@@ -51,7 +52,7 @@ const Manager = struct {
     term: ?Str,
     pending: ?Action = null,
     target: u32 = 0,
-    drag: ?Point = null,
+    drag: ?Drag = null,
     new_rect: ?X.Rect = null,
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
@@ -92,6 +93,7 @@ const Manager = struct {
     fn cancel(m: *Manager) !void {
         try m.w.request(27, 0, &.{0}, "");
         m.pending = null;
+        if (m.drag) |*drag| try drag.erase(m.w);
         m.drag = null;
         m.target = 0;
     }
@@ -105,48 +107,38 @@ const Manager = struct {
                     m.pending = item.action;
                     m.target = 0;
                     // Subsequent presses over clients must come to the manager.
-                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, 0, 0 }, "");
+                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 4, 0 }, "");
                 },
             }
             return;
         }
         const action = m.pending orelse return;
-        const from = m.drag orelse return;
-        if (action == .reshape and m.target == 0) return;
+        const drag = m.drag orelse return;
         const id = m.target;
         try m.cancel();
-        if (button != 3) return;
-        switch (action) {
-            .new, .reshape => {
-                const r = X.Rect{ .x = @min(from.x, p.x), .y = @min(from.y, p.y), .width = @intCast(@abs(from.x - p.x)), .height = @intCast(@abs(from.y - p.y)) };
-                if (r.width < 32 or r.height < 24) return;
-                if (action == .new) {
-                    m.terminal(r) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)});
-                } else {
-                    try r.configure(m.w, id);
-                    try m.focus(id, true);
-                }
-            },
-            .move => {
-                const g = try m.q.dimensions(id);
-                try m.w.request(12, 0, &.{ id, 3, @bitCast(X.signed(&g, 12) + p.x - from.x), @bitCast(X.signed(&g, 14) + p.y - from.y) }, "");
-                try m.focus(id, true);
-            },
-            else => {},
+        if (button != drag.button) return;
+        const r = drag.rect(p);
+        if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return;
+        if (action == .new) {
+            if (r.width < 32 or r.height < 24) return;
+            m.terminal(r) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)});
+        } else if (m.find(id) != null) {
+            try r.configure(m.w, id);
+            try m.focus(id, true);
         }
     }
     fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point) !void {
         if (m.pending) |action| {
             if (button != 3) return m.cancel();
             if (action == .new or (action == .reshape and m.target != 0)) {
-                m.drag = p;
+                m.drag = .{ .from = p, .button = button };
                 return;
             }
             const i = m.find(if (target == m.w.root) child else target) orelse return m.cancel();
             const id = m.clients.items[i].id;
             switch (action) {
                 .move => {
-                    m.drag = p;
+                    m.drag = Drag.begin(button, p, try m.q.dimensions(id));
                     m.target = id;
                 },
                 .reshape => {
@@ -162,9 +154,23 @@ const Manager = struct {
                 },
                 else => try m.cancel(),
             }
-        } else if (button == 1) {
-            if (m.find(target)) |i| try m.activate(i);
-            try m.w.request(35, 2, &.{0}, "");
+        } else if (m.find(target)) |i| {
+            // A synchronous passive grab lets the manager consume a border
+            // gesture or replay the original press inside the application.
+            const g = m.q.dimensions(target) catch |err| {
+                try m.w.request(35, 2, &.{0}, "");
+                return err;
+            };
+            const drag = Drag.begin(button, p, g);
+            if (drag.onBorder(X.half(&g, 20))) {
+                m.drag = drag;
+                m.target = target;
+                m.pending = if (button == 3) .move else .reshape;
+                try m.w.request(35, 0, &.{0}, "");
+            } else {
+                if (button == 1) try m.activate(i);
+                try m.w.request(35, 2, &.{0}, "");
+            }
         } else if (target == m.w.root) {
             if (button == 4 or button == 5) {
                 try m.changeDesktop((m.desktop + if (button == 4) m.count - 1 else @as(u8, 1)) % m.count);
@@ -182,7 +188,6 @@ const Manager = struct {
     }
     fn select(m: *Manager, id: u32, active: bool) !void {
         try m.w.request(2, 0, &.{ id, 8, if (active) @as(u32, 0x000055) else 0x999999 }, "");
-        if (active) try m.w.request(29, 1, &.{ id, 0x8000 }, "") else try m.w.request(28, 0, &.{ id, 0x01000004, 0, 0, 0x80000001 }, "");
     }
     fn focus(m: *Manager, id: u32, raise: bool) !void {
         if (m.focused != id) {
@@ -245,6 +250,7 @@ const Manager = struct {
             try rect.configure(m.w, id);
             m.new_rect = null;
         };
+        for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
         try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border });
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
         try m.focus(id, !already);
@@ -255,9 +261,10 @@ const Manager = struct {
             m.clients.items[i].unmaps -= 1;
             return;
         }
+        if (m.target == id) try m.cancel();
         const c = m.clients.orderedRemove(i);
         if (unmap) {
-            try m.w.request(29, 1, &.{ id, 0x8000 }, "");
+            try m.w.request(29, 0, &.{ id, 0x8000 }, "");
             try m.w.request(12, 0, &.{ id, 16, c.border }, "");
             try m.w.request(19, 0, &.{ id, m.atoms.state }, "");
         }
@@ -288,6 +295,7 @@ const Manager = struct {
         if (mask & 64 != 0 and msg[1] == 0 and m.find(id) != null) try m.focus(id, false);
     }
     fn cleanup(m: *Manager) !void {
+        try m.cancel();
         for (m.clients.items) |c| {
             if (!c.visible(m.desktop)) try m.w.request(8, 0, &.{c.id}, "");
             if (m.q.dimensions(c.id) catch null) |g| {
@@ -314,7 +322,7 @@ const Manager = struct {
                 switch (msg[0] & 127) {
                     4 => try m.press(msg[1], X.word(msg, 12), X.word(msg, 16), p),
                     5 => try m.release(msg[1], p),
-                    else => if (m.menu.n != 0) try m.menu.motion(p.x, p.y),
+                    else => if (m.menu.n != 0) try m.menu.motion(p.x, p.y) else if (m.drag) |*drag| try drag.motion(m.w, p),
                 }
             },
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
@@ -346,6 +354,7 @@ const Manager = struct {
             try w.request(2, 0, &.{ w.root, 2, 0x777777 }, "");
             try w.request(61, 0, &.{ w.root, 0, 0 }, "");
         }
+        try Drag.init(w);
         try m.property(m.atoms.number, 6, m.count);
         try m.property(m.atoms.current, 6, 0);
         var ids = try m.q.children(w.root);
