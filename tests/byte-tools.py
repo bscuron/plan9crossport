@@ -58,3 +58,21 @@ with tempfile.TemporaryDirectory() as tmp:
     for byte in (0x80, 0xbf, 0xc0, 0xff):
         check("ascii", "-c", "ff", bytes([byte]))
     check("ascii", "-dt", *map(str, range(256)))
+    for path in (".", "absent/file", "bytes/file", b"\xff/missing"):
+        check("tee", path, data=raw)
+        check("tee", "-a", path, data=raw)
+
+    # Position stdout at the limit before the child starts. Its other
+    # destination still has enough room for several complete read buffers.
+    def limit_stdout():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (len(raw), len(raw)))
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+    for cmd in ((reference / "tee",), (nine, "tee"), (nine.with_name("tee"),)):
+        with tempfile.TemporaryFile() as dest:
+            dest.seek(len(raw))
+            result = subprocess.run([*cmd, "copy"], input=raw, cwd=root, stdout=dest,
+                                    stderr=subprocess.PIPE, preexec_fn=limit_stdout, timeout=10)
+        if result.returncode or result.stderr or (root / "copy").read_bytes() != raw:
+            raise AssertionError((cmd, result.returncode, result.stderr))
+        (root / "copy").unlink()

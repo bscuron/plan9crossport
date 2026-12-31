@@ -57,7 +57,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
             else => unreachable,
         };
     }
-    if (cmd == .tee) return tee(io, alloc, opts, args, out);
+    if (cmd == .tee) return tee(io, alloc, opts, args);
     if (!opts.decimal and !opts.hex and !opts.octal and !opts.char) {
         opts.decimal = true;
         opts.hex = true;
@@ -190,7 +190,17 @@ fn ignoreInterrupt() void {
     }
 }
 
-fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args, out: *Io.Writer) !u8 {
+fn teeOpenError(io: Io, path: []const u8, message: []const u8) void {
+    var buf: [1024]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &buf);
+    const w = &stderr.interface;
+    w.writeAll("tee: cannot open ") catch return;
+    utf.writeFmtString(w, path) catch return;
+    w.print(": {s}\n", .{message}) catch return;
+    w.flush() catch {};
+}
+
+fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args) !u8 {
     if (opts.ignore) ignoreInterrupt();
     const files = try alloc.alloc(Io.File, args.len);
     defer alloc.free(files);
@@ -198,7 +208,9 @@ fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args, out: *Io.Wri
     defer for (files[0..used]) |file| file.close(io);
     for (args) |path| {
         const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = !opts.append }) catch |err| {
-            std.debug.print("tee: cannot open {s}: {s}\n", .{ path, reason(err) });
+            // tee.c seeks even after a failed create with -a, so %r
+            // reports the last seek failure in that case.
+            teeOpenError(io, path, if (opts.append) "Bad file descriptor" else reason(err));
             continue;
         };
         if (opts.append) {
@@ -212,8 +224,9 @@ fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args, out: *Io.Wri
     while (true) {
         const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch break;
         for (files[0..used]) |file| file.writeStreamingAll(io, buf[0..n]) catch {};
-        try out.writeAll(buf[0..n]);
-        try out.flush();
+        // stdout is just the final destination in tee.c. Like a failed
+        // file write, a failed stdout write must not stop the others.
+        Io.File.stdout().writeStreamingAll(io, buf[0..n]) catch {};
     }
     return 0;
 }

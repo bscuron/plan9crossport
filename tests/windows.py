@@ -251,6 +251,17 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     if (cwd / "copied data").read_bytes() != raw:
         raise RuntimeError("tee changed binary data")
     run(prefix / "bin" / ("cat" + ext), ["copied data"], output=raw)
+    run(nine, ["tee", "-a", "copied data"], b"tail", output=b"tail")
+    if (cwd / "copied data").read_bytes() != raw + b"tail":
+        raise RuntimeError("tee -a did not append")
+    failed = run(nine, ["tee", "-a", "absent/out"], b"ok", output=b"ok")
+    if failed.stderr != b"tee: cannot open absent/out: Bad file descriptor\n":
+        raise RuntimeError(f"unexpected append error {failed.stderr!r}")
+    if os.name == "nt" and not desktop:
+        subprocess.run([sys.executable, str(Path(__file__).with_name("tee-interrupt.py").resolve()),
+                        str(prefix / "bin" / "tee.exe")], cwd=cwd, check=True, timeout=30,
+                       creationflags=subprocess.CREATE_NEW_CONSOLE)
+        print("tee console interruption passed", flush=True)
     # Upstream fsize returns status 1 even when every stat succeeds.
     run(nine, ["fsize", filename, "."], status=1,
         output=f"{filename}: {len(raw)}\n.: 0\n".encode())
