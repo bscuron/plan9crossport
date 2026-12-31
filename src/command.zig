@@ -8,6 +8,7 @@ pub const Command = enum {
     ramfs,
     rc,
     @"9p",
+    astro,
     date,
     calendar,
     units,

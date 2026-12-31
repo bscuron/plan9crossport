@@ -227,6 +227,13 @@ compare mapd guyou -m -g -b -t -
 compare mapd square -m -g -b -t -
 compare mapd hex -m -g 30 -b
 compare mapd tetra -m -g 30 -b
+printf '2024 4 8 0 0\n40 74 0\n' > "$tmp/input"
+compare astro -dl
+compare astro -djpl
+compare astro -dlsmop
+compare astro -dl -e sun moon
+compare astro -dlo
+compare astro -dl -c 2 -C .25
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1

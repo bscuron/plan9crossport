@@ -84,6 +84,7 @@ are separate processes and require an installation of their own.
 | `map projection [parameters] [-f features ...] [options]` | Select map feature files using MAPDIR |
 | `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
 | `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
+| `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |

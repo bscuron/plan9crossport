@@ -3,10 +3,10 @@ const Io = std.Io;
 const epoch = std.time.epoch;
 const Str = []const u8;
 const Args = []const [:0]const u8;
-const months = [_]Str{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+pub const months = [_]Str{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
 const heading = " S  M Tu  W Th  F  S";
 
-const Zone = struct {
+pub const Zone = struct {
     offset: i32 = 0,
     name: [3]u8 = "GMT".*,
 
@@ -17,7 +17,7 @@ const Zone = struct {
     }
 
     // Like lib9, use the initial block of 32-bit transitions in TZif v1 and v2.
-    fn lookup(data: Str, seconds: i64) Zone {
+    pub fn lookup(data: Str, seconds: i64) Zone {
         if (data.len < 44 or !std.mem.startsWith(u8, data, "TZif") or (data[4] != 0 and data[4] != '2')) return .{};
         const times: usize = std.mem.readInt(u32, data[32..36], .big);
         const types: usize = std.mem.readInt(u32, data[36..40], .big);
