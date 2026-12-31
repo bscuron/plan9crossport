@@ -1565,6 +1565,7 @@ const View = struct {
     header_heights: [9]i32 = @splat(0),
     target: Image,
     focus: u32 = 1,
+    scroll_hold: ?ScrollHold = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
     selection_owner: ?u32 = null,
@@ -2951,6 +2952,57 @@ const View = struct {
         }
         return at;
     }
+    // acme/scrl.c debounces the first press for 200 ms, then waits
+    // another 80 ms between steps. Keep servicing 9P and input meanwhile.
+    const ScrollHold = struct {
+        id: u32,
+        button: u32,
+        y: i32,
+        due: i64,
+    };
+    fn scrollWait(v: *View, now: i64) i32 {
+        const hold = v.scroll_hold orelse return 40;
+        if (hold.button == 2) return 40;
+        return @intCast(std.math.clamp(hold.due - now, 0, 40));
+    }
+    fn repeatScroll(v: *View, now: i64) !bool {
+        const hold = v.scroll_hold orelse return false;
+        if (hold.button == 2 or now < hold.due) return false;
+        v.scroll_hold.?.due = now + 80;
+        return v.scrollStep();
+    }
+    fn scrollStep(v: *View) !bool {
+        const hold = v.scroll_hold.?;
+        const w = v.host.get(hold.id) orelse {
+            v.scroll_hold = null;
+            return false;
+        };
+        const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
+        const height = draw.Dy(rect) - 2;
+        if (height <= 0) return false;
+        const y = std.math.clamp(hold.y - rect.min.y - 1, 0, height);
+        const before = w.origin;
+        const text = w.doc.body.items;
+        if (hold.button == 2) {
+            // Absolute positioning is proportional to runes, not UTF-8 bytes.
+            const n = runes(text) * @as(usize, @intCast(y)) / @as(usize, @intCast(height));
+            var pos = advance(text, 0, n);
+            if (pos >= w.dot.end) pos = backLines(text, pos, 2);
+            if (pos > 0 and text[pos - 1] != '\n') {
+                for (0..256) |_| {
+                    if (pos == text.len) break;
+                    pos = advance(text, pos, 1);
+                    if (text[pos - 1] == '\n') break;
+                }
+            }
+            w.origin = pos;
+        } else {
+            const down = (hold.button == 4) != v.host.reverse_scroll;
+            const lines: usize = @intCast(@divTrunc(y + @as(i32, @intFromBool(down)), v.bodyFont(w).height));
+            try v.scroll(w, down, lines);
+        }
+        return before != w.origin;
+    }
     fn wheel(v: *View, m: XWindow.Mouse, down: bool) !void {
         // Wheel input belongs to the text under the pointer. It neither
         // redirects keyboard input nor creates a window in an empty column.
@@ -3224,6 +3276,16 @@ const View = struct {
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
         v.shift = m.shift;
+        if (v.scroll_hold) |*hold| {
+            if (m.buttons & hold.button == 0) {
+                v.scroll_hold = null;
+                v.chord = m.buttons != 0;
+            } else if (m.y != hold.y) {
+                hold.y = m.y;
+                if (hold.button == 2) _ = try v.scrollStep();
+            }
+            return;
+        }
         if (v.sweep != null) return v.sweepMouse(m);
         if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
         if (pressed != 0) {
@@ -3286,16 +3348,9 @@ const View = struct {
             }
             return;
         }
-        if (m.x < v.pane(i).min.x + gutter and pressed & 7 != 0) {
-            const r = v.bodyArea(i, w);
-            const y: usize = @intCast(@max(0, m.y - r.min.y));
-            if (pressed & 2 != 0) {
-                w.origin = @min(text.len, y * text.len / @as(usize, @intCast(@max(1, draw.Dy(r)))));
-                while (w.origin > 0 and text[w.origin - 1] != '\n') w.origin -= 1;
-            } else {
-                const n = y / @as(usize, @intCast(v.bodyFont(w).height));
-                try v.scroll(w, (pressed & 4 != 0) != v.host.reverse_scroll, n);
-            }
+        if (m.x < v.pane(i).min.x + 12 and (pressed == 1 or pressed == 2 or pressed == 4)) {
+            v.scroll_hold = .{ .id = w.id, .button = pressed, .y = m.y, .due = Io.Timestamp.now(v.host.io, .awake).toMilliseconds() + 280 };
+            _ = try v.scrollStep();
             return;
         }
         if (m.buttons & 1 != 0 or pressed & 6 != 0) {
@@ -3357,7 +3412,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     var repaint = true;
     var pending: usize = 0;
     while (true) {
-        const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else 40)) try x.event() else .ignored;
+        const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds()))) try x.event() else .ignored;
         {
             try h.mutex.lock(io);
             defer h.mutex.unlock(io);
@@ -3399,6 +3454,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                 view.warning = @errorName(err);
             };
             if (view.closing) return;
+            if (view.scroll_hold != null and try view.repeatScroll(Io.Timestamp.now(io, .awake).toMilliseconds())) repaint = true;
             if (h.changed) repaint = true;
             h.changed = false;
             // A burst of typing or mouse motion needs only one redraw.
@@ -5225,4 +5281,41 @@ test "Acme wheels use the hovered pane height without moving typing focus" {
         try t.expectEqual(button == 16, w.tag_height > top);
         try t.expectEqual(focus, v.focus);
     }
+}
+
+test "scrollbar repeats after debounce without mouse motion and stops on button release" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 3 * (font.height + 1) + 10 * font.height + 2), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    for (0..50) |_| try w.doc.body.appendSlice(a, "λ\n");
+    for (0..50) |_| try w.doc.body.appendSlice(a, "x\n");
+    const y = v.bodyArea(0, w).min.y + 1;
+    const point = y + 2 * font.height;
+    try v.mouse(.{ .buttons = 4, .x = 4, .y = point, .time = 0 });
+    try t.expectEqual(6, w.origin);
+    const due = v.scroll_hold.?.due;
+    try t.expect(!try v.repeatScroll(due - 1));
+    try t.expect(try v.repeatScroll(due));
+    try t.expect(!try v.repeatScroll(due + 79));
+    try t.expect(try v.repeatScroll(due + 80));
+    try t.expectEqual(18, w.origin);
+    try v.mouse(.{ .buttons = 0, .x = 5, .y = point, .time = 5 });
+    try t.expect(!try v.repeatScroll(due + 160));
+    try v.mouse(.{ .buttons = 1, .x = 4, .y = point, .time = 6 });
+    try t.expect(try v.repeatScroll(v.scroll_hold.?.due));
+    try t.expectEqual(6, w.origin);
+    try v.mouse(.{ .buttons = 0, .x = 4, .y = point, .time = 7 });
+    try v.mouse(.{ .buttons = 2, .x = 4, .y = y + 5 * font.height, .time = 8 });
+    try t.expectEqual(144, w.origin);
+    try t.expect(!try v.repeatScroll(v.scroll_hold.?.due));
+    try v.mouse(.{ .buttons = 2, .x = 30, .y = y + 8 * font.height, .time = 9 });
+    try t.expectEqual(206, w.origin);
+    try v.mouse(.{ .buttons = 0, .x = 30, .y = y, .time = 10 });
+    try t.expectEqual(zero, w.dot);
 }
