@@ -50,6 +50,7 @@ are separate processes and require an installation of their own.
 | `split [-n lines] [-f stem] [-e exp] [-s suffix] [-ix] [file]` | Split by line count or pattern, naming pieces from captures |
 | `xd [-r] [-s] [-S] [-u] [-a{odx}] [formats] [file ...]` | Dump words, bytes, characters or runes with offsets |
 | `dd [-if file] [-of file] [-bs size] [-count n] [-conv list] ...` | Copy, reblock and convert records |
+| `du [-asfntuq] [-b blocksize] [file ...]` | Report disk use, byte counts, timestamps or qid paths |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |

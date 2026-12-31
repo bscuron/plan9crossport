@@ -78,6 +78,11 @@ done
 printf 'file %s/One\n1\n' "$tmp" | "$nine" split -x -e '^file (.*)' -s .txt
 test "$(cat "$tmp/One.txt")" = 1
 rm "$tmp/One.txt"
+compare du -s src
+compare du -an src README.md
+compare du -b2k src/main.zig
+compare du -aq src
+compare du -t README.md
 compare dd
 compare dd -bs 6 -conv swab,sync
 compare dd -ibs 3 -obs 4 -skip 1 -count 2
