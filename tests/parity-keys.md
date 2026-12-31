@@ -171,3 +171,28 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
 - **KEY-15** The trailing-space comparison is under CMD-20 in
   [the file checks](parity-files.md), along with the file and command
   findings for KEY-30 and KEY-33 through KEY-42.
+- **FS-27** See KEY-01 for `-b`. With a valid temporary dump and an
+  extra file argument, the installed reference loaded only the dump
+  containing `abc`. With an invalid dump, it opened the file and a
+  warning. The port previously returned Usage for both. Both paths
+  now work. The parse warning is shorter in Zig.
+  Using `-m` with private helper scripts showed that Acme asks
+  `mount9p - <mountpoint>` to mount a connected descriptor and
+  refuses to open the absolute mount point itself. The installed
+  test checks the connected Unix socket without mounting anything.
+  The Zig fallback passes the explicit service address to 9pfuse.
+  Actual kernel mounts and Windows mount support were not exercised.
+  The reference's `-D` enables libthread tracing to /tmp/acme.tlog.
+  The Zig port logs service and worker lifetimes to a new
+  `acme.tlog` in the private namespace, leaving stderr intact.
+- **FS-37, FS-38** Read the root directory with a private 9P client
+  and then walk to 1 and stat it. The reference listed 1 with mode
+  0700, while the stat named it `.` with mode 0500. The port used 1
+  and 0500 in both places. Both records now match the reference.
+  When the environment supplied a synthetic USER, upstream still
+  expected the local Unix account on attach. The port previously
+  accepted every name. It now accepts the configured username and
+  the native local account for interoperation, and rejects unrelated
+  names before allocating a fid. This is a protocol check, not client
+  authentication. The namespace permissions still control access.
+  The tests cover the native and Zig 9P clients and a private namespace.

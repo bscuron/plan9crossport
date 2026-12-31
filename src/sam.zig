@@ -163,6 +163,8 @@ const Editor = struct {
     limit: ?Range = null,
     acme_address: bool = false,
     acme_edit: bool = false,
+    nested: ?*AcmeNested = null,
+    unordered: bool = false,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
     owner: ?*Menu = null,
@@ -350,6 +352,7 @@ const Editor = struct {
             },
             '\'' => blk: {
                 _ = p.take();
+                if (e.acme_edit) return error.AcmeMarkAddress;
                 break :blk e.mark;
             },
             '$' => blk: {
@@ -433,16 +436,45 @@ const Editor = struct {
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
         if (d.start == d.end and s.len == 0) return;
-        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) return error.Sequence;
+        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) {
+            if (!e.acme_edit) return error.Sequence;
+            if (!e.unordered) try e.out.writeAll("warning: changes out of sequence\n");
+            e.unordered = true;
+        };
         try e.changes.append(e.a, .{ .range = d, .text = s });
     }
     fn beginChanges(e: *Editor) void {
+        e.unordered = false;
         e.changes.clearRetainingCapacity();
         e.substitution = null;
         e.transfer_dot = null;
     }
+    // Acme applies its edit log backwards. Overlapping changes can move a
+    // later target past EOF, so constrain the original rune addresses at
+    // each step. Leave the usual ordered path linear.
+    fn applyUnordered(e: *Editor) !Str {
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(e.a, e.text);
+        var i = e.changes.items.len;
+        while (i != 0) {
+            i -= 1;
+            const edit = e.changes.items[i];
+            const lo = offset(buf.items, runeCount(e.text[0..edit.range.start]));
+            const hi = offset(buf.items, runeCount(e.text[0..edit.range.end]));
+            try buf.replaceRange(e.a, lo, hi - lo, edit.text);
+            if (i == e.changes.items.len - 1) {
+                e.dot = span(lo, lo + edit.text.len);
+            } else {
+                for ([_]*usize{ &e.dot.start, &e.dot.end }) |point| {
+                    if (point.* > lo) point.* = @max(hi, point.*) - hi + lo + edit.text.len;
+                }
+            }
+        }
+        return buf.items;
+    }
     fn prepare(e: *Editor) !Str {
         try e.history.ensureUnusedCapacity(e.a, 1);
+        if (e.unordered) return e.applyUnordered();
         var result = Io.Writer.Allocating.init(e.a);
         var pos: usize = 0;
         var substart: ?usize = null;
@@ -511,6 +543,17 @@ const Editor = struct {
         if (std.mem.findScalar(u8, "efrw", cmd) != null and p.s.len > 0 and !blank) return error.Blank;
         if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
+        if (depth > 0 and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
+            if (e.nested) |plan| {
+                const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
+                if (plan.op != 0 and (plan.op != cmd or !std.mem.eql(u8, plan.arg, p.s))) return error.MixedCommands;
+                if (plan.ranges.getLastOrNull()) |last| if (last.end > where.start) return error.Sequence;
+                plan.op = cmd;
+                plan.arg = p.s;
+                try plan.ranges.append(e.a, where);
+                return;
+            }
+        }
         switch (cmd) {
             0 => if (!e.acme_edit and (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical)) try e.out.writeAll(s),
             'p' => try e.out.writeAll(s),
@@ -529,7 +572,9 @@ const Editor = struct {
                 }
                 if (e.acme_edit) e.substitution = d;
             },
-            'k' => e.mark = d,
+            'k' => if (e.acme_edit) return error.AcmeMarkCommand else {
+                e.mark = d;
+            },
             'd' => try e.change(d, ""),
             'a', 'i', 'c' => {
                 const delim = p.take();
@@ -1140,6 +1185,14 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
     return .{ .where = where, .command = p.s };
 }
 
+// The local Acme command dispatcher executes these ranges only after the
+// entire expression succeeds. Each offset refers to the original buffer.
+pub const AcmeNested = struct {
+    op: u8 = 0,
+    arg: Str = "",
+    ranges: std.ArrayList(Range) = .empty,
+};
+
 pub const AcmeFile = struct {
     name: Str,
     text: Str,
@@ -1149,7 +1202,7 @@ pub const AcmeFile = struct {
 
 /// Stage changes against existing Acme documents only. The editor owns
 /// file operations and processes. No Editor here has an IO or shell handle.
-pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str) !struct { output: Str, pattern: Str } {
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, nested: ?*AcmeNested) !struct { output: Str, pattern: Str } {
     var output = Io.Writer.Allocating.init(arena);
     const env = std.process.Environ.Map.init(arena);
     var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = previous };
@@ -1160,11 +1213,16 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true };
         try menu.files.append(arena, e);
     }
+    editors[0].nested = nested;
     menu.current = &editors[0];
     var reader = Io.Reader.fixed(script);
     while (try readCommand(arena, &reader, 0)) |cmd| {
         const current = menu.current.?;
         try current.command(cmd);
+        if (nested) |plan| if (plan.op != 0) {
+            for (files, editors) |f, *e| if (e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
+            if (reader.bufferedLen() != 0) return error.MixedCommands;
+        };
     }
     for (files, editors) |*f, *e| {
         f.text = e.text;

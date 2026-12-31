@@ -5,8 +5,8 @@ const X = @import("xclient.zig");
 const Str = []const u8;
 const desktops = [_]Str{ "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve" };
 const operations = [_]Str{ "New", "Reshape", "Move", "Delete", "Hide" };
-pub const Action = enum { new, reshape, move, delete, hide, restore, desktop };
-const Item = struct { label: [30]u8 = undefined, len: u8, action: Action, id: u32 };
+pub const Action = enum { new, reshape, move, delete, hide, restore, desktop, version };
+const Item = struct { label: [255]u8 = undefined, len: u8, action: Action, id: u32 };
 const defaults = [_]Str{ "lucm.latin1.9", "blit", "*-lucidatypewriter-bold-*-14-*-75-*", "*-lucidatypewriter-medium-*-12-*-75-*", "9x15bold", "fixed", "*" };
 
 fn choose(q: X.Query, preferred: ?Str) !Str {
@@ -67,7 +67,8 @@ pub const Menu = struct {
     pub fn add(menu: *Menu, label: Str, action: Action, id: u32) void {
         if (menu.n == menu.items.len or (menu.n + 1) * menu.row + 4 > menu.w.root_height) return;
         const item = &menu.items[menu.n];
-        const len = @min(label.len, 30);
+        // ImageText8 carries a single-byte character count.
+        const len = @min(label.len, item.label.len);
         item.* = .{ .action = action, .id = id, .len = @intCast(len) };
         @memcpy(item.label[0..len], label[0..len]);
         const width = menu.measure(item) + 4;

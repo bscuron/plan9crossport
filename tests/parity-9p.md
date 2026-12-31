@@ -62,4 +62,23 @@ Button 3 on 2/ opens the message and button 2 on Reply opens a clean
 draft with an Include line. The port lacked Mail and added Get to
 9P window labels ending in a slash. tests/acme-mail.py checks the
 captured tags and bodies with a local upas/fs fixture. No delivery is
-attempted. Post, mailbox changes, plumbing and multipart UI remain open.
+attempted. Post, plumbing and multipart UI remain open.
+
+For the mailbox operations I used installed Mail with ramfs supplying two
+fabricated messages and recorded the writes to mbox/ctl. Startup wrote
+`refresh`. Clicking Save in message 2 wrote `save stored 2/` and appended
+a tab and `[saved]` to the first menu line. Delmesg closed that message
+and marked its row with `(deleted)-`. Put wrote `delete mbox 2`, removed
+both lines of the row and left the menu clean. The expanded Acme Mail test
+checks the displayed changes, archive bytes, deferred deletion and Put,
+plus reopening a marked message and using UnDelmesg.
+
+The installed tree has no bin/upas/fs. The pinned upas/fs source handles
+local mbox deletion through the root ctl file. Mail expects the mailbox
+ctl file. The Zig service accepts both and provides local Save and refresh
+there. Run `NINE=zig-out/bin/9 sh tests/acme-mailfs.sh` with a built tree.
+It creates a private mailbox and namespace, checks unchanged message IDs
+and refuses a deletion after the backing file changes. Each existing 9P
+connection keeps its read snapshot. A new connection sees committed
+changes. Save currently accepts simple mailbox names beside the inbox.
+Absolute paths, nested destinations and symbolic links are excluded.

@@ -77,3 +77,40 @@ hidden-window restoration passed on both managers.
 * RIO-11 did not reproduce. Pressing button 2 during a button 1
   right-edge pull and releasing it first canceled the resize in both
   builds, leaving the original 360×230 client unchanged.
+
+* RIO-12 and 13. The hints probe launches disposable clients with
+  `-term`. In the reference, New started each command before a sweep.
+  The App client mapped at its requested position without a sweep.
+  The Term client stayed unmapped until a 415×275 sweep gave it a
+  407×267 body. A terminal sweep only 70 pixels wide was canceled.
+  Previously Zig launched no program before the gesture and accepted
+  the undersized rectangle. Both managers now pass these cases.
+  Like upstream, rio associates New with the next window carrying
+  WM_CLASS. An unrelated mapping can race a slow launch.
+* RIO-23 to 25 and 29. Click the inactive left border of overlapping
+  Xlib clients. The reference raised it, drew the red outline while
+  held still and left the size unchanged. Pulling it from x=298 to
+  698 crossed its opposite edge and yielded a 146×150 client at
+  (548,100). Zig had returned early on clicks, omitted the outline
+  until motion and canceled pulls across the far edge. A separate
+  XLowerWindow request lowered the client in Zig while the reference
+  ignored it. Both builds passed after the gesture and stacking fixes.
+* RIO-28 and 32. A 50-character hidden client name made the reference
+  menu 458 pixels wide. Zig truncated at 30 bytes and 278 pixels.
+  Shift-Control and button 2 displayed a 647×20 version popup in the
+  reference and a 35×36 desktop menu in the port. The probes now agree.
+  X11 ImageText8 labels are still limited to 255 bytes.
+
+* RIO-W3 and RIO-W4. On a private Wine desktop, post Delete and a
+  button 3 selection over a disposable child, holding Shift at release.
+  The old manager sent a normal close (exit 0) and plain Q then exited
+  rio. The updated controller checks exit 1, a surviving independent
+  client and a surviving manager. The forced path verifies membership
+  in rio's Windows job. Adopted applications still get WM_CLOSE.
+  The extra unmodified desktop keys have been removed.
+* RIO-W5. Kept the optional Windows live resize mode and Escape cancel.
+  Default behavior uses a red outline and commits on release.
+* RIO-W6. Windows now follows the X11 row threshold and button chord
+  rules described under RIO-10, 26 and 27. Hidden entries use up to
+  255 UTF-16 units, stop at a colon and fall back to class then no label.
+  Native icon labels and X11 WM_ICON_NAME are not interchangeable.

@@ -85,8 +85,7 @@ const Node = struct {
     fn stat(n: Node, h: *Host) p.Stat {
         const now: u32 = @intCast(Io.Timestamp.now(h.io, .real).toSeconds());
         return .{ .name = switch (n.kind) {
-            .root => ".",
-            .dir => h.windows.items[n.id - 1].number,
+            .root, .dir => ".",
             else => @tagName(n.kind),
         }, .qid = n.qid(), .uid = h.user, .gid = h.user, .muid = h.user, .atime = now, .mtime = now, .mode = n.mode() };
     }
@@ -566,6 +565,7 @@ const Window = struct {
         return .{ .start = @min(lo, pixels - 2), .end = @min(pixels, @max(lo + 2, hi)) };
     }
     fn getDirectory(w: *Window, h: *Host) !void {
+        if (h.selfMount(w.tag.items[0..w.name_len])) return error.SelfMount;
         var dir = try Io.Dir.cwd().openDir(h.io, w.tag.items[0..w.name_len], .{ .iterate = true });
         defer dir.close(h.io);
         var arena = std.heap.ArenaAllocator.init(h.a);
@@ -720,6 +720,7 @@ const Window = struct {
 
     const FileText = struct { text: []u8, state: DiskState, converted: bool = false };
     fn readText(h: *Host, name: Str) !FileText {
+        if (h.selfMount(name)) return error.SelfMount;
         const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
         const raw = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
         errdefer h.a.free(raw);
@@ -767,6 +768,7 @@ const Window = struct {
         }
     }
     fn saveFile(w: *Window, h: *Host, name: Str, automatic: bool) !void {
+        if (h.selfMount(name)) return error.SelfMount;
         const same = eq(name, w.tag.items[0..w.name_len]);
         const disk = Stamp.get(h.io, name);
         if (disk == null and automatic) {
@@ -1125,6 +1127,11 @@ const Header = struct {
 };
 
 const Host = struct {
+    mountpoint: ?Str = null,
+    native_user: ?Str = null,
+    debug_threads: bool = false,
+    log_file: ?Io.File = null,
+
     edit_pattern: Buffer = .empty,
     // Scoped to a single UI dispatch under mutex. Asynchronous file
     // operations pass explicit origins when they acquire the same lock.
@@ -1491,7 +1498,19 @@ const Host = struct {
         }
         h.changed = true;
     }
+    fn selfMount(h: *const Host, path: Str) bool {
+        const root = h.mountpoint orelse return false;
+        if (!std.mem.startsWith(u8, path, root)) return false;
+        return path.len == root.len or (root.len > 0 and std.fs.path.isSep(root[root.len - 1])) or std.fs.path.isSep(path[root.len]);
+    }
+    fn trace(h: *Host, message: Str) void {
+        const file = h.log_file orelse return;
+        file.writeStreamingAll(h.io, message) catch {};
+    }
+
     fn session(h: *Host, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
+        h.trace("acme: client worker started\n");
+        defer h.trace("acme: client worker stopped\n");
         var s = Session{ .h = h };
         defer {
             h.mutex.lockUncancelable(h.io);
@@ -1573,7 +1592,14 @@ const Listing = struct {
         var index: usize = roots.len;
         for (l.h.windows.items) |w| {
             if (w.deleted) continue;
-            if (index == i) return (Node{ .kind = .dir, .id = w.id }).stat(l.h);
+            if (index == i) {
+                // fsysread synthesizes numeric directory entries. A direct
+                // stat after walking to that directory describes ".".
+                var entry = (Node{ .kind = .dir, .id = w.id }).stat(l.h);
+                entry.name = w.number;
+                entry.mode = 0x80000000 | 0o700;
+                return entry;
+            }
             index += 1;
         }
         return null;
@@ -2052,6 +2078,7 @@ const Session = struct {
                 return .{ .kind = .Rversion, .msize = s.limit, .version = "9P2000" };
             },
             .Tattach => {
+                if (!eq(t.uname, h.user) and !(h.native_user != null and eq(t.uname, h.native_user.?))) return failure("permission denied");
                 if (s.fids.contains(t.fid)) return failure("duplicate fid");
                 try s.fids.put(h.a, t.fid, .{});
                 return .{ .kind = .Rattach, .qid = (Node{}).qid() };
@@ -2189,6 +2216,8 @@ const Command = struct {
     collecting: bool = false,
     generation: u64 = 0,
     where: Range = zero,
+    ranges: []const Range = &.{},
+    original: Str = "",
     fn free(job: *Command) void {
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
@@ -2201,6 +2230,9 @@ const Command = struct {
     }
     const Context = enum { window, local, header };
     fn launch(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context) !void {
+        return launchRanges(h, owner, script, address, list, chord_address, context, &.{});
+    }
+    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range) !void {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -2232,9 +2264,15 @@ const Command = struct {
         const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
         if (command.len == 0) return error.InvalidCommand;
         job.where = where;
+        if (ranges.len > 0) {
+            job.ranges = try a.dupe(Range, ranges);
+            job.original = try a.dupe(u8, owner.?.doc.body.items);
+            job.where = .{ .start = ranges[0].start, .end = ranges[ranges.len - 1].end };
+        }
         if (!job.local and (mode == '|' or mode == '>')) job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
         job.replace = !job.local and owner != null and (mode == '|' or mode == '<');
-        const first = script[0 .. std.mem.findAny(u8, script, " \t\r\n") orelse script.len];
+        const label = if (ranges.len != 0) command else script;
+        const first = label[0 .. std.mem.findAny(u8, label, " \t\r\n") orelse label.len];
         job.label = try a.dupe(u8, std.fs.path.basename(first));
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
@@ -2300,6 +2338,36 @@ const Command = struct {
         try h.outputIn(job.id, job.output_dir, bytes);
     }
     fn capture(job: *Command) !Result {
+        if (job.ranges.len == 0) return job.captureOne();
+        const h = job.host;
+        const a = job.arena.allocator();
+        const has_input = job.input != null;
+        var out = Io.Writer.Allocating.init(a);
+        var diagnostics = Io.Writer.Allocating.init(a);
+        var pos = job.where.start;
+        for (job.ranges) |r| {
+            if (has_input) job.input = job.original[r.start..r.end];
+            const result = try job.captureOne();
+            try diagnostics.writer.writeAll(result.diagnostics);
+            if (!result.success) return .{ .diagnostics = diagnostics.written() };
+            if (job.replace) {
+                try out.writer.writeAll(job.original[pos..r.start]);
+                // A child may write to editout as well as stdout.
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                const w = h.get(job.id) orelse return error.NoWindow;
+                if (w.doc.generation != job.generation) return error.SelectionChanged;
+                if (w.edit_output) |*buf| {
+                    try out.writer.writeAll(buf.items);
+                    buf.clearRetainingCapacity();
+                }
+                try out.writer.writeAll(result.out);
+            }
+            pos = r.end;
+        }
+        return .{ .out = out.written(), .diagnostics = diagnostics.written(), .success = true };
+    }
+    fn captureOne(job: *Command) !Result {
         const shell = job.env.get("acmeshell") orelse "";
         return @import("editorpipe.zig").capture(job.host.io, job.arena.allocator(), .{
             .runner = job.bin,
@@ -2366,6 +2434,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
     defer h.deinit();
+    h.native_user = try @import("ls.zig").localUser(io, a);
+    defer if (h.native_user) |account| a.free(account);
     var load_file: ?Str = null;
     var rest = args;
     while (rest.len > 0 and rest[0].len > 1 and rest[0][0] == '-') {
@@ -2375,12 +2445,17 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         for (arg[1..], 2..) |flag, next| switch (flag) {
             'a' => h.autoindent = true,
             'b' => h.click_focus = true,
+            'D' => h.debug_threads = true,
             'r' => h.reverse_scroll = true,
-            'c', 'W', 'f', 'F', 'l' => {
+            'c', 'W', 'f', 'F', 'l', 'm' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
                 switch (flag) {
                     'f', 'F' => h.fonts[@intFromBool(flag == 'F')] = value,
                     'l' => load_file = value,
+                    'm' => {
+                        if (value.len == 0) return error.Usage;
+                        h.mountpoint = value;
+                    },
                     'W' => {
                         h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage;
                         h.explicit_size = true;
@@ -2397,6 +2472,9 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             else => return error.Usage,
         };
     }
+    const mountpoint = if (h.mountpoint) |dir| try std.fs.path.resolve(a, &.{ cwd, dir }) else null;
+    defer if (mountpoint) |dir| a.free(dir);
+    h.mountpoint = mountpoint;
     var load_failure: ?anyerror = null;
     const state = if (load_file) |file| Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
@@ -2419,11 +2497,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     h.size = desktop.size;
     h.high_dpi = desktop.high();
     if (state) |data| {
-        if (rest.len != 0) return error.Usage;
         h.loadInitial(data) catch |err| {
             if (err == error.OutOfMemory) return err;
             load_failure = err;
         };
+        if (load_failure == null) rest = &.{};
     }
     var main_font = try Font.openDpiAt(io, a, root, h.fonts[0], h.high_dpi);
     defer main_font.deinit();
@@ -2433,6 +2511,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     for (rest) |arg| {
         const path = try std.fs.path.resolve(a, &.{ cwd, arg });
         defer a.free(path);
+        if (h.selfMount(path)) {
+            _ = try h.create(path);
+            try h.warn("will not open self mount point {s}\n", .{path});
+            continue;
+        }
         const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => {
                 _ = try h.create(path);
@@ -2469,7 +2552,9 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         return 0;
     }
     if (load_failure) |err| try h.loadWarning(load_file.?, err);
-    try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
+    var listener = try post.listen(io, a, user, env, "acme");
+    defer listener.deinit(io);
+    try service(&listener, &h);
     return 0;
 }
 test "selection replacement maps UTF-8 byte offsets to rune addresses" {
@@ -3636,6 +3721,7 @@ const View = struct {
     fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !void {
         const h = v.host;
         if (v.existingPath(path)) |other| return v.activate(other.id);
+        if (h.selfMount(path)) return error.FileNotFound;
         const info: ?Io.File.Stat = Io.Dir.cwd().statFile(h.io, path, .{}) catch |err| if (allow_missing and err == error.FileNotFound) null else return err;
         if (info) |s| if (s.kind != .directory and s.kind != .file) return error.NotRegularFile;
         const name = if (info != null and info.?.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
@@ -3707,6 +3793,7 @@ const View = struct {
     }
     fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
+        if (v.host.selfMount(path)) return false;
         _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.NameTooLong => return false,
             else => return err,
@@ -3976,7 +4063,7 @@ const View = struct {
                 // Never route these through the file or process dispatcher.
                 const line = std.mem.trim(u8, needle, " \t\r\n");
                 if (line.len > 4 and eq(commandWord(line), "Edit"))
-                    return v.editMemory(w, std.mem.trimStart(u8, line[4..], " \t\r\n"));
+                    return v.evaluateEdit(w, std.mem.trimStart(u8, line[4..], " \t\r\n"), false);
                 if (!builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
@@ -4120,9 +4207,9 @@ const View = struct {
     }
     fn editCommand(v: *View, w: *Window, script: Str) !void {
         if (try v.editFileCommand(w, script)) return;
-        try v.editMemory(w, script);
+        try v.evaluateEdit(w, script, true);
     }
-    fn editMemory(v: *View, w: *Window, script: Str) !void {
+    fn evaluateEdit(v: *View, w: *Window, script: Str, local: bool) !void {
         const h = v.host;
         var arena = std.heap.ArenaAllocator.init(h.a);
         defer arena.deinit();
@@ -4139,11 +4226,45 @@ const View = struct {
         }
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
-        const result = try sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items);
+        var nested: sam.AcmeNested = .{};
+        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, if (local) &nested else null) catch |err| switch (err) {
+            error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
+            error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
+            else => return err,
+        };
         if (!eq(h.edit_pattern.items, result.pattern)) {
             try h.edit_pattern.ensureTotalCapacity(h.a, result.pattern.len);
             h.edit_pattern.clearRetainingCapacity();
             h.edit_pattern.appendSliceAssumeCapacity(result.pattern);
+        }
+        if (nested.op != 0) {
+            const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
+            const ranges = nested.ranges.items;
+            if (nested.op == 'r' and ranges.len > 1) {
+                const path = if (nested.arg.len == 0) try w.path() else try v.editPath(w, a, nested.arg);
+                const info = try Io.Dir.cwd().statFile(h.io, path, .{});
+                if (info.kind != .file) return error.NotRegularFile;
+                const file = try Window.readText(h, path);
+                defer h.a.free(file.text);
+                const old = w.doc.body.items;
+                var out = Io.Writer.Allocating.init(a);
+                var pos: usize = 0;
+                for (ranges) |r| {
+                    try out.writer.writeAll(old[pos..r.start]);
+                    try out.writer.writeAll(file.text);
+                    pos = r.end;
+                }
+                try out.writer.writeAll(old[pos..]);
+                var f = buffers[0];
+                f.text = out.written();
+                f.dot = zero;
+                return applyEdit(h, w, f);
+            }
+            if (std.mem.findScalar(u8, "erw", nested.op) != null) {
+                for (ranges) |r| try v.editFileIO(w, r, cmd);
+                return;
+            }
+            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges);
         }
         for (windows.items, buffers) |win, f| {
             if (!eq(win.doc.body.items, f.text) or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
@@ -4223,9 +4344,10 @@ const View = struct {
         const whole = where.start == 0 and where.end == w.doc.body.items.len;
         if (op == 'w') {
             if (same and whole) return w.putFile(h);
-            // A new target has no trusted file identity. An export must
-            // not replace an unrelated existing file or mark the source clean.
-            const stamp = try Stamp.save(h.io, path, if (same and w.doc.stamp != null) w.doc.stamp.?.stamp else null, w.doc.body.items[where.start..where.end]);
+            // An explicit export may replace an existing file. Recheck its
+            // identity on the open handle, as for Put with a filename.
+            const expected = if (!same) Stamp.get(h.io, path) else if (w.doc.stamp) |old| old.stamp else null;
+            const stamp = try Stamp.save(h.io, path, expected, w.doc.body.items[where.start..where.end]);
             if (w.name_len == 0) try w.changeName(h, path);
             if (eq(w.tag.items[0..w.name_len], path)) {
                 w.doc.stamp = .init(stamp, w.doc.body.items[where.start..where.end]);
@@ -5644,7 +5766,56 @@ const View = struct {
         }
     }
 };
+// Keep the 9P server responsive while the optional mount helper runs.
+// mount9p takes a connected descriptor. 9pfuse accepts the service address.
+fn mountWorker(h: *Host, path: Str, target: Str) Io.Cancelable!void {
+    mountService(h, path, target) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        std.debug.print("acme: mount {s}: {s}\n", .{ target, @errorName(err) });
+    };
+}
+fn mountService(h: *Host, path: Str, target: Str) !void {
+    if (@import("builtin").os.tag == .windows) return error.UnsupportedMount;
+    const io = h.io;
+    const endpoint = try Io.net.UnixAddress.init(path);
+    const stream = try endpoint.connect(io);
+    defer stream.close(io);
+    const input: Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "mount9p", "-", target },
+        .environ_map = h.command_env,
+        .stdin = .{ .file = input },
+    }) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            const addr = try std.fmt.allocPrint(std.heap.page_allocator, "unix!{s}", .{path});
+            defer std.heap.page_allocator.free(addr);
+            break :blk try std.process.spawn(io, .{ .argv = &.{ "9pfuse", addr, target }, .environ_map = h.command_env, .stdin = .ignore });
+        },
+        else => return err,
+    };
+    defer child.kill(io);
+    switch (try child.wait(io)) {
+        .exited => |status| if (status != 0) return error.MountFailed,
+        else => return error.MountFailed,
+    }
+}
 fn service(s: *post.Service, h: *Host) !void {
+    // libthread's -D writes a thread log. Keep this worker log in the
+    // private namespace and leave the application's stderr intact.
+    if (h.debug_threads) {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}.tlog", .{s.path});
+        h.log_file = Io.Dir.cwd().createFile(h.io, path, .{ .exclusive = true }) catch |err| blk: {
+            std.debug.print("acme: {s}: {s}\n", .{ path, @errorName(err) });
+            break :blk null;
+        };
+    }
+    defer if (h.log_file) |f| f.close(h.io);
+    h.trace("acme: 9P service started\n");
+    defer h.trace("acme: 9P service stopped\n");
+    var group: Io.Group = .init;
+    defer group.cancel(h.io);
+    if (h.mountpoint) |target| try group.concurrent(h.io, mountWorker, .{ h, s.path, target });
     try s.run(h.io, h, Host.session);
 }
 fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alternate: *Font, start_directory: bool, desktop: @import("window.zig").Desktop) !void {
@@ -6314,6 +6485,12 @@ test "Acme Edit selects, prints addresses, reuses patterns and groups changes ac
     try t.expectEqualStrings("hitwO\nend", w.doc.body.items);
     try w.history(&h, false);
     try t.expectEqualStrings("One\ntwO\nOne\n", w.doc.body.items);
+    try v.editCommand(w, "1k");
+    try v.editCommand(w, "'p");
+    try v.editCommand(w, ",{\n3c/END/\n1c/HI/\n}");
+    try t.expectEqualStrings("HItwO\nOnEND", w.doc.body.items);
+    try t.expectEqualStrings("HI", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expect(std.mem.endsWith(u8, h.windows.items[1].doc.body.items, "Edit: unknown command k\nEdit: can't handle '\nwarning: changes out of sequence\n"));
 }
 
 test "Acme Look wraps and Edit applies sam substitutions as one undoable change" {
@@ -7508,6 +7685,20 @@ test "Acme QIDs and editout permissions match the idle file service" {
     const w = try h.create("");
     const dir = Node{ .kind = .dir, .id = w.id };
     try t.expectEqual(0x100, dir.qid().path);
+    try t.expectEqualStrings(".", dir.stat(&h).name);
+    try t.expectEqual(0x80000000 | 0o500, dir.stat(&h).mode);
+    const windows = Listing{ .h = &h, .node = .{} };
+    const one = windows.generate(roots.len).?;
+    try t.expectEqualStrings("1", one.name);
+    try t.expectEqual(0x80000000 | 0o700, one.mode);
+    h.native_user = "local";
+    for ([_]Str{ "test", "local", "unrelated" }, 10..) |user, fid| {
+        const attach = try s.dispatch(&.{ .kind = .Tattach, .fid = @intCast(fid), .uname = user }, h.io);
+        if (eq(user, "unrelated")) {
+            try t.expectEqualStrings("permission denied", attach.ename);
+            try t.expect(!s.fids.contains(@intCast(fid)));
+        } else try t.expectEqual(.Rattach, attach.kind);
+    }
     for ([_]Kind{ .body, .tag }, [_]u64{ 0x10b, 0x113 }) |kind, path| {
         const stat = (Node{ .kind = kind, .id = w.id }).stat(&h);
         try t.expectEqual(path, stat.qid.path);
@@ -7875,7 +8066,10 @@ test "Acme Edit e r w resolve local addresses and check file identity before sav
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings("λ\r\n", try tmp.dir.readFile(t.io, "exported", &buf));
     try t.expect(w.doc.dirty);
-    try t.expectError(error.PathAlreadyExists, v.submitEntry(w));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "exported", .data = "old contents" });
+    try v.submitEntry(w);
+    try t.expectEqualStrings("λ\r\n", try tmp.dir.readFile(t.io, "exported", &buf));
+    try t.expect(w.doc.dirty);
     try v.requestEntry(.edit, "w");
     try v.submitEntry(w);
     try t.expect(!w.doc.dirty);
