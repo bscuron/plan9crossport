@@ -702,6 +702,13 @@ Run `sh tests/compare.sh` from the project root for optional output and exit sta
 It expects a built plan9port at `../plan9port` or the directory named by
 `PLAN9`. The Zig tests run independently and use an ephemeral loopback TCP socket.
 
+For larger text fixtures, run `sh tests/awk.sh`, `sh tests/editors.sh`,
+`sh tests/troff.sh` and `sh tests/generators.sh`. The generator comparisons
+compile the resulting C with the host compiler. To compare terminal output
+for every installed manual page, run `python3 tests/manual-pages.py --report`.
+This reports formatting differences and reference crashes separately. Omit
+`--report` for a strict comparison or specify pages such as `echo.1 9p.3`.
+
 Use `zig build check -Dtarget=x86_64-windows` to compile the commands
 and tests for a foreign target without running them. To install cross-builds
 in separate directories, run
