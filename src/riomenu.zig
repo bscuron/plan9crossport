@@ -7,8 +7,19 @@ const desktops = [_]Str{ "One", "Two", "Three", "Four", "Five", "Six", "Seven", 
 const operations = [_]Str{ "New", "Reshape", "Move", "Delete", "Hide" };
 pub const Action = enum { new, reshape, move, delete, hide, restore, desktop };
 const Item = struct { label: [30]u8 = undefined, len: u8, action: Action, id: u32 };
-const row = 18;
-const width = 190;
+const defaults = [_]Str{ "lucm.latin1.9", "blit", "*-lucidatypewriter-bold-*-14-*-75-*", "*-lucidatypewriter-medium-*-12-*-75-*", "9x15bold", "fixed", "*" };
+
+fn choose(q: X.Query, preferred: ?Str) !Str {
+    for (0..defaults.len + 1) |i| {
+        const pattern = if (i == 0) preferred orelse continue else defaults[i - 1];
+        if (pattern.len > 1024) return error.BadFont;
+        const r = try q.ask(49, &.{1 | (@as(u32, @intCast(pattern.len)) << 16)}, pattern);
+        if (X.half(&r.msg, 8) == 0) continue;
+        if (r.data.len == 0 or r.data[0] >= r.data.len) return error.BadFont;
+        return r.data[1..][0..r.data[0]];
+    }
+    return error.BadFont;
+}
 pub const Menu = struct {
     w: *Window,
     items: [128]Item = undefined,
@@ -17,26 +28,56 @@ pub const Menu = struct {
     x: i32 = 0,
     y: i32 = 0,
     button: u8 = 0,
-    pub fn init(w: *Window, name: Str) !Menu {
-        if (name.len > 1024) return error.BadFont;
+    width: u32 = 0,
+    row: u32,
+    ascent: u32,
+    widths: [256]u16,
+    last: [2]usize = .{ 0, 0 },
+
+    pub fn init(w: *Window, a: std.mem.Allocator, preferred: ?Str) !Menu {
+        const q = X.Query{ .w = w, .a = a };
+        const name = try choose(q, preferred);
         try w.request(45, 0, &.{ w.id + 2, @intCast(name.len) }, name);
-        // Explicit override-redirect prevents other managers claiming the menu.
-        try w.request(2, 0, &.{ w.id, 522, 0xeaffff, 0, 1 }, "");
-        try w.request(12, 0, &.{ w.id, 16, 1 }, "");
-        try w.request(55, 0, &.{ w.id + 1, w.id, 0x400c, 0, 0xeaffff, w.id + 2 }, "");
-        (X.Query{ .w = w, .a = std.heap.page_allocator }).sync() catch return error.BadFont;
-        return .{ .w = w };
+        const r = try q.ask(47, &.{w.id + 2}, "");
+        if (r.data.len < 28) return error.BadFont;
+        const ascent = X.signed(r.data, 20);
+        const row = ascent + X.signed(r.data, 22) + 1;
+        if (row < 2 or row > 1024 or ascent < 0) return error.BadFont;
+        // QueryFont contains two bounding boxes, a property list, then
+        // optional per-character metrics for proportional fonts.
+        const first = X.half(r.data, 8);
+        const metrics = 28 + @as(usize, X.half(r.data, 14)) * 8;
+        const count = X.word(r.data, 24);
+        if (metrics > r.data.len or count > (r.data.len - metrics) / 12) return error.BadFont;
+        var menu = Menu{ .w = w, .ascent = @intCast(ascent), .row = @intCast(row), .widths = @splat(X.half(&r.msg, 28)) };
+        for (&menu.widths, 0..) |*advance, i| {
+            if (i >= first and i - first < count) advance.* = @intCast(@max(0, X.signed(r.data, metrics + (i - first) * 12 + 4)));
+        }
+        try w.request(2, 0, &.{ w.id, 522, 0xe9ffe9, 0x88cc88, 1 }, "");
+        try w.request(12, 0, &.{ w.id, 16, 2 }, "");
+        try w.request(55, 0, &.{ w.id + 1, w.id, 0x400c, 0, 0xe9ffe9, w.id + 2 }, "");
+        try q.sync();
+        return menu;
+    }
+    fn measure(menu: *Menu, item: *const Item) u32 {
+        var total: u32 = 0;
+        for (item.label[0..item.len]) |ch| total += menu.widths[ch];
+        return total;
     }
     pub fn add(menu: *Menu, label: Str, action: Action, id: u32) void {
-        if (menu.n == menu.items.len or (menu.n + 1) * row > menu.w.root_height) return;
+        if (menu.n == menu.items.len or (menu.n + 1) * menu.row + 4 > menu.w.root_height) return;
         const item = &menu.items[menu.n];
         const len = @min(label.len, 30);
         item.* = .{ .action = action, .id = id, .len = @intCast(len) };
         @memcpy(item.label[0..len], label[0..len]);
+        const width = menu.measure(item) + 4;
+        if (width > 65535) return;
+        menu.width = @max(menu.width, width);
         menu.n += 1;
     }
     pub fn start(menu: *Menu, button: u8, count: u8) void {
         menu.n = 0;
+        menu.width = 0;
         menu.button = button;
         menu.selected = null;
         if (button == 2) {
@@ -48,29 +89,37 @@ pub const Menu = struct {
     pub fn open(menu: *Menu, x: i32, y: i32) !void {
         if (menu.n == 0) return;
         const w = menu.w;
-        const height: i32 = @intCast(row * menu.n);
-        menu.x = std.math.clamp(x - width / 2, 0, @max(0, @as(i32, w.root_width) - width - 2));
-        menu.y = std.math.clamp(y - row / 2, 0, @max(0, @as(i32, w.root_height) - height - 2));
-        try w.request(12, 0, &.{ w.id, 79, @intCast(menu.x), @intCast(menu.y), width, @intCast(height), 0 }, "");
+        const height: i32 = @intCast(menu.row * menu.n);
+        const width: i32 = @intCast(menu.width);
+        const index = @min(menu.last[menu.button - 2], menu.n - 1);
+        const offset: i32 = @intCast(index * menu.row + menu.row / 2);
+        const half = @divTrunc(width, 2);
+        menu.x = std.math.clamp(x - half, 0, @max(0, @as(i32, w.root_width) - width - 4));
+        menu.y = std.math.clamp(y - offset, 0, @max(0, @as(i32, w.root_height) - height - 4));
+        if (menu.x + half != x or menu.y + offset != y) {
+            const point = @as(u32, @intCast(menu.x + half)) | (@as(u32, @intCast(menu.y + offset)) << 16);
+            try w.request(41, 0, &.{ 0, w.root, 0, 0, point }, "");
+        }
+        try w.request(12, 0, &.{ w.id, 79, @intCast(menu.x), @intCast(menu.y), menu.width, @intCast(height), 0 }, "");
         try w.request(8, 0, &.{w.id}, "");
         try w.request(61, 0, &.{ w.id, 0, 0 }, "");
         for (0..menu.n) |i| try menu.paint(i, false);
-        try menu.motion(x, y);
+        try menu.motion(menu.x + half, menu.y + offset);
     }
     fn paint(menu: *Menu, i: usize, highlight: bool) !void {
         const w = menu.w;
         const item = &menu.items[i];
-        const fg: u32 = if (highlight) 0x003366 else 0xeaffff;
-        const bg: u32 = if (highlight) 0xffffff else 0;
-        const y: u32 = @intCast(row * i);
+        const fg: u32 = if (highlight) 0x448844 else 0xe9ffe9;
+        const bg: u32 = if (highlight) 0xe9ffe9 else 0;
+        const y: u32 = @intCast(menu.row * i);
         try w.request(56, 0, &.{ w.id + 1, 4, fg }, "");
-        try w.request(70, 0, &.{ w.id, w.id + 1, y << 16, width | (row << 16) }, "");
+        try w.request(70, 0, &.{ w.id, w.id + 1, y << 16, menu.width | (menu.row << 16) }, "");
         try w.request(56, 0, &.{ w.id + 1, 12, bg, fg }, "");
-        try w.request(76, item.len, &.{ w.id, w.id + 1, 5 | ((y + 13) << 16) }, item.label[0..item.len]);
+        try w.request(76, item.len, &.{ w.id, w.id + 1, (menu.width - menu.measure(item)) / 2 | ((y + menu.ascent + 1) << 16) }, item.label[0..item.len]);
     }
     pub fn hit(menu: *Menu, x: i32, y: i32) ?usize {
-        if (x <= menu.x or y <= menu.y or x > menu.x + width) return null;
-        const i: usize = @intCast(@divTrunc(y - menu.y - 1, row));
+        if (x < menu.x + 2 or y < menu.y + 2 or x >= menu.x + 2 + @as(i32, @intCast(menu.width))) return null;
+        const i: usize = @as(usize, @intCast(y - menu.y - 2)) / menu.row;
         return if (i < menu.n) i else null;
     }
     pub fn motion(menu: *Menu, x: i32, y: i32) !void {
@@ -85,6 +134,7 @@ pub const Menu = struct {
         defer menu.n = 0;
         if (button != menu.button) return null;
         const i = menu.hit(x, y) orelse return null;
+        menu.last[button - 2] = i;
         return menu.items[i];
     }
 };

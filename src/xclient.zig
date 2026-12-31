@@ -36,7 +36,7 @@ const Reply = struct { msg: Message, data: Str };
 pub const Query = struct {
     w: *Window,
     a: Alloc,
-    fn ask(q: Query, op: u8, words: []const u32, data: Str) !Reply {
+    pub fn ask(q: Query, op: u8, words: []const u32, data: Str) !Reply {
         try q.w.request(op, 0, words, data);
         try q.w.output.interface.flush();
         var msg: Message = undefined;
