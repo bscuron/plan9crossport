@@ -135,3 +135,6 @@ apply education discussion partition mapping
 ROFF
 compare nroff
 compare troff
+# Cross-page hyphenation, conditional macros, measured tabs and translations.
+python3 tests/manual-pages.py acme.1 db.1 dc.1 eqn.1 tbl.1 9p.3 allocimage.3 \
+    auth.3 authsrv.3 html.3 memlayer.3 ndb.3 rsa.3 man.7 mpictures.7 ms.7 plot.7 venti.8

@@ -15,53 +15,63 @@ fn trim(s: Str) Str {
     return std.mem.trim(u8, s, " \t\r");
 }
 fn arg(rest: *Str) Str {
-    var s = trim(rest.*);
+    return parseArg(rest, " \t\r");
+}
+fn macroArg(rest: *Str) Str {
+    return parseArg(rest, " \r");
+}
+fn parseArg(rest: *Str, delimiters: Str) Str {
+    var s = std.mem.trim(u8, rest.*, delimiters);
     if (s.len == 0) return "";
     const quoted = s[0] == '"';
     if (quoted) s = s[1..];
     var n: usize = 0;
     while (n < s.len) : (n += 1) {
-        if (if (quoted) s[n] == '"' else s[n] == ' ' or s[n] == '\t') break;
+        if (if (quoted) s[n] == '"' else std.mem.findScalar(u8, delimiters, s[n]) != null) break;
         if (s[n] == '\\' and n + 1 < s.len) n += 1;
     }
-    rest.* = trim(s[@min(s.len, n + 1)..]);
+    rest.* = std.mem.trim(u8, s[@min(s.len, n + 1)..], delimiters);
     return s[0..n];
 }
 fn args(a: Allocator, s: Str, delimiter: Str) !Str {
     var parts: std.ArrayList(Str) = .empty;
-    var rest = trim(s);
-    while (rest.len > 0) try parts.append(a, arg(&rest));
+    var rest = std.mem.trim(u8, s, " \r");
+    while (rest.len > 0) try parts.append(a, macroArg(&rest));
     return std.mem.join(a, delimiter, parts.items);
 }
 fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
-    var rest = trim(input);
+    var rest = std.mem.trim(u8, input, " \r");
     if (eq(cmd, "MR")) {
-        const page = arg(&rest);
-        const sec = arg(&rest);
-        const suffix = arg(&rest);
+        const page = macroArg(&rest);
+        const sec = macroArg(&rest);
+        const suffix = macroArg(&rest);
         return try std.fmt.allocPrint(a, "{s}({s}){s}", .{ page, sec, suffix });
     }
     if (eq(cmd, "HR")) {
-        const url = arg(&rest);
-        const label = arg(&rest);
-        const suffix = arg(&rest);
-        const prefix = arg(&rest);
+        const url = macroArg(&rest);
+        const label = macroArg(&rest);
+        const suffix = macroArg(&rest);
+        const prefix = macroArg(&rest);
         return try std.mem.concat(a, u8, &.{ prefix, if (label.len == 0) url else label, suffix });
     }
     if (eq(cmd, "RL") and terminal) {
-        const first = arg(&rest);
-        const second = arg(&rest);
-        const last = arg(&rest);
+        const first = macroArg(&rest);
+        const second = macroArg(&rest);
+        const last = macroArg(&rest);
         return try std.mem.concat(a, u8, &.{ first, "\x60", second, "'", last });
     }
-    if (cmd.len == 0 or cmd.len > 2 or std.mem.findNone(u8, cmd, "BILR") != null) return null;
+    if (cmd.len == 1) {
+        if (std.mem.findScalar(u8, "BIL", cmd[0]) == null) return null;
+    } else if (cmd.len != 2 or std.mem.findNone(u8, cmd, "BIR") != null or cmd[0] == cmd[1]) {
+        if (!eq(cmd, "RL") and !eq(cmd, "LR")) return null;
+    }
     var limited = rest;
-    for (0..6) |_| _ = arg(&limited);
+    for (0..6) |_| _ = macroArg(&limited);
     const all = try args(a, input[0 .. input.len - limited.len], if (cmd.len == 1) " " else "");
     if (input.len == 0) return "";
     if (starts(cmd, "L") and terminal) {
-        const first = if (cmd.len == 1) all else arg(&rest);
-        return try std.mem.concat(a, u8, &.{ "\x60", first, "'", if (cmd.len > 1) try args(a, rest, "") else "" });
+        const first = if (cmd.len == 1) all else macroArg(&rest);
+        return try std.mem.concat(a, u8, &.{ "\x60", first, "'", if (cmd.len > 1) macroArg(&rest) else "" });
     }
     if (!terminal and cmd.len == 1) return try std.fmt.allocPrint(a, "\\f{c}{s}\\fP", .{ if (cmd[0] == 'L') @as(u8, '5') else cmd[0], all });
     return all;
@@ -103,6 +113,7 @@ fn tagWidth(s: Str, previous: usize) usize {
 }
 
 pub const Page = struct {
+    preamble: bool = false,
     title: Str = "",
     subtitle: Str = "",
     manual: Str = "Plan 9",
@@ -121,27 +132,28 @@ pub const Page = struct {
         var widths: [32]usize = undefined;
         var registers: std.StringHashMapUnmanaged(usize) = .empty;
         var level: usize = 0;
-        var table = false;
-        while (lines.next()) |line| {
+        var definition_heading: ?bool = null;
+        var section = false;
+        var font_next = false;
+        while (lines.next()) |source| {
+            var line = source;
             if (line.len == 0 and lines.index == null) break;
             if (starts(line, ".\\\"") or starts(line, ".lf ")) continue;
-            if (starts(line, ".TS")) {
-                table = true;
-                try w.writeAll(".nf\n");
-                continue;
+            const font_line = font_next;
+            font_next = false;
+            if (starts(line, ".de ") or starts(line, ".am ")) definition_heading = heading;
+            if (eq(line, "..")) {
+                if (definition_heading) |old| heading = old;
+                definition_heading = null;
             }
-            if (starts(line, ".TE")) {
-                table = false;
-                try w.writeAll(".fi\n");
-                continue;
-            }
-            if (table) {
-                if (std.mem.findScalar(u8, line, '\t') != null) try w.print("{s}\n", .{line});
-                continue;
+            if (starts(line, ".if n .") or starts(line, ".if t .")) {
+                if (terminal != (line[4] == 'n')) continue;
+                line = line[6..];
             }
             if (!starts(line, ".")) {
                 if (heading and line.len == 0) continue;
-                if (line.len > 0 and line[0] == '\t') try w.writeAll(".br\n");
+                if (!section and definition_heading == null and line.len != 0) page.preamble = true;
+                if (font_line and line.len > 0 and line[0] == '\t') try w.writeAll(".br\n");
                 try w.print("{s}\n", .{line});
                 heading = false;
                 continue;
@@ -150,16 +162,18 @@ pub const Page = struct {
             const cmd = arg(&rest);
             if (eq(cmd, "TH")) {
                 const title = arg(&rest);
-                const section = arg(&rest);
-                page.title = try std.fmt.allocPrint(a, "{s}({s})", .{ title, section });
+                const number = arg(&rest);
+                page.title = try std.fmt.allocPrint(a, "{s}({s})", .{ title, number });
                 const date = arg(&rest);
                 if (date.len != 0) page.subtitle = try std.fmt.allocPrint(a, "({s})", .{date});
                 const manual = arg(&rest);
                 if (manual.len != 0) page.manual = manual;
+                if (terminal) try w.writeAll(".in 9n\n");
                 if (!terminal) try w.print(".ce\n{s}\n", .{page.title});
                 continue;
             }
             if (eq(cmd, "SH") or eq(cmd, "SS")) {
+                section = true;
                 indent = 5;
                 width = 5;
                 paragraph_space = true;
@@ -169,7 +183,7 @@ pub const Page = struct {
                 heading = true;
                 continue;
             }
-            if (eq(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
+            if (starts(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
                 width = 5;
                 try w.print(".in {d}n\n", .{indent});
                 if (!heading and paragraph_space) try w.writeAll(".sp\n");
@@ -238,10 +252,11 @@ pub const Page = struct {
                 continue;
             }
             if (eq(cmd, "PD") or eq(cmd, "PD0")) {
-                paragraph_space = !eq(cmd, "PD0") and !eq(rest, "0");
+                paragraph_space = !eq(cmd, "PD0") and (std.fmt.parseFloat(f64, std.mem.trimEnd(u8, rest, "v")) catch 1) >= 0.5;
                 continue;
             }
             if (eq(cmd, "TP") or eq(cmd, "IP") or eq(cmd, "HP")) {
+                const insert_space = !heading and paragraph_space;
                 var label: Str = "";
                 if (eq(cmd, "IP")) label = arg(&rest);
                 width = if (starts(rest, "\\n(") and rest.len >= 5) registers.get(rest[3..5]) orelse width else tagWidth(if (starts(rest, "\\w")) rest else arg(&rest), width);
@@ -266,7 +281,7 @@ pub const Page = struct {
                         }
                     }
                 }
-                if (!heading and paragraph_space) try w.writeAll(".sp\n");
+                if (insert_space) try w.writeAll(".sp\n");
                 try w.print(".in {d}n\n", .{indent + width});
                 if (label.len > 0 or eq(cmd, "HP")) try w.print(".ti {d}n\n", .{indent});
                 if (label.len > 0) {
@@ -288,7 +303,11 @@ pub const Page = struct {
                 if (rest.len != 0) try w.print("{s}\n", .{rest});
                 continue;
             }
-            if (try inlineText(a, cmd, rest, terminal)) |str| {
+            // Only spaces separate macro arguments after the request's
+            // first delimiter. Keep literal tabs through argument parsing.
+            const raw_args = line[@min(line.len, cmd.len + 2)..];
+            if (try inlineText(a, cmd, raw_args, terminal)) |str| {
+                font_next = str.len == 0 and cmd.len == 1;
                 if (terminal and str.len != 0) try w.writeAll(".nh\n");
                 if (str.len != 0) {
                     if (starts(cmd, "B") or starts(cmd, "L") or (cmd.len == 2 and !eq(cmd, "MR") and !eq(cmd, "HR"))) try w.writeAll("\\%");
@@ -336,7 +355,7 @@ pub const Page = struct {
         while (true) {
             try out.writeAll(if (compact) "\n" else "\n\n\n");
             try banner(out, p.title, p.subtitle, p.title);
-            const first = number == 1;
+            const first = number == 1 and !p.preamble;
             try out.writeAll(if (compact) "\n" else if (first) "\n\n\n\n\n" else "\n\n\n");
             const capacity: usize = if (first) 50 else 52;
             var n: usize = 0;
