@@ -264,7 +264,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |
-| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot) |
+| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
@@ -300,7 +300,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libsec` | 65 | Pending |
 | `src/libsunrpc` | 17 | Pending |
 | `src/libthread` | 25 | Pending |
-| `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client RPC) |
+| `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client RPC, streaming file creation and cached random reads) |
 | `tmac` | 47 | Pending |
 | `troff` | 139 | Installed verbatim (devutf font metrics, charlib and terminal tables. Default devices also embedded) |
 | `unix` | 53 | Pending |

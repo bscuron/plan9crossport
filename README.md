@@ -165,6 +165,7 @@ are separate processes and require an installation of their own.
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `venti/writefile`, `venti/readfile` | Store stdin as a Venti file and retrieve it by its `file:` score |
 | `venti/root`, `venti/mkroot` | Inspect and create Venti root records |
 | `mntgen [-D] -s service` | Serve temporary, read-only mount point directories while clients hold their fids |
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
@@ -199,6 +200,9 @@ and default to TCP port 17034. A Unix socket can be specified as
 `unix!/path/to/socket`. Use `venti/write -z` to trim zero padding and
 `-t type` to select a block type. Root records use deterministic zero
 padding in the fixed-width name and type fields.
+`plan9.venti.writeFile` streams blocks from a reader. `plan9.venti.File`
+supports random access and sequential copies, caching a single block per
+level of the pointer tree.
 
 `plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.
