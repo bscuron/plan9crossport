@@ -107,7 +107,9 @@ fn scan(io: Io, file: Io.File, out: *Spans) !void {
     var count: usize = 0;
     var pos: u64 = 0;
     var start: u64 = 0;
-    while (try utf.read(&input.interface)) |rune| {
+    // Bgetrune terminates the current file on read failure, retaining
+    // its final span and allowing subsequent files to be processed.
+    while (utf.read(&input.interface) catch null) |rune| {
         const value = rune.value;
         if ((value >= ' ' and value < 0x7f) or value > 0xa0) {
             // Upstream uses byte offset zero as the unset marker.
@@ -127,9 +129,12 @@ pub fn strings(io: Io, args: Args, out: *Io.Writer) !u8 {
     var spans = Spans{ .dest = out };
     if (args.len == 0) try scan(io, .stdin(), &spans);
     for (args) |name| {
-        if (args.len > 1) try out.print("{s}:\n", .{name});
+        if (args.len > 1) {
+            try utf.writeFmtString(out, name);
+            try out.writeAll(":\n");
+        }
         const file = Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
-            std.debug.print("open: {s}\n", .{@errorName(err)});
+            std.debug.print("open: {s}\n", .{@import("metadata.zig").errorText(err)});
             continue;
         };
         defer file.close(io);
