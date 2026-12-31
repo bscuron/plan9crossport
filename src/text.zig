@@ -86,11 +86,14 @@ const Spans = struct {
         try out.writeAll(if (values.len == 69) " ...\n" else "\n");
         var rest = out.buffered();
         while (rest.len != 0) {
-            if (self.used == self.buf.len) {
-                try self.dest.writeAll(&self.buf);
+            // Bvprint flushes before a rune that would straddle buffers.
+            var n = @min(rest.len, self.buf.len - self.used);
+            while (n > 0 and n < rest.len and rest[n] & 0xc0 == 0x80) n -= 1;
+            if (n == 0) {
+                try self.dest.writeAll(self.buf[0..self.used]);
                 self.used = 0;
+                continue;
             }
-            const n = @min(rest.len, self.buf.len - self.used);
             @memcpy(self.buf[self.used..][0..n], rest[0..n]);
             self.used += n;
             rest = rest[n..];
