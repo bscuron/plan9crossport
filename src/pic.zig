@@ -8,11 +8,12 @@ const Context = struct {
     a: std.mem.Allocator,
     out: *Io.Writer,
     svg: bool,
+    tex: bool = false,
     variables: layout.Variables = .{},
     macros: @import("pic/expand.zig").Definitions = .{},
     fn process(c: *Context, source: Str, name: Str, depth: usize) anyerror!void {
         if (depth >= 32) return error.IncludeDepth;
-        if (!c.svg) try c.out.print(".lf 1 {s}\n", .{name});
+        if (!c.svg and !c.tex) try c.out.print(".lf 1 {s}\n", .{name});
         var rest = source;
         var n: usize = 0;
         while (rest.len > 0) {
@@ -30,7 +31,7 @@ const Context = struct {
                 const path = std.mem.trim(u8, options[1..], " \t\r");
                 const included = try Io.Dir.cwd().readFileAlloc(c.io, path, c.a, .unlimited);
                 try c.process(included, path, depth + 1);
-                if (!c.svg) try c.out.print(".lf {d} {s}\n", .{ n, name });
+                if (!c.svg and !c.tex) try c.out.print(".lf {d} {s}\n", .{ n, name });
                 continue;
             }
             const body = rest;
@@ -53,17 +54,17 @@ const Context = struct {
             try drawing.parse(&l, 0);
             if (drawing.objects.items.len != 0) {
                 const d = Device.init(c.out, &drawing, options, c.svg);
-                if (c.svg) try @import("pic/svg.zig").render(d, drawing.objects.items) else try @import("pic/troff.zig").render(d, &drawing, line[3..], ending, n + 1);
+                if (c.tex) try @import("pic/tpic.zig").render(d, drawing.objects.items) else if (c.svg) try @import("pic/svg.zig").render(d, drawing.objects.items) else try @import("pic/troff.zig").render(d, &drawing, line[3..], ending, n + 1);
             }
-            if (!c.svg) try c.out.print(".lf {d}\n", .{n + 1});
+            if (!c.svg and !c.tex) try c.out.print(".lf {d}\n", .{n + 1});
         }
     }
 };
-pub fn run(io: Io, gpa: std.mem.Allocator, args: []const [:0]const u8, svg: bool, out: *Io.Writer) !u8 {
+pub fn run(io: Io, gpa: std.mem.Allocator, args: []const [:0]const u8, svg: bool, tex: bool, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var c = Context{ .io = io, .a = a, .svg = svg, .out = out };
+    var c = Context{ .io = io, .a = a, .svg = svg, .tex = tex, .out = out };
     var files = false;
     for (args) |arg| {
         if (arg.len != 0 and arg[0] == '-') {
@@ -104,4 +105,14 @@ test "coordinate macros, bounded loops, and conditionals" {
     try c.process(".PS\ndefine xy @ (($1)-1)*2, ($2)/2 @\nfor i=1 to 3 do {circle at xy(i,2)}\nif i > 2 then {box} else {ellipse}\n.PE\n", "-", 0);
     try std.testing.expectEqual(3, std.mem.count(u8, out.written(), "<circle"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "<path"));
+}
+
+test "tpic TeX specials use thousandths of an inch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var c = Context{ .io = std.testing.io, .a = a, .out = &out.writer, .svg = false, .tex = true };
+    try c.process(".PS\ncircle\n.PE\n", "-", 0);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\\special{ar 250 250 250 250 0.0 6.2832}") != null);
 }

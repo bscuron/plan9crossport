@@ -78,6 +78,7 @@ pub const Command = enum {
     nroff,
     troff2html,
     htmlroff,
+    tpic,
     grep,
     g,
     wc,
