@@ -536,6 +536,9 @@ compare crop -x 1 "$tmp/lines"
 compare resample -x 3
 compare resample -a 150%
 compare resample -x 9 -y 7 "$tmp/lines"
+compare toppm
+compare toppm -c Sample "$tmp/lines"
+compare toppm "$tmp/lines"
 
 printf 'abc\200\351\n' > "$tmp/input"
 compare tcs -f windows-1252
