@@ -83,3 +83,8 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
 - **KEY-32** With a regular file named `notdir`, clicking the word
   component of `notdir/word` selected `word` in both editors after the
   filename and literal lookup fix.
+- **KEY-14** In both editors Ctrl-W twice at the end of a clean file
+  tag restored `Del Snarf | Look `. With an unsaved edit the result
+  was `Del Snarf Undo Put |`. The next body keystroke preserved the
+  restored menu. An additional unit test checks `nomenu` and a custom
+  suffix following the bar.
