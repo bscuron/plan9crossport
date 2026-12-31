@@ -3086,7 +3086,7 @@ const View = struct {
     }
     fn executeArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value) !void {
         const argtext = src.text;
-        if (std.mem.findAny(u8, needle, "\r\n\x00") != null or std.mem.findAny(u8, argtext, "\r\n\x00") != null) return error.MultilineArgument;
+        if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
         var line = Io.Writer.Allocating.init(v.host.a);
         defer line.deinit();
         try line.writer.print("{s} ", .{needle});
@@ -7507,6 +7507,11 @@ test "Acme honors acmeshell, merges stderr with stdout, and reports command exit
     try v.action(owner, 'X', .{ .start = 0, .end = owner.doc.body.items.len }, false);
     try h.commands.await(t.io);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "first\nsecond\n"));
+    try v.executeArgument(owner, "echo", .{ .text = "argument one\nargument two", .location = "other:#2,#27" });
+    try h.commands.await(t.io);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "argument one\nargument two\n"));
+    try v.executeArgument(owner, "Tab", .{ .text = "6", .location = "" });
+    try t.expectEqual(6, owner.tabstop.?);
 }
 test "Acme file and header tags accept tabs, line breaks and multiline paste" {
     const t = std.testing;
