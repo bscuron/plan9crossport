@@ -1,0 +1,508 @@
+const std = @import("std");
+const Io = std.Io;
+const utf = @import("utf.zig");
+const regexp = @import("regexp.zig");
+const Str = []const u8;
+const Args = []const [:0]const u8;
+const Allocator = std.mem.Allocator;
+const Bytes = std.ArrayList(u8);
+
+const Address = union(enum) {
+    none,
+    last,
+    line: usize,
+    expression: *regexp.Regex,
+
+    fn matches(ad: Address, e: *Editor) !bool {
+        return switch (ad) {
+            .none => true,
+            .last => e.input.last,
+            .line => |n| e.input.number == n,
+            .expression => |re| try re.find(e.pattern.items, 0) != null,
+        };
+    }
+};
+
+const Command = struct {
+    op: u8,
+    from: Address = .none,
+    to: Address = .none,
+    active: bool = false,
+    first: bool = false,
+    negate: bool = false,
+    value: Str = "",
+    target: usize = 0,
+    re: ?*regexp.Regex = null,
+    global: bool = false,
+    print: u8 = 0,
+    file: ?Io.File = null,
+    map: std.AutoHashMapUnmanaged(u21, u21) = .empty,
+
+    fn selected(c: *Command, e: *Editor) !bool {
+        c.first = false;
+        if (c.active) {
+            if (c.to == .line and e.input.number > c.to.line) {
+                c.active = false;
+                return c.negate;
+            }
+            if (try c.to.matches(e)) c.active = false;
+            return !c.negate;
+        }
+        if (!try c.from.matches(e)) return c.negate;
+        c.first = c.from == .line or c.from == .expression;
+        c.active = c.first and c.to != .none;
+        return !c.negate;
+    }
+};
+
+const Program = struct {
+    io: Io,
+    a: Allocator,
+    gpa: Allocator,
+    quiet: bool = false,
+    flush: bool = false,
+    global: bool = false,
+    code: std.ArrayList(Command) = .empty,
+    regexes: std.ArrayList(*regexp.Regex) = .empty,
+    files: std.StringHashMapUnmanaged(Io.File) = .empty,
+    labels: std.StringHashMapUnmanaged(usize) = .empty,
+    blocks: std.ArrayList(usize) = .empty,
+    rest: Str = "",
+
+    fn deinit(p: *Program) void {
+        for (p.regexes.items) |re| re.deinit();
+        var it = p.files.valueIterator();
+        while (it.next()) |file| file.close(p.io);
+    }
+
+    fn take(p: *Program, c: u8) bool {
+        if (p.rest.len == 0 or p.rest[0] != c) return false;
+        p.rest = p.rest[1..];
+        return true;
+    }
+
+    fn space(p: *Program) void {
+        p.rest = std.mem.trimStart(u8, p.rest, " \t");
+    }
+
+    fn next(p: *Program) !u8 {
+        if (p.rest.len == 0) return error.Syntax;
+        const c = p.rest[0];
+        p.rest = p.rest[1..];
+        return c;
+    }
+
+    fn string(p: *Program, delim: u8, escapes: bool) !Str {
+        var buf: Bytes = .empty;
+        if (delim == '\n') p.space();
+        while (p.rest.len > 0) {
+            var c = try p.next();
+            if (c == delim) return buf.items;
+            if (c == '\n') return error.Syntax;
+            if (c == '\\') {
+                c = try p.next();
+                if (delim != '\n' and c == 'n') c = '\n' else if (escapes) try buf.append(p.a, '\\');
+                if (delim == '\n' and c == '\n') p.space();
+            }
+            try buf.append(p.a, c);
+        }
+        if (delim != '\n') return error.Syntax;
+        return buf.items;
+    }
+
+    fn expression(p: *Program, delim: u8) !*regexp.Regex {
+        const pattern = try p.string(delim, true);
+        if (pattern.len == 0) return p.regexes.getLastOrNull() orelse error.NoPreviousExpression;
+        const re = try p.a.create(regexp.Regex);
+        re.* = try regexp.compile(p.gpa, pattern, .{});
+        errdefer re.deinit();
+        try p.regexes.append(p.a, re);
+        return re;
+    }
+
+    fn address(p: *Program) !Address {
+        if (p.take('$')) return .last;
+        if (p.take('/')) return .{ .expression = try p.expression('/') };
+        if (p.rest.len == 0 or !std.ascii.isDigit(p.rest[0])) return .none;
+        var n: usize = 0;
+        while (p.rest.len > 0 and std.ascii.isDigit(p.rest[0])) n = n *| 10 +| ((try p.next()) - '0');
+        if (n == 0) return error.InvalidAddress;
+        return .{ .line = n };
+    }
+
+    fn label(p: *Program) Str {
+        p.space();
+        const n = std.mem.findAny(u8, p.rest, "; \t#\n") orelse p.rest.len;
+        const name = p.rest[0..n];
+        p.rest = p.rest[n..];
+        return name;
+    }
+
+    fn outputFile(p: *Program) !Io.File {
+        if (!p.take(' ')) return error.Syntax;
+        const name = try p.string('\n', false);
+        if (p.files.get(name)) |file| return file;
+        const file = try Io.Dir.cwd().createFile(p.io, name, .{});
+        errdefer file.close(p.io);
+        try p.files.put(p.a, name, file);
+        return file;
+    }
+
+    fn parse(p: *Program, source: Str) !void {
+        p.rest = source;
+        while (true) {
+            p.rest = std.mem.trimStart(u8, p.rest, " \t;\n");
+            if (p.rest.len == 0) return;
+            if (p.take('#')) {
+                p.rest = if (std.mem.findScalar(u8, p.rest, '\n')) |n| p.rest[n + 1 ..] else "";
+                continue;
+            }
+            var cmd = Command{ .op = 0, .from = try p.address() };
+            if (cmd.from != .none and (p.take(',') or p.take(';'))) cmd.to = try p.address();
+            p.space();
+            cmd.negate = p.take('!');
+            cmd.op = try p.next();
+            switch (cmd.op) {
+                '{' => try p.blocks.append(p.a, p.code.items.len),
+                '}' => {
+                    const open = p.blocks.pop() orelse return error.Syntax;
+                    p.code.items[open].target = p.code.items.len;
+                    continue;
+                },
+                ':' => {
+                    const name = p.label();
+                    if (p.labels.contains(name)) return error.DuplicateLabel;
+                    try p.labels.put(p.a, name, p.code.items.len);
+                    continue;
+                },
+                'b', 't' => cmd.value = p.label(),
+                'c', 'a', 'i' => {
+                    _ = p.take('\\');
+                    if (!p.take('\n')) return error.Syntax;
+                    cmd.value = try p.string('\n', false);
+                },
+                'r' => {
+                    if (!p.take(' ')) return error.Syntax;
+                    cmd.value = try p.string('\n', false);
+                },
+                'w' => cmd.file = try p.outputFile(),
+                's' => {
+                    const delim = try p.next();
+                    cmd.re = try p.expression(delim);
+                    cmd.value = try p.string(delim, true);
+                    cmd.global = p.take('g') or p.global;
+                    if (p.take('p')) cmd.print = 'p';
+                    if (p.take('P')) cmd.print = 'P';
+                    if (p.take('w')) cmd.file = try p.outputFile();
+                },
+                'y' => {
+                    const delim = try p.next();
+                    var left = try p.string(delim, false);
+                    var right = try p.string(delim, false);
+                    while (utf.decode(left)) |r| {
+                        const s = utf.decode(right) orelse return error.Syntax;
+                        try cmd.map.put(p.a, r.value, s.value);
+                        left = left[r.width..];
+                        right = right[s.width..];
+                    }
+                    if (right.len != 0) return error.Syntax;
+                },
+                '=', 'd', 'D', 'g', 'G', 'h', 'H', 'l', 'n', 'N', 'p', 'P', 'q', 'x' => {},
+                else => return error.Syntax,
+            }
+            try p.code.append(p.a, cmd);
+        }
+    }
+
+    fn resolve(p: *Program) !void {
+        if (p.blocks.items.len != 0) return error.Syntax;
+        for (p.code.items) |*c| {
+            if (c.op == 'b' or c.op == 't') c.target = if (c.value.len == 0) p.code.items.len else p.labels.get(c.value) orelse return error.UndefinedLabel;
+        }
+    }
+};
+
+const Input = struct {
+    io: Io,
+    files: Args,
+    stdin: bool,
+    reader: ?Io.File.Reader = null,
+    buffer: [8192]u8 = undefined,
+    number: usize = 0,
+    last: bool = false,
+
+    fn close(in: *Input) void {
+        if (in.reader) |*r| {
+            if (in.stdin) in.stdin = false else r.file.close(in.io);
+            in.reader = null;
+        }
+    }
+
+    fn next(in: *Input, a: Allocator, buf: *Bytes) !bool {
+        while (true) {
+            if (in.reader == null) {
+                if (!in.stdin and in.files.len == 0) return false;
+                const file = if (in.stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(in.io, in.files[0], .{});
+                if (!in.stdin) in.files = in.files[1..];
+                in.reader = file.readerStreaming(in.io, &in.buffer);
+            }
+            const r = &in.reader.?.interface;
+            const start = buf.items.len;
+            var terminated = false;
+            while (try utf.read(r)) |c| {
+                if (c.value == '\n') {
+                    terminated = true;
+                    break;
+                }
+                if (c.value == 0) continue;
+                var bytes: [4]u8 = undefined;
+                const n = try std.unicode.wtf8Encode(c.value, &bytes);
+                try buf.appendSlice(a, bytes[0..n]);
+            }
+            if (!terminated or (r.peekByte() catch |err| if (err == error.EndOfStream) null else return err) == null) in.close();
+            if (!terminated and buf.items.len == start) continue;
+            in.number += 1;
+            in.last = in.reader == null and in.files.len == 0;
+            return true;
+        }
+    }
+};
+
+fn list(w: *Io.Writer, text: Str) !void {
+    var rest = text;
+    var col: usize = 0;
+    while (utf.decode(rest)) |r| {
+        rest = rest[r.width..];
+        var buf: [8]u8 = undefined;
+        const escaped: Str = switch (r.value) {
+            8 => "\\b",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '\\' => "\\\\",
+            else => if (r.value >= 32 and r.value < 127) try std.fmt.bufPrint(&buf, "{c}", .{@as(u8, @intCast(r.value))}) else try std.fmt.bufPrint(&buf, "\\x{x:0>4}", .{@as(u16, @truncate(r.value))}),
+        };
+        for (escaped) |c| {
+            try w.writeByte(c);
+            col += 1;
+            if (col == 73) {
+                try w.writeAll("\\\n");
+                col = 0;
+            }
+        }
+    }
+    if (std.mem.endsWith(u8, text, " ")) try w.writeAll("\\n");
+    try w.writeByte('\n');
+}
+
+fn replace(a: Allocator, buf: *Bytes, text: Str, append: bool) !void {
+    if (append) try buf.append(a, '\n') else buf.clearRetainingCapacity();
+    try buf.appendSlice(a, text);
+}
+
+const Editor = struct {
+    p: *Program,
+    input: Input,
+    w: *Io.Writer,
+    pattern: Bytes = .empty,
+    hold: Bytes = .empty,
+    queue: std.ArrayList(*Command) = .empty,
+    replaced: bool = false,
+
+    fn read(e: *Editor, append: bool) !bool {
+        e.replaced = false;
+        if (append) try e.pattern.append(e.p.gpa, '\n') else e.pattern.clearRetainingCapacity();
+        return e.input.next(e.p.gpa, &e.pattern);
+    }
+
+    fn line(e: *Editor, s: Str) !void {
+        try e.w.writeAll(s);
+        try e.w.writeByte('\n');
+        if (e.p.flush) try e.w.flush();
+    }
+
+    fn drain(e: *Editor) !void {
+        for (e.queue.items) |c| {
+            if (c.op == 'a') {
+                try e.line(c.value);
+            } else {
+                const f = Io.Dir.cwd().openFile(e.p.io, c.value, .{}) catch continue;
+                defer f.close(e.p.io);
+                var buf: [8192]u8 = undefined;
+                var r = f.readerStreaming(e.p.io, &buf);
+                _ = try r.interface.streamRemaining(e.w);
+            }
+        }
+        e.queue.clearRetainingCapacity();
+    }
+
+    fn substitute(e: *Editor, c: *Command) !bool {
+        const a = e.p.gpa;
+        var result = Io.Writer.Allocating.init(a);
+        defer result.deinit();
+        var at: usize = 0;
+        var start: usize = 0;
+        const text = e.pattern.items;
+        var changed = false;
+        while (try c.re.?.find(text, start)) |m| {
+            const span = m.groups[0].?;
+            try result.writer.writeAll(text[at..span.start]);
+            try m.substitute(text, c.value, &result.writer);
+            changed = true;
+            at = span.end;
+            start = at;
+            if (!c.global or start == text.len) break;
+            if (span.start == span.end) start += utf.decode(text[start..]).?.width;
+            if (start == text.len) break;
+        }
+        if (changed) {
+            try result.writer.writeAll(text[at..]);
+            try replace(a, &e.pattern, result.written(), false);
+            e.replaced = true;
+        }
+        return changed;
+    }
+
+    fn execute(e: *Editor) !void {
+        const a = e.p.gpa;
+        defer e.input.close();
+        defer e.pattern.deinit(a);
+        defer e.hold.deinit(a);
+        defer e.queue.deinit(a);
+        while (try e.read(false)) {
+            var pc: usize = 0;
+            var deleted = false;
+            var stop = false;
+            while (pc < e.p.code.items.len) {
+                const c = &e.p.code.items[pc];
+                pc += 1;
+                if (!try c.selected(e)) {
+                    if (c.op == '{') pc = c.target;
+                    continue;
+                }
+                const text = e.pattern.items;
+                switch (c.op) {
+                    '{' => {},
+                    '=' => try e.w.print("{d}\n", .{e.input.number}),
+                    'a', 'r' => try e.queue.append(a, c),
+                    'b' => pc = c.target,
+                    't' => if (e.replaced) {
+                        pc = c.target;
+                        e.replaced = false;
+                    },
+                    'c', 'd', 'D' => {
+                        if (c.op == 'c' and c.first) try e.line(c.value);
+                        if (c.op == 'D') {
+                            if (std.mem.findScalar(u8, text, '\n')) |n| {
+                                @memmove(text[0 .. text.len - n - 1], text[n + 1 ..]);
+                                e.pattern.items.len -= n + 1;
+                                pc = 0;
+                                continue;
+                            }
+                        }
+                        deleted = true;
+                        break;
+                    },
+                    'h', 'H' => try replace(a, &e.hold, text, c.op == 'H'),
+                    'g', 'G' => try replace(a, &e.pattern, e.hold.items, c.op == 'G'),
+                    'x' => std.mem.swap(Bytes, &e.pattern, &e.hold),
+                    'i' => try e.line(c.value),
+                    'p' => try e.line(text),
+                    'P' => try e.line(std.mem.sliceTo(text, '\n')),
+                    'q' => {
+                        stop = true;
+                        break;
+                    },
+                    'l' => try list(e.w, text),
+                    'N', 'n' => {
+                        if (c.op == 'n' and !e.p.quiet) try e.line(text);
+                        try e.drain();
+                        if (!try e.read(c.op == 'N')) return;
+                    },
+                    's', 'w' => {
+                        if (c.op == 's' and !try e.substitute(c)) continue;
+                        if (c.print != 0) try e.line(if (c.print == 'P') std.mem.sliceTo(e.pattern.items, '\n') else e.pattern.items);
+                        if (c.file) |f| {
+                            try f.writeStreamingAll(e.p.io, e.pattern.items);
+                            try f.writeStreamingAll(e.p.io, "\n");
+                        }
+                    },
+                    'y' => {
+                        var out = Io.Writer.Allocating.init(a);
+                        defer out.deinit();
+                        var rest: Str = text;
+                        while (utf.decode(rest)) |r| {
+                            try utf.write(&out.writer, c.map.get(r.value) orelse r.value);
+                            rest = rest[r.width..];
+                        }
+                        try replace(a, &e.pattern, out.written(), false);
+                    },
+                    else => unreachable,
+                }
+            }
+            if (!deleted and !e.p.quiet) try e.line(e.pattern.items);
+            try e.drain();
+            if (stop) return;
+        }
+    }
+};
+
+pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
+    if (argv.len == 0) return 0;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = Program{ .io = io, .a = a, .gpa = gpa };
+    defer p.deinit();
+    var args = argv;
+    var script = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        for (arg[1..], 2..) |flag, next| switch (flag) {
+            'g' => p.global = true,
+            'n' => p.quiet = true,
+            'l' => p.flush = true,
+            'e', 'f' => {
+                const value = if (next < arg.len) arg[next..] else blk: {
+                    if (args.len == 0) return error.Usage;
+                    const v = args[0];
+                    args = args[1..];
+                    break :blk v;
+                };
+                try p.parse(if (flag == 'f') try Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) else value);
+                script = true;
+                break;
+            },
+            else => std.debug.print("sed: Unknown flag: {c}\n", .{flag}),
+        };
+    }
+    if (!script) {
+        if (args.len == 0) return error.Usage;
+        try p.parse(args[0]);
+        args = args[1..];
+    }
+    try p.resolve();
+    var e = Editor{ .p = &p, .input = .{ .io = io, .files = args, .stdin = args.len == 0 }, .w = out };
+    try e.execute();
+    return 0;
+}
+
+test "sed ranges, branches, backreferences and transliteration" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var p = Program{ .io = std.testing.io, .a = arena.allocator(), .gpa = a };
+    defer p.deinit();
+    try p.parse("1,3{ s/(a+)(b)/\\2-\\1/g; t done; d; }; :done; y/b/B/");
+    try p.resolve();
+    try std.testing.expectEqual(4, p.code.items[2].target);
+    var buf: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var e = Editor{ .p = &p, .input = .{ .io = p.io, .files = &.{}, .stdin = false }, .w = &w };
+    defer e.pattern.deinit(a);
+    try e.pattern.appendSlice(a, "aab ab");
+    try std.testing.expect(try e.substitute(&p.code.items[1]));
+    try std.testing.expectEqualStrings("b-aa b-a", e.pattern.items);
+}
