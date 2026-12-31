@@ -54,3 +54,16 @@ with tempfile.TemporaryDirectory() as tmp:
     for pattern in (b"\xff", b"^\xfa$", b"^\x80$"):
         (Path(tmp) / "patterns").write_bytes(pattern)
         check("-f", "patterns", data=data)
+
+    # Only the last byte of an ungrouped UTF-8 literal is repeated.
+    # A group or bracket expression repeats all bytes together.
+    for char in ("é", "日", "🐈"):
+        raw = char.encode()
+        data = b"\n".join((b"", raw[:-1], raw, raw * 2, raw + raw[-1:],
+                           raw + raw[-1:] * 2, raw[-1:], b"a" + raw, b""))
+        for atom in (char, "\\" + char, f"({char})", f"[{char}]", ".", f"({char}|.)"):
+            for quantifier in ("?", "*", "+"):
+                check(f"^{atom}{quantifier}$", data=data)
+        for pattern in (raw[-1:], raw[:-1] + b"$", b"^" + raw[-1:] + b"+$"):
+            (Path(tmp) / "patterns").write_bytes(pattern)
+            check("-f", "patterns", data=data)
