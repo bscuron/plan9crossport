@@ -1,0 +1,48 @@
+"""Check look's binary search and interactive query semantics."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin/look"
+nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
+
+
+def check(data, *args):
+    def run(*command):
+        result = subprocess.run([*command, *args], input=data, capture_output=True, timeout=20)
+        return result.returncode, result.stdout, result.stderr
+
+    expected = run(reference)
+    for command in ((nine, "look"), (nine.with_name("look"),)):
+        actual = run(*command)
+        if expected != actual:
+            raise AssertionError((command, data[:60], args, expected, actual))
+
+
+cases = [
+    ("a\nab\nab\naba\nabb\nabc\nabd\nb\nbb\nc\ncc\nz\n", [], ["", "a", "ab", "abc", "az", "z"]),
+    ("-20\n-10.3\n-10\n-3\n-0.1\n0\n00\n0.0\n.001\n.010\n1\n01.0\n2\n3.5\n4\n10\n12.12\n",
+     ["-n"], ["-20", "-1", ".001", "0", "00", "10", "3.5", "+1", "1.0", "12.1"]),
+    ("a;a\na;b\na;c\nb;a\nb;b\nc;d\n", ["-t;"], ["a", "a;c", "b", "b;a", "d"]),
+    ("a\tfoo\na\tbar\na\tbar\nb\tbaz\n", [], ["a", "a\tfoo", "a\t", "b"]),
+    ("AÀ\naa\na-a\na.a\nA_B\naBc\nB\nBa\n", ["-df"], ["AA", "Aà", "aa", "A-A", "A_B", "Ab", "B"]),
+    ("a\nb\nc", [], ["a", "b", "c"]),
+    ("a\n" + "b" * 4200 + "\nc\nd\n", [], ["a", "b", "c", "z"]),
+    ("éê\nəp\n世界\n", [], ["e", "é", "世界"]),
+    ("aa ☼bb\naa ☼cc\nab ☼dd\n", ["-t☼"], ["aa ", "aa ☼xx", "ab"]),
+]
+
+with tempfile.TemporaryDirectory() as directory:
+    dictionary = Path(directory) / "words"
+    for contents, options, queries in cases:
+        dictionary.write_bytes(contents.encode())
+        for exact in ([], ["-x"]):
+            for query in queries:
+                check(b"", *options, *exact, "--", query, dictionary)
+            check(("\n".join(queries) + "\n").encode(), *options, *exact, "-i", dictionary)
+
+    dictionary.write_bytes(b"".join(f"{n:08d}\tentry {n}\n".encode() for n in range(10000)))
+    check(b"00000000\n00004096\n00009999\n00010000\n", "-i", dictionary)
+    check(b"first\n" + b"x" * 50 + b"\n00000000\n", "-i", dictionary)
+    check(b"", "missing", dictionary.with_name("absent"))
