@@ -21,12 +21,23 @@ pub fn seconds(info: Io.File.Stat, access: bool) u32 {
     return @truncate(@as(u64, @bitCast(ts.toSeconds())));
 }
 
+// statFile folds ENOTDIR into FileNotFound on Unix. Check the parent
+// only on failure so diagnostics can distinguish a bad path component.
+pub fn pathError(io: Io, path: []const u8, err: anyerror) anyerror {
+    if (err != error.FileNotFound) return err;
+    const parent = std.fs.path.dirname(path) orelse return err;
+    const dir = Io.Dir.cwd().openDir(io, parent, .{}) catch |cause| return if (cause == error.NotDir) cause else err;
+    dir.close(io);
+    return err;
+}
+
 pub fn errorText(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => "No such file or directory",
         error.AccessDenied, error.PermissionDenied => "Permission denied",
         error.NotDir => "Not a directory",
         error.IsDir => "Is a directory",
+        error.SymLinkLoop => "Too many levels of symbolic links",
         error.InputOutput => "Input/output error",
         error.DiskQuota => "Disk quota exceeded",
         error.FileTooBig => "File too large",
