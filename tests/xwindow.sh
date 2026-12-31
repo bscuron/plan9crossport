@@ -98,12 +98,13 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xkey.type=KeyPress;
                     e.xkey.window=w;
                     e.xkey.keycode=XKeysymToKeycode(d,'a');
-                    XSendEvent(d,w,False,KeyPressMask,&e);
+                    if(argc<4) XSendEvent(d,w,False,KeyPressMask,&e);
                     e.xbutton.type=ButtonPress;
                     e.xbutton.x=acme?atoi(argv[2]):4;
-                    e.xbutton.y=acme?39:7;
+                    e.xbutton.y=argc>=4?atoi(argv[3]):acme?39:7;
                     e.xbutton.button=acme?2:1;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
+                    if(argc>=4){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
                     XSync(d,False);
                     return 0;
                 }
@@ -244,3 +245,4 @@ with tempfile.TemporaryDirectory() as root:
         if p.poll() is None: p.kill()
         p.wait()
 PY
+sh "$(dirname "$0")/netfiles-acme.sh" "$(dirname "${NINE:-zig-out/bin/9}")" "$tmp/probe"
