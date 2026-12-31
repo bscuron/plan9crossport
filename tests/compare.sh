@@ -393,6 +393,8 @@ compare calendar -ydp 10 "$tmp/input"
 printf "inch\\ncm\\n3 meters²\\ncm²\\n32 °F\\n°C\\n" > "$tmp/input"
 compare units -v
 compare units src/data/units
+printf 'm%10000sbad\ncm\n1.5e-3m\ncm\n' '' > "$tmp/input"
+compare units src/data/units
 printf "1 2 start\\n10 200 end\\n" > "$tmp/input"
 compare graph -x l -y l -g 1
 printf "0 1 2\\n1 2 3\\n2 4 8\\n" > "$tmp/input"

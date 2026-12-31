@@ -258,7 +258,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/troff2html` | 3 | Partial (UTF device, manual links, entities, indentation. Nested attributes and diagnostic parity pending) |
 | `src/cmd/unicode.c` | 1 | Partial |
 | `src/cmd/uniq.c` | 1 | Partial |
-| `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |
+| `src/cmd/units.y` | 1 | Partial (rune limits for input lines and symbols, lib9 number parsing. Error recovery and numeric limits may differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
