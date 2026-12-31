@@ -110,13 +110,39 @@ with fixture["private_display"](root) as (screen, env, cwd):
         y = bottom("selected")
         screen.click(2, 16 + (read("2/tag").index("Delmesg") + 2)*9, y-9)
         wait_for(lambda: read("2/body") == marked, "mailbox Delmesg ignored the selection")
+        # Delivery from outside Mail must retain both the saved annotation
+        # and the unsaved deletion mark when Get refreshes the menu.
+        delivery = original[original.index(b"From joe", 1):]
+        delivery = delivery.replace(b"Demo 2", b"Demo 3").replace(b"sample 2", b"sample 3")
+        with (cwd / "inbox").open("ab") as inbox:
+            inbox.write(delivery)
+        write("2/tag", b"Get ")
+        time.sleep(.3)
+        screen.click(2, 16 + (read("2/tag").index("Get") + 1)*9, y-9)
+        newest = expected[:expected.index("1/")].replace("2/", "3/").replace("Demo 2", "Demo 3")
+        wait_for(lambda: read("2/body") == newest + marked, "Get lost the new message or old marks")
+        check(read("2/ctl").split()[4] == "1", "Get cleared pending deletions")
         screen.click(2, 16 + (read("2/tag").index("Put") + 1)*9, y-9)
-        wait_for(lambda: read("2/body") == expected[expected.index("1/"):], "Put did not update menu")
-        check((cwd / "inbox").read_bytes() == original[:original.index(b"From joe", 1)],
+        wait_for(lambda: read("2/body") == newest + expected[expected.index("1/"):], "Put did not update menu")
+        check((cwd / "inbox").read_bytes() == original[:original.index(b"From joe", 1)] + delivery,
               "Put did not preserve the other message")
         check(read("2/ctl").split()[4] == "0", "Put left the mailbox dirty")
+        # A conflicting replacement of a marked message must not redirect
+        # the pending action to the replacement or discard the user's marks.
+        write("2/addr", b"#0,#2")
+        write("2/ctl", b"dot=addr")
+        screen.click(2, 16 + (read("2/tag").index("Delmesg") + 2)*9, y-9)
+        wait_for(lambda: read("2/body").startswith("(deleted)-3/"), "second mark was lost")
+        before = read("2/body")
+        changed = (cwd / "inbox").read_bytes().replace(b"Demo 3", b"Revised")
+        (cwd / "inbox").write_bytes(changed)
+        screen.click(2, 16 + (read("2/tag").index("Get") + 1)*9, y-9)
+        wait_for(lambda: "+Errors" in read("index"), "Get ignored an external replacement")
+        wait_for(lambda: "mailbox changed outside Mail" in read("6/body"), "wrong conflict warning")
+        check(read("2/body") == before, "Get discarded a conflicting mark")
+        check((cwd / "inbox").read_bytes() == changed, "Get overwrote the replacement")
         check(mail.poll() is None, "mail reader exited")
-        print("Mail open, Save, reply draft, Delmesg, UnDelmesg and Put passed")
+        print("Mail open, Save, reply draft, Delmesg, UnDelmesg, Get and Put passed")
     finally:
         for proc in reversed(processes):
             if proc.poll() is None:
