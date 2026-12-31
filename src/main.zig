@@ -87,6 +87,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct
             const seconds = fs.number(args[0], 10);
             if (seconds > 0) try Io.sleep(io, .fromSeconds(seconds), .awake);
         },
+        .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, args, out),
         .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, args, out),
     }
     return 0;

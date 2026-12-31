@@ -25,6 +25,9 @@ use the `.exe` suffix.
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
 | `md5sum [file ...]` | Print an MD5 checksum per input |
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |
+| `sum [-r5] [file ...]` | Print Plan 9 CRC, Research or System V checksums |
+| `freq [-dxocr] [file ...]` | Count byte or rune occurrences in each input |
+| `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
 | `touch [-c] [-t time] files ...` | Set modification time in seconds since the Unix epoch |
 | `mtime file ...` | Print modification times and names |

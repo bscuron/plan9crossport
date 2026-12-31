@@ -171,7 +171,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/fontsrv` | 9 | Pending |
 | `src/cmd/fortune.c` | 1 | Pending |
 | `src/cmd/fossil` | 49 | Pending |
-| `src/cmd/freq.c` | 1 | Pending |
+| `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
 | `src/cmd/getflags.c` | 1 | Pending |
 | `src/cmd/grap` | 15 | Pending |
@@ -241,14 +241,14 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/split.c` | 1 | Pending |
 | `src/cmd/srv.c` | 1 | Pending |
 | `src/cmd/strings.c` | 1 | Partial |
-| `src/cmd/sum.c` | 1 | Pending |
+| `src/cmd/sum.c` | 1 | Partial |
 | `src/cmd/svgpic` | 18 | Pending |
 | `src/cmd/tail.c` | 1 | Pending |
 | `src/cmd/tapefs` | 13 | Pending |
 | `src/cmd/tar.c` | 1 | Pending |
 | `src/cmd/tbl` | 24 | Pending |
 | `src/cmd/tcs` | 45 | Pending |
-| `src/cmd/tee.c` | 1 | Pending |
+| `src/cmd/tee.c` | 1 | Partial |
 | `src/cmd/test.c` | 1 | Pending |
 | `src/cmd/time.c` | 1 | Pending |
 | `src/cmd/touch.c` | 1 | Partial |
