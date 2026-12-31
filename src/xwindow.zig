@@ -249,7 +249,7 @@ pub fn present(w: *Window, im: Image) !void {
     try w.output.interface.flush();
 }
 
-pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1 };
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1, shift: bool = false };
 pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
 fn key(sym: u32, ctrl: bool) ?u32 {
     return switch (sym) {
@@ -309,7 +309,7 @@ pub fn event(w: *Window) !Event {
                 const bit = @as(u32, 1) << @intCast(msg[1] - 1);
                 if (op == 4) buttons |= bit else buttons &= ~bit;
             }
-            return .{ .mouse = .{ .x = @as(i16, @bitCast(u16le(msg[24..]))), .y = @as(i16, @bitCast(u16le(msg[26..]))), .buttons = buttons, .time = u32le(msg[4..]), .primary = if (state & 4 != 0) 2 else if (state & 8 != 0) 4 else 1 } };
+            return .{ .mouse = .{ .x = @as(i16, @bitCast(u16le(msg[24..]))), .y = @as(i16, @bitCast(u16le(msg[26..]))), .buttons = buttons, .time = u32le(msg[4..]), .shift = state & 1 != 0, .primary = if (state & 4 != 0) 2 else if (state & 8 != 0) 4 else 1 } };
         },
         12 => if (u16le(msg[16..]) == 0) return .expose,
         17 => return .close,

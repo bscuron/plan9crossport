@@ -39,7 +39,7 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
     }
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xd83d, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xde80, 0) != 0);
-    try t.expect(PostMessageW(w.hwnd, 0x201, 1, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x201, 5, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x202, 0, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x10, 0, 0) != 0);
     var key = false;
@@ -48,7 +48,7 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
         if (!try w.waitEvent(100)) continue;
         switch (try w.event()) {
             .key => |k| key = key or k == 0x1f680,
-            .mouse => |m| button = button or (m.x == 5 and m.y == 7 and m.buttons == 1),
+            .mouse => |m| button = button or (m.x == 5 and m.y == 7 and m.buttons == 1 and m.shift),
             .expose => try w.present(frame),
             .close => break,
             else => {},

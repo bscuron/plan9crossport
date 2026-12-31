@@ -10,7 +10,7 @@ const Id = usize;
 const Point = extern struct { x: f64, y: f64 };
 const Size = extern struct { width: f64, height: f64 };
 const Rect = extern struct { origin: Point, size: Size };
-pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1 };
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1, shift: bool = false };
 pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
 
 // Each objc_msgSend call must use its actual non-variadic prototype. On
@@ -73,6 +73,7 @@ width: u16,
 height: u16,
 buttons: u32 = 0,
 primary: u32 = 1,
+shift: bool = false,
 queue: [128]Event = undefined,
 head: usize = 0,
 count: usize = 0,
@@ -296,7 +297,7 @@ fn mouse(w: *Cocoa, kind: usize, pt: Point, time: u32, delta: f64) bool {
         },
         else => {},
     }
-    w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.buttons, .primary = w.primary } });
+    w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.buttons, .primary = w.primary, .shift = w.shift } });
     return true;
 }
 fn dispatch(w: *Cocoa, e: Id) void {
@@ -311,8 +312,9 @@ fn dispatch(w: *Cocoa, e: Id) void {
             return;
         },
         1...7, 22, 25...27 => {
+            const flags = o.msg(usize, e, "modifierFlags", .{});
+            w.shift = flags & (1 << 17) != 0;
             if (kind == 1) {
-                const flags = o.msg(usize, e, "modifierFlags", .{});
                 w.primary = if (flags & (1 << 19) != 0) 2 else if (flags & (1 << 20) != 0) 4 else 1;
             }
             const point = o.msg(Point, e, "locationInWindow", .{});
