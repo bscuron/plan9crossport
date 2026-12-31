@@ -42,3 +42,8 @@ reference was plan9port at `5eb5c9fa`.
   client stayed hidden only in the reference. A transient of the
   active window took focus and a transient of the other window did
   not. Both managers now pass this six-client sequence.
+* RIO-07 and 13. The hints test also pulls the bottom right corner of
+  a 240×150 client with minimum size 100×60, increments 20×15 and
+  maximum size 330×240. The reference produced 280×195, 330×240 and
+  100×60. The previous port gave 288×203, 418×271 and 106×64. The
+  updated port follows the reference for all three gestures.
