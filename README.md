@@ -726,6 +726,14 @@ and default to TCP port 17034. A Unix socket can be specified as
 `unix!/path/to/socket`. Use `venti/write -z` to trim zero padding and
 `-t type` to select a block type. Root records use deterministic zero
 padding in the fixed-width name and type fields.
+
+`plan9.venti.Packet` supports segmented data, length-prefixed strings and
+incremental scoring. `dup` and `split` share the backing storage. Fill
+any reserved header or trailer before sharing a packet. Keep its allocator
+alive until all shared ranges are released with `deinit`. For external
+storage, `foreign` calls the supplied release function once the last
+reference is dropped.
+
 `plan9.venti.writeFile` streams blocks from a reader. `plan9.venti.File`
 supports random access and sequential copies, caching a single block per
 level of the pointer tree. Its `writeAt` and `resize` methods return a new
