@@ -200,6 +200,8 @@ when finished with the file.
 `plan9.diskfs.Disk` reads bounded file or memory views into caller buffers.
 Partition views borrow their parent disk. A `diskfs.Cache` adds a synchronized
 least-recently-used block cache, invalidated by `Disk.sync` or `Cache.sync`.
+`diskfs.FileSystem.open(allocator, disk)` detects the filesystem and offers
+one interface for all three drivers. Call `deinit` before closing the disk.
 `diskfs.Ext2.open` and `diskfs.Ffs.open` accept a disk view. They expose four-byte handles,
 Unix attributes, permission checks, lookup, directory iteration, regular
 file and symbolic link reads. Call `sync` to reload filesystem metadata.
