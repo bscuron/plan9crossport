@@ -55,10 +55,10 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/adict` | 1 | Pending |
 | `bin/awd` | 1 | Partial |
 | `bin/bundle` | 1 | Partial (shell quoting added for special names, newline names rejected) |
-| `bin/disk` | 1 | Pending |
+| `bin/disk` | 1 | Installed disk/mkfs and disk/mkext command aliases |
 | `bin/doctype` | 1 | Partial (also accepts standard input) |
 | `bin/fossil` | 1 | Pending |
-| `bin/fs` | 1 | Pending |
+| `bin/fs` | 1 | Installed fs/ command aliases for all eight tape and disk servers |
 | `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
 | `bin/ipso` | 1 | Pending |
 | `bin/kill` | 1 | Pending |

@@ -178,6 +178,10 @@ See [the source inventory](PORTING.md) for the full remaining scope.
 
 ## 9P services
 
+The archive servers are available under `bin/fs/` and `mkfs` and `mkext`
+under `bin/disk/`. The launcher also recognizes these paths, for example
+`9 disk/mkfs -a -s ./tree proto` and `9 fs/tarfs -i archive.tar`.
+
 `plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.
 Callbacks share their context and receive a reader and writer. Cancel the

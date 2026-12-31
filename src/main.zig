@@ -17,20 +17,20 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
     const file_name = if (argv.len > 0) std.fs.path.basename(argv[0]) else "";
     const name = if (@import("builtin").os.tag == .windows) std.fs.path.stem(file_name) else file_name;
-    var command = std.meta.stringToEnum(Command, name);
+    var command = @import("command.zig").lookup(name);
     var args = if (argv.len > 0) argv[1..] else argv;
-    const invoked = if (command == null and args.len > 0) std.meta.stringToEnum(Command, args[0]) else command;
+    const invoked = if (command == null and args.len > 0) @import("command.zig").lookup(args[0]) else command;
     if (invoked == .u or invoked == .@"u.rc" or invoked == .@"9.rc") {
         const sub = if (command == null) args[1..] else args;
         if (invoked != .@"9.rc") return @import("launcher.zig").external(init, argv[0], sub, true);
         if (sub.len == 0) return 0;
-        if (std.meta.stringToEnum(Command, sub[0]) == null) return @import("launcher.zig").external(init, argv[0], sub, false);
+        if (@import("command.zig").lookup(sub[0]) == null) return @import("launcher.zig").external(init, argv[0], sub, false);
         args = sub;
         command = null;
     }
     if (command == null and eq(name, "9")) {
         if (args.len == 0) return 0;
-        if (std.meta.stringToEnum(Command, args[0]) == null) return @import("launcher.zig").external(init, argv[0], args, false);
+        if (@import("command.zig").lookup(args[0]) == null) return @import("launcher.zig").external(init, argv[0], args, false);
     }
     const status = dispatch(init.io, init.gpa, init.environ_map, command, args, out) catch |err| {
         if (err == error.Usage) {
@@ -51,7 +51,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
     const cmd = direct orelse blk: {
         if (args.len == 0) return error.Usage;
         args = argv[1..];
-        break :blk std.meta.stringToEnum(Command, argv[0]) orelse return error.Usage;
+        break :blk @import("command.zig").lookup(argv[0]) orelse return error.Usage;
     };
     switch (cmd) {
         .u, .@"u.rc", .@"9.rc" => return error.Usage,
