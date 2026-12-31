@@ -629,6 +629,21 @@ const Scroll = struct {
     }
 };
 
+fn tabStop(value: Str) u16 {
+    var digits = std.mem.trimStart(u8, value, " \t\n\r\x0b\x0c");
+    if (std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
+    const hex = std.ascii.startsWithIgnoreCase(digits, "0x");
+    const base: u8 = if (hex) 16 else if (std.mem.startsWith(u8, digits, "0")) 8 else 10;
+    if (hex) digits = digits[2..];
+    var width: u16 = 0;
+    for (digits) |ch| {
+        const digit = std.fmt.charToDigit(ch, base) catch break;
+        width = std.math.mul(u16, width, base) catch return 4;
+        width = std.math.add(u16, width, digit) catch return 4;
+    }
+    return if (width == 0) 4 else width;
+}
+
 const Grid = struct {
     a: Alloc,
     rows: usize,
@@ -638,6 +653,13 @@ const Grid = struct {
     lh: i32,
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
+    fn advance(g: *const Grid, col: usize, ch: u21) usize {
+        if (ch != '\t') return 1;
+        const step = g.tab - col % g.tab;
+        // libframe falls back to one space when the next stop would
+        // extend beyond the right edge of the text rectangle.
+        return if (col + step <= g.cols) step else 1;
+    }
     fn jump(g: *Grid, t: *Text, home: bool) void {
         const lines = g.lines.items;
         const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else t.len();
@@ -692,7 +714,7 @@ const Grid = struct {
         var x: usize = 0;
         for (0..t.len()) |i| {
             const c = t.rune(i);
-            x += if (c == '\t') g.tab - x % g.tab else 1;
+            x += g.advance(x, c);
             const wrap = x >= g.cols and i + 1 < t.len() and t.rune(i + 1) != '\n';
             if (c == '\n' or wrap or i + 1 == origin) {
                 if (i + 1 == origin) t.top = g.lines.items.len;
@@ -718,7 +740,7 @@ const Grid = struct {
         while (i < end) : (i += 1) {
             const c = t.rune(i);
             if (c == '\n') break;
-            const step = if (c == '\t') g.tab - col % g.tab else 1;
+            const step = g.advance(col, c);
             col += step;
             const w = g.cw * @as(i32, @intCast(step));
             if (p.x < x + w) break;
@@ -791,7 +813,7 @@ const Grid = struct {
             var x: i32 = left;
             for (lines[row]..end) |i| {
                 const c = t.rune(i);
-                const step = if (c == '\t') g.tab - col % g.tab else 1;
+                const step = g.advance(col, c);
                 col += step;
                 const w = g.cw * @as(i32, @intCast(step));
                 if (i >= top and i < bottom) box(im, d.Rect(x, y, if (c == '\n') im.r.max.x - 1 else x + w, y + g.lh), 0xcccccc);
@@ -1087,8 +1109,8 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     if (size.w < left + pad + cw or size.h < font.height + 2 * pad) return error.SmallWindow;
     const cols: u16 = @intCast(@divTrunc(@as(i32, size.w) - left - pad, cw));
     var rows: u16 = @intCast(@divTrunc(@as(i32, size.h) - 2 * pad, font.height));
-    const tab = std.fmt.parseInt(u16, env.get("tabstop") orelse env.get("TABSTOP") orelse "4", 10) catch 4;
-    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height };
+    const tab = tabStop(env.get("tabstop") orelse env.get("TABSTOP") orelse "4");
+    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = tab, .cw = cw, .lh = font.height };
     defer grid.lines.deinit(a);
     var text = Text{ .a = a, .columns = cols, .local_echo = !windows };
     defer text.deinit();
@@ -1923,4 +1945,22 @@ test "9term erase keys and drag scrolling respect a partial line at the top" {
     selection.track(&grid, d.Pt(left, 0));
     try t.expectEqual(0, try selection.scroll(&text, &grid, 200));
     try t.expectEqual(0, text.top);
+}
+
+test "9term tab stops use base zero and contract near the right edge" {
+    const t = std.testing;
+    try t.expectEqual(8, tabStop("0x8"));
+    try t.expectEqual(8, tabStop("010"));
+    try t.expectEqual(10, tabStop("  +10px"));
+    try t.expectEqual(4, tabStop("0"));
+    try t.expectEqual(4, tabStop("-2"));
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 6, .cols = 10, .tab = 8, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try text.receive("x\tm\nabcdefgh\tX\n");
+    try grid.layout(&text);
+    try t.expectEqualSlices(usize, &.{ 0, 4, 15 }, grid.lines.items);
+    try t.expectEqual(2, grid.hit(&text, d.Pt(89, 8)));
+    try t.expectEqual(13, grid.hit(&text, d.Pt(98, 22)));
 }
