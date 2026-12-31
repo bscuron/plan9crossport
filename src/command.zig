@@ -5,6 +5,8 @@ pub const Command = enum {
     usage,
     man,
     mk,
+    mk2make,
+    make2mk,
     @"9ar",
     @"9c",
     @"9l",

@@ -63,6 +63,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .man, .lookman => return @import("manual.zig").run(io, alloc, env.get("PLAN9"), cmd == .lookman, args, out),
         .sig => return @import("manual.zig").sig(io, alloc, env.get("PLAN9"), args, out),
         .news => return @import("news.zig").run(io, alloc, env, args, out),
+        .mk2make, .make2mk => return @import("mkconvert.zig").run(io, alloc, args, out, cmd == .mk2make),
         .mk => return @import("mk.zig").run(io, alloc, env, args, out),
         .@"9ar", .@"9c", .@"9l" => return @import("toolchain.zig").run(io, alloc, env, cmd, args),
         .soelim, .doctype => return @import("roff.zig").run(io, alloc, args, cmd == .doctype, out),
