@@ -519,6 +519,11 @@ const Editor = struct {
                 try e.undo(forward, count);
             },
             'g', 'v', 'x', 'y', 's' => {
+                // Only iteration suppresses failed substitutions. Braces
+                // and g/v conditionals leave the outer error policy intact.
+                const was_looping = group.text_loop;
+                defer group.text_loop = was_looping;
+                if (cmd == 'x' or cmd == 'y') group.text_loop = true;
                 if (cmd == 'x' and (p.peek() == 0 or blank)) {
                     var pos = d.start;
                     while (pos < d.end) {
@@ -566,17 +571,20 @@ const Editor = struct {
                 }
                 if (cmd == 'y') try e.execute(group, p.s, span(d.start + prev, d.end), depth + 1);
                 if (cmd == 's' and n >= nth) e.substitution = d;
-                if (cmd == 's' and n < nth and depth == 0) return error.Substitution;
+                if (cmd == 's' and n < nth and !group.text_loop and !group.file_loop) return error.Substitution;
             },
+            '}' => return error.UnmatchedBrace,
             else => {
                 if (e.owner == null) return error.Command;
                 e.message("?unknown command `{c}'\n", .{cmd});
+                return error.Reported;
             },
         }
     }
     fn badDelimiter(e: *Editor, delim: u8) !void {
         if (e.owner == null) return error.Delimiter;
         e.message("?bad delimiter `{c}'\n", .{delim});
+        return error.Reported;
     }
     fn command(e: *Editor, script: Str) !void {
         var group = ChangeGroup{ .a = e.scratch };
@@ -591,6 +599,7 @@ const Editor = struct {
 const ChangeGroup = struct {
     a: Alloc,
     file_loop: bool = false,
+    text_loop: bool = false,
     entries: std.ArrayList(struct { editor: *Editor, old: Range, original: Str, output: ?Str = null }) = .empty,
     fn deinit(g: *ChangeGroup) void {
         for (g.entries.items) |entry| {
@@ -920,6 +929,7 @@ fn commandError(err: anyerror) Str {
     return switch (err) {
         error.Substitution => "substitution",
         error.NoPattern => "pattern",
+        error.UnmatchedBrace => "unmatched `}'",
         error.PatternExpected => "pattern expected",
         error.Newline => "newline expected",
         error.Address => "address range",
@@ -1009,7 +1019,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
             continue;
         }
         (if (stream) e.command(line) else menu.command(line)) catch |err| {
-            if (!stream) std.debug.print("?{s}\n", .{commandError(err)});
+            if (!stream and err != error.Reported) std.debug.print("?{s}\n", .{commandError(err)});
             continue;
         };
         try out.flush();
@@ -1230,7 +1240,7 @@ const Terminal = struct {
         t.warned = false;
         const old = t.menu.current;
         t.menu.command(script) catch |err| {
-            try t.log.writer.print("?{s}\n", .{commandError(err)});
+            if (err != error.Reported) try t.log.writer.print("?{s}\n", .{commandError(err)});
         };
         if (old != t.menu.current) t.origin = 0;
         if (t.menu.current) |e| try t.reveal(e);
@@ -1968,6 +1978,14 @@ test "sam nested transfers stage multiple targets and discard the whole group on
     left.text = "a\n";
     right.text = "b\n";
     menu.current = source;
+    for ([_]Str{ "z", "1sast", "2s/absent/replacement/" }, 0..) |invalid, i| {
+        const script = try std.mem.concat(a, u8, &.{ "{\n1m\"left\"0\n", invalid, "\n}\n" });
+        var in = Io.Reader.fixed(script);
+        try t.expectError(if (i == 2) error.Substitution else error.Reported, menu.command((try readCommand(a, &in, 0)).?));
+        try t.expectEqualStrings("α\nβ\nγ\n", source.text);
+        try t.expectEqualStrings("a\n", left.text);
+        for (menu.files.items) |file| try t.expectEqual(0, file.history.items.len);
+    }
     var failed = Io.Reader.fixed("{\n1m\"left\"0\n2t\"right\"$\n3t\"left\"0x\n}\n");
     try t.expectError(error.Newline, menu.command((try readCommand(a, &failed, 0)).?));
     try t.expectEqualStrings("α\nβ\nγ\n", source.text);
