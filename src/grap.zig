@@ -131,6 +131,7 @@ const Graph = struct {
     code: bool = false,
     auto: u8 = 5,
     inside: u8 = 0,
+    tick_length: f64 = 0.1,
     index: usize = 0,
     frame: [4]?Str = @splat(null),
     name: Str = "Graph",
@@ -215,7 +216,7 @@ const Graph = struct {
     fn automatic(graph: *Graph, c: *Coordinate, out: *Writer, a: Axis, mask: u8) !void {
         const sides = graph.auto & mask;
         if (sides == 0 or a.high < a.low) return;
-        try out.print("Ticks_{s}:\n\tticklen = 0.1\n", .{c.name});
+        try out.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(graph.expr.vars.map.get("ticklen") orelse 0.1) });
         if (a.high == a.low or a.q <= 0) return tick(c, out, sides, graph.inside, false, "", .{ .v = a.low }, false, true);
         if (a.decades) {
             var x = a.q;
@@ -307,15 +308,25 @@ const Graph = struct {
         if (shift.x != 0 or shift.y != 0) try graph.body.print(" + ({f},{f})", .{ g(shift.x), g(shift.y) });
         try graph.body.writeByte('\n');
     }
+    fn formatted(graph: *Graph, format: Str, v: f64) !Str {
+        var buffer = Writer.Allocating.init(graph.alloc);
+        const fmt = try Format.parse(format[1 .. format.len - 1]);
+        try fmt.print(&buffer.writer, v, false);
+        return std.mem.trimEnd(u8, buffer.written(), "\n");
+    }
     fn ticks(graph: *Graph, l: *Lexer, grid: bool) !void {
         var sides: u8 = 0;
         var inward = grid;
-        var length: f64 = 0.1;
+        var suppress = false;
         var line_style: Str = "";
         var chosen: ?*Coordinate = null;
         var list: std.ArrayList(Tick) = .empty;
         while (l.peek().len != 0) {
             const word = l.peek();
+            if (grid and (eq(word, "x") or eq(word, "y"))) {
+                sides |= if (l.take()[0] == 'x') @as(u8, 1) else 4;
+                continue;
+            }
             if (side(word) != 0) {
                 sides |= side(l.take());
                 continue;
@@ -324,13 +335,19 @@ const Graph = struct {
                 line_style = try graph.description(l);
                 continue;
             }
-            if (l.accept("off")) {
-                graph.auto &= ~@as(u8, if (sides == 0) 15 else sides);
-                return;
+            if (eq(word, "off") or (grid and eq(word, "ticks"))) {
+                if (grid) _ = l.accept("ticks");
+                try l.expect("off");
+                if (!grid) {
+                    graph.auto &= ~@as(u8, if (sides == 0) 15 else sides);
+                    return;
+                }
+                suppress = true;
+                continue;
             }
             if (eq(word, "in") or eq(word, "out")) {
                 inward = eq(l.take(), "in");
-                if (number(l.peek())) length = try graph.val(l);
+                if (number(l.peek())) graph.tick_length = try graph.val(l);
                 continue;
             }
             if (l.accept("from")) {
@@ -340,43 +357,55 @@ const Graph = struct {
                 _ = try graph.optionalName(l);
                 const end = try graph.val(l);
                 const has_by = l.accept("by");
-                const multiply = has_by and l.accept("*");
+                const op = if (has_by and l.peek().len == 1 and std.mem.findScalar(u8, "+-*/", l.peek()[0]) != null) l.take()[0] else '+';
                 const step = if (has_by) try graph.val(l) else 1;
-                while (x <= end + 0.001 * step) {
+                const format = if (string(l.peek())) l.take() else "";
+                const descending = op == '-' or op == '/';
+                const limit = if (op == '*') 1.001 * end else end + 0.001 * step;
+                while (if (descending) x >= end else x <= limit) {
                     if (list.items.len >= 200) return error.TooManyTicks;
-                    try list.append(graph.alloc, .{ .v = x });
-                    const next_x = if (multiply) x * step else x + step;
-                    if (next_x <= x) break;
+                    const label = if (format.len != 0) try graph.formatted(format, x) else try std.fmt.allocPrint(graph.alloc, "{s}{f}", .{ if (x < 0) "\\" else "", g(x) });
+                    try list.append(graph.alloc, .{ .v = x, .label = label });
+                    const next_x = switch (op) {
+                        '*' => x * step,
+                        '/' => x / step,
+                        '-' => x - step,
+                        else => x + step,
+                    };
+                    if (!std.math.isFinite(next_x) or (if (descending) next_x >= x else next_x <= x)) break;
                     x = next_x;
                 }
-                break;
+                continue;
             }
             if (l.accept("at")) {
                 chosen = try graph.optionalName(l);
                 while (l.peek().len != 0) {
                     const v = try graph.val(l);
+                    if (list.items.len >= 200) return error.TooManyTicks;
                     const tag = if (string(l.peek())) l.take() else "";
-                    try list.append(graph.alloc, .{ .v = v, .label = if (tag.len == 0) null else tag[1 .. tag.len - 1] });
+                    try list.append(graph.alloc, .{ .v = v, .label = if (tag.len == 0) null else try graph.formatted(tag, v) });
                     if (!l.accept(",")) break;
                 }
                 continue;
             }
             return error.InvalidTicks;
         }
-        if (sides == 0) sides = 1;
         if (sides & 3 != 0) graph.auto &= ~@as(u8, 3);
         if (sides & 12 != 0) graph.auto &= ~@as(u8, 12);
-        if (list.items.len == 0) {
+        if (chosen == null) {
             graph.auto |= sides;
             if (inward) graph.inside |= sides;
             return;
         }
-        const c = chosen orelse try graph.named(graph.current);
-        if (grid) try graph.body.print("Grid_{s}:\n", .{c.name}) else try graph.body.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(length) });
+        const c = chosen.?;
+        if (grid) try graph.body.print("Grid_{s}:\n", .{c.name}) else try graph.body.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(graph.tick_length) });
+        const explicit = for (list.items) |t| {
+            if (t.label != null) break true;
+        } else false;
         for (list.items) |t| {
             if (sides & 3 != 0) c.x.add(t.v);
             if (sides & 12 != 0) c.y.add(t.v);
-            try tick(c, graph.body, sides, if (inward) sides else 0, grid, line_style, t, inward, true);
+            try tick(c, graph.body, sides, if (inward) sides else 0, grid, line_style, t, inward, !suppress and (!explicit or t.label != null));
         }
     }
     pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64) !void {
@@ -500,10 +529,7 @@ const Graph = struct {
                 try l.expect("at");
                 const xy = try graph.pair(&l);
                 if (format.len > 0) {
-                    var buffer = Writer.Allocating.init(graph.alloc);
-                    const fmt = try Format.parse(format[1 .. format.len - 1]);
-                    try fmt.print(&buffer.writer, v, false);
-                    return graph.body.print("\"{s}\" at {s}\n", .{ std.mem.trimEnd(u8, buffer.written(), "\n"), xy });
+                    return graph.body.print("\"{s}\" at {s}\n", .{ try graph.formatted(format, v), xy });
                 }
                 try graph.body.print("\"{s}{f}\" at {s}\n", .{ if (v < 0) "\\" else "", g(v), xy });
             }
@@ -633,4 +659,25 @@ test "grap keeps series and coordinate names independent" {
         "Ticks_A:\n\tticklen = 0.1\n\tline  down ticklen from (x_A(1),0)",
         "line dotted from LB to xy_B(50,60); LB: Here",
     }) |needle| try std.testing.expect(std.mem.find(u8, out.written(), needle) != null);
+}
+
+test "grap formats descending tick iterators and omits unlabelled mixed-list ticks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    var c = Context{ .io = std.testing.io, .alloc = a, .out = &out.writer, .lib = null };
+    try c.picture(
+        \\coord x 0,100 y 0,100
+        \\ticks bottom from 10 to 2 by - 2 "%.1f"
+        \\ticks right from 64 to 1 by / 2 "r=%g"
+        \\ticks left at 5 "first", 10, 15 "X=%.2f"
+        \\grid x ticks off dashed from 0 to 20 by 5
+    );
+    const result = out.written();
+    try std.testing.expectEqual(5, std.mem.count(u8, result, "box invis"));
+    try std.testing.expectEqual(7, std.mem.count(u8, result, "r="));
+    try std.testing.expectEqual(5, std.mem.count(u8, result, "line dashed up frameht"));
+    try std.testing.expect(std.mem.find(u8, result, "\"X=15.00 \"") != null);
+    try std.testing.expect(std.mem.find(u8, result, "\"10 \"") == null);
 }
