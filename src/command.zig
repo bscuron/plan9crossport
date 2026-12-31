@@ -38,6 +38,7 @@ pub const Command = enum {
     calendar,
     units,
     plot,
+    tr2post,
     psdownload,
     psfonts,
     grap,
