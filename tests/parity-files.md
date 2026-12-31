@@ -23,7 +23,7 @@ All writes and deletes used temporary files.
 | CMD-06 | Start sleep 2 in the private editor, then issue Kill sleep. The reference reported sleep: exit signal: kill in folder/+Errors. Kill no_such_command reported Kill: no process no_such_command in bare +Errors. Row insertion follows acme.c waitthread. The Zig test checks the row before and after killing only its own spawned command. |
 | CMD-03 | Select echo replay, open the event reader and press B2 on the selection. The reference returned MX2 2 followed by the expansion MX0 11. Writing MX2 2 back ran echo replay and appended replay to folder/+Errors. Replaying Send with init selected appended init and a newline. |
 | CMD-12 | Append two lines, echo first and echo second, to a scratch body. Replay one MX range covering both lines. Both outputs appeared in order in folder/+Errors. The port regression test sweeps the same two lines locally. |
-| CMD-14, CMD-16, CMD-24 | Set HOME and home to the private directory. Dump created acme.dump there. Dump foo.dump used the editor process directory. Load appended a second dirty copy of the saved sibling window without replacing the live one. The reference overwrote a scratch acme.dump. The port still warns on an existing dump and does not save on hangup, pending approval of automatic writes. |
+| CMD-14, CMD-16, CMD-24 | Set HOME and home to the private directory. Dump created acme.dump there. Dump foo.dump used the editor process directory. Load appended a second dirty copy of the saved sibling window without replacing the live one. The reference overwrote a scratch acme.dump. A SIGHUP after appending unsaved text exited 1 and saved the text upstream. The old port exited on signal 1 without saving. tests/acme-recovery.py checks atomic replacement, reload and unchanged disk contents in a temporary home. |
 | CMD-39 | Select argument one and argument two across a newline on the private display. Hold B2 over echo, press and release B1, then release B2. The reference printed both lines. The Zig tests cover a single multiline argument and a chorded Tab builtin. |
 | KEY-37, CMD-36 | In an unnamed window Put and Get each appended no file name to +Errors. A missing include, load, create or Get identified the target and reported No such file or directory. Tab nonsense printed the current tab width. These cases have specific messages. Less common port errors use a readable fallback whose wording can differ. |
 | CMD-26 | Start the reference with -l pointing to a truncated scratch dump. It opened the working directory and reported bad load file in +Errors. Ten columns follow rows.c and are covered by a parser test. The port keeps its process directory. |
@@ -33,11 +33,18 @@ All writes and deletes used temporary files.
 | CMD-18 | Select echo in the left body, create two windows via New in the right column, then B2 Cut in the right column tag. The reference removed echo from the left window. The port test also checks paste, Zerox and file-only commands in a column header. |
 | CMD-35 | Set Tab 7 then Font fix and Zerox. The reference ctl fields reported 63 pixels in the source and 36 in the copy, both using the fixed font. Font var with an explicit font file changed the default for the next window. Font missing.font produced a warning in +Errors. |
 
+For CMD-26, reload from a second directory and hang up again.
+Both editors wrote the second directory on the first line of the new
+dump. With a nonexistent first line the reference opened the current
+directory and +Errors. The port now rejects that session before restoring
+windows or commands. The parser accepts ten columns.
+
 Runtime Load restores the saved windows, layout and tags. It resolves paths
 against the saved directory while retaining the running process directory
-and default fonts. Stored executable records are skipped, as at startup.
-CMD-25 was not exercised because restoring these records would run commands
-from a saved document.
+and default fonts. For CMD-25, start win -n check /bin/cat under a temporary
+home, hang up Acme, and reload the resulting dump on an isolated display.
+Both editors recorded the command and working directory and recreated the
+-check window. Only load trusted dumps since these records run commands.
 
 The port permits external commands, Send and command arguments on a
 reply to a complete local B2 gesture read from that window. It accepts
@@ -142,10 +149,10 @@ and Zig produced the same results in each case.
   of the body and click Paste. The body began with abcd. Selecting the
   same four tag letters and clicking Cut left the tag ending in ef.
   See KEY-20 in parity-keys.md for the tag chord checks.
-- **CMD-37** Open, Name, Next and Run are added commands in the port.
-  They remain reserved by the editor, so programs with these names need
-  an explicit path. This intentional extension was excluded from the
-  command equivalence checks.
+- **CMD-37** Open, Name, Next and Run launch external programs by
+  default. Set `PLAN9PORT_EXTENSIONS=1` to reserve them as editor
+  commands. See [the MOUSE-31 checks](parity-keys.md) for the local
+  program fixture and prompt behavior.
 
 ### Acme Edit
 

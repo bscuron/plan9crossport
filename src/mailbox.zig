@@ -8,11 +8,18 @@ fn trim(s: Str) Str {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 fn parameter(s: Str, name: Str) Str {
-    var parts = std.mem.splitScalar(u8, s, ';');
-    _ = parts.next();
-    while (parts.next()) |part| {
-        const p = std.mem.cutScalar(u8, part, '=') orelse continue;
-        if (eq(trim(p[0]), name)) return std.mem.trim(u8, p[1], " \t\r\n\"");
+    var rest = s;
+    while (std.mem.cutScalar(u8, rest, ';')) |segment| {
+        rest = segment[1];
+        const pair = std.mem.cutScalar(u8, rest, '=') orelse break;
+        const key = trim(pair[0]);
+        rest = trim(pair[1]);
+        if (rest.len > 0 and rest[0] == '"') {
+            rest = rest[1..];
+            const end = std.mem.findScalar(u8, rest, '"') orelse rest.len;
+            if (eq(key, name)) return rest[0..end];
+            rest = rest[end..];
+        } else if (eq(key, name)) return trim(std.mem.sliceTo(rest, ';'));
     }
     return "";
 }
@@ -125,6 +132,7 @@ pub const Message = struct {
         m.rawbody = rest;
         m.body = try decode(a, rest, m.field("content-transfer-encoding"), false);
         if (std.mem.startsWith(u8, m.mime, "text/")) m.body = try charset(a, m.body, parameter(content, "charset"));
+        if (eq(m.mime, "message/rfc822") and m.body.len != 0) try m.parts.append(a, try parse(a, m.body, depth + 1));
         const boundary = parameter(content, "boundary");
         if (std.mem.startsWith(u8, m.mime, "multipart/") and boundary.len != 0) {
             const marker = try std.mem.concat(a, u8, &.{ "--", boundary });
@@ -152,6 +160,7 @@ pub const Message = struct {
         return m;
     }
     pub fn text(m: *const Message, out: *Io.Writer) anyerror!void {
+        if (eq(m.mime, "message/rfc822")) return out.writeAll(m.body);
         if (m.parts.items.len != 0) {
             if (eq(m.mime, "multipart/alternative") or eq(m.mime, "multipart/related")) {
                 for (m.parts.items) |*part| if (eq(part.mime, "text/plain")) return part.text(out);

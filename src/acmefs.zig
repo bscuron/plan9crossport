@@ -1162,6 +1162,8 @@ const Host = struct {
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[Dump.max_columns]f64 = null,
+    // Borrow record strings only until the caller releases the dump.
+    programs: std.ArrayList(Dump.Program) = .empty,
     explicit_size: bool = false,
     high_dpi: bool = false,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
@@ -1243,6 +1245,7 @@ const Host = struct {
         h.mutex.unlock(h.io);
         h.descriptors.cancel(h.io);
         h.edit_pattern.deinit(h.a);
+        h.programs.deinit(h.a);
         h.commands.cancel(h.io);
         for (h.body_defaults) |path| if (path) |name| h.a.free(name);
         h.clearCollection();
@@ -1315,16 +1318,30 @@ const Host = struct {
         h.logWindow(w, "zerox");
         return w;
     }
+    fn restorePrograms(h: *Host, programs: []const Dump.Program) !void {
+        const env = h.command_env orelse return;
+        for (programs) |program| {
+            const dir = if (program.dir.len != 0) program.dir else env.get("HOME") orelse env.get("home") orelse env.get("USERPROFILE") orelse ".";
+            Command.launchRanges(h, null, program.command, null, null, null, .window, &.{}, dir) catch |err| {
+                try h.warn("Load: {s}: {s}\n", .{ program.command, @errorName(err) });
+            };
+        }
+    }
     fn loadInitial(h: *Host, bytes: Str) !void {
         var staged = Host{ .a = h.a, .io = h.io, .user = h.user, .root = h.root, .fonts = h.fonts };
         defer staged.deinit();
         try staged.load(bytes);
-        inline for (.{ "columns", "dump_starts", "headers", "windows", "order", "layout", "fonts" }) |name| {
+        inline for (.{ "columns", "dump_starts", "programs", "headers", "windows", "order", "layout", "fonts" }) |name| {
             std.mem.swap(@TypeOf(@field(h, name)), &@field(h, name), &@field(staged, name));
         }
     }
     fn load(h: *Host, bytes: Str) !void {
         var state = try Dump.parse(bytes);
+        // rows.c abandons Load when chdir fails, even if all names are
+        // absolute. Check before staging windows or scheduling programs.
+        if (state.cwd.len == 0 or std.mem.findScalar(u8, state.cwd, 0) != null) return error.InvalidDump;
+        var base = Io.Dir.cwd().openDir(h.io, state.cwd, .{}) catch return error.BadDumpDirectory;
+        base.close(h.io);
         h.columns = state.columns;
         h.dump_starts = state.starts;
         for (state.fonts, 0..) |name, i| if (name.len != 0) {
@@ -1333,6 +1350,10 @@ const Host = struct {
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
         while (try state.next()) |record| {
+            if (record.program) |program| {
+                try h.programs.append(h.a, program);
+                continue;
+            }
             const mark = std.mem.find(u8, record.tag, " Del ") orelse std.mem.findScalar(u8, record.tag, ' ') orelse record.tag.len;
             const raw = record.tag[0..mark];
             const path = if (raw.len == 0 or std.fs.path.isAbsolute(raw) or raw[0] == '+') null else try std.fs.path.resolve(h.a, &.{ cwd, state.cwd, raw });
@@ -1418,9 +1439,10 @@ const Host = struct {
         }
         return storage[0..n];
     }
-    fn loadWarning(h: *Host, path: Str, err: anyerror) !void {
+    fn loadWarning(h: *Host, path: Str, state: ?Str, err: anyerror) !void {
         var buf: [256]u8 = undefined;
         switch (err) {
+            error.BadDumpDirectory => try h.warn("can't chdir {s}\n", .{(try Dump.parse(state.?)).cwd}),
             error.TruncatedDump, error.InvalidDump, error.TooManyColumns => try h.warn("bad load file {s}\n", .{path}),
             else => try h.warn("can't open load file {s}: {s}\n", .{ path, reason(@errorName(err), &buf) }),
         }
@@ -2231,9 +2253,9 @@ const Command = struct {
     }
     const Context = enum { window, local, header };
     fn launch(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context) !void {
-        return launchRanges(h, owner, script, address, list, chord_address, context, &.{});
+        return launchRanges(h, owner, script, address, list, chord_address, context, &.{}, null);
     }
-    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range) !void {
+    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !void {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -2248,7 +2270,7 @@ const Command = struct {
         for ([_]Str{ "acmeaddr", "winid", "samfile", "%" }) |key| _ = job.env.swapRemove(key);
         if (chord_address) |value| try job.env.put("acmeaddr", value);
         const cwd = try std.process.currentPathAlloc(h.io, a);
-        job.dir = cwd;
+        job.dir = if (directory) |dir| try std.fs.path.resolve(a, &.{ cwd, dir }) else cwd;
         if (owner) |w| {
             const name = w.tag.items[0..w.name_len];
             if (!job.local) try job.env.put("winid", w.number);
@@ -2548,11 +2570,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
                 try dir.rename(a, "");
             };
         }
-        if (load_failure) |err| try h.loadWarning(load_file.?, err);
+        if (load_failure) |err| try h.loadWarning(load_file.?, state, err);
         try interactive(&h, env, &main_font, &alt_font, start_directory, desktop);
-        return 0;
+        return @intFromBool(hung_up.load(.monotonic));
     }
-    if (load_failure) |err| try h.loadWarning(load_file.?, err);
+    if (load_failure) |err| try h.loadWarning(load_file.?, state, err);
     var listener = try post.listen(io, a, user, env, "acme");
     defer listener.deinit(io);
     try service(&listener, &h);
@@ -2629,6 +2651,7 @@ const View = struct {
     buttons: u32 = 0,
     primary_map: ?u32 = null,
     shift: bool = false,
+    empty_press: bool = false,
     clip: @import("clipboard.zig") = .{},
 
     // Remember the active file in each column, even when a resize hides it.
@@ -2857,13 +2880,14 @@ const View = struct {
     fn saveDump(v: *View, path: Str) !void {
         if (path.len == 0) return error.BadName;
         const io = v.host.io;
-        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
         defer dest.deinit(io);
         var buf: [8192]u8 = undefined;
         var writer = dest.file.writerStreaming(io, &buf);
         try v.writeDump(&writer.interface);
         try writer.interface.flush();
-        try dest.link(io);
+        try dest.file.sync(io);
+        try dest.replace(io);
     }
     fn loadDump(v: *View, path: Str) !void {
         const h = v.host;
@@ -2873,7 +2897,10 @@ const View = struct {
         // file cannot leave a half-restored row or reuse live 9P identifiers.
         var staged = Host{ .io = h.io, .a = h.a, .user = h.user, .root = h.root, .fonts = h.fonts };
         defer staged.deinit();
-        try staged.load(data);
+        staged.load(data) catch |err| {
+            if (err == error.BadDumpDirectory) return h.loadWarning(path, data, err);
+            return err;
+        };
         var layout = View{ .host = &staged, .target = v.target, .font = v.font, .alternate = v.alternate, .top = v.top };
         layout.initialLayout(false);
         const count = staged.windows.items.len;
@@ -2904,16 +2931,24 @@ const View = struct {
             v.columns[w.column] = w.id;
         }
         staged.windows.clearRetainingCapacity();
+        try h.restorePrograms(staged.programs.items);
         if (count != 0) v.activate(h.windows.items[h.windows.items.len - count].id);
         h.changed = true;
     }
 
-    fn dumpCommand(v: *View, saving: bool, file: Str) !void {
+    fn defaultDump(v: *View) ![]u8 {
         const h = v.host;
         const home = if (h.command_env) |env| env.get("HOME") orelse env.get("home") orelse env.get("USERPROFILE") else null;
-        if (file.len == 0 and (home == null or home.?.len == 0)) return h.output(0, "can't find $HOME\n");
+        if (home == null or home.?.len == 0) return error.MissingHome;
+        return std.fs.path.join(h.a, &.{ home.?, "acme.dump" });
+    }
+    fn dumpCommand(v: *View, saving: bool, file: Str) !void {
+        const h = v.host;
         // The argument can point into a tag replaced during Load.
-        const path = if (file.len != 0) try h.a.dupe(u8, file) else try std.fs.path.join(h.a, &.{ home.?, "acme.dump" });
+        const path = if (file.len != 0) try h.a.dupe(u8, file) else v.defaultDump() catch |err| switch (err) {
+            error.MissingHome => return h.output(0, "can't find $HOME\n"),
+            else => return err,
+        };
         defer h.a.free(path);
         (if (saving) v.saveDump(path) else v.loadDump(path)) catch |err| {
             var buf: [256]u8 = undefined;
@@ -3363,8 +3398,9 @@ const View = struct {
             v.warning = @errorName(err);
         };
     }
-    fn builtin(text: Str) bool {
-        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo Load Local", ' ');
+    fn builtin(v: *const View, text: Str) bool {
+        if (v.host.extensions and (eq(text, "Name") or eq(text, "Next") or eq(text, "Run") or eq(text, "Open"))) return true;
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Edit Put Get Undo Redo Load Local", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
@@ -3404,14 +3440,14 @@ const View = struct {
         const w = owner orelse {
             if (eq(cmd, "Exit")) {
                 v.closing = true;
-            } else if (!builtin(cmd)) {
+            } else if (!v.builtin(cmd)) {
                 Command.start(v.host, null, text, null, null) catch |err| {
                     v.warning = @errorName(err);
                 };
             }
             return;
         };
-        if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
+        if (arg.len == 0 and v.builtin(cmd)) return v.execute(w, cmd);
         if (eq(cmd, "Get") or eq(cmd, "Put")) {
             const h = v.host;
             if (w.isdir) return;
@@ -3452,12 +3488,12 @@ const View = struct {
             } else if (arg.len >= 2) w.indent = eq(arg, "on");
             return;
         }
-        if (eq(cmd, "Run")) return v.requestEntry(.run, arg);
+        if (v.host.extensions and eq(cmd, "Run")) return v.requestEntry(.run, arg);
         if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
         if (eq(cmd, "Look")) return v.lookCommand(w, arg);
-        if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
+        if (v.host.extensions and eq(cmd, "Open")) return v.requestEntry(.open, arg);
         if (eq(cmd, "Font")) return w.fontCommand(v.host, arg);
-        if (builtin(cmd)) return v.execute(w, cmd);
+        if (v.builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
     }
     fn sendSelection(v: *View, w: *Window) !void {
@@ -3496,7 +3532,10 @@ const View = struct {
         if (eq(cmd, "Open")) return v.key(15);
         if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), "");
         if (eq(cmd, "Run")) return v.key(18);
-        if (eq(cmd, "Edit")) return v.requestEntry(.edit, "");
+        if (eq(cmd, "Edit")) {
+            if (v.host.extensions) try v.requestEntry(.edit, "");
+            return;
+        }
         if (eq(cmd, "Look")) return v.lookCommand(w, w.doc.body.items[w.dot.start..w.dot.end]);
         if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
         if (eq(cmd, "Newcol")) return v.split();
@@ -3956,7 +3995,7 @@ const View = struct {
             if (script.len != 0) try Command.launch(v.host, w, script, null, null, if (src.location.len == 0) null else src.location, .local);
             return;
         }
-        if (builtin(commandWord(needle))) {
+        if (v.builtin(commandWord(needle))) {
             try line.writer.writeAll(argtext);
             return v.selectedCommand(w, line.written());
         }
@@ -4062,7 +4101,7 @@ const View = struct {
             if (lookup) {
                 if (filename != null) flags |= 5 else if (addressSeparator(needle) == 0) flags |= 1;
             } else {
-                if (builtin(commandWord(needle))) flags |= 1;
+                if (v.builtin(commandWord(needle))) flags |= 1;
             }
             const expanded = lo != where.start or hi != where.end;
             const start = runes(text[0..where.start]);
@@ -4102,7 +4141,7 @@ const View = struct {
                 const line = std.mem.trim(u8, needle, " \t\r\n");
                 if (line.len > 4 and eq(commandWord(line), "Edit"))
                     return v.evaluateEdit(w, std.mem.trimStart(u8, line[4..], " \t\r\n"), false);
-                if (!builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
+                if (!v.builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
             const selected = std.mem.trim(u8, needle, " \t\r\n");
@@ -4302,7 +4341,7 @@ const View = struct {
                 for (ranges) |r| try v.editFileIO(w, r, cmd);
                 return;
             }
-            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges);
+            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges, null);
         }
         for (windows.items, buffers) |win, f| {
             if (!eq(win.doc.body.items, f.text) or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
@@ -5581,7 +5620,7 @@ const View = struct {
             defer v.host.a.free(src.location);
             return v.commandArgument(owner, needle, src, .header);
         }
-        if (!builtin(command)) {
+        if (!v.builtin(command)) {
             if (owner != null) try v.requestEntry(.run, needle);
             defer v.prompt = .none;
             Command.launch(v.host, owner, needle, null, null, null, .header) catch |err| {
@@ -5742,6 +5781,7 @@ const View = struct {
             v.warp = null;
             v.anchor = null;
             v.buttons = 0;
+            v.empty_press = false;
             v.primary_map = null;
             v.chord = false;
             v.chord_op = 0;
@@ -5768,7 +5808,13 @@ const View = struct {
             if (v.primary_map == null) v.primary_map = m.primary;
             m.buttons = (m.buttons & ~@as(u32, 1)) | v.primary_map.?;
         } else v.primary_map = null;
-        const pressed = m.buttons & ~v.buttons;
+        // devdraw shifts the button bits. Only a shifted button 3
+        // has an Acme action (reverse lookup).
+        if (!v.host.extensions and m.shift) m.buttons &= ~@as(u32, 3);
+        // A button held over empty space can start a gesture on entering
+        // a Text. A release while still over empty space does nothing.
+        const pressed = if (v.empty_press) m.buttons else m.buttons & ~v.buttons;
+        v.empty_press = false;
         v.click_time = if (pressed == 1) m.time else null;
         if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
@@ -5796,7 +5842,15 @@ const View = struct {
         } else if (m.buttons & 1 != 0 and pressed & 6 != 0 and (v.anchor != null or v.tagging)) {
             return v.mouseChord(if (pressed & 2 != 0) 2 else 4);
         } else if (v.chord_op != 0) return;
-        if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
+        if (pressed & 24 != 0) {
+            // A wheel changes the button mask, ending frselect. Ignore
+            // subsequent motion until release, while still allowing chords.
+            if (!v.host.extensions and m.buttons & 1 != 0) {
+                v.chord = true;
+                return;
+            }
+            return v.wheel(m, pressed & 8 == 0);
+        }
         if (pressed != 0) {
             v.prompt = .none;
             v.tagging = false;
@@ -5840,6 +5894,12 @@ const View = struct {
                     const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
                     return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
+                }
+                if (m.y >= v.bodyTop(i) and pressed & 7 != 0) {
+                    if (v.host.extensions) {
+                        v.selected = v.columnAt(i);
+                        _ = try v.newWindow();
+                    } else v.empty_press = true;
                 }
                 return;
             }
@@ -5976,13 +6036,47 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     view.plumbing = &plumbing;
     return editLoop(h, &view, &x);
 }
+// Request recovery from the event loop. No allocation, locking or file
+// operations are safe in a signal handler.
+var hung_up = std.atomic.Value(bool).init(false);
+fn requestRecovery(_: std.posix.SIG) callconv(.c) void {
+    hung_up.store(true, .monotonic);
+}
+const can_hangup = @import("builtin").os.tag != .windows;
 fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     const io = h.io;
     var repaint = true;
     var pending: usize = 0;
     var box = false;
-    while (true) {
-        const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds()))) try x.event() else .ignored;
+    // Wait for the window service to be listening before starting win.
+    if (h.programs.items.len != 0) {
+        try h.mutex.lock(io);
+        defer h.mutex.unlock(io);
+        try h.restorePrograms(h.programs.items);
+        h.programs.clearRetainingCapacity();
+    }
+    hung_up.store(false, .monotonic);
+    var old: if (can_hangup) std.posix.Sigaction else void = undefined;
+    if (can_hangup) {
+        std.posix.sigaction(.HUP, null, &old);
+        if (old.handler.handler != @as(@TypeOf(old.handler.handler), @ptrFromInt(1))) {
+            std.posix.sigaction(.HUP, &.{ .handler = .{ .handler = requestRecovery }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+        }
+    }
+    defer if (can_hangup) std.posix.sigaction(.HUP, &old, null);
+    const using_x11 = switch (@import("builtin").os.tag) {
+        .windows => false,
+        .macos => x.* == .x11,
+        else => true,
+    };
+    // rio Delete can close the X connection without sending DestroyNotify.
+    // Losing devdraw is a hangup in plan9port, including during a repaint.
+    while (!hung_up.load(.monotonic)) {
+        const timeout = if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds());
+        const event: XWindow.Event = if (try x.waitEvent(timeout)) x.event() catch |err| {
+            if (using_x11 and (err == error.EndOfStream or err == error.ReadFailed)) break;
+            return err;
+        } else .ignored;
         {
             try h.mutex.lock(io);
             defer h.mutex.unlock(io);
@@ -6009,6 +6103,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                     if (view.drag == null) repaint = true;
                 },
                 .close => {
+                    if (using_x11) break;
                     // WM_CLOSE leaves the HWND intact until we destroy it.
                     // Consume the request once so the warning can be read
                     // and the buffer saved before a second close.
@@ -6047,7 +6142,10 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             pending = 0;
             if (repaint) try view.paint();
         }
-        if (repaint) try x.present(view.target);
+        if (repaint) x.present(view.target) catch |err| {
+            if (using_x11 and err == error.WriteFailed) break;
+            return err;
+        };
         if (view.warp) |pt| {
             view.warp = null;
             view.pointer = pt;
@@ -6055,6 +6153,13 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         }
         repaint = false;
     }
+    hung_up.store(true, .monotonic);
+    try h.mutex.lock(io);
+    defer h.mutex.unlock(io);
+    // The UI is gone, so report recovery errors to stderr via the caller.
+    const path = try view.defaultDump();
+    defer h.a.free(path);
+    try view.saveDump(path);
 }
 
 test "keyboard changes report rune ranges and update the 9P selection" {
@@ -6666,6 +6771,10 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     try v.execute(w, "Look");
     try t.expectEqual(2, w.dot.start);
     try v.execute(w, "Edit");
+    try t.expectEqual(.none, v.prompt);
+    h.extensions = true;
+    try v.execute(w, "Edit");
+    try t.expectEqual(.edit, v.prompt);
     try v.clip.write(a, ",s/λ/μ/g");
     try v.key(22);
     try v.key(10);
@@ -6853,7 +6962,7 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try h.headers[0].init(a, "Newcol Exit λ");
     try h.headers[2].init(a, "New Δ");
     try v.saveDump(name);
-    try t.expectError(error.PathAlreadyExists, v.saveDump(name));
+    try v.saveDump(name);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "name with space", .data = "updated" });
     const state = try tmp.dir.readFileAlloc(t.io, "session", a, .limited(8192));
     defer a.free(state);
@@ -8677,7 +8786,56 @@ test "Acme B2 expands execution characters, respects selection endpoints and rec
     try t.expectEqualStrings("|λ/ab_cd-1+@.x", command[word_range.start..word_range.end]);
     const selected = Range{ .start = 0, .end = 8 };
     try t.expectEqual(selected, View.executionRange(command, selected, .{ .start = 8, .end = 8 }));
-    try t.expect(View.builtin(View.commandWord(" \tEdit 1s/x/y/")));
+}
+
+test "Acme optional mouse gestures and extra command names require extensions" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    for (0..80) |_| try w.doc.body.appendSlice(a, "Edit\n");
+    v.initialLayout(false);
+    const y = v.bodyArea(0, w).min.y + 2;
+    // A sweep in empty space does nothing. Entering text with B2
+    // already down begins a sweep that executes only on release.
+    for ([_]u32{ 1, 2, 4 }) |button| {
+        try v.mouse(.{ .x = 600, .y = y, .buttons = button, .time = 1 });
+        try v.mouse(.{ .x = 580, .y = y, .buttons = 0, .time = 2 });
+        try t.expectEqual(1, h.windows.items.len);
+    }
+    try v.mouse(.{ .x = 600, .y = y, .buttons = 2, .time = 3 });
+    try v.mouse(.{ .x = 22, .y = y, .buttons = 2, .time = 4 });
+    try t.expect(v.sweep != null);
+    try v.mouse(.{ .x = 22, .y = y, .buttons = 0, .time = 5 });
+    try t.expect(v.sweep == null);
+    try t.expectEqual(.none, v.prompt);
+    for ([_]bool{ false, true }) |extensions| {
+        h.extensions = extensions;
+        for ([_]Str{ "Open", "Run", "Name", "Next" }) |cmd| try t.expectEqual(extensions, v.builtin(cmd));
+        w.dot = zero;
+        for ([_]u32{ 1, 1, 0 }, [_]i32{ 0, 1, 1 }) |buttons, line| {
+            try v.mouse(.{ .x = 16, .y = y + line * font.height, .buttons = buttons, .time = 1010, .shift = true });
+        }
+        try t.expectEqual(@as(usize, if (extensions) 5 else 0), w.dot.end);
+        for ([_]u32{ 2, 0 }) |buttons| try v.mouse(.{ .x = 22, .y = y + 2 * font.height, .buttons = buttons, .time = 1200, .shift = true });
+        try t.expectEqual(extensions, v.prompt == .edit);
+        v.prompt = .none;
+        for ([_]u32{ 1, 1, 17, 1, 1, 0 }, [_]i32{ 0, 2, 2, 2, 4, 4 }) |buttons, line| {
+            try v.mouse(.{ .x = 16, .y = y + line * font.height, .buttons = buttons, .time = 2100 });
+        }
+        try t.expectEqual(@as(usize, if (extensions) 25 else 10), w.dot.end);
+        try t.expectEqual(@as(usize, if (extensions) 5 else 0), w.origin);
+    }
+    for ([_]u32{ 1, 0 }) |buttons| try v.mouse(.{ .x = 600, .y = y, .buttons = buttons, .time = 3000 });
+    try t.expectEqual(2, h.windows.items.len);
+    try t.expectEqual(1, (try v.current()).column);
+    try t.expect(v.builtin(View.commandWord(" \tEdit 1s/x/y/")));
 }
 
 test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire only on B2 release" {
@@ -9342,7 +9500,10 @@ test "Acme initial load accepts ten columns and discards malformed partial rows"
     var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
     defer h.deinit();
     const data = ".\n\n\n0 10 20 30 40 50 60 70 80 90\nc          9 New Delcol\n";
-    try t.expectError(error.InvalidDump, h.loadInitial(data ++ "broken\n"));
+    const program = "e          0           0           0           0   0.0000000 \nctl\ndir\ncommand\n";
+    try t.expectError(error.BadDumpDirectory, h.loadInitial("missing-acme-session-directory/" ++ data ++ program));
+    try t.expectError(error.InvalidDump, h.loadInitial(data ++ program ++ "broken\n"));
+    try t.expectEqual(0, h.programs.items.len);
     try t.expect(h.columns == null);
     try h.loadInitial(data);
     try t.expectEqual(10, h.columns.?);

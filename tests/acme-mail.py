@@ -1,6 +1,8 @@
 """Exercise Mail in private Xvfb and upas/fs instances with fabricated messages."""
 from pathlib import Path
+import hashlib
 import runpy
+import select
 import subprocess as sp
 import sys
 import time
@@ -32,6 +34,98 @@ with fixture["private_display"](root) as (screen, env, cwd):
         return sp.check_output([bin_dir / "9p", "read", "acme/" + leaf],
                                cwd=cwd, env=env, timeout=4).decode()
 
+    def test_plumbing():
+        (cwd / "rules").write_text("plumb to seemail\nplumb to showmail\nplumb to sendmail\nplumb to image\n")
+        start("plumber", "-f", "-p", "rules")
+        wait_for((Path(env["NAMESPACE"]) / "plumb").is_socket, "private plumber")
+        env.pop("PLAN9_MAIL_MARSHAL", None)
+        mail = start("9", "Mail")
+        wait_for(lambda: "Mail/mbox/" in read("index"), "missing mailbox")
+        wait_for(lambda: read("2/body").startswith("2/"), "mailbox startup")
+        original = (cwd / "inbox").read_bytes()
+        mixed = (b"From joe Mon Jan 02 01:02:03 UTC 2006\n"
+                 b"From: New User <joe@example.invalid>\nTo: test@example.invalid\n"
+                 b"Subject: Demo 3\nContent-Type: multipart/mixed; boundary=m\n\n"
+                 b"--m\nContent-Type: text/plain\n\nHello\n\n"
+                 b"--m\nContent-Type: image/png; name=demo.png\n"
+                 b"Content-Transfer-Encoding: base64\n\nYWJj\n--m--\n")
+        with (cwd / "inbox").open("ab") as inbox:
+            inbox.write(mixed)
+
+        def plumb(port, data, attrs=""):
+            args = [bin_dir / "plumb", "-d", port]
+            if attrs:
+                args.extend(["-a", attrs])
+            sp.run([*args, data], cwd=cwd, env=env, timeout=4, check=True)
+
+        digest = hashlib.sha1(mixed).hexdigest()
+        plumb("seemail", "Mail/mbox/3", "mailtype=new digest=" + digest)
+        wait_for(lambda: read("2/body").startswith("3/"), "seemail did not refresh menu")
+        plumb("showmail", "Mail/other/1")
+        plumb("showmail", "Mail/mbox/2", "digest=bogus")
+        plumb("showmail", "Mail/mbox/3", "digest=" + digest)
+        wait_for(lambda: "Mail/mbox/3/" in read("index"), "showmail did not open")
+        body = ("From: joe@example.invalid\nDate: Mon Jan 02 01:02:03 UTC 2006\n"
+                "To: test@example.invalid\nSubject: Demo 3\n\n\nHello\n"
+                "\n===> 2/ (image/png) []\n\t9p read mail/mbox/3/2/body > "
+                f"{cwd}/demo.png\n")
+        wait_for(lambda: read("3/body") == body, "unexpected multipart rendering")
+        check(sp.check_output([bin_dir / "9p", "read", "mail/mbox/3/2/body"],
+                              cwd=cwd, env=env, timeout=4) == b"abc", "attachment decoding")
+        check(not (cwd / "demo.png").exists(), "Mail wrote an attachment without interaction")
+        # The image port has only this passive receiver and no viewer.
+        receiver = sp.Popen([bin_dir / "9p", "read", "plumb/image"], env=env,
+                            cwd=cwd, stdout=sp.PIPE)
+        processes.append(receiver)
+
+        def receive_image():
+            check(select.select([receiver.stdout], [], [], 4)[0], "image port timed out")
+            return receiver.stdout.read1(4096)
+
+        wait_for(lambda: sp.run([bin_dir / "plumb", "-d", "image", "ready"],
+                                cwd=cwd, env=env, timeout=4,
+                                stderr=sp.DEVNULL).returncode == 0, "image receiver startup")
+        check(receive_image().endswith(b"\n5\nready"), "wrong image port")
+        plumb("showmail", "Mail/mbox/3/2")
+        expected_image = b"Mail\nimage\n\ntext\n\n22\nMail/mbox/3/2/body.png"
+        check(receive_image() == expected_image, "incorrect attachment viewer request")
+        # Button 3 on the selected 9P path uses the same local viewer.
+        part = "mail/mbox/3/2/body"
+        pos = body.index(part)
+        for leaf, value in (("addr", f"#{pos},#{pos+len(part)}"), ("ctl", "dot=addr\nshow\n")):
+            sp.run([bin_dir / "9p", "write", "acme/3/" + leaf], input=value.encode(),
+                   cwd=cwd, env=env, check=True, timeout=4)
+        time.sleep(.25)
+        shot = screen.snapshot("part")
+        points = [(x, y) for y in range(599, 100, -1) for x in range(130, 350, 5)
+                  if shot.color(x, y) == "eeee9e"]
+        check(points, "selected attachment path missing")
+        x, y = points[0]
+        screen.click(3, x+3, y-6)
+        check(receive_image() == expected_image, "button 3 did not request image")
+        plumb("showmail", "Mail/mbox/3")
+        plumb("sendmail", "test@example.invalid", "Subject=Sample")
+        wait_for(lambda: "Mail/mbox/Mail1" in read("index"), "missing draft")
+        wait_for(lambda: read("4/body") == "test@example.invalid\nSubject: Sample\n\n\n",
+                 "incorrect unsent draft")
+        check(read("index").count("Mail/mbox/3/") == 1, "duplicate message window")
+        plumb("seemail", "Mail/mbox/2", "mailtype=delete digest=bogus")
+        plumb("seemail", "Mail/mbox/1", "mailtype=delete")
+        wait_for(lambda: "1/" not in read("2/body"), "seemail did not remove row")
+        check("2/" in read("2/body"), "stale digest removed message")
+        check((cwd / "inbox").read_bytes() == original + mixed, "plumber changed mailbox")
+        check(mail.poll() is None, "Mail exited")
+        # Removing a menu line leaves the index dirty, as in Mail.
+        sp.run([bin_dir / "9p", "write", "acme/2/ctl"], input=b"clean\n",
+               cwd=cwd, env=env, check=True, timeout=4)
+        time.sleep(.2)
+        shot = screen.snapshot("shutdown")
+        tops = [y for y in range(22, 600) if shot.color(775, y) == "ffffea"
+                and shot.color(775, y-1) != "ffffea"]
+        screen.click(2, 16 + (read("2/tag").index("Del") + 1) * 9, tops[1]-9)
+        check(mail.wait(timeout=5) == 0, "Mail did not stop its plumber subscribers")
+        print("Private Mail plumb notifications, multipart display and unsent draft passed")
+
     try:
         (cwd / "file").write_text("fixture\n")
         (cwd / "inbox").write_text("".join(
@@ -42,6 +136,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "plumb":
+            test_plumbing()
+            sys.exit(0)
         # Only a local recording stub can run. Never use a system mailer.
         mode = sys.argv[2] if len(sys.argv) > 2 else "record"
         check(mode in ("record", "reject", "unconfigured"), "unknown recorder mode")

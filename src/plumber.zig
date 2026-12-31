@@ -91,7 +91,7 @@ const Hub = struct {
         if (out.len == 0) return "";
         try h.mutex.lock(h.io);
         defer h.mutex.unlock(h.io);
-        while (f.buf.items.len == 0) try h.ready.wait(h.io, &h.mutex);
+        std.debug.assert(f.buf.items.len > 0);
         const n = @min(out.len, f.buf.items.len);
         @memcpy(out[0..n], f.buf.items[0..n]);
         std.mem.copyForwards(u8, f.buf.items[0 .. f.buf.items.len - n], f.buf.items[n..]);
@@ -104,6 +104,84 @@ const Client = struct {
     limit: usize = max_frame,
     fids: std.AutoHashMapUnmanaged(u32, *Fid) = .empty,
     scratch: [max_frame]u8 = undefined,
+    // Readers on other ports, writes and flushes must work while a Tread
+    // waits. The hub mutex protects the queue and every reader buffer.
+    // The send lock serializes replies and all accesses to the fid map.
+    pending: std.ArrayList(Pending) = .empty,
+    send_lock: Io.Mutex = .init,
+
+    const Pending = struct { reader: *Fid, fid: u32, tag: u16, count: u32 };
+    fn queue(c: *Client, t: *const Msg) !bool {
+        const h = c.h;
+        switch (t.kind) {
+            .Tread => {
+                if (t.count == 0) return false;
+                const f = c.fids.get(t.fid) orelse return false;
+                if (!f.opened or f.id < 3) return false;
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                // Don't let a later read consume a newly arrived message
+                // until every earlier read on this fid is satisfied.
+                if (f.buf.items.len != 0) {
+                    for (c.pending.items) |pnd| {
+                        if (pnd.fid == t.fid) break;
+                    } else return false;
+                }
+                try c.pending.append(h.a, .{ .reader = f, .fid = t.fid, .tag = t.tag, .count = t.count });
+                return true;
+            },
+            .Tflush, .Tclunk, .Tversion => {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                var i = c.pending.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const req = c.pending.items[i];
+                    const cancel = switch (t.kind) {
+                        .Tflush => req.tag == t.oldtag,
+                        .Tclunk => req.fid == t.fid,
+                        else => true,
+                    };
+                    if (cancel) _ = c.pending.orderedRemove(i);
+                }
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    fn ready(c: *Client) ?usize {
+        for (c.pending.items, 0..) |req, i| if (req.reader.buf.items.len != 0) return i;
+        return null;
+    }
+
+    fn deliver(c: *Client, out: *Io.Writer) anyerror!void {
+        const h = c.h;
+        var reply: [max_frame]u8 = undefined;
+        while (true) {
+            {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                while (c.ready() == null) try h.ready.wait(h.io, &h.mutex);
+            }
+            // A flush can win until we reserve the wire. After that it
+            // must wait for this read reply before responding Rflush.
+            try c.send_lock.lock(h.io);
+            defer c.send_lock.unlock(h.io);
+            const req = blk: {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                const index = c.ready() orelse continue;
+                break :blk c.pending.orderedRemove(index);
+            };
+            const t = Msg{ .kind = .Tread, .tag = req.tag, .fid = req.fid, .count = req.count };
+            var r = Msg{ .kind = .Rread, .tag = req.tag };
+            try c.handle(&t, &r);
+            try out.writeAll(try r.encode(reply[0..c.limit]));
+            try out.flush();
+        }
+    }
+
     fn clear(c: *Client) void {
         var it = c.fids.valueIterator();
         while (it.next()) |f| c.h.close(f.*);
@@ -199,7 +277,10 @@ fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
     defer {
         c.clear();
         c.fids.deinit(h.a);
+        c.pending.deinit(h.a);
     }
+    var worker: ?Io.Future(anyerror!void) = null;
+    defer if (worker) |*task| task.cancel(h.io) catch {};
     var buf: [max_frame]u8 = undefined;
     var reply: [max_frame]u8 = undefined;
     while (true) {
@@ -209,6 +290,12 @@ fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
         try in.readSliceAll(buf[4..size]);
         const t = try Msg.decode(buf[0..size]);
         if (@backingInt(t.kind) & 1 != 0) return error.BadRequest;
+        try c.send_lock.lock(h.io);
+        defer c.send_lock.unlock(h.io);
+        if (try c.queue(&t)) {
+            if (worker == null) worker = try h.io.concurrent(Client.deliver, .{ &c, out });
+            continue;
+        }
         var r = Msg{ .kind = @fromBackingInt(@intCast(@backingInt(t.kind) + 1)), .tag = t.tag };
         c.handle(&t, &r) catch |err| {
             r = .{ .kind = .Rerror, .tag = t.tag, .ename = switch (err) {

@@ -109,3 +109,50 @@ recorder. Repeat with a final argument of `reject` or `unconfigured` to
 check that a failed command leaves the draft dirty and the original
 message unmarked. The private upas/fs test also uses marshal -o to verify
 the In-Reply-To field and the embedded RFC 822 message in a local draft.
+
+I opened a fabricated multipart/mixed message in the installed Mail client
+on private Xvfb. The temporary RAM 9P service supplied two numbered parts,
+plain text and demo.bin. Mail printed a blank line before Hello, then a
+blank line followed by `===> 2/ (application/octet-stream) []` and a
+tab-indented `9p read mail/mbox/2/2/body > $home/demo.bin` with the
+private home expanded. No attachment was written. Run
+`zig test src/acmemail.zig -j1` for the exact rendering, nested alternative
+selection and extraction paths. The port confines suggested destinations
+to basenames under home and quotes rc arguments. It uses its own HTML text
+renderer for HTML-only messages.
+
+I also connected the installed Mail to a private plumber with three local
+ports. A `showmail` event for Mail/mbox/2 opened the same multipart message.
+A `seemail` event for Mail/mbox/1 with mailtype=delete removed only row 1.
+A `sendmail` event containing test@example.invalid and Subject=Sample opened
+Mail/mbox/Mail1 containing the address, the Subject header and two blank
+lines. No Post action or mail transport was involved.
+
+Run `python3 tests/acme-mail.py zig-out plumb` for an isolated integration
+check. It also appends a synthetic mixed message, checks its local upas/fs
+digest with a new-mail notification, reads the decoded attachment, rejects
+a stale digest and proves the delete notification leaves the file intact.
+Mail subscribes at startup if a local plumber exists. Restart Mail after
+restarting that plumber to re-establish subscriptions.
+
+With the installed plumber and Mail on private Xvfb, I requested
+Mail/mbox/2/2 via showmail. The passive image reader received a text
+request from Mail containing only `Mail/mbox/2/2/body.png`, with an empty
+working directory and no attributes. The plumb integration test checks
+the exact frame for its own synthetic part, repeats the lookup with button
+3 on the selected extraction path, and closes Mail with active readers.
+It does not run an image viewer.
+
+## Plumber port multiplexing
+
+Run `python3 tests/plumber-mux.py "$PLAN9"` against the installed plumber
+and `python3 tests/plumber-mux.py zig-out` against the port. The test
+creates two ports in a private namespace and uses one connection for both
+pending reads, a flush, and writes to send. The installed plumber canceled
+just the named read and delivered to both ports. The previous Zig plumber
+stalled on the first read before it could answer the flush. The test also
+checks that a short read leaves the rest of a message for the next read.
+
+I repeated the PNG check above with the installed Mail client using the
+Zig plumber. Its shared connection now delivers the identical viewer
+request while the other mail ports have outstanding reads.

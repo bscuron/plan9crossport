@@ -4,6 +4,7 @@ const acme = @import("acme.zig");
 const mailbox = @import("mailbox.zig");
 const calendar = @import("calendar.zig");
 const Message = mailbox.Message;
+const plumb = @import("plumb.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
@@ -67,7 +68,7 @@ fn listing(a: Alloc, out: *Io.Writer, messages: []const Message, short: u8, year
         try out.writeByte('\n');
     }
 }
-fn render(a: Alloc, out: *Io.Writer, m: *const Message) !void {
+fn headers(a: Alloc, out: *Io.Writer, m: *const Message) !void {
     const meta = envelope(m);
     if (meta.from.len != 0) {
         try out.writeAll("From: ");
@@ -83,8 +84,77 @@ fn render(a: Alloc, out: *Io.Writer, m: *const Message) !void {
     }
     if (m.field("subject").len > 0) try out.print("Subject: {s}\n", .{try mailbox.words(a, m.field("subject"))});
     try out.writeByte('\n');
-    try m.text(out);
 }
+
+const formats = [_]struct { mime: Str, port: Str, suffix: Str }{
+    .{ .mime = "image/gif", .port = "image", .suffix = ".gif" },
+    .{ .mime = "image/jpeg", .port = "image", .suffix = ".jpg" },
+    .{ .mime = "image/jpeg", .port = "image", .suffix = ".jpeg" },
+    .{ .mime = "image/png", .port = "image", .suffix = ".png" },
+    .{ .mime = "application/postscript", .port = "postscript", .suffix = ".ps" },
+    .{ .mime = "application/pdf", .port = "postscript", .suffix = ".pdf" },
+    .{ .mime = "application/msword", .port = "msword", .suffix = ".doc" },
+    .{ .mime = "application/rtf", .port = "msword", .suffix = ".rtf" },
+};
+fn printable(mime: Str) bool {
+    for ([_]Str{ "text", "text/plain", "message/rfc822", "text/richtext", "text/tab-separated-values", "application/octet-stream" }) |t| if (eq(t, mime)) return true;
+    return false;
+}
+
+const Display = struct {
+    a: Alloc,
+    out: *Io.Writer,
+    root: Str,
+    home: Str,
+
+    fn attachment(d: Display, m: *const Message, path: Str) !void {
+        // This line is selectable as an Acme command. Never let a MIME
+        // filename choose the directory or introduce another command.
+        const basename = if (std.mem.findLastAny(u8, m.filename, "/\\:")) |i| m.filename[i + 1 ..] else m.filename;
+        var name = basename;
+        if (name.len == 0 or eq(name, ".") or eq(name, "..") or std.mem.findAny(u8, name, "\x00\r\n") != null) {
+            name = "a";
+            for (formats) |f| if (eq(m.mime, f.mime)) {
+                name = try std.mem.concat(d.a, u8, &.{ "a", f.suffix });
+                break;
+            };
+        }
+        try d.out.writeAll("\t9p read ");
+        try @import("flags.zig").quote(d.out, try std.mem.concat(d.a, u8, &.{ d.root, path, "body" }));
+        try d.out.writeAll(" > ");
+        try @import("flags.zig").quote(d.out, try std.mem.concat(d.a, u8, &.{ d.home, "/", name }));
+        try d.out.writeByte('\n');
+    }
+
+    fn render(d: Display, m: *const Message, path: Str) anyerror!void {
+        const text = eq(m.mime, "text") or std.mem.startsWith(u8, m.mime, "text/");
+        const file = m.filename.len != 0 or std.ascii.eqlIgnoreCase(std.mem.sliceTo(m.field("content-disposition"), ';'), "attachment");
+        if (text and file and path.len != 0) try d.attachment(m, path);
+        if (!eq(m.mime, "message/rfc822")) try headers(d.a, d.out, m);
+        if (m.parts.items.len == 0) {
+            if (!text or (file and path.len == 0)) try d.attachment(m, path);
+            if (eq(m.mime, "text")) try d.out.writeAll(m.body) else if (text) try m.text(d.out);
+            return;
+        }
+        const alternative = eq(m.mime, "multipart/alternative");
+        var selected: usize = 0;
+        if (alternative) for (m.parts.items, 0..) |part, i| {
+            if (printable(part.mime)) {
+                selected = i;
+                break;
+            }
+        };
+        for (m.parts.items, 0..) |*part, i| {
+            if (alternative and i != selected) continue;
+            const sub = try std.fmt.allocPrint(d.a, "{s}{d}/", .{ path, i + 1 });
+            if (i > 0) try d.out.print("\n===> {s} ({s}) []\n", .{ sub, part.mime });
+            if (part.parts.items.len != 0 or std.mem.startsWith(u8, part.mime, "text/") or eq(part.mime, "text"))
+                try d.render(part, sub)
+            else
+                try d.attachment(part, sub);
+        }
+    }
+};
 
 const App = struct {
     io: Io,
@@ -102,6 +172,7 @@ const App = struct {
     service: Str,
     short: u8,
     mail_address: Str,
+    plumber: Str,
     control_path: Str,
     mailbox_name: Str,
     next: std.atomic.Value(u32) = .init(1),
@@ -123,6 +194,7 @@ const App = struct {
         marked: bool = false,
         removed: bool = false,
         opened: bool = false,
+        window_id: ?u32 = null,
     };
     const deleted = "(deleted)-";
     const Row = struct { start: usize, first_end: usize, end: usize, id: ?usize };
@@ -178,13 +250,155 @@ const App = struct {
         return null;
     }
 
-    fn refresh(app: *App, a: Alloc) !void {
+    const Port = enum { showmail, seemail, sendmail };
+    const Session = @import("client.zig").Session;
+
+    fn subscribe(app: *App, session: *Session, port: Port) !void {
+        try session.connect(app.io, app.plumber, app.user, "", false);
+        errdefer session.close(app.io);
+        session.client.quiet = true;
+        try session.client.walk(@tagName(port));
+        try session.client.open(0);
+    }
+    fn receive(app: *App, session: *Session, port: Port) Io.Cancelable!void {
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(app.allocator);
+        var offset: u64 = 0;
+        while (true) {
+            const bytes = session.client.read(offset) catch return;
+            if (bytes.len == 0) return;
+            offset += bytes.len;
+            pending.appendSlice(app.allocator, bytes) catch return;
+            var rest: Str = pending.items;
+            while (rest.len > 0) {
+                var arena = std.heap.ArenaAllocator.init(app.allocator);
+                defer arena.deinit();
+                const event = plumb.Message.unpack(arena.allocator(), &rest) catch |err| if (err == error.Incomplete) break else return;
+                try app.mutex.lock(app.io);
+                defer app.mutex.unlock(app.io);
+                app.notification(arena.allocator(), port, event) catch |err| {
+                    if (err == error.Canceled) return error.Canceled;
+                    std.debug.print("Mail: {s}: {s}\n", .{ @tagName(port), @errorName(err) });
+                };
+            }
+            if (rest.len > 1024 * 1024) return;
+            std.mem.copyForwards(u8, pending.items[0..rest.len], rest);
+            pending.shrinkRetainingCapacity(rest.len);
+        }
+    }
+
+    fn matches(m: *const Message, digest: Str) bool {
+        var bytes: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(m.raw, &bytes, .{});
+        return eq(&std.fmt.bytesToHex(bytes, .lower), digest);
+    }
+
+    const Notice = struct { id: usize, digest: Str };
+    fn notification(app: *App, a: Alloc, port: Port, event: plumb.Message) !void {
+        if (port == .sendmail) {
+            // Plumb requests only create an editable draft. Post remains
+            // a separate user action, including for a configured marshal.
+            return app.draft(a, null, "Mail", event.data, event.attrs.items);
+        }
+        if (!std.mem.startsWith(u8, event.data, app.name)) return;
+        const component = std.mem.sliceTo(event.data[app.name.len..], '/');
+        const id = std.fmt.parseInt(usize, component, 10) catch return;
+        const digest = event.lookup("digest") orelse "";
+        const target = if (digest.len == 0) stateById(app.states, id) else blk: {
+            for (app.states) |*st| if (!st.removed and matches(st.message, digest)) break :blk st;
+            break :blk null;
+        };
+        if (port == .showmail) {
+            if (target) |state| {
+                const already_open = state.opened;
+                try app.show(state);
+                const path = std.mem.trim(u8, event.data[app.name.len + component.len ..], "/");
+                if (already_open or path.len != 0) _ = try app.viewer(a, state.message, path);
+            }
+            return;
+        }
+        const action = event.lookup("mailtype") orelse return;
+        if (eq(action, "new") and target == null) {
+            try app.refresh(a, .{ .id = id, .digest = digest });
+        } else if (eq(action, "delete")) {
+            // The service has already removed this message. Never send a
+            // delete to the service in response to a plumber notification.
+            const state = target orelse return;
+            const text = try app.boxText(a, "body");
+            if (row(text, state.message.remote_id.?)) |r| try app.change(text, r.start, r.end, "");
+            state.marked = false;
+            state.removed = true;
+        }
+    }
+
+    // Construct the viewer request exclusively from a known message,
+    // numbered children and the viewer table. No external path is used.
+    fn viewer(app: *App, a: Alloc, m: *const Message, path: Str) !bool {
+        var node = m;
+        var name = Io.Writer.Allocating.init(a);
+        try name.writer.print("{s}{d}/", .{ app.name, m.remote_id.? });
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |piece| {
+            if ((eq(piece, "body") or std.mem.startsWith(u8, piece, "body.")) and parts.peek() == null) break;
+            const number = std.fmt.parseInt(usize, piece, 10) catch return false;
+            if (number == 0 or number > node.parts.items.len) return false;
+            node = &node.parts.items[number - 1];
+            try name.writer.print("{d}/", .{number});
+        }
+        const fallback = printable(node.mime) and !std.mem.startsWith(u8, node.mime, "text/");
+        for (formats) |f| {
+            if (!eq(node.mime, f.mime) and !(fallback and std.ascii.endsWithIgnoreCase(node.filename, f.suffix))) continue;
+            try name.writer.print("body{s}", .{f.suffix});
+            const msg = plumb.Message{ .src = "Mail", .dst = f.port, .data = name.written() };
+            var bytes = Io.Writer.Allocating.init(a);
+            try msg.pack(&bytes.writer);
+            var s: Session = undefined;
+            try s.connect(app.io, app.plumber, app.user, "", false);
+            defer s.close(app.io);
+            s.client.quiet = true;
+            try s.client.walk("send");
+            try s.client.open(1);
+            try s.client.write(0, bytes.written());
+            return true;
+        }
+        return false;
+    }
+
+    fn viewSelection(app: *App, a: Alloc, m: *const Message, text: Str) !bool {
+        const source = try std.fmt.allocPrint(a, "{s}/{s}/", .{ app.service, app.mailbox_name });
+        const path = if (std.mem.startsWith(u8, text, app.name)) text[app.name.len..] else if (std.mem.startsWith(u8, text, source)) text[source.len..] else text;
+        const id = std.mem.sliceTo(path, '/');
+        if ((std.fmt.parseInt(usize, id, 10) catch return false) != m.remote_id.?) return false;
+        return app.viewer(a, m, path[id.len..]);
+    }
+
+    fn show(app: *App, target: *State) !void {
+        if (target.opened) {
+            const id = target.window_id orelse return;
+            var w: acme.Window = undefined;
+            try w.connect(app.io, app.address, app.user, id);
+            defer w.close(app.io);
+            return w.ctl("show\n");
+        }
+        target.opened = true;
+        errdefer target.opened = false;
+        // Get can replace the menu snapshot while this window is open.
+        const raw = try app.allocator.dupe(u8, target.message.raw);
+        errdefer app.allocator.free(raw);
+        try app.group.concurrent(app.io, open, .{ app, target.message.remote_id.?, raw, target.marked });
+    }
+
+    fn refresh(app: *App, a: Alloc, notice: ?Notice) !void {
         try app.control("refresh", null);
         var next = std.heap.ArenaAllocator.init(app.allocator);
         defer next.deinit();
         const messages = try @import("nedmail.zig").remoteBox(app.io, next.allocator(), app.env, app.user, app.service, app.mailbox_name);
         const states = try next.allocator().alloc(State, messages.len);
         for (messages, states) |*m, *st| st.* = .{ .message = m };
+        if (notice) |wanted| {
+            const state = stateById(states, wanted.id) orelse return;
+            if (wanted.digest.len != 0 and !matches(state.message, wanted.digest)) return;
+        }
         const text = try app.boxText(a, "body");
         var pending = false;
         for (app.states) |old| {
@@ -193,6 +407,7 @@ const App = struct {
                 if (eq(old.message.raw, st.message.raw)) {
                     st.marked = old.marked;
                     st.opened = old.opened;
+                    st.window_id = old.window_id;
                     pending = pending or old.marked;
                     continue;
                 }
@@ -340,7 +555,7 @@ const App = struct {
                 try app.mark(a, item, true);
             }
         } else if (eq(verb, "Get")) {
-            try app.refresh(a);
+            try app.refresh(a, null);
         } else if (eq(verb, "Put")) {
             try app.put(a);
         } else return .delegate;
@@ -350,7 +565,12 @@ const App = struct {
         defer app.allocator.free(raw);
         defer {
             app.mutex.lockUncancelable(app.io);
-            if (stateById(app.states, id)) |item| item.opened = false;
+            if (stateById(app.states, id)) |item| {
+                if (eq(item.message.raw, raw)) {
+                    item.opened = false;
+                    item.window_id = null;
+                }
+            }
             app.mutex.unlock(app.io);
         }
         app.message(id, raw, marked) catch |err| {
@@ -367,13 +587,26 @@ const App = struct {
         const m = &parsed;
         const name = try std.fmt.allocPrint(a, "{s}{d}/", .{ app.name, m.remote_id.? });
         var content = Io.Writer.Allocating.init(a);
-        try render(a, &content.writer, m);
+        const display = Display{
+            .a = a,
+            .out = &content.writer,
+            .root = try std.fmt.allocPrint(a, "{s}/{s}/{d}/", .{ app.service, app.mailbox_name, id }),
+            .home = app.env.get("home") orelse app.env.get("HOME") orelse app.env.get("USERPROFILE") orelse ".",
+        };
+        try display.render(m, "");
         var w: acme.Window = undefined;
         try app.window(&w, a, name, if (marked) "Q Reply all UnDelmesg Save " else "Q Reply all Delmesg Save ", content.written());
         defer w.close(app.io);
+        {
+            try app.mutex.lock(app.io);
+            defer app.mutex.unlock(app.io);
+            if (stateById(app.states, id)) |item| {
+                if (eq(item.message.raw, raw)) item.window_id = w.id;
+            }
+        }
         try app.serve(&w, m, null);
     }
-    fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str) !void {
+    fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str, attrs: []const plumb.Attribute) !void {
         const number = app.next.fetchAdd(1, .monotonic);
         const name = try std.fmt.allocPrint(a, "{s}{s}{d}", .{ app.name, cmd, number });
         var content = Io.Writer.Allocating.init(a);
@@ -403,6 +636,7 @@ const App = struct {
             } else try out.print("Include: {s}{d}/raw\n\n", .{ app.name, msg.remote_id.? });
         } else {
             if (recipient.len > 0) try out.print("{s}\n", .{recipient});
+            for (attrs) |attr| try out.print("{s}: {s}\n", .{ attr.name, attr.value });
             try out.writeAll("\n\n");
         }
         const w = try app.allocator.create(acme.Window);
@@ -471,21 +705,41 @@ const App = struct {
             try w.ctl("cleartag\n");
             try w.write("tag", "fmt Look Post Undo");
         }
-        while (try events.next()) |e| {
+        while (events.next() catch |err| {
+            // Io.Reader reports a canceled socket read as ReadFailed when
+            // closing the mailbox cancels its outstanding window readers.
+            if (w.session.input.err) |cause| {
+                if (err == error.ReadFailed and cause == error.Canceled) return error.Canceled;
+            }
+            return err;
+        }) |e| {
             if (e.original.origin != 'M') continue;
             if (!composing) try app.mutex.lock(app.io);
             defer if (!composing) app.mutex.unlock(app.io);
             const text = std.mem.trim(u8, e.target().text.bytes(), " \t\r\n");
             const op = e.original.op;
+            if (m != null and op == 'L') {
+                var scratch = std.heap.ArenaAllocator.init(app.allocator);
+                defer scratch.deinit();
+                if (app.viewSelection(scratch.allocator(), m.?, text) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => blk: {
+                        try w.write("errors", "Mail: could not plumb message part\n");
+                        break :blk true;
+                    },
+                }) continue;
+            }
             if (!composing and m == null and op == 'L') {
                 if (app.find(text)) |target| {
-                    if (target.opened) continue;
-                    target.opened = true;
-                    errdefer target.opened = false;
-                    // Get can replace the menu snapshot while this window is open.
-                    const raw = try app.allocator.dupe(u8, target.message.raw);
-                    errdefer app.allocator.free(raw);
-                    try app.group.concurrent(app.io, open, .{ app, target.message.remote_id.?, raw, target.marked });
+                    if (target.opened) {
+                        var scratch = std.heap.ArenaAllocator.init(app.allocator);
+                        defer scratch.deinit();
+                        _ = app.viewer(scratch.allocator(), target.message, "") catch |err| switch (err) {
+                            error.Canceled => return error.Canceled,
+                            else => false,
+                        };
+                    }
+                    try app.show(target);
                     continue;
                 }
             }
@@ -504,15 +758,19 @@ const App = struct {
                 defer scratch.deinit();
                 const arg = std.mem.trim(u8, e.arg.bytes(), " \t\r\n");
                 if (eq(text, "Mail")) {
-                    try app.draft(scratch.allocator(), null, "Mail", arg);
+                    try app.draft(scratch.allocator(), null, "Mail", arg, &.{});
                     continue;
                 }
                 if (m != null and (eq(text, "Reply") or eq(text, "Reply all") or eq(text, "Replyall") or eq(text, "Q"))) {
                     const cmd: Str = if (eq(text, "Q")) "QReply" else if (!eq(text, "Reply") or eq(arg, "all")) "Replyall" else "Reply";
-                    try app.draft(scratch.allocator(), m, cmd, "");
+                    try app.draft(scratch.allocator(), m, cmd, "", &.{});
                     continue;
                 }
-                const state = if (m) |msg| stateById(app.states, msg.remote_id.?) orelse return error.MessageUnavailable else null;
+                const state = if (m) |msg| stateById(app.states, msg.remote_id.?) else null;
+                if (m != null and (state == null or !eq(m.?.raw, state.?.message.raw))) {
+                    try w.write("errors", "Mail: message is no longer in the mailbox\n");
+                    continue;
+                }
                 const action = app.mailboxCommand(scratch.allocator(), state, text, arg) catch |err| {
                     if (err == error.Canceled) return error.Canceled;
                     const why: Str = switch (err) {
@@ -570,10 +828,24 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         .name = try std.fmt.allocPrint(a, "Mail/{s}/", .{name}),
         .states = &.{},
         .mailbox_name = name,
+        .plumber = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns}),
         .mail_address = try std.fmt.allocPrint(a, "unix!{s}/{s}", .{ ns, service }),
         .control_path = try std.fmt.allocPrint(a, "{s}/ctl", .{name}),
     };
     defer app.message_arena.deinit();
+    // Subscribe before taking the initial snapshot, so deliveries during
+    // the mailbox scan queue up at the plumber until the menu is ready.
+    var subscriptions: [3]?*App.Session = @splat(null);
+    const ports = [_]App.Port{ .showmail, .seemail, .sendmail };
+    defer for (subscriptions) |entry| {
+        if (entry) |s| s.close(io);
+    };
+    for (ports, &subscriptions) |port, *entry| {
+        if (port == .sendmail and !eq(name, "mbox")) continue;
+        const session = try a.create(App.Session);
+        app.subscribe(session, port) catch |err| if (err == error.Canceled) return err else continue;
+        entry.* = session;
+    }
     // A read-only fixture may omit ctl. It can still be browsed.
     app.control("refresh", null) catch |err| if (err == error.Canceled) return err;
     const messages = try @import("nedmail.zig").remoteBox(io, app.message_arena.allocator(), env, user, service, name);
@@ -588,6 +860,38 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
     try app.box.connect(io, app.address, user, w.id);
     defer app.box.close(io);
     defer app.group.cancel(io);
+    for (ports, subscriptions) |port, entry| if (entry) |s| {
+        try app.group.concurrent(io, App.receive, .{ &app, s, port });
+    };
     try app.serve(&w, null, null);
     return 0;
+}
+
+test "Mail nested alternatives and attachment paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try Message.parse(a, "Content-Type: multipart/mixed; boundary=m\n\n--m\n" ++
+        "Content-Type: multipart/alternative; boundary=z\n\n--z\nContent-Type: text/html\n\nhidden\n" ++
+        "--z\nContent-Type: text/plain\n\nplain\n--z--\n" ++
+        "--m\nContent-Type: image/png\nContent-Disposition: attachment; filename=\"../../a; echo\"\n\nprivate\n--m--\n", 0);
+    var content = Io.Writer.Allocating.init(a);
+    const display = Display{ .a = a, .out = &content.writer, .root = "mail/mbox/1/", .home = "/test" };
+    try display.render(&m, "");
+    try std.testing.expectEqualStrings("\n\n\n===> 1/2/ (text/plain) []\n\nplain\n===> 2/ (image/png) []\n\t9p read mail/mbox/1/2/body > '/test/a; echo'\n", content.written());
+}
+
+test "Mail displays mixed MIME as text and selectable attachment extraction commands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try Message.parse(a, "From joe Mon Jan 02 01:02:03 UTC 2006\nFrom: New User <joe@example.invalid>\n" ++
+        "To: test@example.invalid\nSubject: Demo 2\nContent-Type: multipart/mixed; boundary=m\n\n" ++
+        "--m\nContent-Type: text/plain\n\nHello\n\n--m\nContent-Type: application/octet-stream; name=demo.bin\n\ndata\n--m--\n", 0);
+    var content = Io.Writer.Allocating.init(a);
+    const display = Display{ .a = a, .out = &content.writer, .root = "mail/mbox/2/", .home = "/test" };
+    try display.render(&m, "");
+    try std.testing.expectEqualStrings("From: joe@example.invalid\nDate: Mon Jan 02 01:02:03 UTC 2006\n" ++
+        "To: test@example.invalid\nSubject: Demo 2\n\n\nHello\n\n===> 2/ (application/octet-stream) []\n" ++
+        "\t9p read mail/mbox/2/2/body > /test/demo.bin\n", content.written());
 }
