@@ -1,0 +1,212 @@
+// Local and 9P mailbox readers share the same in-memory message model.
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+const Env = std.process.Environ.Map;
+const mailbox = @import("mailbox.zig");
+const mail = @import("mail.zig");
+const Message = mailbox.Message;
+const eq = struct {
+    fn same(x: Str, y: Str) bool {
+        return std.mem.eql(u8, x, y);
+    }
+}.same;
+fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Message {
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/mbox", .{service}, 0);
+    var listing = Io.Writer.Allocating.init(a);
+    const status = try @import("client.zig").run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "ls", "--", path }, &listing.writer);
+    if (status != 0) return error.MailboxUnavailable;
+    var ids: std.ArrayList(usize) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, listing.written(), '\n');
+    while (lines.next()) |s| try ids.append(a, std.fmt.parseInt(usize, s, 10) catch continue);
+    std.mem.sort(usize, ids.items, {}, std.sort.asc(usize));
+    var messages: std.ArrayList(Message) = .empty;
+    for (ids.items) |id| {
+        const msgpath = try std.fmt.allocPrint(a, "{s}/{d}", .{ path, id });
+        try messages.append(a, try Message.parse(a, try mail.load(io, a, env, msgpath), 0));
+    }
+    return messages.items;
+}
+fn number(s: *Str, cur: usize, last: usize) !?usize {
+    if (s.len == 0) return null;
+    const ch = s.*[0];
+    if (ch == '$' or ch == '.') {
+        s.* = s.*[1..];
+        return if (ch == '$') last else cur;
+    }
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s.*[i])) i += 1;
+    if (i == 0) return null;
+    const n = try std.fmt.parseInt(usize, s.*[0..i], 10);
+    s.* = s.*[i..];
+    return n;
+}
+fn header(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) anyerror!void {
+    const desc = try std.fmt.allocPrint(a, "{s}    {s}", .{ id, m.mime });
+    try out.print("{s:<32} {d:<6} ", .{ desc, m.raw.len });
+    if (m.filename.len > 0) try out.print("(file,{s})", .{m.filename});
+    for ([_]Str{ "from", "subject" }, [_]Str{ "from", "subj" }) |field, key| {
+        const s = m.field(field);
+        if (s.len > 0) try out.print("({s},{s})", .{ key, s });
+    }
+    try out.writeByte('\n');
+    for (m.parts.items, 1..) |*part, i| try header(a, part, try std.fmt.allocPrint(a, "{s}.{d}", .{ id, i }), out);
+}
+fn print(a: Alloc, m: *const Message, out: *Io.Writer) !void {
+    try out.writeAll(m.unixheader);
+    if (m.header.len > 0) {
+        try out.writeAll(try mailbox.words(a, m.header));
+        try out.writeByte('\n');
+    }
+    try m.text(out);
+    if (!std.mem.endsWith(u8, m.body, "\n") or m.parts.items.len != 0) try out.writeByte('\n');
+}
+fn append(io: Io, path: Str, data: Str) !void {
+    const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+    defer file.close(io);
+    try io.vtable.fileSeekTo(io.userdata, file, try file.length(io));
+    try file.writeStreamingAll(io, data);
+}
+const Reader = struct {
+    io: Io,
+    a: Alloc,
+    out: *Io.Writer,
+    messages: []const Message,
+    cur: usize = 0,
+    fn command(r: *Reader, input: Str) !bool {
+        var s = std.mem.trim(u8, input, " \t\r");
+        const last = r.messages.len;
+        if (eq(s, "x") or eq(s, "q")) return false;
+        if (eq(s, "help")) {
+            try r.out.writeAll("b        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns file   append raw message to file\nw file   store message contents as file\n=        print current message number\nq        exit\n");
+            return true;
+        }
+        var from = if (s.len == 0) r.cur + 1 else try number(&s, r.cur, last) orelse r.cur;
+        var to = from;
+        if (s.len != 0 and s[0] == ',') {
+            if (input[0] == ',') from = 1;
+            s = s[1..];
+            to = try number(&s, r.cur, last) orelse last;
+        }
+        var mpart: Str = "";
+        while (s.len >= 2 and s[0] == '.' and std.ascii.isDigit(s[1])) {
+            const start = s;
+            s = s[1..];
+            _ = try number(&s, 0, 0);
+            mpart = try std.mem.concat(r.a, u8, &.{ mpart, start[0 .. start.len - s.len] });
+        }
+        s = std.mem.trimStart(u8, s, " \t");
+        const op = if (s.len == 0) 'p' else s[0];
+        if (op == 'b') {
+            from = @max(1, from);
+            to = @min(last, from +| 9);
+        }
+        if (op == '=' and from == 0 and to == 0) {
+            try r.out.writeAll("0\n");
+            return true;
+        }
+        if (from == 0 or to < from or to > last) return error.Address;
+        for (from..to + 1) |id| {
+            var m = &r.messages[id - 1];
+            var parts = std.mem.tokenizeScalar(u8, mpart, '.');
+            while (parts.next()) |key| {
+                const n = try std.fmt.parseInt(usize, key, 10);
+                if (n == 0 or n > m.parts.items.len) return error.Address;
+                m = &m.parts.items[n - 1];
+            }
+            const label = try std.fmt.allocPrint(r.a, "{d}{s}", .{ id, mpart });
+            switch (op) {
+                '=' => try r.out.print("{d}\n", .{id}),
+                'H' => try header(r.a, m, label, r.out),
+                'h', 'b' => try r.out.print("{s:<3} {c}   {d:>6}  {s} {s} {s}\n", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', m.raw.len, m.field("date"), m.field("from"), m.field("subject") }),
+                'p' => try print(r.a, m, r.out),
+                'P' => try r.out.writeAll(m.raw),
+                's', 'w' => {
+                    const path = std.mem.trimStart(u8, s[1..], " \t");
+                    if (path.len == 0) return error.MissingFilename;
+                    try append(r.io, path, if (op == 's') m.raw else m.body);
+                },
+                '"' => {
+                    try r.out.print("\nOn {s}, {s} wrote:\n", .{ m.field("date"), m.field("from") });
+                    var lines = std.mem.splitScalar(u8, m.body, '\n');
+                    while (lines.next()) |line| try r.out.print("> {s}\n", .{line});
+                },
+                else => return error.IllegalCommand,
+            }
+            if (op != 'H' and op != 'h' and op != '=') r.cur = id;
+        }
+        return true;
+    }
+    fn interact(r: *Reader, gpa: Alloc, in: *Io.Reader) !void {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        r.a = arena.allocator();
+        while (true) {
+            _ = arena.reset(.retain_capacity);
+            if (r.cur != 0) try r.out.print("{d}", .{r.cur});
+            try r.out.writeAll(": ");
+            try r.out.flush();
+            var line = Io.Writer.Allocating.init(r.a);
+            const n = try in.streamDelimiterEnding(&line.writer, '\n');
+            if (in.bufferedLen() != 0) in.toss(1) else if (n == 0) return;
+            if (!(r.command(line.written()) catch |err| {
+                try r.out.writeAll(switch (err) {
+                    error.Address => "!address\n",
+                    error.IllegalCommand => "!illegal command\n",
+                    error.MissingFilename => "!missing filename\n",
+                    else => return err,
+                });
+                continue;
+            })) return;
+        }
+    }
+};
+pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var path: ?Str = null;
+    var service: ?Str = null;
+    var reverse = true;
+    var single = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const opt = args[i];
+        if (eq(opt, "-r") or eq(opt, "-n")) reverse = false else if (eq(opt, "-f") or eq(opt, "-s") or eq(opt, "-S")) {
+            i += 1;
+            if (i == args.len) return error.Usage;
+            if (eq(opt, "-S")) service = args[i] else {
+                path = args[i];
+                single = eq(opt, "-s");
+            }
+        } else if (eq(opt, "-c")) {
+            const folder = if (i + 1 < args.len) args[i + 1] else try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail" });
+            try Io.Dir.cwd().createDirPath(io, folder);
+            const file = try std.fs.path.join(a, &.{ folder, "mbox" });
+            const f = try Io.Dir.cwd().createFile(io, file, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+            f.close(io);
+            std.debug.print("creating new mbox: {s}\n", .{file});
+            return 0;
+        } else return error.Usage;
+    }
+    if (path == null and service == null) {
+        const local = try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
+        if (Io.Dir.cwd().statFile(io, local, .{})) |_| path = local else |_| service = "mail";
+    }
+    const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try remote(io, a, env, user, service.?);
+    if (reverse) std.mem.reverse(Message, messages);
+    var reader = Reader{ .io = io, .a = a, .out = out, .messages = messages };
+    if (single) {
+        if (messages.len == 0) {
+            try out.writeAll("no message\n");
+            return 0;
+        }
+        try print(a, &messages[0], out);
+        reader.cur = 1;
+    } else try out.print("{d} message{s}\n", .{ messages.len, if (messages.len == 1) "" else "s" });
+    var buf: [4096]u8 = undefined;
+    var stdin = Io.File.stdin().readerStreaming(io, &buf);
+    try reader.interact(gpa, &stdin.interface);
+    return 0;
+}

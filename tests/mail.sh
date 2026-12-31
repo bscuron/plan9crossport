@@ -60,4 +60,20 @@ cmp "$tmp/result" "$tmp/again"
     test "$("$nine" 9p read upasfs/mbox/1/2/body)" = 'One message.'
     "$nine" upas/msgcat upasfs/mbox/1 > "$tmp/remote"
     cmp "$tmp/result" "$tmp/remote"
+    printf "1.2p\nq\n" | "$nine" upas/nedmail -S upasfs >"$tmp/remote-display"
+    grep -q "One message." "$tmp/remote-display"
 )
+cat "$tmp/msg/rawunix" >"$tmp/mbox"
+cat >>"$tmp/mbox" <<'MESSAGE'
+From two Tue Dec 29 00:00:00 2026
+Subject: Another
+
+Second message.
+MESSAGE
+printf '1p\n2.2w %s\n2H\nq\n' "$tmp/body" | "$nine" mail -f "$tmp/mbox" >"$tmp/display"
+grep -q '^2 messages$' "$tmp/display"
+grep -q '^Second message\.$' "$tmp/display"
+grep -q '2.1    text/html' "$tmp/display"
+test "$(cat "$tmp/body")" = 'One message.'
+printf '1P\nq\n' | "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/display"
+grep -q 'One=20message' "$tmp/display"

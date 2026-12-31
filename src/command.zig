@@ -138,6 +138,8 @@ pub const Command = enum {
     wmail,
     @"upas/fs",
     msgcat,
+    nedmail,
+    mail,
     auxpm,
     troff2png,
     grep,
@@ -205,6 +207,7 @@ pub const Command = enum {
 };
 
 pub const aliases = [_][]const u8{
+    "upas/nedmail",
     "upas/msgcat",
     "upas/unesc",
     "disk/mkfs",
