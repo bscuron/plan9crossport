@@ -41,10 +41,13 @@ def control(screen, letter):
     screen.x.XSync(screen.display, 0)
 
 
+def thumb_top(im):
+    return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
+
+
 def scrollbar(screen):
     def thumb(label):
-        im = screen.snapshot(label)
-        return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
+        return thumb_top(screen.snapshot(label))
 
     screen.move(3, 150)
     screen.button(2, True)
@@ -177,7 +180,8 @@ def exercise(prefix, setting, expected):
     with private_display(prefix) as (screen, env, cwd):
         if setting:
             env["mousescrollsize"] = setting
-        (cwd / "lines").write_text("".join(f"line {i:04d}\n" for i in range(150)))
+        suffix = "x" * 50 if setting == "4" else ""
+        (cwd / "lines").write_text("".join(f"line {i:04d}{suffix}\n" for i in range(150)))
         script = ""
         if not setting:
             script = ('echo "p «a «b» c» xx"; read a; read b; '
@@ -213,8 +217,8 @@ def exercise(prefix, setting, expected):
             screen.click(5, 160, 170)
             back = screen.snapshot("back")
 
-            def sample(image, row):
-                return b"".join(image.row(17, 1 + row * 15 + dy, 100) for dy in range(30))
+            def sample(image, row, height=30):
+                return b"".join(image.row(17, 1 + row * 15 + dy, 100) for dy in range(height))
 
             start = sample(before, 0)
             check(start != sample(after, 0), "Wheel failed to scroll")
@@ -224,6 +228,16 @@ def exercise(prefix, setting, expected):
                 menu(screen)
             if setting == "4":
                 scrollbar(screen)
+                # Narrow to 41 columns. Rewrapping the earlier lines must
+                # leave the same numbered line at the top of the window.
+                screen.click(2, 7, 180)
+                wide = screen.snapshot("wide")
+                screen.x.XResizeWindow(screen.display, window, 390, 440)
+                screen.x.XSync(screen.display, 0)
+                time.sleep(.3)
+                narrow = screen.snapshot("narrow")
+                check(thumb_top(wide) == thumb_top(narrow), "Scrollbar jumped while rewrapping")
+                check(sample(wide, 0, 15) == sample(narrow, 0, 15), "First visible line changed after resize")
             screen.type("done\n")
             proc.wait(timeout=5)
             print(f"{prefix} wheel {setting or 'default'} passed")
