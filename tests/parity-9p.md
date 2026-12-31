@@ -82,3 +82,13 @@ and refuses a deletion after the backing file changes. Each existing 9P
 connection keeps its read snapshot. A new connection sees committed
 changes. Save currently accepts simple mailbox names beside the inbox.
 Absolute paths, nested destinations and symbolic links are excluded.
+
+The Mail UI regression also appends a fabricated third delivery to the
+private inbox after marking message 2. Get keeps the mark and the saved
+annotation. Put removes only message 2 and leaves messages 1 and 3 intact.
+Replacing message 3 from outside Mail while it is marked makes Get warn
+in +Errors without redirecting the mark to the replacement. Before Save
+or Put, the client compares the target's rawunix bytes on the connection
+used for the control write. The server also checks the on-disk inbox
+under an advisory lock before replacing it. This does not coordinate
+with external processes that ignore the lock during the final rename.
