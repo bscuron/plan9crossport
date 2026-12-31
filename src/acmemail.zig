@@ -178,9 +178,13 @@ const App = struct {
     mailbox_name: Str,
     next: std.atomic.Value(u32) = .init(1),
     group: Io.Group = .init,
+    children: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    warned: bool = false,
+    closing: bool = false,
 
     fn window(app: *App, w: *acme.Window, a: Alloc, name: Str, tag: Str, body: Str) !void {
         try w.connect(app.io, app.address, app.user, null);
+        w.session.client.quiet = true;
         errdefer w.close(app.io);
         errdefer w.ctl("delete\n") catch {};
         try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{name}));
@@ -277,6 +281,7 @@ const App = struct {
                 const event = plumb.Message.unpack(arena.allocator(), &rest) catch |err| if (err == error.Incomplete) break else return;
                 try app.mutex.lock(app.io);
                 defer app.mutex.unlock(app.io);
+                if (app.closing) return;
                 app.notification(arena.allocator(), port, event) catch |err| {
                     if (err == error.Canceled) return error.Canceled;
                     std.debug.print("Mail: {s}: {s}\n", .{ @tagName(port), @errorName(err) });
@@ -490,6 +495,7 @@ const App = struct {
         if (std.mem.startsWith(u8, text[r.start..], deleted) != enabled)
             try app.change(text, r.start, if (enabled) r.start else r.start + deleted.len, if (enabled) deleted else "");
         state.marked = enabled;
+        app.warned = false;
     }
     fn save(app: *App, a: Alloc, state: *State, target: Str) !void {
         const dest = if (target.len == 0) "stored" else target;
@@ -605,10 +611,16 @@ const App = struct {
         {
             try app.mutex.lock(app.io);
             defer app.mutex.unlock(app.io);
+            if (app.closing) {
+                try w.ctl("del\n");
+                return;
+            }
+            try app.children.put(app.allocator, w.id, {});
             if (stateById(app.states, id)) |item| {
                 if (eq(item.message.raw, raw)) item.window_id = w.id;
             }
         }
+        defer app.unregister(w.id);
         try app.serve(&w, m, null);
     }
     fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str, attrs: []const plumb.Attribute) !void {
@@ -655,6 +667,8 @@ const App = struct {
         const owned = try app.allocator.dupe(u8, name);
         errdefer app.allocator.free(owned);
         const info = Draft{ .name = owned, .reply = if (m) |msg| msg.remote_id else null };
+        try app.children.put(app.allocator, w.id, {});
+        errdefer _ = app.children.remove(w.id);
         try app.group.concurrent(app.io, handleDraft, .{ app, w, info });
     }
     const Draft = struct { name: Str, reply: ?usize };
@@ -662,6 +676,7 @@ const App = struct {
         defer app.allocator.free(info.name);
         defer app.allocator.destroy(w);
         defer w.close(app.io);
+        defer app.unregister(w.id);
         app.serve(w, null, info) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             std.debug.print("Mail: {s}\n", .{@errorName(err)});
@@ -707,6 +722,49 @@ const App = struct {
         for (app.states) |item| if (item.marked) return;
         try app.box.ctl("clean\n");
     }
+    fn unregister(app: *App, id: u32) void {
+        app.mutex.lockUncancelable(app.io);
+        defer app.mutex.unlock(app.io);
+        _ = app.children.remove(id);
+    }
+
+    // Each event reader owns its connection. Use a separate ctl fid for
+    // Del so blocked readers see their window closing and release it.
+    fn closeChildren(app: *App) !bool {
+        var ok = true;
+        for (app.states) |st| if (!st.removed and st.opened and st.window_id == null) return false;
+        var it = app.children.keyIterator();
+        while (it.next()) |id| {
+            var child: acme.Window = undefined;
+            child.connect(app.io, app.address, app.user, id.*) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                ok = false;
+                continue;
+            };
+            defer child.close(app.io);
+            child.session.client.quiet = true;
+            child.ctl("del\n") catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                ok = false;
+            };
+        }
+        return ok;
+    }
+
+    fn closeMailbox(app: *App, w: *acme.Window) !bool {
+        if (!app.warned) for (app.states) |item| {
+            if (item.marked) {
+                try w.write("errors", "mail: mailbox not written\n");
+                app.warned = true;
+                return false;
+            }
+        };
+        if (!try app.closeChildren()) return false;
+        try w.ctl("delete\n");
+        app.closing = true;
+        return true;
+    }
+
     fn serve(app: *App, w: *acme.Window, m: ?*const Message, info: ?Draft) anyerror!void {
         const composing = info != null;
         var events = try acme.Events.open(w);
@@ -716,6 +774,7 @@ const App = struct {
             try w.write("tag", "fmt Look Post Undo");
         }
         while (events.next() catch |err| {
+            if (err == error.Remote and eq(w.session.client.remote_error, "deleted window")) return;
             // Io.Reader reports a canceled socket read as ReadFailed when
             // closing the mailbox cancels its outstanding window readers.
             if (w.session.input.err) |cause| {
@@ -755,6 +814,10 @@ const App = struct {
             }
             if (op == 'X' or op == 'x') {
                 if (eq(text, "Del") or eq(text, "Delete")) {
+                    if (m == null and !composing) {
+                        if (try app.closeMailbox(w)) return;
+                        continue;
+                    }
                     w.ctl(if (eq(text, "Del")) "del\n" else "delete\n") catch continue;
                     return;
                 }
@@ -845,6 +908,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         .control_path = try std.fmt.allocPrint(a, "{s}/ctl", .{name}),
     };
     defer app.message_arena.deinit();
+    defer app.children.deinit(gpa);
     // Subscribe before taking the initial snapshot, so deliveries during
     // the mailbox scan queue up at the plumber until the menu is ready.
     var subscriptions: [3]?*App.Session = @splat(null);

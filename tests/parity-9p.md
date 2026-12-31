@@ -219,3 +219,10 @@ From gains a space only in the archive. The Zig Mail tests compare both
 streams. The port writes only to an explicitly named existing regular
 archive after the configured helper succeeds. Rejecting the draft or
 leaving the helper unconfigured does not append a record.
+
+In a private Xvfb session the installed Mail closed its clean message
+window on mailbox Del and warned in +Errors about a modified reply. The
+draft and mailbox stayed open until the second Del. The Zig client now
+tracks child windows and requests Acme's checked del for each of them.
+The plumb case in tests/acme-mail.py checks this with an unsent synthetic
+draft and verifies shutdown of the local plumber subscriptions.
