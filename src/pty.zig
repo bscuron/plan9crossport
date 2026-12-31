@@ -142,7 +142,8 @@ const PosixSession = struct {
     }
     pub fn cooked(session: *Session) bool {
         const t = posix.tcgetattr(session.master.handle) catch return false;
-        return t.lflag.ICANON and t.lflag.ECHO;
+        // 9term's rawon uses isecho, independent of canonical mode.
+        return t.lflag.ECHO;
     }
 };
 test {
