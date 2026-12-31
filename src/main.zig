@@ -91,7 +91,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .rc => return @import("rc.zig").run(io, alloc, env, args, out),
         .p => return @import("pager.zig").run(io, alloc, env, args, out),
         .@"9fs" => return @import("services.zig").fs9(io, alloc, user, env, args),
-        .@"venti/read", .@"venti/write", .@"venti/sync", .@"venti/root", .@"venti/mkroot" => return @import("venticmd.zig").run(io, alloc, env, cmd, args, out),
+        .@"venti/readfile", .@"venti/writefile", .@"venti/read", .@"venti/write", .@"venti/sync", .@"venti/root", .@"venti/mkroot" => return @import("venticmd.zig").run(io, alloc, env, cmd, args, out),
         .mntgen => return @import("mntgen.zig").run(io, alloc, user, env, args),
         .srv => return @import("services.zig").srv(io, alloc, user, env, args),
         .import => return @import("import.zig").run(io, alloc, user, env, args, out),

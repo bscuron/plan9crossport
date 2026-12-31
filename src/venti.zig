@@ -237,6 +237,7 @@ pub const Client = struct {
     out: *Io.Writer,
     version: Version = .v04,
     tag: u8 = 0,
+    debug: bool = false,
     reason: [1024]u8 = undefined,
     reason_len: usize = 0,
 
@@ -255,6 +256,7 @@ pub const Client = struct {
         if (try c.in.takeInt(u16, .big) != 0) return error.UnsupportedEncoding;
     }
     fn start(c: *Client, kind: u8, n: usize) !void {
+        if (c.debug) std.debug.print("venti: send {d} tag {d}, {d} bytes\n", .{ kind, c.tag, n });
         try putLength(c.out, c.version, n + 2);
         try c.out.writeAll(&.{ kind, c.tag });
     }
@@ -264,6 +266,7 @@ pub const Client = struct {
         if (n < 2) return error.InvalidReply;
         const op = try c.in.takeByte();
         if (try c.in.takeByte() != c.tag) return error.InvalidTag;
+        if (c.debug) std.debug.print("venti: recv {d} tag {d}, {d} bytes\n", .{ op, c.tag, n - 2 });
         c.tag +%= 1;
         if (op == 1) {
             if (n < 4 or n > 1028 or try c.in.takeInt(u16, .big) != n - 4) return error.InvalidReply;
@@ -371,4 +374,171 @@ test "version 04 write and sync requests" {
     try t.expectEqual(score("data"), try c.write(data_type, "data"));
     try c.sync();
     try t.expectEqualStrings("\x00\x00\x00\x0a\x0e\x00\x0d\x00\x00\x00data\x00\x00\x00\x02\x10\x01", out.buffered());
+}
+
+const Alloc = mem.Allocator;
+
+/// A read-only stream described by one VtEntry. Cache the last block at
+/// each depth so adjacent reads reuse the path through the pointer tree.
+pub const File = struct {
+    client: *Client,
+    entry: Entry,
+    blocks: []u8,
+    cached: [8]?Score = @splat(null),
+
+    pub fn open(a: Alloc, c: *Client, e: Entry, max_block: u32) !File {
+        if (e.flags & Entry.active == 0 or e.kind >= root_type) return error.InvalidEntry;
+        if (e.dsize < 256 or e.psize < 256 or e.dsize > max_block or e.psize > max_block) return error.InvalidBlockSize;
+        const depth = e.kind & 7;
+        var capacity: u64 = e.dsize;
+        for (0..depth) |_| capacity *|= e.psize / 20;
+        if (capacity < e.size) return error.InvalidEntry;
+        const total: u64 = @as(u64, e.psize) * depth + e.dsize;
+        return .{ .client = c, .entry = e, .blocks = try a.alloc(u8, std.math.cast(usize, total) orelse return error.FileTooBig) };
+    }
+
+    pub fn close(f: *File, a: Alloc) void {
+        a.free(f.blocks);
+    }
+
+    fn load(f: *File, depth: u8, link: Score) !Str {
+        const e = f.entry;
+        const pos = if (depth == 0) 0 else @as(usize, e.psize) * (depth - 1) + e.dsize;
+        const buf = f.blocks[pos..][0..if (depth == 0) e.dsize else e.psize];
+        if (f.cached[depth]) |prev| if (mem.eql(u8, &prev, &link)) return buf;
+        f.cached[depth] = null;
+        const kind = (e.kind & dir_type) | depth;
+        const bytes = try f.client.read(link, kind, buf);
+        if (depth != 0 and bytes.len % 20 != 0) return error.InvalidPointer;
+        extend(kind, buf, bytes.len);
+        f.cached[depth] = link;
+        return buf;
+    }
+
+    fn block(f: *File, index: u64) !Str {
+        var indices: [8]usize = undefined;
+        var n = index;
+        var depth = f.entry.kind & 7;
+        const fanout = f.entry.psize / 20;
+        for (0..depth) |i| {
+            indices[i] = @intCast(n % fanout);
+            n /= fanout;
+        }
+        if (n != 0) return error.InvalidEntry;
+        var link = f.entry.link;
+        while (depth != 0) : (depth -= 1) {
+            const ptr = try f.load(depth, link);
+            link = ptr[indices[depth - 1] * 20 ..][0..20].*;
+        }
+        return f.load(0, link);
+    }
+
+    pub fn readAt(f: *File, offset: u64, buf: []u8) !usize {
+        const count = @min(buf.len, f.entry.size -| offset);
+        var copied: usize = 0;
+        while (copied < count) {
+            const pos = offset + copied;
+            const data = try f.block(pos / f.entry.dsize);
+            const start: usize = @intCast(pos % f.entry.dsize);
+            const n = @min(data.len - start, count - copied);
+            @memcpy(buf[copied..][0..n], data[start..][0..n]);
+            copied += n;
+        }
+        return copied;
+    }
+
+    pub fn copy(f: *File, out: *Io.Writer) !void {
+        var pos: u64 = 0;
+        while (pos < f.entry.size) {
+            const data = try f.block(pos / f.entry.dsize);
+            const n = @min(data.len, f.entry.size - pos);
+            try out.writeAll(data[0..n]);
+            pos += n;
+        }
+    }
+};
+
+const Tree = struct {
+    client: *Client,
+    base: u8,
+    levels: [8][]u8,
+    used: [8]usize = @splat(0),
+    highest: u8 = 0,
+
+    fn push(t: *Tree, i: u8, link: Score) anyerror!void {
+        if (i > 7) return error.FileTooBig;
+        if (t.used[i] + 20 > t.levels[i].len) try t.flush(i);
+        t.highest = @max(t.highest, i);
+        @memcpy(t.levels[i][t.used[i]..][0..20], &link);
+        t.used[i] += 20;
+    }
+
+    fn flush(t: *Tree, i: u8) !void {
+        if (i >= 7) return error.FileTooBig;
+        const kind = t.base + i + 1;
+        const link = try t.client.write(kind, truncate(kind, t.levels[i][0..t.used[i]]));
+        try t.push(i + 1, link);
+        t.used[i] = 0;
+    }
+};
+
+/// Write data or directory blocks with pointer blocks built incrementally.
+/// Memory use is bounded by the tree depth, independent of the file length.
+pub fn writeFile(a: Alloc, c: *Client, in: *Io.Reader, base: u8, psize: u32, dsize: u32) !Entry {
+    if (base != data_type and base != dir_type) return error.InvalidType;
+    if (psize < 256 or dsize < 256) return error.InvalidBlockSize;
+    var e = Entry{ .kind = base, .psize = psize, .dsize = dsize };
+    _ = try e.pack();
+    const buf = try a.alloc(u8, dsize);
+    defer a.free(buf);
+    const levels = try a.alloc(u8, try std.math.mul(usize, psize, 8));
+    defer a.free(levels);
+    var tree = Tree{ .client = c, .base = base, .levels = undefined };
+    for (&tree.levels, 0..) |*level, i| level.* = levels[i * psize ..][0..psize];
+    while (true) {
+        const n = try in.readSliceShort(buf);
+        if (n == 0) break;
+        e.size = try std.math.add(u48, e.size, @intCast(n));
+        const link = try c.write(base, truncate(base, buf[0..n]));
+        try tree.push(0, link);
+        if (n < dsize) break;
+    }
+    if (e.size == 0) return e;
+    for (0..8) |i| {
+        if (i == tree.highest and tree.used[i] == 20) {
+            e.link = tree.levels[i][0..20].*;
+            e.kind += @intCast(i);
+            if (e.size != dsize) e.flags |= Entry.local;
+            return e;
+        }
+        try tree.flush(@intCast(i));
+    }
+    return error.FileTooBig;
+}
+
+test "sparse multi-level Venti file reads span leaf boundaries without RPC" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("");
+    var out = Io.Writer.fixed(&.{});
+    var client = Client{ .in = &in, .out = &out };
+    var f = try File.open(t.allocator, &client, .{ .dsize = 512, .psize = 512, .kind = 2, .size = 20000 }, 512);
+    defer f.close(t.allocator);
+    var buf: [1024]u8 = undefined;
+    try t.expectEqual(1024, try f.readAt(509, &buf));
+    try t.expect(mem.allEqual(u8, &buf, 0));
+    try t.expectEqual(8, try f.readAt(19992, &buf));
+    try t.expectEqual(0, try f.readAt(20000, &buf));
+}
+
+test "writing an all-zero file past the first pointer block stores no payload" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("");
+    var out = Io.Writer.fixed(&.{});
+    var client = Client{ .in = &in, .out = &out };
+    const bytes: [13 * 256]u8 = @splat(0);
+    var input = Io.Reader.fixed(&bytes);
+    const e = try writeFile(t.allocator, &client, &input, data_type, 256, 256);
+    try t.expectEqual(2, e.kind);
+    try t.expectEqual(bytes.len, e.size);
+    try t.expectEqual(empty, e.link);
 }
