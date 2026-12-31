@@ -1719,7 +1719,7 @@ const View = struct {
         try v.layoutHeaders();
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
-            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 200), 160);
+            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 200), column_base);
             try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 200)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
         }
         try out.print("w {s}\n", .{h.headers[0].contents(0)});
@@ -1773,7 +1773,7 @@ const View = struct {
             const width: f64 = @floatFromInt(draw.Dx(v.target.r));
             for (0..v.ncol) |i| {
                 const stop = if (i + 1 < v.ncol) starts[i + 1] else 100;
-                v.widths[i] = @intFromFloat(@max(1, 10 * ((stop - starts[i]) * width / 100 - 160)));
+                v.widths[i] = @intFromFloat(@max(1, 10 * ((stop - starts[i]) * width / 100 - column_base)));
             }
         }
         for (windows, 0..) |w, i| {
@@ -1795,6 +1795,9 @@ const View = struct {
     }
     // Divide the space left after the minimum tag and text sizes
     // proportionally. Keep those proportions when the desktop resizes.
+    // rowadd allows either side of a split to shrink to 50 pixels.
+    // Use a base one pixel smaller so even that split has a positive weight.
+    const column_base = 49;
     fn boundary(weights: []const i32, index: usize, span: i32, minimum: i32) i32 {
         if (index == 0) return 0;
         if (index >= weights.len) return span;
@@ -1843,7 +1846,7 @@ const View = struct {
     fn pane(v: *const View, i: usize) draw.Rectangle {
         const widths = v.widths[0..v.visible()];
         const width = draw.Dx(v.target.r);
-        return draw.Rect(boundary(widths, i, width, 160), v.headerHeight(0), boundary(widths, i + 1, width, 160) - @as(i32, @intFromBool(i + 1 < widths.len)), v.target.r.max.y);
+        return draw.Rect(boundary(widths, i, width, column_base), v.headerHeight(0), boundary(widths, i + 1, width, column_base) - @as(i32, @intFromBool(i + 1 < widths.len)), v.target.r.max.y);
     }
     fn hitColumn(v: *const View, x: i32) usize {
         for (1..v.visible()) |i| if (x < v.pane(i).min.x) return i - 1;
@@ -3240,6 +3243,62 @@ const View = struct {
         }
         return true;
     }
+    fn dragColumn(v: *View, from: usize, x: i32) void {
+        const n = v.visible();
+        const dest = v.hitColumn(x);
+        const shuffle = (from > 0 and x < v.pane(from - 1).min.x) or (from + 1 < n and x > v.pane(from).max.x);
+        if (!shuffle and from == 0) return;
+        var starts: [9]i32 = undefined;
+        var order: [8]usize = undefined;
+        for (0..n) |j| {
+            starts[j] = v.pane(j).min.x;
+            order[j] = v.columnAt(j);
+        }
+        starts[n] = v.target.r.max.x;
+        var target = from;
+        if (shuffle) {
+            // Closing a column extends its successor leftwards, or the
+            // preceding column if this was last. Split the drop target
+            // just after the column containing the release point.
+            const removed = if (from + 1 == n) from else from + 1;
+            std.mem.copyForwards(i32, starts[removed..n], starts[removed + 1 .. n + 1]);
+            target = if (dest > from) dest else dest + 1;
+            const lo = starts[target - 1] + 50;
+            const hi = starts[target] - 50;
+            if (lo > hi) return;
+            std.mem.copyBackwards(i32, starts[target + 1 .. n + 1], starts[target..n]);
+            starts[target] = std.math.clamp(x, lo, hi);
+            const moved = order[from];
+            if (from < target) std.mem.copyForwards(usize, order[from..target], order[from + 1 .. target + 1]) else std.mem.copyBackwards(usize, order[target + 1 .. from + 1], order[target..from]);
+            order[target] = moved;
+            // Carry the editable column tag, active window and every pane
+            // with the column. Preserve window IDs and open 9P fids.
+            const columns = v.columns;
+            const headers = v.host.headers;
+            const heights = v.header_heights;
+            var mapping = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            for (order[0..n], 0..) |old, j| {
+                const new = v.columnAt(j);
+                mapping[old] = new;
+                v.columns[new] = columns[old];
+                v.host.headers[new + 1] = headers[old + 1];
+                v.header_heights[new + 1] = heights[old + 1];
+            }
+            for (v.host.windows.items) |w| if (!w.deleted) {
+                w.column = mapping[w.column];
+            };
+            v.selected = mapping[v.selected];
+        } else {
+            // rowdragcol places the divider at the pointer, leaving
+            // 80 pixels of text and a scrollbar on either side.
+            const lo = starts[from - 1] + 93;
+            const hi = starts[from + 1] - 92;
+            if (lo > hi) return;
+            starts[from] = std.math.clamp(x, lo - 1, hi - 1) + 1;
+        }
+        for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - column_base;
+        v.warp = draw.Pt(starts[target] + 6, v.headerHeight(0) + @divTrunc(v.font.height, 2));
+    }
     fn dragTag(v: *View, m: XWindow.Mouse) void {
         const drag = v.drag orelse return;
         // As in coldragwin and rowdragcol, keep geometry and focus unchanged
@@ -3254,11 +3313,7 @@ const View = struct {
         if (i >= v.visible()) return;
         const click = @abs(m.x - drag.start.x) < 5 and @abs(m.y - drag.start.y) < 5;
         if (drag.band == .column) {
-            if (click) return;
-            if (i == 0) return;
-            const start = v.pane(i - 1).min.x;
-            const end = v.pane(i).max.x + @as(i32, @intFromBool(i + 1 < v.visible()));
-            adjust(&v.widths[i - 1], &v.widths[i], end - start, m.x - start - drag.offset, 160);
+            if (!click) v.dragColumn(i, m.x);
             return;
         }
         const w = v.host.get(drag.id) orelse return;
@@ -3841,16 +3896,17 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try t.expectEqual(400, v.pane(1).min.x);
     try t.expect(v.drag != null);
     try v.mouse(.{ .buttons = 0, .x = 525, .y = v.top + 4, .time = 3 });
-    try t.expectEqual(520, v.pane(1).min.x);
+    try t.expectEqual(526, v.pane(1).min.x);
+    try t.expectEqual(draw.Pt(532, v.top + @divTrunc(font.height, 2)), v.warp.?);
     const y = v.slot(1, lower).min.y + 4;
-    try v.mouse(.{ .buttons = 1, .x = 525, .y = y, .time = 4 });
-    try v.mouse(.{ .buttons = 1, .x = 525, .y = y - 80, .time = 5 });
+    try v.mouse(.{ .buttons = 1, .x = 531, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 1, .x = 531, .y = y - 80, .time = 5 });
     try t.expectEqual(y - 4, v.slot(1, lower).min.y);
-    try v.mouse(.{ .buttons = 0, .x = 525, .y = y - 80, .time = 5 });
+    try v.mouse(.{ .buttons = 0, .x = 531, .y = y - 80, .time = 5 });
     const changed = v.slot(1, lower).min.y;
     try t.expect(@abs(changed - (y - 84)) <= 1);
     try t.expectEqual(v.slot(1, upper).max.y + 1, changed);
-    try v.mouse(.{ .buttons = 1, .x = 525, .y = changed + 4, .time = 6 });
+    try v.mouse(.{ .buttons = 1, .x = 531, .y = changed + 4, .time = 6 });
     try v.mouse(.{ .buttons = 0, .x = 100, .y = 250, .time = 7 });
     try t.expectEqual(0, lower.column);
     try t.expectEqual(2, v.stack(0).len);
@@ -4218,8 +4274,8 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try client.control(&h, "dumpdir /sample path\ndump app\ndump app λ");
     try t.expectError(error.BadControl, client.control(&h, "dump \x00"));
     client.column = 1;
-    v.widths[0] = 1500;
-    v.widths[1] = 500;
+    v.widths[0] = 520 - View.column_base;
+    v.widths[1] = 280 - View.column_base;
     try h.headers[0].init(a, "Newcol Exit λ");
     try h.headers[2].init(a, "New Δ");
     try v.saveDump(name);
@@ -5553,4 +5609,42 @@ test "Acme B2 Delcol in an empty column leaves neighboring files and their tags 
     try v.selectedCommand(discard, "Delete");
     try t.expect(discard.deleted and !keep.deleted and h.error_window == null);
     try t.expectEqual(keep.id, v.focus);
+}
+
+test "Acme column drops carry headers, hidden panes and focus without renumbering files" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 900, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const first = try v.newWindow();
+    const extra = try v.newWindow();
+    try v.split();
+    const second = try v.current();
+    try v.split();
+    const third = try v.current();
+    try h.headers[1].init(a, "first");
+    try h.headers[3].init(a, "third");
+    const y = v.top + 3;
+    try v.mouse(.{ .buttons = 4, .x = 4, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 730, .y = y, .time = 2 });
+    try t.expectEqual(730, v.pane(2).min.x);
+    try t.expectEqual(2, first.column);
+    try t.expectEqual(2, extra.column);
+    try t.expectEqual(0, second.column);
+    try t.expectEqual(1, third.column);
+    try t.expectEqualStrings("first", h.headers[3].contents(3));
+    try t.expectEqualStrings("third", h.headers[2].contents(2));
+    try t.expectEqual(1, v.selected);
+    try t.expectEqual(first, h.get(1).?);
+    try v.mouse(.{ .buttons = 2, .x = 735, .y = y, .time = 3 });
+    try v.mouse(.{ .buttons = 0, .x = 230, .y = y, .time = 4 });
+    try t.expectEqual(230, v.pane(1).min.x);
+    try t.expectEqual(1, first.column);
+    try t.expectEqual(2, third.column);
+    try t.expectEqual(2, v.selected);
+    try v.paint();
 }

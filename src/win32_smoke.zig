@@ -136,12 +136,19 @@ test "installed acme opens a visible window without a namespace or explicit disp
     // Move the right column's square 120 pixels across the client.
     try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 405) != 0);
     try t.expect(PostMessageW(h, 0x200, 1, (21 << 16) | 525) != 0);
+    // A column drag shows only the box cursor until release.
+    try t.expectEqual(258, WaitForSingleObject(editor.id.?, 100));
+    {
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        try t.expectEqual(0, GetPixel(dc, 399, 120));
+    }
     try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 525) != 0);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 519, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
+        if (GetPixel(dc, 525, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
     } else return error.AcmeDividerDidNotMove;
     // Send a harmless built-in rc command through the GUI. Its output
     // should add a third file tag without changing either existing file.
