@@ -23,6 +23,8 @@ const Text = struct {
     a: Alloc,
     output: Runes = .empty,
     input: Runes = .empty,
+    // Like 9term's q0/q1, the caret and selection are absolute rune
+    // offsets. Only text from output.len (qh) onwards belongs to the child.
     cursor: usize = 0,
     anchor: usize = 0,
     end: usize = 0,
@@ -120,10 +122,10 @@ const Text = struct {
         if (start == '\n' and t.end < t.len()) t.end += 1;
     }
     fn complete(t: *Text, io: Io, base: Io.Dir) !void {
-        if (t.cursor < t.input.items.len and t.input.items[t.cursor] > ' ') return;
+        if (t.cursor < t.len() and t.rune(t.cursor) > ' ') return;
         var first = t.cursor;
-        while (first > 0 and t.input.items[first - 1] > ' ') first -= 1;
-        const s = try t.encode(t.output.items.len + first, t.output.items.len + t.cursor);
+        while (first > 0 and t.rune(first - 1) > ' ') first -= 1;
+        const s = try t.encode(first, t.cursor);
         defer t.a.free(s);
         const slash = std.mem.lastIndexOfAny(u8, s, if (windows) "/\\" else "/");
         const start = if (slash) |i| i + 1 else 0;
@@ -158,6 +160,7 @@ const Text = struct {
                 bytes = bytes[r.width..];
             }
             try t.output.insertSlice(t.a, here, runes.items);
+            if (here <= t.cursor) t.cursor += runes.items.len;
         }
         t.anchor = 0;
         t.end = 0;
@@ -166,6 +169,7 @@ const Text = struct {
         while (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
     }
     fn receive(t: *Text, data: Str) !void {
+        const boundary = t.output.items.len;
         for (data) |byte| {
             switch (t.escape) {
                 .esc => {
@@ -233,34 +237,32 @@ const Text = struct {
                 std.mem.copyForwards(u8, t.incomplete[0..t.used], t.incomplete[r.width..][0..t.used]);
             }
         }
+        // Incoming bytes precede queued input. Keep an active edit in
+        // the transcript fixed and move any input positions with qh.
+        for ([_]*usize{ &t.cursor, &t.anchor, &t.end }) |pos| {
+            pos.* = if (pos.* >= boundary) t.output.items.len + (pos.* - boundary) else @min(pos.*, t.output.items.len);
+        }
         if (t.output.items.len > 1024 * 1024) {
             const keep = 768 * 1024;
             const dropped = t.output.items.len - keep;
             std.mem.copyForwards(u21, t.output.items[0..keep], t.output.items[dropped..]);
             t.output.items.len = keep;
+            t.cursor -|= dropped;
             t.anchor -|= dropped;
             t.end -|= dropped;
         }
         t.anchor = @min(t.anchor, t.len());
         t.end = @min(t.end, t.len());
     }
-    fn erase(t: *Text, start: usize, stop: usize) void {
-        const chars = t.input.items;
-        std.mem.copyForwards(u21, chars[start..][0 .. chars.len - stop], chars[stop..]);
-        t.input.items.len -= stop - start;
-        t.cursor = start;
+    fn erase(t: *Text, begin: usize, stop: usize) void {
+        const boundary = t.output.items.len;
+        if (stop > boundary) t.input.replaceRangeAssumeCapacity(begin -| boundary, stop - @max(begin, boundary), &.{});
+        if (begin < boundary) t.output.replaceRangeAssumeCapacity(begin, @min(stop, boundary) - begin, &.{});
+        t.cursor = begin;
     }
     fn cut(t: *Text) void {
-        const begin = @min(t.anchor, t.end);
-        const stop = @max(t.anchor, t.end);
-        if (begin == stop) return;
-        const boundary = t.output.items.len;
-        if (stop > boundary) t.erase(begin -| boundary, stop - boundary);
-        if (begin < boundary) {
-            const limit = @min(stop, boundary);
-            std.mem.copyForwards(u21, t.output.items[begin..][0 .. boundary - limit], t.output.items[limit..]);
-            t.output.items.len -= limit - begin;
-        }
+        if (t.anchor == t.end) return;
+        t.erase(@min(t.anchor, t.end), @max(t.anchor, t.end));
         t.anchor = 0;
         t.end = 0;
     }
@@ -274,7 +276,7 @@ const Text = struct {
         const at = std.mem.indexOfPos(u21, all, j, target) orelse std.mem.indexOf(u21, all[0..j], target) orelse return;
         t.anchor = at;
         t.end = at + target.len;
-        t.cursor = t.end -| t.output.items.len;
+        t.cursor = t.end;
         try g.layout(t);
         var row: usize = 0;
         while (row + 1 < g.lines.items.len and g.lines.items[row + 1] <= at) row += 1;
@@ -286,22 +288,21 @@ const Text = struct {
         defer t.a.free(bytes);
         try session.send(bytes);
         if (t.local_echo) try t.receive(bytes);
-        const cursor = t.cursor;
-        t.erase(0, n);
-        t.cursor = cursor -| n;
+        const boundary = t.output.items.len;
+        t.input.replaceRangeAssumeCapacity(0, n, &.{});
+        if (t.cursor > boundary) t.cursor = @max(boundary, t.cursor -| n);
         t.anchor = 0;
         t.end = 0;
     }
-    fn deselect(t: *Text) void {
-        if (t.anchor != t.end and @min(t.anchor, t.end) >= t.output.items.len) {
-            t.erase(@min(t.anchor, t.end) - t.output.items.len, @max(t.anchor, t.end) - t.output.items.len);
-        }
-        t.anchor = 0;
-        t.end = 0;
+    fn insertSlice(t: *Text, chars: []const u21) !void {
+        const boundary = t.output.items.len;
+        if (t.cursor < boundary) {
+            try t.output.insertSlice(t.a, t.cursor, chars);
+        } else try t.input.insertSlice(t.a, t.cursor - boundary, chars);
+        t.cursor += chars.len;
     }
     fn insert(t: *Text, ch: u21) !void {
-        try t.input.insert(t.a, t.cursor, ch);
-        t.cursor += 1;
+        try t.insertSlice(&.{ch});
     }
     fn encode(t: *Text, begin: usize, stop: usize) ![]u8 {
         var bytes = Io.Writer.Allocating.init(t.a);
@@ -315,7 +316,7 @@ const Text = struct {
         try session.send(bytes);
         if (t.local_echo) try t.receive(bytes);
         t.input.clearRetainingCapacity();
-        t.cursor = 0;
+        t.cursor = t.output.items.len;
     }
     fn key(t: *Text, session: anytype, k: u32, cooked: bool, rows: usize) !void {
         if (!cooked) {
@@ -351,23 +352,23 @@ const Text = struct {
                 return;
             },
             1, 5, 0xf011, 0xf012 => {
-                // 9term's wkeyctl moves from q0 (q1 for Right), without
-                // cutting the selection or crossing the input boundary.
-                const input = t.input.items;
-                if (t.anchor != t.end) {
-                    const edge = if (k == 0xf012) @max(t.anchor, t.end) else @min(t.anchor, t.end);
-                    t.cursor = @min(edge -| t.output.items.len, input.len);
-                }
+                // Move from q0 (q1 for Right), leaving selected text intact.
+                if (t.anchor != t.end) t.cursor = if (k == 0xf012) @max(t.anchor, t.end) else @min(t.anchor, t.end);
                 switch (k) {
-                    1 => t.cursor = if (std.mem.lastIndexOfScalar(u21, input[0..t.cursor], '\n')) |at| at + 1 else 0,
-                    5 => t.cursor = std.mem.indexOfScalarPos(u21, input, t.cursor, '\n') orelse input.len,
+                    1 => {
+                        const stop = if (t.cursor >= t.output.items.len) t.output.items.len else 0;
+                        while (t.cursor > stop and t.rune(t.cursor - 1) != '\n') t.cursor -= 1;
+                    },
+                    5 => while (t.cursor < t.len() and t.rune(t.cursor) != '\n') {
+                        t.cursor += 1;
+                    },
                     0xf011 => t.cursor -|= 1,
-                    0xf012 => t.cursor = @min(input.len, t.cursor + 1),
+                    0xf012 => t.cursor = @min(t.len(), t.cursor + 1),
                     else => unreachable,
                 }
                 t.anchor = 0;
                 t.end = 0;
-                t.scroll = 0;
+                if (t.cursor >= t.output.items.len) t.scroll = 0;
                 return;
             },
             27 => {
@@ -377,7 +378,7 @@ const Text = struct {
             },
             127, 3 => {
                 t.input.clearRetainingCapacity();
-                t.cursor = 0;
+                t.cursor = t.output.items.len;
                 t.hold = false;
                 t.anchor = 0;
                 t.end = 0;
@@ -385,27 +386,30 @@ const Text = struct {
             },
             else => {},
         }
-        t.scroll = 0;
-        t.deselect();
+        t.cut();
+        const history = t.cursor < t.output.items.len;
+        if (!history) t.scroll = 0;
+        const stop = if (history) 0 else t.output.items.len;
         switch (k) {
             4 => {
+                if (history) return t.insert(4);
                 try t.commit(session);
                 try session.send("\x04");
             },
-            8 => if (t.cursor > 0) t.erase(t.cursor - 1, t.cursor),
+            8 => if (t.cursor > stop) t.erase(t.cursor - 1, t.cursor),
             21, 23 => {
                 var start = t.cursor;
                 // wbswidth eats exactly one newline at the start of a held line.
-                if (start > 0 and t.input.items[start - 1] == '\n') return t.erase(start - 1, start);
-                if (k == 23) while (start > 0 and t.input.items[start - 1] != '\n' and !word(t.input.items[start - 1])) {
+                if (start > stop and t.rune(start - 1) == '\n') return t.erase(start - 1, start);
+                if (k == 23) while (start > stop and t.rune(start - 1) != '\n' and !word(t.rune(start - 1))) {
                     start -= 1;
                 };
-                while (start > 0 and t.input.items[start - 1] != '\n' and (k == 21 or word(t.input.items[start - 1]))) start -= 1;
+                while (start > stop and t.rune(start - 1) != '\n' and (k == 21 or word(t.rune(start - 1)))) start -= 1;
                 t.erase(start, t.cursor);
             },
             10 => {
                 try t.insert('\n');
-                if (!t.hold) try t.commitLines(session);
+                if (!history and !t.hold) try t.commitLines(session);
             },
             9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
             else => {},
@@ -435,7 +439,7 @@ const Selection = struct {
             s.expanded = false;
             t.end = at;
         }
-        t.cursor = t.end -| t.output.items.len;
+        t.cursor = t.end;
     }
     fn release(s: *Selection, t: *Text, time: u32) void {
         if (s.start == null) return;
@@ -559,7 +563,7 @@ const Grid = struct {
         g.scrollbar(t, im);
         const top = @min(t.anchor, t.end);
         const bottom = @max(t.anchor, t.end);
-        const cursor = t.output.items.len + t.cursor;
+        const cursor = t.cursor;
         for (g.first..@min(lines.len, g.first + g.rows)) |row| {
             const y = g.inset() + @as(i32, @intCast(row - g.first)) * g.lh;
             const end = if (row + 1 < lines.len) lines[row + 1] else t.len();
@@ -665,7 +669,7 @@ const Editor = struct {
                     if (newline) try session.send("\n");
                 } else {
                     if (send) {
-                        t.cursor = t.input.items.len;
+                        t.cursor = t.len();
                         t.anchor = 0;
                         t.end = 0;
                     } else t.cut();
@@ -677,8 +681,8 @@ const Editor = struct {
                         bytes = bytes[r.width..];
                     }
                     if (newline) try runes.append(t.a, '\n');
-                    try t.input.insertSlice(t.a, t.cursor, runes.items);
-                    t.cursor += runes.items.len;
+                    try t.insertSlice(runes.items);
+                    if (t.cursor < t.output.items.len) return;
                     if (!t.hold) try t.commitLines(session);
                 }
                 t.scroll = 0;
@@ -1187,7 +1191,7 @@ test "9term cooked line navigation and erasure respect held line boundaries" {
     t.anchor = t.output.items.len + 4;
     t.end = t.output.items.len + 2;
     try t.key(fake, 0xf012, true, 20);
-    try std.testing.expectEqual(5, t.cursor);
+    try std.testing.expectEqual(t.output.items.len + 5, t.cursor);
     try std.testing.expectEqual(t.anchor, t.end);
     try t.key(fake, 5, true, 20);
     try t.key(fake, 10, true, 20);
@@ -1221,4 +1225,53 @@ test "9term double-click matches Unicode delimiters in either direction and igno
     s.release(&t, 990);
     s.update(&t, 3, p, 1000, true);
     try std.testing.expectEqual(3, t.end);
+}
+
+test "9term local transcript edits and child output preserve the pending command" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a };
+    defer t.deinit();
+    var writer = Io.Writer.Allocating.init(a);
+    defer writer.deinit();
+    const fake = struct {
+        out: *Io.Writer,
+        fn send(f: @This(), s: Str) !void {
+            try f.out.writeAll(s);
+        }
+        fn cooked(_: @This()) bool {
+            return true;
+        }
+    }{ .out = &writer.writer };
+    var env = Env.init(a);
+    defer env.deinit();
+    var editor = Editor{ .io = std.testing.io, .env = &env };
+    defer editor.clip.deinit(a);
+    var grid = Grid{ .a = a, .rows = 10, .cols = 40, .cw = 9, .lh = 15, .tab = 4 };
+    defer grid.lines.deinit(a);
+    try t.receive("first\n% ");
+    for ("echo") |c| try t.key(fake, c, true, 10);
+    var selection: Selection = .{};
+    selection.update(&t, 3, d.ZP, 0, true);
+    for ([_]u32{ 8, 'z', 10 }) |k| try t.key(fake, k, true, 10);
+    try t.receive("next\n");
+    try std.testing.expectEqual(4, t.cursor);
+    try editor.clip.write(a, "paste");
+    try editor.action(.paste, &t, &grid, fake);
+    const transcript = try t.encode(0, t.len());
+    defer a.free(transcript);
+    try std.testing.expectEqualStrings("fiz\npastest\n% next\necho", transcript);
+    try std.testing.expectEqual(0, writer.written().len);
+    selection.update(&t, t.len(), d.ZP, 0, true);
+    t.anchor = t.cursor - 2;
+    t.end = t.cursor;
+    try t.receive("more");
+    try std.testing.expectEqual(t.len(), t.end);
+    try std.testing.expectEqual(t.len() - 2, t.anchor);
+    try t.key(fake, 0xf012, true, 10);
+    try t.key(fake, 10, true, 10);
+    try std.testing.expectEqualStrings("echo\n", writer.written());
+    try t.key(fake, 8, true, 10);
+    try std.testing.expectEqual(t.output.items.len, t.cursor);
+    try t.key(fake, 0xf011, true, 10);
+    try std.testing.expectEqual(t.output.items.len - 1, t.cursor);
 }
