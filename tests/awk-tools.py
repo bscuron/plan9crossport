@@ -100,3 +100,34 @@ with TemporaryDirectory() as path:
         for command in ([nine, "awk"], [nine.with_name("awk")]):
             actual = check_error(command)
             assert expected == actual, (script, expected, actual)
+
+    # The -f reader can span a token across files or take its source from
+    # standard input. -V exits before any pending source files are opened.
+    (tmp / "first").write_bytes(b"BEG")
+    (tmp / "second").write_bytes(b"IN{print 73}")
+    for options in [
+        (), ("--",), ("-safe",), ("-d",), ("-s",), ("-F",), ("-v",), ("-f",),
+        ("-fmissing",), ("-f", "missing"), ("-f", "missing", "-V"),
+        ("-f", "missing", "-Z"), ("-f", "."), ("-f", "-"), ("-f", "-", "-f", "missing"),
+        ("-f", "first", "-f", "second"), ("-fignored", "-"),
+        ("-F", "", "{print NF}"), ("-F:", "-F", "", "BEGIN{print FS}"),
+        ("-F:", "-v", "FS=,", "BEGIN{print FS}"), ("-Ft", "BEGIN{print FS}"),
+        ("-v", "x=41", "BEGIN{print x+1}"), ("-v", "x==42", "BEGIN{print x}"),
+        ("-v", r"x=\x41\t\a\v\101\8\000tail", "BEGIN{print x}"),
+        (r"-F\x41", "BEGIN{print FS}"), ("{print x}", r"x=\x41"),
+        ("-vx=42", "BEGIN{print x}"), ("-v", "bad", "BEGIN{print 1}"),
+        ("-Z", "-unknown", "BEGIN{print 2}"), ("-mx1", "BEGIN{print 1}"),
+        ("-mr256", "-mf", "64", "BEGIN{print 3}"),
+    ]:
+        def check_options(command):
+            result = subprocess.run(
+                [*command, *options], cwd=tmp, env=env, input=b"BEGIN{print 5}\n",
+                capture_output=True, timeout=10,
+            )
+            stderr = result.stderr.replace(os.fsencode(plan9 / "bin/awk"), b"awk")
+            return result.returncode, result.stdout, stderr
+
+        expected = check_options([plan9 / "bin/awk"])
+        for command in ([nine, "awk"], [nine.with_name("awk")]):
+            actual = check_options(command)
+            assert expected == actual, (command, options, expected, actual)

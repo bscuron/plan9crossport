@@ -805,10 +805,8 @@ const Engine = struct {
         }
     }
     fn option(e: *Engine, s: Str) !bool {
-        const split_at = std.mem.findScalar(u8, s, '=') orelse return false;
-        if (split_at == 0 or std.ascii.isDigit(s[0])) return false;
-        for (s[0..split_at]) |c| if (c != '_' and !std.ascii.isAlphanumeric(c)) return false;
-        try e.set(s[0..split_at], Value.input(try syntax.decode(e.scratch, s[split_at + 1 ..])));
+        const split_at = syntax.assignment(s) orelse return false;
+        try e.set(s[0..split_at], Value.input(try syntax.argument(e.scratch, s[split_at + 1 ..])));
         return true;
     }
 };
@@ -832,6 +830,13 @@ fn replace(out: *Io.Writer, matched: Str, replacement: Str) !void {
     }
 }
 
+fn takeArg(args: *Args) ?Str {
+    if (args.len == 0) return null;
+    const value = args.*[0];
+    args.* = args.*[1..];
+    return value;
+}
+
 pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
     var permanent = std.heap.ArenaAllocator.init(gpa);
     defer permanent.deinit();
@@ -847,44 +852,90 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
     defer e.globals.deinit(gpa);
     for ([_]Str{ "FS", "OFS", "RS", "ORS", "SUBSEP", "OFMT", "CONVFMT" }, [_]Str{ " ", " ", "\n", "\n", "\x1c", "%.6g", "%.6g" }) |name, s| try e.set(name, Value.string(s));
     for ([_]Str{ "NR", "FNR", "NF", "RSTART", "RLENGTH" }) |name| try e.set(name, Value.num(0));
+    if (argv.len == 0) {
+        std.debug.print("Usage: awk [-F fieldsep] [-mf n] [-mr n] [-v var=value] [-f programfile | 'program'] [file ...]\n", .{});
+        return 1;
+    }
     var args = argv;
-    var code = Io.Writer.Allocating.init(a);
-    var files = false;
+    var files: std.ArrayList(Str) = .empty;
+    var separator: ?Str = null;
+    var debug = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
         if (eq(arg, "--")) break;
-        if (eq(arg, "-safe")) {
-            e.safe = true;
-            continue;
-        }
-        if (arg[1] == 'V' or arg[1] == 'd') {
-            try out.writeAll("awk version 19990602\n");
-            if (arg[1] == 'V') return 0;
-            continue;
-        }
-        const value = if (arg.len > 2 and arg[1] != 'm') arg[2..] else blk: {
-            if (args.len == 0) return error.Usage;
-            const val = args[0];
-            args = args[1..];
-            break :blk val;
-        };
         switch (arg[1]) {
-            'F' => try e.set("FS", Value.string(if (eq(value, "t")) "\t" else try syntax.decode(a, value))),
-            'v' => if (!try e.option(value)) return error.Usage,
-            'f' => {
-                files = true;
-                try code.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited));
-                try code.writer.writeByte('\n');
+            's' => if (eq(arg, "-safe")) {
+                e.safe = true;
             },
-            'm' => {},
-            else => return error.Usage,
+            'V', 'd' => {
+                try out.writeAll("awk version 19990602\n");
+                if (arg[1] == 'V') return 0;
+                debug = true;
+            },
+            'F' => {
+                const value = if (arg.len > 2) arg[2..] else takeArg(&args) orelse "";
+                if (value.len != 0) separator = value;
+                if (separator == null) std.debug.print("awk: field separator FS is empty\n\n", .{});
+            },
+            'v' => {
+                if (arg.len == 2) if (takeArg(&args)) |value| {
+                    _ = try e.option(value);
+                };
+            },
+            'f' => {
+                const path = takeArg(&args) orelse {
+                    std.debug.print("awk: no program filename\n\n", .{});
+                    return 2;
+                };
+                try files.append(a, path);
+            },
+            'm' => {
+                // Record and field buffers grow dynamically. Consume the
+                // historical size argument only when it isn't attached.
+                if (arg.len < 3 or (arg[2] != 'r' and arg[2] != 'f')) {
+                    std.debug.print("awk: unknown option {s}\n\n\n", .{arg});
+                    return 2;
+                }
+                if (arg.len == 3) _ = takeArg(&args);
+            },
+            else => std.debug.print("awk: unknown option {s} ignored\n\n", .{arg}),
         }
     }
-    if (!files) {
-        if (args.len == 0) return error.Usage;
-        try code.writer.writeAll(args[0]);
-        args = args[1..];
+    // The original installs -F after processing all -v assignments.
+    if (separator) |fs| try e.set("FS", Value.string(if (eq(fs, "t")) "\t" else try syntax.argument(a, fs)));
+    var code = Io.Writer.Allocating.init(a);
+    if (files.items.len == 0) {
+        const program = takeArg(&args) orelse {
+            if (debug) return 0;
+            std.debug.print("awk: no program given\n\n", .{});
+            return 2;
+        };
+        try code.writer.writeAll(program);
+    } else {
+        // pgetc switches files at EOF without inserting a newline.
+        var line: usize = 1;
+        for (files.items) |path| {
+            const stdin = eq(path, "-");
+            const file = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+                if (err == error.IsDir) continue;
+                const text = code.written();
+                const tail = text[0 .. text.len - @intFromBool(std.mem.endsWith(u8, text, "\n"))];
+                const first = if (std.mem.findScalarLast(u8, tail, '\n')) |i| i + 1 else 0;
+                const context = text[first..];
+                const mark = std.mem.findLastAny(u8, context, " \t\n") orelse 0;
+                std.debug.print("awk: can't open file {s}\n source {s}:{d}\n context is\n\t{s} >>> {s} <<< \n", .{ path, path, line, context[0..mark], context[mark..] });
+                return 2;
+            };
+            defer if (!stdin) file.close(io);
+            var reader = file.readerStreaming(io, &e.input_buf);
+            const start = code.written().len;
+            _ = reader.interface.streamRemaining(&code.writer) catch |err| switch (err) {
+                error.ReadFailed => 0, // Like getc, a failed read ends this source.
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            line = 1 + std.mem.countScalar(u8, code.written()[start..], '\n');
+        }
     }
     var violation: syntax.Violation = .{};
     const source = code.written();
