@@ -208,7 +208,7 @@ are separate processes and require an installation of their own.
 | `text2post [options] [files ...]` | Format UTF-8 text as PostScript, with Unicode font switching, tabs and page ranges |
 | `tr2post [options] [files ...]` | Convert UTF device troff output into PostScript |
 | `psdownload [options] [files ...]` and `psfonts` | Embed fonts named in PostScript document comments |
-| `grap [-l] [files ...]` | Convert .G1 graphs into pic diagrams |
+| `grap [-l] [files ...]` | Convert .G1 graphs into pic diagrams with named coordinate systems and independent series |
 | `pic [files ...]` and `svgpic [files ...]` | Render .PS diagrams for troff or SVG |
 | `scat [directory]` | Look up planets, query optional .scat catalogs, and display sky charts or write them as Plan 9 images |
 | `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
