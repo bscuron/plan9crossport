@@ -166,3 +166,7 @@ with tempfile.TemporaryDirectory() as home:
     compare("man", "demo")
     compare("eqn", data=b'.EQ\ndelim $$\n.EN\n$font L "$$" )$.\n')
     compare("eqn", data=b".EQ\nfont CW text + font B x\n.EN\n")
+    accents = ["x vec", "f hat", "alpha bar", "x sup {y bar}", "y under",
+               "x utilde", "x highbar", "x lowbar", "x dotdot", "i dot",
+               "x dyad", "x tilde", "x vec = y dyad", "up 25 x back 10 y down 25 z fwd 5 x"]
+    compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in accents).encode())
