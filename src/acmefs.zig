@@ -139,6 +139,7 @@ const Window = struct {
     tag: Buffer = .empty,
     tag_dot: Range = zero,
     tag_height: i32 = 0,
+    tag_expanded: bool = true,
     file_menu: bool = true,
     menu_state: ?u4 = 0,
     edit_serial: u64 = 0,
@@ -736,6 +737,7 @@ const Host = struct {
     error_window: ?u32 = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
+    wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
@@ -1428,7 +1430,7 @@ const Command = struct {
 };
 
 pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
-    var h = Host{ .io = io, .a = a, .user = user };
+    var h = Host{ .io = io, .a = a, .user = user, .wheel_setting = env.get("mousescrollsize") };
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
     defer h.deinit();
@@ -2011,7 +2013,7 @@ const View = struct {
             // Lay out the entire command bar first. Leave one line of text
             // available where possible and never grow a collapsed pane.
             const slot_rect = v.slot(i, w);
-            rect.max.y = @max(rect.min.y + v.font.height, slot_rect.max.y - v.bodyFont(w).height - 1);
+            rect.max.y = if (w.tag_expanded) @max(rect.min.y + v.font.height, slot_rect.max.y - v.bodyFont(w).height - 1) else rect.min.y + v.font.height;
         }
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
         var f = try Frame.init(v.host.a, v.font, rect);
@@ -2949,8 +2951,26 @@ const View = struct {
         }
         return at;
     }
+    fn wheel(v: *View, m: XWindow.Mouse, down: bool) !void {
+        // Wheel input belongs to the text under the pointer. It neither
+        // redirects keyboard input nor creates a window in an empty column.
+        const col = v.hitColumn(m.x);
+        if (m.y < v.bodyTop(col)) return;
+        const w = v.paneWindow(col, m.y) orelse return;
+        const rect = v.bodyArea(col, w);
+        if (m.y < rect.min.y) {
+            w.tag_expanded = down;
+            return;
+        }
+        if (m.x < rect.min.x) return;
+        const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
+        if (lines == 0) return;
+        const amount = draw.mousescrollsize(v.host.wheel_setting, lines);
+        if (down) return v.scroll(w, true, amount);
+        w.origin = backLines(w.doc.body.items, w.origin, amount);
+    }
     fn scroll(v: *View, w: *Window, down: bool, amount: ?usize) !void {
-        const rect = v.bodyArea(@min(v.selected, v.visible() - 1), w);
+        const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
         const height = v.bodyFont(w).height;
         const rows: usize = @intCast(@divTrunc(draw.Dy(rect), height));
         const lines = @min(rows, amount orelse @max(1, rows * 2 / 3));
@@ -3205,6 +3225,7 @@ const View = struct {
         v.buttons = m.buttons;
         v.shift = m.shift;
         if (v.sweep != null) return v.sweepMouse(m);
+        if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
         if (pressed != 0) {
             v.prompt = .none;
             v.tagging = false;
@@ -3277,7 +3298,6 @@ const View = struct {
             }
             return;
         }
-        if (pressed & 24 != 0) return v.scroll(w, pressed & 16 != 0, 3);
         if (m.buttons & 1 != 0 or pressed & 6 != 0) {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
@@ -5165,4 +5185,44 @@ test "Acme Edit e r w resolve local addresses and check file identity before sav
     try tmp.dir.writeFile(t.io, .{ .sub_path = "source", .data = "external change" });
     try v.requestEntry(.edit, "w");
     try t.expectError(error.FileChanged, v.submitEntry(w));
+}
+
+test "Acme wheels use the hovered pane height without moving typing focus" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    const top = font.height + 1;
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 3 * top + 6 * font.height), draw.XRGB32), .top = top };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    for (0..60) |_| try w.doc.body.appendSlice(a, "λ\n");
+    w.dot = .{ .start = 3, .end = 5 };
+    try v.split();
+    const focus = v.focus;
+    try v.paint();
+    const y = 3 * top + 4;
+    for ([_]?Str{ null, "4", "50%", "50%" }, [_]u32{ 16, 16, 16, 8 }, [_]usize{ 1, 5, 8, 5 }) |setting, button, expected| {
+        h.wheel_setting = setting;
+        try v.mouse(.{ .x = 22, .y = y, .buttons = button, .time = 1 });
+        try v.mouse(.{ .x = 22, .y = y, .buttons = 0, .time = 2 });
+        try t.expectEqual(expected * 3, w.origin);
+        try t.expectEqual(focus, v.focus);
+        try t.expectEqualStrings("λ", w.doc.body.items[w.dot.start..w.dot.end]);
+    }
+    try v.mouse(.{ .x = 5, .y = y, .buttons = 16, .time = 3 });
+    try v.mouse(.{ .x = 5, .y = y, .buttons = 0, .time = 4 });
+    try t.expectEqual(15, w.origin);
+    for (0..15) |_| try w.tag.appendSlice(a, " Look");
+    try v.paint();
+    try t.expect(w.tag_height > top);
+    for ([_]u32{ 8, 16 }) |button| {
+        try v.mouse(.{ .x = 22, .y = 2 * top + 3, .buttons = button, .time = 5 });
+        try v.mouse(.{ .x = 22, .y = 2 * top + 3, .buttons = 0, .time = 6 });
+        try v.paint();
+        try t.expectEqual(button == 16, w.tag_height > top);
+        try t.expectEqual(focus, v.focus);
+    }
 }
