@@ -96,11 +96,14 @@ const Grep = struct {
     }
 };
 
-fn less(_: void, a: Str, b: Str) bool {
+fn less(_: void, a: [:0]const u8, b: [:0]const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-fn sources(io: Io, alloc: Allocator, files: *std.ArrayList(Str)) !void {
+const Arguments = std.ArrayList([:0]const u8);
+
+fn sources(io: Io, alloc: Allocator, files: *Arguments) !void {
+    const first = files.items.len;
     var dir = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
@@ -113,11 +116,32 @@ fn sources(io: Io, alloc: Allocator, files: *std.ArrayList(Str)) !void {
             const stem = s[0 .. s.len - ext.len];
             if ((std.mem.eql(u8, ext, ".c") or std.mem.eql(u8, ext, ".h")) and
                 (std.mem.endsWith(u8, stem, ".tab") or std.mem.endsWith(u8, stem, ".ta"))) break;
-            try files.append(alloc, try alloc.dupe(u8, s));
+            try files.append(alloc, try alloc.dupeSentinel(u8, s, 0));
             break;
         }
     }
-    std.mem.sort(Str, files.items, {}, less);
+    std.mem.sort([:0]const u8, files.items[first..], {}, less);
+}
+
+// Keep the wrapper's option pass separate from grep's. For example, -e
+// consumes the following word only after g has inserted its "--".
+fn expand(io: Io, a: Allocator, argv: []const [:0]const u8) !?[]const [:0]const u8 {
+    var args: Arguments = .empty;
+    try args.append(a, "-n");
+    var rest = argv;
+    while (rest.len != 0 and std.mem.startsWith(u8, rest[0], "-")) {
+        const flag = rest[0];
+        rest = rest[1..];
+        if (std.mem.eql(u8, flag, "--")) break;
+        try args.append(a, flag);
+    }
+    if (rest.len == 0) return null;
+    try args.append(a, "--");
+    try args.appendSlice(a, rest);
+    if (rest.len == 1) try sources(io, a, &args);
+    // The empty final input forces filenames and participates in -c/-L.
+    try args.append(a, "/dev/null");
+    return args.items;
 }
 
 fn usage() u8 {
@@ -134,8 +158,10 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
     defer arena.deinit();
     const a = arena.allocator();
     var g = Grep{ .arena = a };
-    g.flags['n'] = shorthand;
-    var args = argv;
+    var args = if (shorthand) try expand(io, a, argv) orelse {
+        std.debug.print("usage: g [flags] pattern [files]\n", .{});
+        return 1;
+    } else argv;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
@@ -174,17 +200,19 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
         };
         args = args[1..];
     }
-    var files: std.ArrayList(Str) = .empty;
-    for (args) |name| try files.append(a, name);
-    if (shorthand and files.items.len == 0) try sources(io, a, &files);
-    g.tag = !g.flags['h'] and (shorthand or files.items.len > 1);
+    g.tag = !g.flags['h'] and args.len > 1;
     var buf: [16384]u8 = undefined;
     var found = false;
-    if (!shorthand and files.items.len == 0) {
+    if (args.len == 0) {
         var input = Io.File.stdin().readerStreaming(io, &buf);
         found = try g.scan(alloc, &input.interface, "stdin", true, out);
     }
-    for (files.items) |name| {
+    for (args) |name| {
+        if (std.mem.eql(u8, name, "/dev/null")) {
+            var empty = Io.Reader.fixed("");
+            _ = try g.scan(alloc, &empty, name, false, out);
+            continue;
+        }
         const file = Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
             openError(name, err);
             continue;

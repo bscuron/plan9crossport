@@ -318,7 +318,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .dd => return @import("dd.zig").run(io, alloc, args, out),
         .du => return @import("du.zig").run(io, alloc, args, out),
         .ls => return @import("ls.zig").run(io, alloc, env.get("timezone"), args, out),
-        .mc, .lc => return @import("columns.zig").run(io, alloc, env.get("timezone"), cmd == .lc, args, out),
+        .mc, .lc => return @import("columns.zig").run(io, alloc, env, cmd == .lc, args, out),
         .crop => return @import("crop.zig").run(io, alloc, args, out),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
         .snarfer => return @import("snarfer.zig").run(io, alloc, env, args, out),

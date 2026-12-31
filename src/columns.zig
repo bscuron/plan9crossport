@@ -63,31 +63,52 @@ const Columns = struct {
     }
 };
 
-pub fn run(io: Io, alloc: Alloc, tz: ?Str, list: bool, argv: Args, out: *Io.Writer) !u8 {
+// As in mc, consult the controlling terminal first even for redirected
+// output. This also keeps the ls | mc wrapper on the same column grid.
+fn terminalWidth(io: Io) usize {
+    const windows = @import("builtin").os.tag == .windows;
+    const tty = Io.Dir.cwd().openFile(io, if (windows) "CONOUT$" else "/dev/tty", .{ .mode = if (windows) .read_write else .write_only }) catch null;
+    defer if (tty) |file| file.close(io);
+    const file = tty orelse Io.File.stdout();
+    if (windows) {
+        var info = std.os.windows.CONSOLE.USER_IO.GET_SCREEN_BUFFER_INFO;
+        const status = info.operate(io, file) catch return 80;
+        return if (status == .SUCCESS and info.Data.dwWindowSize.X > 0) @intCast(info.Data.dwWindowSize.X) else 80;
+    }
+    var size = std.mem.zeroes(std.posix.winsize);
+    const result = io.operate(.{ .device_io_control = .{ .file = file, .code = std.posix.T.IOCGWINSZ, .arg = &size } }) catch return 80;
+    return if (result.device_io_control >= 0) size.col else 80;
+}
+
+pub fn run(io: Io, alloc: Alloc, env: *const std.process.Environ.Map, list: bool, argv: Args, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     var c = Columns{ .a = a, .out = out };
     if (list) {
+        if (env.get("winid") == null) c.width = terminalWidth(io);
         const args = try a.alloc([:0]const u8, argv.len + 1);
         args[0] = "-p";
         @memcpy(args[1..], argv);
         var text = Io.Writer.Allocating.init(a);
-        _ = try @import("ls.zig").run(io, alloc, tz, args, &text.writer);
+        _ = try @import("ls.zig").run(io, alloc, env.get("timezone"), args, &text.writer);
         var r = Io.Reader.fixed(text.written());
         try c.add(&r);
     } else {
         var args = argv;
+        var explicit = false;
         while (args.len != 0 and args[0][0] == '-') : (args = args[1..]) {
             switch (args[0][1]) {
                 0 => c.colon = true,
                 't' => {},
                 else => {
+                    explicit = true;
                     c.width = @import("filesystem.zig").number(args[0][1..], 10);
                     if (c.width < 2) c.width = 80;
                 },
             }
         }
+        if (!explicit and env.get("winid") == null) c.width = terminalWidth(io);
         for (0..@max(1, args.len)) |i| {
             const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch |err| {
                 std.debug.print("mc: can't open {s} ({s})\n", .{ args[i], @import("metadata.zig").errorText(err) });

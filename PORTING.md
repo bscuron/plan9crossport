@@ -48,27 +48,27 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
 | `bin/9c` | 1 | Partial (host flags and diagnostic filtering compared with recording drivers, native legacy host builds pending) |
 | `bin/9fs` | 1 | Partial (existing service check, foreground bridge, preserves stale sockets) |
-| `bin/9l` | 1 | Partial (host flags, runtime library paths and diagnostic filtering, autolib ordering and X11 paths pending) |
+| `bin/9l` | 1 | Partial (host flags, runtime paths, diagnostics, autolib ordering, cycles, X11 and frameworks tested. Native legacy builds and exact failed-link cleanup pending) |
 | `bin/B` | 1 | Partial (sam pipe, local graphical sam socket and plumber) |
 | `bin/E` | 1 | Partial (wait for changes to first file using inode, size and mtime) |
 | `bin/Getdir` | 1 | Partial (literal directory tags, no shell evaluation) |
 | `bin/adict` | 1 | Partial (Acme dictionary windows and mouse requests. Shares dict format limits) |
-| `bin/awd` | 1 | Partial |
+| `bin/awd` | 1 | Partial (directory and sysname labels verified in a private Unix terminal, native Windows testing pending) |
 | `bin/bundle` | 1 | Partial (shell quoting added for special names, newline names rejected) |
 | `bin/disk` | 1 | Installed disk/mkfs and disk/mkext command aliases |
 | `bin/doctype` | 1 | Partial (also accepts standard input) |
 | `bin/fossil` | 1 | Installed all six Fossil commands |
 | `bin/fs` | 1 | Installed fs/ command aliases for all eight tape and disk servers |
-| `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
+| `bin/g` | 1 | Partial (native source discovery and /dev/null count and listing behavior. Filenames remain literal instead of shell word splitting) |
 | `bin/ipso` | 1 | Pending |
 | `bin/kill` | 1 | Partial (prints Unix signal commands for matching processes) |
-| `bin/label` | 1 | Partial |
-| `bin/lc` | 1 | Partial |
+| `bin/label` | 1 | Partial (multiline and Unicode title escapes verified in a private Unix terminal, native Windows testing pending) |
+| `bin/lc` | 1 | Partial (ls -p and mc pipeline with terminal sizing, pixel-based font widths pending) |
 | `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
 | `bin/man` | 1 | Partial (section and index lookup, terminal pages, troff output, HTML, proof and page preview. Full typesetter layout and equation preprocessing pending) |
 | `bin/mount` | 1 | Partial (Linux kernel 9P routing and FUSE fallback, no live mounts tested) |
-| `bin/nobs` | 1 | Partial |
+| `bin/nobs` | 1 | Partial (sed overstrike removal tested on ASCII, Unicode and incomplete lines. Shares sed limits) |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
 | `bin/osxvers` | 1 | Partial (sw_vers on macOS, native test pending) |
 | `bin/ps` | 1 | Partial (host ps or tasklist. Windows fields differ, native testing pending) |
@@ -159,7 +159,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
 | `src/cmd/disk` | 3 | Partial (mkfs archive, listing and local tree updates, mkext always extracts under destination. Owner changes unavailable on Windows, diagnostics differ) |
-| `src/cmd/draw` | 13 | Partial (mc fixed-width text and crop, sub-byte alignment may differ, terminal sizing and other draw commands pending) |
+| `src/cmd/draw` | 13 | Partial (mc fixed-width text, terminal sizing and crop, sub-byte alignment may differ, font sizing and other draw commands pending) |
 | `src/cmd/du.c` | 1 | Directory traversal uses device and inode on Linux and BSD hosts and volume serial and file index on Windows. Falls back to inode when the volume lookup fails |
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, line limits, some error cases and interactive shell behavior differ) |

@@ -150,9 +150,17 @@ const Config = struct {
     cc: Str,
     flags: Str,
     root: Str,
-    fn load(a: Alloc, io: Io, env: *const Env) !Config {
+    fn load(a: Alloc, io: Io, env: *const Env, linker: bool) !Config {
         const base = env.get("PLAN9") orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
-        var config = Config{ .system = env.get("SYSNAME") orelse hostName(), .version = env.get("SYSVERSION") orelse "", .x11 = env.get("X11") orelse "", .nowsys = std.mem.eql(u8, env.get("WSYSTYPE") orelse "", "nowsys"), .root = base, .cc = env.get("CC9") orelse "", .flags = env.get("CC9FLAGS") orelse "" };
+        var config = Config{
+            .system = env.get("SYSNAME") orelse hostName(),
+            .version = env.get("SYSVERSION") orelse "",
+            .x11 = env.get("X11") orelse "",
+            .nowsys = std.mem.eql(u8, env.get("WSYSTYPE") orelse "", "nowsys"),
+            .root = base,
+            .cc = env.get("CC9") orelse "",
+            .flags = env.get("CC9FLAGS") orelse "",
+        };
         const path = try std.fs.path.join(a, &.{ base, "config" });
         const data = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 * 1024)) catch "";
         var lines = std.mem.splitScalar(u8, data, '\n');
@@ -175,7 +183,8 @@ const Config = struct {
             .linux => "gcc",
             .windows => "zig cc",
             .unknown => "cc",
-            else => "clang",
+            .bsd => if (linker) "gcc" else "cc",
+            .darwin => if (linker) "gcc" else "clang",
         };
         return config;
     }
@@ -232,59 +241,172 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, cmd: @import("command.zig").Comm
         for (args) |arg| try argv.append(a, arg);
         return execute(io, env, argv.items);
     }
-    const cfg = try Config.load(a, io, env);
+    const cfg = try Config.load(a, io, env, cmd == .@"9l");
     if (cmd == .@"9l") return link(a, io, env, cfg, args);
     return compile(a, io, env, cfg, args);
 }
 
-// Read only named autolib markers from object symbol tables. Libraries
-// precede their dependencies on a static linker's command line.
+// Read only named markers from object symbol tables. No marker is ever
+// interpreted as shell code.
 const Link = struct {
+    const Library = struct {
+        deps: List = .empty,
+        ready: bool = false,
+    };
     a: Alloc,
     io: Io,
+    host: Host,
+    verbose: bool,
     paths: List = .empty,
-    order: List = .empty,
+    objects: List = .empty,
     frameworks: List = .empty,
-    visited: std.StringHashMapUnmanaged(void) = .empty,
-    fn dep(l: *Link, name: Str) anyerror!void {
-        if (l.visited.contains(name)) return;
-        try l.visited.put(l.a, name, {});
-        for (l.paths.items) |path| {
-            const lib = try std.fmt.allocPrint(l.a, "{s}/lib{s}.a", .{ path, name });
-            Io.Dir.cwd().access(l.io, lib, .{}) catch continue;
-            try l.scan(lib, false);
-        }
-        if (std.mem.eql(u8, name, "memdraw") or std.mem.eql(u8, name, "memlayer") or std.mem.eql(u8, name, "frame")) try l.dep("draw");
-        try l.order.append(l.a, name);
+    libs: std.StringArrayHashMapUnmanaged(Library) = .empty,
+
+    fn print(l: *Link, comptime fmt: Str, args: anytype) !void {
+        try Io.File.stdout().writeStreamingAll(l.io, try std.fmt.allocPrint(l.a, fmt, args));
     }
-    fn scan(l: *Link, file: Str, direct: bool) anyerror!void {
-        const result = std.process.run(l.a, l.io, .{ .argv = &.{ "nm", file } }) catch |err| {
+    fn report(l: *Link, key: Str, names: []const Str) !void {
+        if (!l.verbose) return;
+        try l.print("{s} {s}{s}\n", .{ key, if (names.len > 0) @as(Str, " ") else "", try std.mem.join(l.a, " ", names) });
+    }
+    fn sortNames(list: *List) void {
+        std.mem.sort(Str, list.items, {}, struct {
+            fn before(_: void, left: Str, right: Str) bool {
+                return std.mem.lessThan(u8, left, right);
+            }
+        }.before);
+        var n: usize = 0;
+        for (list.items) |item| {
+            if (n > 0 and eq(item, list.items[n - 1])) continue;
+            list.items[n] = item;
+            n += 1;
+        }
+        list.shrinkRetainingCapacity(n);
+    }
+    fn scan(l: *Link, file: Str, direct: bool, names: *List) !void {
+        const args: []const Str = switch (if (direct) l.host else Host.unknown) {
+            .aix => &.{ "nm", "-A", "-B", file },
+            .osf => &.{ "nm", "-B", file },
+            else => &.{ "nm", file },
+        };
+        const result = std.process.run(l.a, l.io, .{ .argv = args }) catch |err| {
             if (err == error.FileNotFound and os == .windows) return;
             return err;
         };
         var lines = std.mem.splitScalar(u8, result.stdout, '\n');
         while (lines.next()) |line| {
-            const lib = std.mem.cutScalarLast(u8, line, ' ') orelse continue;
-            const symbol = std.mem.trimStart(u8, lib[1], "_");
-            const framework = std.mem.startsWith(u8, symbol, "p9l_autoframework_");
-            const prefix: Str = if (framework) "p9l_autoframework_" else "p9l_autolib_";
-            if (!std.mem.startsWith(u8, symbol, prefix)) continue;
-            const name = std.mem.sliceTo(symbol[prefix.len..], ':');
+            const parts = std.mem.cutLast(u8, line, "__p9l_auto") orelse continue;
+            const marker = parts[1];
+            const framework = std.mem.startsWith(u8, marker, "framework_");
+            const prefix: Str = if (framework) "framework_" else "lib_";
+            if (!std.mem.startsWith(u8, marker, prefix)) continue;
+            const name = std.mem.sliceTo(marker[prefix.len..], ':');
             if (name.len == 0) continue;
             for (name) |c| {
                 if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-') break;
-            } else {
-                if (framework) {
-                    for (l.frameworks.items) |prev| {
-                        if (std.mem.eql(u8, prev, name)) break;
-                    } else try l.frameworks.append(l.a, name);
-                } else if (direct or (!std.mem.eql(u8, name, "thread") and !std.mem.eql(u8, name, "draw"))) try l.dep(name);
-            }
+            } else if (framework) {
+                if (direct) try l.frameworks.append(l.a, name);
+            } else if (direct or (!eq(name, "thread") and !eq(name, "draw"))) try names.append(l.a, name);
         }
     }
+    fn discover(l: *Link) !void {
+        try l.report("ofiles", l.objects.items);
+        if (l.verbose) try l.print("lpaths {s}\n", .{try std.mem.join(l.a, " ", l.paths.items)});
+        var roots: List = .empty;
+        for (l.objects.items) |file| try l.scan(file, true, &roots);
+        sortNames(&roots);
+        sortNames(&l.frameworks);
+        try l.report("autolibs1", roots.items);
+        for (roots.items) |root| try l.libs.put(l.a, root, .{});
+
+        // The insertion order doubles as 9l's breadth-first work queue.
+        var index: usize = 0;
+        while (index < l.libs.count()) : (index += 1) {
+            const name = l.libs.keys()[index];
+            var deps: List = .empty;
+            for (l.paths.items) |path| {
+                const lib = try std.fmt.allocPrint(l.a, "{s}/lib{s}.a", .{ path, name });
+                Io.Dir.cwd().access(l.io, lib, .{}) catch continue;
+                var local: List = .empty;
+                try l.scan(lib, false, &local);
+                sortNames(&local);
+                for (local.items) |dep| if (!eq(dep, name)) {
+                    try deps.append(l.a, dep);
+                };
+            }
+            if (eq(name, "memdraw") or eq(name, "memlayer") or eq(name, "frame")) try deps.append(l.a, "draw");
+            if (l.verbose) try l.print("can{s}: true", .{name});
+            for (deps.items) |dep| {
+                if (!l.libs.contains(dep)) try l.libs.put(l.a, dep, .{});
+                if (l.verbose) try l.print(" && have{s}", .{dep});
+            }
+            if (l.verbose) try l.print("\n", .{});
+            // The script overrides canmemlayer after discovery.
+            if (eq(name, "memlayer")) {
+                deps.clearRetainingCapacity();
+                try deps.append(l.a, "draw");
+            }
+            l.libs.values()[index].deps = deps;
+        }
+        try l.report("autolibs", l.libs.keys());
+    }
+    fn order(l: *Link, cmd: *List) !void {
+        const first = cmd.items.len;
+        while (cmd.items.len - first < l.libs.count()) {
+            const before = cmd.items.len;
+            for (l.libs.keys(), l.libs.values()) |name, *lib| {
+                if (lib.ready) continue;
+                for (lib.deps.items) |dep| {
+                    if (!l.libs.get(dep).?.ready) break;
+                } else {
+                    try cmd.append(l.a, try std.fmt.allocPrint(l.a, "-l{s}", .{name}));
+                    lib.ready = true;
+                }
+            }
+            if (cmd.items.len == before) {
+                var unresolved: List = .empty;
+                for (l.libs.keys(), l.libs.values()) |name, lib| if (!lib.ready) {
+                    try unresolved.append(l.a, name);
+                };
+                const last = unresolved.items[unresolved.items.len - 1];
+                try l.print("dependency cycle:  {s}; breaking with {s}\n", .{ try std.mem.join(l.a, " ", unresolved.items), last });
+                l.libs.getPtr(last).?.deps.clearRetainingCapacity();
+            }
+        }
+        const flags = cmd.items[first..];
+        std.mem.reverse(Str, flags);
+        if (l.verbose) try l.print("liborder {s}{s}\n", .{ try std.mem.join(l.a, " ", flags), if (flags.len > 0) @as(Str, " ") else "" });
+    }
+    fn extras(l: *Link, cfg: Config, cmd: *List) !void {
+        try cmd.append(l.a, "-l9");
+        if (l.libs.contains("thread")) try words(l.a, cmd, "-lthread -l9");
+        if (l.libs.contains("sec")) try words(l.a, cmd, "-lsec -l9");
+        if (l.libs.contains("ndb")) for ([_]Str{ "/usr/lib/libresolv.a", "/usr/lib/libresolv.dylib" }) |file| {
+            const stat = Io.Dir.cwd().statFile(l.io, file, .{}) catch continue;
+            if (stat.kind == .file) {
+                try cmd.append(l.a, "-lresolv");
+                break;
+            }
+        };
+        if (l.libs.contains("X11") and !cfg.nowsys) {
+            const machine = std.process.run(l.a, l.io, .{ .argv = &.{ "uname", "-m" } }) catch null;
+            for ([_]Str{ "lib64", "lib" }, 0..) |sub, i| {
+                if (i == 0 and (machine == null or !eq(std.mem.trimEnd(u8, machine.?.stdout, "\r\n"), "x86_64"))) continue;
+                const path = try std.fs.path.join(l.a, &.{ cfg.x11, sub });
+                const stat = Io.Dir.cwd().statFile(l.io, path, .{}) catch continue;
+                if (stat.kind == .directory) try cmd.append(l.a, try std.mem.concat(l.a, u8, &.{ "-L", path }));
+            }
+            try cmd.append(l.a, "-lX11");
+        }
+        try l.report("autoframeworks", l.frameworks.items);
+        std.mem.reverse(Str, l.frameworks.items);
+    }
 };
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
 fn link(a: Alloc, io: Io, env: *const Env, cfg: Config, argv: Args) !u8 {
-    if (argv.len == 0) return 1;
+    if (argv.len == 0 or argv[0].len == 0) return 1;
     const auto = !std.mem.eql(u8, argv[0], "-l");
     const verbose = std.mem.eql(u8, argv[0], "-v");
     const args = if (!auto or verbose) argv[1..] else argv;
@@ -304,7 +426,7 @@ fn link(a: Alloc, io: Io, env: *const Env, cfg: Config, argv: Args) !u8 {
         if (std.mem.eql(u8, cfg.version, "5.8")) try cmd.append(a, "-i");
         if (std.mem.eql(u8, cfg.version, "5.6") or std.mem.eql(u8, cfg.version, "5.7")) std.debug.print("do not know how to link right thread library on {s}\n", .{cfg.system});
     }
-    var l = Link{ .a = a, .io = io };
+    var l = Link{ .a = a, .io = io, .verbose = verbose, .host = cfg.host };
     const lib = try std.fs.path.join(a, &.{ cfg.root, "lib" });
     try l.paths.append(a, lib);
     try cmd.append(a, try std.fmt.allocPrint(a, "-L{s}", .{lib}));
@@ -314,16 +436,11 @@ fn link(a: Alloc, io: Io, env: *const Env, cfg: Config, argv: Args) !u8 {
     }
     if (auto) {
         for (args) |arg| {
-            if (std.mem.endsWith(u8, arg, ".o") or std.mem.endsWith(u8, arg, ".a")) try l.scan(arg, true);
+            if (std.mem.endsWith(u8, arg, ".o") or std.mem.endsWith(u8, arg, ".a")) try l.objects.append(a, arg);
         }
-        var i = l.order.items.len;
-        while (i > 0) {
-            i -= 1;
-            try cmd.append(a, try std.fmt.allocPrint(a, "-l{s}", .{l.order.items[i]}));
-        }
-        try cmd.append(a, "-l9");
-        if (l.visited.contains("thread")) try words(a, &cmd, "-lthread -l9");
-        if (l.visited.contains("sec")) try words(a, &cmd, "-lsec -l9");
+        try l.discover();
+        try l.order(&cmd);
+        try l.extras(cfg, &cmd);
     }
     try words(a, &cmd, switch (cfg.host) {
         .linux => "-lm -lutil -lresolv -lpthread",
