@@ -3,6 +3,7 @@ const Io = std.Io;
 const proto = @import("proto.zig");
 const date = @import("calendar.zig").isoDate;
 const Entry = proto.Entry;
+const Archive = @import("isodump.zig").Archive;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -37,6 +38,7 @@ const Node = struct {
     rr: Str = "",
     alternate: Str = "",
     continuation: u32 = 0,
+    retained: bool = false,
 
     fn less(_: void, a: Node, b: Node) bool {
         return std.mem.lessThan(u8, a.name, b.name);
@@ -135,6 +137,7 @@ const Options = struct {
     conform: bool = false,
     colon: bool = false,
     boot: ?Str = null,
+    archive: ?*Archive = null,
 };
 fn legal(name: Str, joliet: bool) bool {
     if (std.mem.eql(u8, name, "_conform.map")) return false;
@@ -225,7 +228,7 @@ const Tree = struct {
         tree.* = .{ .root = .{ .source = top, .name = "\x00", .parent = &tree.root }, .joliet = joliet, .plan9 = plan9, .rock = rock };
         if (!joliet) {
             tree.system = try std.mem.concat(alloc, u8, &.{ if (plan9) "PLAN 9 " else if (rock) "RRIP " else "", if (options.boot != null) "BOOT " else "", if (options.conform) "ISO9660" else "UTF8" });
-            tree.mapping = names.records.items;
+            if (options.archive == null) tree.mapping = names.records.items;
         }
         try tree.dirs.append(alloc, &tree.root);
         var i: usize = 0;
@@ -233,10 +236,28 @@ const Tree = struct {
             if (i >= 65535) return error.TooManyDirectories;
             const d = tree.dirs.items[i];
             d.id = @intCast(i + 1);
-            d.children = try alloc.alloc(Node, d.source.children.items.len);
             tree.table_len += @intCast(8 + d.name.len + d.name.len % 2);
+            if (options.archive) |ar| {
+                if (ar.prev.get(d.source)) |roots| {
+                    const x = roots[@intFromBool(joliet)];
+                    d.lba = x.lba;
+                    d.len = x.len;
+                    d.retained = true;
+                }
+                if (d.retained) {
+                    const children = try ar.children(.{ .lba = d.lba, .len = d.len }, joliet);
+                    d.children = try alloc.alloc(Node, children.len);
+                    for (d.children, children) |*child, item| {
+                        child.* = .{ .source = top, .parent = d, .name = item.name, .lba = item.extent.lba, .len = item.extent.len, .retained = true };
+                        try tree.dirs.append(alloc, child);
+                    }
+                    continue;
+                }
+            }
+            d.children = try alloc.alloc(Node, d.source.children.items.len);
             for (d.children, d.source.children.items, 0..) |*node, entry, index| {
-                const bad = (joliet or options.conform) and !legal(entry.name, joliet);
+                const is_map = options.archive != null and options.archive.?.mapping == entry;
+                const bad = !is_map and (joliet or options.conform) and !legal(entry.name, joliet);
                 const mapped = if (bad) names.map.get(entry.name).? else if (options.conform and !joliet) try std.ascii.allocUpperString(alloc, entry.name) else entry.name;
                 const name = if (rock and mapped.len > 192) try std.fmt.allocPrint(alloc, "RR{d:0>6}", .{index}) else try convert(alloc, mapped, joliet);
                 if (name.len == 0 or name.len > 221) return error.NameTooLong;
@@ -250,6 +271,7 @@ const Tree = struct {
     fn prepareRock(tree: *Tree, alloc: Allocator) !void {
         var buf: Sector = undefined;
         for (tree.dirs.items) |dir| for (dir.children) |*node| {
+            if (dir.retained) continue;
             node.rr = try alloc.dupe(u8, try rockData(&buf, node, null));
             if (34 + node.name.len - (node.name.len % 2) + node.rr.len > 254) {
                 node.continuation = 1;
@@ -325,9 +347,16 @@ const Tree = struct {
         return dirs[if (tree.overflow) i else dirs.len - 1 - i];
     }
 
-    fn layout(tree: *Tree, pos: *u32) !void {
+    const Group = enum { all, snapshot, catalog };
+    fn include(tree: *Tree, d: *Node, group: Group) bool {
+        if (d.retained) return false;
+        const catalog = d == &tree.root or d.parent == &tree.root;
+        return group == .all or (group == .catalog) == catalog;
+    }
+    fn layout(tree: *Tree, pos: *u32, group: Group) !void {
         for (0..tree.dirs.items.len) |i| {
             const d = tree.ordered(i);
+            if (!tree.include(d, group)) continue;
             d.lba = pos.*;
             d.len = try tree.directory(d, null);
             pos.* += sectors(d.len);
@@ -336,20 +365,23 @@ const Tree = struct {
                 pos.* += 1;
             };
         }
+        if (group == .snapshot) return;
         pos.* += sectors(tree.mapping.len);
         tree.table_lba = pos.*;
         pos.* += 2 * sectors(tree.table_len);
     }
 
-    fn write(tree: *Tree, out: *Io.Writer) !void {
+    fn write(tree: *Tree, out: *Io.Writer, group: Group) !void {
         for (0..tree.dirs.items.len) |i| {
             const d = tree.ordered(i);
+            if (!tree.include(d, group)) continue;
             _ = try tree.directory(d, out);
             for (d.children) |n| if (n.continuation != 0) {
                 try out.writeAll(n.rr);
                 try out.splatByteAll(0, 2048 - n.rr.len);
             };
         }
+        if (group == .snapshot) return;
         try out.writeAll(tree.mapping);
         try out.splatByteAll(0, (2048 - tree.mapping.len % 2048) % 2048);
         inline for (.{ .little, .big }) |endian| {
@@ -412,7 +444,16 @@ fn build(io: Io, alloc: Allocator, top: *Entry, path: Str, volume: Str, options:
     const joliet = options.joliet;
     const rock = options.rock;
     var names = Names{ .a = alloc };
+    if (options.archive) |ar| try ar.read(&names, joliet);
     try names.assign(top, options);
+    if (options.archive) |ar| {
+        if (names.records.items.len != 0) {
+            const map = try alloc.create(Entry);
+            map.* = .{ .source = "", .name = "_conform.map", .uid = "sys", .gid = "sys", .size = names.records.items.len, .mtime = ar.now, .mode = 0o444 };
+            ar.mapping = map;
+            try top.children.append(alloc, map);
+        }
+    }
     var trees: [2]Tree = undefined;
     const views = trees[0..@as(usize, if (joliet) 2 else 1)];
     var next: u32 = if (joliet) 19 else 18;
@@ -424,21 +465,52 @@ fn build(io: Io, alloc: Allocator, top: *Entry, path: Str, volume: Str, options:
         if (tree.rock) try tree.prepareRock(alloc);
     }
     // Streaming readers need continuation areas before the file payload.
-    const early = views[0].overflow;
-    if (early) for (views) |*tree| try tree.layout(&next);
+    const early = views[0].overflow and options.archive == null;
+    if (early) for (views) |*tree| try tree.layout(&next, .all);
+    if (options.archive) |ar| next = ar.marker + 1;
     for (views, 0..) |*tree, i| {
         for (tree.dirs.items) |dir| for (dir.children) |*node| {
             if (node.source.directory()) continue;
             if (rock and node.source.link != null) node.len = 0;
+            if (options.archive) |ar| if (ar.mapping == node.source) continue;
             if (i == 0) {
+                if (options.archive) |ar| if (try ar.reuse(io, node.source.source, node.len, next)) |old| {
+                    node.lba = old;
+                    node.retained = true;
+                    try locations.put(alloc, node.source, old);
+                    continue;
+                };
                 node.lba = next;
                 try locations.put(alloc, node.source, next);
                 next = try std.math.add(u32, next, sectors(node.len));
             } else node.lba = locations.get(node.source).?;
         };
     }
-    if (!early) for (views) |*tree| try tree.layout(&next);
-    var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{});
+    if (options.archive) |ar| {
+        for (views, 0..) |*tree, i| {
+            try tree.layout(&next, .snapshot);
+            for (tree.dirs.items) |dir| if (dir.source == ar.day) {
+                ar.roots[i] = .{ .lba = dir.lba, .len = dir.len };
+                break;
+            };
+        }
+        ar.map_lba = next;
+        next += sectors(names.records.items.len - ar.previous);
+        ar.next = next;
+        next += 1;
+        const map_lba = if (ar.previous == 0) ar.map_lba else next;
+        if (ar.previous != 0) next += sectors(names.records.items.len);
+        for (views) |*tree| {
+            for (tree.root.children) |*node| if (ar.mapping == node.source) {
+                node.lba = map_lba;
+            };
+            try tree.layout(&next, .catalog);
+        }
+        if (ar.limit > 0 and @as(u64, next) * 2048 > ar.limit) return error.ImageTooLarge;
+    } else if (!early) for (views) |*tree| try tree.layout(&next, .all);
+    const old = if (options.archive) |ar| ar.old else null;
+    const permissions = if (old) |d| (try d.source.file.stat(io)).permissions else Io.File.Permissions.default_file;
+    var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = old != null, .permissions = permissions });
     defer dest.deinit(io);
     var buf: [8192]u8 = undefined;
     var writer = dest.file.writerStreaming(io, &buf);
@@ -455,25 +527,37 @@ fn build(io: Io, alloc: Allocator, top: *Entry, path: Str, volume: Str, options:
     try out.writeAll("\xffCD001\x01");
     try out.splatByteAll(0, 2048 - 7);
     if (options.boot) |path_in_image| try bootCatalog(out, &views[0].root, path_in_image);
-    if (early) for (views) |*tree| try tree.write(out);
+    if (options.archive) |ar| try ar.header(out, joliet, names.records.items.len);
+    if (early) for (views) |*tree| try tree.write(out, .all);
     for (views[0].dirs.items) |dir| for (dir.children) |*node| {
         if (node.source.directory()) continue;
         if (rock and node.source.link != null) continue;
+        if (options.archive) |ar| if (ar.mapping == node.source or node.retained) continue;
         const f = try Io.Dir.cwd().openFile(io, node.source.source, .{});
         defer f.close(io);
         var reader = f.readerStreaming(io, &.{});
         try reader.interface.streamExact64(out, node.len);
         try out.splatByteAll(0, (2048 - node.len % 2048) % 2048);
     };
-    if (!early) for (views) |*tree| try tree.write(out);
+    if (options.archive) |ar| {
+        for (views) |*tree| try tree.write(out, .snapshot);
+        try ar.trailer(out, names.records.items);
+        for (views) |*tree| try tree.write(out, .catalog);
+    } else if (!early) for (views) |*tree| try tree.write(out, .all);
     try out.flush();
-    try dest.link(io);
+    if (options.archive != null) {
+        if ((try dest.file.stat(io)).size != @as(u64, next) * 2048) return error.BadImageSize;
+        try dest.file.sync(io);
+    }
+    if (old != null) try dest.replace(io) else try dest.link(io);
 }
 
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, mk: bool, argv: Args) !u8 {
     var args = argv;
     var create = mk;
     var options: Options = .{};
+    var now: u32 = 0;
+    var limit: u64 = 0;
     var root: Str = "./";
     var prototype: ?Str = null;
     var label: Str = "9CD";
@@ -489,7 +573,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, mk: bo
             'D', 'a' => {},
             'c' => options.conform = true,
             ':' => options.colon = true,
-            'p', 's', 'v', 'b' => {
+            'p', 's', 'v', 'b', 'n', 'm' => {
                 var value: Str = arg[i..];
                 if (value.len == 0) {
                     if (args.len == 0) return error.Usage;
@@ -498,6 +582,8 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, mk: bo
                 }
                 switch (flag) {
                     'p' => prototype = value,
+                    'n' => now = try std.fmt.parseInt(u32, value, 10),
+                    'm' => limit = try std.fmt.parseInt(u64, value, 0),
                     'b' => options.boot = value,
                     's' => root = value,
                     else => label = value,
@@ -507,10 +593,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, mk: bo
             else => return error.Usage,
         };
     }
-    if (!create) {
-        std.debug.print("dump9660: incremental dumps pending, use -M for a new image\n", .{});
-        return 1;
-    }
+    if ((create and (limit != 0 or now != 0)) or (!create and options.boot != null)) return error.Usage;
     if (args.len != 1) return error.Usage;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -518,7 +601,15 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, mk: bo
     const spec = if (prototype) |path| try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) else "+\n";
     const top = try proto.rdproto(io, a, env, root, spec);
     if (options.plan9) options.rock = false;
-    try build(io, a, top, args[0], label, options);
+    if (create) {
+        try build(io, a, top, args[0], label, options);
+    } else {
+        if (now == 0) now = @intCast(Io.Timestamp.now(io, .real).toSeconds());
+        var ar = try Archive.init(io, a, args[0], top, &options, now, env.get("timezone"), limit);
+        defer ar.deinit();
+        options.archive = &ar;
+        try build(io, a, ar.root, args[0], label, options);
+    }
     return 0;
 }
 

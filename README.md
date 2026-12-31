@@ -173,7 +173,7 @@ are separate processes and require an installation of their own.
 | `mkfs [-prvUx] [-s source] [-z blocksize] (-a or -d dest) proto ...` | Write a Plan 9 archive or update a destination tree |
 | `mkext [-huvT] [-d dest] [file ...]` | List or unpack a Plan 9 archive under the destination, defaulting to the current directory |
 | `mk9660 [-:9cjr] [-b bootfile] [-p proto] [-s src] [-v volume] image` | Write ISO 9660 with optional El Torito, Plan 9, Joliet or Rock Ridge extensions |
-| `dump9660 -M [mk9660 options] image` | Write a single ISO 9660 image |
+| `dump9660 [-:9cjr] [-m bytes] [-n seconds] [-p proto] [-s src] [-v volume] image` | Add a dated snapshot to a Plan 9 ISO dump or use `-M` for one image |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
@@ -985,6 +985,13 @@ On a Windows desktop, run `zig test src/win32_smoke.zig -luser32 -lgdi32`
 to check color order, scanline orientation, Unicode input, mouse events and
 window closure. The test opens its own window. Cross-compilation checks the
 API bindings and linking only.
+
+Run `sh tests/dump9660.sh` to test incremental ISO images. Each backup
+adds a local-time `YYYY/MMDD` directory, with a numeric suffix on repeated
+dates. Use `-n` to supply Unix time and `-m` to limit the final image size
+in bytes. The command keeps existing directory records and reuses file
+data across snapshots, including renamed files. Updates stage an entire
+replacement file alongside the original, so allow space for both images.
 
 Run `sh tests/fossil.sh` to check configuration and formatting on a temporary image.
 Run `sh tests/venti.sh` on Unix to exercise local arena creation, serving,
