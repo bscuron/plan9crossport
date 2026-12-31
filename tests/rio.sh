@@ -61,10 +61,21 @@ cat >"$tmp/probe.c" <<'C'
 #include <X11/extensions/XTest.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdlib.h>
 static void drag(Display *d,int b,int x,int y,int x1,int y1){
     XTestFakeMotionEvent(d,0,x,y,0);
     XTestFakeButtonEvent(d,b,True,10);
     XTestFakeMotionEvent(d,0,x1,y1,50);
+    XSync(d,False);
+    usleep(100000);
+    if(b==3){
+        // The left edge of alpha moves from x=146 to x=151.
+        XImage *im=XGetImage(d,DefaultRootWindow(d),150,144,6,1,AllPlanes,ZPixmap);
+        if(!im) exit(12);
+        for(int i=0;i<6;i++)
+            if((XGetPixel(im,i,0)==0xdd0000)!=(i>=1 && i<=4)) exit(13);
+        XDestroyImage(im);
+    }
     XTestFakeButtonEvent(d,b,False,50);
     XSync(d,False);
     usleep(100000);
