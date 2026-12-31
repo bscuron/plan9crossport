@@ -30,3 +30,9 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   Escape twice. In both editors the body returned to `abcd`. Type `abc`,
   press Escape, then Ctrl-H. The resulting prefix was `abc`, confirming
   that Backspace also erased the preceding `d`.
+- **KEY-02, KEY-07, KEY-08, KEY-10** Start with several hundred lines and
+  select a newly typed `abc` with Escape. In the reference editor End,
+  Home, Down and Up all left `rdsel` equal to `abc`. From the first line
+  `abcword abc`, Ctrl-E Ctrl-W left `abcword `. Ctrl-A followed by `yes`
+  prepended `yes`. Moving the insertion point to the start of the next
+  line and typing Ctrl-U removed the preceding newline.

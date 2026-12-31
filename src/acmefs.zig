@@ -140,6 +140,7 @@ const Document = struct {
             view.addr = zero;
             view.dot = zero;
             view.origin = 0;
+            view.last_input = 0;
             view.search_limit = null;
             view.join_next = false;
         }
@@ -173,6 +174,7 @@ const Window = struct {
     addr_open: usize = 0,
     data_open: usize = 0,
     dot: Range = zero,
+    last_input: usize = 0,
     isdir: bool = false,
     column: usize = 0,
     weight: i32 = 1000,
@@ -727,6 +729,7 @@ const Window = struct {
             if (limit.end >= where.start) limit.end = where.start + text.len + (limit.end -| where.end);
         }
         if (w.origin > where.start) w.origin = where.start;
+        if (w.last_input > where.start) w.last_input = where.start + text.len + (w.last_input -| where.end);
     }
     fn reply(w: *Window, h: *Host, bytes: Str) !void {
         // The service thread only parses replies. Run commands and update
@@ -3419,6 +3422,7 @@ const View = struct {
                     dot.* = t.span;
                     if (!v.tagging) {
                         v.selection_owner = w.id;
+                        w.last_input = w.dot.start;
                         try v.reveal(w);
                     }
                     return;
@@ -3426,7 +3430,13 @@ const View = struct {
                 start = t.span.start;
             }
         }
-        if (v.tagging) try v.editEntry(w, k) else try v.bodyKey(w, k, start < dot.start);
+        const generation = w.doc.generation;
+        if (v.tagging) {
+            try v.editEntry(w, k);
+        } else {
+            try v.bodyKey(w, k, start < dot.start);
+            if (w.doc.generation != generation) w.last_input = w.dot.end;
+        }
         switch (k) {
             8, 9, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
@@ -3500,13 +3510,28 @@ const View = struct {
                 const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
                 return v.scroll(w, k == 0x80, lines / 3);
             },
-            0xf011, 0xf012, 0xf00d, 0xf018, 1, 5 => {
+            0xf00d, 0xf018 => {
+                // Home and End scroll via the last typing position without
+                // displacing a selection that may be outside the frame.
+                const at = @min(w.last_input, text.len);
+                const home = k == 0xf00d;
+                var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
+                defer frame.deinit();
+                if (if (home) at < w.origin else at > advance(text, w.origin, frame.count())) {
+                    w.origin = backLines(text, at, 1);
+                    return;
+                }
+                const pos = if (home) 0 else text.len;
+                defer w.dot = where;
+                w.dot = .{ .start = pos, .end = pos };
+                return v.reveal(w);
+            },
+            0xf011, 0xf012, 1, 5 => {
                 const pos = switch (k) {
                     1, 5 => lineEdge(text, where.start, k == 5),
                     0xf011 => cursorLeft(text, where.start),
                     0xf012 => cursorRight(text, where.end),
-                    0xf00d => @as(usize, 0),
-                    else => text.len,
+                    else => unreachable,
                 };
                 w.dot = .{ .start = pos, .end = pos };
             },
@@ -4555,7 +4580,7 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     try t.expectEqual(1, v.stack(1).len);
 }
 
-test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor in a narrow pane" {
+test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in a narrow pane" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -4582,12 +4607,17 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     try t.expectEqual(6, w.origin);
     for (0..50000) |_| try w.doc.body.appendSlice(a, "λ");
     try v.key(0xf018);
-    try t.expectEqual(w.doc.body.items.len, w.dot.start);
-    try t.expect(w.origin < w.dot.start and w.origin % 2 == 0);
+    try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
+    try t.expect(w.origin > 3000 and w.origin % 2 == 0);
     var frame = try v.bodyFrame(w, v.bodyArea(0, w));
     defer frame.deinit();
-    try t.expect(draw.ptinrect(frame.pointOfChar(frame.p0), frame.r));
-    try t.expectEqual(w.doc.body.items.len, advance(w.doc.body.items, w.origin, frame.p0));
+    try t.expectEqual(w.doc.body.items.len, advance(w.doc.body.items, w.origin, frame.count()));
+    w.last_input = 1200;
+    try v.key(0xf00d);
+    try t.expectEqual(1197, w.origin);
+    try v.key(0xf00d);
+    try t.expectEqual(0, w.origin);
+    try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
 }
 
 test "Acme Look wraps and Edit applies sam substitutions as one undoable change" {
@@ -6456,7 +6486,7 @@ test "Acme keyboard follows the pointer across text objects unless -b is set" {
     try t.expectEqualStrings("bc", second.doc.body.items);
     try v.mouse(.{ .buttons = 0, .x = 200, .y = 5, .time = 5 });
     try v.typeKey('r');
-    try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "r"));
+    try t.expectEqualStrings(View.row_text ++ "r", h.headers[0].contents(0));
 }
 
 test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
