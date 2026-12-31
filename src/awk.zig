@@ -69,10 +69,15 @@ const Value = struct {
 
 const Table = std.StringHashMapUnmanaged(Value);
 const Variables = struct {
+    // Array parameters name the caller's storage. Storing the owner and key
+    // keeps references valid when a nested call grows the caller's table.
+    const Alias = struct { owner: *Variables, name: Str };
     variables: Table = .empty,
+    aliases: std.StringHashMapUnmanaged(Alias) = .empty,
     arrays: std.StringHashMapUnmanaged(Table) = .empty,
 
     fn deinit(v: *Variables, a: Allocator) void {
+        v.aliases.deinit(a);
         clear(a, &v.variables);
         var it = v.arrays.iterator();
         while (it.next()) |entry| {
@@ -107,6 +112,7 @@ const Variables = struct {
     }
 
     fn array(v: *Variables, a: Allocator, name: Str) !*Table {
+        if (v.aliases.get(name)) |alias| return alias.owner.array(a, alias.name);
         if (v.arrays.getPtr(name)) |arr| return arr;
         const key = try a.dupe(u8, name);
         errdefer a.free(key);
@@ -329,6 +335,11 @@ const Engine = struct {
             for (f.parameters, 0..) |param, i| {
                 const value = if (i < args.len) try e.eval(args[i]) else Value{ .text = "" };
                 try Variables.set(e.gpa, &local.variables, param.text, value);
+                if (i < args.len and args[i].kind == .name) {
+                    const argname = args[i].text;
+                    const owner = e.scope(argname);
+                    try local.aliases.put(e.gpa, param.text, owner.aliases.get(argname) orelse .{ .owner = owner, .name = argname });
+                }
             }
             const old = e.locals;
             e.locals = &local;
@@ -640,7 +651,7 @@ fn runeOffset(s: Str, n: usize) usize {
     return offset;
 }
 
-pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
     var permanent = std.heap.ArenaAllocator.init(gpa);
     defer permanent.deinit();
     const a = permanent.allocator();
@@ -653,11 +664,15 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var code = Io.Writer.Allocating.init(a);
     var files = false;
+    var safe = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
         if (eq(arg, "--")) break;
-        if (eq(arg, "-safe")) continue;
+        if (eq(arg, "-safe")) {
+            safe = true;
+            continue;
+        }
         if (arg[1] == 'V' or arg[1] == 'd') {
             try out.writeAll("awk version 19990602\n");
             if (arg[1] == 'V') return 0;
@@ -687,6 +702,10 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
         args = args[1..];
     }
     e.program = try syntax.parse(a, code.written());
+    if (!safe) {
+        const environ = try e.array("ENVIRON");
+        for (env.keys(), env.values()) |key, val| try Variables.set(gpa, environ, key, Value.input(val));
+    }
     try e.set("ARGC", Value.count(args.len + 1));
     const arguments = try e.array("ARGV");
     try Variables.set(gpa, arguments, "0", Value.string("awk"));
@@ -716,6 +735,6 @@ test "awk arrays, function calls, printf and control flow" {
     var buf: [256]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     const script = "function square(x) {return x*x} BEGIN { for (i=1;i<=3;i++) a[i]=square(i); printf \"%d: %.2f\\n\", i, a[3]/2; print substr(\"日本語\",2,1) }";
-    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{script}, &out));
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
     try std.testing.expectEqualStrings("4: 4.50\n本\n", out.buffered());
 }

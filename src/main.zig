@@ -169,7 +169,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .pr => return @import("pr.zig").run(io, alloc, env.get("timezone"), args, out),
         .diff => return @import("diff.zig").run(io, alloc, args, out),
         .sed => return @import("sed.zig").run(io, alloc, args, out),
-        .awk => return @import("awk.zig").run(io, alloc, args, out),
+        .awk => return @import("awk.zig").run(io, alloc, env, args, out),
         .ed => return @import("ed.zig").run(io, alloc, env, args, out),
         .deroff => return @import("deroff.zig").run(io, alloc, args, out),
         .delatex => return @import("delatex.zig").run(io, alloc, args, out),
