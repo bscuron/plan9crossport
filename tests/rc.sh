@@ -13,3 +13,24 @@ for script in 'echo *' 'echo [α-δ].txt' 'echo [~a]*.txt' 'echo ?.txt' 'echo *.
     "$bin/9" rc -c "$script" one two >"$tmp/out"
     cmp "$tmp/ref" "$tmp/out"
 done
+unset termprog prompt home
+export HOME="$tmp/d"
+mkdir "$HOME/lib"
+echo 'fromprofile=loaded' > "$HOME/lib/profile"
+trap 'rm -f "$tmp/ref" "$tmp/out" "$tmp/referr" "$tmp/err" "$tmp/d/.hidden" "$tmp/d/α.txt" "$tmp/d/δ.txt" "$tmp/d/abc.txt" "$tmp/d/sub/file" "$HOME/lib/profile"; rmdir "$HOME/lib" "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
+script='echo $home $#ifs $#prompt $0 $fromprofile; flag l && echo login; echo $path(1)'
+"$PLAN9/bin/rc" -l -c "$script" >"$tmp/ref"
+"$bin/rc" -l -c "$script" >"$tmp/out"
+cmp "$tmp/ref" "$tmp/out"
+session='x=hello
+fn hi {
+echo $x
+}
+hi
+flag i && echo interactive
+exit
+'
+printf '%s' "$session" | "$PLAN9/bin/rc" -i >"$tmp/ref" 2>"$tmp/referr"
+printf '%s' "$session" | "$bin/9" rc -i >"$tmp/out" 2>"$tmp/err"
+cmp "$tmp/ref" "$tmp/out"
+cmp "$tmp/referr" "$tmp/err"
