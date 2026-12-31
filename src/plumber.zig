@@ -26,6 +26,7 @@ const Hub = struct {
     root: Str = "",
     writing: bool = false,
     detached: bool = false,
+    debug: bool = false,
     descriptors: Io.Group = .init,
     children: Io.Group = .init,
     held: std.AutoHashMapUnmanaged(usize, std.ArrayList(u8)) = .empty,
@@ -65,6 +66,23 @@ const Hub = struct {
         try h.reload(f.buf.items[0..n], false);
         std.mem.copyForwards(u8, f.buf.items[0 .. f.buf.items.len - n], f.buf.items[n..]);
         f.buf.items.len -= n;
+    }
+    fn trace(h: *const Hub, m: *const Msg) void {
+        if (!h.debug) return;
+        var buf: [512]u8 = undefined;
+        const detail: Str = switch (m.kind) {
+            .Tversion, .Rversion => std.fmt.bufPrint(&buf, " msize {d} version '{s}'", .{ m.msize, m.version }) catch "",
+            .Tattach => std.fmt.bufPrint(&buf, " fid {d} afid {d} uname {s} aname {s}", .{ m.fid, @as(i32, @bitCast(m.afid)), m.uname, m.aname }) catch "",
+            .Twalk => std.fmt.bufPrint(&buf, " fid {d} newfid {d} nwname {d} {s}", .{ m.fid, m.newfid, m.nwalk, m.names[0] }) catch "",
+            .Tflush => std.fmt.bufPrint(&buf, " oldtag {d}", .{m.oldtag}) catch "",
+            .Topen, .Topenfd => std.fmt.bufPrint(&buf, " fid {d} mode {d}", .{ m.fid, m.mode }) catch "",
+            .Tclunk, .Tstat => std.fmt.bufPrint(&buf, " fid {d}", .{m.fid}) catch "",
+            .Tread, .Twrite => std.fmt.bufPrint(&buf, " fid {d} offset {d} count {d}", .{ m.fid, m.offset, if (m.kind == .Tread) m.count else m.data.len }) catch "",
+            .Rread, .Rwrite => std.fmt.bufPrint(&buf, " count {d}", .{if (m.kind == .Rread) m.data.len else m.count}) catch "",
+            .Rerror => std.fmt.bufPrint(&buf, " ename {s}", .{m.ename}) catch "",
+            else => "",
+        };
+        std.debug.print("{s} {s} tag {d}{s}\n", .{ if (@backingInt(m.kind) & 1 == 0) @as(Str, "<=") else "=>", @tagName(m.kind), m.tag, detail });
     }
     fn name(h: *Hub, id: usize) Str {
         return switch (id) {
@@ -136,10 +154,15 @@ const Hub = struct {
         h.readers.deinit(h.a);
     }
     fn deliver(h: *Hub, m: Message, a: Alloc) !void {
-        const decision = try h.rules.decide(a, m);
+        const decision = h.rules.decide(a, m) catch |err| {
+            // The original acknowledges explicit destinations that are
+            // absent from the port table and has no recipient to notify.
+            if (err == error.NoMatch and m.dst.len != 0) return;
+            return err;
+        };
         const routed = decision.context.msg;
         if (routed.dst.len == 0) return h.launch(decision, a, null, "");
-        const id = h.find(routed.dst) orelse return error.NoMatch;
+        const id = h.find(routed.dst) orelse return;
         var w = Io.Writer.Allocating.init(a);
         try routed.pack(&w.writer);
         const bytes = w.written();
@@ -262,6 +285,7 @@ const Client = struct {
             const t = Msg{ .kind = .Tread, .tag = req.tag, .fid = req.fid, .count = req.count };
             var r = Msg{ .kind = .Rread, .tag = req.tag };
             try c.handle(&t, &r);
+            h.trace(&r);
             try out.writeAll(try r.encode(reply[0..c.limit]));
             try out.flush();
         }
@@ -452,6 +476,7 @@ fn session(h: *Hub, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
         if (size < 7 or size > c.limit) return error.BadLength;
         try in.readSliceAll(buf[4..size]);
         const t = try Msg.decode(buf[0..size]);
+        h.trace(&t);
         if (@backingInt(t.kind) & 1 != 0) return error.BadRequest;
         try c.send_lock.lock(h.io);
         defer c.send_lock.unlock(h.io);
@@ -466,28 +491,31 @@ fn session(h: *Hub, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
             r = .{ .kind = .Rerror, .tag = t.tag, .ename = switch (err) {
                 error.Canceled => return err,
                 error.FileNotFound => "plumb file does not exist",
-                error.NoMatch => "no matching plumb rule",
+                error.NoMatch => "couldn't find destination for message",
+                error.NoClientPort => "no port for \"client\" rule",
                 error.WriterBusy => "file already open",
-                error.NoReader => "no client for plumb port",
+                error.NoReader => "no start action for plumb message",
                 error.AccessDenied => "permission denied",
                 else => @errorName(err),
             } };
         };
         try out.writeAll(try r.encode(reply[0..c.limit]));
         try out.flush();
+        h.trace(&r);
         if (fdpass.supported) if (peer) |end| try fdpass.send(stream, end);
     }
 }
 // Re-exec the same command instead of forking a running Zig I/O pool.
 // Wait for the child to post its service before the original caller exits.
-fn background(io: Io, env: *const std.process.Environ.Map, self: Str, direct: bool, file: Str) !u8 {
+fn background(io: Io, env: *const std.process.Environ.Map, self: Str, direct: bool, file: Str, debug: bool) !u8 {
     const windows = @import("builtin").os.tag == .windows;
-    const argv: []const Str = if (direct) &.{ self, "--ready", "-p", file } else &.{ self, "plumber", "--ready", "-p", file };
+    const flags: Str = if (debug) "-df" else "-f";
+    const argv: []const Str = if (direct) &.{ self, "--ready", flags, "-p", file } else &.{ self, "plumber", "--ready", flags, "-p", file };
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .pipe,
-        .stderr = .ignore,
+        .stderr = if (debug) .inherit else .ignore,
         .environ_map = env,
         .pgid = if (windows) null else 0,
         .create_no_window = true,
@@ -522,18 +550,30 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, s
     var path: ?Str = null;
     var foreground = env.get("NOLIBTHREADDAEMONIZE") != null or std.mem.find(u8, env.get("LIBTHREAD") orelse "", "nodaemon") != null;
     var notify = false;
+    var debug = false;
     var args = argv;
     while (args.len != 0) {
-        if (std.mem.eql(u8, args[0], "-p") and args.len > 1) {
-            path = args[1];
-            args = args[2..];
-            continue;
-        }
-        if (std.mem.eql(u8, args[0], "--ready")) {
+        const flag = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, flag, "--ready")) {
             notify = true;
             foreground = true;
-        } else if (std.mem.eql(u8, args[0], "-f")) foreground = true else if (!std.mem.eql(u8, args[0], "-d")) return error.Usage;
-        args = args[1..];
+            continue;
+        }
+        if (flag.len < 2 or flag[0] != '-') return error.Usage;
+        for (flag[1..], 2..) |letter, i| switch (letter) {
+            'd' => debug = true,
+            'f' => foreground = true,
+            'p' => {
+                if (i < flag.len) path = flag[i..] else {
+                    if (args.len == 0) return error.Usage;
+                    path = args[0];
+                    args = args[1..];
+                }
+                break;
+            },
+            else => return error.Usage,
+        };
     }
     const home = env.get("HOME") orelse ".";
     if (path == null) {
@@ -549,10 +589,11 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, s
     var h = Hub{ .a = gpa, .io = io, .user = user, .rule_arena = &rule_arena, .root = root, .home = home, .rules = .{ .a = a, .io = io, .dir = dir } };
     defer h.deinit();
     try h.reload(text, true);
-    if (!foreground) return background(io, env, self, direct, file);
+    if (!foreground) return background(io, env, self, direct, file, debug);
     var service = try @import("post9p.zig").listen(io, gpa, user, env, "plumb");
     defer service.deinit(io);
     h.detached = notify;
+    h.debug = debug;
     if (notify) try Io.File.stdout().writeStreamingAll(io, "1");
     try service.run(io, &h, session);
     return 0;

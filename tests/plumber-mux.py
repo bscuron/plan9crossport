@@ -74,6 +74,16 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock
         sock.connect(str(ns / "plumb"))
         rpc(100, 65535, pack("<I", 8216) + string(b"9P2000"))
         rpc(104, 1, pack("<II", 1, 0xffffffff) + string(env["USER"].encode()) + string(b""))
+        for args, status, diagnostic in [
+            (["test"], 1, "couldn't find destination for message"),
+            (["-d", "missing", "test"], 0, ""),
+            (["-d", "image", "test"], 1, "no start action for plumb message"),
+        ]:
+            client = sp.run([root / "bin/plumb", *args], cwd=tmp, env=env,
+                            capture_output=True, timeout=4, text=True)
+            expected = f"plumb: can't send message: {diagnostic}\n" if diagnostic else ""
+            if (client.returncode, client.stderr) != (status, expected):
+                raise AssertionError((args, client.returncode, client.stderr))
         for fid, path in [(2, b"showmail"), (3, b"image"), (4, b"send")]:
             rpc(110, 2, pack("<IIH", 1, fid, 1) + string(path))
             rpc(112, 3, pack("<IB", fid, int(fid == 4)))
