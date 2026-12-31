@@ -64,17 +64,27 @@ def defaults(prefix):
 
 def transcript(prefix):
     with private_display(prefix) as (screen, env, cwd):
-        lines = b"".join(b"line %03d\n" % i for i in range(72))
+        lines = b"% echo one\nuser$ echo two\n; echo one\n"
+        lines += b"".join(b"line %03d\n" % i for i in range(72)) + b"%  \n"
         controls = b"HELLO\x1b[32mword\x1b[m\nabc\b!\nX\n\bY\n"
         (cwd / "lines").write_bytes(lines + controls + b"\x1b];work/-host\x07")
+        script = ("quote1 >empty && cat lines && sleep 1 && wintext >seen && quote1 >last && "
+                  "quote1 echo >commands && quote2 echo >result 2>command && touch ready")
         proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
-                         record_listener + "cat lines; sleep 1; wintext >seen && touch ready" + wait_for_done],
+                         record_listener + script + wait_for_done],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
             for _ in range(80):
                 if (cwd / "ready").exists():
                     break
                 time.sleep(.1)
+            check((cwd / "ready").exists(), "Transcript or history command failed")
+            check((cwd / "empty").read_bytes() == b"", "Expected an empty initial history")
+            check((cwd / "last").read_bytes() == b"\t \n", "Unexpected last prompt")
+            check((cwd / "commands").read_bytes() == b"\techo two\n\techo one\n",
+                  "History order or duplicate suppression changed")
+            check((cwd / "result").read_bytes() == b"one\n", "quote2 did not repeat the last echo")
+            check((cwd / "command").read_bytes() == b"\t echo one\n", "Unexpected quote2 diagnostic")
             expected = lines + b"HELLO\x1b[32mword\x1b[m\nab!\nXY\n"
             check((cwd / "seen").read_bytes() == expected, "wintext changed scrollback or control bytes")
             listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
