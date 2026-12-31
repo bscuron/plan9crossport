@@ -159,6 +159,9 @@ def steady_terminal(screen, enabled=True, point=(550, 360)):
         child.close()
 
 
+DRAG_CURSORS = ("05-moving", "06-resizing", "06-menu-moving", "06-middle-resizing", "08-nested-sweep")
+
+
 class Screen:
     def __init__(self, env, output):
         self.env = env
@@ -193,7 +196,7 @@ class Screen:
                     data.append(alpha)
             # Win32 pads 16px cursors to the system cursor size. Compare
             # visible pixels relative to the hotspot, ignoring empty margins.
-            if name in ("aim", "box", "target", "05-moving", "06-resizing", "06-menu-moving", "06-middle-resizing") or name.startswith("border-"):
+            if name in DRAG_CURSORS or name in ("aim", "box", "target", "menu-target", "menu-press", "nested-aim") or name.startswith("border-"):
                 visible = [f"{x-cur.xhot} {y-cur.yhot} {cur.pixels[y*w+x]:08x}\n"
                            for y in range(h) for x in range(w) if cur.pixels[y*w+x] >> 24]
                 check(visible, f"Empty {name} cursor")
@@ -237,10 +240,16 @@ class Screen:
         self.move(x, y)
         if preview == "02-sweep-first":
             self.pointer("aim")
+        elif preview == "06-menu-moving":
+            self.pointer("menu-target")
+        elif preview == "08-nested-sweep":
+            self.pointer("nested-aim")
         if preview:
             start = self.pointer_state()
             check(start[:2] == (x, y), f"{preview}: expected pointer at {(x, y)}, got {start}")
         self.button(button, True)
+        if preview == "06-menu-moving":
+            self.pointer("menu-press")
         for i in range(1, 8):
             self.move(x + dx * i // 7, y + dy * i // 7)
         if preview:
@@ -250,7 +259,7 @@ class Screen:
                   f"{preview}: drag from {start} missed endpoint or lost button {button}, got {end}")
             if preview == "02-sweep-first":
                 self.pointer("box")
-            if preview in ("05-moving", "06-resizing", "06-menu-moving", "06-middle-resizing"):
+            if preview in DRAG_CURSORS:
                 self.pointer(preview)
             shot = self.snapshot(preview)
             # XSync on the input connection cannot flush the manager's drawing.

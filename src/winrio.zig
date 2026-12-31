@@ -588,7 +588,7 @@ const Manager = struct {
             captureForeground(host);
             _ = SetCapture(host);
             _ = SetTimer(host, 2, 16, null);
-            ui.pointer(.target);
+            ui.grabPointer(host, .target);
             return;
         }
         switch (id) {
@@ -611,7 +611,7 @@ const Manager = struct {
                     captureForeground(host);
                     _ = SetCapture(host);
                     _ = SetTimer(host, 2, 16, null);
-                    ui.pointer(.target);
+                    ui.grabPointer(host, .target);
                 }
             },
             6 => m.restore(null),
@@ -648,7 +648,7 @@ const Manager = struct {
             _ = SetCapture(host);
         }
         _ = SetTimer(host, 2, 16, null);
-        m.drag.?.pointer();
+        if (!resize) ui.grabPointer(host, .box) else m.drag.?.pointer();
         ui.preview(m.host.?, b.x, b.y, b.w, b.h);
     }
     // A background thread with capture may only receive mouse messages
@@ -787,6 +787,7 @@ const Manager = struct {
         m.select = null;
         m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
+        if (m.host) |host| ui.grabPointer(host, null);
         m.drag = null;
         ui.clearOutline();
         if (GetCapture() == m.host) _ = ReleaseCapture();

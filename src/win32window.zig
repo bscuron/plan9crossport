@@ -167,6 +167,7 @@ pub fn setCursor(self: *W, shape: ?@import("cursor.zig").Cursor2) !void {
 }
 pub fn close(self: *W) void {
     self.replaceCursor(null);
+    if (self.rio_menu_left != null) @import("rioui.zig").releasePointers();
     _ = api.DestroyWindow(self.hwnd);
     active = null;
 }
@@ -238,6 +239,12 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
     switch (id) {
         0x20 => if ((l & 0xffff) == 1) { // WM_SETCURSOR, HTCLIENT
+            if (self.rio_menu_left != null) {
+                const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+                if (api.FindWindowW(wide("Plan9Rio"), wide("rio"))) |manager| {
+                    if (@import("rioui.zig").clientPointer(manager)) return 1;
+                }
+            }
             // Never leave the previous application's busy cursor in place.
             _ = api.SetCursor(self.custom_cursor orelse api.LoadCursorW(null, @ptrFromInt(32512)));
             return 1;
