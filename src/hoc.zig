@@ -293,21 +293,23 @@ const Parser = struct {
 const Intrinsic = enum { sin, cos, tan, atan, asin, acos, sinh, cosh, tanh, log, log10, exp, sqrt, int, abs };
 fn builtin(name: Str, x: f64) !?f64 {
     const value = switch (std.meta.stringToEnum(Intrinsic, name) orelse return null) {
-        .sin => @sin(x),
-        .cos => @cos(x),
-        .tan => @tan(x),
-        .atan => std.math.atan(x),
+        // Only the library wrappers in hoc/math.c call errcheck. The
+        // direct libm entries propagate NaN and infinity to the caller.
+        .sin => return @sin(x),
+        .cos => return @cos(x),
+        .tan => return @tan(x),
+        .atan => return std.math.atan(x),
         .asin => std.math.asin(x),
         .acos => std.math.acos(x),
         .sinh => std.math.sinh(x),
         .cosh => std.math.cosh(x),
-        .tanh => std.math.tanh(x),
+        .tanh => return std.math.tanh(x),
         .log => @log(x),
         .log10 => @log10(x),
         .exp => @exp(x),
         .sqrt => @sqrt(x),
         .int => (if (x < -2147483648 or x > 2147483647) return error.IntDomain else @trunc(x)),
-        .abs => @abs(x),
+        .abs => return @abs(x),
     };
     if (std.math.isNan(value)) return error.Domain;
     if (std.math.isInf(value)) return error.Range;
@@ -377,7 +379,7 @@ const Machine = struct {
 
     fn print(m: *Machine, v: f64, terminator: u8) !void {
         var buf: [600]u8 = undefined;
-        try m.out.writeAll(try (Format{ .precision = 17 }).render(&buf, v));
+        try m.out.writeAll(try (Format{ .precision = 17 }).render(&buf, if (v == 0) 0 else v));
         try m.out.writeByte(terminator);
     }
 
@@ -855,4 +857,15 @@ test "hoc counts function frames independently of pending operands" {
     try t.expect(m.scope == null);
     try m.execute(a, "n");
     try t.expectEqualStrings("100\n42\n", out.written());
+}
+
+test "hoc preserves nonfinite values from direct intrinsics and prints zero without a sign" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("x=1\nx/=0\nabs(x)\nsin(x)\ny=0\ny/=0\ntanh(y)\n-0\n0*(-1)\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
+    try std.testing.expectEqualStrings("+Inf\nNaN\nNaN\n0\n0\n", out.written());
+    try std.testing.expectError(error.Domain, builtin("sqrt", -1));
+    try std.testing.expectError(error.Range, builtin("log", 0));
 }
