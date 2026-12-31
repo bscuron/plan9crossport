@@ -29,3 +29,25 @@ pub fn errorText(err: anyerror) []const u8 {
         else => @errorName(err),
     };
 }
+
+pub const Owner = struct { uid: u32, gid: u32, generation: u32 = 0 };
+
+pub fn owner(path: []const u8) ?Owner {
+    switch (@import("builtin").os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var info: linux.Statx = undefined;
+            const name = std.posix.toPosixPath(path) catch return null;
+            if (linux.statx(linux.AT.FDCWD, &name, 0, .{ .UID = true, .GID = true }, &info) != 0) return null;
+            if (!info.mask.UID or !info.mask.GID) return null;
+            return .{ .uid = info.uid, .gid = info.gid };
+        },
+        .macos, .openbsd, .freebsd, .netbsd, .dragonfly => {
+            var info: std.c.Stat = undefined;
+            const name = std.posix.toPosixPath(path) catch return null;
+            if (std.c.fstatat(std.posix.AT.FDCWD, &name, &info, 0) != 0) return null;
+            return .{ .uid = info.uid, .gid = info.gid, .generation = if (@hasField(std.c.Stat, "gen")) info.gen else 0 };
+        },
+        else => return null,
+    }
+}

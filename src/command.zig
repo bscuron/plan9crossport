@@ -37,6 +37,7 @@ pub const Command = enum {
     freq,
     tee,
     tail,
+    ls,
     du,
     dd,
     xd,
