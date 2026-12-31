@@ -48,3 +48,36 @@ if os.name == "posix":
                 assert pipe.stdout.read(len(expected)) == expected
             pipe.stdin.close()
             assert pipe.wait(timeout=10) == 0
+
+    # Force real I/O errors without relying on /dev/full or SIGPIPE
+    # handling. Only the child writing this temporary file is limited.
+    import resource
+    import signal
+    import tempfile
+
+    def limit_output():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (2, 2))
+
+    def failures(cmd):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY)
+            try:
+                read = subprocess.run([*cmd, "a", "A"], stdin=directory,
+                                      capture_output=True, timeout=10)
+            finally:
+                os.close(directory)
+        with tempfile.TemporaryFile() as dest:
+            write = subprocess.run([*cmd, "a", "A"], input=b"abc", stdout=dest,
+                                   stderr=subprocess.PIPE, preexec_fn=limit_output, timeout=10)
+            dest.seek(0)
+            results = [(read.returncode, read.stdout, read.stderr),
+                       (write.returncode, dest.read(), write.stderr)]
+        return [(rc, data, err.replace(os.fsencode(reference) + b": ", b"tr: "))
+                for rc, data, err in results]
+
+    expected = failures((reference,))
+    for cmd in ((nine, "tr"), (nine.with_name("tr"),)):
+        actual = failures(cmd)
+        if actual != expected:
+            raise AssertionError((cmd, expected, actual))
