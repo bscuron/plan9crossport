@@ -196,6 +196,10 @@ compare graph -o 2 -m -1 -p rb
 compare hoc -e "x=2" -e "x^3" -e "_+1"
 compare hoc -e "func fac(n) if(n<=1) return 1 else return n*fac(n-1)" -e "fac(10)"
 compare hoc -e "for(i=1;i<=3;i++) print i"
+printf "10k 3vp 1 3/p 1.5 2^p 2 _3^p 2 3%%p\\n" > "$tmp/input"
+compare dc
+printf "[la1+dsa*pla10>y]sy\\n0sa1\\nlyx\\n" > "$tmp/input"
+compare dc
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
