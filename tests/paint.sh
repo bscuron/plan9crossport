@@ -50,6 +50,22 @@ static void click(Display *d, Window w, int x, int y) {
     e.xbutton.type = ButtonRelease;
     XSendEvent(d,w,False,ButtonReleaseMask,&e);
 }
+static int plotcheck(Display *d,Window w){
+    for(int frame=0;frame<2;frame++){
+        int ready=0;
+        for(int i=0;i<80;i++){
+            XImage *im=XGetImage(d,w,50,50,1,1,AllPlanes,ZPixmap);
+            ready=XGetPixel(im,0,0)==(frame ? 0x0000ff:0xff0000);
+            XDestroyImage(im);
+            if(ready) break;
+            usleep(25000);
+        }
+        if(!ready) return 1;
+        key(d,w,0xff0d);
+        XSync(d,False);
+    }
+    return 0;
+}
 static int proofcheck(Display *d,Window w){
     key(d,w,'p');
     key(d,w,'7');
@@ -178,6 +194,7 @@ int main(int argc, char **argv){
                 XSync(d,False);
                 return 0;
             }
+            if(s && argc==2 && !strcmp(s,"plot")) return plotcheck(d,w);
             if(s && argc==2 && !strcmp(s,"proof")) return proofcheck(d,w);
             if(s && argc==2 && !strcmp(s,"ico")){
                 menu(d,w,3,0);
@@ -279,7 +296,29 @@ with tempfile.TemporaryDirectory() as tmp:
     proof=tmp+'/test.tr'
     with open(proof,'wb') as f:
         f.write(b'x res 720 1 1\np1\nH0\nV240\nDl 480 0\np7\nH0\nV480\nDl 480 0\np9\n')
-    for args in [["proof","-m.3",proof],["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
+    plot=tmp+'/test.plot'
+    instructions=b'co red\ndi .5 .5 .4\npause\nco blue\ndi .5 .5 .4\n'
+    with open(plot,'wb') as f:
+        f.write(instructions)
+    import socket
+    run=[sys.argv[1],"plot","-W","100x100"]
+    env=dict(os.environ,NAMESPACE=tmp,PLAN9_DISPLAY="")
+    expected=subprocess.check_output(run+[plot],env=env,stdin=subprocess.DEVNULL)
+    assert expected.count(b'compressed\n')==2
+    p=subprocess.Popen(run+["-s"],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            if os.path.exists(tmp+'/plot'): break
+            time.sleep(.02)
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(tmp+'/plot')
+            s.sendall(instructions)
+        data,_=p.communicate(timeout=4)
+        assert p.returncode==0 and data==expected and not os.path.exists(tmp+'/plot')
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()
+    for args in [["plot","-W","100x100",plot],["proof","-m.3",proof],["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
         p=subprocess.Popen([os.path.abspath(sys.argv[1])]+args,cwd=tmp,env=dict(os.environ,PLAN9_DISPLAY="x11"))
         try:
             subprocess.run([sys.argv[2],args[0]],check=True,timeout=5)

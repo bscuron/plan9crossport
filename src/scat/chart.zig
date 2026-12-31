@@ -76,11 +76,11 @@ const Projection = struct {
 fn eql(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
-fn label(c: *Canvas, p: XY, text: Str) void {
+fn label(c: *Canvas, p: XY, text: Str) !void {
     c.state.pos = p;
-    c.text(text);
+    try c.text(text);
 }
-pub fn render(gpa: std.mem.Allocator, out: *std.Io.Writer, items: []const Record, options: Str, sidereal: f64, latitude: f64) !void {
+pub fn render(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer, items: []const Record, options: Str, sidereal: f64, latitude: f64) !void {
     if (items.len == 0) return out.writeAll("empty\n");
     var w: i32 = 512;
     var h: i32 = 512;
@@ -113,6 +113,7 @@ pub fn render(gpa: std.mem.Allocator, out: *std.Io.Writer, items: []const Record
     p.scale = @min(real(w - 96) / (2 * maxx), real(h - 80) / (2 * maxy));
     var c = try Canvas.init(gpa, w, h);
     defer c.deinit();
+    try c.loadUnicode(io);
     c.image.fill(0xff);
     c.state.origin = .{ .x = real(w) / 2 + 8, .y = real(h) / 2 };
     c.state.scale = .{ .x = 1, .y = -1 };
@@ -135,7 +136,7 @@ pub fn render(gpa: std.mem.Allocator, out: *std.Io.Writer, items: []const Record
                 var buf: [32]u8 = undefined;
                 var writer = std.Io.Writer.fixed(&buf);
                 try records.angle(&writer, if (vertical) @mod(fixed, 360) else fixed, vertical, false, false);
-                label(&c, c.state.pos.add(.{ .x = if (vertical) -15 else -51, .y = if (vertical) 10 else 0 }), writer.buffered());
+                try label(&c, c.state.pos.add(.{ .x = if (vertical) -15 else -51, .y = if (vertical) 10 else 0 }), writer.buffered());
             }
         }
     }
@@ -152,7 +153,7 @@ pub fn render(gpa: std.mem.Allocator, out: *std.Io.Writer, items: []const Record
                 c.circle(pt, size, r.index != 2);
                 if (r.index >= 3) {
                     c.state.fg = 0xff;
-                    label(&c, pt.add(.{ .x = -3 }), initials[r.index..][0..1]);
+                    try label(&c, pt.add(.{ .x = -3 }), initials[r.index..][0..1]);
                 }
             },
             .sao => {
@@ -192,7 +193,7 @@ pub fn render(gpa: std.mem.Allocator, out: *std.Io.Writer, items: []const Record
             var writer = std.Io.Writer.fixed(&buf);
             try r.id(&writer, false);
             c.state.fg = grey;
-            label(&c, pt.add(.{ .x = 8, .y = 6 }), writer.buffered());
+            try label(&c, pt.add(.{ .x = 8, .y = 6 }), writer.buffered());
         }
     };
     try @import("../memdraw.zig").writememimage(c.image, out);
