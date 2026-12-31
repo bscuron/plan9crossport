@@ -45,6 +45,10 @@ const api = struct {
     extern "kernel32" fn GetFileType(Handle) callconv(.winapi) u32;
     extern "kernel32" fn PeekNamedPipe(Handle, ?*anyopaque, u32, ?*u32, *u32, ?*u32) callconv(.winapi) i32;
     extern "user32" fn RegisterClassW(*const Class) callconv(.winapi) u16;
+    extern "user32" fn CreateCursor(?win.HINSTANCE, i32, i32, i32, i32, *const anyopaque, *const anyopaque) callconv(.winapi) ?Handle;
+    extern "user32" fn DestroyCursor(Handle) callconv(.winapi) i32;
+    extern "user32" fn SetCursor(?Handle) callconv(.winapi) ?Handle;
+    extern "user32" fn GetCursor() callconv(.winapi) ?Handle;
     extern "user32" fn LoadCursorW(?win.HINSTANCE, Wide) callconv(.winapi) ?Handle;
     extern "user32" fn CreateWindowExW(u32, Wide, Wide, u32, i32, i32, i32, i32, ?HWND, ?Handle, win.HINSTANCE, ?*anyopaque) callconv(.winapi) ?HWND;
     extern "user32" fn AdjustWindowRect(*Rect, u32, i32) callconv(.winapi) i32;
@@ -69,6 +73,7 @@ pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32
 pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
 a: Alloc,
 hwnd: HWND = undefined,
+custom_cursor: ?Handle = null,
 width: u16,
 height: u16,
 pending: [128]Event = undefined,
@@ -118,7 +123,27 @@ fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resiza
     errdefer active = null;
     self.hwnd = api.CreateWindowExW(0, class_name, name, style, std.math.minInt(i32), std.math.minInt(i32), r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;
 }
+fn replaceCursor(self: *W, next: ?Handle) void {
+    if (self.custom_cursor) |old| {
+        if (api.GetCursor() == old) _ = api.SetCursor(next orelse api.LoadCursorW(null, @ptrFromInt(32512)));
+        _ = api.DestroyCursor(old);
+    }
+    self.custom_cursor = next;
+}
+pub fn setCursor(self: *W, shape: ?@import("cursor.zig").Cursor2) !void {
+    const c = shape orelse return self.replaceCursor(null);
+    // Set bits draw black, clear-only bits draw white, others preserve the pixel.
+    var mask: [128]u8 = undefined;
+    var invert: [128]u8 = undefined;
+    for (c.clr, c.set, 0..) |clear, set, i| {
+        mask[i] = ~(clear | set);
+        invert[i] = clear & ~set;
+    }
+    const handle = api.CreateCursor(null, std.math.clamp(0 -| c.offset.x, 0, 31), std.math.clamp(0 -| c.offset.y, 0, 31), 32, 32, &mask, &invert) orelse return error.CursorCreationFailed;
+    self.replaceCursor(handle);
+}
 pub fn close(self: *W) void {
+    self.replaceCursor(null);
     _ = api.DestroyWindow(self.hwnd);
     active = null;
 }
@@ -177,6 +202,12 @@ fn buttons(flags: usize) u32 {
 fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
     switch (id) {
+        0x20 => if ((l & 0xffff) == 1) { // WM_SETCURSOR, HTCLIENT
+            if (self.custom_cursor) |h| {
+                _ = api.SetCursor(h);
+                return 1;
+            }
+        },
         5 => { // WM_SIZE, excluding minimized zero-sized windows
             const coords: usize = @bitCast(l);
             if (w != 1) self.onSize(@truncate(coords), @truncate(coords >> 16));

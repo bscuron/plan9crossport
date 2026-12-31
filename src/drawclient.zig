@@ -127,3 +127,8 @@ pub fn mouse(d: *Display) !Mouse {
     var r = Io.Reader.fixed(try d.request(2, ""));
     return .{ .xy = draw.Pt(try r.takeInt(i32, .big), try r.takeInt(i32, .big)), .buttons = try r.takeInt(u32, .big), .time = try r.takeInt(u32, .big), .resized = try r.takeByte() != 0 };
 }
+
+const cursor = @import("cursor.zig");
+pub fn setCursor(d: *Display, small: ?cursor.Cursor, large: ?cursor.Cursor2) !void {
+    _ = try d.request(28, &cursor.encode(small, large));
+}

@@ -72,3 +72,20 @@ test "native resize updates the client frame" {
     defer frame.deinit();
     try w.present(frame);
 }
+
+extern "user32" fn GetCursor() callconv(.winapi) ?win.HANDLE;
+extern "user32" fn SendMessageW(win.HWND, u32, usize, isize) callconv(.winapi) isize;
+test "client area selects and resets a Plan 9 cursor" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var w: Window = undefined;
+    try w.open(t.io, t.allocator, &env, "Cursor", 200, 100);
+    defer w.close();
+    try w.setCursor(.{ .offset = draw.Pt(-3, -5), .clr = @splat(255), .set = @splat(85) });
+    const custom = w.custom_cursor orelse return error.CursorMissing;
+    try t.expectEqual(1, SendMessageW(w.hwnd, 0x20, @intFromPtr(w.hwnd), 1));
+    try t.expect(GetCursor() == custom);
+    try w.setCursor(null);
+    try t.expect(GetCursor() != custom);
+}
