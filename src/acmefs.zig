@@ -451,9 +451,10 @@ const Window = struct {
     // Match winsettag1. Rebuild only when the file menu state changes
     // so that hand edits to the generated area survive unrelated redraws.
     fn syncMenu(w: *Window, a: Alloc) !void {
-        const undo = w.file_menu and w.doc.revision > 0;
-        const redo = w.file_menu and w.doc.revision < w.doc.changes.items.len;
-        const put = w.file_menu and !w.isdir and w.name_len > 0 and w.doc.saved_revision != w.doc.revision;
+        const menu_enabled = w.file_menu and !w.isdir and !std.mem.endsWith(u8, w.tag.items[0..w.name_len], "+Errors");
+        const undo = menu_enabled and w.doc.revision > 0;
+        const redo = menu_enabled and w.doc.revision < w.doc.changes.items.len;
+        const put = menu_enabled and w.name_len > 0 and w.doc.saved_revision != w.doc.revision;
         const state: u4 = @as(u4, @intFromBool(undo)) | (@as(u4, @intFromBool(redo)) << 1) |
             (@as(u4, @intFromBool(put)) << 2) | (@as(u4, @intFromBool(w.isdir)) << 3);
         if (w.menu_state == state) return;
@@ -968,8 +969,8 @@ const Header = struct {
 };
 
 const Host = struct {
-    // The first tag spans the row. The remaining eight follow the columns.
-    headers: [9]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([8]Header, @splat(Header.initial(View.col_text.len))),
+    // The first tag spans the row. The remaining entries follow the columns.
+    headers: [Dump.max_columns + 1]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([Dump.max_columns]Header, @splat(Header.initial(View.col_text.len))),
     io: Io,
     a: Alloc,
     user: Str,
@@ -991,7 +992,7 @@ const Host = struct {
     click_focus: bool = false,
     wheel_setting: ?Str = null,
     columns: ?usize = null,
-    dump_starts: ?[8]f64 = null,
+    dump_starts: ?[Dump.max_columns]f64 = null,
     explicit_size: bool = false,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
     // IDs and open 9P fids index windows. Reordering the panes must leave
@@ -1119,6 +1120,14 @@ const Host = struct {
         h.logWindow(w, "zerox");
         return w;
     }
+    fn loadInitial(h: *Host, bytes: Str) !void {
+        var staged = Host{ .a = h.a, .io = h.io, .user = h.user, .root = h.root, .fonts = h.fonts };
+        defer staged.deinit();
+        try staged.load(bytes);
+        inline for (.{ "columns", "dump_starts", "headers", "windows", "order", "layout", "fonts" }) |name| {
+            std.mem.swap(@TypeOf(@field(h, name)), &@field(h, name), &@field(staged, name));
+        }
+    }
     fn load(h: *Host, bytes: Str) !void {
         var state = try Dump.parse(bytes);
         h.columns = state.columns;
@@ -1209,6 +1218,13 @@ const Host = struct {
             n += 1;
         }
         return storage[0..n];
+    }
+    fn loadWarning(h: *Host, path: Str, err: anyerror) !void {
+        var buf: [256]u8 = undefined;
+        switch (err) {
+            error.TruncatedDump, error.InvalidDump, error.TooManyColumns => try h.warn("bad load file {s}\n", .{path}),
+            else => try h.warn("can't open load file {s}: {s}\n", .{ path, reason(@errorName(err), &buf) }),
+        }
     }
     fn fileWarning(h: *Host, saving: bool, name: Str, err: anyerror) !void {
         if (err == error.Dirty or (saving and (err == error.FileChanged or err == error.PathAlreadyExists))) return;
@@ -1974,7 +1990,12 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             else => return error.Usage,
         };
     }
-    const state = if (load_file) |file| try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) else null;
+    var load_failure: ?anyerror = null;
+    const state = if (load_file) |file| Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        load_failure = err;
+        break :blk null;
+    } else null;
     defer if (state) |data| a.free(data);
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
@@ -1987,7 +2008,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     h.tabstop = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
     if (state) |data| {
         if (rest.len != 0) return error.Usage;
-        try h.load(data);
+        h.loadInitial(data) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            load_failure = err;
+        };
     }
     var main_font = try Font.openAt(io, a, root, h.fonts[0]);
     defer main_font.deinit();
@@ -2030,9 +2054,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
                 try dir.rename(a, "");
             };
         }
+        if (load_failure) |err| try h.loadWarning(load_file.?, err);
         try interactive(&h, env, &main_font, &alt_font, start_directory);
         return 0;
     }
+    if (load_failure) |err| try h.loadWarning(load_file.?, err);
     try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
     return 0;
 }
@@ -2099,8 +2125,8 @@ const View = struct {
     clip: @import("clipboard.zig") = .{},
 
     // Remember the active file in each column, even when a resize hides it.
-    columns: [8]u32 = @splat(0),
-    widths: [8]i32 = @splat(1000),
+    columns: [Dump.max_columns]u32 = @splat(0),
+    widths: [Dump.max_columns]i32 = @splat(1000),
     drag: ?struct { band: Band, id: u32, column: usize, start: draw.Point, button: u32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
@@ -2258,7 +2284,6 @@ const View = struct {
     }
     fn addColumn(v: *View) void {
         if (v.ncol >= v.columns.len or (v.ncol > 0 and draw.Dx(v.pane(v.ncol - 1)) < 100)) {
-            v.warning = "Not enough room for another column";
             return;
         }
         if (v.ncol > 0) {
@@ -2347,6 +2372,7 @@ const View = struct {
         const count = staged.windows.items.len;
         try h.windows.ensureUnusedCapacity(h.a, count);
         try h.order.ensureUnusedCapacity(h.a, count);
+        try h.layout.resize(h.a, h.windows.items.len + count);
         for (staged.windows.items, 0..) |w, i| {
             const id = std.math.cast(u32, h.windows.items.len + i + 1) orelse return error.TooManyWindows;
             const number = try std.fmt.allocPrint(h.a, "{d}", .{id});
@@ -2930,6 +2956,7 @@ const View = struct {
         if (eq(cmd, "Next")) return v.cycle();
         if (eq(cmd, "Sort")) return v.sortColumn();
         if (eq(cmd, "Zerox")) {
+            if (w.isdir) return v.host.warn("{s} is a directory; Zerox illegal\n", .{w.tag.items[0..w.name_len]});
             const copy = v.host.zerox(w) catch |err| {
                 v.warning = @errorName(err);
                 return;
@@ -4202,8 +4229,8 @@ const View = struct {
         const dest = v.hitColumn(x);
         const shuffle = (from > 0 and x < v.pane(from - 1).min.x) or (from + 1 < n and x > v.pane(from).max.x);
         if (!shuffle and from == 0) return;
-        var starts: [9]i32 = undefined;
-        var order: [8]usize = undefined;
+        var starts: [Dump.max_columns + 1]i32 = undefined;
+        var order: [Dump.max_columns]usize = undefined;
         for (0..n) |j| {
             starts[j] = v.pane(j).min.x;
             order[j] = v.columnAt(j);
@@ -7926,6 +7953,7 @@ test "Acme Dump and Load use HOME or an explicit name and append complete sessio
     try v.selectedCommand(w, command);
     try v.loadDump(file);
     try t.expectEqual(4, h.windows.items.len);
+    try v.paint();
     const data = try tmp.dir.readFileAlloc(t.io, "more", a, .unlimited);
     defer a.free(data);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "more", .data = data[0 .. data.len - 2] });
@@ -7960,4 +7988,33 @@ test "Acme file and command warnings identify the file in +Errors and leave the 
     defer a.free(expected);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, expected));
     try t.expectEqualStrings("", v.warning);
+}
+
+test "Acme initial load accepts ten columns and discards malformed partial rows" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const data = ".\n\n\n0 10 20 30 40 50 60 70 80 90\nc          9 New Delcol\n";
+    try t.expectError(error.InvalidDump, h.loadInitial(data ++ "broken\n"));
+    try t.expect(h.columns == null);
+    try h.loadInitial(data);
+    try t.expectEqual(10, h.columns.?);
+    try t.expectEqualStrings("New Delcol", h.headers[10].contents(10));
+}
+
+test "Acme directory and +Errors tags omit file commands, and Zerox of a directory warns" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("folder/");
+    try v.execute(w, "Zerox");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("folder/ is a directory; Zerox illegal\n", log.doc.body.items);
+    for ([_]*Window{ w, log }) |win| {
+        try win.replace(&h, zero, "edit");
+        try win.syncMenu(a);
+        for ([_]Str{ "Undo", "Redo", "Put" }) |name| try t.expect(std.mem.find(u8, win.tag.items, name) == null);
+    }
 }
