@@ -218,7 +218,7 @@ are separate processes and require an installation of their own.
 | `tref` | Resolve troff reference labels and report missing definitions |
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
-| `rio [-s] [-grey] [-font name] [-term program] [-virtuals n] [exit or restart]` | Use mouse menus to manage windows and switch desktops on a local X11 display, based on David Hogan’s 9wm and Russ Cox’s rio (see LICENSE.rio) |
+| `rio [-s] [-grey] [-font name] [-term program] [-virtuals n] [exit or restart]` | Use mouse menus to manage a local X11 display or a private Win32 session and switch virtual desktops, based on David Hogan’s 9wm and Russ Cox’s rio (see LICENSE.rio) |
 | `winwatch [-ns] [-e regexp] [-f font] [-W geometry]` | List live X11 windows by instance or title and right-click to raise a client |
 | `xshove [-s screen] [window rectangle]` | List local X11 clients and adjust matching windows by ID, class or instance |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
@@ -304,6 +304,17 @@ are separate processes and require an installation of their own.
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
+
+On Windows, `rio -virtuals 2 -term "notepad.exe"` opens a private session.
+New runs the supplied native command line, defaulting to the sibling
+`9.exe 9term`. Rio manages one top-level window on the primary thread of
+each directly launched program. Programs that open their windows in a
+separate process or thread are outside this session. Tile fits windows
+inside the rio area. Next cycles focus. Delete requests a normal close.
+Hide and Restore affect the current desktop. Right-click the rio background
+for the command menu, middle-click for desktops or use F1 through F12.
+Exit shows hidden windows and leaves applications running. Restart returns
+to the first desktop and tiles it. X-specific appearance flags have no effect.
 
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret
