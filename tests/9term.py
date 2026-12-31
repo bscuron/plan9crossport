@@ -18,6 +18,29 @@ def control(screen, letter):
     screen.x.XSync(screen.display, 0)
 
 
+def menu(screen):
+    # Remember Snarf, then reopen at the bottom right. The item under
+    # the pointer should remain Snarf as the whole menu moves inward.
+    for label, x, y, left, top, cursor in (
+            ("first", 340, 190, 300, 179, (340, 191)),
+            ("again", 340, 190, 300, 145, (340, 191)),
+            ("edge", 730, 432, 660, 296, (700, 342))):
+        screen.move(x, y)
+        screen.button(2, True)
+        try:
+            im = screen.snapshot("menu-" + label)
+            check(screen.pointer_state()[:2] == cursor, "Incorrect menu pointer " + label)
+            check(im.color(left, top) == im.color(left+79, top+143) == "88cc88",
+                  "Incorrect menu outline " + label)
+            check(im.color(left+2, cursor[1]-10) == im.color(left+77, cursor[1]+10) == "448844",
+                  "Incorrect menu highlight " + label)
+            check(im.color(left+2, cursor[1]+11) == "eaffea", "Incorrect menu fill " + label)
+            if label == "first":
+                screen.move(x, y+34)
+        finally:
+            screen.button(2, False)
+
+
 def edit(screen, cwd):
     # Double click just after the opening guillemet, then nudge the mouse
     # before releasing. The outer delimiters must not be highlighted.
@@ -98,6 +121,8 @@ def exercise(prefix, setting, expected):
             check(start != sample(after, 0), "Wheel failed to scroll")
             check(start == sample(after, expected), f"Expected {expected} rows with {setting or 'default'}")
             check(start == sample(back, 0), "Wheel failed to return to starting row")
+            if not setting:
+                menu(screen)
             screen.type("done\n")
             proc.wait(timeout=5)
             print(f"{prefix} wheel {setting or 'default'} passed")

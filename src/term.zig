@@ -599,34 +599,77 @@ const Grid = struct {
     }
 };
 const Action = enum { cut, paste, snarf, plumb, look, send, scroll, cook };
+// The 9term menu uses libdraw's menuhit spacing and last-hit placement.
 const Menu = struct {
     r: d.Rectangle,
+    text: d.Rectangle,
     selected: ?Action,
     row: i32,
-    fn open(im: mem.Image, g: *Grid, p: d.Point) Menu {
-        const row = g.lh + 4;
-        const width = g.cw * 9 + 12;
-        const x = std.math.clamp(p.x - @divTrunc(width, 2), 0, @max(0, d.Dx(im.r) - width));
-        const y = std.math.clamp(p.y - @divTrunc(row, 2), 0, @max(0, d.Dy(im.r) - row * 8));
-        var menu = Menu{ .r = d.Rect(x, y, x + width, y + row * 8), .row = row, .selected = null };
-        menu.select(p);
-        return menu;
+    first: i32,
+    count: i32,
+    const items = 8;
+    const bg = 0xeaffea;
+    const border = 0x88cc88;
+    const high = 0x448844;
+
+    fn labels(cook: bool, scroll: bool) [items]Str {
+        return .{ "cut", "paste", "snarf", "plumb", "look", "send", if (scroll) "noscroll" else "scroll", if (cook) "nocook" else "cook" };
+    }
+    fn open(im: mem.Image, font: *Font, p: d.Point, last: Action, cook: bool, scroll: bool) !Menu {
+        const row = font.height + 2;
+        const count = std.math.clamp(@divTrunc(d.Dy(im.r) - 10, row), 1, items);
+        const first = std.math.clamp(@as(i32, @backingInt(last)) - @divTrunc(count, 2), 0, items - count);
+        var width: i32 = 0;
+        for (labels(cook, scroll)) |label| width = @max(width, try font.stringWidth(label));
+        const gap: i32 = if (count < items) 18 else 0;
+        const w = width + gap + 8;
+        const h = row * count + 8;
+        const x = std.math.clamp(p.x - @divTrunc(w, 2), 0, @max(0, d.Dx(im.r) - w));
+        const y = std.math.clamp(p.y - 4 - (@as(i32, @backingInt(last)) - first) * row - @divTrunc(font.height, 2), 0, @max(0, d.Dy(im.r) - h));
+        const r = d.Rect(x, y, x + w, y + h);
+        var text = d.insetrect(r, 4);
+        text.min.x += gap;
+        return .{ .r = r, .text = text, .row = row, .first = first, .count = count, .selected = last };
+    }
+    fn center(m: Menu) d.Point {
+        const index = @as(i32, @backingInt(m.selected.?)) - m.first;
+        return d.Pt(m.text.min.x + @divTrunc(d.Dx(m.text), 2), m.text.min.y + index * m.row + @divTrunc(m.row, 2));
+    }
+    fn track(m: Menu) d.Rectangle {
+        var r = d.insetrect(m.r, 2);
+        r.max.x = r.min.x + 14;
+        return r;
     }
     fn select(m: *Menu, p: d.Point) void {
-        m.selected = if (d.ptinrect(p, m.r)) @fromBackingInt(@intCast(@divTrunc(p.y - m.r.min.y, m.row))) else null;
+        m.selected = null;
+        if (d.ptinrect(p, m.text)) {
+            m.selected = @fromBackingInt(@intCast(m.first + @divTrunc(p.y - m.text.min.y, m.row)));
+        } else if (m.count < items and d.ptinrect(p, m.track())) {
+            const r = m.track();
+            m.first = std.math.clamp(@divTrunc((p.y - r.min.y) * items, d.Dy(r)) - @divTrunc(m.count, 2), 0, items - m.count);
+        }
     }
     fn draw(m: Menu, font: *Font, im: mem.Image, cook: bool, scroll: bool) !void {
-        Grid.box(im, d.insetrect(m.r, -1), 0x004c4c);
-        Grid.box(im, m.r, 0xeaffff);
-        const entries = [_]Str{ "cut", "paste", "snarf", "plumb", "look", "send", if (scroll) "noscroll" else "scroll", if (cook) "nocook" else "cook" };
-        for (entries, 0..) |label, i| {
-            const y = m.r.min.y + @as(i32, @intCast(i)) * m.row;
+        Grid.box(im, m.r, border);
+        Grid.box(im, d.insetrect(m.r, 2), bg);
+        if (m.count < items) {
+            const r = m.track();
+            var thumb = r;
+            thumb.min.y += @divTrunc(d.Dy(r) * m.first, items);
+            thumb.max.y = r.min.y + @divTrunc(d.Dy(r) * (m.first + m.count), items);
+            Grid.box(im, thumb, border);
+            Grid.box(im, d.insetrect(thumb, 1), high);
+        }
+        for (labels(cook, scroll), 0..) |label, i| {
+            const index = @as(i32, @intCast(i)) - m.first;
+            if (index < 0 or index >= m.count) continue;
+            const y = m.text.min.y + index * m.row;
             const selected = m.selected == @as(Action, @fromBackingInt(@intCast(i)));
-            if (selected) Grid.box(im, d.Rect(m.r.min.x, y, m.r.max.x, y + m.row), 0x006666);
-            var x = m.r.min.x + 5;
+            if (selected) Grid.box(im, d.Rect(m.text.min.x - 2, y - 2, m.text.max.x + 2, y + m.row + 2), high);
+            var x = @divTrunc(m.text.min.x + m.text.max.x - try font.stringWidth(label), 2);
             for (label) |ch| {
                 const glyph = try font.glyph(ch) orelse continue;
-                glyph.render(im, d.Pt(x, y + 2), m.r, if (selected) 0xffffffff else 0xff);
+                glyph.render(im, d.Pt(x, y), m.r, if (selected) 0xeaffeaff else 0xff);
                 x += glyph.advance;
             }
         }
@@ -820,6 +863,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     editor.clip.attach(io, &env, &win);
     defer editor.clip.deinit(a);
     var menu: ?Menu = null;
+    var last: Action = .cut;
     var namebuf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&namebuf, "9term-text.{d}", .{std.Thread.getCurrentId()});
     var service: ?post.Service = listenText(io, a, &env, name) catch null;
@@ -973,6 +1017,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     popup.select(pos);
                     if (buttons != 2) {
                         if (buttons == 0) if (popup.selected) |act| {
+                            last = act;
                             editor.action(act, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
                         };
                         menu = null;
@@ -1003,7 +1048,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     if (buttons & 1 != 0) text.scroll +|= n else if (buttons & 4 != 0) text.scroll -|= n else if (buttons & 2 != 0) text.scroll = grid.lines.items.len * (size.h - y) / size.h;
                 } else if (buttons & 1 != 0) {
                     selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
-                } else if (pressed & 2 != 0) menu = Menu.open(screen, &grid, pos);
+                } else if (pressed & 2 != 0) {
+                    menu = try Menu.open(screen, &font, pos, last, editor.cook, editor.scroll);
+                    win.warp(menu.?.center());
+                }
                 dirty = true;
             },
         };
@@ -1187,6 +1235,30 @@ test "rio terminal uses Lucida bitmap, white page, I-beam caret and rune scroll 
     try grid.render(&text, &font, im);
     try t.expectEqual(0, grid.first);
     try t.expectEqual(0xcccccc, im.pixel(d.Pt(left, 1)));
+}
+
+test "9term menu remembers an action and scrolls in a short window" {
+    const t = std.testing;
+    var font = try Font.openAt(t.io, t.allocator, "src", "#9/font/lucm/unicode.9.font");
+    defer font.deinit();
+    font.height = 15;
+    var im = try mem.Image.init(t.allocator, d.Rect(0, 0, 200, 80), d.XRGB32);
+    defer im.deinit();
+    var menu = try Menu.open(im, &font, d.Pt(120, 40), .snarf, true, true);
+    try t.expectEqual(4, menu.count);
+    try t.expectEqual(0, menu.first);
+    menu.select(menu.center());
+    try t.expectEqual(Action.snarf, menu.selected.?);
+    const track = menu.track();
+    menu.select(d.Pt(track.min.x, track.max.y - 1));
+    try t.expectEqual(4, menu.first);
+    try t.expect(menu.selected == null);
+    menu.select(d.Pt(menu.text.min.x, menu.text.max.y - 1));
+    try t.expectEqual(Action.cook, menu.selected.?);
+    try menu.draw(&font, im, true, true);
+    try t.expectEqual(Menu.high, im.pixel(d.Pt(menu.text.min.x, menu.text.max.y)));
+    menu.select(d.Pt(0, 0));
+    try t.expect(menu.selected == null);
 }
 
 test "9term cooked line navigation and erasure respect held line boundaries" {
