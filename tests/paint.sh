@@ -19,6 +19,12 @@ static void key(Display *d, Window w, KeySym sym) {
     e.xkey.type = KeyPress;
     e.xkey.window = w;
     e.xkey.keycode = XKeysymToKeycode(d, sym);
+    if(sym=='|' || sym=='<' || sym=='>'){
+        int count;
+        KeySym *mapping=XGetKeyboardMapping(d,e.xkey.keycode,1,&count);
+        if(count>1 && mapping[0]!=sym && mapping[1]==sym) e.xkey.state=ShiftMask;
+        XFree(mapping);
+    }
     XSendEvent(d,w,False,KeyPressMask,&e);
 }
 static void click(Display *d, Window w, int x, int y) {
@@ -117,6 +123,11 @@ int main(int argc, char **argv){
                 click(d,w,81,550);
                 key(d,w,'0');
                 click(d,w,370,270);
+                const char *commands[]={">cat > filtered","c","<cat filtered","|cat"};
+                for(int i=0;i<4;i++){
+                    for(const char *p=commands[i];*p;p++) key(d,w,*p);
+                    if(i!=1) key(d,w,0xff0d);
+                }
                 key(d,w,'w');
                 key(d,w,0xff0d);
                 key(d,w,'q');
@@ -134,7 +145,7 @@ C
 cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
 kill -0 "$server"
 PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
-import subprocess,sys,tempfile,time
+import subprocess,sys,tempfile,time,os
 with tempfile.TemporaryDirectory() as tmp:
     path=tmp+'/canvas'
     def pic(center):
@@ -142,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return subprocess.check_output([sys.argv[1],"ppm","-3"],input=data.encode())
     with open(path,'wb') as f:
         f.write(pic('255 255 255'))
-    p=subprocess.Popen([sys.argv[1],"paint",path])
+    p=subprocess.Popen([os.path.abspath(sys.argv[1]),"paint",path],cwd=tmp)
     try:
         subprocess.run([sys.argv[2]],check=True,timeout=5)
         assert p.wait(timeout=10)==0
@@ -150,6 +161,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if p.poll() is None: p.kill()
         p.wait()
     assert open(path,'rb').read()==pic('104 55 43')
+    assert open(tmp+'/filtered','rb').read()==open(path,'rb').read()
     ppm=tmp+'/test.ppm'
     with open(ppm,'wb') as f:
         f.write(b'P3\n1 1\n255\n104 55 43\n')

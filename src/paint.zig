@@ -245,10 +245,52 @@ const Editor = struct {
         var input = file.readerStreaming(io, &buf);
         var im = try mem.readmemimage(e.a, &input.interface);
         errdefer im.deinit();
+        try e.replace(im);
+    }
+    fn replace(e: *Editor, im: Image) !void {
         if (d.Dx(im.r) > 65536 or d.Dy(im.r) > 65536 or @abs(im.r.min.x) > 100000 or @abs(im.r.min.y) > 100000) return error.CanvasTooLarge;
         if (e.canvas != null) try e.remember();
         e.canvas = im;
         e.center();
+    }
+    fn feed(io: Io, file: Io.File, im: Image) !void {
+        defer file.close(io);
+        var buf: [8192]u8 = undefined;
+        var stream = file.writerStreaming(io, &buf);
+        try mem.writememimage(im, &stream.interface);
+        try stream.interface.flush();
+    }
+    fn pipeline(e: *Editor, io: Io, env: *const std.process.Environ.Map, mode: u8, command: Str) !void {
+        const source = mode != '<';
+        const sink = mode != '>';
+        if (source and e.canvas == null) return error.EmptyCanvas;
+        const bin = try std.process.executableDirPathAlloc(io, e.a);
+        defer e.a.free(bin);
+        const nine = try std.fs.path.join(e.a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
+        defer e.a.free(nine);
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ nine, "rc", "-c", command },
+            .environ_map = env,
+            .stdin = if (source) .pipe else .ignore,
+            .stdout = if (sink) .pipe else .ignore,
+        });
+        defer child.kill(io);
+        // Read and write concurrently. A filter can fill stdout while it
+        // is still waiting for input that is larger than the pipe buffer.
+        var task = if (source) try io.concurrent(feed, .{ io, child.stdin.?, e.canvas.? }) else null;
+        if (task != null) child.stdin = null;
+        defer if (task) |*sender| sender.cancel(io) catch {};
+        var result: ?Image = null;
+        errdefer if (result) |*im| im.deinit();
+        if (sink) {
+            var buf: [8192]u8 = undefined;
+            var input = child.stdout.?.readerStreaming(io, &buf);
+            result = try mem.readmemimage(e.a, &input.interface);
+            _ = try input.interface.discardRemaining();
+        }
+        if (task) |*sender| try sender.await(io);
+        if (!(try child.wait(io)).success()) return error.FilterFailed;
+        if (result) |im| try e.replace(im);
     }
     fn write(e: *Editor, io: Io, path: Str) !void {
         const im = e.canvas orelse return error.EmptyCanvas;
@@ -307,14 +349,21 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                         10 => {
                             const path = std.mem.trim(u8, cmd.items[1..], " \t");
                             if (path.len != 0) {
-                                const result = if (cmd.items[0] == 'r') editor.load(io, path) else editor.write(io, path);
+                                const op = cmd.items[0];
+                                const result = switch (op) {
+                                    'r' => editor.load(io, path),
+                                    'w' => editor.write(io, path),
+                                    else => editor.pipeline(io, env, op, path),
+                                };
                                 result catch |err| {
                                     try win.label(@errorName(err));
                                     cmd.clearRetainingCapacity();
                                     continue;
                                 };
-                                filename.clearRetainingCapacity();
-                                try filename.appendSlice(a, path);
+                                if (op == 'r' or op == 'w') {
+                                    filename.clearRetainingCapacity();
+                                    try filename.appendSlice(a, path);
+                                }
                                 dirty = true;
                             }
                             cmd.clearRetainingCapacity();
@@ -324,6 +373,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                     }
                 } else switch (key) {
                     'q', 127 => return 0,
+                    '<', '>', '|' => try cmd.appendSlice(a, &.{ @intCast(key), ' ' }),
                     'w', 'r' => {
                         try cmd.appendSlice(a, &.{ @intCast(key), ' ' });
                         try cmd.appendSlice(a, filename.items);
