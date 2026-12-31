@@ -32,6 +32,65 @@ pub const Fields = struct {
     }
 };
 
+// upas/fs exposes bare addresses separated by spaces. Mail uses commas
+// between the same addresses in headers and reply drafts.
+pub fn addresses(a: Alloc, raw: Str, separator: Str) !Str {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var begin: usize = 0;
+    var quoted = false;
+    var escaped = false;
+    var angle = false;
+    var comment: usize = 0;
+    var done = false;
+    for (raw) |c| {
+        if (c == '\r' or c == '\n') continue;
+        if (escaped) {
+            escaped = false;
+            if (comment == 0 and !done) try out.append(a, c);
+            continue;
+        }
+        if (c == '\\') {
+            escaped = true;
+            if (comment == 0 and !done) try out.append(a, c);
+            continue;
+        }
+        if (comment != 0) {
+            if (c == '(') comment += 1;
+            if (c == ')') comment -= 1;
+            continue;
+        }
+        if (c == '"') quoted = !quoted;
+        if (!quoted) switch (c) {
+            '(' => {
+                comment = 1;
+                continue;
+            },
+            '<' => {
+                angle = true;
+                out.shrinkRetainingCapacity(begin);
+                continue;
+            },
+            '>' => {
+                angle = false;
+                done = true;
+                continue;
+            },
+            ' ', '\t' => continue,
+            ',' => if (!angle) {
+                if (out.items.len > begin) try out.appendSlice(a, separator);
+                begin = out.items.len;
+                done = false;
+                continue;
+            },
+            else => {},
+        };
+        if (!done) try out.append(a, c);
+    }
+    if (out.items.len > 0 and begin == out.items.len) out.shrinkRetainingCapacity(begin - separator.len);
+    return out.toOwnedSlice(a);
+}
+
 fn trim(s: Str) Str {
     return std.mem.trim(u8, s, " \t\r\n");
 }
@@ -113,6 +172,7 @@ pub const Message = struct {
     remote_id: ?usize = null,
     raw: Str,
     rawbody: Str = "",
+    raw_subject: Str = "",
     unixheader: Str = "",
     header: Str = "",
     body: Str = "",
@@ -150,7 +210,10 @@ pub const Message = struct {
                 val = try std.mem.concat(a, u8, &.{ val, " ", trim(rest[0..e]) });
                 rest = rest[@min(e + 1, rest.len)..];
             }
-            if (!m.fields.contains(key)) try m.fields.put(a, key, try words(a, val));
+            if (!m.fields.contains(key)) {
+                if (eq(key, "subject")) m.raw_subject = val;
+                try m.fields.put(a, key, try words(a, val));
+            }
             m.header = start[0 .. start.len - rest.len];
         }
         const content = m.field("content-type");
@@ -233,4 +296,13 @@ test "MIME text transfer and character set decoding" {
     defer arena.deinit();
     const m = try Message.parse(arena.allocator(), "Content-Type: text/plain; charset=windows-1252\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=80 10", 0);
     try std.testing.expectEqualStrings("€ 10", m.body);
+}
+
+test "mailbox addresses keep quoted local parts and strip display names and comments" {
+    const t = std.testing;
+    const list = try addresses(t.allocator,
+        \\"Name, First" <first@example.invalid>, (nested (comment)) "x,y"@example.invalid, <third@example.invalid>, ,
+    , ", ");
+    defer t.allocator.free(list);
+    try t.expectEqualStrings("first@example.invalid, \"x,y\"@example.invalid, third@example.invalid", list);
 }
