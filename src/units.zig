@@ -83,16 +83,38 @@ const Unit = struct {
         }
         if (@trunc(exponent.value) != exponent.value) try p.issue(error.BadExponent);
         var n: u32 = @intFromFloat(@abs(exponent.value));
-        var base = a;
+        const divide = exponent.value < 0;
         var result: Unit = .{};
-        // Use the original evaluation order for ordinary powers. Bound
-        // work for very large exponents with exponentiation by squaring.
-        if (n <= 4096) {
-            while (n > 0) : (n -= 1) result = try result.product(base, exponent.value < 0, p);
-        } else while (n > 0) : (n >>= 1) {
-            if (n & 1 != 0) result = try result.product(base, exponent.value < 0, p);
-            if (n > 1) base = try base.product(base, false, p);
+        if (n <= 65536) {
+            while (n > 0) : (n -= 1) result = try result.product(a, divide, p);
+            return result;
         }
+
+        // A huge exponent must not force billions of multiplications.
+        // Each overflow resets the product to one, starting an identical
+        // cycle. Underflow leaves it zero for all remaining steps.
+        const power_dim: i8 = @bitCast(@as(u8, @truncate(n)));
+        for (&result.dim, a.dim) |*d, x| d.* = x *% (if (divide) -%power_dim else power_dim);
+        if (a.value == 0) {
+            if (divide) while (n > 0) : (n -= 1) try p.issue(error.DivZero);
+            result.value = 0;
+            return result;
+        }
+        const step = @log(@abs(a.value)) * (if (divide) @as(f64, -1) else 1);
+        const total = step * @as(f64, @floatFromInt(n));
+        if (total < -695) {
+            try p.issue(if (divide) error.UnderflowDivide else error.UnderflowMultiply);
+            result.value = 0;
+            return result;
+        }
+        if (total > 695) {
+            const cycle: u32 = @as(u32, @intFromFloat(695 / step)) + 1;
+            while (n >= cycle) : (n -= cycle) {
+                try p.issue(if (divide) error.OverflowDivide else error.OverflowMultiply);
+            }
+        }
+        const remaining: f64 = @floatFromInt(n);
+        result.value = std.math.pow(f64, a.value, if (divide) -remaining else remaining);
         return result;
     }
 
@@ -137,20 +159,29 @@ const Unit = struct {
 };
 
 const Database = struct {
+    aliases: std.heap.ArenaAllocator,
     units: std.StringHashMapUnmanaged(Unit) = .empty,
     names: [15]Str = @splat(""),
     count: usize = 1,
     last_name: Str = "",
 
-    fn lookup(db: *const Database, name: Str) ?Unit {
+    fn lookup(db: *Database, name: Str, p: *Parser) !?Unit {
         var key = name;
-        var factor: f64 = 1;
+        var factor: Unit = .{};
         outer: while (key.len != 0) {
-            if (db.units.get(key)) |u| return .{ .value = u.value * factor, .dim = u.dim };
+            if (db.units.get(key)) |u| {
+                if (name.len == key.len) return u;
+                // Like lookup in units.y, keep the resolved unit, including
+                // its fallback value if fmul diagnosed an out-of-range prefix.
+                const unit = try u.product(factor, false, p);
+                const a = db.aliases.allocator();
+                try db.units.put(a, try a.dupe(u8, name), unit);
+                return unit;
+            }
             for (prefixes) |prefix| {
                 if (std.mem.startsWith(u8, key, prefix[0])) {
                     key = key[prefix[0].len..];
-                    factor *= prefix[1];
+                    factor = try factor.product(.{ .value = prefix[1] }, false, p);
                     continue :outer;
                 }
             }
@@ -159,7 +190,7 @@ const Database = struct {
         return null;
     }
 
-    fn load(db: *Database, gpa: std.mem.Allocator, source: Str, verbose: bool, out: *Writer) !void {
+    fn load(db: *Database, source: Str, verbose: bool, out: *Writer) !void {
         var lines = std.mem.splitScalar(u8, source, '\n');
         var n: usize = 0;
         var errors: usize = 0;
@@ -193,7 +224,7 @@ const Database = struct {
                 };
             }
             unit.dim[0] = 1;
-            const previous = try db.units.fetchPut(gpa, name, unit);
+            const previous = try db.units.fetchPut(db.aliases.allocator(), name, unit);
             if (previous != null) {
                 try parser.diagnostic(error.Redefinition, name);
             } else if (verbose) {
@@ -212,7 +243,7 @@ fn operator(c: u21) bool {
 }
 
 const Parser = struct {
-    db: *const Database,
+    db: *Database,
     rest: Str,
     last_name: Str,
     line: Str,
@@ -220,7 +251,7 @@ const Parser = struct {
     out: *Writer,
     errors: *usize,
 
-    fn init(db: *const Database, line: Str, n: usize, out: *Writer, errors: *usize, last_name: Str) Parser {
+    fn init(db: *Database, line: Str, n: usize, out: *Writer, errors: *usize, last_name: Str) Parser {
         return .{ .db = db, .rest = std.mem.trimStart(u8, line, " \t"), .line = line, .n = n, .out = out, .errors = errors, .last_name = last_name };
     }
 
@@ -262,7 +293,7 @@ const Parser = struct {
             else => blk: {
                 const key = p.name();
                 if (key.len == 0) return error.Syntax;
-                if (p.db.lookup(key)) |unit| break :blk unit;
+                if (try p.db.lookup(key, p)) |unit| break :blk unit;
                 try p.issue(error.Undefined);
                 break :blk Unit{};
             },
@@ -317,7 +348,7 @@ const Parser = struct {
     }
 
     fn diagnostic(p: *Parser, err: anyerror, name_: Str) !void {
-        if (err == error.WriteFailed or err == error.TooManyErrors) return err;
+        if (err == error.OutOfMemory or err == error.WriteFailed or err == error.TooManyErrors) return err;
         const out = p.out;
         try out.print("{d}: {s}\n\t", .{ p.n, p.line });
         switch (err) {
@@ -343,7 +374,7 @@ const Parser = struct {
     }
 };
 
-fn interact(db: *const Database, in: *Io.Reader, out: *Writer) !void {
+fn interact(db: *Database, in: *Io.Reader, out: *Writer) !void {
     var n: usize = 0;
     var have: Unit = .{};
     var name: [4 * max_name]u8 = undefined;
@@ -404,9 +435,9 @@ pub fn run(io: Io, gpa: std.mem.Allocator, root: ?Str, argv: []const [:0]const u
         return 1;
     } else database;
     defer if (path != null) gpa.free(source);
-    var db: Database = .{};
-    defer db.units.deinit(gpa);
-    db.load(gpa, source, verbose, out) catch |err| if (err == error.TooManyErrors) return 1 else return err;
+    var db: Database = .{ .aliases = std.heap.ArenaAllocator.init(gpa) };
+    defer db.aliases.deinit();
+    db.load(source, verbose, out) catch |err| if (err == error.TooManyErrors) return 1 else return err;
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
     interact(&db, &input.interface, out) catch |err| if (err == error.TooManyErrors) return 1 else return err;
@@ -415,11 +446,11 @@ pub fn run(io: Io, gpa: std.mem.Allocator, root: ?Str, argv: []const [:0]const u
 
 test "units database, prefix expansion, dimension arithmetic and temperatures" {
     const gpa = std.testing.allocator;
-    var db: Database = .{};
-    defer db.units.deinit(gpa);
+    var db: Database = .{ .aliases = std.heap.ArenaAllocator.init(gpa) };
+    defer db.aliases.deinit();
     var out = Writer.Allocating.init(gpa);
     defer out.deinit();
-    try db.load(gpa, database, false, &out.writer);
+    try db.load(database, false, &out.writer);
     try std.testing.expectEqualStrings("", out.written());
     var in = Io.Reader.fixed("inch\ncm\n3 meters²\ncm²\n32 °F\n°C\n");
     try interact(&db, &in, &out.writer);
@@ -436,24 +467,24 @@ test "units bounds rune counts and consumes the full physical line" {
     try std.testing.expectEqualStrings("next", (try inputLine(&in, &buf)).?);
     try std.testing.expect(try inputLine(&in, &buf) == null);
     const gpa = std.testing.allocator;
-    var db: Database = .{};
-    defer db.units.deinit(gpa);
+    var db: Database = .{ .aliases = std.heap.ArenaAllocator.init(gpa) };
+    defer db.aliases.deinit();
     var out = Writer.Allocating.init(gpa);
     defer out.deinit();
     const name = std.mem.asBytes(&full)[0 .. 2 * max_name];
     const source = name.* ++ "extra #\nlast #".*;
-    try db.load(gpa, &source, false, &out.writer);
+    try db.load(&source, false, &out.writer);
     try std.testing.expect(db.units.contains(name));
     try std.testing.expect(!db.units.contains("last"));
 }
 
 test "units diagnoses dimensions, retains the prompt and caps repeated errors" {
     const gpa = std.testing.allocator;
-    var db: Database = .{};
-    defer db.units.deinit(gpa);
+    var db: Database = .{ .aliases = std.heap.ArenaAllocator.init(gpa) };
+    defer db.aliases.deinit();
     var out = Writer.Allocating.init(gpa);
     defer out.deinit();
-    try db.load(gpa, "m #\ns #\n", false, &out.writer);
+    try db.load("m #\ns #\n", false, &out.writer);
     var in = Io.Reader.fixed("m+s\nm\n0 s\n?\n");
     try interact(&db, &in, &out.writer);
     try std.testing.expectEqualStrings("you have: 0: m+s\n\tadd must be like units\n0: m+s\n\tadd must be like units\n" ++
@@ -462,4 +493,24 @@ test "units diagnoses dimensions, retains the prompt and caps repeated errors" {
     var many = Io.Reader.fixed("bad bad bad bad bad bad\n");
     try std.testing.expectError(error.TooManyErrors, interact(&db, &many, &out.writer));
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "too many errors\n"));
+}
+
+test "units caches resolved prefixes and repeats overflow diagnostics for powers" {
+    const gpa = std.testing.allocator;
+    var db: Database = .{ .aliases = std.heap.ArenaAllocator.init(gpa) };
+    defer db.aliases.deinit();
+    var out = Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try db.load("m #\nbig 1e295 m\nsmall 1e-295 m\n", false, &out.writer);
+    var in = Io.Reader.fixed("yottabig\nyottabig\nm\nyoctosmall\nyoctosmall\nm\n");
+    try interact(&db, &in, &out.writer);
+    try std.testing.expectEqualStrings("you have: 0: yottabig\n\toverflow in multiply\n" ++
+        "you have: you want: \t* 1\n\t/ 1\n" ++
+        "you have: 2: yoctosmall\n\tunderflow in multiply\n" ++
+        "you have: you want: \t* 0\n3: m\n\tdivision by zero\n\t/ 1\nyou have: \n", out.written());
+    var huge = Io.Reader.fixed("m^100000\nm\n0.99^(0-100000)\n2^1000000000\n");
+    try std.testing.expectError(error.TooManyErrors, interact(&db, &huge, &out.writer));
+    try std.testing.expect(std.mem.find(u8, out.written(), "\t* 1 / m^97\n\t/ 1 m^97\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "overflow in divide\n") != null);
+    try std.testing.expectEqual(6, std.mem.count(u8, out.written(), "2: 2^1000000000\n\toverflow in multiply\n"));
 }
