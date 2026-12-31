@@ -31,8 +31,11 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
     unsigned n;
     for(int i=0;i<100;i++){
         XQueryTree(d,root,&root,&parent,&wins,&n);
-        if(n){
-            Window w=wins[0];
+        // Replacing a selection may also create a hidden clipboard owner.
+        for(unsigned j=0;j<n;j++){
+            Window w=wins[j];
+            XWindowAttributes attr;
+            if(!XGetWindowAttributes(d,w,&attr) || attr.map_state!=IsViewable) continue;
             char *s=0;
             XFetchName(d,w,&s);
             if(argc>1 && !strcmp(argv[1],"cursor") && s && !strcmp(s,"Zig test")){
@@ -180,11 +183,11 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                         unsigned mask;
                         Window child,rt;
                         for(int wait=0;wait<100;wait++){
-                            if(XQueryPointer(d,w,&rt,&child,&rx,&ry,&x,&y,&mask) && x==92 && y==59) break;
+                            if(XQueryPointer(d,w,&rt,&child,&rx,&ry,&x,&y,&mask) && x==92 && y==61) break;
                             usleep(20000);
                         }
-                        if(x!=92 || y!=59){
-                            fprintf(stderr,"reverse search pointer at %d,%d instead of 92,59\n",x,y);
+                        if(x!=92 || y!=61){
+                            fprintf(stderr,"reverse search pointer at %d,%d instead of 92,61\n",x,y);
                             return 42;
                         }
                     }
