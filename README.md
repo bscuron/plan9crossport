@@ -35,6 +35,7 @@ use the `.exe` suffix.
 | `units [-v] [file]` | Convert dimensional expressions with the embedded units database or a custom file |
 | `graph [options]` | Generate plot instructions from data, including overlays and logarithmic scales |
 | `hoc [file ...] [-e expression]` | Evaluate floating point expressions, functions and control flow |
+| `dc [file]` | Run a reverse Polish desk calculator with decimal scales, registers and macros |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
