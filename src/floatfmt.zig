@@ -35,7 +35,10 @@ pub const Format = struct {
             fmt.before = s[0..i];
             i += 1;
             while (i < s.len) : (i += 1) switch (s[i]) {
-                '+', ' ' => fmt.sign = s[i],
+                '+' => fmt.sign = '+',
+                ' ' => if (fmt.sign == null) {
+                    fmt.sign = ' ';
+                },
                 '-' => fmt.left = true,
                 '0' => fmt.zero = true,
                 '#' => fmt.alternate = true,
@@ -113,14 +116,19 @@ pub const Format = struct {
     }
 
     pub fn print(fmt: Format, out: *Writer, v: f64, constant: bool) !void {
-        try literal(out, fmt.before);
+        // seq -w changes every leading space of the completed line, even
+        // those supplied by a literal prefix or the space sign flag.
+        const prefix = if (constant) std.mem.trimStart(u8, fmt.before, " ") else fmt.before;
+        try out.splatByteAll('0', fmt.before.len - prefix.len);
+        try literal(out, prefix);
+        const leading = constant and prefix.len == 0;
         if (fmt.verb != 0) {
             var buf: [600]u8 = undefined;
             const number = try fmt.render(&buf, @abs(v));
-            const sign: ?u8 = if (std.math.signbit(v)) '-' else fmt.sign;
+            const sign: ?u8 = if (v < 0) '-' else fmt.sign;
             const pad = fmt.width -| (number.len + @as(usize, @intFromBool(sign != null)));
-            if (!fmt.left and !fmt.zero) try out.splatByteAll(if (constant and fmt.before.len == 0) '0' else ' ', pad);
-            if (sign) |c| try out.writeByte(c);
+            if (!fmt.left and !fmt.zero) try out.splatByteAll(if (leading) '0' else ' ', pad);
+            if (sign) |c| try out.writeByte(if (leading and c == ' ') '0' else c);
             if (!fmt.left and fmt.zero) try out.splatByteAll('0', pad);
             try out.writeAll(number);
             if (fmt.left) try out.splatByteAll(' ', pad);

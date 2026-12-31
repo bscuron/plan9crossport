@@ -40,8 +40,32 @@ const Sequence = struct {
     }
 };
 
-fn atof(s: Str) f64 {
-    return std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \r\n\t")) catch 0;
+// C atof consumes the longest valid prefix and accepts hexadecimal
+// significands. Zig's parser otherwise accepts underscores and needs the
+// whole string, so delimit the token before converting it.
+fn atof(input: Str) f64 {
+    const s = std.mem.trimStart(u8, input, &std.ascii.whitespace);
+    if (s.len == 0) return 0;
+    var i: usize = @intFromBool(s[0] == '-' or s[0] == '+');
+    if (std.ascii.startsWithIgnoreCase(s[i..], "inf") or std.ascii.startsWithIgnoreCase(s[i..], "nan")) return std.math.nan(f64);
+    const hex = std.ascii.startsWithIgnoreCase(s[i..], "0x");
+    if (hex) i += 2;
+    var dot = false;
+    while (i < s.len) : (i += 1) {
+        if (if (hex) std.ascii.isHex(s[i]) else std.ascii.isDigit(s[i])) continue;
+        if (s[i] != '.' or dot) break;
+        dot = true;
+    }
+    const marker: u8 = if (hex) 'p' else 'e';
+    if (i < s.len and std.ascii.toLower(s[i]) == marker) {
+        var j = i + 1;
+        if (j < s.len and (s[j] == '+' or s[j] == '-')) j += 1;
+        if (j < s.len and std.ascii.isDigit(s[j])) {
+            while (j < s.len and std.ascii.isDigit(s[j])) j += 1;
+            i = j;
+        }
+    }
+    return std.fmt.parseFloat(f64, s[0..i]) catch 0;
 }
 
 pub fn run(argv: Args, out: *Writer) !u8 {
@@ -82,6 +106,11 @@ pub fn run(argv: Args, out: *Writer) !u8 {
 
 test "seq ranges and formats" {
     const cases = [_]struct { Args, Str }{
+        .{ &.{ "0x1", "0x1.ap1extra" }, "1\n2\n3\n" },
+        .{ &.{ "1_2", "  2e+tail" }, "1\n2\n" },
+        .{ &.{ "-w", "-f", "  % 5g", "-1", "1" }, "00000-1\n0000000\n0000001\n" },
+        .{ &.{ "-w", "-f", "  hi %5g", "1" }, "00hi     1\n" },
+        .{ &.{ "-f", "%+ g", "-0", "1" }, "+0\n+1\n" },
         .{ &.{"3"}, "1\n2\n3\n" },
         .{ &.{ "-w", "0", ".05", ".1" }, "0.00\n0.05\n0.10\n" },
         .{ &.{ "3", "-2", "-1" }, "3\n1\n-1\n" },
