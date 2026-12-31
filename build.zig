@@ -17,7 +17,8 @@ pub fn build(b: *std.Build) void {
         mod.linkSystemLibrary("gdi32", .{});
     }
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
-    b.installArtifact(exe);
+    const installed = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&installed.step);
     if (target.result.os.tag == .macos) {
         b.installDirectory(.{ .source_dir = b.path("mac"), .install_dir = .prefix, .install_subdir = "mac" });
         for ([_][]const u8{ "mac/9term.app/Contents/MacOS/9term", "mac/Plumb.app/Contents/MacOS/plumb" }) |dest| {
@@ -38,14 +39,30 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(.{ .source_dir = b.path("man"), .install_dir = .prefix, .install_subdir = "man", .exclude_extensions = &.{ "mkfile", "mkindex", "secindex" } });
     b.installDirectory(.{ .source_dir = b.path("plumb"), .install_dir = .prefix, .install_subdir = "plumb" });
     b.installDirectory(.{ .source_dir = b.path("news"), .install_dir = .prefix, .install_subdir = "news" });
-    const copies = b.option(bool, "copies", "Install a separate executable for every command") orelse true;
+    b.installFile("proto/allproto", "proto/allproto");
+    const copies = b.option(bool, "copies", "Install separate copies (true) or only the manifest (false). Default uses hard links");
     const suffix = mod.resolved_target.?.result.exeFileExt();
     const commands = @import("src/command.zig");
     const base = std.meta.fieldNames(commands.Command);
     const names = b.allocator.alloc([]const u8, base.len + commands.aliases.len) catch @panic("OOM");
     for (base, 0..) |name, i| names[i] = name;
     @memcpy(names[base.len..], &commands.aliases);
-    if (!copies) {
+    if (copies == null) {
+        const installer = b.addExecutable(.{
+            .name = "install_commands",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/install_commands.zig"),
+                .target = b.graph.host,
+            }),
+        });
+        const link = b.addRunArtifact(installer);
+        link.has_side_effects = true;
+        link.step.dependOn(&installed.step);
+        link.addDirectoryArg2(.{ .relative = .{ .base = .install_bin } }, .{});
+        link.addArg(b.fmt("9{s}", .{suffix}));
+        for (names) |name| link.addArg(b.fmt("{s}{s}", .{ name, suffix }));
+        b.getInstallStep().dependOn(&link.step);
+    } else if (!copies.?) {
         const contents = std.mem.join(b.allocator, "\n", names) catch @panic("OOM");
         const manifest = b.addWriteFiles().add("commands", b.fmt("{s}\n", .{contents}));
         b.getInstallStep().dependOn(&b.addInstallFileWithDir(manifest, .prefix, "commands").step);
