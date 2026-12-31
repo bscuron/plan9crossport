@@ -397,3 +397,15 @@ compare sed '2a\
 appended'
 compare sed '2,4c\
 changed'
+
+printf 'red 3\nblue 2\nred 9\n' > "$tmp/input"
+compare awk '{ print NR, NF, $1, $2 * 3 }'
+compare awk '/red/ {sum += $2} END {print sum}'
+compare awk -v start=2 'NR>=start {print $NF}'
+compare awk 'BEGIN {OFS=":"} {a[$1]+=$2} END {print a["red"],a["blue"]}'
+compare awk 'function square(x) {return x*x} {printf "%s=%03d\n",$1,square($2)}'
+compare awk '{gsub(/e/,"E",$1); print}'
+compare awk '$1 ~ /^b/,$2 == 9'
+compare awk 'BEGIN {for(i=0;i<4;i++) print i^2}'
+compare awk 'BEGIN{print length("abc"),substr("12345",2,3),index("abc","c")}'
+compare awk 'BEGIN{n=split("x:y:z",t,":"); print n,t[2]}'

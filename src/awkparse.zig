@@ -1,0 +1,328 @@
+const std = @import("std");
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+
+pub fn eq(x: Str, y: Str) bool {
+    return std.mem.eql(u8, x, y);
+}
+pub fn oneOf(x: Str, choices: []const Str) bool {
+    for (choices) |s| if (eq(x, s)) return true;
+    return false;
+}
+
+pub const Node = struct {
+    kind: enum { number, string, regex, name, field, array, call, unary, postfix, binary, conditional, block, stmt, branch, loop, each, iterate },
+    text: Str = "",
+    x: ?*Node = null,
+    y: ?*Node = null,
+    z: ?*Node = null,
+    body: ?*Node = null,
+    args: []const *Node = &.{},
+};
+
+pub const Rule = struct {
+    phase: enum { begin, record, end } = .record,
+    pattern: ?*Node = null,
+    last: ?*Node = null,
+    active: bool = false,
+    action: ?*Node = null,
+};
+
+pub const Function = struct { parameters: []const *Node, body: *Node };
+pub const Program = struct {
+    rules: std.ArrayList(Rule) = .empty,
+    functions: std.StringHashMapUnmanaged(Function) = .empty,
+};
+
+const Token = struct {
+    kind: enum { name, number, string, symbol, eof },
+    text: Str,
+    adjacent: bool = false,
+};
+
+pub fn numberLength(s: Str) usize {
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    }
+    if (i < s.len and std.ascii.toLower(s[i]) == 'e') {
+        const end = i;
+        i += 1;
+        if (i < s.len and (s[i] == '-' or s[i] == '+')) i += 1;
+        if (i == s.len or !std.ascii.isDigit(s[i])) return end;
+        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    }
+    return i;
+}
+
+pub fn decode(a: Allocator, s: Str) !Str {
+    var result: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        var c = s[i];
+        if (c == '\\' and i + 1 < s.len) {
+            i += 1;
+            c = s[i];
+            if (c >= '0' and c <= '7') {
+                var n: u8 = c - '0';
+                for (0..2) |_| {
+                    if (i + 1 >= s.len or s[i + 1] < '0' or s[i + 1] > '7') break;
+                    i += 1;
+                    n = n *% 8 +% (s[i] - '0');
+                }
+                c = n;
+            } else c = switch (c) {
+                't' => '\t',
+                'b' => 8,
+                'n' => '\n',
+                'r' => '\r',
+                'f' => 12,
+                'v' => 11,
+                'a' => 7,
+                else => c,
+            };
+        }
+        try result.append(a, c);
+    }
+    return result.items;
+}
+
+const Parser = struct {
+    a: Allocator,
+    rest: Str,
+    token: Token = undefined,
+    depth: usize = 0,
+
+    fn lex(p: *Parser) !Token {
+        const original = p.rest.len;
+        while (true) {
+            p.rest = std.mem.trimStart(u8, p.rest, " \t\r");
+            if (p.rest.len == 0) return .{ .kind = .eof, .text = "" };
+            if (p.rest[0] == '#') {
+                p.rest = p.rest[std.mem.findScalar(u8, p.rest, '\n') orelse p.rest.len ..];
+                continue;
+            }
+            if (std.mem.startsWith(u8, p.rest, "\\\n")) {
+                p.rest = p.rest[2..];
+                continue;
+            }
+            break;
+        }
+        const s = p.rest;
+        var n: usize = 1;
+        var kind: @FieldType(Token, "kind") = .symbol;
+        if (std.ascii.isAlphabetic(s[0]) or s[0] == '_') {
+            kind = .name;
+            while (n < s.len and (std.ascii.isAlphanumeric(s[n]) or s[n] == '_')) n += 1;
+        } else if (std.ascii.isDigit(s[0]) or (s[0] == '.' and s.len > 1 and std.ascii.isDigit(s[1]))) {
+            kind = .number;
+            n = numberLength(s);
+        } else if (s[0] == '"') {
+            while (n < s.len and s[n] != '"') : (n += 1) {
+                if (s[n] == '\n') return error.MissingQuote;
+                if (s[n] == '\\') n += 1;
+            }
+            if (n >= s.len) return error.MissingQuote;
+            p.rest = s[n + 1 ..];
+            return .{ .kind = .string, .text = try decode(p.a, s[1..n]) };
+        } else if (s.len >= 2 and oneOf(s[0..2], &.{ "++", "--", "==", ">=", "<=", "!=", "!~", "||", "&&", "+=", "-=", "*=", "/=", "%=", "^=", "**", ">>" })) n = 2;
+        p.rest = s[n..];
+        return .{ .kind = kind, .text = s[0..n], .adjacent = s.len == original };
+    }
+
+    fn advance(p: *Parser) !void {
+        p.token = try p.lex();
+    }
+    fn is(p: *Parser, s: Str) bool {
+        return (p.token.kind == .symbol or p.token.kind == .name) and eq(p.token.text, s);
+    }
+    fn take(p: *Parser, s: Str) !bool {
+        if (!p.is(s)) return false;
+        try p.advance();
+        return true;
+    }
+    fn need(p: *Parser, s: Str) !void {
+        if (!try p.take(s)) return error.Syntax;
+    }
+    fn breaks(p: *Parser) !void {
+        while (try p.take("\n") or try p.take(";")) {}
+    }
+    fn node(p: *Parser, value: Node) !*Node {
+        const result = try p.a.create(Node);
+        result.* = value;
+        return result;
+    }
+
+    fn list(p: *Parser, end: Str) anyerror![]const *Node {
+        var items: std.ArrayList(*Node) = .empty;
+        if (end.len != 0 and try p.take(end)) return items.items;
+        while (true) {
+            try items.append(p.a, try p.expr(1));
+            if (!try p.take(",")) break;
+            try p.breaks();
+        }
+        if (end.len != 0) try p.need(end);
+        return items.items;
+    }
+
+    fn primary(p: *Parser) anyerror!*Node {
+        const t = p.token;
+        if (p.is("/")) {
+            var n: usize = 0;
+            var class = false;
+            while (n < p.rest.len) : (n += 1) {
+                const c = p.rest[n];
+                if (c == '/' and !class) break;
+                if (c == '[') class = true;
+                if (c == ']') class = false;
+                if (c == '\\') n += 1;
+            }
+            if (n >= p.rest.len) return error.MissingSlash;
+            const s = p.rest[0..n];
+            p.rest = p.rest[n + 1 ..];
+            try p.advance();
+            return p.node(.{ .kind = .regex, .text = s });
+        }
+        try p.advance();
+        switch (t.kind) {
+            .string => return p.node(.{ .kind = .string, .text = t.text }),
+            .number => return p.node(.{ .kind = .number, .text = t.text }),
+            .name => {
+                if (try p.take("[")) return p.node(.{ .kind = .array, .text = t.text, .args = try p.list("]") });
+                if (try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")") });
+                if (eq(t.text, "length")) return p.node(.{ .kind = .call, .text = t.text });
+                return p.node(.{ .kind = .name, .text = t.text });
+            },
+            .symbol => {
+                if (eq(t.text, "(")) {
+                    const x = try p.expr(1);
+                    try p.need(")");
+                    return x;
+                }
+                if (eq(t.text, "$")) return p.node(.{ .kind = .field, .x = try p.expr(13) });
+                if (oneOf(t.text, &.{ "-", "+", "!", "++", "--" })) return p.node(.{ .kind = .unary, .text = t.text, .x = try p.expr(10) });
+            },
+            else => {},
+        }
+        return error.ExpectedExpression;
+    }
+
+    fn expr(p: *Parser, min: u8) anyerror!*Node {
+        if (p.depth > 128) return error.TooDeep;
+        p.depth += 1;
+        defer p.depth -= 1;
+        var x = try p.primary();
+        while (true) {
+            const t = p.token;
+            const prec: u8 = if (t.kind == .number or t.kind == .string) 7 else if (t.kind == .name) blk: {
+                if (eq(t.text, "in")) break :blk 5;
+                if (oneOf(t.text, &.{ "else", "while", "print", "printf", "exit", "next", "return" })) break;
+                break :blk 7;
+            } else if (oneOf(t.text, &.{ "=", "+=", "-=", "*=", "/=", "%=", "^=" })) 1 else if (eq(t.text, "?")) 2 else if (eq(t.text, "||")) 3 else if (eq(t.text, "&&")) 4 else if (oneOf(t.text, &.{ "~", "!~" })) 5 else if (oneOf(t.text, &.{ "==", "!=", "<", ">", "<=", ">=" })) 6 else if (oneOf(t.text, &.{ "(", "$" })) 7 else if (oneOf(t.text, &.{ "+", "-" })) 8 else if (oneOf(t.text, &.{ "*", "/", "%" })) 9 else if (oneOf(t.text, &.{ "^", "**" })) 11 else if (oneOf(t.text, &.{ "++", "--" })) 12 else break;
+            if (prec < min) break;
+            if (prec != 7) try p.advance();
+            if (prec == 12) {
+                x = try p.node(.{ .kind = .postfix, .text = t.text, .x = x });
+            } else if (prec == 2) {
+                const y = try p.expr(1);
+                try p.need(":");
+                x = try p.node(.{ .kind = .conditional, .x = x, .y = y, .z = try p.expr(1) });
+            } else {
+                if (prec == 3 or prec == 4) try p.breaks();
+                x = try p.node(.{ .kind = .binary, .text = if (prec == 7) "concat" else t.text, .x = x, .y = try p.expr(if (prec == 1 or prec == 11) prec else prec + 1) });
+            }
+        }
+        return x;
+    }
+
+    fn statement(p: *Parser) anyerror!*Node {
+        if (p.depth > 128) return error.TooDeep;
+        p.depth += 1;
+        defer p.depth -= 1;
+        try p.breaks();
+        const keyword = p.token.text;
+        if (try p.take("{")) {
+            var stmts: std.ArrayList(*Node) = .empty;
+            try p.breaks();
+            while (!try p.take("}")) {
+                try stmts.append(p.a, try p.statement());
+                try p.breaks();
+            }
+            return p.node(.{ .kind = .block, .args = stmts.items });
+        }
+        if (try p.take("if") or try p.take("while")) {
+            try p.need("(");
+            const cond = try p.expr(1);
+            try p.need(")");
+            const body = try p.statement();
+            if (eq(keyword, "while")) return p.node(.{ .kind = .loop, .y = cond, .body = body });
+            try p.breaks();
+            return p.node(.{ .kind = .branch, .x = cond, .y = body, .z = if (try p.take("else")) try p.statement() else null });
+        }
+        if (try p.take("for")) {
+            try p.need("(");
+            const x = if (p.is(";")) null else try p.expr(1);
+            if (x != null and x.?.kind == .binary and eq(x.?.text, "in")) {
+                try p.need(")");
+                return p.node(.{ .kind = .each, .x = x.?.x, .y = x.?.y, .body = try p.statement() });
+            }
+            try p.need(";");
+            const cond = if (p.is(";")) null else try p.expr(1);
+            try p.need(";");
+            const step = if (p.is(")")) null else try p.expr(1);
+            try p.need(")");
+            return p.node(.{ .kind = .loop, .x = x, .y = cond, .z = step, .body = try p.statement() });
+        }
+        if (try p.take("do")) {
+            const body = try p.statement();
+            try p.breaks();
+            try p.need("while");
+            try p.need("(");
+            const cond = try p.expr(1);
+            try p.need(")");
+            return p.node(.{ .kind = .iterate, .y = cond, .body = body });
+        }
+        if (p.token.kind == .name and oneOf(keyword, &.{ "print", "printf", "next", "nextfile", "break", "continue", "exit", "delete", "return" })) {
+            try p.advance();
+            const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof;
+            const args = if (empty) &.{} else if (oneOf(keyword, &.{ "print", "printf" }) and try p.take("(")) try p.list(")") else try p.list("");
+            return p.node(.{ .kind = .stmt, .text = keyword, .args = args });
+        }
+        return p.expr(1);
+    }
+};
+
+pub fn parse(a: Allocator, source: Str) !Program {
+    var p = Parser{ .a = a, .rest = source };
+    var result = Program{};
+    try p.advance();
+    while (true) {
+        try p.breaks();
+        if (p.token.kind == .eof) break;
+        if (try p.take("function") or try p.take("func")) {
+            const name = p.token.text;
+            try p.advance();
+            try p.need("(");
+            const parameters = try p.list(")");
+            try result.functions.put(a, name, .{ .parameters = parameters, .body = try p.statement() });
+            continue;
+        }
+        var rule = Rule{};
+        if (try p.take("BEGIN")) rule.phase = .begin else if (try p.take("END")) rule.phase = .end else if (!p.is("{")) {
+            rule.pattern = try p.expr(1);
+            if (try p.take(",")) rule.last = try p.expr(1);
+        }
+        if (rule.phase != .record or p.is("{")) rule.action = try p.statement();
+        try result.rules.append(a, rule);
+    }
+    return result;
+}
+
+test "parse awk rules and nested control flow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try parse(arena.allocator(), "BEGIN {FS=\":\"} /x/,NR==9 { for(i=1;i<=NF;i++) x[$i]++ } END {for(k in x) print k, x[k]}");
+    try std.testing.expectEqual(3, p.rules.items.len);
+}

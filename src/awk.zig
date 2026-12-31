@@ -1,0 +1,721 @@
+const std = @import("std");
+const Io = std.Io;
+const utf = @import("utf.zig");
+const regexp = @import("regexp.zig");
+const syntax = @import("awkparse.zig");
+const Node = syntax.Node;
+const eq = syntax.eq;
+const oneOf = syntax.oneOf;
+const Format = @import("floatfmt.zig").Format;
+const Str = []const u8;
+const Args = []const [:0]const u8;
+const Allocator = std.mem.Allocator;
+
+fn integer(n: f64) i64 {
+    if (!std.math.isFinite(n)) return 0;
+    if (n >= 0x1p63) return std.math.maxInt(i64);
+    if (n < -0x1p63) return std.math.minInt(i64);
+    return @intFromFloat(n);
+}
+
+fn natural(n: f64) usize {
+    return @intCast(@max(0, integer(n)));
+}
+
+const Value = struct {
+    text: ?Str = null,
+    numeric: bool = true,
+    number: f64 = 0,
+
+    fn num(n: f64) Value {
+        return .{ .number = n };
+    }
+    fn count(n: usize) Value {
+        return num(@floatFromInt(n));
+    }
+    fn boolean(b: bool) Value {
+        return num(if (b) 1 else 0);
+    }
+    fn string(s: Str) Value {
+        var rest = std.mem.trimStart(u8, s, " \t\r\n");
+        const neg = rest.len != 0 and rest[0] == '-';
+        if (neg or (rest.len != 0 and rest[0] == '+')) rest = rest[1..];
+        const end = syntax.numberLength(rest);
+        const v = std.fmt.parseFloat(f64, rest[0..end]) catch 0;
+        return .{ .text = s, .numeric = false, .number = if (neg) -v else v };
+    }
+    fn input(s: Str) Value {
+        var v = string(s);
+        const trimmed = std.mem.trim(u8, s, " \t\n\r");
+        if (trimmed.len > 0) {
+            if (std.fmt.parseFloat(f64, trimmed)) |n| {
+                v.numeric = true;
+                v.number = n;
+            } else |_| {}
+        }
+        return v;
+    }
+    fn truth(v: Value) bool {
+        return if (v.numeric) v.number != 0 else v.text.?.len != 0;
+    }
+    fn str(v: Value, a: Allocator) !Str {
+        if (v.text) |s| return s;
+        if (v.number == @trunc(v.number)) return std.fmt.allocPrint(a, "{d}", .{v.number});
+        var buf: [600]u8 = undefined;
+        const digits = try (Format{}).render(&buf, @abs(v.number));
+        return std.fmt.allocPrint(a, "{s}{s}", .{ if (v.number < 0) "-" else "", digits });
+    }
+};
+
+const Table = std.StringHashMapUnmanaged(Value);
+const Variables = struct {
+    variables: Table = .empty,
+    arrays: std.StringHashMapUnmanaged(Table) = .empty,
+
+    fn deinit(v: *Variables, a: Allocator) void {
+        clear(a, &v.variables);
+        var it = v.arrays.iterator();
+        while (it.next()) |entry| {
+            a.free(entry.key_ptr.*);
+            clear(a, entry.value_ptr);
+        }
+        v.arrays.deinit(a);
+    }
+
+    fn clear(a: Allocator, t: *Table) void {
+        var it = t.iterator();
+        while (it.next()) |entry| {
+            a.free(entry.key_ptr.*);
+            if (entry.value_ptr.text) |s| a.free(s);
+        }
+        t.deinit(a);
+        t.* = .empty;
+    }
+
+    fn set(a: Allocator, t: *Table, key: Str, value: Value) !void {
+        var stored = value;
+        if (value.text) |s| stored.text = try a.dupe(u8, s);
+        errdefer if (stored.text) |s| a.free(s);
+        if (t.getPtr(key)) |old| {
+            if (old.text) |s| a.free(s);
+            old.* = stored;
+        } else {
+            const copy = try a.dupe(u8, key);
+            errdefer a.free(copy);
+            try t.put(a, copy, stored);
+        }
+    }
+
+    fn array(v: *Variables, a: Allocator, name: Str) !*Table {
+        if (v.arrays.getPtr(name)) |arr| return arr;
+        const key = try a.dupe(u8, name);
+        errdefer a.free(key);
+        try v.arrays.put(a, key, .empty);
+        return v.arrays.getPtr(name).?;
+    }
+};
+
+const Flow = enum { normal, stop, skip, nextfile, leave, again, returned };
+const Engine = struct {
+    io: Io,
+    gpa: Allocator,
+    scratch: Allocator,
+    out: *Io.Writer,
+    program: syntax.Program,
+    globals: Variables = .{},
+    locals: ?*Variables = null,
+    fields: std.ArrayList(Value) = .empty,
+    returned: Value = .{ .text = "" },
+    depth: usize = 0,
+    status: u8 = 0,
+    seed: u64 = 1,
+
+    fn scope(e: *Engine, name: Str) *Variables {
+        if (e.locals) |v| if (v.variables.contains(name)) return v;
+        return &e.globals;
+    }
+    fn get(e: *Engine, name: Str) Value {
+        return e.scope(name).variables.get(name) orelse .{ .text = "" };
+    }
+    fn setting(e: *Engine, name: Str) !Str {
+        return e.get(name).str(e.scratch);
+    }
+    fn set(e: *Engine, name: Str, value: Value) !void {
+        try Variables.set(e.gpa, &e.scope(name).variables, name, value);
+    }
+    fn array(e: *Engine, name: Str) !*Table {
+        return e.scope(name).array(e.gpa, name);
+    }
+    fn copy(e: *Engine, value: Value) !Value {
+        var result = value;
+        if (value.text) |s| result.text = try e.scratch.dupe(u8, s);
+        return result;
+    }
+    fn field(e: *Engine, n: usize) Value {
+        return if (n < e.fields.items.len) e.fields.items[n] else .{ .text = "" };
+    }
+    fn record(e: *Engine) Str {
+        return e.field(0).text orelse "";
+    }
+    fn key(e: *Engine, args: []const *Node) !Str {
+        var w = Io.Writer.Allocating.init(e.scratch);
+        for (args, 0..) |arg, i| {
+            if (i > 0) try w.writer.writeAll(try e.setting("SUBSEP"));
+            try w.writer.writeAll(try e.string(arg));
+        }
+        return w.written();
+    }
+    fn assign(e: *Engine, node: *Node, v: Value) anyerror!void {
+        switch (node.kind) {
+            .name => {
+                if (eq(node.text, "NF")) {
+                    const n = natural(v.number);
+                    if (n > 10000000) return error.FieldTooLarge;
+                    if (e.fields.items.len > n + 1) e.fields.items.len = n + 1;
+                    while (e.fields.items.len < n + 1) try e.fields.append(e.scratch, .{ .text = "" });
+                    try e.rebuild();
+                } else try e.set(node.text, v);
+            },
+            .field => {
+                const n = natural((try e.eval(node.x.?)).number);
+                if (n == 0) return e.splitRecord(try v.str(e.scratch));
+                if (n > 10000000) return error.FieldTooLarge;
+                while (e.fields.items.len <= n) try e.fields.append(e.scratch, .{ .text = "" });
+                e.fields.items[n] = v;
+                try e.rebuild();
+            },
+            .array => {
+                const k = try e.key(node.args);
+                try Variables.set(e.gpa, try e.array(node.text), k, v);
+            },
+            else => return error.NotAssignable,
+        }
+    }
+    fn rebuild(e: *Engine) !void {
+        var w = Io.Writer.Allocating.init(e.scratch);
+        for (e.fields.items[1..], 0..) |v, i| {
+            if (i != 0) try w.writer.writeAll(try e.setting("OFS"));
+            try w.writer.writeAll(try v.str(e.scratch));
+        }
+        e.fields.items[0] = Value.input(w.written());
+        try e.set("NF", Value.count(e.fields.items.len - 1));
+    }
+    fn split(e: *Engine, s: Str, sep: Str) ![]const Value {
+        const a = e.scratch;
+        var parts: std.ArrayList(Value) = .empty;
+        if (s.len == 0) return parts.items;
+        if (eq(sep, " ")) {
+            var it = std.mem.tokenizeAny(u8, s, " \t\n");
+            while (it.next()) |part| try parts.append(a, Value.input(part));
+        } else if (sep.len == 0) {
+            var rest = s;
+            while (utf.decode(rest)) |r| {
+                try parts.append(a, Value.string(rest[0..r.width]));
+                rest = rest[r.width..];
+            }
+        } else if (sep.len == utf.decode(sep).?.width) {
+            var it = std.mem.splitSequence(u8, s, sep);
+            while (it.next()) |part| try parts.append(a, Value.input(part));
+        } else {
+            var re = try regexp.compile(e.gpa, sep, .{});
+            defer re.deinit();
+            var start: usize = 0;
+            var at: usize = 0;
+            while (at < s.len) {
+                const m = (try re.find(s, at)) orelse break;
+                const span = m.groups[0].?;
+                if (span.start == span.end) {
+                    at = span.end + 1;
+                    continue;
+                }
+                try parts.append(a, Value.input(s[start..span.start]));
+                start = span.end;
+                at = start;
+            }
+            try parts.append(a, Value.input(s[start..]));
+        }
+        return parts.items;
+    }
+    fn splitRecord(e: *Engine, s: Str) !void {
+        e.fields = .empty;
+        try e.fields.append(e.scratch, Value.input(s));
+        try e.fields.appendSlice(e.scratch, try e.split(s, try e.setting("FS")));
+        try e.set("NF", Value.count(e.fields.items.len - 1));
+    }
+
+    fn string(e: *Engine, n: *Node) anyerror!Str {
+        return (try e.eval(n)).str(e.scratch);
+    }
+    fn pattern(e: *Engine, n: *Node) anyerror!Str {
+        return if (n.kind == .regex) n.text else e.string(n);
+    }
+    fn match(e: *Engine, s: Str, pat: Str) !bool {
+        if (pat.len == 0) return true;
+        var re = try regexp.Matcher.init(e.gpa, pat, .{});
+        defer re.deinit();
+        return re.matches(s);
+    }
+    fn eval(e: *Engine, n: *Node) anyerror!Value {
+        const a = e.scratch;
+        const op = n.text;
+        switch (n.kind) {
+            .number => return Value.num(try std.fmt.parseFloat(f64, op)),
+            .string => return Value.string(op),
+            .regex => return Value.boolean(try e.match(e.record(), op)),
+            .name => return e.copy(e.get(op)),
+            .array => {
+                const k = try e.key(n.args);
+                const t = try e.array(op);
+                if (!t.contains(k)) try Variables.set(e.gpa, t, k, .{ .text = "" });
+                return e.copy(t.get(k).?);
+            },
+            .field => return e.field(natural((try e.eval(n.x.?)).number)),
+            .call => return e.call(op, n.args),
+            .conditional => return e.eval(if ((try e.eval(n.x.?)).truth()) n.y.? else n.z.?),
+            .unary, .postfix => {
+                const v = try e.eval(n.x.?);
+                if (eq(op, "!")) return Value.boolean(!v.truth());
+                if (eq(op, "-")) return Value.num(-v.number);
+                if (eq(op, "+")) return Value.num(v.number);
+                const next = Value.num(v.number + @as(f64, if (eq(op, "++")) 1 else -1));
+                try e.assign(n.x.?, next);
+                return if (n.kind == .postfix) v else next;
+            },
+            .binary => {},
+            else => return error.InvalidExpression,
+        }
+        if (eq(op, "=")) {
+            const value = try e.eval(n.y.?);
+            try e.assign(n.x.?, value);
+            return value;
+        }
+        const x = try e.eval(n.x.?);
+        if (eq(op, "&&")) return Value.boolean(x.truth() and (try e.eval(n.y.?)).truth());
+        if (eq(op, "||")) return Value.boolean(x.truth() or (try e.eval(n.y.?)).truth());
+        if (eq(op, "in")) return Value.boolean((try e.array(n.y.?.text)).contains(try x.str(a)));
+        if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try x.str(a), try e.pattern(n.y.?))) != eq(op, "!~"));
+        const y = try e.eval(n.y.?);
+        if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try x.str(a), try y.str(a) }));
+        if (oneOf(op, &.{ "==", "!=", "<", ">", "<=", ">=" })) {
+            const order = if (x.numeric and y.numeric) std.math.order(x.number, y.number) else std.mem.order(u8, try x.str(a), try y.str(a));
+            return Value.boolean(switch (op[0]) {
+                '=' => order == .eq,
+                '!' => order != .eq,
+                '>' => order == .gt or (op.len == 2 and order == .eq),
+                else => order == .lt or (op.len == 2 and order == .eq),
+            });
+        }
+        const result = Value.num(switch (op[0]) {
+            '+' => x.number + y.number,
+            '-' => x.number - y.number,
+            '*' => if (eq(op, "**")) std.math.pow(f64, x.number, y.number) else x.number * y.number,
+            '/' => if (y.number == 0) return error.DivisionByZero else x.number / y.number,
+            '%' => if (y.number == 0) return error.DivisionByZero else @rem(x.number, y.number),
+            '^' => std.math.pow(f64, x.number, y.number),
+            else => return error.InvalidOperator,
+        });
+        if (op.len == 2 and op[1] == '=') try e.assign(n.x.?, result);
+        return result;
+    }
+
+    fn call(e: *Engine, name: Str, args: []const *Node) anyerror!Value {
+        const a = e.scratch;
+        if (e.program.functions.get(name)) |f| {
+            if (e.depth >= 64) return error.Recursion;
+            e.depth += 1;
+            defer e.depth -= 1;
+            var local = Variables{};
+            defer local.deinit(e.gpa);
+            for (f.parameters, 0..) |param, i| {
+                const value = if (i < args.len) try e.eval(args[i]) else Value{ .text = "" };
+                try Variables.set(e.gpa, &local.variables, param.text, value);
+            }
+            const old = e.locals;
+            e.locals = &local;
+            defer e.locals = old;
+            const flow = try e.exec(f.body);
+            return if (flow == .returned) e.returned else .{ .text = "" };
+        }
+        if (eq(name, "length")) return Value.count(runeCount(if (args.len == 0) e.record() else try e.string(args[0])));
+        if (eq(name, "sprintf")) return Value.string(try e.format(args));
+        if (eq(name, "rand")) {
+            e.seed = e.seed *% 6364136223846793005 +% 1;
+            return Value.num(@as(f64, @floatFromInt(e.seed >> 11)) / 0x1p53);
+        }
+        if (eq(name, "srand")) {
+            const prev = e.seed;
+            e.seed = if (args.len > 0) natural((try e.eval(args[0])).number) else @intCast(Io.Timestamp.now(e.io, .real).toSeconds());
+            return Value.num(@floatFromInt(prev));
+        }
+        if (args.len == 0) return error.MissingArgument;
+        if (eq(name, "sub") or eq(name, "gsub")) return e.substitute(args, eq(name, "gsub"));
+        const x = try e.eval(args[0]);
+        if (eq(name, "int")) return Value.num(@trunc(x.number));
+        if (eq(name, "sqrt")) return Value.num(@sqrt(x.number));
+        if (eq(name, "cos")) return Value.num(@cos(x.number));
+        if (eq(name, "sin")) return Value.num(@sin(x.number));
+        if (eq(name, "log")) return Value.num(@log(x.number));
+        if (eq(name, "exp")) return Value.num(@exp(x.number));
+        const s = try x.str(a);
+        if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(a, s));
+        if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(a, s));
+        if (args.len < 2) return error.MissingArgument;
+        if (eq(name, "split")) {
+            const sep = if (args.len > 2) try e.pattern(args[2]) else try e.setting("FS");
+            const parts = try e.split(s, sep);
+            const t = try e.array(args[1].text);
+            Variables.clear(e.gpa, t);
+            for (parts, 1..) |part, i| try Variables.set(e.gpa, t, try std.fmt.allocPrint(a, "{d}", .{i}), part);
+            return Value.count(parts.len);
+        }
+        if (eq(name, "match")) {
+            var re = try regexp.compile(e.gpa, try e.pattern(args[1]), .{});
+            defer re.deinit();
+            if (try re.find(s, 0)) |m| {
+                const span = m.groups[0].?;
+                const pos = Value.count(1 + runeCount(s[0..span.start]));
+                try e.set("RSTART", pos);
+                try e.set("RLENGTH", Value.count(runeCount(s[span.start..span.end])));
+                return pos;
+            }
+            try e.set("RSTART", Value.num(0));
+            try e.set("RLENGTH", Value.num(-1));
+            return Value.num(0);
+        }
+        const y = try e.eval(args[1]);
+        if (eq(name, "atan2")) return Value.num(std.math.atan2(x.number, y.number));
+        if (eq(name, "index")) {
+            const pos = std.mem.find(u8, s, try y.str(a)) orelse return Value.num(0);
+            return Value.count(1 + runeCount(s[0..pos]));
+        }
+        if (eq(name, "substr")) {
+            const start = runeOffset(s, natural(y.number) -| 1);
+            const len = if (args.len > 2) runeOffset(s[start..], natural((try e.eval(args[2])).number)) else s.len - start;
+            return Value.string(s[start..][0..len]);
+        }
+        return error.UnknownFunction;
+    }
+    fn substitute(e: *Engine, args: []const *Node, global: bool) !Value {
+        if (args.len < 2) return error.MissingArgument;
+        var re = try regexp.compile(e.gpa, try e.pattern(args[0]), .{});
+        defer re.deinit();
+        const replacement = try e.string(args[1]);
+        const s = if (args.len > 2) try e.string(args[2]) else e.record();
+        var result = Io.Writer.Allocating.init(e.scratch);
+        var count: usize = 0;
+        var at: usize = 0;
+        var start: usize = 0;
+        while (try re.find(s, start)) |m| {
+            const span = m.groups[0].?;
+            if (count > 0 and span.end == at) {
+                if (at == s.len) break;
+                start += utf.decode(s[start..]).?.width;
+                continue;
+            }
+            try result.writer.writeAll(s[at..span.start]);
+            try m.substitute(s, replacement, &result.writer);
+            count += 1;
+            at = span.end;
+            start = at;
+            if (!global or at == s.len) break;
+            if (span.start == span.end) start += utf.decode(s[start..]).?.width;
+        }
+        if (count > 0) {
+            try result.writer.writeAll(s[at..]);
+            if (args.len > 2) try e.assign(args[2], Value.string(result.written())) else try e.splitRecord(result.written());
+        }
+        return Value.count(count);
+    }
+    fn format(e: *Engine, args: []const *Node) !Str {
+        if (args.len == 0) return error.MissingArgument;
+        const a = e.scratch;
+        const fmt = try e.string(args[0]);
+        var w = Io.Writer.Allocating.init(a);
+        var i: usize = 0;
+        var j: usize = 1;
+        while (i < fmt.len) {
+            if (fmt[i] != '%') {
+                try w.writer.writeByte(fmt[i]);
+                i += 1;
+                continue;
+            }
+            const start = i;
+            i += 1;
+            if (i < fmt.len and fmt[i] == '%') {
+                try w.writer.writeByte('%');
+                i += 1;
+                continue;
+            }
+            while (i < fmt.len and std.mem.findScalar(u8, "+-0 #.123456789", fmt[i]) != null) i += 1;
+            if (i >= fmt.len or j >= args.len) return error.InvalidFormat;
+            const verb = fmt[i];
+            i += 1;
+            const v = try e.eval(args[j]);
+            j += 1;
+            const spec = try std.mem.concat(a, u8, &.{ fmt[start .. i - 1], "f" });
+            var f = try Format.parse(spec);
+            const s: Str = switch (verb) {
+                's' => blk: {
+                    const value = try v.str(a);
+                    break :blk if (std.mem.findScalar(u8, spec, '.') != null) value[0..runeOffset(value, f.precision)] else value;
+                },
+                'c' => blk: {
+                    var bytes: [4]u8 = undefined;
+                    const c: u21 = if (v.numeric) @intCast(@min(natural(v.number), 0x10ffff)) else if (utf.decode(v.text.?)) |r| r.value else 0;
+                    const n = try std.unicode.wtf8Encode(c, &bytes);
+                    break :blk try a.dupe(u8, bytes[0..n]);
+                },
+                'd', 'i' => try std.fmt.allocPrint(a, "{d}", .{integer(v.number)}),
+                'o' => try std.fmt.allocPrint(a, "{o}", .{@as(u64, @bitCast(integer(v.number)))}),
+                'x' => try std.fmt.allocPrint(a, "{x}", .{@as(u64, @bitCast(integer(v.number)))}),
+                'X' => try std.fmt.allocPrint(a, "{X}", .{@as(u64, @bitCast(integer(v.number)))}),
+                'f', 'g', 'G', 'e', 'E' => blk: {
+                    f.verb = verb;
+                    var buf: [600]u8 = undefined;
+                    const digits = try f.render(&buf, @abs(v.number));
+                    break :blk try std.mem.concat(a, u8, &.{ if (v.number < 0) "-" else "", digits });
+                },
+                else => return error.InvalidFormat,
+            };
+            const padding = f.width -| runeCount(s);
+            if (!f.left) try w.writer.splatByteAll(if (f.zero) '0' else ' ', padding);
+            try w.writer.writeAll(s);
+            if (f.left) try w.writer.splatByteAll(' ', padding);
+        }
+        return w.written();
+    }
+
+    fn print(e: *Engine, args: []const *Node) !void {
+        if (args.len == 0) try e.out.writeAll(e.record());
+        for (args, 0..) |arg, i| {
+            if (i != 0) try e.out.writeAll(try e.setting("OFS"));
+            try e.out.writeAll(try e.string(arg));
+        }
+        try e.out.writeAll(try e.setting("ORS"));
+    }
+
+    fn exec(e: *Engine, n: *Node) anyerror!Flow {
+        switch (n.kind) {
+            .block => {
+                for (n.args) |stmt| {
+                    const flow = try e.exec(stmt);
+                    if (flow != .normal) return flow;
+                }
+            },
+            .branch => {
+                if ((try e.eval(n.x.?)).truth()) return e.exec(n.y.?);
+                if (n.z) |other| return e.exec(other);
+            },
+            .loop, .iterate => {
+                if (n.x) |init| _ = try e.eval(init);
+                var first = n.kind == .iterate;
+                while (first or n.y == null or (try e.eval(n.y.?)).truth()) {
+                    first = false;
+                    const flow = try e.exec(n.body.?);
+                    if (flow == .leave) break;
+                    if (flow != .normal and flow != .again) return flow;
+                    if (n.z) |step| _ = try e.eval(step);
+                }
+            },
+            .each => {
+                const table = try e.array(n.y.?.text);
+                var keys: std.ArrayList(Str) = .empty;
+                var it = table.keyIterator();
+                while (it.next()) |k| try keys.append(e.scratch, try e.scratch.dupe(u8, k.*));
+                for (keys.items) |k| {
+                    try e.assign(n.x.?, Value.input(k));
+                    const flow = try e.exec(n.body.?);
+                    if (flow == .leave) break;
+                    if (flow != .normal and flow != .again) return flow;
+                }
+            },
+            .stmt => {
+                const s = n.text;
+                if (eq(s, "next")) return .skip;
+                if (eq(s, "nextfile")) return .nextfile;
+                if (eq(s, "break")) return .leave;
+                if (eq(s, "continue")) return .again;
+                if (eq(s, "return")) {
+                    e.returned = if (n.args.len > 0) try e.eval(n.args[0]) else .{ .text = "" };
+                    return .returned;
+                }
+                if (eq(s, "exit")) {
+                    if (n.args.len > 0) e.status = @truncate(@as(u64, @bitCast(integer((try e.eval(n.args[0])).number))));
+                    return .stop;
+                }
+                if (eq(s, "print")) try e.print(n.args);
+                if (eq(s, "printf")) try e.out.writeAll(try e.format(n.args));
+                if (eq(s, "delete")) {
+                    if (n.args.len != 1) return error.Syntax;
+                    const target = n.args[0];
+                    if (target.kind == .array) {
+                        const k = try e.key(target.args);
+                        const table = try e.array(target.text);
+                        if (table.fetchRemove(k)) |entry| {
+                            e.gpa.free(entry.key);
+                            if (entry.value.text) |v| e.gpa.free(v);
+                        }
+                    } else Variables.clear(e.gpa, try e.array(target.text));
+                }
+            },
+            else => _ = try e.eval(n),
+        }
+        return .normal;
+    }
+
+    fn phase(e: *Engine, which: @FieldType(syntax.Rule, "phase")) !Flow {
+        for (e.program.rules.items) |*rule| {
+            if (rule.phase != which) continue;
+            if (rule.pattern) |pat| {
+                if (!rule.active and !(try e.eval(pat)).truth()) continue;
+                if (rule.last) |last| rule.active = !(try e.eval(last)).truth();
+            }
+            if (rule.action) |action| {
+                const flow = try e.exec(action);
+                if (flow != .normal) return flow;
+            } else try e.print(&.{});
+        }
+        return .normal;
+    }
+
+    fn scan(e: *Engine, arena: *std.heap.ArenaAllocator, path: Str) !Flow {
+        try e.set("FILENAME", Value.string(path));
+        try e.set("FNR", Value.num(0));
+        const stdin = eq(path, "-");
+        const file = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(e.io, path, .{});
+        defer if (!stdin) file.close(e.io);
+        var buf: [8192]u8 = undefined;
+        var r = file.readerStreaming(e.io, &buf);
+        while (true) {
+            const rs = try e.setting("RS");
+            const delim = if (rs.len == 0) '\n' else rs[0];
+            var record_buf = Io.Writer.Allocating.init(e.gpa);
+            defer record_buf.deinit();
+            if (rs.len == 0) {
+                while ((r.interface.peekByte() catch |err| if (err == error.EndOfStream) break else return err) == '\n') r.interface.toss(1);
+            }
+            while (true) {
+                const before = record_buf.written().len;
+                const n = try r.interface.streamDelimiterEnding(&record_buf.writer, delim);
+                if (r.interface.bufferedLen() == 0) {
+                    if (n == 0 and before == 0) return .normal;
+                    break;
+                }
+                r.interface.toss(1);
+                if (rs.len != 0) break;
+                const c = r.interface.peekByte() catch |err| if (err == error.EndOfStream) break else return err;
+                if (c == '\n') break;
+                try record_buf.writer.writeByte('\n');
+            }
+            _ = arena.reset(.retain_capacity);
+            try e.splitRecord(try e.scratch.dupe(u8, record_buf.written()));
+            try e.set("NR", Value.num(e.get("NR").number + 1));
+            try e.set("FNR", Value.num(e.get("FNR").number + 1));
+            const flow = try e.phase(.record);
+            if (flow == .stop or flow == .nextfile) return flow;
+        }
+        return .normal;
+    }
+    fn option(e: *Engine, s: Str) !bool {
+        const split_at = std.mem.findScalar(u8, s, '=') orelse return false;
+        if (split_at == 0 or std.ascii.isDigit(s[0])) return false;
+        for (s[0..split_at]) |c| if (c != '_' and !std.ascii.isAlphanumeric(c)) return false;
+        try e.set(s[0..split_at], Value.input(try syntax.decode(e.scratch, s[split_at + 1 ..])));
+        return true;
+    }
+};
+
+fn runeCount(s: Str) usize {
+    var n: usize = 0;
+    var rest = s;
+    while (utf.decode(rest)) |r| {
+        rest = rest[r.width..];
+        n += 1;
+    }
+    return n;
+}
+fn runeOffset(s: Str, n: usize) usize {
+    var offset: usize = 0;
+    for (0..n) |_| offset += (utf.decode(s[offset..]) orelse break).width;
+    return offset;
+}
+
+pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
+    var permanent = std.heap.ArenaAllocator.init(gpa);
+    defer permanent.deinit();
+    const a = permanent.allocator();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var e = Engine{ .io = io, .gpa = gpa, .scratch = arena.allocator(), .out = out, .program = .{} };
+    defer e.globals.deinit(gpa);
+    for ([_]Str{ "FS", "OFS", "RS", "ORS", "SUBSEP", "OFMT", "CONVFMT" }, [_]Str{ " ", " ", "\n", "\n", "\x1c", "%.6g", "%.6g" }) |name, s| try e.set(name, Value.string(s));
+    for ([_]Str{ "NR", "FNR", "NF", "RSTART", "RLENGTH" }) |name| try e.set(name, Value.num(0));
+    var args = argv;
+    var code = Io.Writer.Allocating.init(a);
+    var files = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        if (eq(arg, "-safe")) continue;
+        if (arg[1] == 'V' or arg[1] == 'd') {
+            try out.writeAll("awk version 19990602\n");
+            if (arg[1] == 'V') return 0;
+            continue;
+        }
+        const value = if (arg.len > 2 and arg[1] != 'm') arg[2..] else blk: {
+            if (args.len == 0) return error.Usage;
+            const val = args[0];
+            args = args[1..];
+            break :blk val;
+        };
+        switch (arg[1]) {
+            'F' => try e.set("FS", Value.string(if (eq(value, "t")) "\t" else try syntax.decode(a, value))),
+            'v' => if (!try e.option(value)) return error.Usage,
+            'f' => {
+                files = true;
+                try code.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited));
+                try code.writer.writeByte('\n');
+            },
+            'm' => {},
+            else => return error.Usage,
+        }
+    }
+    if (!files) {
+        if (args.len == 0) return error.Usage;
+        try code.writer.writeAll(args[0]);
+        args = args[1..];
+    }
+    e.program = try syntax.parse(a, code.written());
+    try e.set("ARGC", Value.count(args.len + 1));
+    const arguments = try e.array("ARGV");
+    try Variables.set(gpa, arguments, "0", Value.string("awk"));
+    for (args, 1..) |s, i| try Variables.set(gpa, arguments, try std.fmt.allocPrint(a, "{d}", .{i}), Value.input(s));
+    var needs_input = false;
+    for (e.program.rules.items) |rule| if (rule.phase != .begin) {
+        needs_input = true;
+    };
+    if (try e.phase(.begin) != .stop and needs_input) {
+        var used = false;
+        var i: usize = 1;
+        while (i < natural(e.get("ARGC").number)) : (i += 1) {
+            const k = try std.fmt.allocPrint(a, "{d}", .{i});
+            const v = (try e.array("ARGV")).get(k) orelse continue;
+            const path = try a.dupe(u8, try v.str(a));
+            if (path.len == 0 or try e.option(path)) continue;
+            used = true;
+            if (try e.scan(&arena, path) == .stop) break;
+        }
+        if (!used) _ = try e.scan(&arena, "-");
+    }
+    _ = try e.phase(.end);
+    return e.status;
+}
+
+test "awk arrays, function calls, printf and control flow" {
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const script = "function square(x) {return x*x} BEGIN { for (i=1;i<=3;i++) a[i]=square(i); printf \"%d: %.2f\\n\", i, a[3]/2; print substr(\"日本語\",2,1) }";
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{script}, &out));
+    try std.testing.expectEqualStrings("4: 4.50\n本\n", out.buffered());
+}
