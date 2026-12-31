@@ -16,7 +16,12 @@ printf 'type is text\nplumb to netfileedit\n' >"$NAMESPACE/rules"
 pids="$!"
 "$bin/plumber" -f -p "$NAMESPACE/rules" &
 pids="$! $pids"
-"$bin/acme" &
+if test -n "${2:-}"; then
+    export PLAN9_DISPLAY=x11
+    "$bin/acme" -c1 -W 800x600 -f /mnt/font/Fixed/15/font "$NAMESPACE/rules" &
+else
+    "$bin/acme" &
+fi
 pids="$! $pids"
 retry(){
     n=0
@@ -31,7 +36,7 @@ for svc in local plumb acme; do retry test -S "$NAMESPACE/$svc"; done
 printf 'αβγ\n' | "$bin/netfileput" local message
 "$bin/Netfiles" &
 pids="$! $pids"
-retry "$bin/plumb" -d netfileedit -a 'addr=#1,#2' /n/local/message
+retry "$bin/plumb" -d netfileedit -a 'addr=#1,#2' /n/local/message 2>"$NAMESPACE/startup.log" || { cat "$NAMESPACE/startup.log" >&2; exit 1; }
 locate(){
     id=$("$bin/9p" read acme/index | awk -v name="$1" '$6 == name {print $1}')
     test -n "$id"
@@ -46,6 +51,18 @@ printf edited | "$bin/9p" write "acme/$id/body"
 "$bin/plumb" -d netfileedit -a 'addr=#0,#1' /n/local/message
 retry read_equals rdsel α
 read_equals body "$(printf 'αβγ\nedited')"
+if test -n "${2:-}"; then
+    # Two equally sized windows. Click the second tag with button 2.
+    tag=$("$bin/9p" read "acme/$id/tag")
+    put=${tag%%Put*}
+    get=${tag%%Get*}
+    "$2" acme "$((18+9*${#put}))" 326
+    saved(){ test "$("$bin/9p" read local/message)" = "$(printf 'αβγ\nedited')"; }
+    retry saved
+    printf reloaded | "$bin/netfileput" local message
+    "$2" acme "$((18+9*${#get}))" 326
+    retry read_equals body reloaded
+fi
 "$bin/plumb" -d netfileedit /n/local
 retry locate /n/local/
 "$bin/9p" read "acme/$id/body" | grep -q message
