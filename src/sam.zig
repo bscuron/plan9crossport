@@ -130,7 +130,6 @@ const Editor = struct {
     acme_address: bool = false,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
-    targets: std.ArrayList(struct { editor: *Editor, old: Range, output: Str = "" }) = .empty,
     owner: ?*Menu = null,
     history: std.ArrayList(Snapshot) = .empty,
     redo: std.ArrayList(Snapshot) = .empty,
@@ -385,11 +384,6 @@ const Editor = struct {
         e.substitution = null;
         e.transfer_dot = null;
     }
-    fn stageTarget(e: *Editor, target: *Editor) !void {
-        for (e.targets.items) |entry| if (entry.editor == target) return;
-        try e.targets.append(e.a, .{ .editor = target, .old = target.dot });
-        target.beginChanges();
-    }
     fn prepare(e: *Editor) !Str {
         try e.history.ensureUnusedCapacity(e.a, 1);
         var result = Io.Writer.Allocating.init(e.a);
@@ -427,7 +421,7 @@ const Editor = struct {
         }
         e.dot = span(start, end);
     }
-    fn execute(e: *Editor, script: Str, initial: Range, depth: usize) anyerror!void {
+    fn execute(e: *Editor, group: *ChangeGroup, script: Str, initial: Range, depth: usize) anyerror!void {
         if (depth > 64) return error.Nesting;
         var p = Parser{ .s = script };
         const addr = try e.address(&p, initial);
@@ -444,6 +438,7 @@ const Editor = struct {
         switch (cmd) {
             0 => if (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical) try e.out.writeAll(s),
             'p' => try e.out.writeAll(s),
+            'X', 'Y' => return if (group.file_loop) error.NestedFileLoop else error.Command,
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
                 if (depth > 0 and cmd != 'r') return error.Command;
@@ -453,7 +448,7 @@ const Editor = struct {
                 while (p.s.len != 0) {
                     const len = try p.num(0);
                     if (p.take() != ':' or len > p.s.len) return error.Command;
-                    try e.execute(p.s[0..len], d, depth + 1);
+                    try e.execute(group, p.s[0..len], d, depth + 1);
                     p.s = p.s[len..];
                 }
             },
@@ -472,7 +467,7 @@ const Editor = struct {
                     _ = p.take();
                     break :blk try (e.owner orelse return error.Command).fileAddress(&p);
                 } else e;
-                if (target != e) try e.stageTarget(target);
+                if (target != e) try group.stage(target);
                 const dest = (try target.address(&p, target.dot)) orelse if (quoted) target.dot else return error.MissingAddress;
                 try p.finish();
                 const to = dest.end;
@@ -528,7 +523,7 @@ const Editor = struct {
                     var pos = d.start;
                     while (pos < d.end) {
                         const stop = @min(d.end, endLine(e.text, pos));
-                        try e.execute(p.s, span(pos, stop), depth + 1);
+                        try e.execute(group, p.s, span(pos, stop), depth + 1);
                         pos = stop;
                     }
                     return;
@@ -539,7 +534,7 @@ const Editor = struct {
                 var r = try e.regex(&p, delim);
                 defer r.deinit();
                 if (cmd == 'g' or cmd == 'v') {
-                    if ((try r.find(s, 0) != null) == (cmd == 'g')) try e.execute(p.s, d, depth + 1);
+                    if ((try r.find(s, 0) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
                     return;
                 }
                 const replacement = if (cmd == 's') try p.field(e.a, delim, .replace) else "";
@@ -566,10 +561,10 @@ const Editor = struct {
                             try e.change(hit, value.written());
                             if (!global) break;
                         }
-                    } else try e.execute(p.s, if (cmd == 'x') hit else span(d.start + prev, hit.start), depth + 1);
+                    } else try e.execute(group, p.s, if (cmd == 'x') hit else span(d.start + prev, hit.start), depth + 1);
                     prev = h.end;
                 }
-                if (cmd == 'y') try e.execute(p.s, span(d.start + prev, d.end), depth + 1);
+                if (cmd == 'y') try e.execute(group, p.s, span(d.start + prev, d.end), depth + 1);
                 if (cmd == 's' and n >= nth) e.substitution = d;
                 if (cmd == 's' and n < nth and depth == 0) return error.Substitution;
             },
@@ -584,19 +579,42 @@ const Editor = struct {
         e.message("?bad delimiter `{c}'\n", .{delim});
     }
     fn command(e: *Editor, script: Str) !void {
-        const old = e.dot;
-        defer e.targets.clearRetainingCapacity();
-        errdefer {
-            e.dot = old;
-            for (e.targets.items) |entry| entry.editor.dot = entry.old;
-        }
+        var group = ChangeGroup{ .a = e.scratch };
+        defer group.deinit();
+        try group.run(e, script);
+        try group.commit();
+    }
+};
+
+// Addresses used by all iterations of an X or Y command refer to the
+// pre-command contents, even if multiple source files share a destination.
+const ChangeGroup = struct {
+    a: Alloc,
+    file_loop: bool = false,
+    entries: std.ArrayList(struct { editor: *Editor, old: Range, output: ?Str = null }) = .empty,
+    fn deinit(g: *ChangeGroup) void {
+        for (g.entries.items) |entry| entry.editor.dot = entry.old;
+        g.entries.deinit(g.a);
+    }
+    fn stage(g: *ChangeGroup, e: *Editor) !void {
+        for (g.entries.items) |entry| if (entry.editor == e) return;
+        try g.entries.append(g.a, .{ .editor = e, .old = e.dot });
         e.beginChanges();
-        try e.execute(script, old, 0);
-        // Loop and group addresses refer to the pre-command contents. Build
-        // each result and reserve every history slot before changing any file.
-        for (e.targets.items) |*entry| entry.output = try entry.editor.prepare();
-        if (e.changes.items.len != 0) e.apply(old, try e.prepare());
-        for (e.targets.items) |entry| entry.editor.apply(entry.old, entry.output);
+    }
+    fn run(g: *ChangeGroup, e: *Editor, script: Str) !void {
+        try g.stage(e);
+        try e.execute(g, script, e.dot, 0);
+    }
+    fn commit(g: *ChangeGroup) !void {
+        // Build each result and reserve every history slot before changing
+        // any file. On error deinit restores the pre-command selections.
+        for (g.entries.items) |*entry| {
+            if (entry.editor.changes.items.len != 0) entry.output = try entry.editor.prepare();
+        }
+        for (g.entries.items) |entry| {
+            if (entry.output) |output| entry.editor.apply(entry.old, output);
+        }
+        g.entries.clearRetainingCapacity();
     }
 };
 
@@ -875,11 +893,14 @@ const Menu = struct {
                 var filter = if (op == 'Y' or (line.len > 1 and !std.ascii.isWhitespace(line[1]))) try m.regex(&p, p.take()) else null;
                 defer if (filter) |*r| r.deinit();
                 p.skip();
+                var group = ChangeGroup{ .a = m.scratch, .file_loop = true };
+                defer group.deinit();
                 for (m.files.items) |e| {
                     if (filter) |*r| if ((try m.matches(e, r)) != (op == 'X')) continue;
                     m.load(e);
-                    try e.command(if (p.s.len == 0) "f" else p.s);
+                    try group.run(e, if (p.s.len == 0) "f" else p.s);
                 }
+                try group.commit();
             },
             else => try (m.current orelse return error.NoFile).command(line),
         }
@@ -895,6 +916,7 @@ fn commandError(err: anyerror) Str {
         error.NoAddress => "command takes no address",
         error.Order => "addresses out of order",
         error.Sequence => "changes not in sequence",
+        error.NestedFileLoop => "can't nest X or Y",
         error.Overlap => "addresses overlap",
         error.MissingAddress => "address",
         error.Search => "search",
@@ -1954,4 +1976,32 @@ test "sam nested transfers stage multiple targets and discard the whole group on
     try t.expectEqualStrings("b\n", right.text);
     try menu.command("u-1");
     try t.expectEqualStrings("b\nα\nβ\nγ\n", right.text);
+}
+
+test "sam Y loops use one destination snapshot across all source files" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const first = try menu.add("first");
+    const second = try menu.add("second");
+    const dst = try menu.add("dest");
+    for (menu.files.items) |file| file.loaded = true;
+    first.text = "α\nβ\n";
+    second.text = "γ\nδ\n";
+    dst.text = "tail";
+    menu.current = dst;
+    try menu.command("Y/dest/ ,x m\"dest\"0");
+    try t.expectEqualStrings("", first.text);
+    try t.expectEqualStrings("", second.text);
+    try t.expectEqualStrings("α\nβ\nγ\nδ\ntail", dst.text);
+    try t.expectEqual(1, dst.history.items.len);
+    try menu.command("u");
+    try t.expectEqualStrings("α\nβ\n", first.text);
+    try t.expectEqualStrings("γ\nδ\n", second.text);
+    try t.expectEqualStrings("tail", dst.text);
+    try t.expectError(error.NestedFileLoop, menu.command("X Y/other/ ,p"));
 }
