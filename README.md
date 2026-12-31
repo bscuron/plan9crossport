@@ -91,7 +91,7 @@ are separate processes and require an installation of their own.
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
 | `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
 | `gunzip [-ctvTD] [file ...]` | Extract or list gzip members with CRC checks |
-| `tar {crtx}[PRTfgkmpuvz] [archive] [file ...]` | Create, append, list or extract tar and gzip archives |
+| `tar {crtx}[PRTfgkmpuvz] [archive] [file ...]` | Create, append, list or extract tar archives with gzip, compress and bzip2 support |
 | `compress [-cfnvC] [-b bits] [file ...]` | Encode Unix .Z streams using adaptive LZW |
 | `uncompress [-cfnv] [file ...]` | Decode Unix .Z streams |
 | `zcat [file ...]` | Decode Unix .Z streams to standard output |

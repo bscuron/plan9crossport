@@ -60,6 +60,80 @@ fn options(args: Args) !Options {
     return opts;
 }
 
+const Codec = enum { plain, gzip, compress, bzip2 };
+fn codec(opts: Options) Codec {
+    if (opts.verb == 'r' or (opts.verb == 'c' and !opts.zip)) return .plain;
+    if (opts.archive) |path| {
+        for ([_]Str{ ".tar.gz", ".tgz", ".tar.Z", ".tz", ".tar.bz", ".tbz", ".tar.bz2", ".tbz2" }, 0..) |suffix, i| {
+            if (path.len > suffix.len and std.mem.endsWith(u8, path, suffix)) return if (i < 2) .gzip else if (i < 4) .compress else .bzip2;
+        }
+    }
+    return if (opts.zip) .gzip else .plain;
+}
+
+// The LZW and bzip2 implementations both consume a Reader and produce a
+// Writer. A bounded queue connects them to the tar stream without spooling
+// an entire archive to disk or requiring an external process.
+const Pipe = struct {
+    io: Io,
+    queue: Io.Queue(u8),
+    reader: Io.Reader,
+    writer: Io.Writer,
+    storage: [65536]u8 = undefined,
+    rbuf: [8192]u8 = undefined,
+    wbuf: [8192]u8 = undefined,
+
+    fn init(p: *Pipe, io: Io) void {
+        p.* = .{ .io = io, .queue = .init(&p.storage), .reader = .{ .vtable = &.{ .stream = stream }, .buffer = &p.rbuf, .seek = 0, .end = 0 }, .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &p.wbuf } };
+    }
+    fn close(p: *Pipe) void {
+        p.queue.close(p.io);
+    }
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const p: *Pipe = @fieldParentPtr("reader", r);
+        var buf: [8192]u8 = undefined;
+        const bytes = limit.slice(&buf);
+        if (bytes.len == 0) return 0;
+        const n = p.queue.get(p.io, bytes, 1) catch |err| switch (err) {
+            error.Closed => return error.EndOfStream,
+            error.Canceled => return error.ReadFailed,
+        };
+        try w.writeAll(buf[0..n]);
+        return n;
+    }
+    fn drain(w: *Io.Writer, data: []const Str, splat: usize) Io.Writer.Error!usize {
+        const p: *Pipe = @fieldParentPtr("writer", w);
+        p.queue.putAll(p.io, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        for (data, 0..) |slice, i| {
+            if (slice.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+            p.queue.putAll(p.io, slice) catch return error.WriteFailed;
+            return slice.len;
+        }
+        return 0;
+    }
+    fn encode(p: *Pipe, kind: Codec, out: *Io.Writer) anyerror!void {
+        defer p.close();
+        const a = std.heap.page_allocator;
+        switch (kind) {
+            .bzip2 => try @import("bzip_encode.zig").encode(a, &p.reader, out, 6),
+            .compress => _ = try @import("compress.zig").encode(a, &p.reader, out, .{}),
+            else => unreachable,
+        }
+        try out.flush();
+    }
+    fn decode(p: *Pipe, kind: Codec, in: *Io.Reader) anyerror!void {
+        defer p.close();
+        const a = std.heap.page_allocator;
+        switch (kind) {
+            .bzip2 => try @import("bzip2.zig").decode(a, in, &p.writer),
+            .compress => try @import("compress.zig").decode(a, in, &p.writer, .{}),
+            else => unreachable,
+        }
+        try p.writer.flush();
+    }
+};
+
 fn checksum(header: *const Header) u32 {
     var sum: u32 = 0;
     for (header, 0..) |b, i| sum += if (i >= 148 and i < 156) ' ' else b;
@@ -194,7 +268,24 @@ fn create(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !voi
         fw = f.writerStreaming(io, &buf);
     }
     const target = if (file != null) &fw.interface else out;
-    const zip = opts.zip and opts.verb == 'c';
+    const kind = codec(opts);
+    if (kind == .bzip2 or kind == .compress) {
+        var pipe: Pipe = undefined;
+        pipe.init(io);
+        var worker = try io.concurrent(Pipe.encode, .{ &pipe, kind, target });
+        const result = writeStream(io, alloc, opts, &pipe.writer, pos);
+        pipe.close();
+        const encoded = worker.await(io);
+        try result;
+        try encoded;
+        return;
+    }
+    return writeStream(io, alloc, opts, target, pos);
+}
+
+fn writeStream(io: Io, alloc: std.mem.Allocator, opts: Options, target: *Io.Writer, pos: u64) !void {
+    const cwd = Io.Dir.cwd();
+    const zip = codec(opts) == .gzip;
     const window = try alloc.alloc(u8, if (zip) flate.max_window_len else 0);
     defer alloc.free(window);
     const encoder = if (zip) try alloc.create(flate.Compress) else null;
@@ -243,13 +334,34 @@ fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
     defer if (opts.archive != null) input.close(io);
     var buf: [8192]u8 = undefined;
     var fr = input.readerStreaming(io, &buf);
-    const window = try alloc.alloc(u8, if (opts.zip) flate.max_window_len else 0);
+    const kind = codec(opts);
+    if (kind == .bzip2 or kind == .compress) {
+        var pipe: Pipe = undefined;
+        pipe.init(io);
+        var worker = try io.concurrent(Pipe.decode, .{ &pipe, kind, &fr.interface });
+        const result = readStream(io, opts, out, &pipe.reader);
+        pipe.close();
+        const decoded = worker.await(io);
+        try result;
+        try decoded;
+        return;
+    }
+    const zip = kind == .gzip;
+    const window = try alloc.alloc(u8, if (zip) flate.max_window_len else 0);
     defer alloc.free(window);
     var decoder: flate.Decompress = undefined;
-    if (opts.zip) decoder = .init(&fr.interface, .gzip, window);
+    if (zip) decoder = .init(&fr.interface, .gzip, window);
     var hashbuf: [8192]u8 = undefined;
     var checked = decoder.reader.hashed(flate.Container.Hasher.init(.gzip), &hashbuf);
-    const reader = if (opts.zip) &checked.reader else &fr.interface;
+    const reader = if (zip) &checked.reader else &fr.interface;
+    try readStream(io, opts, out, reader);
+    if (zip) {
+        const trailer = decoder.container_metadata.gzip;
+        if (trailer.crc != checked.hasher.gzip.crc.final() or trailer.count != checked.hasher.gzip.count) return error.BadChecksum;
+    }
+}
+
+fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader) !void {
     var names: [4096]u8 = undefined;
     var links: [4096]u8 = undefined;
     var it = std.tar.Iterator.init(reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
@@ -265,11 +377,7 @@ fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
         if (opts.relative and std.mem.startsWith(u8, file.name, "#")) try out.writeAll("./");
         try out.print("{s}\n", .{file.name});
     }
-    if (opts.zip) {
-        _ = try reader.discardRemaining();
-        const trailer = decoder.container_metadata.gzip;
-        if (trailer.crc != checked.hasher.gzip.crc.final() or trailer.count != checked.hasher.gzip.count) return error.BadChecksum;
-    }
+    if (codec(opts) != .plain) _ = try reader.discardRemaining();
 }
 
 pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u8 {
