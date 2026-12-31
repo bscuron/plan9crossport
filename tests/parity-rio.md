@@ -34,3 +34,11 @@ reference was plan9port at `5eb5c9fa`.
   -36 and measured 4 under Wine. The adjusted Windows test now passes
   with the left edge at -36, including after restart. Fully invisible
   frames still fall back to the nearest work area.
+
+* RIO-06, 14 and 15. Run `python3 tests/rio-hints.py /path/to/rio`.
+  Two new Xlib clients at (0,0) had content origins (4,4) and (24,24)
+  in the reference. Both appeared at (1,1) in Zig. An explicitly
+  positioned client left focus on the second window and an iconic
+  client stayed hidden only in the reference. A transient of the
+  active window took focus and a transient of the other window did
+  not. Both managers now pass this six-client sequence.
