@@ -28,3 +28,9 @@ reference was plan9port at `5eb5c9fa`.
   202×132 moved rectangle. The controller now checks the entire moved
   rectangle before requesting Tile. The test restricts adoption of
   independent clients to its own helper process.
+* RIO-W2. A border drag from (330,92) to (230,112) on the private
+  X11 display moved the left edge of the 9term client from 44 to -56
+  in both implementations. The equivalent Windows Move test expected
+  -36 and measured 4 under Wine. The adjusted Windows test now passes
+  with the left edge at -36, including after restart. Fully invisible
+  frames still fall back to the nearest work area.

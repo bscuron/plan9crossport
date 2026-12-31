@@ -146,9 +146,9 @@ fn gestures(host: HWND, client: HWND) !void {
     // release. The pointer must keep its offset within the window.
     if (PostMessageW(host, 0x111, 10, -1) == 0) return error.PostFailed;
     try mouse(host, 0x204, x + 60, y + 60);
-    try mouse(host, 0x200, x + 74, y + 83);
-    try mouse(host, 0x205, x + 74, y + 83);
-    try expectBox(client, .{ .left = shaped.left + 14, .top = shaped.top + 23, .right = shaped.right + 14, .bottom = shaped.bottom + 23 });
+    try mouse(host, 0x200, 10, y + 83);
+    try mouse(host, 0x205, 10, y + 83);
+    try expectBox(client, .{ .left = area.left - 36, .top = shaped.top + 23, .right = area.left + 166, .bottom = shaped.bottom + 23 });
     try expectFocus(client, "Move");
     std.debug.print("Reshape selection and Move drag passed\n", .{});
 }

@@ -116,6 +116,17 @@ const Box = struct {
     fn rect(b: Box) Rect {
         return .{ .left = b.x, .top = b.y, .right = b.x + b.w, .bottom = b.y + b.h };
     }
+    fn interactive(b: Box, host: HWND) Box {
+        // Preserve the grab offset when the pointer reaches a screen edge.
+        // Fall back to placement only if the entire frame would disappear.
+        const box = Box{ .x = b.x, .y = b.y, .w = @max(64, b.w), .h = @max(48, b.h) };
+        if (active) |m| {
+            for (m.areas.items) |r| {
+                if (box.x < r.right and box.x + box.w > r.left and box.y < r.bottom and box.y + box.h > r.top) return box;
+            }
+        }
+        return box.fit(host);
+    }
     fn fit(b: Box, host: HWND) Box {
         var r: Rect = undefined;
         if (GetWindowRect(host, &r) == 0) return b;
@@ -268,8 +279,10 @@ const Client = struct {
         }
     }
     fn layout(c: *Client, host: HWND, box: Box) void {
+        c.place(box.fit(host));
+    }
+    fn place(c: *Client, b: Box) void {
         const h = c.window() orelse return;
-        const b = box.fit(host);
         if (IsZoomed(h) != 0 or IsIconic(h) != 0) _ = ShowWindow(h, 9);
         _ = SetWindowPos(h, null, b.x + border, b.y + border, b.w - border * 2, b.h - border * 2, 0x34);
         c.syncFrame();
@@ -588,7 +601,7 @@ const Manager = struct {
             const c = m.client(f) orelse return;
             if (c.frames[0] != f or !c.visible(m.desktop)) return;
             const box = sweepBox(host, l) orelse return;
-            c.layout(host, box);
+            c.place(box.interactive(host));
             m.focus(c.window() orelse return);
             return;
         }
@@ -779,15 +792,15 @@ const Manager = struct {
         };
         const b = drag.rect(p);
         if (msg == 0x200) {
-            const box = b.fit(host);
+            const box = b.interactive(host);
             if (m.live_resize and drag.down != 0x204 and !std.meta.eql(c.box, box)) {
-                c.layout(host, box);
+                c.place(box);
                 if (m.drag == null) return true; // lost capture during layout
             }
             ui.preview(host, box.x, box.y, box.w, box.h);
         } else {
             m.endGesture();
-            c.layout(host, b);
+            c.place(b.interactive(host));
             if (c.window()) |h| m.focus(h);
         }
         return true;
@@ -799,7 +812,7 @@ const Manager = struct {
         const d = drag orelse return;
         if (d.down == 0x204) return;
         const c = m.client(d.frame) orelse return;
-        if (!std.meta.eql(c.box, d.base)) c.layout(m.host orelse return, d.base);
+        if (!std.meta.eql(c.box, d.base)) c.place(d.base);
     }
     fn endGesture(m: *Manager) void {
         m.select = null;
