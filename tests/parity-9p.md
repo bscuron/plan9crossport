@@ -16,3 +16,10 @@ errors still need comparison.
 A reversed range followed by dot=addr disconnected the reference editor
 during testing. The port rejects an inverted byte range to protect the
 buffer and keep the session alive.
+
+For FS-01, open log and index over one connection. Issue a log read with
+tag 4 and then an index read with tag 5. The original replied to tag 5
+and acknowledged Tflush of tag 4. The old port timed out on tag 5.
+Both now return Rread and Rflush in sequence. The acme-mux.py test also
+queues an event read, cancels both, and checks the next log entry reaches
+the surviving reader. It disconnects with an outstanding event read.

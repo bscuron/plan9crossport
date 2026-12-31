@@ -451,9 +451,10 @@ const Window = struct {
     // Match winsettag1. Rebuild only when the file menu state changes
     // so that hand edits to the generated area survive unrelated redraws.
     fn syncMenu(w: *Window, a: Alloc) !void {
-        const undo = w.file_menu and w.doc.revision > 0;
-        const redo = w.file_menu and w.doc.revision < w.doc.changes.items.len;
-        const put = w.file_menu and !w.isdir and w.name_len > 0 and w.doc.saved_revision != w.doc.revision;
+        const menu_enabled = w.file_menu and !w.isdir and !std.mem.endsWith(u8, w.tag.items[0..w.name_len], "+Errors");
+        const undo = menu_enabled and w.doc.revision > 0;
+        const redo = menu_enabled and w.doc.revision < w.doc.changes.items.len;
+        const put = menu_enabled and w.name_len > 0 and w.doc.saved_revision != w.doc.revision;
         const state: u4 = @as(u4, @intFromBool(undo)) | (@as(u4, @intFromBool(redo)) << 1) |
             (@as(u4, @intFromBool(put)) << 2) | (@as(u4, @intFromBool(w.isdir)) << 3);
         if (w.menu_state == state) return;
@@ -968,8 +969,8 @@ const Header = struct {
 };
 
 const Host = struct {
-    // The first tag spans the row. The remaining eight follow the columns.
-    headers: [9]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([8]Header, @splat(Header.initial(View.col_text.len))),
+    // The first tag spans the row. The remaining entries follow the columns.
+    headers: [Dump.max_columns + 1]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([Dump.max_columns]Header, @splat(Header.initial(View.col_text.len))),
     io: Io,
     a: Alloc,
     user: Str,
@@ -991,7 +992,7 @@ const Host = struct {
     click_focus: bool = false,
     wheel_setting: ?Str = null,
     columns: ?usize = null,
-    dump_starts: ?[8]f64 = null,
+    dump_starts: ?[Dump.max_columns]f64 = null,
     explicit_size: bool = false,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
     // IDs and open 9P fids index windows. Reordering the panes must leave
@@ -1119,6 +1120,14 @@ const Host = struct {
         h.logWindow(w, "zerox");
         return w;
     }
+    fn loadInitial(h: *Host, bytes: Str) !void {
+        var staged = Host{ .a = h.a, .io = h.io, .user = h.user, .root = h.root, .fonts = h.fonts };
+        defer staged.deinit();
+        try staged.load(bytes);
+        inline for (.{ "columns", "dump_starts", "headers", "windows", "order", "layout", "fonts" }) |name| {
+            std.mem.swap(@TypeOf(@field(h, name)), &@field(h, name), &@field(staged, name));
+        }
+    }
     fn load(h: *Host, bytes: Str) !void {
         var state = try Dump.parse(bytes);
         h.columns = state.columns;
@@ -1210,6 +1219,13 @@ const Host = struct {
         }
         return storage[0..n];
     }
+    fn loadWarning(h: *Host, path: Str, err: anyerror) !void {
+        var buf: [256]u8 = undefined;
+        switch (err) {
+            error.TruncatedDump, error.InvalidDump, error.TooManyColumns => try h.warn("bad load file {s}\n", .{path}),
+            else => try h.warn("can't open load file {s}: {s}\n", .{ path, reason(@errorName(err), &buf) }),
+        }
+    }
     fn fileWarning(h: *Host, saving: bool, name: Str, err: anyerror) !void {
         if (err == error.Dirty or (saving and (err == error.FileChanged or err == error.PathAlreadyExists))) return;
         if (name.len == 0) return h.output(0, "no file name\n");
@@ -1270,7 +1286,7 @@ const Host = struct {
             s.reset();
             s.reply.deinit(h.a);
         }
-        try lib.serve(h.io, in, out, .{ .mutex = &h.mutex }, &s, Session.dispatch);
+        try s.serve(in, out);
     }
 };
 const Fid = struct {
@@ -1343,6 +1359,108 @@ const Session = struct {
     limit: u32 = lib.max_frame,
     buf: [lib.max_frame]u8 = undefined,
     reply: Buffer = .empty,
+    pending: std.ArrayList(Pending) = .empty,
+    send_lock: Io.Mutex = .init,
+
+    // Only log and event reads are deferred. Keep request metadata, never
+    // slices into the receive buffer or pointers into a growable fid map.
+    const Pending = struct {
+        fid: u32,
+        tag: u16,
+        count: u32,
+        offset: u64,
+
+        fn request(r: Pending) Msg {
+            return .{ .kind = .Tread, .fid = r.fid, .tag = r.tag, .count = r.count, .offset = r.offset };
+        }
+    };
+    fn blocked(s: *Session, t: *const Msg) bool {
+        if (t.kind != .Tread or t.count == 0) return false;
+        const f = s.fids.getPtr(t.fid) orelse return false;
+        if (f.mode == null or f.mode == 1) return false;
+        return switch (f.node.kind) {
+            .log => f.log_at == s.h.log_end,
+            .event => if (s.h.get(f.node.id)) |w| w.events.items.len == 0 else false,
+            else => false,
+        };
+    }
+    fn deferRead(s: *Session, t: *const Msg) bool {
+        if (t.kind != .Tread or t.count == 0) return false;
+        // A new read must not consume bytes that just woke an older reader.
+        for (s.pending.items) |r| if (r.fid == t.fid) return true;
+        return s.blocked(t);
+    }
+    fn readyRead(s: *Session) ?usize {
+        for (s.pending.items, 0..) |r, i| if (!s.blocked(&r.request())) return i;
+        return null;
+    }
+    fn encodeReply(s: *Session, t: *const Msg, storage: []u8) !Str {
+        var r = try s.dispatch(t, s.h.io);
+        r.tag = t.tag;
+        return r.encode(storage[0..s.limit]) catch {
+            r = failure("too large");
+            r.tag = t.tag;
+            return try r.encode(storage[0..s.limit]);
+        };
+    }
+    fn deliver(s: *Session, out: *Io.Writer) anyerror!void {
+        const h = s.h;
+        var output: [lib.max_frame]u8 = undefined;
+        while (true) {
+            {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                while (s.readyRead() == null) try h.ready.wait(h.io, &h.mutex);
+            }
+            // Reserve the wire before taking a read off the list. A flush
+            // either removes it first or sends Rflush after the reply.
+            try s.send_lock.lock(h.io);
+            defer s.send_lock.unlock(h.io);
+            const frame = blk: {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                const i = s.readyRead() orelse continue;
+                const r = s.pending.orderedRemove(i);
+                break :blk try s.encodeReply(&r.request(), &output);
+            };
+            try lib.send(out, frame);
+        }
+    }
+    fn serve(s: *Session, in: *Io.Reader, out: *Io.Writer) !void {
+        const h = s.h;
+        var input: [lib.max_frame]u8 = undefined;
+        var output: [lib.max_frame]u8 = undefined;
+        var worker: ?Io.Future(anyerror!void) = null;
+        defer s.pending.deinit(h.a);
+        defer if (worker) |*task| task.cancel(h.io) catch {};
+        while (try lib.receive(in, input[0..s.limit])) |t| {
+            const frame = blk: {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                if (s.deferRead(&t)) {
+                    if (worker == null) worker = try h.io.concurrent(deliver, .{ s, out });
+                    try s.pending.append(h.a, .{ .fid = t.fid, .tag = t.tag, .offset = t.offset, .count = t.count });
+                    continue;
+                }
+                switch (t.kind) {
+                    .Tversion => s.pending.clearRetainingCapacity(),
+                    .Tflush, .Tclunk, .Tremove => {
+                        var i = s.pending.items.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const r = s.pending.items[i];
+                            if (if (t.kind == .Tflush) r.tag == t.oldtag else r.fid == t.fid) _ = s.pending.orderedRemove(i);
+                        }
+                    },
+                    else => {},
+                }
+                break :blk try s.encodeReply(&t, &output);
+            };
+            try s.send_lock.lock(h.io);
+            defer s.send_lock.unlock(h.io);
+            try lib.send(out, frame);
+        }
+    }
     fn release(s: *Session, w: *Window) void {
         w.ctl_owner = null;
         s.h.ready.broadcast(s.h.io);
@@ -1872,7 +1990,12 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             else => return error.Usage,
         };
     }
-    const state = if (load_file) |file| try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) else null;
+    var load_failure: ?anyerror = null;
+    const state = if (load_file) |file| Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        load_failure = err;
+        break :blk null;
+    } else null;
     defer if (state) |data| a.free(data);
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
@@ -1885,7 +2008,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     h.tabstop = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
     if (state) |data| {
         if (rest.len != 0) return error.Usage;
-        try h.load(data);
+        h.loadInitial(data) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            load_failure = err;
+        };
     }
     var main_font = try Font.openAt(io, a, root, h.fonts[0]);
     defer main_font.deinit();
@@ -1928,9 +2054,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
                 try dir.rename(a, "");
             };
         }
+        if (load_failure) |err| try h.loadWarning(load_file.?, err);
         try interactive(&h, env, &main_font, &alt_font, start_directory);
         return 0;
     }
+    if (load_failure) |err| try h.loadWarning(load_file.?, err);
     try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
     return 0;
 }
@@ -1997,8 +2125,8 @@ const View = struct {
     clip: @import("clipboard.zig") = .{},
 
     // Remember the active file in each column, even when a resize hides it.
-    columns: [8]u32 = @splat(0),
-    widths: [8]i32 = @splat(1000),
+    columns: [Dump.max_columns]u32 = @splat(0),
+    widths: [Dump.max_columns]i32 = @splat(1000),
     drag: ?struct { band: Band, id: u32, column: usize, start: draw.Point, button: u32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
@@ -2156,7 +2284,6 @@ const View = struct {
     }
     fn addColumn(v: *View) void {
         if (v.ncol >= v.columns.len or (v.ncol > 0 and draw.Dx(v.pane(v.ncol - 1)) < 100)) {
-            v.warning = "Not enough room for another column";
             return;
         }
         if (v.ncol > 0) {
@@ -2245,6 +2372,7 @@ const View = struct {
         const count = staged.windows.items.len;
         try h.windows.ensureUnusedCapacity(h.a, count);
         try h.order.ensureUnusedCapacity(h.a, count);
+        try h.layout.resize(h.a, h.windows.items.len + count);
         for (staged.windows.items, 0..) |w, i| {
             const id = std.math.cast(u32, h.windows.items.len + i + 1) orelse return error.TooManyWindows;
             const number = try std.fmt.allocPrint(h.a, "{d}", .{id});
@@ -2828,6 +2956,7 @@ const View = struct {
         if (eq(cmd, "Next")) return v.cycle();
         if (eq(cmd, "Sort")) return v.sortColumn();
         if (eq(cmd, "Zerox")) {
+            if (w.isdir) return v.host.warn("{s} is a directory; Zerox illegal\n", .{w.tag.items[0..w.name_len]});
             const copy = v.host.zerox(w) catch |err| {
                 v.warning = @errorName(err);
                 return;
@@ -3030,14 +3159,18 @@ const View = struct {
     fn openPath(v: *View, path: Str) !void {
         return v.openPathFrom(path, v.host.get(v.focus), v.selected, false);
     }
-    fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !void {
-        const h = v.host;
-        for (h.windows.items) |other| {
+    fn existingPath(v: *View, path: Str) ?*Window {
+        for (v.host.windows.items) |other| {
             if (other.deleted) continue;
             const tagged = other.tag.items[0..other.name_len];
             const existing = if (other.isdir and tagged.len > 1) tagged[0 .. tagged.len - 1] else tagged;
-            if (eq(existing, path) or (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) return v.activate(other.id);
+            if (eq(existing, path) or (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) return other;
         }
+        return null;
+    }
+    fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !void {
+        const h = v.host;
+        if (v.existingPath(path)) |other| return v.activate(other.id);
         const info: ?Io.File.Stat = Io.Dir.cwd().statFile(h.io, path, .{}) catch |err| if (allow_missing and err == error.FileNotFound) null else return err;
         if (info) |s| if (s.kind != .directory and s.kind != .file) return error.NotRegularFile;
         const name = if (info != null and info.?.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
@@ -3056,13 +3189,69 @@ const View = struct {
         }
         v.placeFile(opened, column, source);
     }
+    fn lookupRune(text: Str, file: bool) bool {
+        const rune = (@import("utf.zig").decode(text) orelse return false).value;
+        if (rune >= 128) return rune > 0xa0;
+        const c: u8 = @intCast(rune);
+        return word(c) or (file and std.mem.findScalar(u8, ".-+/:@\\", c) != null);
+    }
+    fn lookupRange(text: Str, at: usize, file: bool) Range {
+        var lo = at;
+        var hi = at;
+        while (lo != 0) {
+            const prev = previous(text, lo);
+            if (!lookupRune(text[prev..], file)) break;
+            lo = prev;
+        }
+        while (hi < text.len and lookupRune(text[hi..], file)) hi = advance(text, hi, 1);
+        if (!file) return .{ .start = lo, .end = hi };
+        // Keep a native drive prefix, then consume only the Acme address.
+        // A diagnostic's second colon starts the column number or message.
+        const token = text[lo..hi];
+        const prefix: usize = if (token.len >= 3 and std.ascii.isAlphabetic(token[0]) and token[1] == ':' and
+            (token[2] == '/' or token[2] == '\\')) 3 else 0;
+        if (std.mem.findScalar(u8, token[prefix..], ':')) |offset| {
+            const sep = lo + prefix + offset;
+            hi = sep;
+            if (sep + 1 < text.len and std.mem.findScalar(u8, address_chars, text[sep + 1]) != null) {
+                hi += 1;
+                while (hi < text.len and std.mem.findScalar(u8, address_chars, text[hi]) != null) {
+                    const c = text[hi];
+                    hi += 1;
+                    if (c == '/' or c == '?') {
+                        while (hi < text.len and text[hi] > ' ') {
+                            const ch = text[hi];
+                            hi += 1;
+                            if (ch == '/' or (c == '?' and ch == '?')) break;
+                            if (ch == '\\' and hi < text.len) hi += 1;
+                        }
+                    }
+                }
+            }
+        }
+        return .{ .start = lo, .end = hi };
+    }
+    const address_chars = "0123456789#.,;$+-/?";
+    fn canLookFile(v: *View, w: *Window, candidate: Str) !bool {
+        if (candidate.len == 0) return false;
+        const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
+        if (file.len == 0) return true;
+        const path = try v.editPath(w, v.host.a, file);
+        defer v.host.a.free(path);
+        if (v.existingPath(path) != null) return true;
+        _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.NameTooLong => return false,
+            else => return err,
+        };
+        return true;
+    }
     fn addressSeparator(raw: Str) ?usize {
         // Do not interpret the drive prefix of C:\file or C:/file as
         // an address. A second colon can still introduce a sam address.
         const drive = raw.len >= 3 and std.ascii.isAlphabetic(raw[0]) and raw[1] == ':' and (raw[2] == '\\' or raw[2] == '/');
         const start: usize = if (drive) 3 else 0;
         const i = start + (std.mem.findScalar(u8, raw[start..], ':') orelse return null);
-        if (i + 1 == raw.len or std.mem.findScalar(u8, "0123456789#.,;$+-/", raw[i + 1]) == null) return null;
+        if (i + 1 == raw.len or std.mem.findScalar(u8, address_chars, raw[i + 1]) == null) return null;
         return i;
     }
     fn openReference(v: *View, raw: Str, base: Str, literal: bool) !void {
@@ -3083,7 +3272,13 @@ const View = struct {
             try v.openPath(path);
         }
         const target = try v.current();
-        target.dot = try @import("sam.zig").resolveAddress(h.a, target.doc.body.items, target.dot, raw[sep + 1 ..]);
+        const expression = raw[sep + 1 ..];
+        // Acme accepts ?pattern/ for backward addresses. sam uses matching
+        // delimiters, so normalize only the terminal slash in that case.
+        const backward = if (expression.len > 1 and expression[0] == '?' and expression[expression.len - 1] == '/') try h.a.dupe(u8, expression) else null;
+        defer if (backward) |bytes| h.a.free(bytes);
+        if (backward) |bytes| bytes[bytes.len - 1] = '?';
+        target.dot = try @import("sam.zig").resolveAddress(h.a, target.doc.body.items, target.dot, backward orelse expression);
         target.origin = backLines(target.doc.body.items, target.dot.start, 1);
     }
     fn replay(v: *View) !void {
@@ -3159,18 +3354,26 @@ const View = struct {
         const selection = if (in_tag) w.tag_dot else w.dot;
         var lo = where.start;
         var hi = where.end;
+        var literal_word = false;
+        const selected_click = lo == hi and selection.start < selection.end and selection.start <= lo and lo <= selection.end;
         if (!lookup) {
             const r = executionRange(text, selection, where);
             lo = r.start;
             hi = r.end;
+        } else if (selected_click) {
+            lo = selection.start;
+            hi = selection.end;
         } else if (lo == hi) {
-            if (selection.start <= lo and lo < selection.end) {
-                lo = selection.start;
-                hi = selection.end;
+            if (w.isdir and !in_tag) {
+                while (lo > 0 and text[lo - 1] != '\n' and text[lo - 1] != '\t') lo -= 1;
+                while (hi < text.len and text[hi] != '\n' and text[hi] != '\t') hi += 1;
             } else {
-                const delim: Str = if (w.isdir and lookup and !in_tag) "\n\t" else " \n\t\r'\"<>()[]";
-                while (lo > 0 and std.mem.findScalar(u8, delim, text[lo - 1]) == null) lo -= 1;
-                while (hi < text.len and std.mem.findScalar(u8, delim, text[hi]) == null) hi += 1;
+                const candidate = lookupRange(text, lo, true);
+                const include = candidate.start > 0 and candidate.end < text.len and text[candidate.start - 1] == '<' and text[candidate.end] == '>';
+                literal_word = !include and !try v.canLookFile(w, text[candidate.start..candidate.end]);
+                const r = if (literal_word) lookupRange(text, lo, false) else candidate;
+                lo = r.start;
+                hi = r.end;
             }
         }
         if (hi == lo) return;
@@ -3234,7 +3437,7 @@ const View = struct {
         }
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
-        const jump = !(in_tag and where.start == where.end and selection.start <= where.start and where.start < selection.end);
+        const jump = !(in_tag and selected_click);
         if (!w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>' and try v.openInclude(w, needle)) return v.placeLook(jump);
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
@@ -3243,8 +3446,18 @@ const View = struct {
         const directory = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
         const dir = try std.fs.path.resolve(h.a, &.{ cwd, directory });
         defer h.a.free(dir);
-        v.openReference(needle, dir, w.isdir and !in_tag) catch |err| {
-            if ((w.isdir and !in_tag) or err != error.FileNotFound) return err;
+        if (!literal_word) {
+            if (reverse and std.mem.startsWith(u8, needle, ":/")) {
+                const address = try std.mem.concat(h.a, u8, &.{ ":-", needle[1..] });
+                defer h.a.free(address);
+                try v.openReference(address, dir, false);
+                return v.placeLook(jump);
+            }
+            if (v.openReference(needle, dir, w.isdir and !in_tag)) |_| return v.placeLook(jump) else |err| {
+                if ((w.isdir and !in_tag) or (err != error.FileNotFound and err != error.NotDir)) return err;
+            }
+        }
+        {
             const old_origin = w.origin;
             if (reverse) {
                 const body = w.doc.body.items;
@@ -3254,7 +3467,7 @@ const View = struct {
             } else try search(w, needle, if (in_tag) w.dot.end else hi);
             // Keep an already visible match at its current screen location.
             w.origin = old_origin;
-        };
+        }
         try v.placeLook(jump);
     }
     fn placeLook(v: *View, jump: bool) !void {
@@ -4100,8 +4313,8 @@ const View = struct {
         const dest = v.hitColumn(x);
         const shuffle = (from > 0 and x < v.pane(from - 1).min.x) or (from + 1 < n and x > v.pane(from).max.x);
         if (!shuffle and from == 0) return;
-        var starts: [9]i32 = undefined;
-        var order: [8]usize = undefined;
+        var starts: [Dump.max_columns + 1]i32 = undefined;
+        var order: [Dump.max_columns]usize = undefined;
         for (0..n) |j| {
             starts[j] = v.pane(j).min.x;
             order[j] = v.columnAt(j);
@@ -7824,6 +8037,7 @@ test "Acme Dump and Load use HOME or an explicit name and append complete sessio
     try v.selectedCommand(w, command);
     try v.loadDump(file);
     try t.expectEqual(4, h.windows.items.len);
+    try v.paint();
     const data = try tmp.dir.readFileAlloc(t.io, "more", a, .unlimited);
     defer a.free(data);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "more", .data = data[0 .. data.len - 2] });
@@ -7858,4 +8072,68 @@ test "Acme file and command warnings identify the file in +Errors and leave the 
     defer a.free(expected);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, expected));
     try t.expectEqualStrings("", v.warning);
+}
+
+test "Acme initial load accepts ten columns and discards malformed partial rows" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const data = ".\n\n\n0 10 20 30 40 50 60 70 80 90\nc          9 New Delcol\n";
+    try t.expectError(error.InvalidDump, h.loadInitial(data ++ "broken\n"));
+    try t.expect(h.columns == null);
+    try h.loadInitial(data);
+    try t.expectEqual(10, h.columns.?);
+    try t.expectEqualStrings("New Delcol", h.headers[10].contents(10));
+}
+
+test "Acme directory and +Errors tags omit file commands, and Zerox of a directory warns" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("folder/");
+    try v.execute(w, "Zerox");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("folder/ is a directory; Zerox illegal\n", log.doc.body.items);
+    for ([_]*Window{ w, log }) |win| {
+        try win.replace(&h, zero, "edit");
+        try win.syncMenu(a);
+        for ([_]Str{ "Undo", "Redo", "Put" }) |name| try t.expect(std.mem.find(u8, win.tag.items, name) == null);
+    }
+}
+test "Acme button three expands a file or address and otherwise searches the plain word" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create(name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "foo.c", .data = "line1\nline2\nline3\nline4\n" });
+    const body = "buf->len, buf\nfoo.c,\nfoo.c:2:5: diagnostic\nfoo.c:/line[34]/\nfoo.c:?line[12]/";
+    try w.replace(&h, zero, body);
+    try v.look(w, 1);
+    try t.expectEqualStrings("buf", body[w.dot.start..w.dot.end]);
+    try t.expectEqual(10, w.dot.start);
+    for ([_]Str{ "foo.c,", "foo.c:2:", "foo.c:/", "foo.c:?" }, [_]Str{ "", "line2\n", "line3", "line2" }) |token, expected| {
+        v.activate(w.id);
+        try v.look(w, std.mem.find(u8, body, token).? + 1);
+        const target = try v.current();
+        try t.expect(std.mem.endsWith(u8, try target.path(), "foo.c"));
+        try t.expectEqualStrings(expected, target.doc.body.items[target.dot.start..target.dot.end]);
+    }
+    v.activate(w.id);
+    try w.replace(&h, .{ .start = 0, .end = body.len }, ":/abc[23]/\nabc2\nabc3\nhere\nabc2\n");
+    w.dot = .{ .start = 21, .end = 21 };
+    try v.action(w, 'R', zero, false);
+    try t.expectEqualStrings("abc3", w.doc.body.items[w.dot.start..w.dot.end]);
 }

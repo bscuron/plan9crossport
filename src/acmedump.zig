@@ -3,13 +3,14 @@
 const std = @import("std");
 const Str = []const u8;
 const dump = @This();
+pub const max_columns = 10;
 
 cwd: Str,
 fonts: [2]Str,
 columns: usize = 0,
-starts: [8]f64 = @splat(0),
+starts: [max_columns]f64 = @splat(0),
 remaining: Str,
-headers: [9]?Str = @splat(null),
+headers: [max_columns + 1]?Str = @splat(null),
 
 pub const Record = struct {
     column: usize,

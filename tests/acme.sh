@@ -114,3 +114,4 @@ printf put | "$bin/9p" write acme/1/ctl
     test "$("$bin/9p" read acme/1/body)" = αβγ
     test "$("$bin/9p" read acme/2/body)" = "on disk"
 )
+python3 "$(dirname "$0")/acme-mux.py" "$bin/9p"
