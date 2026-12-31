@@ -131,3 +131,23 @@ grep -q 'lost=0(0.0%)' out
 if grep -qx '/snapshot/one/' out; then exit 1; fi
 if grep -q '^checking epoch 1' out; then exit 1; fi
 grep -qx '/active/work/' out
+"$nine" fossil/fossil -t >out <<'CONSOLE'
+fsys main config image
+fsys main open -V
+create /active/info adm adm 664
+wstat /active/info - - - 644 32
+stat /active/info
+df
+epoch
+sync
+close
+open -rV
+remove /active/info
+stat /active/info
+quit
+CONSOLE
+test "$(grep -c 'stat /active/info info adm adm 644 32$' out)" -eq 2
+grep -q 'main: .* used + .* free' out
+grep -q 'low 4 hi 4' out
+grep -q '^error: ReadOnly$' out
+grep -q 'main sync: wrote 0 blocks' out

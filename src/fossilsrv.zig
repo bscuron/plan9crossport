@@ -27,15 +27,30 @@ const Settings = struct {
     a: Alloc = undefined,
     zone: ?Str = null,
     edits: std.ArrayList(writes.Action) = .empty,
+    queries: std.ArrayList(Query) = .empty,
+    terminal: bool = false,
     cache: usize = 1000,
     export_path: ?Str = null,
     check: bool = false,
 
+    fn pending(o: *Settings) bool {
+        return o.check or o.export_path != null or o.edits.items.len != 0 or o.queries.items.len != 0;
+    }
+    fn clear(o: *Settings) void {
+        o.check = false;
+        o.export_path = null;
+        o.edits.clearRetainingCapacity();
+        o.queries.clearRetainingCapacity();
+    }
+    fn keep(o: *Settings, value: Str) !Str {
+        return if (o.terminal) try o.a.dupe(u8, value) else value;
+    }
     fn command(o: *Settings, line: Str, current: ?Str) !void {
         var words = std.mem.tokenizeAny(u8, line, " \t\r");
         const first = words.next() orelse return;
         if (first[0] == '#') return;
         if (eq(first, "srv")) {
+            if (o.terminal) return error.UnsupportedCommand;
             var name = words.next() orelse return error.BadService;
             if (eq(name, "-A")) name = words.next() orelse return error.BadService;
             if (o.service != null or name[0] == '-' or words.next() != null) return error.BadService;
@@ -45,9 +60,21 @@ const Settings = struct {
         const cmd = if (eq(first, "fsys")) blk: {
             const volume = words.next() orelse return error.BadConfig;
             if (o.path != null and !eq(o.volume, volume)) return error.MultipleFileSystems;
-            o.volume = volume;
+            if (!eq(o.volume, volume)) o.volume = try o.keep(volume);
             break :blk words.next() orelse return;
         } else first;
+        if (eq(cmd, "close") and o.terminal) {
+            if (!o.opened or words.next() != null) return error.BadConfig;
+            o.opened = false;
+            o.readonly = false;
+            o.offline = false;
+            return;
+        }
+        if (eq(cmd, "stat") or eq(cmd, "df") or eq(cmd, "epoch") or eq(cmd, "sync")) {
+            if (!o.opened or eq(cmd, "stat") != (words.peek() != null)) return error.BadConfig;
+            try o.queries.append(o.a, .{ .name = cmd, .args = words.rest() });
+            return;
+        }
         if (eq(cmd, "snapclean") or eq(cmd, "snap") or eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
             if (!o.opened or o.readonly) return error.ReadOnly;
             try o.edits.append(o.a, .{ .op = cmd, .args = words.rest(), .zone = o.zone });
@@ -62,8 +89,8 @@ const Settings = struct {
         if (eq(cmd, "config")) {
             if (o.opened) return error.AlreadyOpen;
             const path = words.next() orelse return error.MissingPath;
-            o.path = if (eq(path, "*")) current orelse return error.MissingPath else path;
-            if (words.next()) |host| o.host = host;
+            o.path = if (eq(path, "*")) current orelse return error.MissingPath else try o.keep(path);
+            if (words.next()) |host| o.host = try o.keep(host);
             if (words.next() != null) return error.BadConfig;
         } else if (eq(cmd, "open")) {
             if (o.path == null) return error.MissingPath;
@@ -153,6 +180,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         if (eq(arg, "--")) break;
         for (arg[1..], 2..) |f, end| switch (f) {
             'D' => o.debug = true,
+            't' => o.terminal = true,
             'i' => o.stdio = true,
             'c', 'f' => {
                 const val = try @import("services.zig").value(arg[end..], &args);
@@ -162,13 +190,130 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             else => return error.Usage,
         };
     }
+    if (args.len != 0) return error.Usage;
+    if (!o.terminal) return execute(io, a, user, env, &o, out);
+    if (o.stdio or o.service != null) return error.Usage;
+    if (o.pending()) _ = try execute(io, a, user, env, &o, out);
+    o.clear();
+    var buf: [8192]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buf);
+    const tty = try Io.File.stdin().isTty(io);
+    while (true) {
+        if (tty) try out.print("{s}: ", .{if (o.opened) o.volume else "prompt"});
+        try out.flush();
+        const raw = try input.interface.takeDelimiter('\n') orelse break;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (eq(line, "exit") or eq(line, "quit")) break;
+        if (eq(line, "help")) {
+            try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nstat df epoch sync check vac create remove wstat snap snapclean close exit\n");
+            continue;
+        }
+        if (line.len == 0 or line[0] == '#') continue;
+        defer o.clear();
+        const was_open = o.opened;
+        const before = o;
+        o.command(line, null) catch |err| {
+            o = before;
+            try out.print("error: {s}\n", .{@errorName(err)});
+            continue;
+        };
+        if (o.pending() or (!was_open and o.opened)) {
+            _ = execute(io, a, user, env, &o, out) catch |err| {
+                if (!was_open) o.opened = false;
+                try out.print("error: {s}\n", .{@errorName(err)});
+                continue;
+            };
+        }
+    }
+    return 0;
+}
+
+const Query = struct {
+    name: Str,
+    args: Str,
+
+    fn stat(a: Alloc, r: *const fs.Reader, path: Str, out: *Io.Writer) !void {
+        const buf = try a.alloc(u8, r.image.header.block_size);
+        defer a.free(buf);
+        var pair = try r.root(buf);
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |name| {
+            var it = try fs.Iterator.init(a, r, pair);
+            defer it.deinit();
+            while (try it.next()) |item| {
+                if (!eq(item.dir.name, name)) continue;
+                if (parts.peek() == null) return show(out, path, item.dir, item.data.file.size);
+                pair = item.children orelse return error.NotDir;
+                break;
+            } else return error.FileNotFound;
+        }
+        try r.block(fs.reference(r.image.super.active), vt.dir_type, 1, buf);
+        const root = try fs.Entry.unpack(buf[0..40]);
+        const raw = try r.leaf(root, 0, buf);
+        const meta = try fs.Entry.unpack(raw[80..120]);
+        const d = try @import("vac.zig").Meta.init(try r.leaf(meta, 0, buf));
+        try show(out, path, try d.get(0), pair.data.file.size);
+    }
+
+    fn show(out: *Io.Writer, path: Str, d: @import("vac.zig").Dir, length: u64) !void {
+        try out.writeAll("\tstat");
+        for ([_]Str{ path, d.name, d.uid, d.gid }) |s| {
+            try out.writeByte(' ');
+            try @import("flags.zig").quote(out, s);
+        }
+        try out.writeByte(' ');
+        for ("YUGalLdHSATs", 9..) |flag, i| if (d.mode & (@as(u32, 1) << @intCast(i)) != 0) try out.writeByte(flag);
+        try out.print("{o} {d}\n", .{ d.mode & 0o777, if (d.isDir()) 0 else length });
+    }
+    fn number(out: *Io.Writer, n: u64) !void {
+        var buf: [24]u8 = undefined;
+        const s = try std.fmt.bufPrint(&buf, "{d}", .{n});
+        for (s, 0..) |byte, i| {
+            if (i != 0 and (s.len - i) % 3 == 0) try out.writeByte(',');
+            try out.writeByte(byte);
+        }
+    }
+    fn runQuery(q: Query, a: Alloc, r: *const fs.Reader, volume: Str, out: *Io.Writer) !void {
+        const im = r.image;
+        if (eq(q.name, "stat")) {
+            var words = std.mem.tokenizeAny(u8, q.args, " \t\r");
+            while (words.next()) |path| try stat(a, r, path, out);
+        } else if (eq(q.name, "epoch")) {
+            try out.print("\tlow {d} hi {d}\n", .{ im.super.low, im.super.high });
+        } else if (eq(q.name, "df")) {
+            const h = im.header;
+            const count = h.count();
+            var used: u64 = 0;
+            for (0..count) |index| {
+                const label = try im.label(@intCast(index));
+                if (label.state != 0 and label.close > im.super.low and label.close != label.epoch) used += 1;
+            }
+            try out.print("\t{s}: ", .{volume});
+            try number(out, used * h.block_size);
+            try out.writeAll(" used + ");
+            try number(out, (count - used) * h.block_size);
+            try out.writeAll(" free = ");
+            try number(out, @as(u64, count) * h.block_size);
+            try out.print(" ({d:.1}% used)\n", .{@as(f64, @floatFromInt(used)) * 100 / @as(f64, @floatFromInt(count))});
+        } else if (eq(q.name, "sync")) {
+            // The image writer already synchronizes each transaction.
+            try out.print("\t{s} sync: wrote 0 blocks\n", .{volume});
+        }
+    }
+};
+
+fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: *Settings, out: *Io.Writer) !u8 {
+    var temporary = std.heap.ArenaAllocator.init(a);
+    defer temporary.deinit();
+    const alloc = temporary.allocator();
     const editing = o.edits.items.len != 0;
-    const report = o.check or o.export_path != null;
-    if (args.len != 0 or !o.opened or (o.stdio and (report or o.service != null)) or (!o.stdio and !report and o.service == null and !editing)) return error.Usage;
+    const report = o.check or o.export_path != null or o.queries.items.len != 0;
+    if (!o.opened or (o.stdio and (report or o.service != null)) or (!o.stdio and !report and o.service == null and !editing and !o.terminal)) return error.Usage;
     const writable = !o.readonly and (o.service != null or o.stdio);
     const d = try @import("ventimove.zig").locked(io, o.path.?, editing or writable);
     defer d.close();
     var im = try fs.Image.open(d);
+    if (o.terminal and !o.pending()) return 0;
     var session: vt.Session = undefined;
     const online = !o.offline and o.host != null;
     if (online) try session.connect(io, o.host.?);
@@ -188,6 +333,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     defer cache.deinit();
     im.disk = cache.disk();
     var cat = Catalog{ .io = io, .a = a, .arena = alloc, .reader = .{ .image = im, .client = if (online) &session.client else null }, .scratch = try alloc.alloc(u8, h.block_size) };
+    for (o.queries.items) |q| try q.runQuery(a, &cat.reader, o.volume, out);
     if (o.check) try @import("fossilcheck.zig").check(a, cat.reader, false, out);
     if (o.export_path) |path| {
         const score = try fs.exportVac(a, &cat.reader, path);
