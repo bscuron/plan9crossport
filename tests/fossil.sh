@@ -6,7 +6,12 @@ bin=$(cd "$(dirname "$nine")" && pwd)
 nine=$bin/9
 tmp=$(mktemp -d)
 pid=
+reader=
 cleanup() {
+    if test -n "$reader"; then
+        kill "$reader" 2>/dev/null || :
+        wait "$reader" 2>/dev/null || :
+    fi
     if test -n "$pid"; then
         kill "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
@@ -195,7 +200,21 @@ wait_for_output 'stat /active/work/posted posted'
 "$nine" 9p write live/work/posted <payload
 printf 'wstat /active/work/posted moved - - - -\nstat /active/work/moved\n' >&3
 wait_for_output "stat /active/work/moved moved .* 664 $(wc -c <payload | tr -d ' ')$"
-"$nine" 9p read live/work/moved >out
+# Halt only after earlier transactions commit. A pending read must resume
+# with its original result after a console check and unhalt.
+printf 'fsys main halt\ncheck\nremove /active/work/moved\n' >&3
+wait_for_output '^error: Halted$'
+grep -q 'lost=0(0.0%)' console
+: >out
+"$nine" 9p read live/work/moved >out 3>&- &
+reader=$!
+sleep .2
+kill -0 "$reader"
+test ! -s out
+printf 'unhalt\nunhalt\n' >&3
+wait_for_output '^error: NotHalted$'
+wait "$reader"
+reader=
 cmp payload out
 printf 'remove /active/work/moved /missing\nsnap -d /snapshot/posted\nepoch\n' >&3
 wait_for_output 'hi 5'
@@ -212,6 +231,10 @@ exec 3>&-
 wait "$pid"
 pid=
 test ! -S inspect
+# End of input while halted must release the service lock before shutdown.
+printf 'halt\n' | "$nine" fossil/fossil -t -c 'fsys main config image' -c 'open -V' -c 'srv live' >out
+test ! -s out
+test ! -S live
 "$nine" fossil/flchk -f -v image >out
 grep -q 'lost=0(0.0%)' out
 
