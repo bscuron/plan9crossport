@@ -8,6 +8,8 @@ pub const Command = enum {
     basename,
     cleanname,
     cat,
+    cmp,
+    comm,
     wc,
     md5sum,
     sha1sum,

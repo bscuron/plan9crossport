@@ -74,3 +74,14 @@ compare unutf
 compare strings
 compare strings IDEA.md "$tmp/input"
 compare strings src/main.zig
+
+printf 'a\na\nc\nd\n' > "$tmp/input"
+printf 'a\nb\nc\nd\n' > "$tmp/created"
+compare cmp -L "$tmp/input" "$tmp/created"
+compare cmp -s "$tmp/input" "$tmp/created"
+compare cmp -l "$tmp/input" "$tmp/created"
+compare cmp "$tmp/input" "$tmp/created" 0x4 04
+compare cmp "$tmp/input" "$tmp/created" 2
+compare comm - "$tmp/created"
+compare comm -11 -2 "$tmp/input" "$tmp/created"
+compare comm -3 "$tmp/input" "$tmp/created"
