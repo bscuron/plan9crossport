@@ -1063,6 +1063,12 @@ checks visible pixels relative to each hotspot, ignoring transparent
 padding around the Win32 cursor. The Win32 smoke test checks the cursor
 handle separately.
 
+Run `python3 tests/9term.py` on an X11 build with Xvfb and XTest to exercise
+cooked editing, hold, nested Unicode double-click selection and wheel steps.
+The test runs each case on a private display. It uses `zig-out/bin/9` to
+locate the install or accepts `NINE` for another build. Set `PLAN9` to an
+original plan9port installation to run the same checks on both terminals.
+
 Run `RIO_DRAG_CYCLES=20 sh tests/rio.sh` for 80 extra X11 frame drags.
 The test samples each side of the preview edge while the button is held,
 then verifies the final size and position. It also switches the X11

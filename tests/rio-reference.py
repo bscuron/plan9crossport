@@ -1,5 +1,6 @@
 """Record original plan9port rio on a private Xvfb using the Windows test gestures."""
 import argparse
+from contextlib import contextmanager
 import ctypes as C
 import json
 import os
@@ -175,16 +176,21 @@ def main():
                                  ("rio", "9term", "devdraw", "rc", "xshove")):
         parser.error("Set PLAN9 or --plan9 to the original plan9port installation")
     args.output.mkdir(exist_ok=True, parents=True)
+    with private_display(args.plan9, args.output) as (screen, env, cwd):
+        exercise(screen, env, cwd, args.manager, args.clients)
+
+
+@contextmanager
+def private_display(plan9, output=None):
+    """Provide a private screen, minimal environment and temporary home."""
     with tempfile.TemporaryDirectory(prefix="rio-ref-") as root:
         cwd = Path(root)
         auth = cwd / "auth"
         auth.touch(mode=0o600)
         (cwd / "ns").mkdir(mode=0o700)
-        # Xlib also reads XAUTHORITY in the Python process itself.
-        os.environ["XAUTHORITY"] = str(auth)
         env = dict(DISPLAY=f":{9000 + secrets.randbelow(2500)}", XAUTHORITY=str(auth),
-                   PLAN9=str(args.plan9.resolve()), NAMESPACE=str(cwd / "ns"),
-                   PATH=str(args.plan9.resolve() / "bin") + os.pathsep + os.environ["PATH"],
+                   PLAN9=str(plan9.resolve()), NAMESPACE=str(cwd / "ns"),
+                   PATH=str(plan9.resolve() / "bin") + os.pathsep + os.environ["PATH"],
                    HOME=root, home=root, SHELL="/bin/sh", USER="rio", user="rio")
         sp.run(["xauth", "add", env["DISPLAY"], ".", secrets.token_hex(16)], env=env, check=True)
         server = sp.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1280x800x24",
@@ -200,11 +206,20 @@ def main():
                 time.sleep(.1)
             else:
                 raise RuntimeError("Private display not ready")
-            screen = Screen(env, args.output)
+            # Xlib also reads XAUTHORITY in the Python process itself.
+            previous = os.environ.get("XAUTHORITY")
+            os.environ["XAUTHORITY"] = str(auth)
             try:
-                exercise(screen, env, cwd, args.manager, args.clients)
+                screen = Screen(env, output or cwd)
+                try:
+                    yield screen, env, cwd
+                finally:
+                    screen.x.XCloseDisplay(screen.display)
             finally:
-                screen.x.XCloseDisplay(screen.display)
+                if previous is None:
+                    del os.environ["XAUTHORITY"]
+                else:
+                    os.environ["XAUTHORITY"] = previous
         finally:
             server.terminate()
             server.wait(timeout=10)
