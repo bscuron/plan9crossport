@@ -30,3 +30,6 @@ print("9 " * 20000 + "11")
 print("tail 19", end="")
 PY
 compare '{print NR,NF,length($1),$NF}'
+compare 'BEGIN{printf "%.2f %.2f %.2f %.0f %.6g %.17g\n",2.675,.125,.375,.5,100000.5,.1}'
+compare 'BEGIN{print 1e12,100000.5,1e-5,1e-9,1e35;print sprintf("%#.4g %.3E %.17g",3,1e-40,1/3)}'
+compare 'BEGIN{for(i=1;i<=150;i++)printf "%7.2f %.6g %.16E %+#.8g\n",i/40,i/17,i*1e-11,-i/9}'
