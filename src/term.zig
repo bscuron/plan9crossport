@@ -971,7 +971,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     dirty = true;
                 }
                 if (chord) continue;
-                if (pressed & 8 != 0) text.scroll +|= 3 else if (pressed & 16 != 0) text.scroll -|= 3 else if (m.x < left and grid.rio) {
+                if (pressed & 24 != 0) {
+                    const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
+                    if (pressed & 8 != 0) text.scroll +|= step else text.scroll -|= step;
+                } else if (m.x < left and grid.rio) {
                     grid.scrollAt(&text, m.y, size.h, buttons);
                 } else if (m.x < left) {
                     const y: usize = @intCast(std.math.clamp(m.y, 0, size.h));
