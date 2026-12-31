@@ -122,7 +122,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9660srv` | 9 | Partial (stdio -s -f, ISO, Joliet, Plan 9 and Rock Ridge names and modes, foreground namespace service, no mount, attach paths, High Sierra or interleaving) |
 | `src/cmd/9import.c` | 1 | Partial (explicit -A clear exportfs handshake, namespace posting, no auth, filters, encryption or mounts) |
 | `src/cmd/9p.c` | 1 | Partial |
-| `src/cmd/9pfuse` | 7 | Pending |
+| `src/cmd/9pfuse` | 7 | Partial (foreground Linux FUSE 7.23, stdio replay, lookup, read, write, directories, create, remove. Kernel mounts, setattr and rename unverified) |
 | `src/cmd/9pserve.c` | 1 | Partial (Unix or TCP listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
 | `src/cmd/9term` | 22 | Partial (X11 9term, PTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection, middle-button send and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Complete Acme event handling, menus, completion, resizing and other displays pending) |
 | `src/cmd/acid` | 14 | Pending |

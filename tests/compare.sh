@@ -946,3 +946,4 @@ compare hist
 (sysname=plan9port-test-no-dumps compare hist "$tmp/not-present")
 compare dial
 compare dial -x
+compare 9pfuse
