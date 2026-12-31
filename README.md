@@ -331,7 +331,14 @@ namespace. With no arguments, Acme opens the current directory in the
 right column. Pass files or directories on the command line, `-c` for
 the initial column count, `-W 900x600` for the window size and `-r` to
 reverse the left and right scrollbar buttons. Use `-a` for
-automatic indentation. New lines follow the first LF or CRLF in each file.
+automatic indentation. Enter inserts LF. Control characters such as
+Ctrl-C and Delete insert their bytes as in plan9port.
+
+Set `PLAN9PORT_EXTENSIONS=1` before launching Acme to enable the optional
+Ctrl-B/C/X/V and Ctrl-Z/Y shortcuts, forward deletion, CRLF-aware typing
+and paste, and sam marks in Edit. This also enables Ctrl-O/N/P/S for
+files and Ctrl-L/G/R for Look, Edit and Run. On Windows the same setting
+enables Rio's extra desktop keys, including Q to exit.
 
 - **Layout.** Middle-click `Newcol` to split the editor or `New` to stack
   another file in a column. Middle-click `Sort` to order that column
@@ -372,11 +379,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   The blue square marks a modified file. Acme adds `Undo`, `Redo` and
   `Put` to the tag when available. A discard warning appears in `+Errors`.
   Repeat the command to discard the edits, or use `Put` to save first.
-- **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-P to cycle
-  buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
-  press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
-  or reload. Right-click a directory entry to open it. Ctrl-O and
-  right-click also accept sam addresses such as `file.zig:42` or
+- **Files.** Middle-click `Put` or `Get` to save or reload.
+  Right-click a directory entry to open it. Right-click also accepts
+  sam addresses such as `file.zig:42` or
   `file.zig:#5,#8`. Select and middle-click `New one two` to open both
   names relative to the source file’s directory. Use `Put` to create
   missing files on disk. If the file has changed on disk, review the
@@ -394,16 +399,15 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   preceding chord. Ctrl-A and Ctrl-E go to the beginning and end of the line.
   Ctrl-W erases a word and Ctrl-U erases to the start of the line.
   Ctrl-F or Insert completes a path. Up and Down scroll a third of a page.
-  Ctrl-B/C/X/V select all, copy, cut and paste. Ctrl-Z/Y undo and redo.
 - **Selected commands.** Select and middle-click `Tab 8` to set a view's
   tab width or `Indent on` to enable autoindent. Uppercase `ON` and
   `OFF` apply to all windows. `ID` prints the window path in `+Errors`.
   `Send` appends the selection or clipboard to the current file and adds
   a final newline if needed. Use `Incl dir` to add a directory for
   right-click lookups of angle-bracket names such as `<stdio.h>`.
-- **Look and Edit.** Ctrl-L searches forward for literal text and wraps.
+- **Look and Edit.** Look searches forward for literal text and wraps.
   Middle-click `Look` to find the next occurrence of the current selection.
-  Ctrl-G or `Edit` accepts one sam command, such as
+  `Edit` accepts sam commands, such as
   `,s/old/new/g`. Enter applies it as one undoable change. Escape cancels.
   You can also confirm an addressed filter such as `1,3|sort` to
   replace just the first three lines. During an Edit filter that replaces
@@ -417,11 +421,11 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   a file and `Edit b name` to switch files. `Edit u2` undoes two changes
   and `Edit u-2` redoes them. `Edit e file` loads a file, `Edit 2r file`
   replaces line two with its contents and `Edit 2w copy` writes just line
-  two to a new file. Exports refuse to overwrite an existing file.
-- **Run.** Ctrl-R opens the command entry field. Press Enter to run it
+  two to the named file, overwriting its contents if it exists.
+- **Run.** Middle-click `Run` to open the command entry field. Press Enter to run it
   with rc in the file’s directory. You can also select a command and its
   arguments in the body and middle-click to run it directly. Output appears
-  in `+Errors`. Commands inherit `winid`, `samfile` and `acmeaddr`.
+  in `+Errors`. Window commands get `winid` and `samfile`. An argument chord also sets `acmeaddr`.
   Prefix a command with `>` to send the selection, `<` to replace the
   selection with command output, or `|` for both. For example, `|sort`
   sorts the selected lines. If the file changes during a filter or the

@@ -304,7 +304,7 @@ with tempfile.TemporaryDirectory() as root:
     scratch=root+"/sample"
     open(scratch,"w").close()
     # Use click focus so that 9P show and mouse movement cannot redirect typing.
-    p=subprocess.Popen([sys.argv[1],"acme","-c1","-abrW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch])
+    p=subprocess.Popen([sys.argv[1],"acme","-c1","-abrW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch],env=dict(os.environ, PLAN9PORT_EXTENSIONS="1"))
     try:
         for _ in range(100):
             if os.path.exists(root+"/acme"): break

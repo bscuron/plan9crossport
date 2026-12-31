@@ -162,8 +162,9 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
 - **KEY-11, KEY-12, KEY-41** Confirmed the existing additions using a
   CRLF file. At the start of the body, Ctrl-C, Delete and Enter inserted
   bytes 03, 7f and 0a upstream. The port used the clipboard shortcut,
-  deleted the first letter and inserted CRLF. Kept the shortcuts,
-  forward deletion and CRLF preservation.
+  deleted the first letter and inserted CRLF. The default now inserts these three bytes.
+  Set `PLAN9PORT_EXTENSIONS=1` to retain the extra shortcuts, forward
+  deletion and CRLF typing. The prompt test enables this explicitly.
 - **KEY-38** In a directory containing `file01` through `file24` both
   editors returned the same three rows of eight tab-separated names
   in a single 800-pixel column using `lucm/unicode.9.font`. Earlier

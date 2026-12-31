@@ -123,7 +123,7 @@ hidden-window restoration passed on both managers.
   rio. The updated controller checks exit 1, a surviving independent
   client and a surviving manager. The forced path verifies membership
   in rio's Windows job. Adopted applications still get WM_CLOSE.
-  The extra unmodified desktop keys have been removed.
+  The extra desktop keys now require `PLAN9PORT_EXTENSIONS=1`.
 * RIO-W5. Kept the optional Windows live resize mode and Escape cancel.
   Default behavior uses a red outline and commits on release.
 * RIO-W6. Windows now follows the X11 row threshold and button chord
