@@ -117,6 +117,11 @@ printf 'index ix\narenas mirror\nisect index\nbloom bloom\n' >index.conf
 cp index original
 "$nine" venti/fmtindex -a index.conf
 cmp original index
+"$nine" venti/buildindex index.conf
+"$nine" venti/checkindex index.conf
+cp index original
+"$nine" venti/syncindex index.conf
+cmp original index
 "$nine" venti/rdarena -q mirror dst0 >arena
 "$nine" venti/wrarena -v arena >out
 grep -qx "$(cut -d: -f2 archive.vac)" out

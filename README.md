@@ -263,6 +263,9 @@ are separate processes and require an installation of their own.
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/wrarena [-v] [-h host] [-M limit] [-o offset] file [clumpoffset]` | Replay verified clumps from a raw arena or a partition |
+| `venti/buildindex [-b] [-i section] config` | Populate index buckets and Bloom data from arena directories |
+| `venti/checkindex config [tmp]` | Compare index and Bloom data against offline arenas |
+| `venti/syncindex [-v] config` | Update changed buckets and refresh the Bloom filter |
 | `venti/fmtisect [-1Z] [-b size] name file` | Initialize a Venti index section |
 | `venti/fmtindex [-a] config` | Write index and arena range tables or extend an existing map |
 | `venti/fmtbloom [-n blocks] [-N hashes] [-s size] file` | Initialize a Bloom filter with a block count or hash count |
@@ -385,6 +388,13 @@ Bloom filter headers. The index formatters overwrite regular files.
 `fmtbloom` writes from byte zero. `fmtindex` records the mapping from
 `index`, `arenas` and `isect` lines in a configuration. It leaves the
 individual buckets unpopulated. Use offline files for formatting.
+
+`buildindex` and `syncindex` write only changed buckets. Both update a
+configured Bloom filter. With `buildindex -i`, only the named sections
+are written and `-b` requests the Bloom update. These commands and
+`checkindex` sort the clump records in memory and require space for the
+Bloom filter. The optional upstream scratch path is unused. All three
+commands require offline regular files.
 
 `venti/fmtarenas` overwrites the target file’s arena layout. It preserves
 the first 256 KiB. The default is version 5 with 8192-byte blocks. Version
