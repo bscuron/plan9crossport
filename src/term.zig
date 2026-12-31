@@ -54,6 +54,7 @@ const Text = struct {
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
     visible_start: usize = 0,
+    keep_thumb: bool = false,
     back_lines: ?usize = null,
     origin: ?usize = null,
     dropped: usize = 0,
@@ -221,6 +222,7 @@ const Text = struct {
         while (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
     }
     fn receive(t: *Text, data: Str) !void {
+        if (data.len != 0) t.keep_thumb = false;
         const boundary = t.output.items.len;
         for (data) |byte| {
             // Unix 9term removes only the Plan 9 title and hold messages.
@@ -500,9 +502,15 @@ const Text = struct {
         // Erase keys stop at both the host boundary and the first
         // displayed rune, including when a long line wraps offscreen.
         const stop = @max(t.visible_start, if (history) 0 else t.output.items.len);
-        if ((k == 8 or k == 21 or k == 23) and t.cursor <= stop) return;
+        // wdelete updates the frame without calling wshow or wscrdraw.
+        // Keep the old thumb until a motion, insertion or full redraw.
+        const erase_key = k == 8 or k == 21 or k == 23;
+        if (erase_key) {
+            t.keep_thumb = true;
+            if (t.cursor <= stop) return;
+        }
         defer {
-            t.show = t.cursor;
+            if (!erase_key) t.show = t.cursor;
             t.last_input = t.cursor;
         }
         switch (k) {
@@ -566,6 +574,7 @@ const Selection = struct {
             return -1;
         }
         t.top = g.first;
+        t.keep_thumb = false;
         s.update(t, g.hit(t, pos), pos, 0, false);
         s.due = now + 100;
         return 0;
@@ -653,6 +662,7 @@ const Grid = struct {
     lh: i32,
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
+    last_thumb: ?d.Rectangle = null,
     fn advance(g: *const Grid, col: usize, ch: u21) usize {
         if (ch != '\t') return 1;
         const step = g.tab - col % g.tab;
@@ -670,6 +680,7 @@ const Grid = struct {
         }
     }
     fn layout(g: *Grid, t: *Text) !void {
+        if (t.origin != null or t.back_lines != null or t.top != g.first or t.show != null) t.keep_thumb = false;
         // wresize keeps the first visible rune, even partway through
         // a wrapped line. Account for scrollback removed since the last frame.
         var origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
@@ -759,10 +770,12 @@ const Grid = struct {
     }
     // Plan 9 positions the white thumb by rune offsets, so a screen of
     // short lines occupies less of the track than a screen of long ones.
-    fn scrollbar(g: *const Grid, t: *Text, im: mem.Image) void {
+    fn scrollbar(g: *Grid, t: *Text, im: mem.Image) void {
         const h: usize = @intCast(im.r.max.y);
         const lines = g.lines.items;
         if (h <= 2) return;
+        box(im, d.Rect(1, 1, 13, im.r.max.y - 1), 0x999999);
+        if (t.keep_thumb) if (g.last_thumb) |thumb| return box(im, thumb, 0xffffff);
         const track = h - 2;
         const total = t.len();
         const start = lines[g.first];
@@ -773,10 +786,11 @@ const Grid = struct {
             y1 = @min(y0 + 2, track);
             y0 = y1 -| 2;
         }
-        box(im, d.Rect(1, 1, 13, im.r.max.y - 1), 0x999999);
-        box(im, d.Rect(1, @intCast(1 + y0), 12, @intCast(1 + y1)), 0xffffff);
+        g.last_thumb = d.Rect(1, @intCast(1 + y0), 12, @intCast(1 + y1));
+        box(im, g.last_thumb.?, 0xffffff);
     }
     fn scrollAt(g: *const Grid, t: *Text, y: i32, height: i32, buttons: u32) void {
+        t.keep_thumb = false;
         const span: usize = @intCast(@max(1, height - 4));
         const dy: usize = @intCast(std.math.clamp(y - 2, 0, @max(0, height - 4)));
         const n = dy / @as(usize, @intCast(g.lh));
@@ -946,6 +960,7 @@ const Editor = struct {
         _ = try @import("plumb.zig").run(e.io, t.a, e.env.get("USER") orelse "none", e.env, &.{ "-s", "rio", "-w", path, "-a", attr, "--", arg });
     }
     fn action(e: *Editor, act: Action, t: *Text, g: *Grid, session: anytype) !void {
+        if (act == .cut or act == .paste) t.keep_thumb = false;
         switch (act) {
             .cut, .snarf => {
                 try e.capture(t);
@@ -1245,6 +1260,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     const columns: u16 = @intCast(@max(1, @divTrunc(@as(i32, size.w) - left - pad, cw)));
                     grid.rows = rows;
                     grid.cols = columns;
+                    text.keep_thumb = false;
                     text.columns = columns;
                     try session.resize(ptySize(size, cw, font.height));
                     dirty = true;
