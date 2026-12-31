@@ -20,6 +20,8 @@ int main(int argc, char **argv) {
     int x = atoi(argv[2]), y = atoi(argv[3]);
     Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), x, y, 240, 150, 1, 0, 0xeeeeee);
     XStoreName(d, w, argv[1]);
+    XClassHint class = {.res_name = "probe", .res_class = argv[1]};
+    XSetClassHint(d, w, &class);
     XSizeHints sz = {.flags=PSize, .width=240, .height=150, .x=x, .y=y};
     if (!strcmp(argv[1], "position")) sz.flags |= USPosition;
     if (!strcmp(argv[1], "icon")) {
@@ -46,7 +48,7 @@ int main(int argc, char **argv) {
 }
 """
 
-def exercise(manager):
+def exercise(manager, kind=None):
     with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
@@ -87,6 +89,28 @@ def exercise(manager):
             return geom, "IsViewable" in out
 
         try:
+            if kind:
+                rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
+                time.sleep(.8)
+                s.click(3, 600, 250)
+                started = cwd / "started"
+                for _ in range(30):
+                    if started.is_file() and started.stat().st_size:
+                        break
+                    time.sleep(.1)
+                w = started.read_text().strip()
+                time.sleep(.3)
+                if kind == "App":
+                    assert dimensions(w) == ([245, 150, 240, 150], True)
+                else:
+                    assert not dimensions(w)[1]
+                    s.drag(3, 100, 200, 415 if kind == "Term" else 70, 275)
+                    time.sleep(.5)
+                    if kind == "Term":
+                        assert dimensions(w) == ([104, 204, 407, 267], True)
+                    else:
+                        assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
+                return
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
@@ -167,4 +191,6 @@ def exercise(manager):
                     proc.terminate()
                     proc.wait(timeout=5)
 
-exercise(str(Path(sys.argv[1]).absolute()))
+if __name__ == "__main__":
+    for kind in (None, "App", "Term", "TinyTerm"):
+        exercise(str(Path(sys.argv[1]).absolute()), kind)
