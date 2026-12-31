@@ -4,6 +4,7 @@ const acme = @import("acme.zig");
 const mailbox = @import("mailbox.zig");
 const calendar = @import("calendar.zig");
 const Message = mailbox.Message;
+const quote = @import("flags.zig").quote;
 const plumb = @import("plumb.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
@@ -530,19 +531,24 @@ const App = struct {
     }
     fn save(app: *App, a: Alloc, state: *State, target: Str) !void {
         const dest = if (target.len == 0) "stored" else target;
-        if (std.mem.findAny(u8, dest, "\r\n\t ") != null) return error.BadMailboxName;
+        if (std.mem.findAny(u8, dest, "\r\n\t") != null) return error.BadMailboxName;
         const text = try app.boxText(a, "body");
         const id = state.message.remote_id.?;
         const r = row(text, id) orelse return error.MissingRow;
         const note = if (target.len == 0) "\t[saved]" else try std.fmt.allocPrint(a, "\t[saved {s}]", .{target});
-        try app.control(try std.fmt.allocPrint(a, "save {s} {d}/", .{ dest, id }), state.message);
+        var cmd = Io.Writer.Allocating.init(a);
+        try cmd.writer.writeAll("save ");
+        try quote(&cmd.writer, dest);
+        try cmd.writer.print(" {d}/", .{id});
+        try app.control(cmd.written(), state.message);
         try app.change(text, r.first_end, r.first_end, note);
         for (app.states) |item| if (item.marked) return;
         try app.box.ctl("clean\n");
     }
     fn put(app: *App, a: Alloc) !void {
         var cmd = Io.Writer.Allocating.init(a);
-        try cmd.writer.print("delete {s}", .{app.mailbox_name});
+        try cmd.writer.writeAll("delete ");
+        try quote(&cmd.writer, app.mailbox_name);
         var pending = false;
         for (app.states) |state| {
             if (!state.marked) continue;
@@ -934,7 +940,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         }
     }
     const base = alias orelse if (source) |file| std.fs.path.basename(file) else "mbox";
-    for ([_]Str{ service, base }) |part| if (!@import("post9p.zig").validName(part) or std.mem.findAny(u8, part, "\r\n! \t") != null) return error.BadServiceName;
+    for ([_]Str{ service, base }) |part| if (!@import("post9p.zig").validName(part) or std.mem.findAny(u8, part, "\r\n!\t") != null) return error.BadServiceName;
     if (eq(base, "ctl")) return error.BadMailboxName;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -949,7 +955,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         lease.close(io);
     };
     if (source) |file| {
-        if (file.len == 0 or std.mem.findAny(u8, file, "\r\n! \t") != null) return error.BadMailboxName;
+        if (file.len == 0 or std.mem.findAny(u8, file, "\r\n!\t") != null) return error.BadMailboxName;
         if (alias != null or !eq(file, base) or !try posted(io, mail_address, user, name)) {
             var attempt: usize = 0;
             while (try posted(io, mail_address, user, name)) : (attempt += 1) {
@@ -959,14 +965,20 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
             var opening: App.Session = undefined;
             try rootControl(&opening, io, mail_address, user);
             defer opening.close(io);
-            const command = try std.fmt.allocPrint(a, "open {s} {s}", .{ file, name });
-            if (command.len > opening.client.unit) return error.CommandTooLong;
-            const ending = try std.fmt.allocPrint(a, "close {s}", .{name});
-            try opening.client.write(0, command);
+            var command = Io.Writer.Allocating.init(a);
+            try command.writer.writeAll("open ");
+            try quote(&command.writer, file);
+            try command.writer.writeByte(' ');
+            try quote(&command.writer, name);
+            if (command.written().len > opening.client.unit) return error.CommandTooLong;
+            var ending = Io.Writer.Allocating.init(a);
+            try ending.writer.writeAll("close ");
+            try quote(&ending.writer, name);
+            try opening.client.write(0, command.written());
             // Bind close to the newly published snapshot. An externally
             // closed and reopened name must not be removed by our cleanup.
             try rootControl(&lease, io, mail_address, user);
-            close = ending;
+            close = ending.written();
         }
     }
     var app = App{

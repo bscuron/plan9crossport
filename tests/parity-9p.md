@@ -234,9 +234,10 @@ against synthetic mboxes, including -n with no default mailbox. Runtime
 opens are limited to existing regular, single-link mboxes beside the
 configured file (under HOME/mail for -n). New 9P connections see changes
 to the mailbox list. A connection keeps its original directory snapshot,
-and control handles cannot target a replacement store after close. Remote
-mail stores, quoted paths and creating new mailboxes via open remain out
-of scope for this test.
+and control handles cannot target a replacement store after close. The root and
+per-mailbox controls follow lib9/tokenize for spaces and doubled single
+quotes. The fixture includes a filename containing both. Remote stores
+and creating new mailboxes via open remain out of scope for this test.
 
 With a private 9P tree and two synthetic messages, installed Mail stored
 opened Mail/stored/ and listed message 2 before 1. The named mode of

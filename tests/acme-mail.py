@@ -80,6 +80,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
         mailbox("stored", "stored")
         check(subject("stored") == b"Saved 1", "Mail closed shared store")
         rootctl(b"close stored")
+        stored = stored.rename(cwd / "user's mail")
         mailbox("archive", str(stored), "archive")
         check(not subject("archive"), "Mail left its private alias open")
         mailbox("mbox-0", str(stored), "mbox")
