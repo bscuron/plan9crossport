@@ -154,6 +154,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .htmlfmt => return @import("htmlfmt.zig").run(io, alloc, args, out),
         .spell, .sprog => return @import("spell.zig").run(io, alloc, args, out, cmd == .spell),
         .dict, .mkindex => return @import("dict.zig").run(io, alloc, env, args, out, cmd == .mkindex),
+        .@"make.index" => return @import("bookindex.zig").run(io, alloc, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {

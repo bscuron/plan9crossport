@@ -185,7 +185,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/htmlroff` | 28 | Pending |
 | `src/cmd/idiff.c` | 1 | Pending |
 | `src/cmd/import.c` | 1 | Pending |
-| `src/cmd/index` | 20 | Pending |
+| `src/cmd/index` | 20 | Partial (make.index in memory. Standalone stages and intermediate files pending) |
 | `src/cmd/ip` | 50 | Pending |
 | `src/cmd/join.c` | 1 | Partial (implements documented -v, uses OpenBSD line length limit) |
 | `src/cmd/jpg` | 32 | Pending |

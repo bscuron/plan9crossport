@@ -1,0 +1,18 @@
+.YY a A
+.XX
+\&apple,  \f2see also\fP fruit
+.XX
+\&apple, red,  1\(en2
+.YY h H
+.XX
+\&\[\f(CWhello\fP world,  ii
+.YY p P
+.XX
+\&pear, red,  3\(en7
+.YY r R
+.XX
+\&red
+.ZZ
+\&   apple,  1\(en2
+.ZZ
+\&   pear,  3\(en7

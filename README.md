@@ -71,6 +71,7 @@ are separate processes and require an installation of their own.
 | `htmlfmt [-a] [-u url] [-c charset] [-l width] [files ...]` | Render HTML as wrapped text with optional URLs |
 | `spell [-abcvx] [-f dictionary] [files ...]` and `sprog [-abcCvx] [-f dictionary]` | Check roff text or one word per line with embedded American and British spelling tables. |
 | `dict [-Dk] [-d dict] [-c command] [word]` and `mkindex -d dict` | Search indexed dictionaries or generate headword offsets under `$dictpath` or `$PLAN9/dict`. Supports simple Russian, Webster, Roget, slang and movie records with partial formatting. |
+| `make.index [files ...]` | Format troff IX records, sort rotated entries and page ranges, and merge optional see.terms references in memory. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
