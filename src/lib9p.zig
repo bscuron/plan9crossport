@@ -10,6 +10,8 @@ pub const Options = struct {
     /// Protect shared state while handling the request and serializing any
     /// borrowed reply data. Transport reads and writes run outside the lock.
     mutex: ?*Io.Mutex = null,
+    /// For Unix sockets, flush a complete Ropenfd before its control byte.
+    descriptor: ?struct { writer: *Io.net.Stream.Writer, pending: *?Io.net.Stream } = null,
 };
 
 /// Returns null only on clean EOF between messages. Slices borrow buf.
@@ -56,6 +58,14 @@ pub fn serve(io: Io, in: *Io.Reader, out: *Io.Writer, options: Options, context:
             };
         };
         try send(out, frame);
+        const fdpass = @import("openfd.zig");
+        if (fdpass.supported) if (options.descriptor) |fd| {
+            if (fd.pending.*) |end| {
+                fd.pending.* = null;
+                defer end.close(io);
+                try fdpass.send(fd.writer, end);
+            }
+        };
     }
 }
 
