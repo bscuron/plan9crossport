@@ -104,6 +104,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .rc => return @import("rc.zig").run(io, alloc, env, args, out),
         .p => return @import("pager.zig").run(io, alloc, env, args, out),
         .@"9fs" => return @import("services.zig").fs9(io, alloc, user, env, args),
+        .@"venti/printarena" => return @import("ventiarena.zig").printArena(io, alloc, args, out),
         .@"venti/fmtarenas" => return @import("ventiarena.zig").fmtArenas(io, alloc, args),
         .@"venti/printarenapart", .@"venti/rdarena", .@"venti/verifyarena" => return @import("ventiarena.zig").run(io, alloc, env.get("timezone"), cmd, args, out),
         .@"venti/devnull", .@"venti/ro" => return @import("ventisrv.zig").run(io, alloc, env, cmd == .@"venti/ro", args),
