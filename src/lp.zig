@@ -5,6 +5,7 @@ const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
+const Request = @import("lpwire.zig").Request;
 const tr2post = @import("tr2post.zig");
 
 fn eq(a: Str, b: Str) bool {
@@ -262,16 +263,29 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
             std.debug.print("{s} option not available on {s}\n", .{ if (opt.kill) "kill" else "queue status", dev.name });
             return 1;
         }
+        if (eq(method, "lpd")) {
+            var request: Request = .{ .printer = dev.output, .origin = opt.origin, .user = opt.user, .query = opt.query };
+            if (opt.kill) request.kill = if (files.len > 0) files[0] else return error.Usage;
+            try request.send(io, a, dev.host, "", out);
+            return 0;
+        }
         if (!eq(method, "generic")) return error.UnsupportedQueueOperation;
     } else if (eq(dev.spooler, "-")) {
         std.debug.print("spooler does not exist for {s}\n", .{dev.name});
         return 1;
     }
     const direct = !opt.kill and !opt.query and eq(dev.spooler, "nospool");
+    const bsd = !opt.kill and !opt.query and eq(dev.spooler, "lpdspool");
+    const remote = !direct and !bsd and !eq(dev.host, host);
+    if (remote and (opt.kill or opt.query)) {
+        const line = try a.print("-d{s} -{c}", .{ dev.name, if (opt.kill) @as(u8, 'k') else @as(u8, 'q') });
+        const ids = if (!opt.kill) "" else if (files.len == 0) try stdin(io, a) else try std.mem.join(a, " ", files);
+        try (Request{ .options = line }).send(io, a, dev.host, ids, out);
+        return 0;
+    }
     var q: ?Queue = null;
     defer if (q) |queue| queue.dir.close(io);
-    if (!direct) {
-        if (!eq(dev.host, host)) return error.RemotePrinter;
+    if (!direct and !remote and !bsd) {
         const path = try std.fs.path.join(a, &.{ "queue", dev.name });
         if (!opt.kill and !opt.query) {
             if (!eq(dev.spooler, "generic")) return error.UnsupportedSpooler;
@@ -309,7 +323,14 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
         const b = buf.allocator();
         const input = if (eq(file, "-")) try stdin(io, b) else try Io.Dir.cwd().readFileAlloc(io, file, b, .unlimited);
         const data = try process(io, b, root, opt, dev, input);
-        if (q) |queue| try queue.enqueue(opt, serial, index, data) else try deliver(io, dev, data, out);
+        if (bsd) {
+            const request: Request = .{ .printer = dev.output, .origin = opt.origin, .user = opt.user, .kind = 'f' };
+            try request.send(io, b, dev.host, data, out);
+        } else if (remote) {
+            if (!component(opt.origin) or !component(opt.user)) return error.InvalidOwner;
+            const line = try b.print("-d{s} -pnoproc -M{s} -u{s}", .{ dev.name, opt.origin, opt.user });
+            try (Request{ .options = line }).send(io, b, dev.host, data, out);
+        } else if (q) |queue| try queue.enqueue(opt, serial, index, data) else try deliver(io, dev, data, out);
     }
     if (!opt.queue_only and !eq(dev.daemon, "-")) {
         std.debug.print("lp: queued for {s}, daemon {s} requires manual start\n", .{ dev.name, dev.daemon });
