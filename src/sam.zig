@@ -125,6 +125,7 @@ const Editor = struct {
     stamp: ?Stamp = null,
     quiet: bool = true,
     substitution: ?Range = null,
+    transfer_dot: ?struct { at: usize, runes: usize } = null,
     scratch: Alloc = std.heap.page_allocator,
     loaded: bool = false,
     close_warned: bool = false,
@@ -378,7 +379,18 @@ const Editor = struct {
         try result.writer.writeAll(e.text[pos..]);
         try e.checkpoint(old);
         e.text = result.written();
+        if (e.transfer_dot) |dot| e.selectTransferred(dot.at, dot.runes);
         e.mark = span(@min(e.text.len, e.mark.start), @min(e.text.len, e.mark.end));
+    }
+    fn selectTransferred(e: *Editor, at: usize, n: usize) void {
+        var start = @min(at, e.text.len);
+        while (start > 0 and start < e.text.len and e.text[start] & 0xc0 == 0x80) start -= 1;
+        var end = start;
+        for (0..n) |_| {
+            if (end >= e.text.len) break;
+            end = next(e.text, end);
+        }
+        e.dot = span(start, end);
     }
     fn execute(e: *Editor, script: Str, initial: Range, depth: usize) anyerror!void {
         if (depth > 64) return error.Nesting;
@@ -390,7 +402,7 @@ const Editor = struct {
         const d = addr orelse initial;
         const s = e.text[d.start..d.end];
         if (addr != null and cmd == '!') return error.NoAddress;
-        if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!') e.dot = d;
+        if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
         switch (cmd) {
             0, 'p' => try e.out.writeAll(s),
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
@@ -413,24 +425,48 @@ const Editor = struct {
                 try e.change(if (cmd == 'a') span(d.end, d.end) else if (cmd == 'i') span(d.start, d.start) else d, value);
             },
             'm', 't' => {
-                const to = (try e.address(&p, d) orelse return error.Address).end;
-                if (cmd == 'm' and to > d.start) try e.change(d, "");
-                try e.change(span(to, to), s);
-                if (cmd == 'm' and to <= d.start) try e.change(d, "");
+                const quoted = p.peek() == '"';
+                const target = if (quoted) blk: {
+                    if (depth != 0) return error.Command;
+                    _ = p.take();
+                    break :blk try (e.owner orelse return error.Command).fileAddress(&p);
+                } else e;
+                const dest = (try target.address(&p, target.dot)) orelse if (quoted) target.dot else return error.MissingAddress;
+                const to = dest.end;
+                const moving = cmd == 'm';
+                if (moving and target == e and to > d.start and to < d.end) return error.Overlap;
+                // sam sizes the post-command dot from the previous selection,
+                // independently of the explicit source address.
+                const n = runeCount(e.text[initial.start..initial.end]);
+                if (target != e) {
+                    target.changes.clearRetainingCapacity();
+                    target.substitution = null;
+                    target.transfer_dot = null;
+                    try target.change(span(to, to), s);
+                    if (moving) try e.change(d, "");
+                    try target.apply(target.dot);
+                    target.selectTransferred(to, n);
+                    if (moving) e.transfer_dot = .{ .at = if (to >= d.end) d.start else initial.start, .runes = n };
+                } else {
+                    if (moving and to >= d.end) try e.change(d, "");
+                    try e.change(span(to, to), s);
+                    if (moving and to < d.end) try e.change(d, "");
+                    if (depth == 0) e.transfer_dot = .{ .at = if (moving and to >= d.end) d.start else to, .runes = n };
+                }
             },
             '=' => {
                 if (e.quiet) return;
                 if (p.peek() != '#') {
                     const first = std.mem.countScalar(u8, e.text[0..d.start], '\n') + 1;
                     const last = first + std.mem.countScalar(u8, s, '\n') - @as(usize, @intFromBool(std.mem.endsWith(u8, s, "\n")));
-                    std.debug.print("{d}", .{first});
-                    if (last > first) std.debug.print(",{d}", .{last});
-                    std.debug.print("; ", .{});
+                    e.message("{d}", .{first});
+                    if (last > first) e.message(",{d}", .{last});
+                    e.message("; ", .{});
                 }
                 const start = runeCount(e.text[0..d.start]);
-                std.debug.print("#{d}", .{start});
-                if (s.len != 0) std.debug.print(",#{d}", .{start + runeCount(s)});
-                std.debug.print("\n", .{});
+                e.message("#{d}", .{start});
+                if (s.len != 0) e.message(",#{d}", .{start + runeCount(s)});
+                e.message("\n", .{});
             },
             'u' => {
                 if (depth != 0) return error.Command;
@@ -490,6 +526,7 @@ const Editor = struct {
         const old = e.dot;
         e.changes.clearRetainingCapacity();
         e.substitution = null;
+        e.transfer_dot = null;
         try e.execute(script, old, 0);
         if (e.changes.items.len != 0) try e.apply(old);
     }
@@ -702,6 +739,19 @@ const Menu = struct {
         m.current = target;
         if (target.loaded) m.display(target) else m.load(target);
     }
+    fn fileAddress(m: *Menu, p: *Parser) !*Editor {
+        const pat = try p.field(m.a, '"', .pattern);
+        var filter = try re.compile(m.scratch, pat, .{});
+        defer filter.deinit();
+        var found: ?*Editor = null;
+        for (m.files.items) |e| if (try m.matches(e, &filter)) {
+            if (found != null) return error.ManyFiles;
+            found = e;
+        };
+        const target = found orelse return error.FileSearch;
+        m.load(target);
+        return target;
+    }
     fn command(m: *Menu, line: Str) !void {
         m.serial += 1;
         if (std.mem.startsWith(u8, line, "cd")) {
@@ -714,16 +764,7 @@ const Menu = struct {
             'n' => for (m.files.items) |e| m.display(e),
             '"' => {
                 var p = Parser{ .s = line[1..] };
-                const pat = try p.field(m.a, '"', .pattern);
-                var filter = try re.compile(m.scratch, pat, .{});
-                defer filter.deinit();
-                var found: ?*Editor = null;
-                for (m.files.items) |e| if (try m.matches(e, &filter)) {
-                    if (found != null) return error.ManyFiles;
-                    found = e;
-                };
-                const target = found orelse return error.FileSearch;
-                m.load(target);
+                const target = try m.fileAddress(&p);
                 m.current = target;
                 try target.command(p.s);
             },
@@ -821,6 +862,8 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
                 error.Address => "address range",
                 error.NoAddress => "command takes no address",
                 error.Order => "addresses out of order",
+                error.Overlap => "addresses overlap",
+                error.MissingAddress => "address",
                 error.Search => "search",
                 error.NoFile => "no current file",
                 error.Blank => "blank expected",
@@ -1588,4 +1631,36 @@ test "sam cd rebinds loaded and lazy names, write targets and undo without movin
     try menu.command("cd");
     try t.expectEqualStrings("file", e.name);
     try t.expectEqualStrings(cwd, try std.process.currentPathAlloc(t.io, a));
+}
+
+test "sam quoted transfers preserve Unicode and grouped undo across both files" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const first = try menu.add("source");
+    const second = try menu.add("dest");
+    first.loaded = true;
+    second.loaded = true;
+    first.text = "αβ\nγ\n";
+    second.text = "λ🚀\n";
+    menu.current = first;
+    try menu.command("1m\"dest\"$");
+    try t.expectEqualStrings("γ\n", first.text);
+    try t.expectEqualStrings("λ🚀\nαβ\n", second.text);
+    try t.expectEqual(first, menu.current.?);
+    try t.expectEqual(span(7, 7), second.dot);
+    try menu.command("u");
+    try t.expectEqualStrings("αβ\nγ\n", first.text);
+    try t.expectEqualStrings("λ🚀\n", second.text);
+    try menu.command("2p");
+    try menu.command("1t\"dest\"0");
+    try t.expectEqualStrings("αβ\nλ🚀\n", second.text);
+    try t.expectEqual(span(0, 4), second.dot);
+    try t.expectEqualStrings("αβ\nγ\n", first.text);
+    try t.expectError(error.Overlap, menu.command("1m#1"));
+    try t.expectError(error.FileSearch, menu.command("1t\"no-file\"$"));
 }
