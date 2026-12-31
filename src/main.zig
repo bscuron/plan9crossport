@@ -66,6 +66,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mk2make, .make2mk => return @import("mkconvert.zig").run(io, alloc, args, out, cmd == .mk2make),
         .mk => return @import("mk.zig").run(io, alloc, env, args, out),
         .@"9ar", .@"9c", .@"9l" => return @import("toolchain.zig").run(io, alloc, env, cmd, args),
+        .@"dist/fixurls", .@"unix/fixurls" => return @import("manweb.zig").fix(io, alloc, args, cmd == .@"unix/fixurls"),
+        .@"dist/addsrclinks" => return @import("manweb.zig").links(io, alloc, args, env.get("PLAN9") orelse "", out),
         .soelim, .doctype => return @import("roff.zig").run(io, alloc, args, cmd == .doctype, out),
         .tref => return @import("roff.zig").tref(io, alloc, args, out),
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, env, args, out),

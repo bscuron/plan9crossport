@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(.{ .source_dir = b.path("plumb"), .install_dir = .prefix, .install_subdir = "plumb" });
     b.installDirectory(.{ .source_dir = b.path("news"), .install_dir = .prefix, .install_subdir = "news" });
     b.installFile("proto/allproto", "proto/allproto");
+    for ([_][]const u8{ "unix", "dist" }) |name| b.installDirectory(.{ .source_dir = b.path(name), .install_dir = .prefix, .install_subdir = name });
     const copies = b.option(bool, "copies", "Install separate copies (true) or only the manifest (false). Default uses hard links");
     const suffix = mod.resolved_target.?.result.exeFileExt();
     const commands = @import("src/command.zig");

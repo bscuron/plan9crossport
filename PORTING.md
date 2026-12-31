@@ -101,7 +101,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/wmail` | 1 | Partial (browser and MAILER launch tested with offline stand-ins, native UI validation pending) |
 | `bin/yesterday` | 1 | Partial (select, compare and restore dumps. Host paths and metadata need native testing) |
 | `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
-| `dist` | 54 | Pending |
+| `dist` | 54 | Partial (manual HTML templates, artwork, source links and fixurls. Packaging and distribution scripts pending) |
 | `face` | 5 | Installed verbatim (machine aliases, dictionaries and unknown icon) |
 | `font` | 3651 | Installed verbatim (3,651 files including licenses, notices, maps, descriptors and subfonts) |
 | `include` | 45 | Pending |
@@ -303,4 +303,4 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation and cached random reads) |
 | `tmac` | 47 | Partial (packages installed from pinned source. Common man and ms macros built into the formatter) |
 | `troff` | 139 | Installed verbatim (devutf font metrics, charlib and terminal tables. Default devices also embedded) |
-| `unix` | 53 | Pending |
+| `unix` | 53 | Partial (notices, manuals and fixurls. Standalone library packaging and make rules pending) |
