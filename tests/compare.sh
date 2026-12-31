@@ -885,6 +885,12 @@ compare ssam '!echo note'
 compare ssam 's/a/X/
 p'
 printf 'other\n' > "$tmp/created"
+printf '//p\n/a/p\nb %s\n//p\n1s//x/\n,p\nu\nq\n' "$tmp/lines" > "$tmp/input"
+compare sam -d "$tmp/created" "$tmp/lines"
+printf '1d\ne\nu\n,p\nu-1\n,p\nq\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
+printf '1d extra\n1pfoo\n1kq\n1t$x\n1s/a/Z/z\n1u\n1e\n1n\n1f\n1q\nz\nffoo\ns\ng\nv\ny\nY\n1sast\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
 printf '1t$\n.=\nu\n2m0\n.=\nu\n1m#1\n1t\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines"
 printf '1m"lines$"$\n.=\nn\nX ,p\nu\nX ,p\nu-1\nX ,p\nu\nq\n' > "$tmp/input"
