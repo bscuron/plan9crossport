@@ -192,6 +192,7 @@ const Window = struct {
     readers: usize = 0,
     ctl_owner: ?*Session = null,
     origin: usize = 0,
+    scroll_counts: ?struct { generation: u64, len: usize, origin: usize, first: usize, total: usize } = null,
     nomark: bool = false,
     join_next: bool = false,
 
@@ -475,6 +476,29 @@ const Window = struct {
     fn path(w: *Window) !Str {
         if (w.name_len == 0 or w.isdir) return error.NoFile;
         return w.tag.items[0..w.name_len];
+    }
+    fn thumb(w: *Window, visible: usize, pixels: usize) Range {
+        const text = w.doc.body.items;
+        if (text.len == 0 or pixels <= 2) return .{ .start = 0, .end = pixels };
+        // Count the changed prefix only when scrolling. Rescanning a
+        // multi-megabyte body on each mouse-motion event stalls painting.
+        if (w.scroll_counts == null or w.scroll_counts.?.generation != w.doc.generation or w.scroll_counts.?.len != text.len) {
+            w.scroll_counts = .{ .generation = w.doc.generation, .len = text.len, .origin = 0, .first = 0, .total = runes(text) };
+        }
+        const counts = &w.scroll_counts.?;
+        if (w.origin > counts.origin) {
+            counts.first += runes(text[counts.origin..w.origin]);
+        } else if (w.origin < counts.origin) {
+            counts.first -= runes(text[w.origin..counts.origin]);
+        }
+        counts.origin = w.origin;
+        const shift: u6 = if (counts.total > 1024 * 1024) 10 else 0;
+        const first = @as(u64, counts.first) >> shift;
+        const last = @as(u64, @min(counts.total, counts.first + visible)) >> shift;
+        const total = @as(u64, counts.total) >> shift;
+        const lo: usize = @intCast(pixels * first / total);
+        const hi: usize = @intCast(pixels - pixels * (total - last) / total);
+        return .{ .start = @min(lo, pixels - 2), .end = @min(pixels, @max(lo + 2, hi)) };
     }
     fn getDirectory(w: *Window, h: *Host) !void {
         var dir = try Io.Dir.cwd().openDir(h.io, w.tag.items[0..w.name_len], .{ .iterate = true });
@@ -2944,9 +2968,9 @@ const View = struct {
                 try f.redraw(v.target, .{ .back = 0xffffeaff, .high = sweeping orelse 0xeeee9eff, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
-                const total = @max(1, w.doc.body.items.len);
-                const y0 = top + scale * w.origin / total;
-                const y1 = if (w.doc.body.items.len == 0) top + scale else @min(top + scale, @max(y0 + 2, top + scale * end / total));
+                const thumb = w.thumb(f.count(), scale);
+                const y0 = top + thumb.start;
+                const y1 = top + thumb.end;
                 r.max.x = @min(r.max.x, r.min.x + 12);
                 v.fill(r, 0x99994c);
                 v.fill(draw.Rect(r.min.x, @intCast(y0), r.max.x - 1, @intCast(y1)), 0xffffea);
@@ -6776,6 +6800,24 @@ test "Acme wheels use the hovered pane height without moving typing focus" {
         try t.expectEqual(button == 16, w.tag_height > top);
         try t.expectEqual(focus, v.focus);
     }
+}
+
+test "Acme scroll thumb follows visible runes in mixed-width text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("body");
+    try w.doc.body.appendSlice(a, "    first one      two      \nA\r\nA\n");
+    for (0..33) |_| try w.doc.body.appendSlice(a, "λλλλ\n");
+    for (0..36) |_| try w.doc.body.appendSlice(a, "aaaa\n");
+    try t.expectEqual(Range{ .start = 0, .end = 289 }, w.thumb(199, 550));
+    w.origin = w.doc.body.items.len - 180;
+    try t.expectEqual(Range{ .start = 288, .end = 550 }, w.thumb(180, 550));
+    w.origin = 0;
+    try t.expectEqual(Range{ .start = 0, .end = 289 }, w.thumb(199, 550));
+    try w.edit(&h, .{ .start = 0, .end = 2 }, "λ", 'F');
+    try t.expectEqual(Range{ .start = 0, .end = 290 }, w.thumb(199, 550));
 }
 
 test "scrollbar repeats after debounce without mouse motion and stops on button release" {
