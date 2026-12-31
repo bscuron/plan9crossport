@@ -212,7 +212,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/page` | 15 | Pending |
 | `src/cmd/paint` | 3 | Pending |
 | `src/cmd/pbd.c` | 1 | Pending |
-| `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks and shapes. Definitions, loops, copy, complex arc geometry and advanced syntax pending) |
+| `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru, complex arc geometry and advanced syntax pending) |
 | `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout. Windows, pause, server mode, non-ASCII glyphs and pixel parity pending) |
 | `src/cmd/plumb` | 7 | Partial (plumb sender, plumber service pending) |
 | `src/cmd/postscript` | 86 | Pending |
@@ -242,7 +242,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/srv.c` | 1 | Pending |
 | `src/cmd/strings.c` | 1 | Partial |
 | `src/cmd/sum.c` | 1 | Partial |
-| `src/cmd/svgpic` | 18 | Partial (shared layout, basic expressions, anchors, paths, text, blocks and shapes. Definitions, loops, copy, complex arc geometry and advanced syntax pending) |
+| `src/cmd/svgpic` | 18 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru, complex arc geometry and advanced syntax pending) |
 | `src/cmd/tail.c` | 1 | Partial (follow and truncation tested on OpenBSD) |
 | `src/cmd/tapefs` | 13 | Pending |
 | `src/cmd/tar.c` | 1 | Partial (gzip only, no link extraction, extraction always relative and rejects parent traversal, large archives pending) |

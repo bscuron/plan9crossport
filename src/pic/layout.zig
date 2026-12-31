@@ -228,7 +228,12 @@ pub const Layout = struct {
         self.depth += 1;
         defer self.depth -= 1;
         var p: P = undefined;
-        if (l.accept("(")) {
+        var trial = l.*;
+        const scalar = if (eq(l.peek(), "(")) self.value(&trial, 1) catch null else null;
+        if (scalar != null and trial.accept(",")) {
+            l.* = trial;
+            p = .{ .x = scalar.?, .y = try self.value(l, 1) };
+        } else if (l.accept("(")) {
             p = try self.position(l);
             try l.expect(")");
         } else if (self.named(l.peek())) {
@@ -400,11 +405,65 @@ pub const Layout = struct {
             var saved = l.*;
             var word = l.take();
             var name: Str = "";
-            if (l.accept(":")) {
+            while (l.accept(":")) {
                 name = word;
                 while (l.accept(";")) {}
                 saved = l.*;
                 word = l.take();
+            }
+            if (eq(word, ".")) {
+                const end = std.mem.findScalar(u8, l.rest, '\n') orelse l.rest.len;
+                const text = try std.mem.concat(self.a, u8, &.{ ".", l.rest[0..end] });
+                try self.finish(.{ .kind = .troff, .labels = try self.a.dupe(Text, &.{.{ .value = text }}) }, "");
+                l.rest = l.rest[end..];
+                continue;
+            }
+            if (eq(word, "for")) {
+                const index = l.take();
+                if (!l.accept("=")) try l.expect("from");
+                var n = try self.value(l, 1);
+                try l.expect("to");
+                const stop = try self.value(l, 1);
+                var op: u8 = '+';
+                var by: f64 = 1;
+                if (l.accept("by")) {
+                    if (precedence(l.peek()) != 0) op = l.take()[0];
+                    by = try self.value(l, 1);
+                }
+                try l.expect("do");
+                const body = try @import("expand.zig").body(l);
+                var count: usize = 0;
+                while (n <= stop * 1.001) : (count += 1) {
+                    if (count >= 100000) return error.IterationLimit;
+                    try self.vars.map.put(self.a, index, n);
+                    var inner = Lexer{ .rest = body };
+                    try self.parse(&inner, level + 1);
+                    const next = switch (op) {
+                        '-' => n - by,
+                        '*' => n * by,
+                        '/' => n / by,
+                        else => n + by,
+                    };
+                    if (next <= n) return error.BadIncrement;
+                    n = next;
+                }
+                try self.vars.map.put(self.a, index, n);
+                continue;
+            }
+            if (eq(word, "if")) {
+                const a = try self.value(l, 1);
+                var cond = a != 0;
+                if (!l.accept("then")) {
+                    const op = l.take();
+                    const b = try self.value(l, 1);
+                    cond = if (eq(op, "==")) a == b else if (eq(op, "!=")) a != b else if (eq(op, ">")) a > b else if (eq(op, "<")) a < b else if (eq(op, ">=")) a >= b else if (eq(op, "<=")) a <= b else return error.Syntax;
+                    try l.expect("then");
+                }
+                const yes = try @import("expand.zig").body(l);
+                const no = if (l.accept("else")) try @import("expand.zig").body(l) else "";
+                var inner = Lexer{ .rest = if (cond) yes else no };
+                try self.parse(&inner, level + 1);
+                continue;
             }
             if (l.accept("=")) {
                 const n = try self.value(l, 1);

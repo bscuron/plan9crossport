@@ -9,6 +9,7 @@ const Context = struct {
     out: *Io.Writer,
     svg: bool,
     variables: layout.Variables = .{},
+    macros: @import("pic/expand.zig").Definitions = .{},
     fn process(c: *Context, source: Str, name: Str, depth: usize) anyerror!void {
         if (depth >= 32) return error.IncludeDepth;
         if (!c.svg) try c.out.print(".lf 1 {s}\n", .{name});
@@ -47,7 +48,7 @@ const Context = struct {
                     break;
                 }
             }
-            var l = layout.Lexer{ .rest = body[0..count] };
+            var l = layout.Lexer{ .rest = try c.macros.expand(c.io, c.a, body[0..count], 0) };
             var drawing = layout.Layout{ .a = c.a, .vars = &c.variables };
             try drawing.parse(&l, 0);
             if (drawing.objects.items.len != 0) {
@@ -92,4 +93,15 @@ test "svgpic scales and labels" {
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "before\n<svg height=\"82.000\" width=\"262.000\""));
     try std.testing.expect(std.mem.find(u8, out.written(), ">A &amp; B</text>") != null);
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "</svg>\nafter\n"));
+}
+
+test "coordinate macros, bounded loops, and conditionals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var c = Context{ .io = std.testing.io, .a = a, .svg = true, .out = &out.writer };
+    try c.process(".PS\ndefine xy @ (($1)-1)*2, ($2)/2 @\nfor i=1 to 3 do {circle at xy(i,2)}\nif i > 2 then {box} else {ellipse}\n.PE\n", "-", 0);
+    try std.testing.expectEqual(3, std.mem.count(u8, out.written(), "<circle"));
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), "<path"));
 }
