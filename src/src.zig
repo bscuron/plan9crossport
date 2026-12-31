@@ -61,7 +61,7 @@ pub fn run(io: Io, alloc: Alloc, user: Str, env: *const Env, argv: []const [:0]c
         var header: [4]u8 = undefined;
         const magic = header[0..try file.readPositionalAll(io, &header, 0)];
         var dest = path;
-        if (eq(magic, std.elf.MAGIC)) {
+        if (eq(magic, std.elf.MAGIC) or std.mem.startsWith(u8, magic, "MZ")) {
             const data = try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
             const loc = @import("mach.zig").source(a, data, names[@intFromBool(names[0].len == 0)..]) catch null;
             dest = if (loc) |pos| try std.fmt.allocPrintSentinel(a, "{s}:{d}", .{ pos.file_name, pos.line }, 0) else "(executable)";
