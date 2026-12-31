@@ -2589,7 +2589,10 @@ const View = struct {
             }
             return v.execute(w, needle);
         }
-        if (!w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>' and try v.openInclude(w, needle)) return;
+        // A click inside a selected tag expression leaves the pointer
+        // there so repeated clicks can step through the body matches.
+        const jump = !(in_tag and where.start == where.end and selection.start <= where.start and where.start < selection.end);
+        if (!w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>' and try v.openInclude(w, needle)) return v.placeLook(jump);
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
@@ -2599,14 +2602,30 @@ const View = struct {
         defer h.a.free(dir);
         v.openReference(needle, dir, w.isdir and !in_tag) catch |err| {
             if ((w.isdir and !in_tag) or err != error.FileNotFound) return err;
+            const old_origin = w.origin;
             if (reverse) {
                 const body = w.doc.body.items;
                 const stop = if (in_tag) w.dot.start else lo;
                 const pos = std.mem.findLast(u8, body[0..stop], needle) orelse std.mem.findLast(u8, body, needle) orelse return error.NotFound;
                 w.dot = .{ .start = pos, .end = pos + needle.len };
-                w.origin = backLines(body, pos, 1);
             } else try search(w, needle, if (in_tag) w.dot.end else hi);
+            // Keep an already visible match at its current screen location.
+            w.origin = old_origin;
         };
+        try v.placeLook(jump);
+    }
+    fn placeLook(v: *View, jump: bool) !void {
+        const target = try v.current();
+        try v.layoutHeaders();
+        try v.reveal(target);
+        if (!jump) return;
+        const body = v.bodyArea(@min(v.selected, v.visible() - 1), target);
+        if (draw.Dx(body) <= 0 or draw.Dy(body) <= 0) return;
+        var f = try v.bodyFrame(target, body);
+        defer f.deinit();
+        const point = f.pointOfChar(f.p0);
+        if (!draw.ptinrect(point, body)) return;
+        v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, f.font.height - 4)));
     }
     fn search(w: *Window, needle: Str, start: usize) !void {
         if (needle.len == 0) return error.EmptySearch;
@@ -3736,8 +3755,21 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try t.expectEqualStrings("greeting_ψ\n\ngreeting_ψ", opened.doc.body.items);
     try v.look(opened, 1);
     try t.expectEqual("greeting_ψ\n\n".len, opened.dot.start);
+    const body = v.bodyArea(0, opened);
+    try t.expectEqual(draw.Pt(body.min.x + 4, body.min.y + font.height * 3 - 4), v.warp.?);
+    v.warp = null;
     try v.look(opened, opened.dot.start);
     try t.expectEqual(0, opened.dot.start);
+    try t.expectEqual(draw.Pt(body.min.x + 4, body.min.y + font.height - 4), v.warp.?);
+    v.warp = null;
+    try v.action(opened, 'R', zero, false);
+    try t.expectEqual(draw.Pt(body.min.x + 4, body.min.y + font.height * 3 - 4), v.warp.?);
+    try opened.tag.appendSlice(a, " greeting_ψ");
+    opened.tag_dot = .{ .start = opened.tag.items.len - "greeting_ψ".len, .end = opened.tag.items.len };
+    v.warp = null;
+    try v.action(opened, 'l', .{ .start = opened.tag_dot.start, .end = opened.tag_dot.start }, false);
+    try t.expectEqual(0, opened.dot.start);
+    try t.expect(v.warp == null);
     try v.openPath(path);
     try t.expectEqual(dir.id, v.focus);
     try v.look(dir, file.len + 1);
