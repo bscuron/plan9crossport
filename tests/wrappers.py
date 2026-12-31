@@ -223,3 +223,12 @@ with tempfile.TemporaryDirectory() as home:
     ]
     for spec, rows in tables:
         compare("tbl", data=f".TS\n{spec}.\n{rows}\n.TE\n".encode())
+    blocks = [
+        ("l l", "X\tT{\nA bit of text\nmore words\nT}\na\tb"),
+        ("cbw(12) r", "T{\none\nT}\tT{\ntwo\nT}"),
+        ("c s l, l l l", "T{\nheader\nT}\tpost\na\tb\tc"),
+        ("box; l l", "a\tb\nT{\ntest\nT}\tc"),
+        ("l r", "a\tT{\nfirst\nT}\nb\tT{\nsecond\nT}"),
+        ("tab(:); l c r", "a:T{\nfoo\nT}:z"),
+    ]
+    compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in blocks).encode())
