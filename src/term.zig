@@ -79,43 +79,45 @@ const Text = struct {
         t.end = at;
         const before = if (at == 0) '\n' else t.rune(at - 1);
         const after = if (at == t.len()) '\n' else t.rune(at);
-        const opening = "({[<\n'\"\x60";
-        const right = ")}]>\n'\"\x60";
-        for (opening, right) |l, r| {
-            if (l == before) {
-                var depth: usize = 1;
-                for (at..t.len()) |i| {
-                    const c = t.rune(i);
-                    if (c == r) depth -= 1 else if (c == l) depth += 1;
-                    if (depth == 0) {
-                        t.end = i + @as(usize, @intFromBool(c == '\n'));
-                        return;
-                    }
-                }
-                if (l == '\n') t.end = t.len();
-                return;
-            }
-            if (r == after) {
-                var depth: usize = 1;
-                var i = at;
-                while (i != 0) {
-                    i -= 1;
-                    const c = t.rune(i);
-                    if (c == l) depth -= 1 else if (c == r) depth += 1;
-                    if (depth == 0) {
-                        t.anchor = i + 1;
-                        break;
-                    }
-                }
-                if (r == '\n') {
-                    if (depth != 0) t.anchor = 0;
-                    if (t.end < t.len()) t.end += 1;
-                }
-                return;
-            }
-        }
+        // wdoubleclick checks the opening side of each delimiter class
+        // before its closing side. A bracket beats a line break or quote.
+        const brackets = [_][2]u21{
+            .{ '{', '}' }, .{ '[', ']' }, .{ '(', ')' }, .{ '<', '>' },
+            .{ '«', '»' },
+            .{ '⁽', '⁾' },
+            .{ '〈', '〉' },
+            .{ '⟦', '⟧' },
+            .{ '⟨', '⟩' },
+            .{ '⟪', '⟫' },
+            .{ '﹙', '﹚' },
+            .{ '﹛', '﹜' },
+            .{ '﹝', '﹞' },
+            .{ '（', '）' },
+            .{ '［', '］' },
+            .{ '｛', '｝' },
+        };
+        for (brackets) |pair| if (before == pair[0]) return t.match(pair[0], pair[1], true);
+        for (brackets) |pair| if (after == pair[1]) return t.match(pair[1], pair[0], false);
+        if (before == '\n' or after == '\n') return t.match('\n', '\n', before == '\n');
+        const quotes = "'\"\x60";
+        for (quotes) |q| if (before == q) return t.match(q, q, true);
+        for (quotes) |q| if (after == q) return t.match(q, q, false);
         while (t.end < t.len() and word(t.rune(t.end))) t.end += 1;
         while (t.anchor > 0 and word(t.rune(t.anchor - 1))) t.anchor -= 1;
+    }
+    fn match(t: *Text, start: u21, stop: u21, forward: bool) void {
+        var i = t.anchor;
+        var depth: usize = 1;
+        while (if (forward) i < t.len() else i > 0) {
+            if (!forward) i -= 1;
+            const c = t.rune(i);
+            if (c == stop) depth -= 1 else if (c == start) depth += 1;
+            if (depth == 0) break;
+            if (forward) i += 1;
+        }
+        if (depth != 0 and start != '\n') return;
+        if (forward) t.end = i else t.anchor = i + @as(usize, @intFromBool(depth == 0));
+        if (start == '\n' and t.end < t.len()) t.end += 1;
     }
     fn complete(t: *Text, io: Io, base: Io.Dir) !void {
         if (t.cursor < t.input.items.len and t.input.items[t.cursor] > ' ') return;
@@ -408,6 +410,38 @@ const Text = struct {
             9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
             else => {},
         }
+    }
+};
+// Like wselect, only a completed point click primes a double-click.
+// Preserve the expanded selection through sub-three-pixel mouse jitter.
+const Selection = struct {
+    last: ?usize = null,
+    released: u32 = 0,
+    start: ?d.Point = null,
+    expanded: bool = false,
+
+    fn update(s: *Selection, t: *Text, at: usize, pos: d.Point, time: u32, press: bool) void {
+        if (press) {
+            s.start = pos;
+            s.expanded = s.last == at and t.anchor == t.end and time -% s.released < 500;
+            s.last = null;
+            if (s.expanded) t.doubleClick(at) else {
+                t.anchor = at;
+                t.end = at;
+            }
+        } else {
+            const start = s.start orelse return;
+            if (s.expanded and @abs(pos.x - start.x) < 3 and @abs(pos.y - start.y) < 3) return;
+            s.expanded = false;
+            t.end = at;
+        }
+        t.cursor = t.end -| t.output.items.len;
+    }
+    fn release(s: *Selection, t: *Text, time: u32) void {
+        if (s.start == null) return;
+        s.last = if (!s.expanded and t.anchor == t.end) t.anchor else null;
+        s.released = time;
+        s.start = null;
     }
 };
 const Grid = struct {
@@ -793,8 +827,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var buttons: u32 = 0;
     var primary: u32 = 0;
     var chord = false;
-    var previous_click: ?usize = null;
-    var click_time: u32 = 0;
+    var selection: Selection = .{};
     var dirty = true;
     var hold_frame = false;
     defer if (@hasDecl(Window, "setHold") and hold_frame) win.setHold(false) catch {};
@@ -927,12 +960,13 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     continue;
                 }
                 if (buttons == 0) {
+                    selection.release(&text, m.time);
                     chord = false;
                     continue;
                 }
                 if (buttons & 1 != 0 and pressed & 6 != 0 and m.x >= left) {
                     chord = true;
-                    previous_click = null;
+                    selection = .{};
                     editor.action(if (pressed & 2 != 0) .cut else .paste, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
                     dirty = true;
                 }
@@ -944,16 +978,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     const n = rows * y / size.h;
                     if (buttons & 1 != 0) text.scroll +|= n else if (buttons & 4 != 0) text.scroll -|= n else if (buttons & 2 != 0) text.scroll = grid.lines.items.len * (size.h - y) / size.h;
                 } else if (buttons & 1 != 0) {
-                    text.end = grid.hit(&text, pos);
-                    if (pressed & 1 != 0) {
-                        text.anchor = text.end;
-                        if (previous_click == text.end and m.time -% click_time < 500) {
-                            text.doubleClick(text.end);
-                            previous_click = null;
-                        } else previous_click = text.end;
-                        click_time = m.time;
-                    }
-                    text.cursor = text.end -| text.output.items.len;
+                    selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
                 } else if (pressed & 2 != 0) menu = Menu.open(screen, &grid, pos);
                 dirty = true;
             },
@@ -1168,4 +1193,29 @@ test "9term cooked line navigation and erasure respect held line boundaries" {
     try t.key(fake, 1, false, 20);
     try t.key(fake, 5, false, 20);
     try std.testing.expectEqualStrings(">abxπz!\n\x01\x05", writer.written());
+}
+
+test "9term double-click matches Unicode delimiters in either direction and ignores jitter" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a };
+    defer t.deinit();
+    try t.receive("p «a «b» c»\n⟦abc⟧");
+    t.doubleClick(10);
+    try std.testing.expectEqual(3, t.anchor);
+    try std.testing.expectEqual(10, t.end);
+    t.doubleClick(13);
+    try std.testing.expectEqual(16, t.end);
+    var s: Selection = .{};
+    const p = d.Pt(100, 30);
+    s.update(&t, 3, p, 10, true);
+    s.release(&t, 600);
+    s.update(&t, 3, p, 900, true);
+    s.update(&t, 3, d.Pt(101, 32), 905, false);
+    try std.testing.expectEqual(10, t.end);
+    s.release(&t, 920);
+    s.update(&t, 3, p, 940, true);
+    s.update(&t, 6, d.Pt(130, 30), 950, false);
+    s.release(&t, 990);
+    s.update(&t, 3, p, 1000, true);
+    try std.testing.expectEqual(3, t.end);
 }
