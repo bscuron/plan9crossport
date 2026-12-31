@@ -143,6 +143,34 @@ fn checksum(header: *const Header) u32 {
 fn octal(bytes: Str) !u64 {
     return std.fmt.parseInt(u64, std.mem.trim(u8, bytes, " \x00"), 8);
 }
+// Plan 9 reserves a trailing space in the binary size field and therefore
+// stores the low byte one place earlier than GNU tar. Check its mode
+// formatting too, since a normal binary size can end in byte 0x20.
+fn plan9Size(h: *const Header) ?u64 {
+    if (h[124] != 0x80 or h[135] != ' ' or h[106] != ' ' or h[107] != 0) return null;
+    if (h[125] != 0 or h[126] != 0) return null;
+    const size = std.mem.readInt(u64, h[127..135], .big);
+    if (size < 1 << 32) return null;
+    return size;
+}
+
+fn memberLength(h: *const Header) !u64 {
+    if (plan9Size(h)) |size| return size;
+    if (h[124] != 0x80) return octal(h[124..136]);
+    if (!std.mem.allEqual(u8, h[125..128], 0)) return error.BadHeader;
+    return std.mem.readInt(u64, h[128..136], .big);
+}
+
+fn nextFile(it: *std.tar.Iterator) !?std.tar.Iterator.File {
+    var file = try it.next() orelse return null;
+    if (plan9Size(&it.header_buffer)) |size| {
+        file.size = size;
+        it.unread_file_bytes = size;
+        it.padding = padding(size);
+    }
+    return file;
+}
+
 fn padding(n: u64) usize {
     return @intCast((512 - n % 512) % 512);
 }
@@ -243,11 +271,14 @@ const Archive = struct {
 fn appendOffset(io: Io, file: Io.File) !u64 {
     var pos: u64 = 0;
     var h: Header = undefined;
+    const end = (try file.stat(io)).size;
     while (true) {
         const n = try file.readPositionalAll(io, &h, pos);
         if (n == 0 or (n == 512 and h[0] == 0)) return pos;
         if (n != 512 or checksum(&h) != try octal(h[148..156])) return error.BadHeader;
-        const size = try octal(h[124..136]);
+        const size = try memberLength(&h);
+        const remaining = end -| (pos + 512);
+        if (size > remaining or padding(size) > remaining - size) return error.BadHeader;
         pos += 512 + size + padding(size);
     }
 }
@@ -364,7 +395,7 @@ fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader) !void 
     var names: [4096]u8 = undefined;
     var links: [4096]u8 = undefined;
     var it = std.tar.Iterator.init(reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
-    while (try it.next()) |file| {
+    while (try nextFile(&it)) |file| {
         if (!matches(file.name, opts.files)) continue;
         const mtime: u32 = @truncate(octal(it.header_buffer[136..148]) catch 0);
         if (opts.verb == 'x') {
@@ -416,4 +447,40 @@ test "archive paths and prefix selection" {
     try std.testing.expect(@import("archive.zig").validPath("./foo/bar"));
     try std.testing.expect(matches("src/a", &.{"src"}));
     try std.testing.expect(!matches("src2/a", &.{"src"}));
+}
+
+test "tar keeps Plan 9 binary sizes separate from GNU sizes and tracks padding" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "header", .{ .read = true });
+    defer file.close(t.io);
+    var info = try file.stat(t.io);
+    info.size = (1 << 32) + 513;
+    var h: Header = undefined;
+    var output = Io.Writer.fixed(&h);
+    var a = Archive{ .io = t.io, .alloc = t.allocator, .opts = .{ .posix = false }, .out = &output, .identities = &.{} };
+    try a.writeHeader("large", info);
+    try t.expectEqual(0x80, h[124]);
+    try t.expectEqual(' ', h[135]);
+    try t.expectEqual(info.size, try memberLength(&h));
+    var names: [256]u8 = undefined;
+    var links: [256]u8 = undefined;
+    var input = Io.Reader.fixed(&h);
+    var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &names, .link_name_buffer = &links });
+    try t.expectEqual(info.size, (try nextFile(&it)).?.size);
+    try t.expectEqual(511, it.padding);
+    try t.expectEqual(info.size, it.unread_file_bytes);
+    // Appending to an incomplete member must not create a huge hole.
+    try file.writePositionalAll(t.io, &h, 0);
+    try t.expectError(error.BadHeader, appendOffset(t.io, file));
+    @memcpy(h[100..108], "0000644\x00");
+    const gnu: u64 = (1 << 42) + 32;
+    std.mem.writeInt(u64, h[128..136], gnu, .big);
+    try t.expectEqual(gnu, try memberLength(&h));
+    _ = try std.fmt.bufPrint(h[148..156], "{o:>6}", .{checksum(&h)});
+    input = Io.Reader.fixed(&h);
+    it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &names, .link_name_buffer = &links });
+    try t.expectEqual(gnu, (try nextFile(&it)).?.size);
+    try t.expectEqual(480, it.padding);
 }
