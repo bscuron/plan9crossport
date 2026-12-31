@@ -117,6 +117,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .col => return @import("col.zig").run(io, alloc, args, out),
         .sort => return @import("sort.zig").run(io, alloc, env.get("TMPDIR") orelse env.get("TEMP") orelse ".", args, out),
         .pr => return @import("pr.zig").run(io, alloc, env.get("timezone"), args, out),
+        .diff => return @import("diff.zig").run(io, alloc, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .sleep => {
             if (args.len == 0) return 0;

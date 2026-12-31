@@ -31,6 +31,7 @@ pub const Command = enum {
     col,
     sort,
     pr,
+    diff,
     grep,
     g,
     wc,

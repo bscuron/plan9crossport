@@ -303,3 +303,14 @@ compare pr -t -n:2 -o3
 compare pr -l12 -h title "$tmp/input"
 compare pr -t -l3 -2 -s:
 compare pr -tm "$tmp/input" "$tmp/created"
+
+printf 'a\nb\nx\ny\nz\n' > "$tmp/input"
+printf 'a\nc\nd\nx\nz\nend\n' > "$tmp/created"
+compare diff "$tmp/input" "$tmp/created"
+for option in -m -n -e -f -a -c; do
+    compare diff "$option" "$tmp/input" "$tmp/created"
+done
+printf ' a  b\n\tc\n' > "$tmp/input"
+printf ' a\tb \n c\n' > "$tmp/created"
+compare diff -b "$tmp/input" "$tmp/created"
+compare diff -w "$tmp/input" "$tmp/created"
