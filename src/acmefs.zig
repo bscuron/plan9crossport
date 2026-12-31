@@ -6270,6 +6270,21 @@ const View = struct {
             v.chord_change = null;
             return;
         }
+        // Windows can coalesce the last WM_MOUSEMOVE into WM_MBUTTONDOWN.
+        // Finish an otherwise empty drag at that point before cutting. Keep
+        // a double-click or an established selection intact, and never
+        // extend the sweep again once a chord has started.
+        if (v.buttons == 1 and event.buttons == 3 and !event.shift and !v.chord and
+            v.anchor != null and !v.tagging and v.double_drag == null)
+        {
+            if (v.pointer) |pt| if (pt.x != event.x or pt.y != event.y) {
+                if (v.activeWindow()) |w| if (w.dot.start == w.dot.end and w.dot.start == v.anchor.?) {
+                    var move = event;
+                    move.buttons = 1;
+                    try v.mouse(move);
+                };
+            };
+        }
         v.pointer = draw.Pt(event.x, event.y);
         if (v.host.log_readers != 0 and v.buttons == 0) {
             const entered = blk: {
@@ -7083,6 +7098,38 @@ test "Acme mouse events expand Unicode commands and replay client replies only o
     try t.expectEqual("λμ Font ".len, w.dot.start);
     try t.expectEqual(0, w.events.items.len);
     try t.expectEqual(0, h.replies.items.len);
+}
+
+test "Acme cuts a held B1 drag even when B2 delivers the first motion" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    const text = "abcdeλ\n";
+    try w.replace(&h, zero, text);
+    const y = v.bodyArea(0, w).min.y + 1;
+    const start = View.gutter + 1;
+    const end = start + try font.stringWidth("abcde");
+    for ([_]bool{ false, true }, 0..) |motion, i| {
+        const time: u32 = @intCast(1000 * i);
+        try v.mouse(.{ .buttons = 1, .x = start, .y = y, .time = time });
+        if (motion) try v.mouse(.{ .buttons = 1, .x = end, .y = y, .time = time + 1 });
+        try v.mouse(.{ .buttons = 3, .x = end, .y = y, .time = time + 2 });
+        try t.expectEqualStrings("λ\n", w.doc.body.items);
+        try t.expectEqualStrings("abcde", try v.clip.read(a));
+        for ([_]u32{ 1, 5, 1, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = end, .y = y, .time = time + 3 });
+        try t.expectEqualStrings(text, w.doc.body.items);
+        try t.expectEqualStrings("abcde", text[w.dot.start..w.dot.end]);
+    }
+    // A new B1 press inside a prior selection starts a fresh sweep.
+    for ([_]u32{ 1, 3, 1, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = start + 12, .y = y, .time = 2000 });
+    try t.expectEqualStrings(text, w.doc.body.items);
 }
 
 test "Acme double-click selection and button chords use the active buffer and detached clipboard" {

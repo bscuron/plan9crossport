@@ -431,6 +431,43 @@ fn acmeBodyY(h: win.HWND, id: win.HANDLE, pane: enum { top, lower }) !isize {
     return if (pane == .top) error.MissingAcmeBody else error.DirectoryEntryDidNotOpen;
 }
 
+test "Acme B1 drag and B2 cut, chord undo and coalesced motion on Windows" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "cut.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "abcdeλ\nsecond\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
+    defer t.allocator.free(path);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-W", "1000x600", "-f", "/mnt/font/Fixed/15/font", path } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try editorWindow(editor.id.?, "acme");
+    const y = try acmeBodyY(h, editor.id.?, .top);
+    // Undo the first cut with B3 while B1 is still down, then cut
+    // the same five runes when the movement arrives with B2 itself.
+    for ([_]bool{ true, false }) |motion| {
+        try t.expect(PostMessageW(h, 0x201, 1, y | 17) != 0);
+        if (motion) try t.expect(PostMessageW(h, 0x200, 1, y | 62) != 0);
+        try t.expect(PostMessageW(h, 0x207, 17, y | 62) != 0);
+        try t.expect(PostMessageW(h, 0x208, 1, y | 62) != 0);
+        if (motion) {
+            try t.expect(PostMessageW(h, 0x204, 3, y | 62) != 0);
+            try t.expect(PostMessageW(h, 0x205, 1, y | 62) != 0);
+        }
+        try t.expect(PostMessageW(h, 0x202, 0, y | 62) != 0);
+    }
+    try acmePutall(h);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "λ\nsecond\n", "B1+B2 cut");
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
+    try t.expect((try editor.wait(io)).success());
+}
+
 test "Acme middle-button command selection applies an addressed edit and saves Unicode text" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
