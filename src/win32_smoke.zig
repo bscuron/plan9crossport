@@ -249,16 +249,23 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
 
 // File names are fully visible in Acme. A long native path can wrap
 // across several tag lines before the first body row.
-fn acmeBodyY(h: win.HWND, id: win.HANDLE) !isize {
+fn acmeBodyY(h: win.HWND, id: win.HANDLE, pane: enum { top, lower }) !isize {
     for (0..100) |_| {
         if (WaitForSingleObject(id, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        for (32..300) |y| {
-            if (GetPixel(dc, 14, @intCast(y)) == 0xeaffff) return @intCast((y + 2) << 16);
+        // A paint can land midway through this scan. Check the separator
+        // and tag *after* sampling the body, or the click could land many
+        // blank lines below the first directory entry. The text-free gap
+        // at x=14 has stable background colors even with wrapped names.
+        var y: i32 = if (pane == .top) 32 else 316;
+        const end: i32 = if (pane == .top) 300 else 600;
+        while (y < end) : (y += 1) {
+            if (GetPixel(dc, 14, y) == 0xeaffff and GetPixel(dc, 14, y - 1) == 0 and GetPixel(dc, 14, y - 2) == 0xffffea)
+                return @as(isize, y + 2) << 16;
         }
     }
-    return error.MissingAcmeBody;
+    return if (pane == .top) error.MissingAcmeBody else error.DirectoryEntryDidNotOpen;
 }
 
 test "Acme middle-button command selection applies an addressed edit and saves Unicode text" {
@@ -278,7 +285,7 @@ test "Acme middle-button command selection applies an addressed edit and saves U
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    const body_y = try acmeBodyY(h, editor.id.?);
+    const body_y = try acmeBodyY(h, editor.id.?, .top);
     // Sweep the first line with WM_MBUTTONDOWN, WM_MOUSEMOVE and
     // WM_MBUTTONUP, then confirm the Edit prompt and save with Ctrl-S.
     try t.expect(PostMessageW(h, 0x207, 16, 17 | body_y) != 0);
@@ -307,11 +314,15 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    const point = 20 | try acmeBodyY(h, editor.id.?);
+    const point = 20 | try acmeBodyY(h, editor.id.?, .top);
     try t.expect(PostMessageW(h, 0x204, 2, point) != 0);
     try t.expect(PostMessageW(h, 0x205, 0, point) != 0);
+    // Opening a directory entry splits the 800x600 client into two
+    // panes. Do not send edits while the directory still owns the focus.
+    _ = try acmeBodyY(h, editor.id.?, .lower);
     try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
     for ([_]u16{ '!', 13, 'x', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "first\r\n  file!\r\n  x", "directory entry Put");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
     try t.expect((try editor.wait(io)).success());
@@ -408,7 +419,7 @@ test "Acme inline path editing, modified square and Put on Windows" {
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    _ = try acmeBodyY(h, editor.id.?);
+    _ = try acmeBodyY(h, editor.id.?, .top);
     try t.expect(PostMessageW(h, 0x201, 1, 18 | (37 << 16)) != 0);
     try t.expect(PostMessageW(h, 0x202, 0, 18 | (37 << 16)) != 0);
     try t.expect(PostMessageW(h, 0x102, 1, 0) != 0);
