@@ -72,6 +72,7 @@ pub const Command = enum {
     hardcopy,
     printfont,
     psencoding,
+    text2post,
     tr2post,
     psdownload,
     psfonts,

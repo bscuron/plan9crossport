@@ -48,6 +48,8 @@ const Options = struct {
     reset: bool = false,
     reverse: bool = false,
     pages: Str = "",
+    font: Str = "",
+    lines: Str = "",
     post: std.ArrayList([:0]const u8) = .empty,
     fn parse(opt: *Options, a: Alloc, args: Args) !usize {
         var i: usize = 0;
@@ -71,6 +73,8 @@ const Options = struct {
                     };
                     if (c == 'o') opt.pages = val;
                     switch (c) {
+                        'f' => opt.font = val,
+                        'l' => opt.lines = val,
                         'd' => opt.dest = val,
                         'p' => opt.process = val,
                         'M' => if (eq(opt.user, "daemon")) {
@@ -189,6 +193,23 @@ fn process(io: Io, a: Alloc, root: Str, opt: Options, dev: Device, data: Str) !S
         var args = try opt.post.clone(a);
         try args.appendSlice(a, &.{ "-P", "%%Patch from lp\n%%EndPatch from lp\n" });
         try tr2post.convertInput(io, a, root, args.items, data, &output.writer);
+    } else if (eq(method, "ppost") or eq(method, "text2post") or (generic and std.mem.findScalar(u8, data, 0) == null and !std.mem.startsWith(u8, data, "%PDF-") and std.unicode.utf8ValidateSlice(data))) {
+        var args = try opt.post.clone(a);
+        try args.append(a, "-fCourier");
+        var offset: f64 = 0.4;
+        for (opt.post.items) |arg| if (std.mem.startsWith(u8, arg, "-x")) {
+            offset += try std.fmt.parseFloat(f64, arg[2..]);
+        };
+        try args.append(a, try a.printSentinel("-x{d}", .{offset}, 0));
+        if (opt.lines.len != 0) try args.append(a, try a.printSentinel("-l{s}", .{opt.lines}, 0));
+        if (opt.font.len != 0) {
+            var parts = std.mem.splitScalar(u8, opt.font, '.');
+            const font = parts.next().?;
+            if (font.len != 0) try args.append(a, try a.printSentinel("-f{s}", .{font}, 0));
+            if (parts.next()) |size| try args.append(a, try a.printSentinel("-s{s}", .{size}, 0));
+        }
+        try args.appendSlice(a, &.{ "-P", "%%Patch from lp\n%%EndPatch from lp\n" });
+        _ = try @import("text2post.zig").convert(io, a, root, null, args.items, data, &output.writer);
     } else return error.UnsupportedPrintProcessor;
     const pages = if (eq(method, "post") or std.mem.startsWith(u8, data, "%!")) opt.pages else "";
     const reverse = opt.reverse != has(dev.class, "reverse");

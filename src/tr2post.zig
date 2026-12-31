@@ -5,7 +5,7 @@ const Io = std.Io;
 const Str = []const u8;
 const utf = @import("utf.zig");
 const Fonts = @import("postscript/fonts.zig").Fonts;
-const Format = @import("floatfmt.zig").Format;
+
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -13,58 +13,9 @@ const ditroff = @import("ditroff.zig");
 const word = ditroff.word;
 const trim = ditroff.trim;
 const number = ditroff.number;
-pub fn selected(pages: Str, n: usize) bool {
-    if (n == 0) return false;
-    if (pages.len == 0) return true;
-    var ranges = std.mem.tokenizeScalar(u8, pages, ',');
-    while (ranges.next()) |range| {
-        var parts = std.mem.splitScalar(u8, range, '-');
-        const start = parts.next().?;
-        const first = if (start.len == 0) 1 else std.fmt.parseInt(usize, start, 10) catch continue;
-        if (n == first) return true;
-        const end = parts.next() orelse continue;
-        if (n > first and (end.len == 0 or n <= (std.fmt.parseInt(usize, end, 10) catch continue))) return true;
-    }
-    return false;
-}
-const Options = struct {
-    forms: i32 = 1,
-    copies: i32 = 1,
-    aspect: f64 = 1,
-    mag: f64 = 1,
-    landscape: bool = false,
-    x: f64 = 0.25,
-    y: f64 = 0.25,
-    extra: ?Str = null,
-    pages: Str = "",
-    fn parse(opt: *Options, args: []const [:0]const u8) !usize {
-        var i: usize = 0;
-        while (i < args.len and args[i].len > 1 and args[i][0] == '-') {
-            const arg = args[i];
-            i += 1;
-            if (eq(arg, "--")) break;
-            if (eq(arg, "-d")) continue;
-            const value: Str = if (arg.len > 2) arg[2..] else blk: {
-                if (i == args.len) return error.Usage;
-                i += 1;
-                break :blk args[i - 1];
-            };
-            switch (arg[1]) {
-                'n' => opt.forms = try std.fmt.parseInt(i32, value, 10),
-                'c' => opt.copies = try std.fmt.parseInt(i32, value, 10),
-                'a' => opt.aspect = try std.fmt.parseFloat(f64, value),
-                'm' => opt.mag = try std.fmt.parseFloat(f64, value),
-                'x' => opt.x = try std.fmt.parseFloat(f64, value),
-                'y' => opt.y = try std.fmt.parseFloat(f64, value),
-                'p' => opt.landscape = value.len > 0 and value[0] == 'l',
-                'P' => opt.extra = value,
-                'o' => opt.pages = value,
-                else => return error.Usage,
-            }
-        }
-        return i;
-    }
-};
+const ps = @import("postscript/setup.zig");
+pub const selected = ps.selected;
+const Options = ps.Options;
 const Point = struct { x: i64 = 0, y: i64 = 0 };
 const Document = struct {
     fonts: Fonts,
@@ -153,13 +104,7 @@ const Document = struct {
                 d.start = d.pos;
                 if (d.active) try d.out.writeByte('(');
             }
-            if (d.active) {
-                const c: u8 = @truncate(g.code);
-                if (c < 32 or c > 126) try d.out.print("\\{o:0>3}", .{c}) else {
-                    if (c == '(' or c == ')' or c == '\\') try d.out.writeByte('\\');
-                    try d.out.writeByte(c);
-                }
-            }
+            if (d.active) try ps.character(d.out, @truncate(g.code));
         }
         d.expected = @divTrunc(g.width * d.size, 10);
     }
@@ -269,42 +214,17 @@ const Document = struct {
             else => d.pos.y = n,
         }
     }
-    fn include(d: *Document, path: Str, name: Str) !void {
-        const file = try std.fs.path.join(d.fonts.a, &.{ d.fonts.root, path, name });
-        const f = try Io.Dir.cwd().openFile(d.fonts.io, file, .{});
-        defer f.close(d.fonts.io);
-        var buf: [8192]u8 = undefined;
-        var reader = f.readerStreaming(d.fonts.io, &buf);
-        _ = try reader.interface.streamRemaining(d.out);
+    fn writer(d: *Document) ps.Output {
+        return .{ .io = d.fonts.io, .a = d.fonts.a, .root = d.fonts.root, .out = d.out, .opt = d.opt };
     }
     pub fn param(d: *Document, name: Str, value: f64) !void {
-        var buf: [600]u8 = undefined;
-        const text = try (Format{}).render(&buf, @abs(value));
-        try d.out.print("/{s} {s}{s} def\n", .{ name, if (value < 0) "-" else "", text });
+        var psout = d.writer();
+        try psout.param(name, value);
     }
     fn output(d: *Document, out: *Io.Writer, body: Str) !void {
         d.out = out;
-        const path = "postscript/prologues";
-        try out.writeAll("%!PS-Adobe-2.0\n%%Version: 0.1\n%%DocumentFonts: (atend)\n%%Pages: (atend)\n%%EndComments\n");
-        try d.include(path, "dpost.ps");
-        if (d.draw) try d.include(path, "draw.ps");
-        try d.include(path, "roundpage.ps");
-        try out.writeAll("%%EndProlog\n%%BeginSetup\nmark\n");
-        const opt = d.opt;
-        if (opt.forms > 1) try out.print("%%FormsPerPage: {d}\n/formsperpage {d} def\n", .{ opt.forms, opt.forms });
-        if (opt.aspect != 1) try d.param("aspectratio", opt.aspect);
-        if (opt.copies != 1) try out.print("/#copies {d} store\n", .{opt.copies});
-        if (opt.landscape) try out.writeAll("/landscape true def\n");
-        if (opt.mag != 1) try d.param("magnification", opt.mag);
-        if (opt.x != 0.25) try d.param("xoffset", opt.x);
-        if (opt.y != 0.25) try d.param("yoffset", opt.y);
-        try d.include(path, "Latin1.enc");
-        if (opt.extra) |extra| try out.print("{s}\n", .{extra});
-        try out.writeAll("setup\n");
-        if (opt.forms > 1) {
-            try d.include(path, "forms.ps");
-            try out.print("{d} setupforms \n", .{opt.forms});
-        }
+        var psout = d.writer();
+        try psout.setup(d.draw, 0);
         for (d.build.items) |name| {
             var encoded = Io.Writer.Allocating.init(d.fonts.a);
             var s = name;
@@ -317,7 +237,7 @@ const Document = struct {
                     try encoded.writer.writeByte(c);
                 }
             }
-            try d.include("troff/font/devutf/charlib", encoded.written());
+            try psout.include("troff/font/devutf/charlib", encoded.written());
         }
         try out.writeAll("%%EndSetup\n");
         try out.writeAll(body);

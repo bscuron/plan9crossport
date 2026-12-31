@@ -116,6 +116,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             .printfont => .printfont,
             else => .psencoding,
         }, args, out),
+        .text2post => return @import("text2post.zig").convert(io, alloc, env.get("PLAN9") orelse ".", env.get("tabstop"), args, null, out),
         .tr2post => return @import("tr2post.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .psdownload, .psfonts => return @import("psdownload.zig").run(io, alloc, env.get("PLAN9"), args, cmd == .psfonts, out),
         .grap => return @import("grap.zig").run(io, alloc, env.get("PLAN9"), args, out),
