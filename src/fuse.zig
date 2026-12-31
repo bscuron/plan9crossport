@@ -96,29 +96,39 @@ const Bridge = struct {
         // Linux fuse_setattr_in, protocol 7.23. A file handle remains
         // usable even if FORGET has already retired the lookup fid.
         if (data.len < 88) return error.Invalid;
+        const F = struct {
+            const mode = 1;
+            const owner = 2 | 4;
+            const size = 8;
+            const atime = 16;
+            const mtime = 32;
+            const fh = 64;
+            const atime_now = 128;
+            const mtime_now = 256;
+        };
         const valid = try get(u32, data, 0);
-        const fid = if (valid & 64 != 0)
+        const fid = if (valid & F.fh != 0)
             b.handle(data[8..]) catch return error.Stale
         else if (b.nodes.contains(id)) id else return error.Stale;
-        if (valid & 6 != 0) return error.NotPermitted; // no uid/gid mapping
+        if (valid & F.owner != 0) return error.NotPermitted; // no uid/gid mapping
         const size = try get(u64, data, 16);
-        if (valid == 8 and size == 0) {
+        if (valid == F.size and size == 0) {
             // Synthetic servers can support OTRUNC without Twstat.
             const copy = try b.walk(id, null);
             defer b.clunk(copy);
             _ = try b.call(.{ .kind = .Topen, .fid = copy, .mode = 0x11 });
         } else {
             var changes = unchanged;
-            if (valid & 1 != 0) {
+            if (valid & F.mode != 0) {
                 const mode = try get(u32, data, 68);
                 changes.mode = mode & 0o777;
                 if (mode & 0o170000 == 0o040000) changes.mode |= 0x80000000;
             }
-            if (valid & 8 != 0) changes.length = size;
-            if (valid & 0x1b0 != 0) {
+            if (valid & F.size != 0) changes.length = size;
+            if (valid & (F.atime | F.mtime | F.atime_now | F.mtime_now) != 0) {
                 const now: u32 = @truncate(@as(u64, @bitCast(Io.Timestamp.now(b.io, .real).toSeconds())));
-                if (valid & 0x90 != 0) changes.atime = if (valid & 0x80 != 0) now else @truncate(try get(u64, data, 32));
-                if (valid & 0x120 != 0) changes.mtime = if (valid & 0x100 != 0) now else @truncate(try get(u64, data, 40));
+                if (valid & (F.atime | F.atime_now) != 0) changes.atime = if (valid & F.atime_now != 0) now else @truncate(try get(u64, data, 32));
+                if (valid & (F.mtime | F.mtime_now) != 0) changes.mtime = if (valid & F.mtime_now != 0) now else @truncate(try get(u64, data, 40));
             }
             try b.wstat(fid, changes);
         }
@@ -401,4 +411,32 @@ pub fn run(io: Io, a: Alloc, user: Str, argv: []const [:0]const u8, out: *Io.Wri
         if (try get(u32, packet, 4) == 38) break;
     }
     return 0;
+}
+
+test "FUSE sync and timestamp updates send partial Twstat and propagate server errors" {
+    for ([_]u32{ 20, 30, 4 }) |op| {
+        var reply: [64]u8 = undefined;
+        var reader = Io.Reader.fixed(try (p.Message{ .kind = .Rerror, .tag = 0, .ename = "permission denied" }).encode(&reply));
+        var sent: [256]u8 = undefined;
+        var wire = Io.Writer.fixed(&sent);
+        var c = client.Client{ .reader = &reader, .writer = &wire };
+        var b = Bridge{ .a = std.testing.allocator, .io = std.testing.io, .c = &c };
+        defer b.deinit();
+        try b.handles.put(b.a, 7, .{ .unit = 4096 });
+        var data: [88]u8 = @splat(0);
+        var expected = unchanged;
+        if (op == 4) {
+            std.mem.writeInt(u32, data[0..4], 16 | 32 | 64, endian);
+            std.mem.writeInt(u64, data[8..16], 7, endian);
+            std.mem.writeInt(u64, data[32..40], 17, endian);
+            std.mem.writeInt(u64, data[40..48], 19, endian);
+            expected.atime = 17;
+            expected.mtime = 19;
+        } else std.mem.writeInt(u64, data[0..8], 7, endian);
+        var out = Io.Writer.fixed(&.{});
+        try std.testing.expectError(error.Denied, b.request(op, 3, &data, &out));
+        const msg = try p.Message.decode(wire.buffered());
+        try std.testing.expect(msg.kind == .Twstat and msg.fid == 7);
+        try std.testing.expectEqualDeep(expected, try p.Stat.decode(msg.stat));
+    }
 }
