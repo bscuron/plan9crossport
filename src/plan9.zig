@@ -1,6 +1,7 @@
 // Public Zig APIs shared by Plan 9 programs.
 pub const regexp = @import("regexp.zig");
 pub const string = @import("string.zig");
+pub const draw = @import("draw.zig");
 pub const geometry = @import("geometry.zig");
 pub const Bin = @import("bin.zig");
 pub const avl = @import("avl.zig");
@@ -17,6 +18,7 @@ test {
     _ = avl;
     _ = Bin;
     _ = geometry;
+    _ = draw;
     _ = string;
     _ = regexp;
     _ = complete;

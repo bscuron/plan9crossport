@@ -140,6 +140,9 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
 
+`plan9.draw` supplies half-open rectangles, clipping, replication, scanline
+sizes, channel descriptors and Plan 9 palette conversion.
+
 `plan9.geometry` provides homogeneous points, planes, quaternions,n4×4 matrices and transformation stacks.
 `invertmat` returns the determinant and leaves the adjoint for singular input.
 
