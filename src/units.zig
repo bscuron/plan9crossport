@@ -17,6 +17,34 @@ const prefixes = [_]Prefix{
     .{ "exa", 1e18 },    .{ "zetta", 1e21 },  .{ "yotta", 1e24 },
 };
 
+// The original lexer reads at most 999 runes per line and stores 39
+// runes per symbol. Consume the complete token even after truncating it.
+const max_line = 999;
+const max_name = 39;
+fn prefixRunes(text: Str, max: usize) Str {
+    var offset: usize = 0;
+    for (0..max) |_| {
+        const r = utf.decode(text[offset..]) orelse break;
+        if (r.value == 0) break;
+        offset += r.width;
+    }
+    return text[0..offset];
+}
+
+fn inputLine(in: *Io.Reader, buf: *[4 * max_line]u8) !?Str {
+    var len: usize = 0;
+    var count: usize = 0;
+    while (try utf.read(in)) |r| {
+        if (r.value == '\n') return buf[0..len];
+        if (r.value == 0) count = max_line;
+        if (count < max_line) {
+            len += utf.runetochar(buf[len..][0..4], r.value);
+            count += 1;
+        }
+    }
+    return null;
+}
+
 const Unit = struct {
     value: f64 = 1,
     dim: Dimensions = @splat(0),
@@ -111,7 +139,9 @@ const Database = struct {
     fn load(db: *Database, gpa: std.mem.Allocator, source: Str, verbose: bool, out: *Writer) !void {
         var lines = std.mem.splitScalar(u8, source, '\n');
         var n: usize = 0;
-        while (lines.next()) |line| {
+        while (lines.next()) |raw| {
+            if (lines.index == null) break; // EOF before a newline
+            const line = prefixRunes(raw, max_line);
             n += 1;
             if (line.len == 0 or line[0] == '/') continue;
             var parser = Parser.init(db, line);
@@ -168,28 +198,15 @@ const Parser = struct {
             if (operator(r.value)) break;
             p.rest = p.rest[r.width..];
         }
-        p.last_name = start[0 .. start.len - p.rest.len];
+        p.last_name = prefixRunes(start[0 .. start.len - p.rest.len], max_name);
         return p.last_name;
     }
 
     fn number(p: *Parser) !Unit {
-        const start = p.rest;
-        var i: usize = 0;
-        while (i < start.len and std.ascii.isDigit(start[i])) i += 1;
-        if (i < start.len and start[i] == '.') {
-            i += 1;
-            while (i < start.len and std.ascii.isDigit(start[i])) i += 1;
-        }
-        if (i < start.len and std.ascii.toLower(start[i]) == 'e') {
-            var pos = i + 1;
-            if (pos < start.len and (start[pos] == '-' or start[pos] == '+')) pos += 1;
-            if (pos < start.len and std.ascii.isDigit(start[pos])) {
-                i = pos;
-                while (i < start.len and std.ascii.isDigit(start[i])) i += 1;
-            }
-        }
-        p.rest = start[i..];
-        return .{ .value = try std.fmt.parseFloat(f64, start[0..i]) };
+        var input = Io.Reader.fixed(p.rest);
+        const value = try @import("charstod.zig").read(&input);
+        p.rest = p.rest[input.seek..];
+        return .{ .value = value };
     }
 
     fn expression(p: *Parser, min: u8, depth: usize) anyerror!Unit {
@@ -278,10 +295,8 @@ fn interact(db: *const Database, in: *Io.Reader, out: *Writer) !void {
     while (true) {
         try out.writeAll(if (n % 2 == 0) "you have: " else "you want: ");
         try out.flush();
-        const line = in.takeSentinel('\n') catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
+        var buf: [4 * max_line]u8 = undefined;
+        const line = try inputLine(in, &buf) orelse break;
         var parser = Parser.init(db, line);
         const unit = parser.parse() catch |err| {
             try parser.diagnostic(out, n, line, err);
@@ -350,4 +365,25 @@ test "units database, prefix expansion, dimension arithmetic and temperatures" {
     var in = Io.Reader.fixed("inch\ncm\n3 meters²\ncm²\n32 °F\n°C\n");
     try interact(&db, &in, &out.writer);
     try std.testing.expectEqualStrings("you have: you want: \t* 2.54\n\t/ 0.393701\nyou have: you want: \t* 30000\n\t/ 3.33333e-05\nyou have: you want: \tis 0 °C\nyou have: \n", out.written());
+}
+
+test "units bounds rune counts and consumes the full physical line" {
+    const full: [max_line][2]u8 = @splat("μ".*);
+    const suffix: [10000]u8 = @splat('x');
+    const text = std.mem.asBytes(&full).* ++ suffix ++ "\nnext\npartial".*;
+    var in = Io.Reader.fixed(&text);
+    var buf: [4 * max_line]u8 = undefined;
+    try std.testing.expectEqualStrings(std.mem.asBytes(&full), (try inputLine(&in, &buf)).?);
+    try std.testing.expectEqualStrings("next", (try inputLine(&in, &buf)).?);
+    try std.testing.expect(try inputLine(&in, &buf) == null);
+    const gpa = std.testing.allocator;
+    var db: Database = .{};
+    defer db.units.deinit(gpa);
+    var out = Writer.Allocating.init(gpa);
+    defer out.deinit();
+    const name = std.mem.asBytes(&full)[0 .. 2 * max_name];
+    const source = name.* ++ "extra #\nlast #".*;
+    try db.load(gpa, &source, false, &out.writer);
+    try std.testing.expect(db.units.contains(name));
+    try std.testing.expect(!db.units.contains("last"));
 }
