@@ -164,6 +164,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `9pserve [-nuv] [-c address] [-M msize] unix!path` | Share one upstream 9P stream over a local socket |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
@@ -198,6 +199,13 @@ service accepts unauthenticated attach. Mounting and `-p` remain pending.
 callback, checks negotiated message sizes and sets reply tags. Pass a
 mutex to guard mutable state shared by multiple clients. The helper
 releases the lock before writing the encoded reply.
+
+`9pserve` runs in the foreground. It exchanges upstream messages on
+standard input and output unless `-c` selects a Unix socket or TCP address.
+Use `-M` only for a previously negotiated stream. Each local client gets
+its own fid space. The upstream connection handles one request at a time,
+so a blocking file read can stall all clients. In-flight flush, descriptor
+passing, preauthenticated attach and log files remain pending.
 
 The client supports `read`, `write [-l]`, `rdwr`, `create`, `rm`, `stat`, and
 `ls [-dnt]`. For an existing local service, for example, run

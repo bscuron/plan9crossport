@@ -10,7 +10,7 @@ const capacity = 8192 + 24;
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
-fn dial(io: Io, address: Str) !Io.net.Stream {
+pub fn dial(io: Io, address: Str) !Io.net.Stream {
     if (std.mem.startsWith(u8, address, "unix!")) {
         const endpoint = try Io.net.UnixAddress.init(address[5..]);
         return endpoint.connect(io);
@@ -39,7 +39,8 @@ pub const Client = struct {
     fid: u32 = 2,
     debug: bool = false,
 
-    pub fn call(c: *Client, request: Msg) !Msg {
+    /// Forward a request preserving an Rerror for a downstream 9P client.
+    pub fn exchange(c: *Client, request: Msg) !Msg {
         var t = request;
         t.tag = if (t.kind == .Tversion) p.notag else c.tag;
         c.tag = if (c.tag == p.notag - 1) 0 else c.tag + 1;
@@ -53,11 +54,15 @@ pub const Client = struct {
         const r = try Msg.decode(c.frame[0..size]);
         if (c.debug) std.debug.print("9p <- {s} {d}\n", .{ @tagName(r.kind), r.tag });
         if (r.tag != t.tag) return error.InvalidTag;
+        if (r.kind != .Rerror and @as(u16, @backingInt(r.kind)) != @as(u16, @backingInt(t.kind)) + 1) return error.UnexpectedReply;
+        return r;
+    }
+    pub fn call(c: *Client, request: Msg) !Msg {
+        const r = try c.exchange(request);
         if (r.kind == .Rerror) {
             std.debug.print("9p: {s}\n", .{r.ename});
             return error.Remote;
         }
-        if (@backingInt(r.kind) != @backingInt(t.kind) + 1) return error.UnexpectedReply;
         return r;
     }
     pub fn mount(c: *Client, user: Str, aname: Str) !void {
