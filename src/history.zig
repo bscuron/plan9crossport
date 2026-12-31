@@ -69,9 +69,15 @@ const Store = struct {
     fn compare(s: Store, old: Str, new: Str) !u8 {
         return @import("diff.zig").run(s.io, s.a, &.{ if (s.blank) "-cb" else "-c", try s.a.dupeSentinel(u8, old, 0), try s.a.dupeSentinel(u8, new, 0) }, s.out);
     }
+    // Dump trees mirror paths relative to a volume root. A Windows drive
+    // or UNC share cannot appear as a component inside the dated directory.
+    fn savedPath(s: Store, dump: Str, path: Str) !Str {
+        const root = std.fs.path.parsePath(path).root;
+        return std.fs.path.join(s.a, &.{ dump, path[root.len..] });
+    }
     fn restore(s: Store, dump: Str, file: Str, mode: u8) !u8 {
         const path = try std.fs.path.resolve(s.a, &.{ s.base, file });
-        const saved = try std.mem.concat(s.a, u8, &.{ dump, path });
+        const saved = try s.savedPath(dump, path);
         switch (mode) {
             'c', 'C' => {
                 if (mode == 'C') {
@@ -138,7 +144,7 @@ const Store = struct {
                 if (s.verbose) try s.out.print("{d} later {s}\n", .{ st.mtime.toSeconds(), later });
                 best = later;
             }
-            return try std.mem.concat(s.a, u8, &.{ best, path });
+            return try s.savedPath(best, path);
         }
         return null;
     }
@@ -250,6 +256,10 @@ test "dump date selection includes abbreviated dates and individual versions" {
     const second = try std.mem.concat(a, u8, &.{ first, "1" });
     try tmp.dir.createDirPath(io, first);
     try tmp.dir.createDirPath(io, second);
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expectEqualStrings("dump\\users\\example", try s.savedPath("dump", "C:\\users\\example"));
+        try std.testing.expectEqualStrings("dump\\example", try s.savedPath("dump", "//server/share/example"));
+    }
     const result = (try s.before("/example", now + 10)).?;
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, second, "example" }), result);
 }
