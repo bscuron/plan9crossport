@@ -93,6 +93,29 @@ const Snapshot = struct {
     }
 };
 
+fn notice(out: *Io.Writer, mount: Str, m: *const mailbox.Message, deleted: bool) !void {
+    const plumb = @import("plumb.zig");
+    var envelope = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
+    _ = envelope.next();
+    const fallback = envelope.next() orelse "";
+    const sender = if (m.field("from").len != 0) m.field("from") else fallback;
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(m.raw, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    var length: [32]u8 = undefined;
+    var attrs = [_]plumb.Attribute{
+        .{ .name = "filetype", .value = "mail" },
+        .{ .name = "sender", .value = std.mem.sliceTo(std.mem.sliceTo(sender, '\r'), '\n') },
+        .{ .name = "length", .value = try std.fmt.bufPrint(&length, "{d}", .{m.raw.len}) },
+        .{ .name = "mailtype", .value = if (deleted) "delete" else "new" },
+        .{ .name = "date", .value = std.mem.trim(u8, envelope.rest(), " \t\r\n") },
+        .{ .name = "digest", .value = &hex },
+    };
+    var path: [std.fs.max_path_bytes + 48]u8 = undefined;
+    const event = plumb.Message{ .src = "mailfs", .dst = "seemail", .wdir = "/mail/fs", .attrs = .fromOwnedSlice(&attrs), .data = try std.fmt.bufPrint(&path, "{s}/mbox/{d}", .{ std.mem.trimEnd(u8, mount, "/"), m.remote_id.? }) };
+    try event.pack(out);
+}
+
 const Store = struct {
     io: Io,
     a: Alloc,
@@ -101,10 +124,15 @@ const Store = struct {
     debug: bool,
     mutex: Io.Mutex = .init,
     current: ?*Snapshot = null,
+    stamp: ?Io.File.Stat = null,
+    mount: Str = "/mail/fs",
+    changed: Io.Condition = .init,
+    stopping: std.atomic.Value(bool) = .init(false),
 
     fn publish(s: *Store, view: *Snapshot) void {
         if (s.current) |old| old.release(s.a);
         s.current = view;
+        s.changed.signal(s.io);
     }
     fn build(s: *Store, bytes: Str, removed: []const usize) !*Snapshot {
         const view = try s.a.create(Snapshot);
@@ -148,9 +176,74 @@ const Store = struct {
         view.image = .{ .allocator = s.a, .name = "upas/fs", .debug = s.debug, .disk = .memory(s.io, ""), .entries = tree.entries.items };
         return view;
     }
+    fn unchanged(a: Io.File.Stat, b: Io.File.Stat) bool {
+        return a.inode == b.inode and a.size == b.size and std.meta.eql(a.mtime, b.mtime) and std.meta.eql(a.ctime, b.ctime);
+    }
+
+    fn watch(s: *Store, initial: *Snapshot, address: Str) Io.Cancelable!void {
+        var prior = initial;
+        s.mutex.lockUncancelable(s.io);
+        defer {
+            prior.release(s.a);
+            s.mutex.unlock(s.io);
+        }
+        while (!s.stopping.load(.acquire)) {
+            if (prior == s.current.?) {
+                s.changed.waitTimeout(s.io, &s.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(15) } }) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.Timeout => {
+                        const now = Io.Dir.cwd().statFile(s.io, s.path, .{}) catch |cause| if (cause == error.Canceled) return error.Canceled else continue;
+                        if (s.stamp) |seen| if (unchanged(now, seen)) continue;
+                        s.refresh() catch |cause| if (cause == error.Canceled) return error.Canceled else continue;
+                    },
+                };
+                continue;
+            }
+            // Retain both views while notifying. A slow or missing local
+            // plumber must not block mailbox readers and control writes.
+            const next = s.current.?;
+            next.refs += 1;
+            s.mutex.unlock(s.io);
+            s.notify(address, prior, next) catch {};
+            s.mutex.lockUncancelable(s.io);
+            prior.release(s.a);
+            prior = next;
+        }
+    }
+
+    fn notify(s: *Store, address: Str, prior: *const Snapshot, next: *const Snapshot) !void {
+        var connection: @import("client.zig").Session = undefined;
+        try connection.connect(s.io, address, s.user, "", false);
+        defer connection.close(s.io);
+        connection.client.quiet = true;
+        try connection.client.walk("send");
+        try connection.client.open(1);
+        var arena = std.heap.ArenaAllocator.init(s.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var ids = std.AutoHashMapUnmanaged(usize, void).empty;
+        for (next.messages) |m| try ids.put(a, m.remote_id.?, {});
+        var bytes = Io.Writer.Allocating.init(a);
+        var offset: u64 = 0;
+        for ([_][]const mailbox.Message{ prior.messages, next.messages }, [_]bool{ true, false }) |messages, deleted| {
+            for (messages) |*m| {
+                const id = m.remote_id.?;
+                if (if (deleted) ids.contains(id) else id < prior.next) continue;
+                bytes.clearRetainingCapacity();
+                try notice(&bytes.writer, s.mount, m, deleted);
+                try connection.client.write(offset, bytes.written());
+                offset += bytes.written().len;
+            }
+        }
+    }
     fn refresh(s: *Store) !void {
+        const before = try Io.Dir.cwd().statFile(s.io, s.path, .{});
         const bytes = try Io.Dir.cwd().readFileAlloc(s.io, s.path, s.a, .unlimited);
         defer s.a.free(bytes);
+        const after = try Io.Dir.cwd().statFile(s.io, s.path, .{});
+        if (!unchanged(before, after)) return error.MailboxChanged;
+        errdefer s.stamp = null;
+        s.stamp = after;
         if (s.current) |old| if (std.mem.eql(u8, old.bytes, bytes)) return;
         s.publish(try s.build(bytes, &.{}));
     }
@@ -267,20 +360,22 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var nodflt = false;
     var debug = false;
     var service: ?Str = null;
+    var plumbing = true;
+    var mount: Str = "/mail/fs";
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (arg.len < 2 or arg[0] != '-') return error.Usage;
         for (arg[1..]) |flag| switch (flag) {
-            'f', 'S' => {
+            'f', 'm', 'S' => {
                 i += 1;
                 if (i >= args.len) return error.Usage;
-                if (flag == 'f') path = args[i] else service = args[i];
+                if (flag == 'f') path = args[i] else if (flag == 'm') mount = args[i] else service = args[i];
             },
             's' => service = "upasfs",
             'd' => debug = true,
             'n' => nodflt = true,
-            'p' => {},
+            'p' => plumbing = false,
             else => return error.Usage,
         };
     }
@@ -288,10 +383,25 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     _ = try t.add(0, ".", null);
     if (path != null or !nodflt) {
         const file = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
-        var store = Store{ .io = io, .a = gpa, .path = file, .user = user, .debug = debug };
+        var store = Store{ .mount = mount, .io = io, .a = gpa, .path = file, .user = user, .debug = debug };
         try store.refresh();
         defer store.current.?.release(gpa);
         if (service) |name| {
+            var worker: ?Io.Future(Io.Cancelable!void) = null;
+            defer if (worker) |*task| {
+                store.stopping.store(true, .release);
+                task.cancel(io) catch {};
+            };
+            if (plumbing) {
+                const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+                const address = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns});
+                const initial = store.current.?;
+                initial.refs += 1;
+                worker = io.concurrent(Store.watch, .{ &store, initial, address }) catch |err| {
+                    initial.release(gpa);
+                    return err;
+                };
+            }
             try @import("post9p.zig").serve(io, gpa, user, env, name, &store, Store.session);
         } else {
             var buf: [8192 + 24]u8 = undefined;
@@ -303,4 +413,20 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     const image = ram.Image{ .allocator = gpa, .name = "upas/fs", .debug = debug, .disk = .memory(io, ""), .entries = t.entries.items };
     try image.serve(user, env, service, out);
     return 0;
+}
+
+test "mailfs notifies subscribers using the configured mount name and envelope sender" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var message = try mailbox.Message.parse(a, "From fixture Mon Jan 02 01:02:03 UTC 2006\nSubject: Test\n\ntext\n", 0);
+    message.remote_id = 17;
+    var output = Io.Writer.Allocating.init(a);
+    try notice(&output.writer, "Mail/", &message, false);
+    var pending: Str = output.written();
+    const frame = try @import("plumb.zig").Message.unpack(a, &pending);
+    try t.expectEqualStrings("Mail/mbox/17", frame.data);
+    try t.expectEqualStrings("fixture", frame.lookup("sender").?);
+    try t.expectEqualStrings("new", frame.lookup("mailtype").?);
 }

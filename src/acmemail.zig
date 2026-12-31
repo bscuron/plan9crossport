@@ -300,11 +300,14 @@ const App = struct {
             // a separate user action, including for a configured marshal.
             return app.draft(a, null, "Mail", event.data, event.attrs.items);
         }
-        if (!std.mem.startsWith(u8, event.data, app.name)) return;
-        const component = std.mem.sliceTo(event.data[app.name.len..], '/');
+        const prefix = if (std.mem.startsWith(u8, event.data, app.name)) app.name else try std.fmt.allocPrint(a, "/mail/fs/{s}/", .{app.mailbox_name});
+        if (!std.mem.startsWith(u8, event.data, prefix)) return;
+        const component = std.mem.sliceTo(event.data[prefix.len..], '/');
         const id = std.fmt.parseInt(usize, component, 10) catch return;
         const digest = event.lookup("digest") orelse "";
-        const target = if (digest.len == 0) stateById(app.states, id) else blk: {
+        const exact = stateById(app.states, id);
+        const target = if (digest.len == 0 or (exact != null and matches(exact.?.message, digest))) exact else blk: {
+            if (port == .seemail) break :blk null;
             for (app.states) |*st| if (!st.removed and matches(st.message, digest)) break :blk st;
             break :blk null;
         };
@@ -312,7 +315,7 @@ const App = struct {
             if (target) |state| {
                 const already_open = state.opened;
                 try app.show(state);
-                const path = std.mem.trim(u8, event.data[app.name.len + component.len ..], "/");
+                const path = std.mem.trim(u8, event.data[prefix.len + component.len ..], "/");
                 if (already_open or path.len != 0) _ = try app.viewer(a, state.message, path);
             }
             return;
@@ -324,6 +327,7 @@ const App = struct {
             // The service has already removed this message. Never send a
             // delete to the service in response to a plumber notification.
             const state = target orelse return;
+            if (state.marked) return; // Keep conflicting marks for explicit review.
             const text = try app.boxText(a, "body");
             if (row(text, state.message.remote_id.?)) |r| try app.change(text, r.start, r.end, "");
             state.marked = false;
