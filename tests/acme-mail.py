@@ -34,6 +34,46 @@ with fixture["private_display"](root) as (screen, env, cwd):
         return sp.check_output([bin_dir / "9p", "read", "acme/" + leaf],
                                cwd=cwd, env=env, timeout=4).decode()
 
+    def test_watcher():
+        (cwd / "rules").write_text("plumb to seemail\n")
+        start("plumber", "-f", "-p", "rules")
+        wait_for((Path(env["NAMESPACE"]) / "plumb").is_socket, "private plumber")
+        start("upas/fs", "-p", "-S", "silent", "-f", "inbox")
+        wait_for((Path(env["NAMESPACE"]) / "silent").is_socket, "non-polling mailbox")
+        mail = start("9", "Mail")
+        wait_for(lambda: "Mail/mbox/" in read("index"), "missing mailbox")
+        wait_for(lambda: read("2/body").startswith("2/"), "mailbox startup")
+        reader = sp.Popen([bin_dir / "9p", "read", "plumb/seemail"], env=env,
+                          cwd=cwd, stdout=sp.PIPE)
+        processes.append(reader)
+        first = (cwd / "inbox").read_bytes()
+        second = first[first.index(b"From joe", 1):]
+        added = second.replace(b"Demo 2", b"Demo 3").replace(b"sample 2", b"sample 3")
+        with (cwd / "inbox").open("ab") as inbox:
+            inbox.write(added)
+
+        def notice(kind, number, raw):
+            check(select.select([reader.stdout], [], [], 22)[0], f"no {kind} notice")
+            frame = reader.stdout.read1(4096).decode()
+            attrs = ("filetype=mail sender='New User <joe@example.invalid>' "
+                     f"length={len(raw)} mailtype={kind} date='Mon Jan 02 01:02:03 UTC 2006' "
+                     f"digest={hashlib.sha1(raw).hexdigest()}")
+            check(frame == f"mailfs\nseemail\n/mail/fs\ntext\n{attrs}\n15\n/mail/fs/mbox/{number}",
+                  f"unexpected notification {frame!r}")
+
+        notice("new", 3, added)
+        wait_for(lambda: read("2/body").startswith("3/"), "new message did not reach Mail")
+        quiet = sp.check_output([bin_dir / "9p", "ls", "silent/mbox"], cwd=cwd, env=env)
+        check(b"3" not in quiet, "-p did not disable polling")
+        sp.run([bin_dir / "9p", "write", "mail/ctl"], cwd=cwd, env=env,
+               input=b"delete mbox 2", timeout=4, check=True)
+        notice("delete", 2, second)
+        wait_for(lambda: "2/" not in read("2/body"), "deletion did not reach Mail")
+        check((cwd / "inbox").read_bytes() == first[:-len(second)] + added,
+              "unrelated messages changed")
+        check(mail.poll() is None, "Mail exited")
+        print("Automatic private delivery, removal and disabled polling passed")
+
     def test_plumbing():
         (cwd / "rules").write_text("plumb to seemail\nplumb to showmail\nplumb to sendmail\nplumb to image\n")
         start("plumber", "-f", "-p", "rules")
@@ -136,6 +176,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "watch":
+            test_watcher()
+            sys.exit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "plumb":
             test_plumbing()
             sys.exit(0)

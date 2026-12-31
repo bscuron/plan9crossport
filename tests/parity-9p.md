@@ -197,3 +197,16 @@ absent from the table is silently acknowledged. The test compares exit
 status and stderr. I also checked `plumber -fd` on both implementations.
 The Zig trace shows the 9P tags in its direct connection. The installed
 plumber logs remapped 9pserve tags and additional Fcall details.
+
+## Automatic local mailbox updates
+
+The installed tree has no upas/fs binary. I checked the 15-second poll,
+the `-p` switch and the seemail frame layout in the pinned upas/fs
+fs.c and mbox.c. `python3 tests/acme-mail.py zig-out watch` runs the Zig
+server on a synthetic mbox. It appends a message, checks every field of
+the resulting notification and waits for the new Mail row without using
+Get. A second server with polling disabled retains its old view. The
+test also deletes one entry through the private control file and checks
+the notification, menu and remaining bytes. The default notification
+prefix is /mail/fs. The -m option selects another prefix. The port can
+combine closely spaced changes into the difference between two snapshots.
