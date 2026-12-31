@@ -647,6 +647,13 @@ const Formatter = struct {
                         f.size(s[0..n]);
                         s = s[n..];
                     },
+                    'C' => {
+                        if (s.len < 2) continue;
+                        const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse continue;
+                        const code = s[1 .. stop + 1];
+                        if (code.len != 0) try f.add(code, code.len > 1);
+                        s = s[stop + 2 ..];
+                    },
                     '(' => {
                         const n = @min(2, s.len);
                         try f.add(s[0..n], true);
