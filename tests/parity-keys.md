@@ -101,3 +101,12 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   Selecting `buf` via `addr` and `dot=addr` and returning the event
   for `Send` appended `buf` and a newline. All three matched plan9port.
   The port's protections for unobserved or stale gestures remain.
+- **KEY-26** Preselecting line 1 through 9P and clicking button 3 on
+  `:2oops` and `:2.` selected line 2 upstream. The port rejected both
+  selections until the look parser accepted an address prefix. For
+  `:2,99` and `://`, both now leave the selection intact and print
+  `address out of range` and `no previous regular expression` in
+  `+Errors`. Clicking `:3,1` upstream printed `addresses out of order`,
+  now covered by a reversed-range unit case. Direct writes to `addr`
+  still reject trailing junk and, for safe slicing, reversed ranges.
+  Upstream accepted a direct write of `3,1`.

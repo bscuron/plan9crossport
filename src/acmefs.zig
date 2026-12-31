@@ -1237,6 +1237,10 @@ const Host = struct {
         if (eq(code, "InvalidDump") or eq(code, "TruncatedDump")) return "bad dump file";
         if (eq(code, "BadFont")) return "bad font";
         if (eq(code, "FileChanged")) return "modified since last read";
+        if (eq(code, "Address")) return "address out of range";
+        if (eq(code, "Order")) return "addresses out of order";
+        if (eq(code, "NoPattern")) return "no previous regular expression";
+        if (eq(code, "Search")) return "no match for regexp";
         if (eq(code, "SelectionChanged")) return "selection changed";
         if (eq(code, "NoSpaceLeft")) return "No space left on device";
         if (eq(code, "Busy")) return "file is busy";
@@ -3401,7 +3405,7 @@ const View = struct {
         const backward = if (expression.len > 1 and expression[0] == '?' and expression[expression.len - 1] == '/') try h.a.dupe(u8, expression) else null;
         defer if (backward) |bytes| h.a.free(bytes);
         if (backward) |bytes| bytes[bytes.len - 1] = '?';
-        target.dot = try @import("sam.zig").resolveAddress(h.a, target.doc.body.items, target.dot, backward orelse expression);
+        target.dot = try @import("sam.zig").resolveLookAddress(h.a, target.doc.body.items, target.dot, backward orelse expression);
         try v.reveal(target);
     }
     fn replay(v: *View) !void {
@@ -5860,6 +5864,16 @@ test "Acme source references distinguish Windows volumes and select sam addresse
     try v.openReference("source.zig:/δ/", cwd, false);
     try t.expectEqualStrings("δ", target.doc.body.items[target.dot.start..target.dot.end]);
     try t.expect(target.doc.dirty);
+    try v.openReference(":1oops", cwd, false);
+    try t.expectEqualStrings("αβ\n", target.doc.body.items[target.dot.start..target.dot.end]);
+    const before = target.dot;
+    var buf: [256]u8 = undefined;
+    for ([_]Str{ ":99", ":2,0", "://", ":/missing/" }, [_]Str{ "address out of range", "addresses out of order", "no previous regular expression", "no match for regexp" }) |addr, message| {
+        if (v.openReference(addr, cwd, false)) |_| return error.ExpectedInvalidAddress else |err| {
+            try t.expectEqualStrings(message, Host.reason(@errorName(err), &buf));
+            try t.expectEqual(before, target.dot);
+        }
+    }
 }
 
 test "Acme 9P show activates a hidden file and reveals its selected address" {
