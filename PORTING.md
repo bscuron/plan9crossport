@@ -154,7 +154,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
-| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching and strings. Native displays, input and window stacking pending) |
+| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching and strings. Optional local X11 presentation, keyboard and mouse. Resize, window stacking and other native backends pending) |
 | `src/cmd/dial.c` | 1 | Pending |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
@@ -282,7 +282,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libcomplete` | 3 | Partial |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views, NFS wire integration pending) |
-| `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap font loading and glyph rendering, offscreen server protocol subset. Client connection and native display pending) |
+| `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap font loading and glyph rendering, server protocol subset and local X11. Client connection pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |

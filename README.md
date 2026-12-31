@@ -195,7 +195,7 @@ are separate processes and require an installation of their own.
 | `acme` | Serve in-memory editor windows over 9P in the current namespace. Edits stay in memory. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
-| `devdraw` | Serve the window system protocol on standard I/O using offscreen images |
+| `devdraw` | Serve the window system protocol on standard I/O offscreen or in a local 24-bit X11 window with `PLAN9_DISPLAY=x11` |
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `quote1`, `quote2` | Find previous commands in the current window and rerun the latest match with rc |
 | `idiff` | Interactively merge two files with diff and rc |

@@ -1,0 +1,215 @@
+// Local X11 core protocol. Keep the framebuffer in Plan 9 x8r8g8b8 format
+// and send whole rows in PutImage requests bounded by the server's limit.
+const std = @import("std");
+const Io = std.Io;
+const Image = @import("memdraw.zig").Image;
+const Str = []const u8;
+const Window = @This();
+const Alloc = std.mem.Allocator;
+const Env = std.process.Environ.Map;
+
+io: Io,
+stream: Io.net.Stream,
+rb: [8192]u8,
+wb: [8192]u8,
+input: Io.net.Stream.Reader,
+output: Io.net.Stream.Writer,
+id: u32,
+limit: usize,
+keys: [256][2]u32,
+width: u16,
+height: u16,
+
+fn u16le(s: Str) u16 {
+    return std.mem.readInt(u16, s[0..2], .little);
+}
+fn u32le(s: Str) u32 {
+    return std.mem.readInt(u32, s[0..4], .little);
+}
+fn pad(n: usize) usize {
+    return (4 - n % 4) % 4;
+}
+fn field(r: *Io.Reader) !Str {
+    return r.take(try r.takeInt(u16, .big));
+}
+fn authorization(io: Io, a: Alloc, env: *const Env, display: Str) !Str {
+    const path = env.get("XAUTHORITY") orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse return "", ".Xauthority" });
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 * 1024)) catch return "";
+    defer @memset(bytes, 0);
+    var r = Io.Reader.fixed(bytes);
+    while (r.bufferedLen() > 0) {
+        const family = try r.takeInt(u16, .big);
+        _ = try field(&r);
+        const number = try field(&r);
+        const method = try field(&r);
+        const value = try field(&r);
+        if ((family == 256 or family == 65535) and std.mem.eql(u8, number, display) and std.mem.eql(u8, method, "MIT-MAGIC-COOKIE-1") and value.len == 16) return a.dupe(u8, value);
+    }
+    return "";
+}
+pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const display = env.get("DISPLAY") orelse return error.NoDisplay;
+    if (!std.mem.startsWith(u8, display, ":")) return error.NotLocal;
+    const number = std.mem.sliceTo(display[1..], '.');
+    const n = try std.fmt.parseInt(u16, number, 10);
+    const addr = try Io.net.UnixAddress.init(try std.fmt.allocPrint(a, "/tmp/.X11-unix/X{d}", .{n}));
+    w.io = io;
+    w.stream = try addr.connect(io);
+    errdefer w.close();
+    w.input = w.stream.reader(io, &w.rb);
+    w.output = w.stream.writer(io, &w.wb);
+    w.width = width;
+    w.height = height;
+    const r = &w.input.interface;
+    const out = &w.output.interface;
+    {
+        const auth = try authorization(io, a, env, number);
+        defer if (auth.len != 0) {
+            @memset(@constCast(auth), 0);
+        };
+        const name: Str = if (auth.len == 0) "" else "MIT-MAGIC-COOKIE-1";
+        try out.writeAll(&.{ 'l', 0, 11, 0, 0, 0, @intCast(name.len), 0, @intCast(auth.len), 0, 0, 0 });
+        try out.writeAll(name);
+        try out.splatByteAll(0, pad(name.len));
+        try out.writeAll(auth);
+        try out.flush();
+        @memset(&w.wb, 0);
+    }
+    const header = try r.take(8);
+    if (header[0] != 1) return error.DisplayRejected;
+    const setup = try a.alloc(u8, @as(usize, u16le(header[6..])) * 4);
+    try r.readSliceAll(setup);
+    if (setup.len < 32 or setup[20] == 0 or setup[22] != 0) return error.UnsupportedDisplay;
+    const vendor: usize = u16le(setup[16..]);
+    const formats = 32 + vendor + pad(vendor);
+    const root_at = formats + @as(usize, setup[21]) * 8;
+    if (root_at + 40 > setup.len) return error.InvalidDisplay;
+    const root = setup[root_at..];
+    if (root[38] != 24) return error.UnsupportedDepth;
+    var i = formats;
+    while (i < root_at) : (i += 8) {
+        if (setup[i] == 24 and setup[i + 1] == 32) break;
+    } else return error.UnsupportedFormat;
+    w.id = u32le(setup[4..]);
+    w.limit = @as(usize, u16le(setup[18..])) * 4;
+    if (w.limit < 24 + @as(usize, width) * 4) return error.TooWide;
+    const first = setup[26];
+    const last = setup[27];
+    if (first == 0 or first > last) return error.InvalidKeyboard;
+    @memset(&w.keys, .{ 0, 0 });
+    try out.writeAll(&.{ 101, 0, 2, 0, first, last - first + 1, 0, 0 });
+    try out.flush();
+    const mapping = try r.take(32);
+    const per = mapping[1];
+    if (mapping[0] != 1 or per == 0 or u32le(mapping[4..]) != @as(usize, per) * (last - first + 1)) return error.InvalidKeyboard;
+    for (w.keys[first .. @as(usize, last) + 1]) |*pair| {
+        for (0..per) |j| {
+            const sym = try r.takeInt(u32, .little);
+            if (j < 2) pair[j] = sym;
+        }
+    }
+    // Copy the root visual, select key, button, motion, expose and structure events.
+    try w.request(1, 0, &.{ w.id, u32le(root), 0, @as(u32, width) | (@as(u32, height) << 16), 1 << 16, 0, 1 << 11, 0x2804d }, "");
+    try w.request(55, 0, &.{ w.id + 1, w.id, 0 }, "");
+    try w.label(title);
+    try w.request(8, 0, &.{w.id}, "");
+    try out.flush();
+}
+pub fn close(w: *Window) void {
+    w.stream.close(w.io);
+}
+fn request(w: *Window, op: u8, aux: u8, words: []const u32, data: Str) !void {
+    const out = &w.output.interface;
+    const len = 1 + words.len + (data.len + 3) / 4;
+    if (len > w.limit / 4) return error.LargeRequest;
+    try out.writeAll(&.{ op, aux });
+    try out.writeInt(u16, @intCast(len), .little);
+    for (words) |word| try out.writeInt(u32, word, .little);
+    try out.writeAll(data);
+    try out.splatByteAll(0, pad(data.len));
+}
+pub fn label(w: *Window, title: Str) !void {
+    const text = title[0..@min(title.len, 1024)];
+    try w.request(18, 0, &.{ w.id, 39, 31, 8, @intCast(text.len) }, text);
+    try w.output.interface.flush();
+}
+pub fn present(w: *Window, im: Image) !void {
+    if (im.depth != 32 or im.stride != @as(usize, w.width) * 4 or im.r.max.y != w.height) return error.WrongFrame;
+    var y: usize = 0;
+    while (y < w.height) {
+        const rows = @min((w.limit - 24) / im.stride, w.height - y);
+        try w.request(72, 2, &.{ w.id, w.id + 1, @as(u32, w.width) | (@as(u32, @intCast(rows)) << 16), @as(u32, @intCast(y)) << 16, 24 << 8 }, im.data[y * im.stride .. (y + rows) * im.stride]);
+        y += rows;
+    }
+    try w.output.interface.flush();
+}
+
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32 };
+pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
+fn key(sym: u32, ctrl: bool) ?u32 {
+    return switch (sym) {
+        0x20...0x7e => if (ctrl) sym & 31 else sym,
+        0xa0...0xff => sym,
+        0x1000100...0x110ffff => sym - 0x1000000,
+        0xff08 => 8,
+        0xff09 => 9,
+        0xff0d, 0xff8d => 10,
+        0xff1b => 27,
+        0xffff => 127,
+        0xff50 => 0xf00d,
+        0xff51 => 0xf011,
+        0xff52 => 0xf00e,
+        0xff53 => 0xf012,
+        0xff54 => 0x80,
+        0xff55 => 0xf00f,
+        0xff56 => 0xf013,
+        0xff57 => 0xf018,
+        0xff63 => 0xf014,
+        0xffbe...0xffc9 => sym - 0xffbe + 0xf001,
+        else => null,
+    };
+}
+pub fn ready(w: *Window, stdin_ready: bool) !bool {
+    if (w.input.interface.bufferedLen() != 0) return true;
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = w.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    _ = try std.posix.poll(&fds, if (stdin_ready) 0 else -1);
+    return fds[0].revents != 0;
+}
+pub fn event(w: *Window) !Event {
+    const msg = try w.input.interface.take(32);
+    const op = msg[0] & 127;
+    const state = u16le(msg[28..]);
+    switch (op) {
+        0 => return error.XRequestFailed,
+        2 => {
+            const pair = w.keys[msg[1]];
+            const caps = state & 2 != 0 and pair[0] >= 'a' and pair[0] <= 'z';
+            const shifted = (state & 1 != 0) != caps;
+            const sym = if (shifted and pair[1] != 0) pair[1] else pair[0];
+            return .{ .key = key(sym, state & 4 != 0) orelse return .ignored };
+        },
+        4, 5, 6 => {
+            var buttons: u32 = (state >> 8) & 31;
+            if (op != 6 and msg[1] >= 1 and msg[1] <= 5) {
+                const bit = @as(u32, 1) << @intCast(msg[1] - 1);
+                if (op == 4) buttons |= bit else buttons &= ~bit;
+            }
+            return .{ .mouse = .{ .x = @as(i16, @bitCast(u16le(msg[24..]))), .y = @as(i16, @bitCast(u16le(msg[26..]))), .buttons = buttons, .time = u32le(msg[4..]) } };
+        },
+        12 => if (u16le(msg[16..]) == 0) return .expose,
+        17 => return .close,
+        else => {},
+    }
+    return .ignored;
+}
+test "X11 key translation" {
+    try std.testing.expectEqual(@as(?u32, 3), key('c', true));
+    try std.testing.expectEqual(@as(?u32, 0xf011), key(0xff51, false));
+    try std.testing.expectEqual(@as(?u32, 'λ'), key(0x10003bb, false));
+}
