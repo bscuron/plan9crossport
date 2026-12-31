@@ -71,7 +71,8 @@ const Table = struct {
 
 fn decodeBlock(alloc: Allocator, b: *Bits, out: *Io.Writer, limit: usize) !u32 {
     const crc = try b.read(32);
-    if (try b.bit()) return error.RandomizedBlock;
+    const randomized = try b.bit();
+    var mask: @import("bziprand.zig") = .{};
     const origin = try b.read(24);
     var alphabet: [256]u8 = undefined;
     var n: usize = 0;
@@ -151,7 +152,7 @@ fn decodeBlock(alloc: Allocator, b: *Bits, out: *Io.Writer, limit: usize) !u32 {
     var check: Crc = .init();
     for (0..size) |_| {
         row = next[row];
-        const c = block[row];
+        const c = if (randomized) mask.undo(block[row]) else block[row];
         if (repeats == 4) {
             var repeat: [255]u8 = undefined;
             @memset(repeat[0..c], last);
@@ -290,4 +291,17 @@ test "bzip2 cyclic rows, long repeats and binary bytes" {
     var out = Io.Writer.fixed(&decoded);
     try decode(std.testing.allocator, &source, &out);
     try std.testing.expectEqualStrings(&data, out.buffered());
+}
+
+test "bunzip2 reverses legacy block randomisation before expanding runs" {
+    // Alternating AB with the legacy mask applied, compressed independently
+    // and verified against libbzip2 with the randomisation flag enabled.
+    var encoded: [57]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&encoded, "425a6839314159265359067cd33c80025384007800200050669a09a94d3c05d9485b44ad808e844eca364aa6ca917c5dc914e1424019f34cf0");
+    var input = Io.Reader.fixed(&encoded);
+    var bytes: [4096]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    try decode(std.testing.allocator, &input, &out);
+    try std.testing.expectEqual(bytes.len, out.buffered().len);
+    for (0..bytes.len / 2) |i| try std.testing.expectEqualStrings("AB", bytes[2 * i ..][0..2]);
 }
