@@ -21,6 +21,15 @@ All writes and deletes used temporary files.
 | CMD-05, CMD-08, CMD-09 | Use a scratch acmeshell wrapper that logs each invocation and runs /bin/sh. Run `echo one; sleep 1; echo two >&2; echo three`. During sleep the log already contained one. After exit it contained one, two, three in order. The wrapper ran even for false, which reported `false: exit 1`. Large output and more than 16 jobs were identified from the port source, without stressing the reference desktop. |
 | CMD-10 | Select init in initial and run a filter that writes first, sleeps, writes second and exits 4. The reference replaced the selection before exit and kept both lines after failure. The port still buffers replacement text and leaves the selection intact on failure pending a decision on discarding text. Ordinary command output streams immediately. |
 | CMD-06 | Start sleep 2 in the private editor, then issue Kill sleep. The reference reported sleep: exit signal: kill in folder/+Errors. Kill no_such_command reported Kill: no process no_such_command in bare +Errors. Row insertion follows acme.c waitthread. The Zig test checks the row before and after killing only its own spawned command. |
+| CMD-03 | Select echo replay, open the event reader and press B2 on the selection. The reference returned MX2 2 followed by the expansion MX0 11. Writing MX2 2 back ran echo replay and appended replay to folder/+Errors. Replaying Send with init selected appended init and a newline. |
+
+The port permits external commands, Send and command arguments on a
+reply to a complete local B2 gesture read from that window. It accepts
+either the original click or the expanded range once. A changed tag or
+body, closing the last event reader before replying, or more than 256
+outstanding gestures invalidates old requests. Unsolicited event writes
+cannot launch external commands. The reference accepts such writes, so
+clients that synthesize commands without reading a gesture differ.
 
 Run the regression tests with `zig test src/acmefs.zig -j1`.
 The Put tests also change the disk file again after the first warning

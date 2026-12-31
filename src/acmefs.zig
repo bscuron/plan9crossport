@@ -169,6 +169,9 @@ const Window = struct {
     edit_output: ?Buffer = null,
     edit_busy: bool = false,
     events: Buffer = .empty,
+    // A reply can return the click range or the expansion (libacme).
+    // Keep local gestures separate from data supplied by the 9P writer.
+    delegated: std.ArrayList(Delegated) = .empty,
     addr: Range = zero,
     search_limit: ?Range = null,
     addr_open: usize = 0,
@@ -193,6 +196,16 @@ const Window = struct {
     join_next: bool = false,
 
     const CustomFont = struct { face: Font, name: Str, tab: i32 };
+    const Delegated = struct {
+        op: u8,
+        original: Range,
+        expanded: Range,
+        command: Range,
+        argument: ?View.Argument,
+        generation: u64,
+        tag_version: u64,
+        unread: usize,
+    };
     const Change = struct {
         at: usize,
         continued: bool = false,
@@ -395,6 +408,7 @@ const Window = struct {
         w.detach(a);
         w.tag.deinit(a);
         w.events.deinit(a);
+        w.delegated.deinit(a);
         a.free(w.number);
         a.destroy(w);
     }
@@ -751,6 +765,7 @@ const Window = struct {
                 w.endFilter(h.a);
                 w.tag.clearAndFree(h.a);
                 w.events.clearAndFree(h.a);
+                w.delegated.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
                 return;
             } else if (eq(line, "mark") or eq(line, "nomark")) {
@@ -880,6 +895,17 @@ const Window = struct {
             if (h.replies.items.len >= 256) return error.TooManyEvents;
             try h.replies.append(h.a, .{ .id = w.id, .op = line[1], .q0 = q0, .q1 = q1 });
         }
+        // Validate every record before consuming any pending gestures.
+        for (h.replies.items[saved..]) |*event| {
+            const r = Range{ .start = event.q0, .end = event.q1 };
+            for (w.delegated.items, 0..) |click, i| {
+                if (click.unread != 0) break;
+                if (event.op != click.op) continue;
+                if (!std.meta.eql(click.original, r) and !std.meta.eql(click.expanded, r)) continue;
+                event.delegated = w.delegated.orderedRemove(i);
+                break;
+            }
+        }
     }
     fn write(w: *Window, h: *Host, kind: Kind, bytes: Str) !void {
         h.changed = true;
@@ -947,7 +973,7 @@ const Host = struct {
     // those identities alone, including the slots for deleted windows.
     windows: std.ArrayList(*Window) = .empty,
     order: std.ArrayList(*Window) = .empty,
-    replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
+    replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize, delegated: ?Window.Delegated = null }) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     // The log is a broadcast stream. Each open starts at the current end.
@@ -1310,6 +1336,7 @@ const Session = struct {
             w.readers -= 1;
             if (w.readers == 0) {
                 w.events.clearRetainingCapacity();
+                w.delegated.clearRetainingCapacity();
                 w.clearDump(s.h.a);
             }
         }
@@ -1408,6 +1435,7 @@ const Session = struct {
                 const len = @min(w.events.items.len, buf.len);
                 @memcpy(buf[0..len], w.events.items[0..len]);
                 w.events.replaceRangeAssumeCapacity(0, len, &.{});
+                for (w.delegated.items) |*click| click.unread -|= len;
                 return buf[0..len];
             },
             else => return error.PermissionDenied,
@@ -2945,6 +2973,19 @@ const View = struct {
             const text = if (std.ascii.isLower(event.op)) w.tag.items else w.doc.body.items;
             if (event.q1 > runes(text)) continue;
             v.activate(w.id);
+            if (event.delegated) |click| {
+                if (w.doc.generation != click.generation or Sweep.version(w, true) != click.tag_version or click.command.end > text.len) continue;
+                const needle = text[click.command.start..click.command.end];
+                if (click.argument) |argument| {
+                    const src = argument.resolve(v.host) catch |err| switch (err) {
+                        error.SelectionChanged => continue,
+                        else => return err,
+                    };
+                    defer v.host.a.free(src.location);
+                    try v.executeArgument(w, needle, src);
+                } else if (std.mem.findAny(u8, needle, "\r\n\x00") == null) try v.selectedCommand(w, needle);
+                continue;
+            }
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
         }
     }
@@ -3040,6 +3081,21 @@ const View = struct {
                 const location = src.location;
                 try w.record(v.host, 'M', op, 0, 0, 0, argtext);
                 try w.record(v.host, 'M', op, 0, 0, 0, location);
+            }
+            if (!lookup) {
+                const q0 = runes(text[0..lo]);
+                // Bound pending history just as for the reply queue.
+                if (w.delegated.items.len == 256) _ = w.delegated.orderedRemove(0);
+                try w.delegated.append(v.host.a, .{
+                    .op = op,
+                    .original = .{ .start = start, .end = start + runes(input) },
+                    .expanded = .{ .start = q0, .end = q0 + runes(needle) },
+                    .command = .{ .start = lo, .end = hi },
+                    .argument = argument,
+                    .generation = w.doc.generation,
+                    .tag_version = Sweep.version(w, true),
+                    .unread = w.events.items.len,
+                });
             }
             return;
         }
@@ -5168,7 +5224,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     try t.expectEqual(first, try v.current());
 }
 
-test "Acme B2 submits local commands and never executes external 9P event replies" {
+test "Acme B2 submits local commands and never executes unsolicited external 9P event replies" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -7300,7 +7356,6 @@ test "Acme file and header tags accept tabs, line breaks and multiline paste" {
     try t.expectEqualStrings("", w.doc.body.items);
 }
 
-
 test "Acme Kill targets its own live commands by basename and removes their row labels" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
@@ -7323,4 +7378,78 @@ test "Acme Kill targets its own live commands by basename and removes their row 
     try t.expect(h.running == null and h.active_commands == 0);
     const errors = h.get(h.error_window.?).?;
     try t.expectEqualStrings("Kill: no process missing\nsleep: exit signal: kill\n", errors.doc.body.items);
+}
+
+test "Acme delegates B2 once per completed 9P event, accepting either click or expansion and rejecting stale text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "echo replay");
+    w.dot = .{ .start = 0, .end = 11 };
+    w.readers = 1;
+    var fid = Fid{ .node = .{ .kind = .event, .id = w.id } };
+    const click = Range{ .start = 2, .end = 2 };
+    try v.action(w, 'X', click, false);
+    try v.action(w, 'X', click, false);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 2 });
+    try w.write(&h, .event, "MX2 2\n");
+    try v.replay();
+    try t.expectEqual(0, v.entry.items.len);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    for ([_]Str{ "MX2 2\n", "MX0 11\n" }) |line| {
+        try w.write(&h, .event, line);
+        try v.replay();
+        try t.expectEqualStrings("echo replay", v.entry.items);
+        v.entry.clearRetainingCapacity();
+    }
+    try w.write(&h, .event, "MX2 2\n");
+    try v.replay();
+    try t.expectEqual(0, v.entry.items.len);
+    try v.action(w, 'X', click, false);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX2 2\n");
+    try w.replace(&h, w.dot, "echo stale!");
+    try v.replay();
+    try t.expectEqual(0, v.entry.items.len);
+}
+
+test "Acme delegated Send and argument chords reuse the completed local gesture" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    const argument = try h.create("other");
+    try argument.doc.body.appendSlice(a, "arg");
+    argument.dot = .{ .start = 0, .end = 3 };
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "echo Send");
+    w.dot = .{ .start = 0, .end = 4 };
+    w.readers = 1;
+    var fid = Fid{ .node = .{ .kind = .event, .id = w.id } };
+    const arg = View.Argument.capture(&v, argument);
+    try v.actionWithArg(w, 'X', w.dot, false, arg);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX0 4\n");
+    try v.replay();
+    try t.expect(std.mem.startsWith(u8, v.entry.items, "echo "));
+    try t.expect(std.mem.find(u8, v.entry.items, "arg") != null);
+    try v.action(w, 'X', .{ .start = 5, .end = 9 }, false);
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX5 9\n");
+    try v.replay();
+    try t.expectEqualStrings("echo Sendecho\n", w.doc.body.items);
 }
