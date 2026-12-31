@@ -33,6 +33,12 @@ All writes and deletes used temporary files.
 | CMD-18 | Select echo in the left body, create two windows via New in the right column, then B2 Cut in the right column tag. The reference removed echo from the left window. The port test also checks paste, Zerox and file-only commands in a column header. |
 | CMD-35 | Set Tab 7 then Font fix and Zerox. The reference ctl fields reported 63 pixels in the source and 36 in the copy, both using the fixed font. Font var with an explicit font file changed the default for the next window. Font missing.font produced a warning in +Errors. |
 
+For CMD-26, reload from a second directory and hang up again.
+Both editors wrote the second directory on the first line of the new
+dump. With a nonexistent first line the reference opened the current
+directory and +Errors. The port now rejects that session before restoring
+windows or commands. The parser accepts ten columns.
+
 Runtime Load restores the saved windows, layout and tags. It resolves paths
 against the saved directory while retaining the running process directory
 and default fonts. For CMD-25, start win -n check /bin/cat under a temporary

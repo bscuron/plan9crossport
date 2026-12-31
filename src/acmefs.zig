@@ -1337,6 +1337,11 @@ const Host = struct {
     }
     fn load(h: *Host, bytes: Str) !void {
         var state = try Dump.parse(bytes);
+        // rows.c abandons Load when chdir fails, even if all names are
+        // absolute. Check before staging windows or scheduling programs.
+        if (state.cwd.len == 0 or std.mem.findScalar(u8, state.cwd, 0) != null) return error.InvalidDump;
+        var base = Io.Dir.cwd().openDir(h.io, state.cwd, .{}) catch return error.BadDumpDirectory;
+        base.close(h.io);
         h.columns = state.columns;
         h.dump_starts = state.starts;
         for (state.fonts, 0..) |name, i| if (name.len != 0) {
@@ -1434,9 +1439,10 @@ const Host = struct {
         }
         return storage[0..n];
     }
-    fn loadWarning(h: *Host, path: Str, err: anyerror) !void {
+    fn loadWarning(h: *Host, path: Str, state: ?Str, err: anyerror) !void {
         var buf: [256]u8 = undefined;
         switch (err) {
+            error.BadDumpDirectory => try h.warn("can't chdir {s}\n", .{(try Dump.parse(state.?)).cwd}),
             error.TruncatedDump, error.InvalidDump, error.TooManyColumns => try h.warn("bad load file {s}\n", .{path}),
             else => try h.warn("can't open load file {s}: {s}\n", .{ path, reason(@errorName(err), &buf) }),
         }
@@ -2564,11 +2570,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
                 try dir.rename(a, "");
             };
         }
-        if (load_failure) |err| try h.loadWarning(load_file.?, err);
+        if (load_failure) |err| try h.loadWarning(load_file.?, state, err);
         try interactive(&h, env, &main_font, &alt_font, start_directory, desktop);
         return @intFromBool(hung_up.load(.monotonic));
     }
-    if (load_failure) |err| try h.loadWarning(load_file.?, err);
+    if (load_failure) |err| try h.loadWarning(load_file.?, state, err);
     var listener = try post.listen(io, a, user, env, "acme");
     defer listener.deinit(io);
     try service(&listener, &h);
@@ -2891,7 +2897,10 @@ const View = struct {
         // file cannot leave a half-restored row or reuse live 9P identifiers.
         var staged = Host{ .io = h.io, .a = h.a, .user = h.user, .root = h.root, .fonts = h.fonts };
         defer staged.deinit();
-        try staged.load(data);
+        staged.load(data) catch |err| {
+            if (err == error.BadDumpDirectory) return h.loadWarning(path, data, err);
+            return err;
+        };
         var layout = View{ .host = &staged, .target = v.target, .font = v.font, .alternate = v.alternate, .top = v.top };
         layout.initialLayout(false);
         const count = staged.windows.items.len;
@@ -9468,7 +9477,10 @@ test "Acme initial load accepts ten columns and discards malformed partial rows"
     var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
     defer h.deinit();
     const data = ".\n\n\n0 10 20 30 40 50 60 70 80 90\nc          9 New Delcol\n";
-    try t.expectError(error.InvalidDump, h.loadInitial(data ++ "broken\n"));
+    const program = "e          0           0           0           0   0.0000000 \nctl\ndir\ncommand\n";
+    try t.expectError(error.BadDumpDirectory, h.loadInitial("missing-acme-session-directory/" ++ data ++ program));
+    try t.expectError(error.InvalidDump, h.loadInitial(data ++ program ++ "broken\n"));
+    try t.expectEqual(0, h.programs.items.len);
     try t.expect(h.columns == null);
     try h.loadInitial(data);
     try t.expectEqual(10, h.columns.?);
