@@ -166,9 +166,9 @@ const Box = struct {
         }
     }
 };
-fn class(c: u8, font: u8) u8 {
+fn class(c: u8, font: Str) u8 {
     if (std.ascii.isDigit(c)) return 3;
-    if (std.ascii.isAlphabetic(c)) return if (font != '2') 1 else switch (c) {
+    if (std.ascii.isAlphabetic(c)) return if (!eq(font, "2")) 1 else switch (c) {
         'f' => 8,
         'j' => 9,
         else => 2,
@@ -182,13 +182,13 @@ fn class(c: u8, font: u8) u8 {
         else => 0,
     };
 }
-fn setFont(w: *Io.Writer, prev: *u8, font: u8) !void {
-    if (prev.* == font) return;
-    if (prev.* != 0) try w.writeAll("\\fP");
-    try w.print("\\f{c}", .{font});
+fn setFont(w: *Io.Writer, prev: *Str, font: Str) !void {
+    if (eq(prev.*, font)) return;
+    if (prev.*.len != 0) try w.writeAll("\\fP");
+    try w.print("\\f{s}", .{font});
     prev.* = font;
 }
-fn text(w: *Io.Writer, b: *Box, token: Str, font: u8) !void {
+fn text(w: *Io.Writer, b: *Box, token: Str, font: Str) !void {
     for ([_]Str{ "sum", "prod", "union", "inter" }, [_]Str{ "*S", "*P", "cu", "ca" }) |op, code| {
         if (eq(token, op)) {
             b.height += 0.3;
@@ -204,13 +204,13 @@ fn text(w: *Io.Writer, b: *Box, token: Str, font: u8) !void {
     try w.print(".ds {d} \"", .{b.id});
     if (starts(token, "\"")) {
         if (std.mem.find(u8, token, "\\f") != null) return w.print("{s}\n", .{token[1..]});
-        return w.print("\\f{c}{s}\\fP\n", .{ font, token[1..] });
+        return w.print("\\f{s}{s}\\fP\n", .{ font, token[1..] });
     }
     if (eq(token, "~")) return w.writeAll("\\ \n");
     if (eq(token, "^")) return w.writeAll("\\|\n");
     if (eq(token, "\t")) return w.writeAll("\\t\n");
     for (names) |name| if (eq(token, name[0])) return w.print("{s}\n", .{name[1]});
-    var prev: u8 = 0;
+    var prev: Str = "";
     var i: usize = 0;
     while (i < token.len) {
         const c = token[i];
@@ -223,8 +223,8 @@ fn text(w: *Io.Writer, b: *Box, token: Str, font: u8) !void {
             }
         }
         b.right = kind;
-        const roman = std.ascii.isDigit(c) or has(":;!%?()[],", c) or (c == '.' and prev == '1');
-        try setFont(w, &prev, if (roman and font == '2') '1' else font);
+        const roman = std.ascii.isDigit(c) or has(":;!%?()[],", c) or (c == '.' and eq(prev, "1"));
+        try setFont(w, &prev, if (roman and eq(font, "2")) "1" else font);
         i += 1;
         if (i < token.len and ((has("<>", c) and token[i] == '=') or (c == '<' and token[i] == '-') or (c == '-' and token[i] == '>'))) {
             try w.print("\\({c}{c}", .{ c, token[i] });
@@ -259,7 +259,7 @@ const Parser = struct {
         p.tokens = p.tokens[1..];
         return word;
     }
-    fn unit(p: *Parser, id: usize, level: u8, font: u8, prec: u8, scale: f64) anyerror!Box {
+    fn unit(p: *Parser, id: usize, level: u8, font: Str, prec: u8, scale: f64) anyerror!Box {
         if (level >= 64 or id >= 98) return error.ExpressionTooDeep;
         const word = try p.take();
         var b = Box{ .id = id, .height = scale };
@@ -276,8 +276,12 @@ const Parser = struct {
             p.ctx.radical = true;
             try w.print(".nr 10 {d:.3}u*\\n(.su/10\n", .{9.2 * b.height});
             try w.print(".ds {d} \\v'{d}m'\\s(\\n(10\\(sr\\l'\\n({d}u\\(rn'\\s0\\v'{d}m'\\h'-\\n({d}u'\\^\\*({d}\n", .{ id, rounded(b.base), id, rounded(-b.base), id, id });
+        } else if (eq(word, "font")) {
+            const face = try p.take();
+            const code: Str = if (eq(face, "R")) "1" else if (eq(face, "I")) "2" else if (eq(face, "B")) "3" else if (face.len == 1) face else try std.mem.concat(p.ctx.a, u8, &.{ "(", face });
+            b = try p.unit(id, level + 1, code, 3, scale);
         } else if (eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
-            b = try p.unit(id, level + 1, if (word[0] == 'b') '3' else if (word[0] == 'r') '1' else '2', 3, scale);
+            b = try p.unit(id, level + 1, if (word[0] == 'b') "3" else if (word[0] == 'r') "1" else "2", 3, scale);
         } else try text(w, &b, word, font);
         while (p.tokens.len > 0) {
             const op = p.peek();
@@ -293,7 +297,7 @@ const Parser = struct {
         }
         return b;
     }
-    fn sequence(p: *Parser, id: usize, level: u8, font: u8, scale: f64) anyerror!Box {
+    fn sequence(p: *Parser, id: usize, level: u8, font: Str, scale: f64) anyerror!Box {
         var b = try p.unit(id, level, font, 0, scale);
         while (p.tokens.len > 0 and !eq(p.peek(), "}")) {
             const right = try p.unit(id + 1, level, font, 0, scale);
@@ -360,7 +364,7 @@ const Context = struct {
         try ctx.lex(input, 0, &tokens);
         if (tokens.items.len == 0) return false;
         var parser = Parser{ .ctx = ctx, .tokens = tokens.items };
-        const b = try parser.sequence(id, 0, '2', 1);
+        const b = try parser.sequence(id, 0, "2", 1);
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
         const up = rounded(b.height - b.base - 1.2);
         const down = rounded(b.base - 0.2);
@@ -377,6 +381,19 @@ const Context = struct {
             if (!ctx.suppress) try w.writeAll("\\&\\*(10\n");
         }
         return true;
+    }
+    fn inlineEnd(input: Str, delim: u8) !usize {
+        var quoted = false;
+        var i: usize = 0;
+        while (i < input.len) : (i += 1) {
+            if (input[i] == '\\' and i + 1 < input.len) {
+                i += 1;
+                continue;
+            }
+            if (!quoted and input[i] == delim) return i;
+            if (input[i] == '"') quoted = !quoted;
+        }
+        return error.UnclosedEquation;
     }
     fn process(ctx: *Context, file: Str, input: Str) !void {
         const w = ctx.out;
@@ -404,7 +421,7 @@ const Context = struct {
                 while (std.mem.findScalar(u8, rest, ctx.delim[0])) |i| {
                     if (i != 0) try w.print(".as 11 \"{s}\n", .{rest[0..i]});
                     rest = rest[i + 1 ..];
-                    const stop = std.mem.findScalar(u8, rest, ctx.delim[1]) orelse return error.UnclosedEquation;
+                    const stop = try inlineEnd(rest, ctx.delim[1]);
                     if (try ctx.emit(rest[0..stop], 12)) try w.print(".as 11 \\*(12\n.lf {d}\n", .{n});
                     rest = rest[stop + 1 ..];
                     if (ctx.delim.len != 2) break;
@@ -421,6 +438,14 @@ const Context = struct {
         }
     }
 };
+pub fn manual(a: Allocator, input: Str) !Str {
+    if (!starts(input, ".EQ") and std.mem.find(u8, input, "\n.EQ") == null) return input;
+    var generated = Io.Writer.Allocating.init(a);
+    var ctx = Context{ .a = a, .out = &generated.writer };
+    try ctx.process("-", input);
+    return generated.written();
+}
+
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -460,4 +485,12 @@ test "equation operators, definitions and recursion limit" {
     try ctx.process("-", ".EQ\ndefine halfx / x over 2 /\nhalfx + y sup 3\n.EN\n");
     try std.testing.expect(std.mem.find(u8, w.written(), ".nr 13 \\n(11") != null);
     try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define xx /xx/ xx", 11));
+}
+
+test "inline delimiters inside quoted font text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = ".EQ\ndelim $$\n.EN\n$font L \"$$\" )$.\n";
+    const result = try manual(arena.allocator(), source);
+    try std.testing.expect(std.mem.find(u8, result, ".ds 12 \"\\fL$$\\fP\n") != null);
 }
