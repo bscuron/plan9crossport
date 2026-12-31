@@ -29,6 +29,7 @@ pub const Window = union(enum) {
         } else {
             w.* = .{ .cocoa = undefined };
             try w.cocoa.create(title, width, height, resizable);
+            w.cocoa.mapButtons(env.get("mousebuttonmap") orelse "");
         }
     }
     pub fn close(w: *Window) void {

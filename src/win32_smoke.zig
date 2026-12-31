@@ -157,7 +157,11 @@ test "installed acme opens a visible window without a namespace or explicit disp
     // The suite runs from the install bin directory. Standalone zig test
     // remains usable when the installation is elsewhere.
     std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-W", "800x600" } });
+    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
+    var shortcuts = try t.environ.createMap(t.allocator);
+    defer shortcuts.deinit();
+    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
+    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-W", "800x600" } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -260,7 +264,11 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "old" });
     const dir = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(dir);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-b", dir } });
+    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
+    var shortcuts = try t.environ.createMap(t.allocator);
+    defer shortcuts.deinit();
+    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
+    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-b", dir } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -340,7 +348,7 @@ test "Acme middle-button command selection applies an addressed edit and saves U
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = script ++ "λalpha\r\n" });
     const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(path);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", path } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-f", "/mnt/font/Fixed/15/font", path } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -348,11 +356,13 @@ test "Acme middle-button command selection applies an addressed edit and saves U
     const h = try editorWindow(editor.id.?, "acme");
     const body_y = try acmeBodyY(h, editor.id.?, .top);
     // Sweep the first line with WM_MBUTTONDOWN, WM_MOUSEMOVE and
-    // WM_MBUTTONUP. Releasing B2 applies Edit immediately. Save with Ctrl-S.
+    // WM_MBUTTONUP. Releasing B2 applies Edit immediately. Then middle-click Putall.
     try t.expect(PostMessageW(h, 0x207, 16, 17 | body_y) != 0);
     try t.expect(PostMessageW(h, 0x200, 16, 280 | body_y) != 0);
     try t.expect(PostMessageW(h, 0x208, 0, 280 | body_y) != 0);
-    try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
+    const putall = (7 << 16) | (16 + 9 * "Newcol Kill Pu".len);
+    try t.expect(PostMessageW(h, 0x207, 16, putall) != 0);
+    try t.expect(PostMessageW(h, 0x208, 0, putall) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, script ++ "λAlpha\r\n", "middle-button Edit");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
@@ -369,7 +379,11 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "first\r\n  file" });
     const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(path);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-a", std.fs.path.dirname(path).? } });
+    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
+    var shortcuts = try t.environ.createMap(t.allocator);
+    defer shortcuts.deinit();
+    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
+    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-a", std.fs.path.dirname(path).? } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -476,7 +490,11 @@ test "Acme inline path editing, modified square and Put on Windows" {
     defer t.allocator.free(path);
     const units = try std.unicode.wtf8ToWtf16LeAlloc(t.allocator, path);
     defer t.allocator.free(units);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-f", "/mnt/font/Fixed/15/font", old } });
+    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
+    var shortcuts = try t.environ.createMap(t.allocator);
+    defer shortcuts.deinit();
+    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
+    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-c1", "-f", "/mnt/font/Fixed/15/font", old } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};

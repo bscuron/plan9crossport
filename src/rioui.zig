@@ -44,8 +44,8 @@ extern "user32" fn SendMessageW(HWND, u32, usize, isize) callconv(.winapi) isize
 extern "user32" fn CreateCursor(?win.HINSTANCE, i32, i32, i32, i32, *const anyopaque, *const anyopaque) callconv(.winapi) ?Handle;
 extern "user32" fn DestroyCursor(Handle) callconv(.winapi) i32;
 const shapes = @import("riocursors.zig");
-pub const Pointer = enum { target, aim, box };
-threadlocal var pointers: [3]?Handle = @splat(null);
+pub const Pointer = enum { target, aim, box, arrow, blit_target, blit_sweep, blit_arrow };
+threadlocal var pointers: [std.meta.fieldNames(Pointer).len]?Handle = @splat(null);
 // Wine can dispatch WM_SETCURSOR to the client under a grab. Publish
 // the shape on rio's own window for cooperating terminals. Cursor handles
 // remain local to each process.
@@ -58,9 +58,21 @@ extern "user32" fn WindowFromPoint(Point) callconv(.winapi) ?HWND;
 extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
 extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
 
+threadlocal var nostalgia = false;
+
+fn style(kind: Pointer) Pointer {
+    if (!nostalgia) return kind;
+    return switch (kind) {
+        .target => .blit_target,
+        .aim, .box => .blit_sweep,
+        .arrow => .blit_arrow,
+        else => kind,
+    };
+}
+
 pub fn grabPointer(host: HWND, kind: ?Pointer) void {
     if (kind) |shape| {
-        _ = SetPropW(host, grab_property, @ptrFromInt(@as(usize, @backingInt(shape)) + 1));
+        _ = SetPropW(host, grab_property, @ptrFromInt(@as(usize, @backingInt(style(shape))) + 1));
         pointer(shape);
     } else if (RemovePropW(host, grab_property) == null) return;
     // Update the cursor even if the pointer stays still during the press.
@@ -78,26 +90,41 @@ pub fn clientPointer(host: HWND) bool {
     pointer(@fromBackingInt(@intCast(id - 1)));
     return true;
 }
-pub fn pointer(kind: Pointer) void {
-    const slot = &pointers[@backingInt(kind)];
-    if (slot.* == null) {
-        const shape = switch (kind) {
-            .target => shapes.target,
-            .aim => shapes.aim,
-            .box => shapes.box,
-        };
-        // Windows uses MSB-first rows. Pad the original 16px artwork
-        // with transparency to the same size as our 9term cursors.
-        var mask: [128]u8 = @splat(255);
-        var invert: [128]u8 = @splat(0);
-        for (shape.mask, shape.fore, 0..) |cover, black, i| {
-            const j = (i / 2) * 4 + i % 2;
-            mask[j] = ~@bitReverse(cover);
-            invert[j] = @bitReverse(cover & ~black);
-        }
-        slot.* = CreateCursor(null, 7, 7, 32, 32, &mask, &invert);
+fn createPointer(shape: anytype, hot: i32) ?Handle {
+    // The Plan 9 cursor rows are packed LSB-first. Pad each to the
+    // Windows monochrome cursor width with transparent pixels.
+    const stride = if (@TypeOf(shape) == shapes.Blit) 3 else 2;
+    var mask: [128]u8 = @splat(255);
+    var invert: [128]u8 = @splat(0);
+    for (shape.mask, shape.fore, 0..) |cover, black, i| {
+        const j = (i / stride) * 4 + i % stride;
+        mask[j] = ~@bitReverse(cover);
+        invert[j] = @bitReverse(cover & ~black);
     }
-    _ = SetCursor(slot.* orelse LoadCursorW(null, @ptrFromInt(32515)));
+    return CreateCursor(null, hot, hot, 32, 32, &mask, &invert);
+}
+
+fn getPointer(kind: Pointer) ?Handle {
+    const slot = &pointers[@backingInt(kind)];
+    if (slot.* == null) slot.* = switch (kind) {
+        .target => createPointer(shapes.target, 7),
+        .aim => createPointer(shapes.aim, 7),
+        .box => createPointer(shapes.box, 7),
+        .arrow => createPointer(shapes.arrow, 0),
+        .blit_target => createPointer(shapes.blittarget, 8),
+        .blit_sweep => createPointer(shapes.blitsweep, 8),
+        .blit_arrow => createPointer(shapes.blitarrow, 1),
+    };
+    return slot.*;
+}
+
+pub fn desktopPointer(blit: bool) ?Handle {
+    nostalgia = blit;
+    return getPointer(style(.arrow)) orelse LoadCursorW(null, @ptrFromInt(32512));
+}
+
+pub fn pointer(kind: Pointer) void {
+    _ = SetCursor(getPointer(style(kind)) orelse LoadCursorW(null, @ptrFromInt(32515)));
 }
 pub fn releasePointers() void {
     _ = SetCursor(LoadCursorW(null, @ptrFromInt(32512)));
@@ -273,7 +300,7 @@ fn menuProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     if (msg == 20) return 1;
     return DefWindowProcW(hwnd, msg, w, l);
 }
-fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
+fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
     const instance = GetModuleHandleW(null) orelse return;
     _ = RegisterClassW(&.{ .instance = instance });
     var area: Rect = undefined;
@@ -289,7 +316,9 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
         }
     }
     state = .{ .button = button };
-    if (button == 0x207) {
+    if (version) {
+        state.add(wide(@import("rio.zig").version), 0);
+    } else if (button == 0x207) {
         for (desks[0..@min(ui.count, desks.len)], 0..) |name, i| state.add(name, 101 + i);
     } else {
         for (labels, ids) |name, id| state.add(name, id);
@@ -388,7 +417,7 @@ pub fn cancel(host: HWND) void {
         state.popup = null;
     }
     _ = ReleaseCapture();
-    _ = SetCursor(LoadCursorW(null, @ptrFromInt(32512)));
+    pointer(.arrow);
 }
 fn coord(v: usize) i32 {
     return @as(i16, @bitCast(@as(u16, @truncate(v))));
@@ -422,8 +451,9 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
     }
     if (state.mode == .idle) {
         if (msg != 0x204 and msg != 0x207) return null;
-        if (msg == 0x207 and ui.count < 2) return 0;
-        open(host, msg, p, ui);
+        const version = msg == 0x207 and w & 0x0c == 0x0c; // MK_SHIFT | MK_CONTROL
+        if (msg == 0x207 and ui.count < 2 and !version) return 0;
+        open(host, msg, p, ui, version);
         return 0;
     }
     // Secondary presses do not dismiss a held menu. Releasing its

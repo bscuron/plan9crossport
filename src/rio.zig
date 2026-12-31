@@ -11,7 +11,7 @@ const X = @import("xclient.zig");
 const Window = @import("xwindow.zig");
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
-const version = "rio version 1.0, Copyright (c) 1994-1996 David Hogan, (c) 2004 Russ Cox";
+pub const version = "rio version 1.0, Copyright (c) 1994-1996 David Hogan, (c) 2004 Russ Cox";
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -708,7 +708,8 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
     }
 }
 
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, argv: []const [:0]const u8, direct: bool) !u8 {
+    const args = if (direct) argv else argv[1..];
     var count: u8 = 1;
     var grey = false;
     var scrolling = false;
@@ -746,9 +747,9 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
                 std.debug.print("rio: wrong number of virtual displays, defaulting to 4\n", .{});
                 count = 4;
             } else count = @intCast(@max(1, value));
-        } else if (eq(arg, "-nostalgia") and @import("builtin").os.tag != .windows) {
+        } else if (eq(arg, "-nostalgia")) {
             nostalgia = true;
-        } else if (eq(arg, "-debug") and @import("builtin").os.tag != .windows) {
+        } else if (eq(arg, "-debug")) {
             debug = true;
         } else if (eq(arg, "-live") and @import("builtin").os.tag == .windows) {
             live_resize = true;
@@ -757,12 +758,13 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             action = if (eq(arg, "exit")) .exit else .restart;
         } else return error.Usage;
     }
-    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, env, term, font, grey, scrolling, live_resize, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
+    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, env, term, font, grey, scrolling, live_resize, nostalgia, debug, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var conn: Window = undefined;
     try conn.openHidden(io, a, env);
-    defer conn.close();
+    var connected = true;
+    defer if (connected) conn.close();
     const q = X.Query{ .w = &conn, .a = arena.allocator() };
     const atoms = try Atoms.init(q);
     if (action) |cmd| {
@@ -781,7 +783,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         std.posix.sigaction(sig, &.{ .handler = .{ .handler = requestStop }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
     }
     defer for (signals, &old) |sig, *saved| std.posix.sigaction(sig, saved, null);
-    while (true) {
+    {
         var history: History = .{};
         var started: usize = 0;
         defer for (screens[0..started]) |*screen| screen.close();
@@ -800,6 +802,16 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         if (try dispatch(screens, &arena) == .exit) return 0;
         for (screens) |*screen| screen.manager.restarting = true;
     }
+    // Release every selection and root event mask before the new
+    // instance claims them. Preserve both "rio" and "9 rio" invocation.
+    conn.close();
+    connected = false;
+    const restart = try a.alloc(Str, argv.len + 1);
+    defer a.free(restart);
+    restart[0] = self;
+    for (argv, 1..) |arg, index| restart[index] = arg;
+    std.debug.print("*** rio restarting ***\n", .{});
+    return std.process.replace(io, .{ .argv = restart, .environ_map = env });
 }
 
 test {

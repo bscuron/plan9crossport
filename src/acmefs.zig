@@ -2550,7 +2550,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         }
         if (load_failure) |err| try h.loadWarning(load_file.?, err);
         try interactive(&h, env, &main_font, &alt_font, start_directory, desktop);
-        return 0;
+        return @intFromBool(hung_up.load(.monotonic));
     }
     if (load_failure) |err| try h.loadWarning(load_file.?, err);
     var listener = try post.listen(io, a, user, env, "acme");
@@ -2607,6 +2607,8 @@ const View = struct {
     target: Image,
     warp: ?draw.Point = null,
     pointer: ?draw.Point = null,
+    saved_pointer: ?struct { id: u32, point: draw.Point } = null,
+    warp_del: ?u32 = null,
     compose: @import("compose.zig") = .{},
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
@@ -2787,6 +2789,7 @@ const View = struct {
         if (v.ncol != before) _ = try v.newWindow();
     }
     fn addColumn(v: *View) void {
+        v.saved_pointer = null;
         if (v.ncol >= v.columns.len or (v.ncol > 0 and draw.Dx(v.pane(v.ncol - 1)) < 100)) {
             return;
         }
@@ -2854,13 +2857,14 @@ const View = struct {
     fn saveDump(v: *View, path: Str) !void {
         if (path.len == 0) return error.BadName;
         const io = v.host.io;
-        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
         defer dest.deinit(io);
         var buf: [8192]u8 = undefined;
         var writer = dest.file.writerStreaming(io, &buf);
         try v.writeDump(&writer.interface);
         try writer.interface.flush();
-        try dest.link(io);
+        try dest.file.sync(io);
+        try dest.replace(io);
     }
     fn loadDump(v: *View, path: Str) !void {
         const h = v.host;
@@ -2933,6 +2937,11 @@ const View = struct {
                 v.widths[i] = @intFromFloat(@max(1, 10 * ((stop - starts[i]) * width / 100 - column_base)));
             }
         }
+        // coladd splits the previous last body for each command-line file.
+        // Keep pending files outside the live stacks until their turn.
+        for (windows) |w| {
+            if (w.dump_id == null) w.column = v.ncol;
+        }
         for (windows, 0..) |w, i| {
             if (w.dump_id != null) {
                 var stop: f64 = 100;
@@ -2942,7 +2951,10 @@ const View = struct {
                 };
                 const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.headerHeight(0));
                 if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.headerHeight(0)))))));
-            } else w.column = if (start_directory or w.scratch()) v.ncol - 1 else @min(i / 8, v.ncol - 1);
+            } else {
+                const to = if (start_directory or w.scratch()) v.ncol - 1 else @min(i / 8, v.ncol - 1);
+                v.placeFile(w, to, null);
+            }
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
         if (windows.len != 0) v.activate(windows[0].id);
@@ -2981,6 +2993,7 @@ const View = struct {
         return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - v.dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
     fn resize(v: *View, next: Image) void {
+        v.saved_pointer = null;
         const width = draw.Dx(next.r);
         const height = draw.Dy(next.r);
         const old_width = draw.Dx(v.target.r);
@@ -3020,7 +3033,7 @@ const View = struct {
                 weights[j] = @min(used, left) * 10;
                 left -= @min(used, left);
             }
-            weights[s.len - 1] = left * 10;
+            weights[s.len - 1] = (left + v.divider) * 10;
             for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
         }
         v.widths = widths;
@@ -3069,7 +3082,9 @@ const View = struct {
         const s = v.stack(i);
         var r = v.pane(i);
         const y = v.bodyTop(i);
-        const height = @max(0, r.max.y - y);
+        // Account for the inter-window border uniformly. The last
+        // tag ends at the screen edge, with no border following it.
+        const height = @max(0, r.max.y - y) + v.divider;
         var index: usize = 0;
         const weights = v.host.layout.items(.weight);
         for (s.windows[0..s.len], 0..) |member, j| {
@@ -3088,7 +3103,7 @@ const View = struct {
             } else {
                 var reclaimed: i32 = 0;
                 for (s.windows[0..s.len], 0..) |member, j| {
-                    if (@as(i64, weights[j]) * spare < total * (v.bodyFont(member).height + @as(i32, @intFromBool(j + 1 < s.len)))) {
+                    if (@as(i64, weights[j]) * spare < total * (v.bodyFont(member).height + 1)) {
                         reclaimed += weights[j];
                         weights[j] = 0;
                     }
@@ -3245,6 +3260,15 @@ const View = struct {
             w.tag_height = @as(i32, @intCast(rows)) * v.font.height + 1;
             rect.max.y = rect.min.y + w.tag_height - 1;
             try f.setRects(rect);
+            // movetodel uses the new tag geometry after the upper pane closes.
+            if (v.warp_del == w.id) {
+                v.warp_del = null;
+                const pos = runes(commands[0..w.name_len]) + 2;
+                if (pos < f.count()) {
+                    const point = f.pointOfChar(pos);
+                    v.warp = draw.Pt(point.x + 4, point.y + v.font.height - 4);
+                }
+            }
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
             const line = @as(i32, @intFromBool(rect.max.y < v.slot(i, w).max.y));
             v.fill(draw.Rect(left, rect.max.y, rect.max.x, rect.max.y + line), 0x8888cc);
@@ -3531,10 +3555,21 @@ const View = struct {
         if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
             const column = w.column;
+            const s = v.stack(column);
+            const index = std.mem.findScalar(*Window, s.windows[0..s.len], w);
+            if (index != null) v.measureStack(column, s);
             w.control(v.host, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
                 if (err != error.Dirty) v.warning = @errorName(err);
                 return;
             };
+            if (index) |j| v.giveSpace(w, s, j);
+            const saved = v.saved_pointer;
+            v.saved_pointer = null;
+            if (saved != null and saved.?.id == w.id) {
+                v.warp = saved.?.point;
+            } else if (index) |j| {
+                if (j + 1 < s.len) v.warp_del = s.windows[j + 1].id;
+            }
             if (v.columns[column] == w.id) v.columns[column] = 0;
             if (v.focus == w.id) v.focusAfterDelete(column);
             return;
@@ -3554,6 +3589,7 @@ const View = struct {
     }
 
     fn deleteColumn(v: *View, column: usize) !void {
+        v.saved_pointer = null;
         if (column >= v.ncol) return;
         const h = v.host;
         // A warning may append +Errors and reallocate the window list.
@@ -4512,6 +4548,11 @@ const View = struct {
         if (v.tagging) {
             v.clampTag(text);
             selection = dot.*;
+            if (w != null and (k == 0xf100 + 'z' or k == 0xf100 + 'Z')) {
+                try w.?.history(v.host, k == 0xf100 + 'Z');
+                v.cursor = w.?.tag_dot.end;
+                return;
+            }
             if (v.literal_key) {
                 if (!v.snarfTyping(' ', text, selection)) return;
                 if (selection.start == selection.end) selection = .{ .start = v.cursor, .end = v.cursor };
@@ -5121,6 +5162,7 @@ const View = struct {
             if (m.y < top or m.y >= top + v.fileHeight(w)) return false;
             v.drag = .{ .band = .file, .id = w.id, .column = i, .button = m.buttons, .start = start };
         }
+        v.saved_pointer = null;
         return true;
     }
     fn dragColumn(v: *View, from: usize, x: i32) void {
@@ -5188,7 +5230,7 @@ const View = struct {
         const weights = v.host.layout.items(.measured);
         for (s.windows[0..s.len], 0..) |member, j| {
             const r = v.slot(i, member);
-            weights[j] = @max(0, (draw.Dy(r) + v.dividerBefore(j + 1 < s.len) - v.headerHeight(0)) * 10);
+            weights[j] = @max(0, (draw.Dy(r) + v.divider - v.headerHeight(0)) * 10);
         }
         for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
     }
@@ -5200,17 +5242,20 @@ const View = struct {
         if (divider > body) divider -= @mod(divider - body, line);
         const boundary_y = std.math.clamp(divider + v.divider, start + minimum, @max(start + minimum, end - minimum));
         upper.weight = @max(0, (boundary_y - start - minimum) * 10);
-        lower.weight = @max(0, (end - boundary_y - minimum) * 10);
+        lower.weight = @max(0, (end + v.dividerBefore(end == v.target.r.max.y) - boundary_y - minimum) * 10);
     }
-    fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
+    fn giveSpace(v: *View, w: *Window, s: Stack, index: usize) void {
         // Closing a window gives its height to the next one, or the
         // previous one at the bottom of a column.
-        v.measureStack(from, s);
         if (s.len > 1) {
-            const neighbour = s.windows[if (s.active + 1 < s.len) s.active + 1 else s.active - 1];
+            const neighbour = s.windows[if (index + 1 < s.len) index + 1 else index - 1];
             neighbour.weight += w.weight + 10 * v.headerHeight(0);
-            v.columns[w.column] = neighbour.id;
+            if (v.columns[w.column] == w.id) v.columns[w.column] = neighbour.id;
         } else v.columns[w.column] = 0;
+    }
+    fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
+        v.measureStack(from, s);
+        v.giveSpace(w, s, s.active);
         v.insertFile(w, to, y, null);
         v.warpFile(to, w);
     }
@@ -5221,6 +5266,14 @@ const View = struct {
     fn placeFile(v: *View, w: *Window, column: usize, source: ?*Window) void {
         v.ncol = @max(v.ncol, column + 1);
         v.insertFile(w, column, null, source);
+        v.saved_pointer = null;
+        if (v.pointer) |pt| {
+            if (draw.ptinrect(pt, v.target.r)) v.saved_pointer = .{ .id = w.id, .point = pt };
+        }
+        if (v.buttons == 0) {
+            const origin = v.slot(column, w).min;
+            v.warp = draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
+        }
     }
     fn usedLines(v: *View, member: *Window, body: draw.Rectangle) i32 {
         var f = v.bodyFrame(member, body) catch return @divTrunc(draw.Dy(body), v.bodyFont(member).height);
@@ -5320,7 +5373,7 @@ const View = struct {
         if (s.len <= 1) return;
         const height = v.bodyFont(w).height;
         const lines = @divTrunc(draw.Dy(v.bodyArea(i, w)), height);
-        var want: i32 = @max(2, @divTrunc(lines, 2));
+        var want: i32 = @max(std.math.clamp(lines, 2, 5), @divTrunc(lines, 2));
         v.measureStack(i, s);
         for (1..s.len) |distance| {
             for ([_]usize{ s.active + distance, s.active -% distance }) |j| {
@@ -5328,7 +5381,7 @@ const View = struct {
                 if (j >= s.len) continue;
                 const donor = s.windows[j];
                 const unit = 10 * v.bodyFont(donor).height;
-                const available = @divTrunc(donor.weight - 10 * @as(i32, @intFromBool(j + 1 < s.len)), unit);
+                const available = @divTrunc(donor.weight - 10, unit);
                 if (available == 0) continue;
                 const take = @min(want, @max(1, @divTrunc(available, 2)));
                 // colgrow can take the final line. Return the unused
@@ -5632,6 +5685,7 @@ const View = struct {
         v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
     }
     fn mouseChord(v: *View, button: u32) !void {
+        v.saved_pointer = null;
         const w = v.activeWindow();
         v.chord = true;
         v.last_click = null;
@@ -5923,12 +5977,34 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     view.plumbing = &plumbing;
     return editLoop(h, &view, &x);
 }
+// Request recovery from the event loop. No allocation, locking or file
+// operations are safe in a signal handler.
+var hung_up = std.atomic.Value(bool).init(false);
+fn requestRecovery(_: std.posix.SIG) callconv(.c) void {
+    hung_up.store(true, .monotonic);
+}
+const can_hangup = @import("builtin").os.tag != .windows;
 fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     const io = h.io;
     var repaint = true;
     var pending: usize = 0;
     var box = false;
+    hung_up.store(false, .monotonic);
+    var old: if (can_hangup) std.posix.Sigaction else void = undefined;
+    if (can_hangup) {
+        std.posix.sigaction(.HUP, null, &old);
+        if (old.handler.handler != @as(@TypeOf(old.handler.handler), @ptrFromInt(1))) {
+            std.posix.sigaction(.HUP, &.{ .handler = .{ .handler = requestRecovery }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+        }
+    }
+    defer if (can_hangup) std.posix.sigaction(.HUP, &old, null);
     while (true) {
+        if (hung_up.load(.monotonic)) {
+            try h.mutex.lock(io);
+            defer h.mutex.unlock(io);
+            try view.dumpCommand(true, "");
+            return;
+        }
         const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds()))) try x.event() else .ignored;
         {
             try h.mutex.lock(io);
@@ -6800,7 +6876,7 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try h.headers[0].init(a, "Newcol Exit λ");
     try h.headers[2].init(a, "New Δ");
     try v.saveDump(name);
-    try t.expectError(error.PathAlreadyExists, v.saveDump(name));
+    try v.saveDump(name);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "name with space", .data = "updated" });
     const state = try tmp.dir.readFileAlloc(t.io, "session", a, .limited(8192));
     defer a.free(state);
@@ -7461,7 +7537,7 @@ test "Acme square clicks grow, pack to tags and fill one column" {
             },
             1 => {
                 try t.expectEqual(v.font.height, draw.Dy(v.slot(0, first)));
-                try t.expectEqual(v.font.height + 2, draw.Dy(v.slot(0, last)));
+                try t.expectEqual(v.font.height, draw.Dy(v.slot(0, last)));
             },
             2 => {
                 try t.expectEqual(1, v.stack(0).len);

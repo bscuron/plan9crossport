@@ -32,9 +32,12 @@ fn child(init: std.process.Init, title: []const u8) !void {
     }
 }
 fn manager(pid: u32) !HWND {
+    return waitForWindow(pid, wide("Plan9Rio"));
+}
+fn waitForWindow(pid: u32, class: Wide) !HWND {
     for (0..200) |_| {
         var after: ?HWND = null;
-        while (FindWindowExW(null, after, wide("Plan9Rio"), null)) |w| {
+        while (FindWindowExW(null, after, class, null)) |w| {
             var owner: u32 = 0;
             _ = GetWindowThreadProcessId(w, &owner);
             if (owner == pid) return w;
@@ -317,4 +320,32 @@ pub fn main(init: std.process.Init) !void {
     var after: Rect = undefined;
     if (GetWindowRect(first, &after) == 0 or !std.meta.eql(before, after)) return error.GeometryNotRestored;
     std.debug.print("delete and exit restore passed\n", .{});
+
+    // One desktop has no button 2 popup except for Shift-Control.
+    var blit = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ args[1], "-nostalgia", "-debug" } });
+    defer if (blit.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = blit.wait(init.io) catch {};
+    };
+    const blit_pid = GetProcessId(blit.id.?);
+    const host = try manager(blit_pid);
+    const edge = try waitForWindow(blit_pid, wide("Plan9RioFrame"));
+    var rect: Rect = undefined;
+    if (GetWindowRect(edge, &rect) == 0 or (rect.right - rect.left != 3 and rect.bottom - rect.top != 3)) return error.WrongBlitBorder;
+    const xy = (220 << 16) | 320;
+    if (PostMessageW(host, 0x207, 0x1c, xy) == 0) return error.PostFailed;
+    const popup = try waitForWindow(blit_pid, wide("Plan9RioMenu"));
+    if (GetWindowRect(popup, &rect) == 0 or rect.right - rect.left < 200 or rect.bottom - rect.top > 50) return error.WrongVersionPopup;
+    if (PostMessageW(host, 0x208, 0x0c, xy) == 0) return error.PostFailed;
+    for (0..100) |_| {
+        if (IsWindow(popup) == 0) break;
+        Sleep(50);
+    } else return error.VersionMenuStuck;
+    try send(host, 7);
+    for (0..100) |_| {
+        if (IsWindow(host) == 0) break;
+        Sleep(50);
+    } else return error.ExitFailed;
+    if (!(try blit.wait(init.io)).success()) return error.RioFailed;
+    std.debug.print("Blit frames and Shift-Control version popup passed\n", .{});
 }

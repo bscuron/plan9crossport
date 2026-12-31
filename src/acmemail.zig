@@ -67,7 +67,7 @@ fn listing(a: Alloc, out: *Io.Writer, messages: []const Message, short: u8, year
         try out.writeByte('\n');
     }
 }
-fn render(a: Alloc, out: *Io.Writer, m: *const Message) !void {
+fn headers(a: Alloc, out: *Io.Writer, m: *const Message) !void {
     const meta = envelope(m);
     if (meta.from.len != 0) {
         try out.writeAll("From: ");
@@ -83,8 +83,76 @@ fn render(a: Alloc, out: *Io.Writer, m: *const Message) !void {
     }
     if (m.field("subject").len > 0) try out.print("Subject: {s}\n", .{try mailbox.words(a, m.field("subject"))});
     try out.writeByte('\n');
-    try m.text(out);
 }
+
+const formats = [_]struct { mime: Str, port: Str, suffix: Str }{
+    .{ .mime = "image/gif", .port = "image", .suffix = ".gif" },
+    .{ .mime = "image/jpeg", .port = "image", .suffix = ".jpg" },
+    .{ .mime = "image/png", .port = "image", .suffix = ".png" },
+    .{ .mime = "application/postscript", .port = "postscript", .suffix = ".ps" },
+    .{ .mime = "application/pdf", .port = "postscript", .suffix = ".pdf" },
+    .{ .mime = "application/msword", .port = "msword", .suffix = ".doc" },
+    .{ .mime = "application/rtf", .port = "msword", .suffix = ".rtf" },
+};
+fn printable(mime: Str) bool {
+    for ([_]Str{ "text", "text/plain", "message/rfc822", "text/richtext", "text/tab-separated-values", "application/octet-stream" }) |t| if (eq(t, mime)) return true;
+    return false;
+}
+
+const Display = struct {
+    a: Alloc,
+    out: *Io.Writer,
+    root: Str,
+    home: Str,
+
+    fn attachment(d: Display, m: *const Message, path: Str) !void {
+        // This line is selectable as an Acme command. Never let a MIME
+        // filename choose the directory or introduce another command.
+        const basename = if (std.mem.findLastAny(u8, m.filename, "/\\:")) |i| m.filename[i + 1 ..] else m.filename;
+        var name = basename;
+        if (name.len == 0 or eq(name, ".") or eq(name, "..") or std.mem.findAny(u8, name, "\x00\r\n") != null) {
+            name = "a";
+            for (formats) |f| if (eq(m.mime, f.mime)) {
+                name = try std.mem.concat(d.a, u8, &.{ "a", f.suffix });
+                break;
+            };
+        }
+        try d.out.writeAll("\t9p read ");
+        try @import("flags.zig").quote(d.out, try std.mem.concat(d.a, u8, &.{ d.root, path, "body" }));
+        try d.out.writeAll(" > ");
+        try @import("flags.zig").quote(d.out, try std.mem.concat(d.a, u8, &.{ d.home, "/", name }));
+        try d.out.writeByte('\n');
+    }
+
+    fn render(d: Display, m: *const Message, path: Str) anyerror!void {
+        const text = eq(m.mime, "text") or std.mem.startsWith(u8, m.mime, "text/");
+        const file = m.filename.len != 0 or std.ascii.eqlIgnoreCase(std.mem.sliceTo(m.field("content-disposition"), ';'), "attachment");
+        if (text and file and path.len != 0) try d.attachment(m, path);
+        if (!eq(m.mime, "message/rfc822")) try headers(d.a, d.out, m);
+        if (m.parts.items.len == 0) {
+            if (!text or (file and path.len == 0)) try d.attachment(m, path);
+            if (eq(m.mime, "text")) try d.out.writeAll(m.body) else if (text) try m.text(d.out);
+            return;
+        }
+        const alternative = eq(m.mime, "multipart/alternative");
+        var selected: usize = 0;
+        if (alternative) for (m.parts.items, 0..) |part, i| {
+            if (printable(part.mime)) {
+                selected = i;
+                break;
+            }
+        };
+        for (m.parts.items, 0..) |*part, i| {
+            if (alternative and i != selected) continue;
+            const sub = try std.fmt.allocPrint(d.a, "{s}{d}/", .{ path, i + 1 });
+            if (i > 0) try d.out.print("\n===> {s} ({s}) []\n", .{ sub, part.mime });
+            if (part.parts.items.len != 0 or std.mem.startsWith(u8, part.mime, "text/") or eq(part.mime, "text"))
+                try d.render(part, sub)
+            else
+                try d.attachment(part, sub);
+        }
+    }
+};
 
 const App = struct {
     io: Io,
@@ -367,11 +435,17 @@ const App = struct {
         const m = &parsed;
         const name = try std.fmt.allocPrint(a, "{s}{d}/", .{ app.name, m.remote_id.? });
         var content = Io.Writer.Allocating.init(a);
-        try render(a, &content.writer, m);
+        const display = Display{
+            .a = a,
+            .out = &content.writer,
+            .root = try std.fmt.allocPrint(a, "{s}/{s}/{d}/", .{ app.service, app.mailbox_name, id }),
+            .home = app.env.get("home") orelse app.env.get("HOME") orelse app.env.get("USERPROFILE") orelse ".",
+        };
+        try display.render(m, "");
         var w: acme.Window = undefined;
         try app.window(&w, a, name, if (marked) "Q Reply all UnDelmesg Save " else "Q Reply all Delmesg Save ", content.written());
         defer w.close(app.io);
-        try app.serve(&w, m, false);
+        try app.serve(&w, m, null);
     }
     fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str) !void {
         const number = app.next.fetchAdd(1, .monotonic);
@@ -413,17 +487,58 @@ const App = struct {
             try w.write("addr", "$");
             try w.ctl("dot=addr\nshow\n");
         }
-        try app.group.concurrent(app.io, handleDraft, .{ app, w });
+        const owned = try app.allocator.dupe(u8, name);
+        errdefer app.allocator.free(owned);
+        const info = Draft{ .name = owned, .reply = if (m) |msg| msg.remote_id else null };
+        try app.group.concurrent(app.io, handleDraft, .{ app, w, info });
     }
-    fn handleDraft(app: *App, w: *acme.Window) Io.Cancelable!void {
+    const Draft = struct { name: Str, reply: ?usize };
+    fn handleDraft(app: *App, w: *acme.Window, info: Draft) Io.Cancelable!void {
+        defer app.allocator.free(info.name);
         defer app.allocator.destroy(w);
         defer w.close(app.io);
-        app.serve(w, null, true) catch |err| {
+        app.serve(w, null, info) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             std.debug.print("Mail: {s}\n", .{@errorName(err)});
         };
     }
-    fn serve(app: *App, w: *acme.Window, m: ?*const Message, composing: bool) anyerror!void {
+    fn post(app: *App, w: *acme.Window, draft_info: Draft) !void {
+        var arena = std.heap.ArenaAllocator.init(app.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var snapshot = Io.Writer.Allocating.init(a);
+        try w.read("body", &snapshot.writer);
+        const source = if (draft_info.reply) |id| try std.fmt.allocPrint(a, "{s}{d}/", .{ app.name, id }) else null;
+        @import("mailpost.zig").run(app.io, a, app.env, source, snapshot.written()) catch |err| {
+            const why: Str = switch (err) {
+                error.Canceled => return error.Canceled,
+                error.DeliveryUnavailable => "delivery is unavailable",
+                error.IncompleteHeaders => "missing blank line after headers",
+                error.NoRecipients => "no recipients",
+                error.InvalidHeader => "invalid header",
+                else => "marshal failed",
+            };
+            return w.write("errors", try std.fmt.allocPrint(a, "Mail: {s}. Draft kept open.\n", .{why}));
+        };
+        var current = Io.Writer.Allocating.init(a);
+        try w.read("body", &current.writer);
+        if (eq(current.written(), snapshot.written())) {
+            // The original winname prefixes relative draft names with the
+            // mailbox path, even when they already include that path.
+            try w.ctl(try std.fmt.allocPrint(a, "name {s}{s}-R\nclean\n", .{ app.name, draft_info.name }));
+        } else try w.write("errors", "Mail: draft changed during Post. New edits kept.\n");
+        const id = draft_info.reply orelse return;
+        try app.mutex.lock(app.io);
+        defer app.mutex.unlock(app.io);
+        if (stateById(app.states, id) == null) return;
+        const text = try app.boxText(a, "body");
+        const r = row(text, id) orelse return;
+        try app.change(text, r.first_end, r.first_end, "\t[replied]");
+        for (app.states) |item| if (item.marked) return;
+        try app.box.ctl("clean\n");
+    }
+    fn serve(app: *App, w: *acme.Window, m: ?*const Message, info: ?Draft) anyerror!void {
+        const composing = info != null;
         var events = try acme.Events.open(w);
         defer events.close();
         if (composing) {
@@ -432,8 +547,8 @@ const App = struct {
         }
         while (try events.next()) |e| {
             if (e.original.origin != 'M') continue;
-            try app.mutex.lock(app.io);
-            defer app.mutex.unlock(app.io);
+            if (!composing) try app.mutex.lock(app.io);
+            defer if (!composing) app.mutex.unlock(app.io);
             const text = std.mem.trim(u8, e.target().text.bytes(), " \t\r\n");
             const op = e.original.op;
             if (!composing and m == null and op == 'L') {
@@ -455,7 +570,7 @@ const App = struct {
                 }
                 if (composing) {
                     if (eq(text, "Post")) {
-                        try w.write("errors", "Mail: delivery is unavailable. Draft kept open.\n");
+                        try app.post(w, info.?);
                     } else try events.reply(&e);
                     continue;
                 }
@@ -547,6 +662,35 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
     try app.box.connect(io, app.address, user, w.id);
     defer app.box.close(io);
     defer app.group.cancel(io);
-    try app.serve(&w, null, false);
+    try app.serve(&w, null, null);
     return 0;
+}
+
+test "Mail nested alternatives and attachment paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try Message.parse(a, "Content-Type: multipart/mixed; boundary=m\n\n--m\n" ++
+        "Content-Type: multipart/alternative; boundary=z\n\n--z\nContent-Type: text/html\n\nhidden\n" ++
+        "--z\nContent-Type: text/plain\n\nplain\n--z--\n" ++
+        "--m\nContent-Type: image/png\nContent-Disposition: attachment; filename=\"../../a; echo\"\n\nprivate\n--m--\n", 0);
+    var content = Io.Writer.Allocating.init(a);
+    const display = Display{ .a = a, .out = &content.writer, .root = "mail/mbox/1/", .home = "/test" };
+    try display.render(&m, "");
+    try std.testing.expectEqualStrings("\n\n\n===> 1/2/ (text/plain) []\n\nplain\n===> 2/ (image/png) []\n\t9p read mail/mbox/1/2/body > '/test/a; echo'\n", content.written());
+}
+
+test "Mail displays mixed MIME as text and selectable attachment extraction commands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try Message.parse(a, "From joe Mon Jan 02 01:02:03 UTC 2006\nFrom: New User <joe@example.invalid>\n" ++
+        "To: test@example.invalid\nSubject: Demo 2\nContent-Type: multipart/mixed; boundary=m\n\n" ++
+        "--m\nContent-Type: text/plain\n\nHello\n\n--m\nContent-Type: application/octet-stream; name=demo.bin\n\ndata\n--m--\n", 0);
+    var content = Io.Writer.Allocating.init(a);
+    const display = Display{ .a = a, .out = &content.writer, .root = "mail/mbox/2/", .home = "/test" };
+    try display.render(&m, "");
+    try std.testing.expectEqualStrings("From: joe@example.invalid\nDate: Mon Jan 02 01:02:03 UTC 2006\n" ++
+        "To: test@example.invalid\nSubject: Demo 2\n\n\nHello\n\n===> 2/ (application/octet-stream) []\n" ++
+        "\t9p read mail/mbox/2/2/body > /test/demo.bin\n", content.written());
 }

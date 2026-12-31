@@ -108,7 +108,9 @@ hidden-window restoration passed on both managers.
   port. A client with a one-pixel native border at (100,60) had content
   at (101,61) before management, (100,60) while managed, (100,60)
   after restart and (101,61) after exit. Both now match these positions.
-  The Zig manager still restarts its event loop in-process.
+  Replacing the private test launcher while the manager runs confirms
+  that both execute the replacement on restart. The old Zig event loop
+  continued running the old binary and never created the marker file.
 * RIO-34 to 37. Run `python3 tests/rio-tools.py PREFIX` to repeat the
   restart, xshove and winwatch checks. The reference on a 1280×800
   display opened winwatch at 900×600 in eaffff. It added a newly
@@ -144,3 +146,11 @@ hidden-window restoration passed on both managers.
   (1,1) hotspot and 149 visible pixels and its first window's origin
   was (3,3). Zig rejected the flags. The hints test now checks both
   managers. Debug traces use Zig's own X11 event diagnostics.
+* Windows RIO-31 and 32. Wine reproduced the rejected flags in the
+  old Windows build. The Windows manager now uses the X11 cursor
+  masks and hotspots, including the Blit set in -nostalgia mode.
+  The isolated Wine run of rio-test.exe confirmed three-pixel frames
+  and a single wide Shift-Control button 2 popup even with one desktop.
+  Releasing button 2 closed the popup. The -debug output identified
+  the Win32 press, release and exit messages. Cursor image comparisons
+  were made on X11 only.

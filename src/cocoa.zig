@@ -89,6 +89,87 @@ editor_keys: bool = false,
 alt_down: bool = false,
 pending_size: ?@import("xwindow.zig").Size = null,
 
+button_map: [3]u32 = .{ 1, 2, 4 },
+tap: Tap = .{},
+
+pub fn mapButtons(w: *Cocoa, setting: Str) void {
+    for (&w.button_map, 0..) |*mask, i| {
+        if (i >= setting.len) break;
+        mask.* = switch (setting[i]) {
+            '0' => 0,
+            '1'...'9' => @as(u32, 1) << @intCast(setting[i] - '1'),
+            else => @as(u32, 1) << @intCast(i),
+        };
+    }
+}
+fn mappedButtons(w: *const Cocoa) u32 {
+    var result: u32 = 0;
+    for (w.button_map, 0..) |mask, i| if (w.buttons & (@as(u32, 1) << @intCast(i)) != 0) {
+        result |= mask;
+    };
+    return result;
+}
+
+const Tap = struct {
+    fingers: usize = 0,
+    start: u32 = 0,
+    fn finish(t: *Tap, time: u32) []const u8 {
+        defer t.fingers = 0;
+        if (time -% t.start >= 250) return &.{};
+        return switch (t.fingers) {
+            3 => &.{ 2, 0 },
+            4 => &.{ 2, 1, 0 },
+            else => &.{},
+        };
+    }
+    // AppKit synchronously dispatches touches to the view in sendEvent:.
+    // Avoid retaining an address into a movable Zig window between events.
+    threadlocal var target: ?*Cocoa = null;
+    fn receive(view: Id, selector: Id, ev: Id) callconv(.c) void {
+        const w = target orelse return;
+        if (w.view != view) return;
+        const o = w.o;
+        const begin = selector == o.selector("touchesBeganWithEvent:");
+        if (!begin and selector != o.selector("touchesEndedWithEvent:")) {
+            w.tap.fingers = 0;
+            return;
+        }
+        const touching: usize = 1 | 2 | 4; // began, moved, stationary
+        const touches = o.msg(Id, ev, "touchesMatchingPhase:inView:", .{ touching, nil });
+        const count = o.msg(usize, touches, "count", .{});
+        const stamp = o.msg(f64, ev, "timestamp", .{});
+        const time: u32 = @truncate(@as(u64, @intFromFloat(stamp * 1000)));
+        if (begin) {
+            w.tap = .{ .fingers = count, .start = time };
+            return;
+        }
+        if (count != 0) return;
+        const pt = o.msg(Point, w.window, "mouseLocationOutsideOfEventStream", .{});
+        for (w.tap.finish(time)) |buttons| w.push(.{ .mouse = .{
+            .x = @intFromFloat(@floor(pt.x)),
+            .y = @as(i32, w.height) - 1 - @as(i32, @intFromFloat(@floor(pt.y))),
+            .buttons = buttons,
+            .time = time,
+        } });
+    }
+    fn viewClass(o: Objc) !Id {
+        const name = "Plan9ZigTouchView";
+        const existing = o.class(name);
+        if (existing != nil) return existing;
+        var lib = try std.DynLib.open("/usr/lib/libobjc.A.dylib");
+        const new = lib.lookup(*const fn (Id, Z, usize) callconv(.c) Id, "objc_allocateClassPair") orelse return error.NoRuntime;
+        const add = lib.lookup(*const fn (Id, Id, @TypeOf(&receive), Z) callconv(.c) u8, "class_addMethod") orelse return error.NoRuntime;
+        const register = lib.lookup(*const fn (Id) callconv(.c) void, "objc_registerClassPair") orelse return error.NoRuntime;
+        const cls = new(o.class("NSImageView"), name, 0);
+        if (cls == nil) return error.NoView;
+        for ([_]Z{ "touchesBeganWithEvent:", "touchesMovedWithEvent:", "touchesEndedWithEvent:", "touchesCancelledWithEvent:" }) |name_of_method| {
+            if (add(cls, o.selector(name_of_method), &receive, "v@:@") == 0) return error.NoView;
+        }
+        register(cls);
+        return cls;
+    }
+};
+
 fn bitmap(o: Objc, width: u16, height: u16, alpha: bool) !Id {
     const channels: isize = if (alpha) 4 else 3;
     const rgb = o.string("NSDeviceRGBColorSpace");
@@ -143,9 +224,10 @@ pub fn create(w: *Cocoa, title: Str, width: u16, height: u16, resizable: bool) !
     if (window == nil) return error.NoWindow;
     o.msg(void, window, "setReleasedWhenClosed:", .{@as(u8, 0)});
     errdefer o.release(window);
-    const view = o.msg(Id, o.alloc("NSImageView"), "initWithFrame:", .{rect});
+    const view = o.msg(Id, o.msg(Id, try Tap.viewClass(o), "alloc", .{}), "initWithFrame:", .{rect});
     if (view == nil) return error.NoView;
     defer o.release(view);
+    o.msg(void, view, "setAllowedTouchTypes:", .{@as(usize, 3)});
     o.msg(void, window, "setContentView:", .{view});
     o.msg(void, window, "setAcceptsMouseMovedEvents:", .{@as(u8, 1)});
     const rep = try bitmap(o, width, height, false);
@@ -292,11 +374,15 @@ fn key(r: u32) u32 {
         else => r,
     };
 }
-fn keys(w: *Cocoa, text: Str, command: bool) void {
+fn keys(w: *Cocoa, text: Str, command: bool, shift: bool) void {
     var rest = text;
     while (@import("utf.zig").decode(rest)) |r| {
         if (command) {
             if (r.value == 'q' or r.value == 'w') w.closed = true;
+            if (w.editor_keys and (r.value == 'z' or r.value == 'Z')) {
+                const undo_key: u32 = if (shift or r.value == 'Z') 'Z' else 'z';
+                w.push(.{ .key = @import("keyboard.zig").Kcmd + undo_key });
+            }
             if (w.resizable and (r.value == 'c' or r.value == 'v' or r.value == 'x')) w.push(.{ .key = 0xf100 + @as(u32, r.value) });
             return;
         }
@@ -317,11 +403,11 @@ fn mouse(w: *Cocoa, kind: usize, pt: Point, time: u32, delta: f64) bool {
         26 => w.buttons &= ~@as(u32, 2),
         22 => if (delta != 0) {
             const wheel: u32 = if (delta > 0) 8 else 16;
-            w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.buttons | wheel } });
+            w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.mappedButtons() | wheel } });
         },
         else => {},
     }
-    w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.buttons, .primary = w.primary, .shift = w.shift } });
+    w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.mappedButtons(), .primary = w.primary, .shift = w.shift } });
     return true;
 }
 fn dispatch(w: *Cocoa, e: Id) void {
@@ -345,10 +431,13 @@ fn dispatch(w: *Cocoa, e: Id) void {
             const chars = o.msg(Id, e, "characters", .{});
             const text = o.msg(?[*:0]const u8, chars, "UTF8String", .{}) orelse return;
             const flags = o.msg(usize, e, "modifierFlags", .{});
-            w.keys(std.mem.span(text), flags & (1 << 20) != 0);
+            w.keys(std.mem.span(text), flags & (1 << 20) != 0, flags & (1 << 17) != 0);
             return;
         },
         1...7, 22, 25...27 => {
+            // OtherMouse includes physical side buttons. Plan 9 uses
+            // their bit positions for wheel events, so discard them.
+            if (kind >= 25 and o.msg(isize, e, "buttonNumber", .{}) != 2) return;
             if (kind == 1 or kind == 3 or kind == 25) w.alt_down = false;
             const flags = o.msg(usize, e, "modifierFlags", .{});
             w.shift = flags & (1 << 17) != 0;
@@ -362,6 +451,9 @@ fn dispatch(w: *Cocoa, e: Id) void {
         },
         else => {},
     };
+    const previous_target = Tap.target;
+    Tap.target = w;
+    defer Tap.target = previous_target;
     o.msg(void, w.app, "sendEvent:", .{e});
 }
 pub fn waitEvent(w: *Cocoa, ms: i32) !bool {
@@ -400,13 +492,34 @@ pub fn event(w: *Cocoa) !Event {
     w.head = (w.head + 1) % w.queue.len;
     return e;
 }
+test "Cocoa mousebuttonmap and stationary three and four finger taps" {
+    const t = std.testing;
+    var w = Cocoa{ .o = undefined, .window = 0, .app = 0, .view = 0, .rep = 0, .width = 120, .height = 48 };
+    for ([_]Str{ "123", "321", "002", "1a1" }, [_][8]u32{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7 }, .{ 0, 4, 2, 6, 1, 5, 3, 7 }, .{ 0, 0, 0, 0, 2, 2, 2, 2 }, .{ 0, 1, 2, 3, 1, 1, 3, 3 },
+    }) |map, expected| {
+        w.mapButtons(map);
+        for (expected, 0..) |want, i| {
+            w.buttons = @intCast(i);
+            try t.expectEqual(want, w.mappedButtons());
+        }
+    }
+    var tap = Tap{ .fingers = 3, .start = 1 };
+    try t.expectEqualSlices(u8, &.{ 2, 0 }, tap.finish(250));
+    try t.expectEqual(0, tap.finish(250).len);
+    tap.fingers = 4;
+    try t.expectEqualSlices(u8, &.{ 2, 1, 0 }, tap.finish(250));
+    tap.fingers = 3;
+    try t.expectEqual(0, tap.finish(251).len);
+}
+
 test "Cocoa top-down RGB, Unicode, function keys, buttons and scrolling" {
     const t = std.testing;
     var bytes: [6]u8 = undefined;
     rgb24(&bytes, &.{ 0, 0, 255, 0, 255, 0, 0, 0 });
     try t.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 0, 255 }, &bytes);
     var w = Cocoa{ .o = undefined, .window = 0, .app = 0, .view = 0, .rep = 0, .width = 120, .height = 48 };
-    w.keys("λ\r\u{f702}", false);
+    w.keys("λ\r\u{f702}", false, false);
     try t.expectEqual('λ', w.queue[0].key);
     try t.expectEqual(10, w.queue[1].key);
     try t.expectEqual(0xf011, w.queue[2].key);
@@ -417,6 +530,11 @@ test "Cocoa top-down RGB, Unicode, function keys, buttons and scrolling" {
     try t.expect(w.mouse(22, .{ .x = 5, .y = 40 }, 3, -1));
     try t.expectEqual(16, w.queue[5].mouse.buttons);
     try t.expectEqual(0, w.queue[6].mouse.buttons);
+    w.editor_keys = true;
+    w.keys("z", true, false);
+    w.keys("z", true, true);
+    try t.expectEqual(0xf17a, w.queue[7].key);
+    try t.expectEqual(0xf15a, w.queue[8].key);
 }
 
 pub fn verifyPixels(w: *Cocoa, x: usize, y: usize, expected: *const [3]u8) !void {

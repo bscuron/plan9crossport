@@ -50,14 +50,87 @@ def acme(prefix, options, names, body=None, dpi=None, header=17):
             editor.wait(timeout=10)
 
 
-def tags(image, count=600):
+def tags(image, count=600, x=0):
     # The outer left edge of a clean layout box is blue, also on
     # collapsed tags. A black divider precedes each box.
     return [y for y in range(34, count)
-            if image.color(1, y) == "8888cc" and image.color(1, y-1) == "000000"]
+            if image.color(x+1, y) == "8888cc" and image.color(x+1, y-1) == "000000"]
 
 
 def main(prefix):
+    def drag(button, x, y, end_x, end_y):
+        screen.move(x, y)
+        screen.button(button, True)
+        screen.move(end_x, end_y)
+        screen.button(button, False)
+
+    def positions(name, boxes, pointer, order):
+        wait(name, lambda im: screen.pointer_state()[:2] == pointer
+             and all(im.color(x+1, 17) == "8888cc" and tags(im, x=x) == ys
+                     for x, ys in boxes.items()))
+        ids = [int(line.split()[0]) for line in ninep("index").splitlines()]
+        assert ids == order, (name, ids)
+
+    # MOUSE-23. A short horizontal flick sends the file to the next column.
+    with acme(prefix, ["-W", "800x600", "-c2"], ["one", "three", "four"]) as (screen, wait, ninep):
+        positions("initial", {0: [34, 322, 460], 480: []}, (15, 478), [1, 2, 3])
+        drag(1, 5, 39, 5, 505)
+        positions("down", {0: [34, 460, 493]}, (6, 500), [2, 3, 1])
+        drag(2, 5, 498, 12, 185)
+        positions("up", {0: [34, 187, 460]}, (6, 194), [2, 1, 3])
+        drag(3, 5, 192, 65, 192)
+        positions("flick", {0: [34, 187], 480: [34]}, (486, 41), [2, 3, 1])
+        drag(1, 5, 39, 490, 360)
+        positions("split", {0: [34], 480: [34, 352]}, (486, 359), [3, 1, 2])
+        drag(1, 485, 357, 486, 215)
+        positions("adjust", {480: [34, 217]}, (486, 224), [3, 1, 2])
+
+    # MOUSE-24. Resize up to both limits, then move the populated column.
+    with acme(prefix, ["-W", "800x600", "-c3"], ["one"]) as (screen, wait, ninep):
+        positions("three", {0: [34], 480: [], 672: []}, (15, 52), [1])
+        drag(1, 485, 22, 18, 22)
+        positions("left-limit", {0: [34], 94: [], 672: []}, (100, 24), [1])
+        drag(2, 99, 22, 660, 22)
+        positions("right-limit", {0: [34], 580: [], 672: []}, (586, 24), [1])
+        drag(3, 5, 22, 725, 22)
+        positions("last", {0: [], 672: [], 725: [34]}, (731, 24), [1])
+        drag(2, 730, 22, 310, 22)
+        positions("middle", {0: [], 310: [34], 672: []}, (316, 24), [1])
+
+    # MOUSE-25. Growing the middle pane takes lines from both neighbours.
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one", "three", "four"]) as (screen, wait, ninep):
+        screen.click(1, 5, 327)
+        positions("grow", {0: [34, 307, 524]}, (6, 314), [1, 2, 3])
+        screen.click(1, 5, 312)
+        positions("grow-again", {0: [34, 247, 554]}, (6, 254), [1, 2, 3])
+        screen.click(2, 5, 252)
+        positions("pack", {0: [34, 51, 585]}, (6, 58), [1, 2, 3])
+        screen.click(3, 5, 56)
+        positions("maximize", {0: [34]}, (6, 41), [2, 1, 3])
+        screen.click(1, 33, 80)
+        positions("still-maximized", {0: [34]}, (33, 80), [2, 1, 3])
+        screen.click(1, 5, 39)
+        positions("restore", {0: [34, 568, 585]}, (6, 41), [2, 1, 3])
+
+    # MOUSE-28. Closing the most recent copy returns to the launch point.
+    body = "Zerox\nDel\none\n" + "a\n"*50
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"], body) as (screen, wait, ninep):
+        screen.click(2, 28, 55)
+        positions("copy", {0: [34, 322]}, (15, 340), [2])
+        screen.click(2, 28, 358)
+        positions("return", {0: [34]}, (28, 55), [1])
+
+    # Otherwise the next file moves up and its Del becomes the new target.
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one", "three", "four"], body) as (screen, wait, ninep):
+        screen.click(2, 28, 358)
+        wait("move-up", lambda im: tags(im) == [34, 322] and screen.pointer_state()[1] == 333)
+        assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1, 3]
+        # The x coordinate depends on the private directory's name.
+        screen.button(2, True)
+        screen.button(2, False)
+        wait("click-del", lambda im: tags(im) == [34])
+        assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1]
+
     # devdraw reads Xft.dpi only in the absence of explicit geometry.
     if shutil.which("xrdb"):
         for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),

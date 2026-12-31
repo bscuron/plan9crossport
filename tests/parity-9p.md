@@ -62,7 +62,7 @@ Button 3 on 2/ opens the message and button 2 on Reply opens a clean
 draft with an Include line. The port lacked Mail and added Get to
 9P window labels ending in a slash. tests/acme-mail.py checks the
 captured tags and bodies with a local upas/fs fixture. No delivery is
-attempted. Post, plumbing and multipart UI remain open.
+attempted. Live delivery, plumbing and multipart UI remain open.
 
 For the mailbox operations I used installed Mail with ramfs supplying two
 fabricated messages and recorded the writes to mbox/ctl. Startup wrote
@@ -92,3 +92,31 @@ or Put, the client compares the target's rawunix bytes on the connection
 used for the control write. The server also checks the on-disk inbox
 under an advisory lock before replacing it. This does not coordinate
 with external processes that ignore the lock during the final rename.
+
+For Post, I ran the installed Mail with PLAN9 set to a temporary private
+tree whose only marshal was a local recording script. Replying to message
+2 and appending `hello offline` invoked marshal with
+`-8 -R Mail/mbox/2/ -A Mail/mbox/2/raw`. Its input retained To and
+Subject, omitted the Include line and ended with two newlines. The draft
+kept its body, became clean and was renamed
+`Mail/mbox/Mail/mbox/Reply1-R`. The menu gained a tab and `[replied]`.
+
+The port requires an explicitly configured absolute PLAN9_MAIL_MARSHAL
+path. Without one, Post reports that delivery is unavailable. No system
+mailer is selected automatically. Run `python3 tests/acme-mail.py zig-out`
+to check the exact arguments, input and window changes against a local
+recorder. Repeat with a final argument of `reject` or `unconfigured` to
+check that a failed command leaves the draft dirty and the original
+message unmarked. The private upas/fs test also uses marshal -o to verify
+the In-Reply-To field and the embedded RFC 822 message in a local draft.
+
+I opened a fabricated multipart/mixed message in the installed Mail client
+on private Xvfb. The temporary RAM 9P service supplied two numbered parts,
+plain text and demo.bin. Mail printed a blank line before Hello, then a
+blank line followed by `===> 2/ (application/octet-stream) []` and a
+tab-indented `9p read mail/mbox/2/2/body > $home/demo.bin` with the
+private home expanded. No attachment was written. Run
+`zig test src/acmemail.zig -j1` for the exact rendering, nested alternative
+selection and extraction paths. The port confines suggested destinations
+to basenames under home and quotes rc arguments. It uses its own HTML text
+renderer for HTML-only messages.

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import runpy
+import shlex
 import subprocess as sp
 import sys
 import time
@@ -26,9 +27,17 @@ def exercise(root):
         try:
             start("xmessage", "-name", "alpha", "-geometry", "200x110+100+60", "one")
             assert b"101,61,301,171 " in shove()
-            manager = start(root / "bin/rio")
+            launcher = cwd / "rio"
+            launcher.symlink_to(root / "bin/rio")
+            manager = start(launcher)
             assert b"100,60,300,170 " in shove()
+            replacement = cwd / "replacement"
+            replacement.write_text('#!/bin/sh\necho yes >restarted\nexec '
+                                   + shlex.quote(str(root / "bin/rio")) + ' "$@"\n')
+            replacement.chmod(0o700)
+            replacement.replace(launcher)
             start(root / "bin/rio", "restart").wait(timeout=5)
+            assert (cwd / "restarted").is_file()
             assert b"100,60,300,170 " in shove()
             start(root / "bin/rio", "exit").wait(timeout=5)
             manager.wait(timeout=5)
