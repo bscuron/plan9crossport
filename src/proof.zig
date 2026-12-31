@@ -317,14 +317,7 @@ fn display(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, options: Opt
     if (book) |*b| preview.book = b;
     defer preview.deinit();
     if (@import("window.zig").enabled(env)) {
-        const owned = if (source == .stream) try source.stream.allocRemaining(gpa, .unlimited) else null;
-        defer if (owned) |buf| gpa.free(buf);
-        const data = owned orelse source.bytes;
-        var pages: std.ArrayList(i64) = .empty;
-        defer pages.deinit(gpa);
-        preview.index = &pages;
-        try ditroff.convert(&preview, data);
-        if (pages.items.len > 0) try browse(io, gpa, env, &preview, pages.items, data);
+        try browse(io, gpa, env, &preview, source);
     } else switch (source) {
         .stream => |reader| try sheets(&preview, reader),
         .bytes => |data| try ditroff.convert(&preview, data),
@@ -372,11 +365,18 @@ const Live = struct {
     options: Options,
     current: usize = 0,
     blank: bool = false,
+    reading: bool = false,
+    next_pending: bool = false,
     fn command(l: *Live, raw: Str) !bool {
         var input = std.mem.trim(u8, raw, " \t");
         l.blank = false;
+        l.next_pending = false;
+        if (l.labels.len == 0) return false;
         if (input.len == 0) {
-            if (l.current + 1 == l.labels.len) return true;
+            if (l.current + 1 == l.labels.len) {
+                l.next_pending = l.reading;
+                return !l.reading;
+            }
             l.current += 1;
             return false;
         }
@@ -415,7 +415,7 @@ const Live = struct {
     }
     fn paint(l: *Live, src: *Preview, data: Str) !void {
         @memset(l.screen.data, 255);
-        if (l.blank) return;
+        if (l.blank or l.labels.len == 0) return;
         var preview = Preview.init(src.a, l.options, src.out);
         defer preview.deinit();
         preview.book = src.book;
@@ -425,13 +425,54 @@ const Live = struct {
         try ditroff.convert(&preview, data);
     }
 };
-fn browse(io: Io, a: Alloc, env: *const std.process.Environ.Map, src: *Preview, labels: []const i64, data: Str) !void {
+// Separate the pending record from the data used to repaint the window.
+// Only complete lines move into history, including a final unterminated
+// line after EOF. Cancelling the worker lets quit interrupt a stalled pipe.
+const Feed = struct {
+    io: Io,
+    lines: Io.Writer.Allocating,
+    done: Io.Event = .unset,
+    task: ?Io.Future(anyerror!bool) = null,
+
+    fn read(io: Io, reader: *Io.Reader, out: *Io.Writer, done: *Io.Event) anyerror!bool {
+        defer done.set(io);
+        return batch(reader, out);
+    }
+    fn start(f: *Feed, reader: *Io.Reader) !void {
+        f.done.reset();
+        f.lines.clearRetainingCapacity();
+        f.task = try f.io.concurrent(read, .{ f.io, reader, &f.lines.writer, &f.done });
+    }
+    fn deinit(f: *Feed) void {
+        if (f.task) |*t| _ = t.cancel(f.io) catch false;
+        f.lines.deinit();
+    }
+};
+
+fn browse(io: Io, a: Alloc, env: *const std.process.Environ.Map, src: *Preview, source: Source) !void {
+    var labels: std.ArrayList(i64) = .empty;
+    defer labels.deinit(a);
+    src.index = &labels;
+    defer src.index = null;
+    var history = Io.Writer.Allocating.init(a);
+    defer history.deinit();
+    var feed = Feed{ .io = io, .lines = Io.Writer.Allocating.init(a) };
+    defer feed.deinit();
+    var data: Str = "";
+    switch (source) {
+        .bytes => |bytes| {
+            data = bytes;
+            try ditroff.convert(src, data);
+            if (labels.items.len == 0) return;
+        },
+        .stream => |reader| try feed.start(reader),
+    }
     var font = try @import("font.zig").Font.open(io, a, "*default*");
     defer font.deinit();
     var win: @import("window.zig").Window = undefined;
     try win.openResizable(io, a, env, "proof", 770, 740);
     defer win.close();
-    var live = Live{ .screen = try mem.Image.init(a, draw.Rect(0, 0, 770, 740), draw.XRGB32), .labels = labels, .options = src.options };
+    var live = Live{ .screen = try mem.Image.init(a, draw.Rect(0, 0, 770, 740), draw.XRGB32), .labels = labels.items, .options = src.options, .reading = feed.task != null };
     defer live.screen.deinit();
     var buf: [96]u8 = undefined;
     var len: usize = 0;
@@ -442,11 +483,41 @@ fn browse(io: Io, a: Alloc, env: *const std.process.Environ.Map, src: *Preview, 
     var pan = false;
     var dirty = true;
     while (true) {
+        if (feed.task != null and feed.done.isSet()) {
+            const more = try feed.task.?.await(io);
+            feed.task = null;
+            const lines = feed.lines.written();
+            if (lines.len != 0) {
+                // Appending to the current page changes its visible ink.
+                // Later pages only need indexing until the viewer advances.
+                if (live.current + 1 >= labels.items.len) dirty = true;
+                try ditroff.records(src, lines);
+                try history.writer.writeAll(lines);
+                data = history.written();
+                live.labels = labels.items;
+            }
+            live.reading = more;
+            if (live.next_pending) {
+                if (live.current + 1 < live.labels.len) {
+                    live.current += 1;
+                    live.next_pending = false;
+                    dirty = true;
+                } else if (!more) return;
+            }
+            if (more) try feed.start(source.stream) else if (live.labels.len == 0) return;
+        }
         if (dirty) {
             try live.paint(src, data);
             if (menu) |m| try m.draw(live.screen, &font, 0);
             try win.present(live.screen);
             dirty = false;
+        }
+        if (feed.task != null and !try win.waitEvent(0)) {
+            feed.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(12) } }) catch |err| switch (err) {
+                error.Timeout => {},
+                else => return err,
+            };
+            continue;
         }
         switch (try win.event()) {
             .close => return,
