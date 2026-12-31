@@ -30,6 +30,11 @@ def edit(screen, cwd):
     selection = screen.snapshot("selection")
     selected = [x for x in range(17, 190) if selection.color(x, 1) == "cccccc"]
     check(selected == list(range(44, 107)), f"Unexpected selection {selected}")
+    # Replacing selected output stays in the transcript. The caret now
+    # follows "p «xx", and the shell must never receive those x characters.
+    screen.type("xx")
+    changed = screen.snapshot("transcript")
+    check(changed.color(62, 1) == "000000", "Caret left the edited transcript")
     screen.click(1, 18, 22)
     screen.type("ab")
     control(screen, "a")
