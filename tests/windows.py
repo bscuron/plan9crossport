@@ -217,6 +217,9 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["devdraw"], request, output=expected)
     run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
     run(nine, ["rc", "-c", "cat | cat | cat"], raw, output=raw)
+    run(nine, ["rc", "-c", "x=(a b); fn job { echo $x $1 }; job 'c d' & wait $apid"], output=b"a b c d\n")
+    run(nine, ["rc", "-c", "echo 'a&b' | cat >job & wait; cat job"], output=b"a&b\n")
+    run(nine, ["rc", "-c", "exit 7 & wait $apid"], status=7)
     # A custom path must override even a command installed beside rc.
     tools = cwd / "rc tools"
     tools.mkdir()
