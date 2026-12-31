@@ -778,8 +778,14 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var previous_click: ?usize = null;
     var click_time: u32 = 0;
     var dirty = true;
+    var hold_frame = false;
+    defer if (@hasDecl(Window, "setHold") and hold_frame) win.setHold(false) catch {};
     while (true) {
         if (dirty) {
+            if (@hasDecl(Window, "setHold") and hold_frame != text.hold) {
+                try win.setHold(text.hold);
+                hold_frame = text.hold;
+            }
             try grid.render(&text, &font, screen);
             if (menu) |popup| try popup.draw(&font, screen, editor.cook, editor.scroll);
             try win.present(screen);
