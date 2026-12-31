@@ -196,7 +196,7 @@ are separate processes and require an installation of their own.
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
 | Image viewing | Enable the graphical backend for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
-| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post, text2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images. In a graphical window use button 2 for image operations, button 3 for pages or a number and Enter to jump. After selecting zoom in, drag with button 2. Zerox opens a copy in another window |
+| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post, text2post, basic DVI v2 with substitute fonts and optional TFM widths from TEXFONTS and simple unencrypted PDF inputs as an ordered stream of Plan 9 images. In a graphical window use button 2 for image operations, button 3 for pages or a number and Enter to jump. After selecting zoom in, drag with button 2. Zerox opens a copy in another window |
 | `proof [-d] [-F fontdir] [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with vector graphics and Plan 9 bitmap fonts. Use -F for a directory containing a MAP file. In a window, type a page number, m.7, x1, y1 or /2 and press Enter. Button 1 pans and button 3 opens the menu |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
 | `hardcopy`, `printfont` and `psencoding` | Generate PostScript hardcopy programs or font specimens and select the default encoding |
@@ -281,7 +281,9 @@ are separate processes and require an installation of their own.
 | `venti/fmtindex [-a] config` | Write index and arena range tables or extend an existing map |
 | `venti/fmtbloom [-n blocks] [-N hashes] [-s size] file` | Initialize a Bloom filter with a block count or hash count |
 | `venti/mirrorarenas [-Fv] source destination [ranges]` | Mirror selected arenas between matching regular-file partitions |
-| `venti/checkarenas [-av] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
+| `venti/conf [-w] image [config]` | Read or replace the configuration stored in a partition |
+| `venti/fixarenas [-fv] [-a arenasize] [-b blocksize] file [ranges]` | Inspect or rebuild partition maps, clump directories and counters |
+| `venti/checkarenas [-afv] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
 | `venti/findscore [-v] file score` | Locate a block score in arena directories |
 | `venti/clumpstats config` | Count clumps by length and Venti type |
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
@@ -295,7 +297,7 @@ are separate processes and require an installation of their own.
 | `fossil/last image` | Print the last archived VAC score |
 | `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
 | `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
-| `vbackup [-DiVnv] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
+| `vbackup [-DfiVnv] [-w workers] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
 | `vcat [-z] score` | Restore an image to stdout, leaving free blocks sparse in regular files unless given `-z` |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vmqsv] [-a archive] [-b size] [-d archive] [-e pattern] [-x rules] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
@@ -307,6 +309,7 @@ are separate processes and require an installation of their own.
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
 | `9pserve [-nuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
+| `netfileget [-d] system path`, `netfileput system path`, `netfilestat system path` | Read, list, replace or classify paths on a named 9P service |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
@@ -440,6 +443,11 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
 `venti/venti` runs in the foreground, reading `venti.conf` by default.
+Use `venti/conf -w image [config]` to replace the 8 KiB configuration
+sector at offset 248 KiB in an offline regular file. It reads stdin
+when the config path is omitted. `venti/conf image` prints the stored
+text. The server, index commands and `clumpstats` also accept such an
+image in place of the configuration path.
 Specify each regular partition file with an `arenas path` line and choose
 a listener with `addr address` or `-a`. Without either it listens on all
 IPv4 interfaces on port 17034. Use a private Unix socket or loopback
@@ -483,8 +491,18 @@ the first 256 KiB. The default is version 5 with 8192-byte blocks. Version
 pre-sized regular file. Raw devices and symlink targets are rejected.
 
 `plan9.ventiArena` reads version 3 partition maps and version 4 and 5
-arena headers and trailers. `venti/checkarenas` always scans complete
-logs and never repairs a partition. Run it on an idle partition.
+arena headers and trailers. `venti/fixarenas` scans a standalone arena
+or a contiguous partition with intact headers and trailers. It reports
+differences by default. Use `-f` to write the reconstructed partition map,
+reverse directories and counters to an offline regular file. Ranges select
+arena numbers, with `none` limiting repair to the map. The size options
+check the recorded geometry. `checkarenas -f` repairs directories and
+counters by arena name. Both commands validate the selected logs before
+writing and refuse clump corruption, truncation or changes to sealed arenas.
+Back up the file first. Use offline `syncindex` after recovering clumps.
+
+`venti/checkarenas` scans complete logs and defaults to read-only mode.
+Run it on an idle partition.
 `venti/mirrorarenas` overwrites the selected arenas in the destination.
 Both partitions must have matching arena names, sizes and versions.
 Use `0,2-4` for an inclusive list of indices or omit the range to select
@@ -520,7 +538,10 @@ Backups scan allocated blocks from regular disk images and use
 `plan9.venti.FileBuilder` to reuse unchanged scores from the previous
 snapshot. Pass `-M` to set the mount path, which otherwise defaults to
 the image name. As in plan9port, `-n` skips data changes but publishes
-the root record. Writes are synchronous and single-threaded.
+the root record. Use `-w workers` to write data blocks in parallel on
+separate Venti sessions. All data writes complete before publication.
+Use `-f` to probe each changed block and skip uploads when it already
+exists on the server.
 
 `plan9.vac.Builder` builds directories with indexed metadata and publishes
 a VAC root. `vac` streams file contents and keeps directory metadata in
@@ -671,7 +692,7 @@ the 9P2000 codec,
 a synchronous client and the stream-based RAM filesystem server.
 Use `plan9.ar.Header` for fixed-width archive members and `plan9.keyboard`
 for special key runes. `plan9.cursor.scalecursor` doubles the masks and
-offset of a 16-pixel cursor. On Windows, `Display.setCursor` installsnthe supplied 32-pixel shape or doubles the 16-pixel one. Pass two nullsnto restore the standard arrow. `plan9.mach.source` finds a named function
+offset of a 16-pixel cursor. `Display.setCursor` installsnthe supplied 32-pixel shape or doubles the 16-pixel one. Pass two nullsnto restore the standard arrow. `plan9.mach.source` finds a named function
 in an ELF image with embedded DWARF.
 Keep registered AVL walks at a stable address until `end()`. Release an
 owned filename completion with `deinit()`.
@@ -718,6 +739,11 @@ captures in UTF-8 replacements.
 ## Verification
 
 Build the x86-64 Windows executables and the desktop test together.
+The Native Zig builds workflow tests Linux, macOS and Windows on pushes
+and pull requests to master. Its manual run form adds an optional Windows
+desktop check for GDI, rio and 9term. The default job checks commands,
+offscreen drawing and the unit suite.
+
 On Unix with Wine, Python 3, Xvfb, xauth, OpenSSL and xdpyinfo, run
 
 ```sh

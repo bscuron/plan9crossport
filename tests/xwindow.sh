@@ -12,6 +12,7 @@ server=$!
 cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/Xfixes.h>
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(argv[1],"faces"); int step=0;
@@ -25,6 +26,15 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
             Window w=wins[0];
             char *s=0;
             XFetchName(d,w,&s);
+            if(argc>1 && !strcmp(argv[1],"cursor") && s && !strcmp(s,"Zig test")){
+                XWarpPointer(d,None,w,0,0,0,0,18,19);
+                XSync(d,False);
+                XFixesCursorImage *c=XFixesGetCursorImage(d);
+                if(!c || c->width!=32 || c->height!=32 || c->xhot!=6 || c->yhot!=4) return 4;
+                if((unsigned)c->pixels[0]!=0xff000000 || (unsigned)c->pixels[2]!=0xffffffff || c->pixels[4]) return 5;
+                XFree(c);
+                return 0;
+            }
             if(faces && s && !strncmp(s,"faces",5)){
                 XEvent e={0};
                 e.xkey.window=w;
@@ -91,7 +101,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
     return 2;
 }
 C
-cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
+cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -lXfixes -o "$tmp/probe"
 kill -0 "$server"
 PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
 import subprocess,struct,sys,signal,os,tempfile,time
@@ -108,8 +118,13 @@ def reply():
 try:
     send(1,14,size(b"80x64")+size(b"Zig test"))
     assert reply()==bytes([1,15])
+    shape=struct.pack(">ii",-3,-2)+bytes([0x40])+bytes(31)+bytes([0x80])+bytes(32)
+    send(5,6,shape)
+    assert reply()==bytes([5,7])
+    subprocess.run([sys.argv[2],"cursor"],check=True)
+    send(6,28,bytes(336)+b"\1")
+    assert reply()==bytes([6,29])
     send(2,32)
-    send(3,2)
     def window(i,rect,color):
         return b'b'+struct.pack("<IIBIB9I",i,1,0,0x68081828,0,*rect,*rect,color)
     pixels=b'A'+struct.pack("<IIIB",1,0,0,0)
@@ -120,7 +135,13 @@ try:
     assert reply()==bytes([4,23])+struct.pack(">I",len(pixels))
     subprocess.run([sys.argv[2]],check=True)
     assert reply()==bytes([2,33,0,0,0,97])
-    assert reply()[:14]==bytes([3,3])+struct.pack(">3I",4,7,1)
+    send(3,2)
+    # Moving the pointer for XFixes produces a motion event before the click.
+    mouse=reply()
+    if mouse[:14]==bytes([3,3])+struct.pack(">3I",18,19,0):
+        send(3,2)
+        mouse=reply()
+    assert mouse[:14]==bytes([3,3])+struct.pack(">3I",4,7,1)
     p.stdin.close()
     assert p.wait()==0
 finally:

@@ -83,6 +83,7 @@ const State = struct {
     mode: f64 = 0,
     fill: u32 = 0,
     stroke: u32 = 0,
+    clip: @import("../scanclip.zig").Mask = null,
 };
 const Page = struct {
     doc: *const pdf.Document,
@@ -92,6 +93,7 @@ const Page = struct {
     state: State,
     depth: u8 = 0,
     remaining: *usize,
+    clip_budget: *usize,
     path: @import("paths.zig").Path = .{},
     stack: std.ArrayList(State) = .empty,
     fonts: std.StringHashMapUnmanaged(*Font) = .empty,
@@ -118,6 +120,8 @@ const Page = struct {
         const size = @abs(s.size) * @sqrt(m.c * m.c + m.d * m.d);
         if (s.mode != 3 and s.mode != 7 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
             const code = if (c == 173) "-" else if (c >= 128) "?" else &[_]u8{c};
+            p.raster.clip = s.clip;
+            p.raster.ink = if (s.mode == 1 or s.mode == 5) s.stroke else s.fill;
             try p.raster.glyph(code, s.font.face, @intFromFloat(@round(size)), @intFromFloat(@round(pt.x * 10)), @intFromFloat(@round(pt.y * 10)));
         }
         const step = s.size * s.font.widths[c] + s.spacing + (if (c == ' ') s.word_spacing else 0);
@@ -170,11 +174,19 @@ const Page = struct {
             if (eq(kind, "/Image")) return @import("image.zig").paint(p, obj);
             if (!eq(kind, "/Form")) return error.UnsupportedXObject;
             const resources = p.doc.resolve(get(obj.value, "/Resources"));
-            var child = Page{ .doc = p.doc, .a = p.a, .raster = p.raster, .resources = if (resources.len != 0) resources else p.resources, .state = s.*, .depth = p.depth + 1, .remaining = p.remaining };
+            var child = Page{ .doc = p.doc, .a = p.a, .raster = p.raster, .resources = if (resources.len != 0) resources else p.resources, .state = s.*, .depth = p.depth + 1, .remaining = p.remaining, .clip_budget = p.clip_budget };
             const matrix = get(obj.value, "/Matrix");
             if (matrix.len != 0) {
                 const v = try numbers(6, matrix);
                 child.state.ctm = s.ctm.concat(.{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] });
+            }
+            const box = p.doc.resolve(get(obj.value, "/BBox"));
+            if (box.len != 0) {
+                const v = try numbers(4, box);
+                const m = child.state.ctm;
+                try child.path.pts.appendSlice(child.a, &.{ m.point(v[0], v[1]), m.point(v[2], v[1]), m.point(v[2], v[3]), m.point(v[0], v[3]) });
+                try child.path.op(&child, "W", &.{});
+                try child.path.op(&child, "n", &.{});
             }
             return child.stream(name);
         } else if (eq(key, "BT")) {
@@ -233,8 +245,7 @@ const Page = struct {
                 args[n] = token;
                 n += 1;
             } else {
-                if (eq(token, "BI")) return error.UnsupportedInlineImage;
-                try p.op(token, args[0..n]);
+                if (eq(token, "BI")) try @import("image.zig").inlineImage(p, &l) else try p.op(token, args[0..n]);
                 n = 0;
             }
         }
@@ -254,7 +265,8 @@ fn drawPage(gpa: Alloc, doc: *const pdf.Document, page: pdf.Page, dpi: i32, exac
     defer raster.deinit();
     const font = Font{};
     var remaining: usize = 16384;
-    var p = Page{ .remaining = &remaining, .doc = doc, .a = a, .resources = page.resources, .raster = &raster, .state = .{ .ctm = .{ .d = -1, .e = -box[0], .f = box[3] }, .font = &font } };
+    var clip_budget: usize = 4 * 1024 * 1024;
+    var p = Page{ .remaining = &remaining, .clip_budget = &clip_budget, .doc = doc, .a = a, .resources = page.resources, .raster = &raster, .state = .{ .ctm = .{ .d = -1, .e = -box[0], .f = box[3] }, .font = &font } };
     const contents = get(page.dict, "/Contents");
     const resolved = doc.resolve(contents);
     if (pdf.starts(resolved, "[")) {
@@ -328,4 +340,63 @@ test "form resources and image samples use the current matrix" {
     try t.expectEqual(@as(u32, 0), im.pixel(draw.Pt(7, 12)));
     try t.expectEqual(@as(u32, 0), im.pixel(draw.Pt(12, 7)));
     try t.expectEqual(@as(u32, 255), im.pixel(draw.Pt(12, 12)));
+}
+
+test "even-odd clip intersects nonzero paths and q Q restores the previous region" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 40 40]>>endobj\n3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "q 0 0 30 40 re W n 5 5 30 30 re 10 10 10 10 re W* n 0 0 40 40 re f 0 0 m 40 40 l S Q .5 g 35 0 5 40 re 36 5 3 10 re f\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    try t.expectEqual(0, im.pixel(draw.Pt(7, 10)));
+    try t.expectEqual(255, im.pixel(draw.Pt(15, 25)));
+    try t.expectEqual(255, im.pixel(draw.Pt(32, 8)));
+    try t.expectEqual(128, im.pixel(draw.Pt(37, 30)));
+}
+
+test "font ink and form image bounds observe the active clip" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 60 40]>>endobj\n3 0 obj<</Type/Page/Resources<</XObject<</Form 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "/Form Do q 30 0 20 40 re W n 0.5 g BT /F 18 Tf 12 10 Td (AAAA) Tj ET Q\nendstream\nendobj\n" ++
+        "5 0 obj<</Subtype/Form/BBox[0 0 0.5 1]/Matrix[20 0 0 40 0 0]/Resources<</XObject<</Im 6 0 R>>>>>>stream\n/Im Do\nendstream\nendobj\n" ++
+        "6 0 obj<</Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Length 1>>stream\n\x00\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var reader = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    var ink: usize = 0;
+    for (im.data, 0..) |v, i| switch (i % 60) {
+        0...9 => try t.expectEqual(0, v),
+        30...49 => {
+            try t.expect(v >= 128);
+            if (v != 255) ink += 1;
+        },
+        else => try t.expectEqual(255, v),
+    };
+    try t.expect(ink > 0);
+}
+
+test "inline PNG-style Flate, hex RGB, raw EI bytes and following operators" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 40 10]>>endobj\n3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "q 10 0 0 10 0 0 cm BI /W 4 /H 1 /BPC 8 /CS /G ID  EI  EI Q\n" ++
+        "q 10 0 0 10 10 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID ff0000> EI Q\n" ++
+        "q 10 0 0 10 20 0 cm BI /W 1 /H 1 /BPC 8 /CS /G /F /Fl ID \x78\x9c\x63\x00\x00\x00\x01\x00\x01 EI Q\n" ++
+        "0.5 g 30 0 10 10 re f\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var reader = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    try t.expectEqual(69, im.pixel(draw.Pt(3, 5)));
+    try t.expectEqual(76, im.pixel(draw.Pt(13, 5)));
+    try t.expectEqual(0, im.pixel(draw.Pt(23, 5)));
+    try t.expectEqual(128, im.pixel(draw.Pt(33, 5)));
 }

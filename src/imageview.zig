@@ -9,7 +9,6 @@ const Io = std.Io;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
 const Env = std.process.Environ.Map;
-const Args = []const [:0]const u8;
 pub fn enabled(env: *const Env) bool {
     return @import("window.zig").enabled(env);
 }
@@ -182,16 +181,6 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Siz
         view.fit(canvas, im);
         dirty = true;
     }
-}
-pub fn rendered(io: Io, a: Alloc, env: *const Env, args: Args, out: *Io.Writer, title: Str, comptime render: anytype) !u8 {
-    if (!enabled(env)) return render(io, a, args, out);
-    var data = Io.Writer.Allocating.init(a);
-    defer data.deinit();
-    const status = try render(io, a, args, &data.writer);
-    if (status == 0) {
-        if (std.mem.eql(u8, title, "page") or std.mem.eql(u8, title, "psv")) try @import("pageview.zig").run(io, a, env, title, data.written(), args) else _ = try display(io, a, env, title, data.written(), null);
-    }
-    return status;
 }
 test "fit, center and pan account for image origin" {
     const t = std.testing;

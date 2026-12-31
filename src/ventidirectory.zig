@@ -56,7 +56,7 @@ const Report = struct {
         for (p.arenas) |*ar| try r.arena(ar);
     }
     fn stats(r: *Report, path: Str, out: *Io.Writer) !void {
-        const data = try Io.Dir.cwd().readFileAlloc(r.io, path, r.a, .limited(1024 * 1024));
+        const data = try @import("partconf.zig").ventiConfig(r.io, r.a, path);
         defer r.a.free(data);
         r.counts = try r.a.alloc(Counts, 65536);
         defer r.a.free(r.counts);
@@ -84,12 +84,16 @@ const Report = struct {
 
 pub fn run(io: Io, a: Alloc, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
+    var fix = false;
     var report = Report{ .a = a, .io = io };
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
         if (std.mem.eql(u8, arg, "--")) break;
         for (arg[1..]) |f| switch (f) {
+            'f' => if (cmd == .@"venti/checkarenas") {
+                fix = true;
+            } else return error.Usage,
             'v' => report.verbose = true,
             'a' => if (cmd != .@"venti/checkarenas") return error.Usage, // Always scan the full log.
             else => return error.Usage,
@@ -99,7 +103,7 @@ pub fn run(io: Io, a: Alloc, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
     switch (cmd) {
         .@"venti/checkarenas" => {
             report.filter = args[1..];
-            try report.partition(args[0]);
+            if (fix) try @import("ventirepair.zig").check(io, a, args[0], report.filter, report.verbose) else try report.partition(args[0]);
         },
         .@"venti/findscore" => {
             if (args.len != 2) return error.Usage;

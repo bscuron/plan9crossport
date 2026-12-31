@@ -29,6 +29,8 @@ fn substitute(s: Str) u8 {
 pub const Raster = struct {
     image: mem.Image,
     dpi: i32,
+    clip: @import("scanclip.zig").Mask = null,
+    ink: u32 = 0,
     fonts: [4]?Subfont = @splat(null),
     pub fn init(a: Alloc, width: i32, height: i32, dpi: i32) !Raster {
         if (dpi < 1 or dpi > 9600) return error.InvalidResolution;
@@ -77,7 +79,7 @@ pub const Raster = struct {
                     }
                 }
                 const pt = draw.Pt(i, j);
-                if (density != 0) r.image.put(pt, r.image.pixel(pt) * (27 - density) / 27);
+                if (density != 0 and @import("scanclip.zig").visible(r.clip, i, j)) r.image.put(pt, (r.image.pixel(pt) * (27 - density) + r.ink * density) / 27);
             }
         }
     }

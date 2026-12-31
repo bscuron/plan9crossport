@@ -53,6 +53,8 @@ const Options = struct {
     debug: bool = false,
     verbose: bool = false,
     nop: bool = false,
+    fast: bool = false,
+    workers: u16 = 0,
     mount: ?Str = null,
     place: ?Str = null,
     interval: u32 = 0,
@@ -67,11 +69,13 @@ fn options(args: *Args) !Options {
         for (arg[1..], 2..) |flag, end| switch (flag) {
             'V' => o.debug = true,
             'v', 'D' => o.verbose = true,
+            'f' => o.fast = true,
             'n' => o.nop = true,
             'i' => {}, // Always look up previous scores on demand.
-            'm', 'M', 's' => {
+            'm', 'M', 's', 'w' => {
                 const val = try @import("services.zig").value(arg[end..], args);
                 switch (flag) {
+                    'w' => o.workers = std.fmt.parseInt(u16, val, 10) catch return error.Usage,
                     'm' => o.mount = val,
                     'M' => o.place = std.mem.trimEnd(u8, val, "/"),
                     else => o.interval = std.fmt.parseInt(u32, val, 10) catch return error.Usage,
@@ -105,6 +109,47 @@ fn previous(a: Alloc, c: *vt.Client, fs: *const disk.FileSystem, text: Str, prev
     return vt.File.open(a, c, e, fs.blockSize());
 }
 
+fn send(c: *vt.Client, data: Str, score: vt.Score, fast: bool) anyerror!void {
+    if (fast) {
+        // The upstream server answers zero-length reads of existing
+        // nonempty blocks with "read too small".
+        if (c.read(score, vt.data_type, &.{})) |_| return else |err| {
+            if (err != error.Remote) return err;
+            if (std.mem.indexOf(u8, c.reason[0..c.reason_len], "read too small") != null) return;
+        }
+    }
+    _ = try c.write(vt.data_type, data);
+}
+
+// Each in-flight block owns its payload and RPC stream. Build pointer
+// blocks in scan order on the main session, then drain all pending data
+// writes before publishing the new root.
+const Worker = struct {
+    session: vt.Session = undefined,
+    buf: []u8,
+    task: ?Io.Future(anyerror!void) = null,
+
+    fn wait(w: *Worker, io: Io) !void {
+        if (w.task) |*task| {
+            defer w.task = null;
+            try task.await(io);
+        }
+    }
+
+    fn submit(w: *Worker, io: Io, payload: Str, score: vt.Score, fast: bool) !void {
+        try w.wait(io);
+        const bytes = w.buf[0..payload.len];
+        @memcpy(bytes, payload);
+        w.task = try io.concurrent(send, .{ &w.session.client, bytes, score, fast });
+    }
+
+    fn deinit(w: *Worker, io: Io, a: Alloc) void {
+        if (w.task) |*task| task.cancel(io) catch {};
+        w.session.close(io);
+        a.free(w.buf);
+    }
+};
+
 pub fn backup(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     const o = try options(&args);
@@ -129,6 +174,11 @@ pub fn backup(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u
     defer tree.deinit(a);
     const buf = try a.alloc(u8, bs);
     defer a.free(buf);
+    const workers = try a.alloc(Worker, if (o.nop) 0 else @min(o.workers, count));
+    defer a.free(workers);
+    var active: usize = 0;
+    defer for (workers[0..active]) |*w| w.deinit(io, a);
+    var cursor: usize = 0;
     var i: u64 = 0;
     var changed: u64 = 0;
     var next = Io.Timestamp.now(io, .real).toSeconds() + o.interval;
@@ -140,7 +190,25 @@ pub fn backup(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u
             if (!std.mem.eql(u8, &score, &link)) {
                 changed += 1;
                 if (o.verbose) try out.print("# block {d}: old {x} new {x}\n", .{ i, &link, &score });
-                if (!o.nop) link = try c.write(vt.data_type, payload);
+                if (!o.nop) {
+                    link = score;
+                    if (payload.len != 0) {
+                        if (workers.len == 0) {
+                            try send(c, payload, score, o.fast);
+                        } else {
+                            const w = &workers[cursor];
+                            if (cursor == active) {
+                                w.* = .{ .buf = try a.alloc(u8, bs) };
+                                errdefer a.free(w.buf);
+                                try w.session.connect(io, env.get("venti").?);
+                                w.session.client.debug = o.debug;
+                                active += 1;
+                            }
+                            try w.submit(io, payload, score, o.fast);
+                            cursor = (cursor + 1) % workers.len;
+                        }
+                    }
+                }
             }
         }
         try tree.append(link, bs);
@@ -151,6 +219,7 @@ pub fn backup(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u
         }
     }
     if (o.interval != 0) try out.print("# {d} of {d} {d}-byte blocks changed\n", .{ changed, count, bs });
+    for (workers[0..active]) |*w| try w.wait(io);
     const entry = try tree.finish();
     const root = vt.Root{ .name = args[0], .kind = kind, .blocksize = bs, .prev = prev, .link = try c.write(vt.dir_type, &try entry.pack()) };
     const result = try c.write(vt.root_type, &try root.pack());

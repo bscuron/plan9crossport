@@ -91,13 +91,15 @@ put 8192 '\003\000\000\000\004\000\000\000\005'
 put 24576 '\377'
 put 24591 '\010'
 put 1007616 '\001'
-"$nine" vbackup -m box -M /home disk >record
+"$nine" vbackup -w 3 -m box -M /home disk >record
 score=$(awk 'NR==1 {print $3}' record)
 test "$score" = ext2:9f0b53f3bae8e0829c9515bf7038b5dfa82333ee
+"$nine" vbackup -fw2 -m box -M /home disk >record
+test "$(awk 'NR==1 {print $3}' record)" = "$score"
 "$nine" vcat "$score" >out
 cmp disk out
 put 1007616 '\002'
-"$nine" vbackup -i -m box -M /home disk "$score" >record
+"$nine" vbackup -if -w 2 -m box -M /home disk "$score" >record
 score=$(awk 'NR==1 {print $3}' record)
 test "$score" = ext2:0debd39f270de667311fa973460fa6e4980c9baf
 "$nine" vcat -z "$score" >out
@@ -137,28 +139,59 @@ dd if=/dev/zero of=mirror bs=1048576 count=3 2>/dev/null
 "$nine" venti/fmtarenas -a 1M dst mirror
 "$nine" venti/mirrorarenas dst mirror 0-
 cmp dst mirror
+# Layout is the default 8192-byte block, 512 KiB map and 1 MiB arenas.
+# Losing the reverse directory and trailer counts leaves the log intact.
+first=$((270336+524288))
+end=$((first+1048576))
+dd if=/dev/zero of=mirror bs=1 seek=$((end-16384)) count=25 conv=notrunc 2>/dev/null
+dd if=/dev/zero of=mirror bs=1 seek=$((end-8192+72)) count=8 conv=notrunc 2>/dev/null
+dd if=/dev/zero of=mirror bs=1 seek=$((end-8192+92)) count=16 conv=notrunc 2>/dev/null
+if "$nine" venti/checkarenas -a mirror 2>/dev/null; then exit 1; fi
+"$nine" venti/checkarenas -af mirror dst0
+cmp dst mirror
+printf '\000' | dd of=mirror bs=1 seek=270336 conv=notrunc 2>/dev/null
+cp mirror original
+"$nine" venti/fixarenas -v mirror 0-
+cmp original mirror
+"$nine" venti/fixarenas -f -a 1M -b 8K mirror none
+cmp dst mirror
+# Truncated logs and invalid clump scores are never discarded by -f.
+dd if=/dev/zero of=mirror bs=1 seek=$((first+8192+9)) count=20 conv=notrunc 2>/dev/null
+cp mirror original
+if "$nine" venti/fixarenas -f mirror 2>/dev/null; then exit 1; fi
+cmp original mirror
+cp dst mirror
 dd if=/dev/zero of=index bs=1048576 count=2 2>/dev/null
 dd if=/dev/zero of=bloom bs=1048576 count=1 2>/dev/null
 "$nine" venti/fmtbloom -N 8 bloom
 "$nine" venti/fmtisect -b 8192 sec index
 printf 'index ix\narenas mirror\nisect index\nbloom bloom\n' >index.conf
-"$nine" venti/fmtindex index.conf
+if "$nine" venti/conf index >out 2>/dev/null; then exit 1; fi
+"$nine" venti/conf -w index index.conf
+"$bin/venti/conf" index >out
+cmp index.conf out
+if dd if=/dev/zero bs=8192 count=1 2>/dev/null | "$nine" venti/conf -w index 2>/dev/null; then exit 1; fi
+"$nine" venti/conf index >out
+cmp index.conf out
+"$nine" venti/fmtindex index
 cp index original
 "$nine" venti/fmtindex -a index.conf
 cmp original index
 "$nine" venti/buildindex index.conf
 "$nine" venti/checkindex index.conf
 cp index original
-"$nine" venti/syncindex index.conf
+"$nine" venti/syncindex index
 cmp original index
-"$nine" venti/venti -s -c index.conf -a "unix!$tmp/index.sock" &
+"$nine" venti/venti -s -c index -a "unix!$tmp/index.sock" &
 fs_pid=$!
 wait_socket index.sock
 printf 'indexed-block' | "$nine" venti/write -h "unix!$tmp/index.sock" >out
 kill "$fs_pid"
 wait "$fs_pid" 2>/dev/null || :
 fs_pid=
-"$nine" venti/checkindex index.conf
+"$nine" venti/checkindex index
+"$nine" venti/clumpstats index >out
+grep -q '^clumps = [1-9]' out
 "$nine" venti/rdarena -q mirror dst0 >arena
 "$nine" venti/wrarena -v arena >out
 grep -qx "$(cut -d: -f2 archive.vac)" out

@@ -104,7 +104,7 @@ pub fn writeArena(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: A
     return 0;
 }
 
-fn select(ranges: ?Str, mask: []bool) !void {
+pub fn select(ranges: ?Str, mask: []bool) !void {
     @memset(mask, ranges == null);
     const text = ranges orelse return;
     if (eq(text, "none")) return;
@@ -119,7 +119,7 @@ fn select(ranges: ?Str, mask: []bool) !void {
     }
 }
 
-fn verify(io: Io, a: Alloc, ar: *const va.Arena) !void {
+pub fn verify(io: Io, a: Alloc, ar: *const va.Arena) !void {
     if (ar.tail.current.sealed) {
         var rb: [8192]u8 = undefined;
         var reader = ar.disk.source.file.reader(io, &rb);

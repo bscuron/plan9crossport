@@ -41,7 +41,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 
 | Reference path or group | Files | Status |
 | --- | ---: | --- |
-| `.github` | 2 | Pending |
+| `.github` | 2 | Partial (native Zig CI for Linux, macOS and Windows with optional Windows desktop checks, weekly action updates. Hosted results pending) |
 | `acid` | 24 | Pending |
 | `bin/9` | 1 | Partial |
 | `bin/9.rc` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
@@ -154,7 +154,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
-| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching, strings, ellipses, arcs, lines and polygons. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Local X11, native macOS and Windows text clipboards. Window stacking and origin changes. Win32 cursor selection and reset tested under Wine. Public screens, refresh callbacks, resizing and native macOS and Windows testing pending) |
+| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching, strings, ellipses, arcs, lines and polygons. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Local X11, native macOS and Windows text clipboards. Window stacking and origin changes. Win32 cursor selection and reset tested under Wine. X11 cursor pixels and hotspot tested with XFixes. AppKit cursor cross-built. Public screens, refresh callbacks, resizing and native macOS and Windows testing pending) |
 | `src/cmd/dial.c` | 1 | Partial (TCP and Unix full-duplex transfer, -e and common service names. UDP and address diagnostics pending) |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
@@ -205,11 +205,11 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/mtime.c` | 1 | Partial |
 | `src/cmd/namespace.c` | 1 | Partial (explicit namespace required on Windows) |
 | `src/cmd/ndb` | 22 | Partial (ndbquery, ndbipquery, ndbmkdb, ndbmkhash. Host generation and DNS commands pending) |
-| `src/cmd/netfiles` | 10 | Pending |
+| `src/cmd/netfiles` | 10 | Partial (netfileget, netfileput and netfilestat for named 9P services. Acme agent and SFTP fallback pending) |
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
-| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO and troff streams, reversal, resolution, native tr2post text and drawings, text2post text runs, tabs and offsets, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode and DCTDecode in grayscale, X11, AppKit and Win32 pan, rectangle zoom, zerox, live resizing, page and image menus, rotation, export and navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and plumbing pending) |
+| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO, DVI v2 with substitute glyphs, TFM widths via TEXFONTS and troff streams, reversal, resolution, native tr2post text and drawings, text2post text runs, tabs and offsets, unencrypted PDF text, paths, winding and even-odd clips, rotation, forms, inline images and sample images including FlateDecode, ASCII85, ASCIIHex, RunLength, PNG predictors, 8-bit TIFF predictors and DCTDecode in grayscale, X11, AppKit and Win32 pan, rectangle zoom, zerox, live resizing, page and image menus, rotation, export and navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF text clips, advanced fonts and other filters, TeX glyphs and specials, other formats and plumbing pending) |
 | `src/cmd/paint` | 3 | Partial (X11, AppKit and Win32 brush strokes, flood fill, expanding canvas, palette, zoom, pan, live resizing, undo, file I/O and rc pipeline commands. Command entry uses the window title. Other displays pending) |
 | `src/cmd/pbd.c` | 1 | Partial. Current directory basename. |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
@@ -263,8 +263,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, dated snapshots, merges, ordered path filters and incremental writes, unvac including incremental restore, vacfs over stdio or namespace, native mounts pending) |
-| `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and sparse restoration. disknfs and vnfs over loopback UDP with static snapshot namespaces. Parallel writes, mount discovery, live updates and vmount0 pending) |
-| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, devnull, ro, fmtarenas, fmtisect, fmtindex and fmtbloom, offline buildindex, checkindex and syncindex for regular files, printarena, Whack encoding and decoding, read-only checkarenas, findscore, clumpstats, printarenapart, rdarena, wrarena, mirrorarenas on regular files, verifyarena, venti with in-memory lookup, arena appends, sealing and optional persistent index and Bloom updates) |
+| `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and parallel writes, block deduplication probes and sparse restoration. disknfs and vnfs over loopback UDP with static snapshot namespaces. Mount discovery, live updates and vmount0 pending) |
+| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, devnull, ro, conf and embedded configuration, fmtarenas, fmtisect, fmtindex and fmtbloom, offline buildindex, checkindex and syncindex for regular files, printarena, Whack encoding and decoding, checkarenas and conservative fixarenas on intact clump logs, findscore, clumpstats, printarenapart, rdarena, wrarena, mirrorarenas on regular files, verifyarena, venti with in-memory lookup, arena appends, sealing and optional persistent index and Bloom updates) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
