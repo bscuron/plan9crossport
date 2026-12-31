@@ -3005,6 +3005,13 @@ const View = struct {
         y: i32,
         due: i64,
     };
+    fn pinScroll(v: *View, w: *Window, m: XWindow.Mouse) void {
+        const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
+        if (draw.Dy(rect) <= 2) return;
+        const center = rect.min.x - gutter + 6;
+        const y = std.math.clamp(m.y, rect.min.y + 1, rect.max.y - 1);
+        if (m.x != center or m.y != y) v.warp = draw.Pt(center, y);
+    }
     fn scrollWait(v: *View, now: i64) i32 {
         const hold = v.scroll_hold orelse return 40;
         if (hold.button == 2) return 40;
@@ -3359,9 +3366,12 @@ const View = struct {
             if (m.buttons & hold.button == 0) {
                 v.scroll_hold = null;
                 v.chord = m.buttons != 0;
-            } else if (m.y != hold.y) {
-                hold.y = m.y;
-                if (hold.button == 2) _ = try v.scrollStep();
+            } else {
+                if (v.host.get(hold.id)) |w| v.pinScroll(w, m);
+                if (m.y != hold.y) {
+                    hold.y = m.y;
+                    if (hold.button == 2) _ = try v.scrollStep();
+                }
             }
             return;
         }
@@ -3426,6 +3436,7 @@ const View = struct {
             return;
         }
         if (m.x < v.pane(i).min.x + 12 and (pressed == 1 or pressed == 2 or pressed == 4)) {
+            v.pinScroll(w, m);
             v.scroll_hold = .{ .id = w.id, .button = pressed, .y = m.y, .due = Io.Timestamp.now(v.host.io, .awake).toMilliseconds() + 280 };
             _ = try v.scrollStep();
             return;
@@ -5409,7 +5420,6 @@ test "scrollbar repeats after debounce without mouse motion and stops on button 
     try t.expectEqual(zero, w.dot);
 }
 
-
 test "Acme cancels tag drags on extra buttons without changing focus or opening empty panes" {
     const t = std.testing;
     const a = t.allocator;
@@ -5437,7 +5447,6 @@ test "Acme cancels tag drags on extra buttons without changing focus or opening 
         }
     }
 }
-
 
 test "Acme Delcol warns all dirty files, refuses clients, and disposes only the target column" {
     const t = std.testing;
