@@ -475,6 +475,12 @@ under `/snapshot`. Cleanup respects the oldest retained snapshot, including
 those outside `/snapshot`, and releases closed blocks below the new low
 epoch. Omitting the age preserves all snapshots.
 
+Use `fsys main venti address` to select the Venti server before opening
+a configured image or to change it during service. Omit the address
+to reconnect to the current server. If the replacement connection fails,
+Fossil keeps the previous session. Make sure the replacement contains
+the blocks referenced by the image. Opening with `-V` disables redialing.
+
 With a Venti server configured, `snap -a` defaults to `/archive/YYYY/MMDD`,
 publishes a Fossil VAC root synchronously and updates `fossil/last` after
 the Venti sync. Earlier archive scores are linked from the new root.
