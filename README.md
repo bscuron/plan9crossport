@@ -202,6 +202,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vsv] [-b size] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
@@ -236,6 +237,13 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 `plan9.venti.Session` dials a TCP or Unix socket and negotiates version
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
+`plan9.serveVenti` serves a stream using a caller-provided store.
+`venti/devnull` returns scores and discards all payloads. `venti/ro`
+forwards reads and rejects writes. Both commands listen on all IPv4
+interfaces by default. Use `-a tcp!127.0.0.1!17034` or `-a unix!path`
+to limit access to the local system. These servers accept anonymous
+clients and limit blocks to 16 MiB.
+
 The `venti/` commands use `-h host` or the `venti` environment variable
 and default to TCP port 17034. A Unix socket can be specified as
 `unix!/path/to/socket`. Use `venti/write -z` to trim zero padding and

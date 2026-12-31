@@ -18,6 +18,7 @@ pub const complete = @import("complete.zig");
 pub const diskfs = @import("diskfs.zig");
 pub const disk = @import("disk.zig");
 pub const vac = @import("vac.zig");
+pub const serveVenti = @import("ventisrv.zig").serve;
 pub const venti = @import("venti.zig");
 pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
