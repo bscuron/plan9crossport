@@ -132,6 +132,7 @@ are separate processes and require an installation of their own.
 | `map projection [parameters] [-f features ...] [options]` | Select map feature files using MAPDIR |
 | `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
 | `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
+| `tr2post [options] [files ...]` | Convert UTF device troff output into PostScript |
 | `psdownload [options] [files ...]` and `psfonts` | Embed fonts named in PostScript document comments |
 | `grap [-l] [files ...]` | Convert .G1 graphs into pic diagrams |
 | `pic [files ...]` and `svgpic [files ...]` | Render .PS diagrams for troff or SVG |

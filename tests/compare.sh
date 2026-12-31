@@ -401,6 +401,9 @@ compare grap -l
     compare psfonts
     printf '%s\n' 'LuxiMono00 % skip' > "$tmp/lines"
     compare psdownload -mfontmap -r "$tmp/lines" "$tmp/input" "$tmp/input"
+    printf 'p1\ns10\nf1\nH720\nV120\ncA\n72B\nCem\nf3\ncB\np2\nH300\nV80\nDl 10 20 .\nDc 15\nD~ 10 20 10 -20\n' > "$tmp/input"
+    compare tr2post
+    compare tr2post -n 2 -a 1.5 -c 2 -x -0.2 -y 0 -p l -m 0.8 -P '% test'
 )
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
