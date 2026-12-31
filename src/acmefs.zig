@@ -172,6 +172,8 @@ const Window = struct {
     tag: Buffer = .empty,
     tag_dot: Range = zero,
     tag_height: i32 = 0,
+    last_slot: ?draw.Rectangle = null,
+    keep_tag_height: bool = false,
     tag_expanded: bool = true,
     file_menu: bool = true,
     menu_origin: u8 = 'K',
@@ -531,6 +533,7 @@ const Window = struct {
         try w.tagEvents(h, w.name_len + common, old, menu[common..], w.menu_origin);
         w.tag.replaceRangeAssumeCapacity(w.name_len, old - w.name_len, menu);
         w.movePrefix(old, w.name_len + menu.len);
+        if (common != menu.len or old != w.name_len + menu.len) w.keep_tag_height = false;
         w.menu_state = state;
     }
     fn bar(w: *Window) usize {
@@ -838,6 +841,7 @@ const Window = struct {
                 const end = w.bar();
                 try w.tagEvents(h, end, w.tag.items.len, "", 'F');
                 w.tag.shrinkRetainingCapacity(end);
+                w.keep_tag_height = true;
                 w.tag_dot = zero;
             } else if (eq(line, "menu") or eq(line, "nomenu")) {
                 w.file_menu = eq(line, "menu");
@@ -932,6 +936,9 @@ const Window = struct {
                 try view.tag.ensureTotalCapacity(h.a, view.tag.items.len - view.name_len + updated_len);
         }
         try w.tag.replaceRange(h.a, lo, hi - lo, insert);
+        // xfid appends to the existing frame. A local edit or actual
+        // resize recalculates the number of visible lines.
+        w.keep_tag_height = source == 'E';
         if (editing_name) {
             w.name_len = updated_len;
             const name = w.tag.items[0..w.name_len];
@@ -3291,8 +3298,26 @@ const View = struct {
         if (hit == null) {
             const extra: usize = @intFromBool(std.mem.endsWith(u8, commands, "\n"));
             const rows = @max(1, @min(f.maxlines, f.nlines + extra));
-            w.tag_height = @as(i32, @intCast(rows)) * v.font.height + 1;
-            rect.max.y = rect.min.y + w.tag_height - 1;
+            const slot_rect = v.slot(i, w);
+            if (w.last_slot == null or !draw.eqrect(slot_rect, w.last_slot.?)) w.keep_tag_height = false;
+            const height = if (w.keep_tag_height) w.tag_height else @as(i32, @intCast(rows)) * v.font.height + 1;
+            rect.max.y = rect.min.y + height - 1;
+            // winresize keeps the pointer in the same Text when a tag
+            // gains or loses rows. Explicit look and drag targets win.
+            if (v.pointer) |pt| {
+                if (v.warp == null and height != w.tag_height and w.last_slot != null and
+                    draw.ptinrect(pt, w.last_slot.?) and draw.ptinrect(pt, slot_rect))
+                {
+                    const old_edge = w.last_slot.?.min.y + w.tag_height - 1;
+                    if (pt.y < old_edge and pt.y >= rect.max.y) {
+                        v.warp = draw.Pt(pt.x, rect.max.y - 3);
+                    } else if (pt.y >= old_edge and pt.y < rect.max.y) {
+                        v.warp = draw.Pt(pt.x, rect.max.y + 3);
+                    }
+                }
+            }
+            w.last_slot = slot_rect;
+            w.tag_height = height;
             try f.setRects(rect);
             // movetodel uses the new tag geometry after the upper pane closes.
             if (v.warp_del == w.id) {
@@ -3304,7 +3329,7 @@ const View = struct {
                 }
             }
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
-            const line = @as(i32, @intFromBool(rect.max.y < v.slot(i, w).max.y));
+            const line = @as(i32, @intFromBool(rect.max.y < slot_rect.max.y));
             v.fill(draw.Rect(left, rect.max.y, rect.max.x, rect.max.y + line), 0x8888cc);
             const square = draw.Rect(left, rect.min.y, left + v.scroll_width, rect.min.y + v.font.height + line);
             v.fill(square, 0x8888cc);
@@ -4660,7 +4685,10 @@ const View = struct {
                 return v.changeEntry(w, eraseStart(text, v.cursor, k), v.cursor, "");
             },
             0xf00e, 0x80 => {
-                if (editing_tag and v.header == null) w.?.tag_expanded = k == 0x80;
+                if (editing_tag and v.header == null) {
+                    if (w.?.tag_expanded != (k == 0x80)) w.?.keep_tag_height = false;
+                    w.?.tag_expanded = k == 0x80;
+                }
                 return;
             },
             0xf011 => {
@@ -4851,6 +4879,7 @@ const View = struct {
         const w = v.paneWindow(col, m.y) orelse return;
         const rect = v.bodyArea(col, w);
         if (m.y < rect.min.y) {
+            if (w.tag_expanded != down) w.keep_tag_height = false;
             w.tag_expanded = down;
             return;
         }

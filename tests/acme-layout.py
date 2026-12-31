@@ -131,6 +131,39 @@ def main(prefix):
         wait("click-del", lambda im: tags(im) == [34])
         assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1]
 
+    # MOUSE-28. With click-to-type the tag keeps keyboard focus while
+    # the pointer is in the body. Its new row must push the pointer down.
+    with acme(prefix, ["-W", "800x600", "-c1", "-b"], ["one"]) as (screen, wait, _):
+        screen.move(600, 40)
+        window = C.c_ulong(screen.pointer_state()[2])
+        screen.x.XSetInputFocus(screen.display, window, 1, 0)
+        screen.x.XSync(screen.display, 0)
+        screen.click(1, 600, 40)
+        screen.move(120, 55)
+        screen.type("\nabc")
+        wait("expand-tag", lambda im: im.color(640, 64) == "8888cc"
+             and screen.pointer_state()[:2] == (120, 67))
+        screen.click(4, 130, 55)
+        wait("shrink-tag", lambda im: im.color(640, 49) == "8888cc"
+             and screen.pointer_state()[:2] == (130, 46))
+
+    # Writes to tag and cleartag update text inside the current frame.
+    # A collapse/expand gesture lays out the new lines.
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"]) as (screen, wait, ninep):
+        screen.move(120, 55)
+        ninep("1/tag", b"\nabc\nxyz")
+        assert ninep("1/tag").endswith(b"\nabc\nxyz")
+        wait("append-tag", lambda im: im.color(640, 49) == "8888cc"
+             and screen.pointer_state()[:2] == (120, 55))
+        screen.click(4, 130, 40)
+        screen.click(5, 130, 40)
+        wait("show-tag", lambda im: im.color(640, 79) == "8888cc")
+        screen.move(141, 69)
+        ninep("1/ctl", b"cleartag\n")
+        assert ninep("1/tag").endswith(b"|")
+        wait("clear-tag", lambda im: im.color(640, 79) == "8888cc"
+             and screen.pointer_state()[:2] == (141, 69))
+
     # devdraw reads Xft.dpi only in the absence of explicit geometry.
     if shutil.which("xrdb"):
         for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),
