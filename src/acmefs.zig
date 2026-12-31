@@ -427,7 +427,7 @@ const Window = struct {
     }
     fn record(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, flags: u8, data: Str) !void {
         if (w.readers == 0) return;
-        const text = if (runes(data) >= 256) "" else data;
+        const text = if (runes(data) > 256) "" else data;
         var head: [96]u8 = undefined;
         try w.events.appendSlice(h.a, try std.fmt.bufPrint(&head, "{c}{c}{d} {d} {d} {d} ", .{ source, op, start, end, flags, runes(text) }));
         try w.events.appendSlice(h.a, text);
@@ -3938,4 +3938,21 @@ test "Acme square clicks grow, pack to tags and fill one column" {
             else => try t.expectEqual(3, v.stack(0).len),
         }
     }
+}
+
+test "Acme event text is included up to 256 runes" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    w.readers = 1;
+    var bytes: [514]u8 = undefined;
+    for (0..257) |i| @memcpy(bytes[i * 2 ..][0..2], "λ");
+    try w.notify(&h, 'K', 'I', 0, 256, bytes[0..512]);
+    try w.notify(&h, 'K', 'I', 0, 257, &bytes);
+    var input = Io.Reader.fixed(w.events.items);
+    const Event = @import("acme.zig").Event;
+    try t.expectEqualStrings(bytes[0..512], (try Event.read(&input)).?.original.text.bytes());
+    try t.expectEqualStrings("", (try Event.read(&input)).?.original.text.bytes());
+    try t.expect(try Event.read(&input) == null);
 }

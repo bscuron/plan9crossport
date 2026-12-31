@@ -128,7 +128,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
 | `src/cmd/acme` | 37 | Partial (9P window service and resizable X11, AppKit and Win32 columns. Stacked file windows with draggable tag squares, editable file tags, middle-button actions, editable file paths, directory listings, right-button file lookup and literal search, clipboard, keyboard undo and redo, main and alternate fonts, tab widths, Unicode addresses, selection snapshots and streamed replacements, body, tag, event and control files, cons, label, errors and a 256-event log, mouse command expansion, event replies, Look and in-memory sam Edit commands. Get and Put check for unsaved or conflicting changes. Run starts local rc commands from a GUI prompt, supports selection pipes and collects output in +Errors. Dump and -l support file and buffer records. Active event clients can save dump and dumpdir records. Loading skips command records. Zerox views share text, history and save state across independent tags, scroll positions and selections. Sort preserves 9P window IDs. Sessions store cloned files once. The font control supports per-window paths. Drag selection and editing work in the row, columns and file tag suffixes. Dump preserves customized command bars. Multi-line row and column tags pending) |
-| `src/cmd/acmeevent.c` | 1 | Partial |
+| `src/cmd/acmeevent.c` | 1 | Partial (expansions, chorded arguments, quoted text, malformed input and 255-rune command limit tested against C) |
 | `src/cmd/ascii.c` | 1 | Partial (all bases, byte values, direct and launcher diagnostics covered. Native CI validation pending) |
 | `src/cmd/astro` | 32 | Partial (positions, events, occultations, local time. Equal-time event order, extreme dates and malformed input may differ. Upstream satellite list is empty) |
 | `src/cmd/auth` | 67 | Pending |
@@ -273,7 +273,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/lib9p` | 15 | Partial (framed request dispatch, directory read offsets and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
-| `src/libacme` | 2 | Partial (window control, file reads and writes, fragmented event streams and replies) |
+| `src/libacme` | 2 | Partial (window control, file reads and writes, fragmented 256-rune event streams and replies) |
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
 | `src/libavl` | 2 | Partial |

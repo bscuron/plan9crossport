@@ -766,6 +766,8 @@ compare plumb -i file
 
 printf 'MI1 2 0 1 好\nMX7 7 10 0 \nMX3 7 0 4 test\nMA0 3 0 3 a b\nML0 5 0 5 f:#12\n' > "$tmp/input"
 compare acmeevent
+awk 'BEGIN { printf "KI0 255 0 255 "; for (i=0;i<255;i++) printf "𐐀"; print "" }' > "$tmp/input"
+compare acmeevent
 for event in 'MX0 2 0 256 ' 'MX0 2 0 2 x' 'MX0 2 a' 'MX0 2 0 2 xy'; do
     printf %s "$event" > "$tmp/input"
     compare acmeevent
