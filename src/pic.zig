@@ -53,7 +53,7 @@ const Context = struct {
                 }
             }
             var l = layout.Lexer{ .rest = try c.macros.expand(c.io, c.a, body[0..count], 0) };
-            var drawing = layout.Layout{ .a = c.a, .vars = &c.variables };
+            var drawing = layout.Layout{ .a = c.a, .vars = &c.variables, .io = c.io };
             try drawing.parse(&l, 0);
             if (drawing.objects.items.len != 0) {
                 if (c.tex) {

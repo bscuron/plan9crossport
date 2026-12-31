@@ -235,23 +235,25 @@ const Pen = struct {
 
 pub fn paint(page: anytype, points: []const XY, ends: []const usize) !void {
     const state = page.state;
-    const m = state.ctm;
-    const style = state.pen;
-    const scale = real(page.raster.dpi) / 72;
+    // Pattern strokes need the union of all dashes, caps and joins.
+    var spans: std.ArrayList(clip.Span) = .empty;
+    defer spans.deinit(page.raster.image.a);
+    try drawPath(page.raster.image, state.clip, state.stroke, state.pen, state.ctm, real(page.raster.dpi) / 72, points, ends, if (state.stroke_pattern != null) &spans else null);
+    if (state.stroke_pattern) |ref| try page.pattern(ref, page.mergeSpans(spans.items), state.stroke);
+}
+
+pub fn drawPath(im: mem.Image, mask: clip.Mask, ink: u32, style: Style, m: anytype, scale: f64, points: []const XY, ends: []const usize, spans: ?*std.ArrayList(clip.Span)) !void {
     const det = (m.a * m.d - m.b * m.c) * scale * scale;
     if (!std.math.isFinite(det)) return error.InvalidMatrix;
     if (@abs(det) < 1e-12) return;
     const unit = @sqrt(@abs(det));
-    var pen = Pen{ .im = page.raster.image, .ink = @intCast(state.stroke), .mask = state.clip, .style = style, .scale = scale, .x = .{ .x = m.a * scale, .y = m.b * scale }, .y = .{ .x = m.c * scale, .y = m.d * scale }, .det = det, .radius = @max(style.width, 1 / unit) * 0.5 };
-    // Pattern strokes need the union of all dashes, caps and joins.
-    var spans: std.ArrayList(clip.Span) = .empty;
-    defer spans.deinit(pen.im.a);
-    if (state.stroke_pattern != null) pen.spans = &spans;
+    var pen = Pen{ .im = im, .ink = @intCast(ink), .mask = mask, .style = style, .scale = scale, .x = .{ .x = m.a * scale, .y = m.b * scale }, .y = .{ .x = m.c * scale, .y = m.d * scale }, .det = det, .radius = @max(style.width, 1 / unit) * 0.5 };
+    pen.spans = spans;
     // Preserve one-pixel coverage for hairlines, including diagonal edges.
-    const thin = state.stroke_pattern == null and style.pattern.len == 0 and style.cap == 0 and (style.width == 0 or (style.width * scale * @sqrt(m.a * m.a + m.b * m.b) <= 1 and style.width * scale * @sqrt(m.c * m.c + m.d * m.d) <= 1));
-    var canvas = plot.Canvas.paths(page.raster.image, .{}, scale);
-    canvas.clip = state.clip;
-    canvas.state.fg = state.stroke;
+    const thin = spans == null and style.pattern.len == 0 and style.cap == 0 and (style.width == 0 or (style.width * scale * @sqrt(m.a * m.a + m.b * m.b) <= 1 and style.width * scale * @sqrt(m.c * m.c + m.d * m.d) <= 1));
+    var canvas = plot.Canvas.paths(im, .{}, scale);
+    canvas.clip = mask;
+    canvas.state.fg = ink;
     var offset: usize = 0;
     for (ends) |end| {
         if (thin) {
@@ -260,5 +262,4 @@ pub fn paint(page: anytype, points: []const XY, ends: []const usize) !void {
         } else try pen.section(points[offset..end]);
         offset = end;
     }
-    if (state.stroke_pattern) |ref| try page.pattern(ref, page.mergeSpans(spans.items), state.stroke);
 }
