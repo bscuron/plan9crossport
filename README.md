@@ -764,6 +764,13 @@ sh tests/wine.sh zig-out/windows
 ```
 
 The runner creates a private X display and a temporary Wine prefix.
+For screenshots, install xwd and the X11 and Xtst libraries and run
+`python3 tests/rio-visual.py zig-out/windows zig-out/rio-shots`.
+This uses its own authenticated Xvfb display and temporary Wine prefix.
+It captures the background, the right-button menu, two 9term windows
+created by sweeping rectangles, an independent Notepad window and the
+desktop after rio exits. Inspect the PNG files for visual regressions.
+
 For command tests alone run `python3 tests/windows.py zig-out/windows`.
 To exercise the same files on a Windows desktop, copy the installation
 and `tests/windows.py`, then run `py -3 tests/windows.py zig-out/windows --desktop`.
