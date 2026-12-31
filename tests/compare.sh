@@ -1012,5 +1012,6 @@ compare dial -x
 compare 9pfuse
 compare mount
 compare vmount
+compare vmount0
 compare unmount
 compare auxstats -z
