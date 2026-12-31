@@ -89,7 +89,7 @@ def exercise(manager, kind=None):
             return geom, "IsViewable" in out
 
         try:
-            if kind:
+            if kind and kind != "gestures":
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -114,6 +114,28 @@ def exercise(manager, kind=None):
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
+            if kind == "gestures":
+                a = probe("a", 300, 100)
+                b = probe("b", 375, 190)
+                s.click(1, 298, 175)
+                assert focus() == a
+                s.click(1, 590, 300)
+                assert focus() == b
+                for stack in (s.x.XRaiseWindow, s.x.XLowerWindow):
+                    stack(s.display, int(a, 0))
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                    assert focus() == a
+                    assert s.snapshot("stack").color(373, 202) == "eeeeee"
+                s.move(298, 175)
+                s.button(1, True)
+                assert s.snapshot("press").color(298, 175) == "dd0000"
+                s.button(1, False)
+                assert dimensions(a) == ([300, 100, 240, 150], True)
+                s.drag(1, 298, 175, 400, 0)
+                time.sleep(.3)
+                assert dimensions(a) == ([548, 100, 146, 150], True)
+                return
             s.move(850, 500)
             s.pointer("box")
             cursor = (s.output / "cursor-box.txt").read_text().splitlines()
@@ -192,5 +214,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in (None, "App", "Term", "TinyTerm"):
+    for kind in ("gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

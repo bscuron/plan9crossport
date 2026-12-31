@@ -184,7 +184,7 @@ const Manager = struct {
             if (action == .new) try m.closeClient(id, true);
             return;
         }
-        if (drag.original != null and p.x == drag.from.x and p.y == drag.from.y) return;
+        if (drag.original != null and p.x == drag.from.x and p.y == drag.from.y) return m.focus(id, true);
         // Sweep dimensions include both edges of the four-pixel frame.
         var r = drag.rect(p);
         const border: i32 = if (action == .new) 4 else X.half(&try m.q.dimensions(id), 20);
@@ -222,6 +222,7 @@ const Manager = struct {
                 .move => {
                     try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                     m.drag = Drag.begin(button, p, try m.q.dimensions(id));
+                    try m.drag.?.motion(m.w, p);
                     m.target = id;
                 },
                 .reshape, .hide, .delete => m.target = id,
@@ -239,6 +240,7 @@ const Manager = struct {
                 if (button > 3) return m.w.request(35, 0, &.{0}, "");
                 m.drag = drag;
                 m.drag.?.hints = m.clients.items[i].hints;
+                try m.drag.?.motion(m.w, p);
                 m.target = target;
                 m.pending = if (button == 3) .move else .reshape;
                 // Replace the synchronous passive client grab with an
@@ -460,6 +462,10 @@ const Manager = struct {
         var y = X.signed(msg, 18);
         var border = X.half(msg, 24);
         if (m.find(id)) |i| {
+            // rio accepts Above, ignoring LowerWindow and other stack
+            // modes. Relative sibling IDs refer to client windows.
+            if (mask & 64 != 0 and msg[1] != 0) mask &= ~@as(u16, 64);
+            mask &= ~@as(u16, 32);
             if (mask & 16 != 0) m.clients.items[i].border = border;
             mask &= ~@as(u16, 16);
             const g = try m.q.dimensions(id);
