@@ -109,6 +109,13 @@ fn labelCommand(buf: []u8, dir: Str, name: Str) ?Str {
     return std.fmt.bufPrint(buf, "name {s}{s}-{s}\n", .{ dir, sep, name }) catch null;
 }
 
+fn noEchoPrompt(bytes: Str) bool {
+    const line = std.mem.trimEnd(u8, bytes, " ");
+    return std.mem.endsWith(u8, line, ":") and
+        (std.ascii.findIgnoreCase(line, "password") != null or
+            std.ascii.findIgnoreCase(line, "passphrase") != null);
+}
+
 // Serialize the address/data pair with updates to the rune position where
 // program output ends and editable, unsent input begins. A blocking PTY
 // write must release this lock so that output can still be drained.
@@ -118,6 +125,7 @@ const Console = struct {
     name: Str,
     typing: Input,
     cook: bool = true,
+    prompt: bool = false,
     echo: Echo = .{},
     mutex: Io.Mutex = .init,
 
@@ -136,6 +144,7 @@ const Console = struct {
     fn display(c: *Console, bytes: Str) !void {
         try c.mutex.lock(c.io);
         defer c.mutex.unlock(c.io);
+        c.prompt = noEchoPrompt(bytes);
         try c.writeAt(c.typing.start, bytes);
         c.typing.start += utf.utflen(bytes);
         try c.window.ctl("show\n");
@@ -151,7 +160,7 @@ const Console = struct {
             if (e.op == 'D') in.start -|= e.q1 -| e.q0;
             return;
         }
-        const raw = !c.cook and !echoed;
+        const raw = (!c.cook or c.prompt) and !echoed;
         if (e.op == 'D') return in.edit(event, "", raw, out);
         // A burst of key events may already be queued before Acme
         // processes our deletion of the previous raw character.
@@ -390,4 +399,11 @@ test "win cancels split echo and stops at the first byte of program output" {
     try t.expectEqual(plain.len, e.cancel(&plain));
     var rest = "unexpected".*;
     try t.expectEqual(rest.len, e.cancel(&rest));
+}
+
+test "win only recognizes a prompt ending in a colon" {
+    try std.testing.expect(noEchoPrompt("Password:  "));
+    try std.testing.expect(noEchoPrompt("Enter passphrase: "));
+    try std.testing.expect(!noEchoPrompt("Password changed\n"));
+    try std.testing.expect(!noEchoPrompt("Ready: "));
 }
