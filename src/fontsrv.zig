@@ -41,7 +41,7 @@ const Face = struct {
         return .{ .name = name, .source = source, .blocks = blocks };
     }
     fn descriptor(f: *Face, w: *Io.Writer, size: i32) !void {
-        try w.print("{d:>11} {d:>11}\n", .{ size, scale(f.source.ascent, size, f.source.height) });
+        try w.print("{d:>11} {d:>11}\n", .{ unsigned(size), unsigned(scale(f.source.ascent, size, f.source.height)) });
         for (f.blocks) |lo| try w.print("0x{x:0>6} 0x{x:0>6} x{x:0>6}.bit\n", .{ lo, lo + 31, lo });
     }
     fn subfont(f: *Face, a: Alloc, w: *Io.Writer, size: i32, aa: bool, lo: u21) !void {
@@ -89,12 +89,15 @@ const Face = struct {
                 }
             }
         }
-        try w.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ if (aa) @as(Str, "k8") else "k1", 0, 0, bits.r.max.x, size });
+        try w.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ if (aa) @as(Str, "k8") else "k1", 0, 0, unsigned(bits.r.max.x), unsigned(size) });
         try w.writeAll(bits.data);
-        try w.print("{d:>11} {d:>11} {d:>11} ", .{ 32, size, scale(f.source.ascent, size, height) });
+        try w.print("{d:>11} {d:>11} {d:>11} ", .{ 32, unsigned(size), unsigned(scale(f.source.ascent, size, height)) });
         try w.writeAll(&table);
     }
 };
+fn unsigned(n: i32) u32 {
+    return @intCast(n);
+}
 fn scale(value: i32, size: i32, height: i32) i32 {
     return @divFloor(value * size + @divTrunc(height, 2), height);
 }
