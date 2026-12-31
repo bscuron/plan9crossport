@@ -715,8 +715,9 @@ block caching. Keep the client open for the lifetime of the disk.
 Set `venti` to the server address before running `vbackup` or `vcat`.
 Backups scan allocated blocks from regular disk images and use
 `plan9.venti.FileBuilder` to reuse unchanged scores from the previous
-snapshot. Pass `-M` to set the mount path, which otherwise defaults to
-the image name. As in plan9port, `-n` skips data changes but publishes
+snapshot. Pass `-M` to set the mount path. Otherwise `vbackup` looks for
+the source in the Linux, BSD or macOS mount table and falls back to the
+image name when no usable mount point is found. As in plan9port, `-n` skips data changes but publishes
 the root record. Use `-w workers` to write data blocks in parallel on
 separate Venti sessions. All data writes complete before publication.
 Use `-f` to probe each changed block and skip uploads when it already
