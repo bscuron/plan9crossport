@@ -48,3 +48,20 @@ for i in range(2000):
 print(".\n1,$s/(a+)(b)/\\2\\1/g\n1,$p\nQ")
 PY
 compare ed -
+
+# grep accepts edge dashes in classes and handles complements differently
+# from sed and ed. Compare selected bytes across 16 KiB read boundaries.
+printf 'a\nabc\n*\nfoo\n-\n🐈\n🐉\n' >"$tmp/in"
+for pattern in '*' '[-a]' '[a-]' '[a-z-]' '[^-]' '[^-x]' '[--]' '^.$' '^🐈$' '[🐈-🐘]' 'abc\'; do
+    compare grep "$pattern"
+done
+python3 - >"$tmp/in" <<'PY'
+for n in [0, 1, 16383, 16384, 16385, 100000]:
+    print("x" * n)
+    print("A" * 16384 + "B" * 16384 + "C" * 16384 + "tail")
+print("Q" * 100000 + "tail", end="")
+PY
+compare grep -n 'tail$'
+compare grep -n B
+compare grep -iv 'tail$'
+compare grep -c '^A'

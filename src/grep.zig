@@ -20,10 +20,14 @@ const Grep = struct {
         const s = if (g.flags['i']) try std.ascii.allocLowerString(g.arena, data) else data;
         var lines = std.mem.tokenizeScalar(u8, s, '\n');
         while (lines.next()) |line| {
+            if (std.mem.eql(u8, line, "*")) return error.InvalidPattern;
             const pat: Pattern = if (line[0] == '*')
                 .{ .literal = line[1..] }
-            else
-                .{ .expression = try Matcher.init(g.arena, line, .{}) };
+            else blk: {
+                const escapes = line.len - std.mem.trimEnd(u8, line, "\\").len;
+                const source = if (escapes % 2 != 0) try std.mem.concat(g.arena, u8, &.{ line[0 .. line.len - 1], "[]" }) else line;
+                break :blk .{ .expression = try Matcher.init(g.arena, source, .{ .grep = true }) };
+            };
             try g.patterns.append(g.arena, pat);
         }
     }
@@ -50,10 +54,21 @@ const Grep = struct {
         var num: usize = 0;
         while (true) {
             line.clearRetainingCapacity();
-            _ = try input.streamDelimiterEnding(&line.writer, '\n');
-            const nl = input.bufferedLen() != 0;
+            var previous: usize = 0;
+            const nl = while (true) {
+                previous = line.written().len;
+                _ = input.peekByte() catch |err| {
+                    if (err == error.EndOfStream) break false;
+                    return err;
+                };
+                const bytes = input.buffered();
+                const end = std.mem.findScalar(u8, bytes, '\n');
+                try line.writer.writeAll(bytes[0 .. end orelse bytes.len]);
+                input.toss(if (end) |n| n + 1 else bytes.len);
+                if (end != null) break true;
+            };
             const text = line.written();
-            if (nl) input.toss(1) else if (text.len == 0) break;
+            if (!nl and text.len == 0) break;
             num += 1;
             const subject = if (flags['i']) blk: {
                 try lower.resize(alloc, text.len);
@@ -64,7 +79,10 @@ const Grep = struct {
             if (!print) continue;
             if (g.tag) try out.print("{s}:", .{name});
             if (flags['n']) try out.print("{d}: ", .{num});
-            try out.writeAll(text);
+            // The pinned scanner keeps the first 16 KiB of a partial line
+            // and the bytes of the final read. Matching sees the full line.
+            try out.writeAll(text[0..@min(previous, 16 * 1024)]);
+            try out.writeAll(text[previous..]);
             if (nl or g.tag) try out.writeByte('\n');
             if (flags['b'] != stdin) try out.flush();
         }
