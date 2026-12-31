@@ -54,6 +54,40 @@ fn arguments(l: *Lexer, args: *[32]Str) !usize {
     }
     return error.UnterminatedArguments;
 }
+fn quoted(l: *Lexer) !Str {
+    const token = l.take();
+    if (token.len < 2 or token[0] != '"' or token[token.len - 1] != '"') return error.BadFilename;
+    return token[1 .. token.len - 1];
+}
+
+// Copy thru preserves quotes and escape sequences for the next expansion.
+// An unquoted field consumes a single trailing comma.
+fn thruFields(a: Alloc, data: Str, args: []Str) !usize {
+    var rest = space(data);
+    var n: usize = 0;
+    while (rest.len != 0) {
+        if (n >= args.len) return error.TooManyArguments;
+        var end: usize = 1;
+        if (rest[0] == '"') {
+            while (end < rest.len and rest[end] != '"') : (end += 1) {
+                if (rest[end] == '\\' and end + 1 < rest.len) end += 1;
+            }
+            if (end == rest.len) {
+                args[n] = try std.mem.concat(a, u8, &.{ rest, "\"" });
+                return n + 1;
+            }
+            end += 1;
+            args[n] = rest[0..end];
+        } else {
+            while (end < rest.len and std.mem.findScalar(u8, " \t\r,", rest[end]) == null) end += 1;
+            args[n] = rest[0..end];
+            if (end < rest.len and rest[end] == ',') end += 1;
+        }
+        rest = space(rest[end..]);
+        n += 1;
+    }
+    return n;
+}
 fn substitute(a: Alloc, text: Str, args: []const Str) !Str {
     var sub: std.ArrayList(u8) = .empty;
     var i: usize = 0;
@@ -71,6 +105,7 @@ fn substitute(a: Alloc, text: Str, args: []const Str) !Str {
 }
 pub const Definitions = struct {
     map: std.StringHashMapUnmanaged(Str) = .empty,
+    source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
@@ -93,40 +128,60 @@ pub const Definitions = struct {
             } else if (std.mem.eql(u8, word, "undef")) {
                 _ = self.map.remove(l.take());
             } else if (std.mem.eql(u8, word, "copy")) {
-                const file = if (at(l.peek()) == '"') l.take() else "";
-                const template = if (l.accept("thru")) blk: {
-                    const key = l.peek();
-                    if (self.map.get(key)) |text| {
-                        _ = l.take();
-                        break :blk text;
-                    }
-                    break :blk try body(&l);
-                } else null;
-                const until = if (l.accept("until")) l.take() else "";
-                if (until.len == 1 or file.len == 1) return error.BadFilename;
+                var file: ?Str = null;
+                var template: ?Str = null;
+                var until: ?Str = null;
+                while (true) {
+                    if (l.accept("thru")) {
+                        if (self.map.get(l.peek())) |text| {
+                            _ = l.take();
+                            template = text;
+                        } else template = try body(&l);
+                    } else if (l.accept("until")) {
+                        until = try quoted(&l);
+                    } else if (at(l.peek()) == '"') {
+                        file = try quoted(&l);
+                    } else break;
+                }
+                if (file == null and template == null) return error.MissingCopySource;
                 _ = l.accept(";");
-                var data = if (file.len != 0) try std.Io.Dir.cwd().readFileAlloc(io, file[1 .. file.len - 1], a, .unlimited) else l.rest;
-                while (data.len != 0) {
-                    const end = std.mem.findScalar(u8, data, '\n') orelse data.len;
-                    const line = data[0..end];
-                    data = data[@min(end + 1, data.len)..];
-                    if (until.len >= 2 and std.mem.eql(u8, std.mem.trim(u8, line, " \t"), until[1 .. until.len - 1])) break;
-                    if (template) |text| {
-                        var fields = std.mem.tokenizeAny(u8, line, " \t,");
+                var data = if (file) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) else l.rest;
+                const parent = self.source;
+                defer self.source = parent;
+                if (file) |path| {
+                    if (parent) |loc| {
+                        try loc.out.print(".lf 1 {s}\n", .{path});
+                        self.source = .{ .out = loc.out, .file = path, .line = 1 };
+                    }
+                }
+                if (template) |text| {
+                    while (data.len != 0) {
+                        const end = std.mem.findScalar(u8, data, '\n') orelse data.len;
+                        const line = data[0..end];
+                        data = data[@min(end + 1, data.len)..];
                         var args: [32]Str = undefined;
-                        var n: usize = 0;
-                        while (fields.next()) |arg| {
-                            if (n >= args.len) return error.TooManyArguments;
-                            args[n] = arg;
-                            n += 1;
-                        }
+                        const n = try thruFields(a, line, &args);
                         if (n == 0) continue;
+                        if (until) |stop| if (std.mem.eql(u8, args[0], stop)) break;
                         const sub = try substitute(a, text, args[0..n]);
                         try result.appendSlice(a, try self.expand(io, a, sub, depth + 1));
-                    } else try result.appendSlice(a, try self.expand(io, a, line, depth + 1));
-                    try result.append(a, '\n');
+                        if (!std.mem.endsWith(u8, sub, "\n")) try result.append(a, '\n');
+                        if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
+                    }
                 }
-                if (file.len == 0) l.rest = data;
+                if (file == null) {
+                    l.rest = data;
+                } else if (data.len != 0) {
+                    // Whole-file expansion keeps multiline definitions together.
+                    try result.appendSlice(a, try self.expand(io, a, data, depth + 1));
+                    if (!std.mem.endsWith(u8, data, "\n")) try result.append(a, '\n');
+                }
+                if (file != null) {
+                    if (parent) |loc| {
+                        const line = loc.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n');
+                        try loc.out.print(".lf {d} {s}\n", .{ line, loc.file });
+                    }
+                }
             } else if (self.map.get(word)) |text| {
                 var args: [32]Str = undefined;
                 const n = try arguments(&l, &args);
@@ -144,4 +199,20 @@ test "nested arguments in macro invocation" {
     var defs = Definitions{};
     const result = try defs.expand(std.testing.io, arena.allocator(), "define sym @circle rad $1 at $2@\nsym(.1,(1,2))", 0);
     try std.testing.expectEqualStrings("\ncircle rad .1 at (1,2)", result);
+}
+
+test "copy thru preserves quoted fields and stops on the first field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var defs = Definitions{};
+    const result = try defs.expand(std.testing.io, arena.allocator(),
+        \\define mark @box $3 at $1,$2@
+        \\copy until "done" thru mark
+        \\1,2 "red, green"
+        \\
+        \\3 4 "quoted \"word\""
+        \\done ignored
+        \\circle
+    , 0);
+    try std.testing.expectEqualStrings("\nbox \"red, green\" at 1,2\nbox \"quoted \\\"word\\\"\" at 3,4\ncircle", result);
 }

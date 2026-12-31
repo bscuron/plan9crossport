@@ -34,6 +34,7 @@ const Context = struct {
                 if (!c.svg and !c.tex) try c.out.print(".lf {d} {s}\n", .{ n, name });
                 continue;
             }
+            if (!c.svg and !c.tex) c.macros.source = .{ .out = c.out, .file = name, .line = n + 1 };
             const body = rest;
             var count = rest.len;
             var ending: Str = ".PE";

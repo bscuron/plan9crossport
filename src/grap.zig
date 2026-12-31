@@ -688,6 +688,7 @@ const Context = struct {
                     try c.out.print(".lf 1 {s}\n.lf {d} {s}\n", .{ lib, n, name });
                     c.lib = null;
                 }
+                c.defs.source = .{ .out = c.out, .file = name, .line = n + 1 };
                 drawing = rest;
             } else try c.out.writeAll(before[0 .. before.len - rest.len]);
         }
