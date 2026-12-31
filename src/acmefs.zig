@@ -146,7 +146,7 @@ const Document = struct {
     }
     fn resetViews(d: *Document) void {
         for (d.views.items) |view| {
-            view.addr = zero;
+            view.setAddress(zero);
             view.dot = zero;
             view.origin = 0;
             view.last_input = 0;
@@ -186,6 +186,7 @@ const Window = struct {
     // Keep local gestures separate from data supplied by the 9P writer.
     delegated: std.ArrayList(Delegated) = .empty,
     addr: Range = zero,
+    addr_runes: ?Range = null,
     search_limit: ?Range = null,
     addr_open: usize = 0,
     data_open: usize = 0,
@@ -704,7 +705,7 @@ const Window = struct {
                 const end = remap(old[peer.dot.start..peer.dot.end], contents, start);
                 peer.dot = .{ .start = start, .end = end };
                 peer.origin = remap(old[0..peer.origin], contents, 0);
-                peer.addr = zero;
+                peer.setAddress(zero);
                 peer.search_limit = null;
                 peer.join_next = false;
             }
@@ -852,11 +853,11 @@ const Window = struct {
                 if (field.*) |old| h.a.free(old);
                 field.* = copy;
             } else if (eq(line, "dot=addr")) {
-                w.dot = w.addr;
+                w.dot = w.address();
             } else if (eq(line, "limit=addr")) {
-                w.search_limit = w.addr;
+                w.search_limit = w.address();
             } else if (eq(line, "addr=dot")) {
-                w.addr = w.dot;
+                w.setAddress(w.dot);
             } else if (eq(line, "delete") or eq(line, "del")) {
                 if (eq(line, "del") and !w.otherView() and !try w.canDiscard(h)) return error.Dirty;
                 h.logWindow(w, "del");
@@ -976,6 +977,7 @@ const Window = struct {
             if (where.start != where.end) try view.notify(h, remove, 'D', q0, q0 + runes(doc.body.items[where.start..where.end]), "");
             if (text.len != 0) try view.notify(h, insert, 'I', q0, q0 + runes(text), text);
         }
+        for (doc.views.items) |view| view.preserveAddress(where.start);
         doc.body.replaceRangeAssumeCapacity(where.start, where.end - where.start, text);
         doc.generation +%= 1;
         for (doc.views.items) |view| {
@@ -987,8 +989,31 @@ const Window = struct {
         doc.dirty = true;
         doc.warned = false;
     }
+    // The 9P address is a fixed pair of rune numbers, unlike the live
+    // selection. Keep byte offsets for sequential data reads. Save rune
+    // coordinates once before the first overlapping edit and remap lazily
+    // on the next 9P access, clamping past the new end of the buffer.
+    fn preserveAddress(w: *Window, from: usize) void {
+        if (w.deleted or w.addr_runes != null or from >= w.addr.end) return;
+        const body = w.doc.body.items;
+        const q0 = runes(body[0..w.addr.start]);
+        w.addr_runes = .{ .start = q0, .end = q0 + runes(body[w.addr.start..w.addr.end]) };
+        w.addr = zero;
+    }
+    fn address(w: *Window) Range {
+        if (w.addr_runes) |saved| {
+            const body = w.doc.body.items;
+            const start = advance(body, 0, saved.start);
+            w.setAddress(.{ .start = start, .end = advance(body, start, saved.end - saved.start) });
+        }
+        return w.addr;
+    }
+    fn setAddress(w: *Window, where: Range) void {
+        w.addr = where;
+        w.addr_runes = null;
+    }
     fn rebase(w: *Window, where: Range, text: Str) void {
-        for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
+        for ([_]*usize{ &w.dot.start, &w.dot.end }) |pos| {
             if (pos.* >= where.start) pos.* = where.start + text.len + (pos.* -| where.end);
         }
         if (w.search_limit) |*limit| {
@@ -1030,7 +1055,7 @@ const Window = struct {
         h.changed = true;
         switch (kind) {
             .ctl => try w.control(h, bytes),
-            .addr => w.addr = try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.addr, bytes, w.search_limit),
+            .addr => w.setAddress(try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.address(), bytes, w.search_limit)),
             .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
             .body => {
                 const end = w.doc.body.items.len;
@@ -1038,7 +1063,12 @@ const Window = struct {
                 defer ins.deinit(h.a);
                 try w.edit(h, .{ .start = ins.at, .end = end }, ins.text, 'E');
             },
-            .data, .xdata => try w.edit(h, w.addr, bytes, 'F'),
+            .data, .xdata => {
+                const current = w.address();
+                try w.edit(h, current, bytes, 'F');
+                const after = current.start + bytes.len;
+                w.setAddress(.{ .start = after, .end = after });
+            },
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
         }
@@ -1938,10 +1968,14 @@ const Session = struct {
             },
             .body => return slice(body, t.offset, buf.len),
             .ctl => try w.ctl(h, &out, true),
-            .addr => try out.print("{d:>11} {d:>11} ", .{ runes(body[0..w.addr.start]), runes(body[0..w.addr.end]) }),
+            .addr => {
+                const range = w.address();
+                try out.print("{d:>11} {d:>11} ", .{ runes(body[0..range.start]), runes(body[0..range.end]) });
+            },
             .data, .xdata => {
-                const end = if (n.kind == .data) body.len else w.addr.end;
-                const text = body[w.addr.start..end];
+                const range = w.address();
+                const end = if (n.kind == .data) body.len else range.end;
+                const text = body[range.start..end];
                 var len = @min(buf.len, text.len);
                 while (len != 0 and len < text.len and (text[len] & 0xc0) == 0x80) len -= 1;
                 w.addr.start += len;
@@ -2068,7 +2102,7 @@ const Session = struct {
                     const w = h.get(n.id).?;
                     if (w.addr_open == 0) {
                         w.search_limit = null;
-                        w.addr = zero;
+                        w.setAddress(zero);
                     }
                     w.addr_open += 1;
                 }
@@ -6903,7 +6937,9 @@ test "Acme Zerox keeps views independent while sharing edits, history and cleanl
     try copy.replace(&h, copy.dot, "xyz");
     try t.expectEqualStrings("xyzβ\nsecond\n", original.doc.body.items);
     try t.expectEqualStrings("second", original.doc.body.items[original.dot.start..original.dot.end]);
-    try t.expectEqual(original.dot, original.addr);
+    // The shared selection follows the old text. The address stays
+    // fixed at rune numbers 3 and 9 in the newly edited body.
+    try t.expectEqual(Range{ .start = 3, .end = 10 }, original.address());
     try t.expectEqualStrings("KD0 1 0 0 \nKI0 3 0 3 xyz\n", original.events.items);
     try t.expect(original.doc.dirty);
     try original.history(&h, false);
@@ -9122,4 +9158,25 @@ test "Acme ctl publishes changed tag ranges using rune offsets and file-server o
         "Fd18 19 0 0 \nFi18 28 0 10 Undo Put |\nFd18 28 0 0 \nFi18 19 0 1 |\n", w.events.items);
     try t.expectEqualStrings("renamed Del Snarf |", w.tag.items);
     try t.expectEqual(@as(u8, 'K'), h.event_origin);
+}
+
+test "Acme address stays at rune numbers across body edits and advances on data writes" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    try w.write(&h, .body, "word abc\n");
+    try w.write(&h, .addr, "#6,#9");
+    try w.replace(&h, zero, "λ");
+    try w.replace(&h, zero, "xy");
+    try w.control(&h, "dot=addr");
+    try t.expectEqualStrings("d a", w.doc.body.items[w.dot.start..w.dot.end]);
+    try w.write(&h, .data, "Ω");
+    try t.expectEqual(Range{ .start = 9, .end = 9 }, w.address());
+    try w.write(&h, .addr, "$");
+    const old_end = w.address();
+    try w.write(&h, .body, "z");
+    try t.expectEqual(old_end, w.address());
+    try w.replace(&h, .{ .start = 0, .end = 4 }, "");
+    try t.expectEqual(w.doc.body.items.len, w.address().end);
 }
