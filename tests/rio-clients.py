@@ -39,7 +39,7 @@ int main(int argc, char **argv) {
 
 
 def exercise(manager, stop):
-    with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=stop.startswith("dual")) as (s, env, cwd):
         src = cwd / "client.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -47,8 +47,8 @@ def exercise(manager, stop):
         s.xt.XTestGrabControl(s.display, 1)
         s.x.XSync(s.display, 0)
         procs = []
-        def run(*args, output=None):
-            p = sp.Popen(args, cwd=cwd, env=env, stdout=output, stderr=sp.DEVNULL)
+        def run(*args, output=None, display=env["DISPLAY"]):
+            p = sp.Popen(args, cwd=cwd, env=dict(env, DISPLAY=display), stdout=output, stderr=sp.DEVNULL)
             procs.append(p)
             time.sleep(.4)
             return p
@@ -66,7 +66,8 @@ def exercise(manager, stop):
 
         try:
             a = run("./probe", "100", output=open(cwd/"a", "w"))
-            b = run("./probe", "500", "delete", output=open(cwd/"b", "w"))
+            display = env["DISPLAY"] + (".1" if stop.startswith("dual") else "")
+            b = run("./probe", "500", "delete", output=open(cwd/"b", "w"), display=display)
             wa, wb = [(cwd/file).read_text().splitlines()[0] for file in ("a", "b")]
             if stop == "history":
                 c = run("./probe", "900", output=open(cwd / "c", "w"))
@@ -76,7 +77,7 @@ def exercise(manager, stop):
             assert rio.poll() is None
             initial = state(wa)
             print("initial", initial, state(wb), flush=True)
-            if stop in ("focus", "history", "no-prior"):
+            if stop in ("focus", "history", "no-prior", "dual", "dual-switch"):
                 def focus():
                     window, revert = C.c_ulong(), C.c_int()
                     s.x.XGetInputFocus(s.display, C.byref(window), C.byref(revert))
@@ -89,6 +90,32 @@ def exercise(manager, stop):
                             s.xt.XTestFakeKeyEvent(s.display, code, down, C.c_ulong(15))
                     s.x.XSync(s.display, 0)
                     time.sleep(.25)
+                if stop.startswith("dual"):
+                    def click(screen, x):
+                        s.x.XRootWindow.restype = C.c_ulong
+                        root = C.c_ulong(s.x.XRootWindow(s.display, screen))
+                        s.x.XWarpPointer(s.display, 0, root, 0, 0, 0, 0, x, 310)
+                        s.x.XSync(s.display, 0)
+                        time.sleep(.1)
+                        s.button(1, True)
+                        s.button(1, False)
+                    order = []
+                    for screen, x in [(0, 170), (1, 600), (0, 170), (1, 600)]:
+                        click(screen, x)
+                        order.append({wa: "A", wb: "B"}.get(focus(), "-"))
+                    expected = ["A", "B", "A", "B", "A"]
+                    if stop == "dual-switch":
+                        for button in [5, 4]:
+                            s.click(button, 50, 110)
+                            time.sleep(.25)
+                            order.append({wa: "A", wb: "B"}.get(focus(), "-"))
+                        expected = ["A", "B", "A", "B", "-", "B", "-"]
+                    b.terminate()
+                    b.wait(timeout=5)
+                    time.sleep(.5)
+                    order.append({wa: "A", wb: "B"}.get(focus(), "-"))
+                    check(order == expected, f"Cross-screen focus sequence {order}")
+                    return
                 if stop == "history":
                     s.click(1, 170, 310)
                     s.click(1, 600, 310)
@@ -188,6 +215,6 @@ def exercise(manager, stop):
                     p.wait(timeout=5)
 
 
-for action in sys.argv[2:] or ["focus", "history", "no-prior", "delete", "restart", "term", "kill"]:
+for action in sys.argv[2:] or ["focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
     exercise(str(Path(sys.argv[1]).resolve()), action)
     print(action, "passed", flush=True)
