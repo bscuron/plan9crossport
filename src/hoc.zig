@@ -336,6 +336,7 @@ const Frame = struct {
     names: []const Str,
     values: []f64,
     parent: ?*Frame,
+    return_to: usize,
 };
 const Machine = struct {
     storage: Allocator,
@@ -344,9 +345,6 @@ const Machine = struct {
     vars: std.StringHashMapUnmanaged(f64) = .empty,
     functions: std.StringHashMapUnmanaged(Function) = .empty,
     scope: ?*Frame = null,
-    depth: usize = 0,
-    returning: bool = false,
-    result: ?f64 = null,
     context: Str = "",
     source: *Source,
 
@@ -371,39 +369,10 @@ const Machine = struct {
         return error.Undefined;
     }
 
-    fn call(m: *Machine, node: *Node) anyerror!f64 {
-        const name = node.name;
-        const args = node.children;
-        if (eq(name, "read")) {
-            if (args.len != 1 or args[0].kind != .variable) return error.Syntax;
-            m.context = args[0].name;
-            const value = try m.source.readValue();
-            try m.set(args[0].name, value orelse 0);
-            return if (value != null) 1 else 0;
-        }
-        const values = try m.gpa.alloc(f64, args.len);
-        defer m.gpa.free(values);
-        for (args, values) |arg, *value| value.* = try m.eval(arg);
-        m.context = name;
-        if (values.len == 1) if (try builtin(name, values[0])) |value| return value;
-        const function = m.functions.get(name) orelse return error.Syntax;
-        if (args.len != function.params.len) return error.Arity;
-        // hoc binds and restores formals left to right. With repeated names
-        // the last binding wins, and the penultimate value survives the call.
-        for (function.shadowed) |i| try m.set(function.params[i], values[i]);
-        var frame = Frame{ .names = function.params, .values = values, .parent = m.scope };
-        m.scope = &frame;
-        defer m.scope = frame.parent;
-        _ = try m.eval(function.body);
-        m.returning = false;
-        const result = m.result;
-        m.result = null;
-        m.context = name;
-        if (function.procedure) {
-            if (result != null) return error.ProcedureValue;
-            return 0;
-        }
-        return result orelse error.NoValue;
+    fn leave(m: *Machine) void {
+        const frame = m.scope.?;
+        m.scope = frame.parent;
+        m.gpa.free(frame.values);
     }
 
     fn print(m: *Machine, v: f64, terminator: u8) !void {
@@ -412,90 +381,164 @@ const Machine = struct {
         try m.out.writeByte(terminator);
     }
 
-    fn eval(m: *Machine, n: *Node) anyerror!f64 {
-        if (m.depth >= 256) return error.Nesting;
-        m.depth += 1;
-        defer m.depth -= 1;
-        const c = n.children;
-        switch (n.kind) {
-            .number => return n.value,
-            .variable => return m.get(n.name),
-            .string => try m.out.writeAll(n.name),
-            .group => return m.eval(c[0]),
-            .call => return m.call(n),
-            .binary => {
-                const a = try m.eval(c[0]);
-                const b = try m.eval(c[1]);
-                m.context = "exponentiation";
-                return binary(n.name, a, b);
-            },
-            .postfix => {
-                const old = try m.get(n.name);
-                try m.set(n.name, old + n.value);
-                return old;
-            },
-            .unary => {
-                const value = try m.eval(c[0]);
-                if (eq(n.name, "-")) return -value;
-                if (eq(n.name, "!")) return if (value == 0) 1 else 0;
-                if (c[0].kind != .variable) return error.Syntax;
-                const updated = if (n.name[0] == '+') value + 1 else value - 1;
-                try m.set(c[0].name, updated);
-                return updated;
-            },
-            .assignment => {
-                const key = c[0].name;
-                var value = try m.eval(c[1]);
-                if (n.name.len == 2) {
-                    // Compound assignments operate directly on a symbol's
-                    // zero-initialized value, including floating point /=.
-                    const old = if (m.variable(key)) |ptr| ptr.* else 0;
-                    value = switch (n.name[0]) {
-                        '%' => try binary("%", @trunc(old), @trunc(value)),
-                        '/' => old / value,
-                        else => try binary(n.name[0..1], old, value),
-                    };
-                }
-                try m.set(key, value);
-                return value;
-            },
-            .print => for (c) |item| {
-                const v = try m.eval(item);
-                if (item.kind != .string) try m.print(v, ' ');
-            },
-            .block => for (c) |stmt| {
-                _ = try m.eval(stmt);
-                if (m.returning) break;
-            },
-            .conditional => {
-                if (try m.eval(c[0]) != 0) _ = try m.eval(c[1]) else if (c.len == 3) _ = try m.eval(c[2]);
-            },
-            .loop => {
-                while (try m.eval(c[0]) != 0) {
-                    _ = try m.eval(c[1]);
-                    if (m.returning) break;
-                }
-            },
-            .for_loop => {
-                _ = try m.eval(c[0]);
-                while (try m.eval(c[1]) != 0) {
-                    _ = try m.eval(c[3]);
-                    if (m.returning) break;
-                    _ = try m.eval(c[2]);
-                }
-            },
-            .ret => {
-                if (m.scope == null) return error.ReturnOutside;
-                m.result = if (c.len != 0) try m.eval(c[0]) else null;
-                m.returning = true;
-            },
+    // The original interpreter limits active calls and pending operands
+    // independently. Keep AST traversal off the host stack so statement
+    // nesting inside a recursive function does not consume either limit.
+    const Task = struct {
+        node: *Node,
+        slot: usize,
+        next: usize = 0,
+    };
+
+    fn eval(m: *Machine, root: *Node) !f64 {
+        var frames: [100]Frame = undefined;
+        var calls: usize = 0;
+        defer while (m.scope != null) m.leave();
+        var values: [256]f64 = @splat(0);
+        var tasks: std.ArrayList(Task) = .empty;
+        defer tasks.deinit(m.gpa);
+        try tasks.append(m.gpa, .{ .node = root, .slot = 0 });
+        var result: ?f64 = null;
+        while (tasks.items.len != 0) {
+            const task = &tasks.items[tasks.items.len - 1];
+            const n = task.node;
+            const c = n.children;
+            const slot = task.slot;
+            if (slot >= values.len) return error.Nesting;
+            const value = &values[slot];
+            const step = task.next;
+            task.next += 1;
+            var child: ?*Node = null;
+            var dest = slot;
+            switch (n.kind) {
+                .number => value.* = n.value,
+                .variable => value.* = try m.get(n.name),
+                .string => try m.out.writeAll(n.name),
+                .group => if (step == 0) {
+                    child = c[0];
+                },
+                .binary => if (step < 2) {
+                    child = c[step];
+                    dest += step;
+                } else {
+                    m.context = "exponentiation";
+                    value.* = try binary(n.name, value.*, values[slot + 1]);
+                },
+                .postfix => {
+                    value.* = try m.get(n.name);
+                    try m.set(n.name, value.* + n.value);
+                },
+                .unary => if (step == 0) {
+                    child = c[0];
+                } else if (eq(n.name, "-")) {
+                    value.* = -value.*;
+                } else if (eq(n.name, "!")) {
+                    value.* = if (value.* == 0) 1 else 0;
+                } else {
+                    if (c[0].kind != .variable) return error.Syntax;
+                    value.* += if (n.name[0] == '+') @as(f64, 1) else -1;
+                    try m.set(c[0].name, value.*);
+                },
+                .assignment => if (step == 0) {
+                    child = c[1];
+                } else {
+                    const key = c[0].name;
+                    if (n.name.len == 2) {
+                        const old = if (m.variable(key)) |ptr| ptr.* else 0;
+                        value.* = switch (n.name[0]) {
+                            '%' => try binary("%", @trunc(old), @trunc(value.*)),
+                            '/' => old / value.*,
+                            else => try binary(n.name[0..1], old, value.*),
+                        };
+                    }
+                    try m.set(key, value.*);
+                },
+                .print, .block => {
+                    if (step > 0 and n.kind == .print and c[step - 1].kind != .string) try m.print(value.*, ' ');
+                    if (step < c.len) child = c[step];
+                },
+                .conditional => if (step == 0) {
+                    child = c[0];
+                } else if (step == 1) {
+                    if (value.* != 0) child = c[1] else if (c.len == 3) {
+                        child = c[2];
+                    }
+                },
+                .loop => if (step == 0) {
+                    child = c[0];
+                } else if (value.* != 0) {
+                    child = c[1];
+                    task.next = 0;
+                },
+                .for_loop => switch (step) {
+                    0, 1 => child = c[step],
+                    2 => if (value.* != 0) {
+                        child = c[3];
+                    },
+                    else => {
+                        child = c[2];
+                        task.next = 1;
+                    },
+                },
+                .call => if (eq(n.name, "read")) {
+                    if (c.len != 1 or c[0].kind != .variable) return error.Syntax;
+                    m.context = c[0].name;
+                    const input = try m.source.readValue();
+                    try m.set(c[0].name, input orelse 0);
+                    value.* = if (input != null) 1 else 0;
+                } else if (step < c.len) {
+                    child = c[step];
+                    dest += step;
+                } else {
+                    m.context = n.name;
+                    if (step > c.len) {
+                        calls -= 1;
+                        m.leave();
+                        if (m.functions.get(n.name).?.procedure) {
+                            if (result != null) return error.ProcedureValue;
+                            value.* = 0;
+                        } else value.* = result orelse return error.NoValue;
+                        result = null;
+                    } else if (if (c.len == 1) try builtin(n.name, value.*) else null) |v| {
+                        value.* = v;
+                    } else {
+                        const function = m.functions.get(n.name) orelse return error.Syntax;
+                        if (calls == frames.len) return error.CallDepth;
+                        if (c.len != function.params.len) return error.Arity;
+                        const args = values[slot..][0..c.len];
+                        // Repeated formals are bound and restored left to
+                        // right, leaving the penultimate binding in scope.
+                        for (function.shadowed) |i| try m.set(function.params[i], args[i]);
+                        frames[calls] = .{
+                            .names = function.params,
+                            .values = try m.gpa.dupe(f64, args),
+                            .parent = m.scope,
+                            .return_to = tasks.items.len,
+                        };
+                        m.scope = &frames[calls];
+                        calls += 1;
+                        child = function.body;
+                    }
+                },
+                .ret => {
+                    const frame = m.scope orelse return error.ReturnOutside;
+                    if (step == 0 and c.len != 0) {
+                        child = c[0];
+                    } else {
+                        result = if (c.len != 0) value.* else null;
+                        tasks.shrinkRetainingCapacity(frame.return_to);
+                        continue;
+                    }
+                },
+            }
+            if (child) |next| {
+                try tasks.append(m.gpa, .{ .node = next, .slot = dest });
+            } else _ = tasks.pop();
         }
-        return 0;
+        return values[0];
     }
 
     fn execute(m: *Machine, a: Allocator, text: Str) !void {
-        m.returning = false;
-        m.result = null;
         m.context = "";
         var parser = try Parser.init(m, a, text);
         if (parser.token.kind == .end) return;
@@ -544,6 +587,7 @@ const Machine = struct {
             error.IntDomain => std.debug.print("argument out of domain", .{}),
             error.Domain => std.debug.print("{s} argument out of domain", .{m.context}),
             error.Range => std.debug.print("{s} result out of range", .{m.context}),
+            error.CallDepth => std.debug.print("{s} call nested too deeply", .{m.context}),
             error.Arity => std.debug.print("{s} called with wrong number of arguments", .{m.context}),
             error.NoValue => std.debug.print("{s} (func) returns no value", .{m.context}),
             error.ProcedureValue => std.debug.print("{s} (proc) returns value", .{m.context}),
@@ -789,4 +833,26 @@ test "hoc compound assignments and repeated formal bindings" {
     defer out.deinit();
     try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
     try std.testing.expectEqualStrings("3\n+Inf\n2\n1\n", out.written());
+}
+
+test "hoc counts function frames independently of pending operands" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var input = Io.Reader.fixed("");
+    var source = Source{ .io = t.io, .program = "hoc", .gpa = t.allocator, .args = &.{}, .stdin = &input };
+    var out = Io.Writer.Allocating.init(a);
+    var m = Machine{ .storage = a, .gpa = t.allocator, .source = &source, .out = &out.writer };
+    try m.execute(a, "n=42");
+    try m.execute(a, "func f(n) if(n<=0) return 1 else return 1+f(n-1)");
+    try m.execute(a, "f(99)");
+    try t.expectError(error.CallDepth, m.execute(a, "f(100)"));
+    try t.expectEqualStrings("f", m.context);
+    try t.expect(m.scope == null);
+    try m.execute(a, "func g(n) if(n<=0) return 1 else return 1+(2+(3+g(n-1)))");
+    try t.expectError(error.Nesting, m.execute(a, "g(93)"));
+    try t.expect(m.scope == null);
+    try m.execute(a, "n");
+    try t.expectEqualStrings("100\n42\n", out.written());
 }
