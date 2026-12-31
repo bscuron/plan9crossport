@@ -52,7 +52,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/B` | 1 | Partial (sam pipe and plumber) |
 | `bin/E` | 1 | Partial (wait for changes to first file using inode, size and mtime) |
 | `bin/Getdir` | 1 | Partial (literal directory tags, no shell evaluation) |
-| `bin/adict` | 1 | Pending |
+| `bin/adict` | 1 | Partial (Acme dictionary windows and mouse requests. Shares dict format limits) |
 | `bin/awd` | 1 | Partial |
 | `bin/bundle` | 1 | Partial (shell quoting added for special names, newline names rejected) |
 | `bin/disk` | 1 | Installed disk/mkfs and disk/mkext command aliases |
@@ -273,7 +273,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/lib9p` | 15 | Partial (framed request dispatch and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
-| `src/libacme` | 2 | Partial (window control, file reads and writes, event streams and replies) |
+| `src/libacme` | 2 | Partial (window control, file reads and writes, fragmented event streams and replies) |
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
 | `src/libavl` | 2 | Partial |
