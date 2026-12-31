@@ -128,6 +128,7 @@ pub const Path = struct {
         const m = s.ctm;
         if (try s.pen.op(a, key, args)) return;
         if (eq(key, "cs") or eq(key, "CS")) {
+            if (p.stencil) return;
             if (args.len != 1) return error.InvalidColor;
             const cs = Space.resolve(p, args[0]) catch |err| switch (err) {
                 error.UnsupportedColorSpace => null,
@@ -148,6 +149,7 @@ pub const Path = struct {
         const fill_color = eq(key, "g") or eq(key, "rg") or eq(key, "k") or eq(key, "sc") or eq(key, "scn");
         const stroke_color = eq(key, "G") or eq(key, "RG") or eq(key, "K") or eq(key, "SC") or eq(key, "SCN");
         if (fill_color or stroke_color) {
+            if (p.stencil) return;
             const pattern = if (fill_color) &s.fill_pattern else &s.stroke_pattern;
             const ink = if (fill_color) &s.fill else &s.stroke;
             const space = if (fill_color) &s.fill_space else &s.stroke_space;

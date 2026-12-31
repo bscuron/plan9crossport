@@ -53,6 +53,10 @@ pub fn bitmap(page: anytype, rune: u21, m: anytype) !void {
     const det = m.a * m.d - m.c * m.b;
     if (!std.math.isFinite(det)) return error.InvalidMatrix;
     if (@abs(det) < 1e-12 or right <= left or ch[2] >= ch[3]) return;
+    switch (page.state.mode) {
+        1, 2, 5, 6 => return outline(page, m, font, left, right, ch[2], ch[3], bearing, em),
+        else => if (page.state.fill_pattern != null) return outline(page, m, font, left, right, ch[2], ch[3], bearing, em),
+    }
     const w = real(r.image.r.max.x);
     const h = real(r.image.r.max.y);
     var x0 = w;
@@ -90,4 +94,57 @@ pub fn bitmap(page: anytype, rune: u21, m: anytype) !void {
             if (density != 0) try page.cover(x, y, density);
         }
     }
+}
+
+// Trace each exposed cell edge clockwise. Opposite edges between adjacent
+// occupied cells cancel. A right turn at a diagonal contact keeps the
+// contours separate and the reverse winding of interior holes intact.
+fn outline(page: anytype, m: anytype, font: Subfont, left: i32, right: i32, top: i32, bottom: i32, bearing: f64, em: f64) !void {
+    const a = page.raster.image.a;
+    const stride: usize = @intCast(right - left + 1);
+    const edges = try a.alloc(u4, stride * @as(usize, @intCast(bottom - top + 1)));
+    defer a.free(edges);
+    @memset(edges, 0);
+    var y = top;
+    while (y < bottom) : (y += 1) {
+        var x = left;
+        while (x < right) : (x += 1) {
+            const sample = font.bits.pixel(draw.Pt(x, y));
+            if (sample == 0 or (font.bits.depth == 2 and sample == 1)) continue;
+            const i = @as(usize, @intCast(y - top)) * stride + @as(usize, @intCast(x - left));
+            if (edges[i + 1] & 4 != 0) edges[i + 1] &= ~@as(u4, 4) else edges[i] |= 1;
+            if (edges[i] & 2 != 0) edges[i] &= ~@as(u4, 2) else edges[i + stride] |= 8;
+            edges[i + 1] |= 2;
+            edges[i + stride + 1] |= 4;
+        }
+    }
+    var path = @import("paths.zig").Path{};
+    defer path.pts.deinit(a);
+    defer path.ends.deinit(a);
+    for (edges, 0..) |_, start| {
+        while (edges[start] != 0) {
+            var index = start;
+            var dir: u2 = @intCast(@ctz(edges[start]));
+            const first = path.pts.items.len;
+            while (true) {
+                const u = bearing + real(index % stride);
+                const v = real(font.ascent) - real(top) - real(index / stride);
+                try path.pts.append(a, m.point(u / em, v / em));
+                edges[index] &= ~(@as(u4, 1) << dir);
+                index = switch (dir) {
+                    0 => index + 1,
+                    1 => index + stride,
+                    2 => index - 1,
+                    3 => index - stride,
+                };
+                if (index == start) break;
+                if (edges[index] == 0) return error.InvalidContour;
+                const turn = dir +% 1;
+                dir = if (edges[index] & (@as(u4, 1) << turn) != 0) turn else @intCast(@ctz(edges[index]));
+            }
+            try path.pts.append(a, path.pts.items[first]);
+            try path.ends.append(a, path.pts.items.len);
+        }
+    }
+    try path.glyph(page, a);
 }
