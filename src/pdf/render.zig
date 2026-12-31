@@ -31,7 +31,7 @@ const Matrix = struct {
     d: f64 = 1,
     e: f64 = 0,
     f: f64 = 0,
-    fn point(m: Matrix, x: f64, y: f64) XY {
+    pub fn point(m: Matrix, x: f64, y: f64) XY {
         return .{ .x = m.a * x + m.c * y + m.e, .y = m.b * x + m.d * y + m.f };
     }
     fn translate(m: *Matrix, x: f64, y: f64) void {
@@ -90,6 +90,9 @@ const Page = struct {
     resources: Str,
     raster: *Raster,
     state: State,
+    depth: u8 = 0,
+    remaining: *usize,
+    path: @import("paths.zig").Path = .{},
     stack: std.ArrayList(State) = .empty,
     fonts: std.StringHashMapUnmanaged(*Font) = .empty,
     tm: Matrix = .{},
@@ -157,6 +160,23 @@ const Page = struct {
             s.* = p.stack.pop() orelse return error.InvalidGraphicsStack;
         } else if (eq(key, "cm")) {
             s.ctm = s.ctm.concat(try Matrix.parse(args));
+        } else if (eq(key, "Do")) {
+            if (args.len == 0 or p.depth >= 16 or p.remaining.* == 0) return error.InvalidXObject;
+            p.remaining.* -= 1;
+            const table = p.doc.resolve(get(p.resources, "/XObject"));
+            const name = get(table, args[0]);
+            const obj = p.doc.objects.get(pdf.ref(name) orelse return error.InvalidXObject) orelse return error.InvalidXObject;
+            const kind = get(obj.value, "/Subtype");
+            if (eq(kind, "/Image")) return @import("image.zig").paint(p, obj);
+            if (!eq(kind, "/Form")) return error.UnsupportedXObject;
+            const resources = p.doc.resolve(get(obj.value, "/Resources"));
+            var child = Page{ .doc = p.doc, .a = p.a, .raster = p.raster, .resources = if (resources.len != 0) resources else p.resources, .state = s.*, .depth = p.depth + 1, .remaining = p.remaining };
+            const matrix = get(obj.value, "/Matrix");
+            if (matrix.len != 0) {
+                const v = try numbers(6, matrix);
+                child.state.ctm = s.ctm.concat(.{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] });
+            }
+            return child.stream(name);
         } else if (eq(key, "BT")) {
             p.tm = .{};
             p.line = .{};
@@ -197,9 +217,9 @@ const Page = struct {
                 'r' => s.mode = try num(args[0]),
                 else => {},
             }
-        }
+        } else try p.path.op(p, key, args);
     }
-    fn stream(p: *Page, source: Str) !void {
+    fn stream(p: *Page, source: Str) anyerror!void {
         const id = pdf.ref(source) orelse return error.MissingContents;
         const obj = p.doc.objects.get(id) orelse return error.MissingStream;
         const data = try obj.contents(p.a);
@@ -233,14 +253,33 @@ fn drawPage(gpa: Alloc, doc: *const pdf.Document, page: pdf.Page, dpi: i32, exac
     var raster = try Raster.init(gpa, @intFromFloat(width), @intFromFloat(height), dpi);
     defer raster.deinit();
     const font = Font{};
-    var p = Page{ .doc = doc, .a = a, .resources = page.resources, .raster = &raster, .state = .{ .ctm = .{ .d = -1, .e = -box[0], .f = box[3] }, .font = &font } };
+    var remaining: usize = 16384;
+    var p = Page{ .remaining = &remaining, .doc = doc, .a = a, .resources = page.resources, .raster = &raster, .state = .{ .ctm = .{ .d = -1, .e = -box[0], .f = box[3] }, .font = &font } };
     const contents = get(page.dict, "/Contents");
     const resolved = doc.resolve(contents);
     if (pdf.starts(resolved, "[")) {
         var l = Lexer.array(resolved);
         while (l.value()) |part| try p.stream(part);
     } else if (contents.len != 0) try p.stream(contents);
-    try mem.writememimage(raster.image, out);
+    const rotation = @mod(page.rotate, 360);
+    if (rotation == 0) return mem.writememimage(raster.image, out);
+    const w = raster.image.r.max.x;
+    const h = raster.image.r.max.y;
+    const bounds = if (rotation == 180) raster.image.r else draw.Rect(0, 0, h, w);
+    var image = try mem.Image.init(gpa, bounds, draw.GREY8);
+    defer image.deinit();
+    for (0..@intCast(h)) |y| for (0..@intCast(w)) |x| {
+        const i: i32 = @intCast(x);
+        const j: i32 = @intCast(y);
+        const pt = switch (rotation) {
+            90 => draw.Pt(h - 1 - j, i),
+            180 => draw.Pt(w - 1 - i, h - 1 - j),
+            270 => draw.Pt(j, w - 1 - i),
+            else => return error.InvalidRotation,
+        };
+        image.put(pt, raster.image.pixel(draw.Pt(i, j)));
+    };
+    try mem.writememimage(image, out);
 }
 pub fn render(a: Alloc, input: Str, dpi: i32, exact: bool, reverse: bool, out: *Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(a);
@@ -262,4 +301,31 @@ test "PDF inherited coordinates, font scaling and text strings" {
     try t.expectEqual(draw.Rect(0, 0, 120, 64), im.r);
     try t.expectEqual(@as(u8, 255), std.mem.min(u8, im.data[0 .. 120 * 30]));
     try t.expect(std.mem.min(u8, im.data[30 * 120 .. 45 * 120]) < 128);
+}
+test "PDF transforms, fills, strokes and quarter turns" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 120 64]>>endobj\n3 0 obj<</Type/Page/Rotate 90/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\nq 1 0 0 1 10 5 cm 0.5 g 0 0 20 15 re f Q 0 0 m 119 63 l S\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    try t.expectEqual(draw.Rect(0, 0, 64, 120), im.r);
+    try t.expectEqual(@as(u32, 128), im.pixel(draw.Pt(17, 14)));
+    try t.expectEqual(@as(u32, 0), im.pixel(draw.Pt(62, 119)));
+}
+test "form resources and image samples use the current matrix" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 20 20]>>endobj\n3 0 obj<</Type/Page/Resources<</XObject<</Form 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n/Form Do\nendstream\nendobj\n5 0 obj<</Subtype/Form/Matrix[10 0 0 10 5 5]/Resources<</XObject<</Im0 6 0 R>>>>>>stream\n/Im0 Do\nendstream\nendobj\n6 0 obj<</Subtype/Image/Width 2/Height 2/BitsPerComponent 1/ColorSpace/DeviceGray/Length 2>>stream\n\x80\x40\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    try t.expectEqual(@as(u32, 255), im.pixel(draw.Pt(7, 7)));
+    try t.expectEqual(@as(u32, 0), im.pixel(draw.Pt(7, 12)));
+    try t.expectEqual(@as(u32, 0), im.pixel(draw.Pt(12, 7)));
+    try t.expectEqual(@as(u32, 255), im.pixel(draw.Pt(12, 12)));
 }

@@ -93,9 +93,9 @@ pub const Canvas = struct {
         if (x >= c.margin and y >= c.margin and x < c.image.r.max.x - c.margin and y < c.image.r.max.y - c.margin) c.image.put(draw.Pt(x, y), color);
     }
     fn span(c: *Canvas, l: i32, r: i32, y: i32, color: u32) void {
-        if (y < 4 or y >= c.image.r.max.y - 4) return;
-        var x = @max(l, 4);
-        while (x <= @min(c.image.r.max.x - 5, r)) : (x += 1) c.image.put(draw.Pt(x, y), color);
+        if (y < c.margin or y >= c.image.r.max.y - c.margin) return;
+        var x = @max(l, c.margin);
+        while (x <= @min(c.image.r.max.x - c.margin - 1, r)) : (x += 1) c.image.put(draw.Pt(x, y), color);
     }
     // Step only inside the viewport, including when a projected point is very far away.
     pub fn vec(c: *Canvas, to: XY) void {
@@ -221,9 +221,15 @@ pub const Canvas = struct {
         defer c.image.a.free(crossings);
         const screen = try c.image.a.alloc(draw.Point, points.len);
         defer c.image.a.free(screen);
-        for (points, screen) |p, *q| q.* = c.state.screen(p);
-        var y: i32 = 4;
-        while (y < c.image.r.max.y - 4) : (y += 1) {
+        var low = c.image.r.max.y;
+        var high: i32 = 0;
+        for (points, screen) |p, *q| {
+            q.* = c.state.screen(p);
+            low = @min(low, q.y);
+            high = @max(high, q.y);
+        }
+        var y = @max(low, c.margin);
+        while (y < @min(high, c.image.r.max.y - c.margin)) : (y += 1) {
             var n: usize = 0;
             var offset: usize = 0;
             for (ends) |end| {
