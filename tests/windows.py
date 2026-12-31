@@ -35,6 +35,15 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         return result
 
     run(nine, ["rio", "-version"])
+    ascii_cmd = prefix / "bin" / ("ascii" + ext)
+    run(ascii_cmd, ["-n", "é"], output=b"c3\na9\n\n")
+    run(nine, ["ascii", "-dt", *map(str, range(256))], output=bytes(range(256)) + b"\n")
+    error = run(nine, ["ascii", "-c", "41", "g"], output=b" A \n", status=1)
+    if error.stderr.strip() != b"ascii: bad input char g":
+        raise RuntimeError(f"Unexpected ascii error {error.stderr!r}")
+    error = run(ascii_cmd, ["-b1"], status=1)
+    if not error.stderr.startswith(b"usage: ") or (ascii_cmd.name.encode() + b" [-8]") not in error.stderr:
+        raise RuntimeError(f"Unexpected ascii usage {error.stderr!r}")
     if windows:
         timed = run(nine, ["time", r".\9.exe", "awk", "BEGIN {for(i=0;i<60000;i++) n+=i}"])
         match = re.search(rb"(\d+\.\d{3})u (\d+\.\d{3})s (\d+\.\d{3})r", timed.stderr)
