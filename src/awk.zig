@@ -167,7 +167,7 @@ const Engine = struct {
         }
         const source = try e.gpa.dupe(u8, pat);
         errdefer e.gpa.free(source);
-        const matcher = try regexp.Matcher.init(e.gpa, if (pat.len == 0) "[]*" else pat, .{});
+        const matcher = try regexp.Matcher.init(e.gpa, try syntax.regexSource(e.scratch, pat), .{});
         const slot = &e.patterns[e.evict];
         e.evict = (e.evict + 1) % e.patterns.len;
         if (slot.*) |*p| p.deinit(e.gpa);
@@ -262,20 +262,20 @@ const Engine = struct {
         e.fields.items[0] = Value.input(w.written());
         try e.set("NF", Value.count(e.fields.items.len - 1));
     }
-    fn split(e: *Engine, s: Str, sep: Str) ![]const Value {
+    fn split(e: *Engine, s: Str, sep: Str, explicit_regex: bool) ![]const Value {
         const a = e.scratch;
         var parts: std.ArrayList(Value) = .empty;
-        if (s.len == 0) return parts.items;
-        if (eq(sep, " ")) {
+        if (!explicit_regex and s.len == 0) return parts.items;
+        if (!explicit_regex and eq(sep, " ")) {
             var it = std.mem.tokenizeAny(u8, s, " \t\n");
             while (it.next()) |part| try parts.append(a, Value.input(part));
-        } else if (sep.len == 0) {
+        } else if (!explicit_regex and sep.len == 0) {
             var rest = s;
             while (utf.decode(rest)) |r| {
                 try parts.append(a, Value.string(rest[0..r.width]));
                 rest = rest[r.width..];
             }
-        } else if (sep.len == utf.decode(sep).?.width) {
+        } else if (!explicit_regex and sep.len == 1) {
             var it = std.mem.splitSequence(u8, s, sep);
             while (it.next()) |part| try parts.append(a, Value.input(part));
         } else {
@@ -296,7 +296,7 @@ const Engine = struct {
     fn splitRecord(e: *Engine, s: Str) !void {
         e.fields = .empty;
         try e.fields.append(e.scratch, Value.input(s));
-        try e.fields.appendSlice(e.scratch, try e.split(s, try e.setting("FS")));
+        try e.fields.appendSlice(e.scratch, try e.split(s, try e.setting("FS"), false));
         try e.set("NF", Value.count(e.fields.items.len - 1));
     }
 
@@ -456,7 +456,7 @@ const Engine = struct {
         if (args.len < 2) return error.MissingArgument;
         if (eq(name, "split")) {
             const sep = if (args.len > 2) try e.pattern(args[2]) else try e.setting("FS");
-            const parts = try e.split(s, sep);
+            const parts = try e.split(s, sep, args.len > 2 and args[2].kind == .regex);
             const t = try e.array(args[1].text);
             Variables.clear(e.gpa, t);
             for (parts, 1..) |part, i| try Variables.set(e.gpa, t, try std.fmt.allocPrint(a, "{d}", .{i}), part);
