@@ -263,7 +263,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, unvac including incremental restore, vacfs over stdio or namespace, advanced archive options and native mounts pending) |
-| `src/cmd/vbackup` | 28 | Pending |
+| `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and sparse restoration. Parallel writes, mount discovery and NFS commands pending) |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, devnull, ro, fmtarenas for regular files, printarena with Whack decoding, printarenapart, rdarena, verifyarena, venti with in-memory index and standalone arena appends, external index updates and sealing pending) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |

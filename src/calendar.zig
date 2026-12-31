@@ -130,6 +130,10 @@ pub const Civil = struct {
     weekday: usize,
     time: epoch.DaySeconds,
 
+    pub fn localTime(io: Io, path: ?Str, stamp: i64) Civil {
+        return fromSeconds(stamp, Zone.local(io, path, stamp));
+    }
+
     pub fn fromSeconds(utc: i64, zone: Zone) Civil {
         // Shift into one complete Gregorian cycle to handle negative timestamps.
         const local = @as(i128, utc) + zone.offset;

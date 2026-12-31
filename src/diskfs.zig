@@ -56,6 +56,7 @@ pub const Disk = struct {
 /// must be closed before the device. Reads share a single file block cache.
 pub const VentiDisk = struct {
     file: vt.File,
+    reads: u64 = 0,
     a: Allocator,
     mutex: Io.Mutex = .init,
 
@@ -79,6 +80,7 @@ pub const VentiDisk = struct {
     fn read(d: *VentiDisk, io: Io, off: u64, out: []u8) !void {
         try d.mutex.lock(io);
         defer d.mutex.unlock(io);
+        d.reads += 1;
         if (try d.file.readAt(off, out) != out.len) return error.ShortRead;
     }
 };

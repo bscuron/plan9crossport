@@ -224,6 +224,8 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `vbackup [-DiVnv] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
+| `vcat [-z] score` | Restore an image to stdout, leaving free blocks sparse in regular files unless given `-z` |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vsv] [-b size] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
 | `unvac [-TVcdstv] [-h host] archive [file ...]` | List or restore files from a VAC score or score file |
@@ -300,6 +302,13 @@ supports random access and sequential copies, caching a single block per
 level of the pointer tree. `plan9.diskfs.VentiDisk.open` exposes a
 single-file Venti disk as a read-only disk view, including partitions and
 block caching. Keep the client open for the lifetime of the disk.
+
+Set `venti` to the server address before running `vbackup` or `vcat`.
+Backups scan allocated blocks from regular disk images and use
+`plan9.venti.FileBuilder` to reuse unchanged scores from the previous
+snapshot. Pass `-M` to set the mount path, which otherwise defaults to
+the image name. As in plan9port, `-n` skips data changes but publishes
+the root record. Writes are synchronous and single-threaded.
 
 `plan9.vac.Builder` builds directories with indexed metadata and publishes
 a VAC root. `vac` streams file contents and keeps directory metadata in

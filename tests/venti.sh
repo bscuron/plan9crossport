@@ -16,7 +16,7 @@ cleanup() {
     done
     rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac \
-        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list
+        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -56,6 +56,31 @@ printf 'tail\n' >>payload
 "$nine" venti/copy -m "$venti" "$dst" "$(cat archive.vac)"
 "$nine" unvac -c -h "$dst" archive.vac >out
 cmp payload out
+# Ext2 image with 8K blocks, a bitmap and one allocated data block.
+# The expected root scores come from upstream vbackup on the same input.
+dd if=/dev/zero of=disk bs=8192 count=128 2>/dev/null
+put() {
+    printf '%b' "$2" | dd of=disk bs=1 seek="$1" conv=notrunc 2>/dev/null
+}
+put 1024 '\010\000\000\000\200'
+put 1048 '\003'
+put 1056 '\200\000\000\000\200\000\000\000\010'
+put 1080 '\123\357'
+put 8192 '\003\000\000\000\004\000\000\000\005'
+put 24576 '\377'
+put 24591 '\010'
+put 1007616 '\001'
+"$nine" vbackup -m box -M /home disk >record
+score=$(awk 'NR==1 {print $3}' record)
+test "$score" = ext2:9f0b53f3bae8e0829c9515bf7038b5dfa82333ee
+"$nine" vcat "$score" >out
+cmp disk out
+put 1007616 '\002'
+"$nine" vbackup -i -m box -M /home disk "$score" >record
+score=$(awk 'NR==1 {print $3}' record)
+test "$score" = ext2:0debd39f270de667311fa973460fa6e4980c9baf
+"$nine" vcat -z "$score" >out
+cmp disk out
 kill "$dst_pid"
 wait "$dst_pid" 2>/dev/null || :
 dst_pid=

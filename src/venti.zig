@@ -486,38 +486,66 @@ const Tree = struct {
     }
 };
 
+/// Incrementally build a Venti entry from data or directory block scores.
+/// The caller can reuse scores from a previous snapshot without fetching
+/// the underlying blocks. Only the last block may be short.
+pub const FileBuilder = struct {
+    tree: Tree,
+    entry: Entry,
+    levels: []u8,
+
+    pub fn init(a: Alloc, c: *Client, base: u8, psize: u32, dsize: u32) !FileBuilder {
+        if (base != data_type and base != dir_type) return error.InvalidType;
+        if (psize < 256 or dsize < 256) return error.InvalidBlockSize;
+        const entry = Entry{ .kind = base, .psize = psize, .dsize = dsize };
+        _ = try entry.pack();
+        const levels = try a.alloc(u8, try std.math.mul(usize, psize, 8));
+        var tree = Tree{ .client = c, .base = base, .levels = undefined };
+        for (&tree.levels, 0..) |*level, i| level.* = levels[i * psize ..][0..psize];
+        return .{ .entry = entry, .tree = tree, .levels = levels };
+    }
+
+    pub fn deinit(b: *FileBuilder, a: Alloc) void {
+        a.free(b.levels);
+    }
+
+    pub fn append(b: *FileBuilder, link: Score, n: usize) !void {
+        if (n == 0 or n > b.entry.dsize or b.entry.size % b.entry.dsize != 0) return error.InvalidBlockSize;
+        b.entry.size = try std.math.add(u48, b.entry.size, @intCast(n));
+        try b.tree.push(0, link);
+    }
+
+    pub fn finish(b: *FileBuilder) !Entry {
+        var e = b.entry;
+        const tree = &b.tree;
+        if (e.size == 0) return e;
+        for (0..8) |i| {
+            if (i == tree.highest and tree.used[i] == 20) {
+                e.link = tree.levels[i][0..20].*;
+                e.kind += @intCast(i);
+                if (e.size != e.dsize) e.flags |= Entry.local;
+                return e;
+            }
+            try tree.flush(@intCast(i));
+        }
+        return error.FileTooBig;
+    }
+};
+
 /// Write data or directory blocks with pointer blocks built incrementally.
 /// Memory use is bounded by the tree depth, independent of the file length.
 pub fn writeFile(a: Alloc, c: *Client, in: *Io.Reader, base: u8, psize: u32, dsize: u32) !Entry {
-    if (base != data_type and base != dir_type) return error.InvalidType;
-    if (psize < 256 or dsize < 256) return error.InvalidBlockSize;
-    var e = Entry{ .kind = base, .psize = psize, .dsize = dsize };
-    _ = try e.pack();
+    var b = try FileBuilder.init(a, c, base, psize, dsize);
+    defer b.deinit(a);
     const buf = try a.alloc(u8, dsize);
     defer a.free(buf);
-    const levels = try a.alloc(u8, try std.math.mul(usize, psize, 8));
-    defer a.free(levels);
-    var tree = Tree{ .client = c, .base = base, .levels = undefined };
-    for (&tree.levels, 0..) |*level, i| level.* = levels[i * psize ..][0..psize];
     while (true) {
         const n = try in.readSliceShort(buf);
         if (n == 0) break;
-        e.size = try std.math.add(u48, e.size, @intCast(n));
-        const link = try c.write(base, truncate(base, buf[0..n]));
-        try tree.push(0, link);
+        try b.append(try c.write(base, truncate(base, buf[0..n])), n);
         if (n < dsize) break;
     }
-    if (e.size == 0) return e;
-    for (0..8) |i| {
-        if (i == tree.highest and tree.used[i] == 20) {
-            e.link = tree.levels[i][0..20].*;
-            e.kind += @intCast(i);
-            if (e.size != dsize) e.flags |= Entry.local;
-            return e;
-        }
-        try tree.flush(@intCast(i));
-    }
-    return error.FileTooBig;
+    return b.finish();
 }
 
 test "sparse multi-level Venti file reads span leaf boundaries without RPC" {
