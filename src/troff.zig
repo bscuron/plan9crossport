@@ -64,7 +64,9 @@ const Font = struct {
     }
 };
 const Raster = @import("raster.zig").Raster;
+const Running = @import("msmacros.zig").Running;
 const Device = struct {
+    running: ?Running = null,
     raster: ?*Raster = null,
     a: Allocator,
     out: *Io.Writer,
@@ -121,6 +123,12 @@ const Device = struct {
     fn startPage(d: *Device, size: i64) !void {
         if (d.active) return;
         d.active = true;
+        if (d.running) |layout| {
+            try d.out.writeAll("\n\n\n");
+            if (d.page > 1) try Running.line(layout.header, d.a, d.page, d.out) else try d.out.writeByte('\n');
+            try d.out.writeAll("\n\n");
+            d.y = 6;
+        }
         if (d.mode != .device) return;
         if (d.page == 1) try d.out.writeAll("V0\n");
         try d.out.print("p{d}\n", .{d.page});
@@ -134,6 +142,11 @@ const Device = struct {
             try d.out.print("V{d}\n", .{if (d.active) d.page_len else @as(i64, 0)});
             if (final) try d.out.writeAll("x stop\n");
         } else if (d.active and d.mode == .terminal) try repeat(d.out, '\n', d.page_len - d.y) else if (d.active and d.mode == .ascii) try d.out.writeByte('\n');
+        if (d.active) if (d.running) |layout| {
+            try d.out.writeAll("\n\n");
+            try Running.line(layout.footer, d.a, d.page, d.out);
+            try d.out.writeAll("\n\n\n");
+        };
         d.raster = null; // troff2png takes the first page only.
         d.active = false;
         d.page += 1;
@@ -250,6 +263,8 @@ const Formatter = struct {
     length: i64 = 4680,
     indent: i64 = 0,
     prior_indent: i64 = 0,
+    underline: i64 = 0,
+    underline_face: usize = 2,
     no_space: bool = false,
     temp: ?i64 = null,
     center: i64 = 0,
@@ -277,7 +292,6 @@ const Formatter = struct {
     fuel: usize = 1000000,
     manual: bool = false,
     manuscript: bool = false,
-    footer: Str = "",
     html: ?@import("htmlroff.zig").Renderer = null,
     fn terminal(f: *Formatter) bool {
         return f.d.mode == .terminal;
@@ -664,11 +678,16 @@ const Formatter = struct {
     }
     fn add(f: *Formatter, raw: Str, special: bool) !void {
         const code = if (special) raw else f.translations.get(raw) orelse raw;
-        try f.word.append(f.d.a, .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special), .gap = f.inner_gap });
+        var style = f.style;
+        if (f.underline > 0 and (!f.terminal() or (!special and (code.len > 1 or (code.len == 1 and std.ascii.isAlphanumeric(code[0])))))) style.face = f.underline_face;
+        try f.word.append(f.d.a, .{ .style = style, .code = code, .special = special, .width = try f.d.width(style, code, special), .gap = f.inner_gap });
         f.input_x += f.word.items[f.word.items.len - 1].width;
         f.inner_gap = 0;
     }
     fn text(f: *Formatter, input: Str) !void {
+        defer if (f.underline > 0) {
+            f.underline -= 1;
+        };
         var s = input;
         if (s.len == 0 or (!f.fill and trim(s).len == 0)) {
             try f.appendWord();
@@ -869,6 +888,14 @@ const Formatter = struct {
             f.patterns.threshold = if (arg.len == 0) 160 else f.value(arg, 'u');
             return;
         }
+        if (eq(cmd, "ul")) {
+            f.underline = if (arg.len == 0) 1 else f.value(arg, 'u');
+            return;
+        }
+        if (eq(cmd, "uf")) {
+            f.underline_face = std.math.clamp(std.fmt.parseInt(usize, arg, 10) catch 2, 1, face_names.len);
+            return;
+        }
         if (eq(cmd, "hc")) {
             f.hyphen_char = if (utf.decode(arg)) |rune| rune.value else null;
             return;
@@ -1006,6 +1033,7 @@ const Formatter = struct {
         }
         if (eq(cmd, "sp")) {
             const amount = if (arg.len == 0) f.spacing else f.value(arg, 'v');
+            if (f.d.running != null and f.d.page > 1 and !f.d.active) return;
             if (!f.no_space and amount > 0) try f.output(&.{}, 0, amount);
             return;
         }
@@ -1072,7 +1100,10 @@ const Formatter = struct {
         if (depth == 0 and f.manuscript) {
             const ms = try @import("msmacros.zig").Manuscript.parse(f.io, f.d.a, input, f.terminal(), f.html != null);
             f.length = if (f.terminal()) 60 else 4320;
-            f.footer = ms.footer;
+            if (f.terminal()) {
+                f.d.running = ms.running;
+                f.d.page_len = 60;
+            }
             if (f.html) |*html| html.face = 0;
             try f.process(ms.body, depth);
         } else if (depth == 0 and f.manual) {
@@ -1087,14 +1118,6 @@ const Formatter = struct {
         if (f.end_macro.len > 0) try f.fire(f.end_macro);
         try f.appendWord();
         try f.flush(false);
-        if (f.terminal() and f.footer.len != 0 and f.d.y < 62) {
-            try f.d.space(62 - f.d.y, 10);
-            f.center = 1;
-            f.indent = 0;
-            f.length = 60;
-            f.style = .{};
-            try f.text(f.footer);
-        }
         if (f.d.active) try f.pageTraps(true);
         try f.d.pageEnd(true);
     }

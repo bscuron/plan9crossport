@@ -754,7 +754,7 @@ It expects a built plan9port at `../plan9port` or the directory named by
 `PLAN9`. The Zig tests run independently and use an ephemeral loopback TCP socket.
 
 For larger text fixtures, run `sh tests/awk.sh`, `sh tests/editors.sh`,
-`sh tests/troff.sh` and `sh tests/generators.sh`. The generator comparisons
+`sh tests/troff.sh`, `sh tests/manuscript.sh` and `sh tests/generators.sh`. The generator comparisons
 compile the resulting C with the host compiler. To compare terminal output
 for every installed manual page, run `python3 tests/manual-pages.py --report`.
 This reports formatting differences and reference crashes separately. Omit

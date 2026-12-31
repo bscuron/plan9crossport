@@ -254,7 +254,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/touch.c` | 1 | Partial |
 | `src/cmd/tpic` | 21 | Partial (TeX layout backend, labels and shapes. Dash rounding, pen changes, degenerate dimensions and advanced pic syntax pending) |
 | `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
-| `src/cmd/troff` | 28 | Partial (UTF device output, terminal output, simple macros, strings, registers and nested line diversions, input, page and end traps. Advanced layout, refilling diverted lines, and requests pending. Plain TeX and legacy suffix and digram hyphenation, .ha, .ht and .hw supported) |
+| `src/cmd/troff` | 28 | Partial (UTF device output, terminal output, simple macros, strings, registers and nested line diversions, input, page and end traps. Terminal -man matches 303 installed pages with successful C runs. Terminal -ms supports pagination, running titles, abstracts, numbered headings, lists and displays. Advanced layout, footnotes, refilling diverted lines, and requests pending. Plain TeX and legacy suffix and digram hyphenation, .ha, .ht and .hw supported) |
 | `src/cmd/troff2html` | 3 | Partial (UTF device, manual links, entities, indentation. Nested attributes and diagnostic parity pending) |
 | `src/cmd/unicode.c` | 1 | Partial |
 | `src/cmd/uniq.c` | 1 | Partial |
