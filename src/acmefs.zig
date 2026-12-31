@@ -2217,9 +2217,9 @@ const View = struct {
         if (eq(cmd, "Open")) return v.key(15);
         if (eq(cmd, "Dump")) return v.requestEntry(.dump, "");
         if (eq(cmd, "Run")) return v.key(18);
-        if (eq(cmd, "Edit")) return v.key(5);
+        if (eq(cmd, "Edit")) return v.requestEntry(.edit, "");
         if (eq(cmd, "Look")) {
-            if (w.dot.start == w.dot.end) return v.key(6);
+            if (w.dot.start == w.dot.end) return v.requestEntry(.look, "");
             search(w, w.doc.body.items[w.dot.start..w.dot.end], w.dot.end) catch |err| {
                 v.warning = @errorName(err);
             };
@@ -2404,17 +2404,25 @@ const View = struct {
             }
         }
     }
-    fn vertical(text: Str, pos: usize, down: bool) usize {
-        const start = if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
-        const column = runes(text[start..pos]);
-        const next = if (down) blk: {
-            const stop = std.mem.findScalar(u8, text[pos..], '\n') orelse return text.len;
-            break :blk pos + stop + 1;
-        } else if (start == 0) return 0 else if (std.mem.findScalarLast(u8, text[0 .. start - 1], '\n')) |i| i + 1 else 0;
-        const line = text[next..];
-        const end = std.mem.findScalar(u8, line, '\n') orelse line.len;
-        const limit = if (end != line.len and end > 0 and line[end - 1] == '\r') end - 1 else end;
-        return next + advance(line[0..limit], 0, column);
+    // Positions are UTF-8 byte offsets. Treat a CRLF pair as a single
+    // line break even when traversing backwards from a blank line.
+    fn lineEdge(text: Str, pos: usize, end: bool) usize {
+        if (!end) return if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
+        const stop = pos + (std.mem.findScalar(u8, text[pos..], '\n') orelse return text.len);
+        return if (stop > pos and text[stop - 1] == '\r') stop - 1 else stop;
+    }
+    fn eraseStart(text: Str, pos: usize, k: u32) usize {
+        if (pos == 0 or text[pos - 1] == '\n') return cursorLeft(text, pos);
+        if (k == 21) return lineEdge(text, pos, false);
+        // Ctrl-W skips punctuation, then consumes one alphanumeric run.
+        var at = pos;
+        var found = false;
+        while (at > 0 and text[at - 1] != '\n') {
+            const prev = cursorLeft(text, at);
+            if (word(text[prev])) found = true else if (found) break;
+            at = prev;
+        }
+        return at;
     }
     fn requestEntry(v: *View, prompt: Prompt, name: Str) !void {
         v.entry.clearRetainingCapacity();
@@ -2900,7 +2908,7 @@ const View = struct {
         if (v.tagging) {
             v.clampTag(text);
             selection = dot.*;
-            if (k == 1 or k == 0xf100 + 'a') {
+            if (k == 2 or k == 0xf100 + 'a') {
                 dot.* = .{ .start = 0, .end = text.len };
                 v.cursor = text.len;
                 return;
@@ -2943,7 +2951,20 @@ const View = struct {
                 v.prompt = .none;
                 return;
             },
-            21 => return v.changeEntry(w, 0, text.len, ""),
+            1, 5 => {
+                const at = if (selection.start != selection.end) selection.start else v.cursor;
+                v.cursor = lineEdge(text, at, k == 5);
+                if (editing_tag) dot.* = zero;
+                return;
+            },
+            21, 23 => {
+                if (selection.start != selection.end) return v.changeEntry(w, selection.start, selection.end, "");
+                return v.changeEntry(w, eraseStart(text, v.cursor, k), v.cursor, "");
+            },
+            0xf00e, 0x80 => {
+                if (editing_tag and v.header == null) w.tag_expanded = k == 0x80;
+                return;
+            },
             0xf011 => {
                 v.cursor = previous(text, v.cursor);
                 return;
@@ -3119,7 +3140,7 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
-            1, 0xf100 + 'a' => {
+            2, 0xf100 + 'a' => {
                 w.dot = .{ .start = 0, .end = text.len };
                 v.selection_owner = w.id;
             },
@@ -3138,10 +3159,10 @@ const View = struct {
                 };
                 if (data.len != 0) try v.paste(w, where, data);
             },
-            25, 26, 0xf100 + 'z' => try w.history(v.host, k == 25),
+            25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
             18 => return v.requestEntry(.run, ""),
-            5 => return v.requestEntry(.edit, ""),
-            6, 0xf100 + 'f' => return v.requestEntry(.look, ""),
+            7 => return v.requestEntry(.edit, ""),
+            6, 12, 0xf100 + 'f' => return v.requestEntry(.look, ""),
             15, 0xf100 + 'o' => return v.requestEntry(.open, ""),
             19, 0xf100 + 's' => {
                 if (w.name_len == 0) return v.requestEntry(.put, "");
@@ -3155,14 +3176,19 @@ const View = struct {
                 _ = try v.newWindow();
                 return;
             },
-            23 => {
+            16 => {
                 v.cycle();
                 return;
             },
             0xf00f, 0xf013 => return v.scroll(w, k == 0xf013, null),
-            0xf011, 0xf012, 0xf00d, 0xf018, 0xf00e, 0x80 => {
+            0xf00e, 0x80 => {
+                const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
+                const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
+                return v.scroll(w, k == 0x80, lines / 3);
+            },
+            0xf011, 0xf012, 0xf00d, 0xf018, 1, 5 => {
                 const pos = switch (k) {
-                    0xf00e, 0x80 => vertical(text, where.start, k == 0x80),
+                    1, 5 => lineEdge(text, where.start, k == 5),
                     0xf011 => cursorLeft(text, where.start),
                     0xf012 => cursorRight(text, where.end),
                     0xf00d => @as(usize, 0),
@@ -3171,13 +3197,13 @@ const View = struct {
                 w.dot = .{ .start = pos, .end = pos };
             },
             10 => try v.insertBreak(w, where),
-            8, 127, 21, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
+            8, 127, 21, 23, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (k == 8 or k == 127) {
                     if (where.start == where.end) {
                         if (k == 8) where.start = cursorLeft(text, where.start) else where.end = cursorRight(text, where.end);
                     }
-                } else if (k == 21) {
-                    while (where.start != 0 and text[where.start - 1] != '\n') where.start -= 1;
+                } else if (k == 21 or k == 23) {
+                    if (where.start == where.end) where.start = @max(@min(where.start, w.origin), eraseStart(text, where.start, k));
                 } else try @import("utf.zig").write(&writer, @intCast(k));
                 try w.replace(v.host, where, writer.buffered());
             },
@@ -3614,14 +3640,16 @@ test "Acme Unicode movement, forward delete, clip and branching undo" {
     defer view.entry.deinit(a);
     defer view.clip.deinit(a);
     try w.replace(&h, zero, "ab\nλ🚀\nZ");
-    try view.key(0xf00e);
+    try view.key(0xf011);
+    try view.key(0xf011);
+    try view.key(0xf011);
     try t.expectEqual(5, w.dot.start);
     try view.key(127);
     try t.expectEqualStrings("ab\nλ\nZ", w.doc.body.items);
     try view.key(26);
     try t.expectEqualStrings("ab\nλ🚀\nZ", w.doc.body.items);
     try view.key(25);
-    try view.key(1);
+    try view.key(2);
     try view.key(24);
     try t.expectEqual(0, w.doc.body.items.len);
     try view.key(22);
@@ -3877,7 +3905,8 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try t.expectEqualStrings("a\r\n  β\r\n  ", w.doc.body.items);
     try t.expectEqualStrings("KI0 6 0 6 a\r\n  β\nKI6 10 0 4 \r\n  \n", w.events.items);
     try v.key(26);
-    try v.key(0xf00e);
+    try v.key(1);
+    try v.key(0xf011);
     try t.expectEqual(1, w.dot.start);
     try v.key(0xf012);
     try t.expectEqual(3, w.dot.start);
@@ -4010,6 +4039,11 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     const w = try v.newWindow();
     for (0..1000) |_| try w.doc.body.appendSlice(a, "x\r\n");
     w.dot = .{ .start = 3, .end = 4 };
+    try v.key(0x80);
+    try t.expectEqual(6, w.origin);
+    try v.key(0xf00e);
+    try t.expectEqual(0, w.origin);
+    try t.expectEqual(3, w.dot.start);
     try v.key(0xf013);
     try t.expectEqual(12, w.origin);
     try t.expectEqual(3, w.dot.start);
@@ -4041,7 +4075,7 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     defer v.clip.deinit(a);
     const w = try v.newWindow();
     try w.doc.body.appendSlice(a, "αλΩ\nλΩ\n");
-    try v.key(6);
+    try v.key(12);
     try v.key('λ');
     try v.key(10);
     try t.expectEqual(2, w.dot.start);
@@ -4530,7 +4564,7 @@ test "Acme row and column tag editing preserves body and prompts before running 
     try v.mouse(.{ .buttons = 1, .x = View.gutter + 2, .y = 2, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = View.gutter + 2, .y = 2, .time = 2 });
     try t.expectEqual(0, v.header.?);
-    try v.key(1);
+    try v.key(2);
     for ([_]u32{ 'λ', ' ', 'N', 'e', 'w', 'c', 'o', 'l' }) |k| try v.key(k);
     try v.paint();
     try t.expectEqualStrings("λ Newcol", h.headers[0].contents(0));
@@ -4542,9 +4576,9 @@ test "Acme row and column tag editing preserves body and prompts before running 
     try v.mouse(.{ .buttons = 1, .x = cx, .y = v.top + 2, .time = 5 });
     try v.mouse(.{ .buttons = 0, .x = cx, .y = v.top + 2, .time = 6 });
     try t.expectEqual(2, v.header.?);
-    try v.key(1);
+    try v.key(2);
     for ("echo pending") |c| try v.key(c);
-    try v.key(1);
+    try v.key(2);
     try v.paint();
     try v.mouse(.{ .buttons = 2, .x = cx, .y = v.top + 2, .time = 7 });
     try t.expectEqual(.run, v.prompt);
@@ -4875,7 +4909,7 @@ test "middle-left Acme chord supplies a selection from another file and its rune
     const src = try v.newWindow();
     try src.rename(a, "dir/ψ");
     try src.write(&h, .body, "λ's");
-    try v.key(1);
+    try v.key(2);
     const dst = try v.newWindow();
     try dst.write(&h, .tag, "echo ");
     const x = View.gutter + try font.stringWidth(View.file_text) + 1;
@@ -5553,4 +5587,48 @@ test "Acme B2 Delcol in an empty column leaves neighboring files and their tags 
     try v.selectedCommand(discard, "Delete");
     try t.expect(discard.deleted and !keep.deleted and h.error_window == null);
     try t.expectEqual(keep.id, v.focus);
+}
+
+test "Acme Ctrl-A E W U edit UTF-8 lines in the body and tags" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "a\r\nβ zip_π!?\r\nnext");
+    w.dot = .{ .start = 6, .end = 7 };
+    try v.key(1);
+    try t.expectEqual(3, w.dot.start);
+    try v.key(5);
+    try t.expectEqual("a\r\nβ zip_π!?".len, w.dot.start);
+    try v.key(23);
+    try t.expectEqualStrings("a\r\nβ \r\nnext", w.doc.body.items);
+    try v.key(21);
+    try t.expectEqualStrings("a\r\n\r\nnext", w.doc.body.items);
+    try v.key(23);
+    try t.expectEqualStrings("a\r\nnext", w.doc.body.items);
+    try v.key(7);
+    try t.expectEqual(.edit, v.prompt);
+    try v.key(27);
+    try v.key(12);
+    try t.expectEqual(.look, v.prompt);
+    try v.key(27);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    for (" foo") |c| try v.key(c);
+    try v.key(1);
+    try t.expectEqual(0, v.cursor);
+    try v.key(5);
+    try t.expectEqual(w.tag.items.len, v.cursor);
+    try v.key(23);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, " "));
+    try v.key(0xf00e);
+    try t.expect(!w.tag_expanded);
+    try v.key(0x80);
+    try t.expect(w.tag_expanded);
 }

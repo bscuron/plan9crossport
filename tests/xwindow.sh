@@ -134,7 +134,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 e.xkey.state=ControlMask;
                 int openlist=!strcmp(argv[1],"openlist"), closelist=!strcmp(argv[1],"closelist");
                 int edit=openlist || closelist || !strcmp(argv[1],"addressed");
-                e.xkey.keycode=XKeysymToKeycode(d,edit?'e':'r');
+                e.xkey.keycode=XKeysymToKeycode(d,edit?'g':'r');
                 XSendEvent(d,w,False,KeyPressMask,&e);
                 e.xkey.state=0;
                 const char *script=openlist?"B <echo collected\n":closelist?"D <echo collected\n":edit?"1|wc -c\n":!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
@@ -164,6 +164,22 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     if(reverse) e.xbutton.state=ShiftMask;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
                     if(acme){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
+                    if(reverse){
+                        // Fixed/15 is 9 pixels wide. The third abc starts at
+                        // column eight. Look places the mouse 4 pixels in.
+                        XSync(d,False);
+                        int rx,ry,x,y;
+                        unsigned mask;
+                        Window child,rt;
+                        for(int wait=0;wait<100;wait++){
+                            if(XQueryPointer(d,w,&rt,&child,&rx,&ry,&x,&y,&mask) && x==92 && y==59) break;
+                            usleep(20000);
+                        }
+                        if(x!=92 || y!=59){
+                            fprintf(stderr,"reverse search pointer at %d,%d instead of 92,59\n",x,y);
+                            return 42;
+                        }
+                    }
                     if(tag || reverse){
                         e.xkey.type=KeyPress;
                         e.xkey.state=0;
