@@ -849,3 +849,11 @@ printf '.PP\nOne\n.SH\nHeader\n.LP\nBody\n' > "$tmp/input"
 compare troff -ms
 printf 'n\nX ,p\nb %s\nn\n' "$tmp/lines" > "$tmp/input"
 compare sam -d "$tmp/lines" "$tmp/created"
+
+compare osxvers
+if test "$(uname)" != Darwin; then
+    ( export BROWSER=/bin/echo
+      compare web
+      compare web "$tmp/lines" 'https://example.invalid/a b'
+    )
+fi

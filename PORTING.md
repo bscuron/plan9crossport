@@ -65,12 +65,12 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/label` | 1 | Partial |
 | `bin/lc` | 1 | Partial |
 | `bin/lookman` | 1 | Partial |
-| `bin/macedit` | 1 | Pending |
+| `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
 | `bin/man` | 1 | Partial (indexed paths, terminal pages and troff output. Preview modes and advanced macro layout pending) |
 | `bin/mount` | 1 | Pending |
 | `bin/nobs` | 1 | Partial |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
-| `bin/osxvers` | 1 | Pending |
+| `bin/osxvers` | 1 | Partial (sw_vers on macOS, native test pending) |
 | `bin/ps` | 1 | Pending |
 | `bin/psfonts` | 1 | Pending |
 | `bin/psu` | 1 | Pending |
@@ -95,8 +95,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/upas` | 6 | Pending |
 | `bin/venti` | 1 | Pending |
 | `bin/vmount` | 1 | Pending |
-| `bin/vwhois` | 1 | Pending |
-| `bin/web` | 1 | Pending |
+| `bin/vwhois` | 1 | Partial (plumb to seemail) |
+| `bin/web` | 1 | Partial (one browser executable, file URLs and remote flags. Windows uses Explorer) |
 | `bin/wintext` | 1 | Partial (Acme, 9term and tmux, live window testing pending) |
 | `bin/wmail` | 1 | Pending |
 | `bin/yesterday` | 1 | Pending |

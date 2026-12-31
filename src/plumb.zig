@@ -97,6 +97,9 @@ fn usage() u8 {
     return 1;
 }
 pub fn run(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Map, argv: []const [:0]const u8) !u8 {
+    return send(io, gpa, user, env, argv, .stdin());
+}
+fn send(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Map, argv: []const [:0]const u8, source: Io.File) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -153,7 +156,7 @@ pub fn run(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Ma
     }
     if (input) {
         var buf: [8192]u8 = undefined;
-        var r = Io.File.stdin().readerStreaming(io, &buf);
+        var r = source.readerStreaming(io, &buf);
         m.data = try r.interface.allocRemaining(a, .unlimited);
         if (m.lookup("action") == null) try m.addAttrs(a, "action=showdata");
     }
@@ -174,4 +177,33 @@ pub fn run(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Ma
     }
     _ = try session.client.call(.{ .kind = .Tclunk, .fid = 2 });
     return 0;
+}
+
+pub fn macedit(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
+    if (args.len == 0) return 1;
+    const path = args[0];
+    if (std.mem.indexOfScalar(u8, path, ' ') == null) return run(io, gpa, user, env, &.{ "-d", "edit", "--", path });
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const name = try gpa.dupe(u8, std.fs.path.basename(path));
+    defer gpa.free(name);
+    std.mem.replaceScalar(u8, name, ' ', '_');
+    const attrs = try std.fmt.allocPrintSentinel(gpa, "action=showdata filename=/BadName/{s}", .{name}, 0);
+    defer gpa.free(attrs);
+    return send(io, gpa, user, env, &.{ "-i", "-d", "edit", "-a", attrs }, file);
+}
+
+pub fn vwhois(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
+    const pid = switch (@import("builtin").os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    var status: u8 = 0;
+    for (args) |sender| {
+        const attrs = try std.fmt.allocPrintSentinel(gpa, "filetype=vwhois digest={s}.{d} mailtype=new sender={s}", .{ sender, pid, sender }, 0);
+        defer gpa.free(attrs);
+        status = try run(io, gpa, user, env, &.{ "-d", "seemail", "-a", attrs, "Mail/mbox/XXXvwhois" });
+    }
+    return status;
 }

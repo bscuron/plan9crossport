@@ -163,6 +163,8 @@ are separate processes and require an installation of their own.
 | `bundle` | Generate a self-extracting shell archive of text files |
 | `sam -d`, `ssam` | Apply addressed edits, substitutions, loops and undo across text buffers |
 | `samsave` | Save recovered editor text with a prompt or `-f` |
+| `web`, `osxvers` | Launch a browser for links or local files and report the macOS compiler flag |
+| `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
