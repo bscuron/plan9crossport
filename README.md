@@ -332,7 +332,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
 - **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle
   buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
   press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
-  or reload. Right-click a directory entry to open it.
+  or reload. Right-click a directory entry to open it. Ctrl-O and
+  right-click also accept sam addresses such as `file.zig:42` or
+  `file.zig:#5,#8`.
 - **Text.** Double-click a word, a line boundary or inside paired brackets
   to select text. Right-click a word to look it up. Hold the left button
   and click the middle or right button to cut or paste. Ctrl-A/C/X/V
