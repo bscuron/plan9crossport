@@ -210,6 +210,7 @@ are separate processes and require an installation of their own.
 | `scat [directory]` | Look up planets, query optional .scat catalogs, and display sky charts or write them as Plan 9 images |
 | `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
 | `src [-n] [-s symbol] executable ...` | Find script paths or source lines from embedded ELF DWARF. Print with -n or open through B |
+| `core [directory or file ...]` | List ELF core file summaries in descending time order. Defaults to COREDIR or the current directory |
 | `primes starting [ending]` | Print the next prime or all primes in an inclusive interval |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
