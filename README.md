@@ -500,6 +500,11 @@ captures in UTF-8 replacements.
 
 ## Verification
 
+On a Windows desktop, run `zig test src/win32_smoke.zig -luser32 -lgdi32`
+to check color order, scanline orientation, Unicode input, mouse events and
+window closure. The test opens its own window. Cross-compilation checks the
+API bindings and linking only.
+
 Run `sh tests/venti.sh` on Unix to exercise local arena creation, serving,
 copying a VAC archive between stores and reopening read-only. It uses
 temporary regular files and Unix sockets and requires no external service.

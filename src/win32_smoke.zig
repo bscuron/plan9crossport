@@ -1,0 +1,50 @@
+// Native, interactive desktop test. Run explicitly on a Windows desktop:
+// zig test src/win32_smoke.zig -luser32 -lgdi32
+const std = @import("std");
+const Window = @import("win32window.zig");
+const win = std.os.windows;
+const draw = @import("draw.zig");
+const t = std.testing;
+extern "user32" fn GetDC(win.HWND) callconv(.winapi) ?win.HDC;
+extern "user32" fn ReleaseDC(win.HWND, win.HDC) callconv(.winapi) i32;
+extern "gdi32" fn GetPixel(win.HDC, i32, i32) callconv(.winapi) u32;
+extern "user32" fn PostMessageW(win.HWND, u32, usize, isize) callconv(.winapi) i32;
+
+test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse input" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var w: Window = undefined;
+    try w.open(t.io, t.allocator, &env, "Plan 9 display test", 256, 128);
+    defer w.close();
+    var frame = try @import("memdraw.zig").Image.init(t.allocator, draw.Rect(0, 0, 256, 128), draw.XRGB32);
+    defer frame.deinit();
+    frame.put(draw.Pt(4, 3), 0xff0000);
+    frame.put(draw.Pt(4, 124), 0x0000ff);
+    try w.present(frame);
+    {
+        const dc = GetDC(w.hwnd) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(w.hwnd, dc);
+        // GetPixel returns COLORREF in 0x00bbggrr order.
+        try t.expectEqual(0x0000ff, GetPixel(dc, 4, 3));
+        try t.expectEqual(0xff0000, GetPixel(dc, 4, 124));
+    }
+    try t.expect(PostMessageW(w.hwnd, 0x102, 0xd83d, 0) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x102, 0xde80, 0) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x201, 1, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x202, 0, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x10, 0, 0) != 0);
+    var key = false;
+    var button = false;
+    for (0..100) |_| {
+        if (!try w.waitEvent(100)) continue;
+        switch (try w.event()) {
+            .key => |k| key = key or k == 0x1f680,
+            .mouse => |m| button = button or (m.x == 5 and m.y == 7 and m.buttons == 1),
+            .expose => try w.present(frame),
+            .close => break,
+            else => {},
+        }
+    } else return error.NoClose;
+    try t.expect(key and button);
+}
