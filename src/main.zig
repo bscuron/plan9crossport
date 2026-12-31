@@ -82,6 +82,13 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct
             }
         },
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
+        .read => return @import("lines.zig").read(io, args, out),
+        .uniq => return @import("lines.zig").uniq(io, args, out),
+        .zerotrunc => {
+            var buf: [4096]u8 = undefined;
+            var input = Io.File.stdin().readerStreaming(io, &buf);
+            _ = try input.interface.streamDelimiterEnding(out, 0);
+        },
         .sleep => {
             if (args.len == 0) return 0;
             const seconds = fs.number(args[0], 10);

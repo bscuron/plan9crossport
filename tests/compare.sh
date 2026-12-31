@@ -4,7 +4,7 @@ set -eu
 ref=${PLAN9:-../plan9port}/bin
 nine=${NINE:-zig-out/bin/9}
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
+trap 'rm -f "$tmp/lines" "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
 printf 'a\rb\t\342\202\254\n\000\377\360\237\230\200\302' > "$tmp/input"
 compare() {
     cmd=$1
@@ -18,6 +18,15 @@ compare() {
 }
 compare echo -n a '' b
 compare echo
+compare zerotrunc
+compare read
+compare read -m
+compare read -n2 "$tmp/input" "$tmp/input"
+printf "a x\nb x\nc y\nc y\nz" > "$tmp/lines"
+for mode in -c -d -u -s; do
+    compare uniq "$mode" -1 "$tmp/lines"
+    compare uniq "$mode" +1 "$tmp/lines"
+done
 compare basename -d /foo
 compare basename /a/b.txt .txt
 compare cleanname -d /a/b ../c /x //x/./y/..
@@ -72,5 +81,5 @@ compare unicode 0030-0039 1f600-1f601
 printf 'abcdef\000123456\000日本語の文字\n\377bad\302' > "$tmp/input"
 compare unutf
 compare strings
-compare strings IDEA.md "$tmp/input"
+compare strings README.md "$tmp/input"
 compare strings src/main.zig

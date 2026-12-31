@@ -221,7 +221,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/proof` | 7 | Pending |
 | `src/cmd/ramfs.c` | 1 | Partial |
 | `src/cmd/rc` | 29 | Pending |
-| `src/cmd/read.c` | 1 | Pending |
+| `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Pending |
 | `src/cmd/resample.c` | 1 | Pending |
 | `src/cmd/rio` | 29 | Pending |
@@ -257,7 +257,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/troff` | 28 | Pending |
 | `src/cmd/troff2html` | 3 | Pending |
 | `src/cmd/unicode.c` | 1 | Partial |
-| `src/cmd/uniq.c` | 1 | Pending |
+| `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Pending |
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Pending |
@@ -268,7 +268,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Pending |
 | `src/cmd/yacc.c` | 1 | Pending |
-| `src/cmd/zerotrunc.c` | 1 | Pending |
+| `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial |
 | `src/lib9p` | 15 | Pending |
 | `src/lib9pclient` | 20 | Partial |

@@ -15,5 +15,8 @@ pub const Command = enum {
     touch,
     mtime,
     fsize,
+    read,
+    uniq,
+    zerotrunc,
     sleep,
 };
