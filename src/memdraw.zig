@@ -719,3 +719,28 @@ pub fn mempoly(dst: Image, points: []const P, end0: u32, end1: u32, radius: i32,
     const d = draw.subpt(sp, points[0]);
     for (points[1..], 1..) |p, i| try memline(dst, points[i - 1], p, if (i == 1) end0 else 1, if (i == points.len - 1) end1 else 1, radius, src, draw.addpt(d, points[i - 1]), op);
 }
+
+test "paint strokes match libmemdraw scanlines" {
+    var im = try Image.init(std.testing.allocator, draw.Rect(0, 0, 13, 13), draw.GREY1);
+    defer im.deinit();
+    var ink = try Image.init(std.testing.allocator, draw.Rect(0, 0, 1, 1), draw.RGB24);
+    defer ink.deinit();
+    ink.put(draw.ZP, 0xffffff);
+    ink.repl = true;
+    ink.clipr = draw.Rect(-64, -64, 64, 64);
+
+    // Each word is one row, leftmost pixel in the high bit.
+    const Stroke = struct { from: P, to: P, radius: i32, rows: [13]u16 };
+    const strokes = [_]Stroke{
+        .{ .from = draw.Pt(2, 3), .to = draw.Pt(10, 8), .radius = 2, .rows = .{ 0x0000, 0x7000, 0xfc00, 0xfe00, 0xff80, 0x7fc0, 0x1ff0, 0x0ff8, 0x03f8, 0x01f8, 0x0070, 0x0000, 0x0000 } },
+        .{ .from = draw.Pt(14, -3), .to = draw.Pt(-1, 12), .radius = 1, .rows = .{ 0x0078, 0x00f8, 0x01f0, 0x03e0, 0x07c0, 0x0f80, 0x1f00, 0x3e00, 0x7c00, 0xf800, 0xf000, 0xe000, 0xc000 } },
+        .{ .from = draw.Pt(1, 11), .to = draw.Pt(9, 1), .radius = 0, .rows = .{ 0x0000, 0x0040, 0x0080, 0x0180, 0x0300, 0x0200, 0x0400, 0x0800, 0x1800, 0x3000, 0x2000, 0x4000, 0x0000 } },
+        .{ .from = draw.Pt(6, 6), .to = draw.Pt(6, 6), .radius = 4, .rows = .{ 0x0000, 0x0000, 0x0700, 0x1fc0, 0x3fe0, 0x3fe0, 0x3fe0, 0x3fe0, 0x3fe0, 0x1fc0, 0x0700, 0x0000, 0x0000 } },
+    };
+    for (strokes) |stroke| {
+        @memset(im.data, 0);
+        if (!draw.eqpt(stroke.from, stroke.to)) try memline(im, stroke.from, stroke.to, 1, 1, stroke.radius, ink, draw.ZP, .SoverD);
+        try memellipse(im, stroke.to, stroke.radius, stroke.radius, -1, ink, draw.ZP, .SoverD);
+        for (stroke.rows, 0..) |row, y| try std.testing.expectEqual(row, std.mem.readInt(u16, im.data[2 * y ..][0..2], .big));
+    }
+}
