@@ -40,6 +40,7 @@ pub const Command = enum {
     adict,
     ps,
     psu,
+    stack,
     kill,
     slay,
     start,

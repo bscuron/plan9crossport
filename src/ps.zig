@@ -177,3 +177,77 @@ test "process tables sort, filter, and print signal commands without executing" 
     try table(a, "\"test.exe\",\"32\",\"Console\",\"1\",\"1,234 K\",\"Running\",\"HOST\\Me\",\"0:01:02\",\"sample\"\r\n", true, false, "me", null, &.{}, &b.writer);
     try std.testing.expectEqualStrings("Me 32 ? 1:02 1234K Running test.exe\n", b.written());
 }
+
+// bin/stack treats a word beginning and ending in a digit as a pid,
+// even when the middle contains other characters.
+fn stackTarget(word: Str) bool {
+    if (word.len != 0 and std.ascii.isDigit(word[0]) and std.ascii.isDigit(word[word.len - 1])) return true;
+    const base = std.fs.path.basename(word);
+    return eq(base, "core") or std.mem.endsWith(u8, word, ".core") or std.mem.startsWith(u8, base, "core.");
+}
+fn selectPids(a: Alloc, listing: Str, name: Str, targets: *std.ArrayList(Str)) !void {
+    var lines = std.mem.tokenizeScalar(u8, listing, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        _ = fields.next() orelse continue;
+        const id = fields.next() orelse continue;
+        var last = fields.next() orelse continue;
+        while (fields.next()) |field| last = field;
+        if (eq(last, name)) try targets.append(a, id);
+    }
+}
+
+pub fn stack(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const name: Str = if (args.len > 0) args[0] else "core";
+    var targets: std.ArrayList(Str) = .empty;
+    if (stackTarget(name)) {
+        try targets.append(a, name);
+    } else {
+        var listing = Io.Writer.Allocating.init(a);
+        _ = try run(io, gpa, env, .psu, &.{}, &listing.writer);
+        try selectPids(a, listing.written(), name, &targets);
+        if (targets.items.len == 0) {
+            try out.print("stack: no process {s}\n", .{name});
+            return 1;
+        }
+    }
+    const extra = args[@min(args.len, 1)..];
+    const argv = try a.alloc(Str, 4 + extra.len);
+    const dir = try std.process.executableDirPathAlloc(io, a);
+    argv[0] = try std.fs.path.join(a, &.{ dir, if (windows) "9.exe" else "9" });
+    argv[1] = "db";
+    argv[2] = "-q";
+    for (extra, 4..) |arg, i| argv[i] = arg;
+    var status: u8 = 0;
+    for (targets.items) |target| {
+        argv[3] = target;
+        var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe });
+        defer child.kill(io);
+        const input = child.stdin.?;
+        child.stdin = null;
+        {
+            defer input.close(io);
+            input.writeStreamingAll(io, "$c\n") catch |err| if (err != error.BrokenPipe) return err;
+        }
+        status = switch (try child.wait(io)) {
+            .exited => |code| code,
+            else => 1,
+        };
+    }
+    return status;
+}
+
+test "stack uses the last psu field and preserves all matches in order" {
+    const t = std.testing;
+    var ids: std.ArrayList(Str) = .empty;
+    defer ids.deinit(t.allocator);
+    try selectPids(t.allocator, "u  9 Ready a.b\nu 10 Ready abc\nu  14 Ready a.b\n", "a.b", &ids);
+    try t.expectEqual(@as(usize, 2), ids.items.len);
+    try t.expectEqualStrings("9", ids.items[0]);
+    try t.expectEqualStrings("14", ids.items[1]);
+    for ([_]Str{ "0", "1foo3", "dir/core", "core", "a.core", "a/core.123" }) |s| try t.expect(stackTarget(s));
+    for ([_]Str{ "", "foo", "foo1", "2term", "mycore", "acme.corefile" }) |s| try t.expect(!stackTarget(s));
+}

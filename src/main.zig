@@ -99,6 +99,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .vmount0 => return @import("vmount0.zig").run(io, args, out),
         .mount, .unmount, .vmount => return @import("mount.zig").run(io, alloc, user, env, cmd, args, out),
         .mnihongo => return @import("mnihongo.zig").run(io, alloc, env.get("PLAN9"), out),
+        .stack => return @import("ps.zig").stack(io, alloc, env, args, out),
         .ps, .psu, .kill, .slay, .start, .stop => return @import("ps.zig").run(io, alloc, env, cmd, args, out),
         .hist, .yesterday => return @import("history.zig").run(io, alloc, env, cmd == .hist, args, out),
         .pbd => {
