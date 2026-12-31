@@ -227,7 +227,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             const path = args[0];
             var result: Str = if (std.mem.cutScalarLast(u8, path, '/')) |parts| (if (dir) parts[0] else parts[1]) else if (dir) "." else path;
             if (!dir and args.len == 2 and std.mem.endsWith(u8, result, args[1])) result = result[0 .. result.len - args[1].len];
-            try out.print("{s}\n", .{result});
+            try @import("utf.zig").writeFmtString(out, result);
+            try out.writeByte('\n');
         },
         .cleanname => {
             var dir: ?Str = null;
@@ -244,9 +245,17 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             }
             if (args.len == 0) return usage("cleanname [-d pwd] name...");
             for (args) |arg| {
-                const path = if (dir != null and !std.mem.startsWith(u8, arg, "/")) try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir.?, arg }) else try alloc.dupe(u8, arg);
-                defer alloc.free(path);
-                try out.print("{s}\n", .{clean(path)});
+                // cleanname -d uses sprint("%s/%s") before cleaning,
+                // so an incomplete rune cannot eat the joining slash.
+                var path: Io.Writer.Allocating = .init(alloc);
+                defer path.deinit();
+                if (dir != null and !std.mem.startsWith(u8, arg, "/")) {
+                    try @import("utf.zig").writeFmtString(&path.writer, dir.?);
+                    try path.writer.writeByte('/');
+                    try @import("utf.zig").writeFmtString(&path.writer, arg);
+                } else try path.writer.writeAll(arg);
+                try @import("utf.zig").writeFmtString(out, clean(path.written()));
+                try out.writeByte('\n');
             }
         },
         .rm => return fs.rm(io, args),

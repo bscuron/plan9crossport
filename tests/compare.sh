@@ -86,6 +86,8 @@ compare basename
 compare basename -d
 compare basename a b c
 compare basename -d /foo
+compare basename "$(printf 'a/xx\377')"
+compare basename "$(printf 'x\200y/z')" z
 compare basename -d 'C:/a b/δ' ignored
 compare basename 'C:\dir\foo.txt' .txt
 compare basename /a/b/ b
@@ -95,6 +97,8 @@ compare cleanname
 compare cleanname -d
 compare cleanname -x path
 compare cleanname -d/dir -- -file "" ../../x
+compare cleanname "$(printf 'x\200y/./z')" "$(printf 'a/\342\202')"
+compare cleanname -d "$(printf 'x\342')" ./file
 compare cleanname -d /a/b ../c /x //x/./y/..
 compare cleanname ../a/../../b 'a//b/' .
 for cmd in cat wc md5sum sha1sum; do
