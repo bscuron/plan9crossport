@@ -220,7 +220,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Pending |
 | `src/cmd/ramfs.c` | 1 | Partial |
-| `src/cmd/rc` | 29 | Partial (batch execution, job control, glob expansion, substitutions and interactive mode pending) |
+| `src/cmd/rc` | 29 | Partial (batch execution, job control, glob expansion and interactive mode pending) |
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Pending |
 | `src/cmd/resample.c` | 1 | Pending |
