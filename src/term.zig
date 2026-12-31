@@ -688,6 +688,8 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var session = try pty.Session.start(io, a, &env, self, "9term", args[i..], .{ .cols = cols, .rows = rows, .width = size.w, .height = size.h });
     defer session.deinit();
     var buttons: u32 = 0;
+    var primary: u32 = 0;
+    var chord = false;
     var previous_click: ?usize = null;
     var click_time: u32 = 0;
     var dirty = true;
@@ -796,8 +798,12 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 dirty = true;
             },
             .mouse => |m| {
-                const pressed = m.buttons & ~buttons;
-                buttons = m.buttons;
+                // Keep the modifier mapping from the initial press until
+                // release, even when the user lets go of Control first.
+                if (m.buttons & 1 == 0) primary = 0 else if (primary == 0) primary = m.primary;
+                const mapped = (m.buttons & ~@as(u32, 1)) | primary;
+                const pressed = mapped & ~buttons;
+                buttons = mapped;
                 const pos = d.Pt(m.x, m.y);
                 if (menu) |*popup| {
                     popup.select(pos);
@@ -810,7 +816,17 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     dirty = true;
                     continue;
                 }
-                if (buttons == 0) continue;
+                if (buttons == 0) {
+                    chord = false;
+                    continue;
+                }
+                if (buttons & 1 != 0 and pressed & 6 != 0 and m.x >= left) {
+                    chord = true;
+                    previous_click = null;
+                    editor.action(if (pressed & 2 != 0) .cut else .paste, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
+                    dirty = true;
+                }
+                if (chord) continue;
                 if (pressed & 8 != 0) text.scroll +|= 3 else if (pressed & 16 != 0) text.scroll -|= 3 else if (m.x < left) {
                     const y: usize = @intCast(std.math.clamp(m.y, 0, size.h));
                     const n = rows * y / size.h;
