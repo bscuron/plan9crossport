@@ -14,6 +14,7 @@ pub const diskfs = @import("diskfs.zig");
 pub const disk = @import("disk.zig");
 pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
+pub const lib9p = @import("lib9p.zig");
 pub const post9p = @import("post9p.zig");
 pub const ninep = @import("ninep.zig");
 pub const getns = @import("namespace.zig").getns;
@@ -23,6 +24,7 @@ pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
     _ = post9p;
+    _ = lib9p;
     _ = html;
     _ = plumb;
     _ = acme;

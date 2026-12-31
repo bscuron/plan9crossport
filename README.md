@@ -163,7 +163,7 @@ are separate processes and require an installation of their own.
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
-| `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |
+| `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
@@ -189,7 +189,15 @@ can leave a stale socket, which the listener will refuse to overwrite.
 
 `zig-out/bin/ramfs -i` reads binary requests from stdin and writes replies
 to stdout. The initial root contains an empty file named `file`. A session
-lasts until EOF. Service posting, mounting and private mode remain pending.
+lasts until EOF. Without `-i`, the server runs in the foreground, posting
+`ramfs` or the service name set with `-S`. Clients share files and have
+independent file handles. Use a trusted, private namespace because the
+service accepts unauthenticated attach. Mounting and `-p` remain pending.
+
+`plan9.lib9p.serve` dispatches one request at a time per stream to a
+callback, checks negotiated message sizes and sets reply tags. Pass a
+mutex to guard mutable state shared by multiple clients. The helper
+releases the lock before writing the encoded reply.
 
 The client supports `read`, `write [-l]`, `rdwr`, `create`, `rm`, `stat`, and
 `ls [-dnt]`. For an existing local service, for example, run

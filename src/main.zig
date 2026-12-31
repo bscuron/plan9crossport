@@ -62,7 +62,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"9ar", .@"9c", .@"9l" => return @import("toolchain.zig").run(io, alloc, env, cmd, args),
         .soelim, .doctype => return @import("roff.zig").run(io, alloc, args, cmd == .doctype, out),
         .tref => return @import("roff.zig").tref(io, alloc, args, out),
-        .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
+        .ramfs => return @import("ramfs.zig").run(io, alloc, user, env, args, out),
         .namespace => return @import("namespace.zig").run(io, alloc, user, env, args, out),
         .plumb => return @import("plumb.zig").run(io, alloc, user, env, args),
         .B, .E => return @import("edit.zig").run(io, alloc, user, env, args, out, cmd == .E),

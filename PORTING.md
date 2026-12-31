@@ -219,7 +219,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Pending |
-| `src/cmd/ramfs.c` | 1 | Partial |
+| `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
 | `src/cmd/rc` | 29 | Partial (batch execution, job control, glob expansion and interactive mode pending) |
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Pending |
@@ -270,7 +270,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
 | `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial |
-| `src/lib9p` | 15 | Partial (concurrent namespace socket posting, native mounts and full server API pending) |
+| `src/lib9p` | 15 | Partial (framed request dispatch and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
 | `src/libacme` | 2 | Partial (window control, file reads and writes, event streams and replies) |

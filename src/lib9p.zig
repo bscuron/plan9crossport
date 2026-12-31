@@ -1,0 +1,67 @@
+// Synchronous 9P2000 request dispatch, usable on stdio or a posted stream.
+const std = @import("std");
+const Io = std.Io;
+const p = @import("ninep.zig");
+const Msg = p.Message;
+pub const max_frame = 8192 + 24;
+
+pub const Options = struct {
+    debug_name: ?[]const u8 = null,
+    /// Protect shared state while handling the request and serializing any
+    /// borrowed reply data. Transport reads and writes run outside the lock.
+    mutex: ?*Io.Mutex = null,
+};
+
+/// Returns null only on clean EOF between messages. Message slices borrow buf.
+pub fn receive(in: *Io.Reader, buf: []u8) !?Msg {
+    if (buf.len < 7) return error.InvalidLength;
+    buf[0] = in.takeByte() catch |err| if (err == error.EndOfStream) return null else return err;
+    try in.readSliceAll(buf[1..4]);
+    const size = std.mem.readInt(u32, buf[0..4], .little);
+    if (size < 7 or size > buf.len) return error.InvalidLength;
+    try in.readSliceAll(buf[4..size]);
+    return try Msg.decode(buf[0..size]);
+}
+
+pub fn send(out: *Io.Writer, frame: []const u8) !void {
+    try out.writeAll(frame);
+    try out.flush();
+}
+
+/// respond(context, *const Message, io) returns !Message. It handles version
+/// negotiation, including resetting its fids. The loop enforces the agreed
+/// message size and sets the response tag to match the request.
+pub fn serve(io: Io, in: *Io.Reader, out: *Io.Writer, options: Options, context: anytype, comptime respond: anytype) !void {
+    var input: [max_frame]u8 = undefined;
+    var output: [max_frame]u8 = undefined;
+    var limit: u32 = max_frame;
+    while (try receive(in, input[0..limit])) |t| {
+        const frame = blk: {
+            if (options.mutex) |m| try m.lock(io);
+            defer if (options.mutex) |m| m.unlock(io);
+            var r = try respond(context, &t, io);
+            r.tag = t.tag;
+            if (r.kind == .Rversion) {
+                if (t.kind != .Tversion or r.msize < 24 or r.msize > @min(max_frame, t.msize)) return error.InvalidLength;
+                limit = r.msize;
+            }
+            if (options.debug_name) |name| std.debug.print("{s} {d}: {s} -> {s}\n", .{ name, t.tag, @tagName(t.kind), @tagName(r.kind) });
+            break :blk r.encode(output[0..limit]) catch {
+                r = .{ .kind = .Rerror, .tag = t.tag, .ename = "too large" };
+                break :blk try r.encode(output[0..limit]);
+            };
+        };
+        try send(out, frame);
+    }
+}
+
+test "distinguish clean EOF from truncated frame and enforce size" {
+    const t = std.testing;
+    var buf: [7]u8 = undefined;
+    var r = Io.Reader.fixed("");
+    try t.expect(try receive(&r, &buf) == null);
+    r = .fixed("\x07\x00\x00\x00");
+    try t.expectError(error.EndOfStream, receive(&r, &buf));
+    r = .fixed("\x08\x00\x00\x00");
+    try t.expectError(error.InvalidLength, receive(&r, &buf));
+}
