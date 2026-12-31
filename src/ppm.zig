@@ -207,6 +207,10 @@ pub fn convert(a: Alloc, width: u32, height: u32, grey: bool, opt: Options, sour
     return im;
 }
 fn ppmUsage(format: Format) u8 {
+    if (format == .bmp) {
+        std.debug.print("usage: bmp -39cdektv -W winsize [file.bmp ...]\n", .{});
+        return 1;
+    }
     if (format == .png) {
         std.debug.print("usage: png -39cdekrtv -W winsize [file.png ...]\n", .{});
         return 1;
@@ -214,7 +218,7 @@ fn ppmUsage(format: Format) u8 {
     std.debug.print("usage: ppm -39cdektv -W winsize [file.ppm ...]\n", .{});
     return 1;
 }
-pub const Format = enum { ppm, png };
+pub const Format = enum { ppm, png, bmp };
 pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opt = Options{};
@@ -252,6 +256,7 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
         var im = switch (format) {
             .ppm => try read(a, data, opt),
             .png => try @import("png.zig").read(a, data, opt),
+            .bmp => try @import("bmp.zig").read(a, data, opt),
         };
         defer im.deinit();
         if (raw) {

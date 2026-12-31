@@ -141,6 +141,7 @@ are separate processes and require an installation of their own.
 | `tref` | Resolve troff reference labels and report missing definitions |
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
+| `bmp` | Convert Windows bitmaps with indexed, RGB, bitfield or run-length encoding |
 | `mk` | Evaluate mkfiles with includes, variables, virtual targets, pattern rules and `-n` dry runs. Recipes use sh on Unix and the bundled rc on Windows. |
 | `9ar`, `9c`, `9l` | Invoke the native archiver, compiler and linker with Plan 9 options |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
