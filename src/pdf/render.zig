@@ -54,6 +54,7 @@ const Matrix = struct {
     }
 };
 const Font = @import("font.zig");
+const Code = @import("cmap.zig").Code;
 const Outline = struct {
     matrix: Matrix,
     a: Alloc,
@@ -162,7 +163,7 @@ const Page = struct {
         }
         return runs[0..n];
     }
-    fn showCode(p: *Page, c: u16) !void {
+    fn showCode(p: *Page, c: u16, raw: Code) !void {
         const s = p.state;
         var m = s.ctm.concat(p.tm);
         // Vertical origins are measured from the horizontal glyph origin.
@@ -191,7 +192,7 @@ const Page = struct {
         }
         if (s.mode >= 4 and p.text_clip == null) p.text_clip = .empty;
         if (s.mode != 3 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
-            const code = s.font.fallback(c);
+            const code = s.font.fallback(raw);
             p.raster.ink = if (s.mode == 1 or s.mode == 5) s.stroke else s.fill;
             const glyph = m.concat(.{ .a = s.size * s.stretch, .d = s.size, .f = s.rise });
             const text = @import("text.zig");
@@ -203,15 +204,20 @@ const Page = struct {
                 try sink.path.glyph(p, sink.a);
             } else try text.bitmap(p, code, glyph);
         }
-        if (vertical) |v| return p.tm.translate(0, v.advance * s.size + s.spacing);
-        const step = s.size * s.font.advance(c) + s.spacing + (if (c == ' ' and !s.font.composite) s.word_spacing else 0);
+        if (vertical) |v| return p.tm.translate(0, v.advance * s.size + s.spacing + (if (raw.value == 32 and raw.len == 1) s.word_spacing else 0));
+        const step = s.size * s.font.advance(c) + s.spacing + (if (raw.value == ' ' and raw.len == 1) s.word_spacing else 0);
         p.tm.translate(s.stretch * step, 0);
     }
     fn show(p: *Page, token: Str) !void {
         var bytes = try pdf.ByteString.init(token);
         while (try bytes.next()) |c| {
-            const code: u16 = if (p.state.font.composite) (@as(u16, c) << 8) | (try bytes.next() orelse return error.TruncatedCID) else c;
-            try p.showCode(code);
+            var raw = Code{ .value = c };
+            const font = p.state.font;
+            const cid = if (font.cmap) |map| try map.read(&bytes, &raw) else blk: {
+                if (font.composite) raw.append(try bytes.next() orelse return error.TruncatedCID);
+                break :blk @as(u16, @intCast(raw.value));
+            };
+            try p.showCode(cid, raw);
         }
     }
     fn op(p: *Page, key: Str, args: []const Str) !void {
@@ -1042,5 +1048,25 @@ test "PDF Identity-V uses individual, range and default vertical origins and TJ 
     defer b.deinit();
     try render(t.allocator, vertical, 72, false, false, &a.writer);
     try render(t.allocator, horizontal, 72, false, false, &b.writer);
+    try t.expectEqualSlices(u8, b.written(), a.written());
+}
+
+test "PDF embedded CMaps separate CID metrics and variable-length ToUnicode codes" {
+    const t = std.testing;
+    const head = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 100 30]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Font<</F 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\nBT /F 20 Tf 2 5 Td ";
+    const mid = " Tj ET\nendstream\nendobj\n5 0 obj<</Type/Font/Subtype/Type0/DescendantFonts[6 0 R]/Encoding";
+    const mapped = head ++ "<01028101AABBFFFF000001>" ++ mid ++ " 7 0 R/ToUnicode 8 0 R>>endobj\n" ++
+        "6 0 obj<</Subtype/CIDFontType2/W[1[500 600 700 800 900]]>>endobj\n" ++
+        "7 0 obj<<>>stream\n4 begincodespacerange <00><7f> <8100><81ff> <aa0000><aaffff> <ff000000><ffffffff> endcodespacerange\n" ++
+        "1 begincidrange <01><02> 1 endcidrange 3 begincidchar <ff000001> 5 <8101> 3 <aabbff> 4 endcidchar\nendstream\nendobj\n" ++
+        "8 0 obj<<>>stream\n1 beginbfrange <01><02><0041> endbfrange 3 beginbfchar <8101><0043> <aabbff><0044> <ff000001><0045> endbfchar\nendstream\nendobj\n";
+    const identity = head ++ "<00410042004300440045>" ++ mid ++ "/Identity-H>>endobj\n6 0 obj<</Subtype/CIDFontType2/W[65[500 600 700 800 900]]>>endobj\n";
+    var a = Io.Writer.Allocating.init(t.allocator);
+    defer a.deinit();
+    var b = Io.Writer.Allocating.init(t.allocator);
+    defer b.deinit();
+    try render(t.allocator, mapped, 72, false, false, &a.writer);
+    try render(t.allocator, identity, 72, false, false, &b.writer);
     try t.expectEqualSlices(u8, b.written(), a.written());
 }

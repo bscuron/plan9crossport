@@ -1,6 +1,7 @@
 // PDF simple and horizontal or vertical Identity composite font selection. Widths
 // are stored in em units. CID ranges stay compact even for a full plane.
 const Font = @This();
+const CMap = @import("cmap.zig");
 const std = @import("std");
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
@@ -25,6 +26,7 @@ const Ttf = @import("../ttf.zig");
 
 encoding: @import("encoding.zig") = .{},
 composite: bool = false,
+cmap: ?CMap = null,
 type3: ?*const Type3 = null,
 cid_map: ?Str = null,
 default_width: f64 = 1,
@@ -39,12 +41,19 @@ pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font 
     const fonts = doc.resolve(get(resources, "/Font"));
     const parent = doc.resolve(get(fonts, key));
     const encoding = doc.resolve(get(parent, "/Encoding"));
-    const composite = eq(get(parent, "/Subtype"), "/Type0") and (eq(encoding, "/Identity-H") or eq(encoding, "/Identity-V"));
+    var cmap: ?CMap = null;
+    if (eq(get(parent, "/Subtype"), "/Type0")) {
+        if (pdf.ref(get(parent, "/Encoding"))) |id| {
+            const obj = doc.objects.get(id) orelse return error.BadCMap;
+            if (obj.stream != null) cmap = try CMap.parse(a, try obj.contents(a));
+        }
+    }
+    const composite = eq(get(parent, "/Subtype"), "/Type0") and (cmap != null or eq(encoding, "/Identity-H") or eq(encoding, "/Identity-V"));
     var children = Lexer.array(doc.resolve(get(parent, "/DescendantFonts")));
     const font = if (composite) doc.resolve(children.value() orelse return error.InvalidCIDFont) else parent;
     const raw = get(font, "/BaseFont");
     const base = if (std.mem.findScalar(u8, raw, '+')) |i| raw[i + 1 ..] else std.mem.trimStart(u8, raw, "/");
-    var f: Font = .{ .composite = composite };
+    var f: Font = .{ .composite = composite, .cmap = cmap };
     if (eq(get(font, "/Subtype"), "/Type3")) {
         const t = try a.create(Type3);
         t.* = .{ .matrix = undefined, .resources = doc.resolve(get(font, "/Resources")) };
@@ -121,7 +130,7 @@ pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font 
         const dw = doc.resolve(get(font, "/DW"));
         if (dw.len > 0) f.default_width = try num(dw) / 1000;
         f.ranges = try cidWidths(a, doc, doc.resolve(get(font, "/W")), false);
-        if (eq(encoding, "/Identity-V")) {
+        if (eq(encoding, "/Identity-V") or (cmap != null and cmap.?.vertical)) {
             f.vertical = true;
             const dw2 = doc.resolve(get(font, "/DW2"));
             if (dw2.len != 0) {
@@ -203,8 +212,8 @@ pub fn glyphId(f: *const Font, c: u16) ?u16 {
     } else c;
     return if (id < font.n) id else null;
 }
-pub fn fallback(f: *const Font, c: u16) u21 {
-    return switch (f.encoding.rune(c)) {
+pub fn fallback(f: *const Font, c: CMap.Code) u21 {
+    return switch (f.encoding.decode(c)) {
         0xa0 => ' ',
         0xad, 0x2212 => '-',
         else => |r| r,
