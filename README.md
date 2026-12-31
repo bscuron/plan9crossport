@@ -195,7 +195,7 @@ are separate processes and require an installation of their own.
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme` | Serve in-memory editor windows over 9P in the current namespace. Edits stay in memory. |
+| `acme` | Serve in-memory editor windows over 9P in the current namespace. Set `PLAN9_DISPLAY=x11` for keyboard editing, mouse selection and scrolling. Ctrl-N creates a window and Ctrl-W cycles windows. Edits stay in memory. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a local 24-bit X11 window with `PLAN9_DISPLAY=x11` |
