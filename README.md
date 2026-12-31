@@ -50,6 +50,9 @@ are separate processes and require an installation of their own.
 | `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
 | `gunzip [-ctvTD] [file ...]` | Extract or list gzip members with CRC checks |
 | `tar {crtx}[PRTfgkmpuvz] [archive] [file ...]` | Create, append, list or extract tar and gzip archives |
+| `compress [-cfnvC] [-b bits] [file ...]` | Encode Unix .Z streams using adaptive LZW |
+| `uncompress [-cfnv] [file ...]` | Decode Unix .Z streams |
+| `zcat [file ...]` | Decode Unix .Z streams to standard output |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
