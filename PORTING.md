@@ -144,7 +144,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/cb` | 5 | Pending |
 | `src/cmd/cleanname.c` | 1 | Partial |
 | `src/cmd/cmp.c` | 1 | Partial |
-| `src/cmd/col.c` | 1 | Pending |
+| `src/cmd/col.c` | 1 | Partial |
 | `src/cmd/comm.c` | 1 | Partial |
 | `src/cmd/compress` | 2 | Pending |
 | `src/cmd/core.c` | 1 | Pending |
