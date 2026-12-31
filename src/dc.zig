@@ -54,8 +54,8 @@ pub const Machine = struct {
     out: *Io.Writer,
     stack: Stack = .empty,
     registers: [256]Stack = @splat(.empty),
-    input_base: usize = 10,
-    output_base: usize = 10,
+    input_base: i32 = 10,
+    output_base: i32 = 10,
     scale: usize = 0,
     quit: usize = 0,
 
@@ -248,10 +248,13 @@ pub const Machine = struct {
             },
             'k', 'o', 'i' => {
                 const n = try m.popInt(a);
-                if (n < 0 or n > std.math.maxInt(u31)) return m.out.writeAll("invalid base or scale\n");
-                if (cmd == 'k' and n > 99) return m.out.writeAll("scale too big\n");
-                const setting: usize = @intCast(n);
-                if (cmd == 'i') m.input_base = setting else if (cmd == 'o') m.output_base = setting else m.scale = setting;
+                if (cmd == 'k') {
+                    if (n < 0 or n > 99) return m.out.writeAll("scale too big\n");
+                    m.scale = @intCast(n);
+                } else {
+                    const base = std.math.cast(i32, n) orelse return m.out.writeAll("invalid base or scale\n");
+                    if (cmd == 'i') m.input_base = base else m.output_base = base;
+                }
             },
             'I' => try m.integer(a, m.input_base),
             'O' => try m.integer(a, m.output_base),
@@ -374,4 +377,15 @@ test "dc extended register numbers, tail calls and rc commands" {
     defer m.deinit();
     try m.execute(&in, 0);
     try std.testing.expectEqualStrings("200\ndone\n!\n", out.written());
+}
+
+test "dc signed radices, zero-padded digits and fractional separators" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("_2o 2p 5p _43p 2k 1.25p _16o .0625p 17o 1.45p _1o 4p 10o _2i 10p 11p 10.1p 10.01p\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, 0);
+    try std.testing.expectEqualStrings(" -1 00\n 01 00 01\n- -1 00 -1 00 -1 01\n 01.-1 -1 \n.-01 -01 \n 01.07 11 \ndddd\n-2\n-1\n-2.5\n-1.75\n", out.written());
 }

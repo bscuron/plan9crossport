@@ -21,7 +21,7 @@ pub const Number = struct {
         n.mantissa.deinit();
     }
 
-    pub fn parse(a: Allocator, text: []const u8, base: usize) !Number {
+    pub fn parse(a: Allocator, text: []const u8, base: i32) !Number {
         var value = try Big.initSet(a, 0);
         const radix = try Big.initSet(a, base);
         var scale: usize = 0;
@@ -51,7 +51,7 @@ pub const Number = struct {
         return .{ .mantissa = value, .scale = scale };
     }
 
-    fn power(a: Allocator, base: usize, n: usize) !Big {
+    fn power(a: Allocator, base: i32, n: usize) !Big {
         var result = try Big.init(a);
         const b = try Big.initSet(a, base);
         try result.pow(&b, @intCast(n));
@@ -150,23 +150,25 @@ pub const Number = struct {
         }
     }
 
-    fn digit(out: *Writer, d: usize, base: usize) !void {
-        if (base <= 16) return out.writeByte("0123456789abcdef"[d]);
-        const width = std.fmt.count("{d}", .{base - 1});
-        const len = std.fmt.count("{d}", .{d});
-        try out.writeByte(' ');
-        try out.splatByteAll('0', width - len);
-        try out.print("{d}", .{d});
+    fn fieldWidth(base: i32) usize {
+        if (base >= -1 and base <= 16) return 1;
+        return std.fmt.count("{d}", .{@abs(base) - 1}) + @as(usize, if (base < 0) 2 else 1);
     }
 
-    fn otherBase(n: Number, a: Allocator, out: *Writer, base: usize, k: usize) !void {
+    fn digit(out: *Writer, d: i64, base: i32, fraction: bool) !void {
+        if (base > 0 and base <= 16) return out.writeByte("0123456789abcdef"[@intCast(d)]);
+        const width = fieldWidth(base) - 1;
+        const len = std.fmt.count("{d}", .{d});
+        if (!fraction) try out.writeByte(' ');
+        if (d < 0) try out.writeByte('-');
+        try out.splatByteAll('0', width -| len);
+        try out.print("{d}", .{@abs(d)});
+        if (fraction) try out.writeByte(' ');
+    }
+
+    fn otherBase(n: Number, a: Allocator, out: *Writer, base: i32, k: usize) !void {
         var value = try n.clone(a);
         value.mantissa.abs();
-        if (base < 2) {
-            const count = try value.int(a);
-            try out.splatByteAll('1', @intCast(count));
-            return;
-        }
         const radix = try Big.initSet(a, base);
         const factor = try power(a, 10, k);
         const scaled = try value.rescale(a, k);
@@ -175,41 +177,72 @@ pub const Number = struct {
         try whole.divTrunc(&frac, &scaled, &factor);
         var quotient = try Big.init(a);
         var rem = try Big.init(a);
-        var digits: std.ArrayList(usize) = .empty;
+        var digits: std.ArrayList(i64) = .empty;
         while (!whole.eqlZero()) {
             try quotient.divTrunc(&rem, &whole, &radix);
-            try digits.append(a, try rem.toInt(usize));
+            try digits.append(a, try rem.toInt(i64));
             std.mem.swap(Big, &whole, &quotient);
         }
-        while (digits.pop()) |d| try digit(out, d, base);
+        while (digits.pop()) |d| try digit(out, d, base, false);
         if (k > 0) {
             try out.writeByte('.');
             // lib9's log2 helper starts at 31 even on LP64 hosts.
-            const ratio = if (@bitSizeOf(usize) == 64) 30 else 2;
-            const bits = std.math.log2_int(usize, base);
-            const div = if (@bitSizeOf(usize) == 64) 33 -| bits else bits -| 1;
+            const ratio = if (@bitSizeOf(usize) == 64) 29 else 3;
+            const bits = std.math.log2_int(usize, @abs(base));
+            const div = if (@bitSizeOf(usize) == 64) 32 -| bits else bits;
             const places = (k * ratio + k * ratio / 10) / @max(1, div);
+            const odd = base < 0 and k % 2 != 0;
+            const tenth = if (odd) try power(a, 10, k - 1) else undefined;
+            const short = if (base < 0 and k >= 2) try power(a, 10, k - 2 - k % 2) else undefined;
             for (0..@max(1, places)) |_| {
                 try frac.mul(&frac, &radix);
-                try quotient.divTrunc(&rem, &frac, &factor);
-                try digit(out, try quotient.toInt(usize), base);
+                // With no higher base-100 limbs the sign remains part of
+                // the fractional block and is used in the next product.
+                if (base < 0 and k >= 2 and !frac.isPositive() and frac.toConst().abs().order(short.toConst()) != .gt) {
+                    try digit(out, 0, base, true);
+                    continue;
+                }
+                try quotient.divFloor(&rem, &frac, &factor);
+                var d = try quotient.toInt(i64);
+                // dc removes complete base-100 limbs, then truncates the
+                // remaining decimal digit toward zero at an odd scale.
+                if (odd and d < 0 and rem.order(tenth) != .lt) d += 1;
+                try digit(out, d, base, true);
                 std.mem.swap(Big, &frac, &rem);
             }
         }
     }
 
-    pub fn print(n: Number, a: Allocator, out: *Writer, base: usize, k: usize) !void {
+    pub fn print(n: Number, a: Allocator, out: *Writer, base: i32, k: usize) !void {
         if (n.mantissa.eqlZero()) return out.writeAll("0\n");
+        if (base >= -1 and base <= 1) {
+            var count = @abs(try n.int(a));
+            var room: usize = 70;
+            if (!n.mantissa.isPositive()) {
+                try out.writeByte('-');
+                room -= 1;
+            }
+            while (count != 0) {
+                const size: usize = @intCast(@min(count, room));
+                try out.splatByteAll(if (base == -1) 'd' else '1', size);
+                count -= size;
+                if (size == room) try out.writeAll("\\\n");
+                room = 70;
+            }
+            return out.writeByte('\n');
+        }
         var text = Writer.Allocating.init(a);
         if (!n.mantissa.isPositive()) try text.writer.writeByte('-');
         if (base == 10) try n.decimal(a, &text.writer) else try n.otherBase(a, &text.writer, base, k);
         const s = text.written();
         const len = if (base == 10) try n.length(a) else 0;
         var count: usize = if (len % 2 == 1 and n.scale < len) 1 else 0;
+        const width = fieldWidth(base);
+        const line = 70 / width * width;
         for (s) |c| {
             try out.writeByte(c);
             count += 1;
-            if (count == 70) {
+            if (count == line) {
                 try out.writeAll("\\\n");
                 count = 0;
             }
