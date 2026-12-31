@@ -37,24 +37,32 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
         try t.expectEqual(0x0000ff, GetPixel(dc, 4, 3));
         try t.expectEqual(0xff0000, GetPixel(dc, 4, 124));
     }
+    w.notify_capture_loss = true;
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xd83d, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xde80, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x201, 5, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x202, 0, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x207, 16, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x215, 0, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x10, 0, 0) != 0);
     var key = false;
     var button = false;
+    var cancellations: usize = 0;
     for (0..100) |_| {
         if (!try w.waitEvent(100)) continue;
         switch (try w.event()) {
             .key => |k| key = key or k == 0x1f680,
-            .mouse => |m| button = button or (m.x == 5 and m.y == 7 and m.buttons == 1 and m.shift),
+            .mouse => |m| {
+                if (m.cancelled) cancellations += 1;
+                button = button or (m.x == 5 and m.y == 7 and m.buttons == 1 and m.shift);
+            },
             .expose => try w.present(frame),
             .close => break,
             else => {},
         }
     } else return error.NoClose;
     try t.expect(key and button);
+    try t.expectEqual(1, cancellations);
 }
 
 extern "user32" fn SetWindowPos(win.HWND, ?win.HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
@@ -136,12 +144,19 @@ test "installed acme opens a visible window without a namespace or explicit disp
     // Move the right column's square 120 pixels across the client.
     try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 405) != 0);
     try t.expect(PostMessageW(h, 0x200, 1, (21 << 16) | 525) != 0);
+    // A column drag shows only the box cursor until release.
+    try t.expectEqual(258, WaitForSingleObject(editor.id.?, 100));
+    {
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        try t.expectEqual(0, GetPixel(dc, 399, 120));
+    }
     try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 525) != 0);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 519, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
+        if (GetPixel(dc, 525, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
     } else return error.AcmeDividerDidNotMove;
     // Send a harmless built-in rc command through the GUI. Its output
     // should add a third file tag without changing either existing file.
@@ -287,11 +302,11 @@ test "Acme middle-button command selection applies an addressed edit and saves U
     const h = try editorWindow(editor.id.?, "acme");
     const body_y = try acmeBodyY(h, editor.id.?, .top);
     // Sweep the first line with WM_MBUTTONDOWN, WM_MOUSEMOVE and
-    // WM_MBUTTONUP, then confirm the Edit prompt and save with Ctrl-S.
+    // WM_MBUTTONUP. Releasing B2 applies Edit immediately. Save with Ctrl-S.
     try t.expect(PostMessageW(h, 0x207, 16, 17 | body_y) != 0);
     try t.expect(PostMessageW(h, 0x200, 16, 280 | body_y) != 0);
     try t.expect(PostMessageW(h, 0x208, 0, 280 | body_y) != 0);
-    for ([_]u16{ 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, script ++ "λAlpha\r\n", "middle-button Edit");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
