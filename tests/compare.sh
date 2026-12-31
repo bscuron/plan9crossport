@@ -933,3 +933,9 @@ for answer in 'q>' 'q<' 'q='; do
     printf '%s\n' "$answer" > "$tmp/input"
     PATH="$ref:$PATH" compare idiff "$tmp/lines" "$tmp/created"
 done
+compare psu no_such_plan9port_test_user
+compare psu too many
+compare kill
+compare slay
+compare stop
+compare start

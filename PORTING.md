@@ -61,7 +61,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/fs` | 1 | Installed fs/ command aliases for all eight tape and disk servers |
 | `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
 | `bin/ipso` | 1 | Pending |
-| `bin/kill` | 1 | Pending |
+| `bin/kill` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/label` | 1 | Partial |
 | `bin/lc` | 1 | Partial |
 | `bin/lookman` | 1 | Partial |
@@ -71,22 +71,22 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/nobs` | 1 | Partial |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
 | `bin/osxvers` | 1 | Partial (sw_vers on macOS, native test pending) |
-| `bin/ps` | 1 | Pending |
+| `bin/ps` | 1 | Partial (host ps or tasklist. Windows fields differ, native testing pending) |
 | `bin/psfonts` | 1 | Partial (psdownload wrapper, tested with the font map and resident list) |
-| `bin/psu` | 1 | Pending |
+| `bin/psu` | 1 | Partial (host ps or tasklist. Windows fields differ, native testing pending) |
 | `bin/psv` | 1 | Partial (shares native offscreen page rendering for tr2post documents. Interactive viewer pending) |
 | `bin/quote1` | 1 | Partial (prompt filtering and history from wintext) |
 | `bin/quote2` | 1 | Partial (shares rc limitations) |
 | `bin/samsave` | 1 | Partial (force and terminal confirmation) |
 | `bin/sig` | 1 | Pending |
-| `bin/slay` | 1 | Pending |
+| `bin/slay` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
 | `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
 | `bin/src` | 1 | Pending |
 | `bin/ssam` | 1 | Partial (stream editing, -n, -e, -f. Shares sam command limits) |
 | `bin/stack` | 1 | Pending |
-| `bin/start` | 1 | Pending |
-| `bin/stop` | 1 | Pending |
+| `bin/start` | 1 | Partial (prints Unix signal commands for matching processes) |
+| `bin/stop` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/tref` | 1 | Partial (inputfile assignments and reference substitution) |
 | `bin/troff2png` | 1 | Partial (first page with Times subfonts, PostScript graphics, glyph coverage and exact rasterization pending) |
 | `bin/u` | 1 | Partial (executable, sourcing pending) |

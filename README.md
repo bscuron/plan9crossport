@@ -205,6 +205,8 @@ are separate processes and require an installation of their own.
 | `quote1`, `quote2` | Find previous commands in the current window and rerun the latest match with rc |
 | `idiff` | Interactively merge two files with diff and rc |
 | `mnihongo` | Embed Japanese bitmap glyphs as PostScript masks in ditroff streams |
+| `ps`, `psu` | Show process status using host ps or Windows tasklist |
+| `kill`, `slay`, `start`, `stop` | Print proposed signal commands for matching user processes |
 | `pbd` | Print the current directory basename |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
