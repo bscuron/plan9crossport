@@ -661,6 +661,10 @@ The build exports the `plan9` module rooted at `src/plan9.zig`. It includes
 an intrusive AVL tree, filename completion, extensible strings, rune I/O,
 the 9P2000 codec,
 a synchronous client and the stream-based RAM filesystem server.
+Use `plan9.ar.Header` for fixed-width archive members and `plan9.keyboard`
+for special key runes. `plan9.cursor.scalecursor` doubles the masks and
+offset of a 16-pixel cursor. `plan9.mach.source` finds a named function
+in an ELF image with embedded DWARF.
 Keep registered AVL walks at a stable address until `end()`. Release an
 owned filename completion with `deinit()`.
 

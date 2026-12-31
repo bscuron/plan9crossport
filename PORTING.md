@@ -104,7 +104,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `dist` | 54 | Partial (manual HTML templates, artwork, source links and fixurls. Packaging and distribution scripts pending) |
 | `face` | 5 | Installed verbatim (machine aliases, dictionaries and unknown icon) |
 | `font` | 3651 | Installed verbatim (3,651 files including licenses, notices, maps, descriptors and subfonts) |
-| `include` | 45 | Pending |
+| `include` | 45 | Partial (Zig plan9 module exports archive header, keyboard runes, both cursor sizes and scaling alongside library types. Full API coverage pending) |
 | `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
 | `lp` | 32 | Installed templates and sample devices (historical daemon log excluded from installation) |
 | `mac` | 10 | Partial (8 original bundle resources, metadata and icons. Zig 9term and Plumb launchers, macargv, Finder file and URL callbacks. Native launch, desktop events and signing unverified) |
