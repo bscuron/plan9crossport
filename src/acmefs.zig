@@ -10,9 +10,33 @@ const Msg = p.Message;
 const Range = @import("regexp.zig").Span;
 const zero = Range{ .start = 0, .end = 0 };
 const Buffer = std.ArrayList(u8);
-const Kind = enum(u8) { root, index, new, dir, ctl, addr, body, tag, data, xdata, rdsel, wrsel, event, errors, cons, label, log };
-const roots = [_]Kind{ .cons, .index, .label, .log, .new };
-const files = [_]Kind{ .addr, .body, .ctl, .data, .errors, .event, .rdsel, .wrsel, .tag, .xdata };
+// Low path byte from Acme's Qdir...QWxdata table. Window directories
+// use Qdir, and a window's editout has its own slot between data and errors.
+const Kind = enum(u8) {
+    root,
+    acme,
+    cons,
+    consctl,
+    draw,
+    editout,
+    index,
+    label,
+    log,
+    new,
+    addr,
+    body,
+    ctl,
+    data,
+    errors = 15,
+    event,
+    rdsel,
+    wrsel,
+    tag,
+    xdata,
+    dir,
+};
+const roots = [_]Kind{ .acme, .cons, .consctl, .draw, .editout, .index, .label, .log, .new };
+const files = [_]Kind{ .addr, .body, .ctl, .data, .editout, .errors, .event, .rdsel, .wrsel, .tag, .xdata };
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -36,25 +60,34 @@ const Node = struct {
     id: u32 = 0,
     kind: Kind = .root,
     fn directory(n: Node) bool {
-        return n.kind == .root or n.kind == .new or n.kind == .dir;
+        return n.kind == .root or n.kind == .new or n.kind == .dir or n.kind == .acme or n.kind == .draw;
     }
     fn qid(n: Node) p.Qid {
-        return .{ .kind = if (n.directory()) 0x80 else 0, .path = (@as(u64, n.id) << 8) | @backingInt(n.kind) };
+        const path: u8 = switch (n.kind) {
+            .dir => 0,
+            .editout => if (n.id == 0) 5 else 14,
+            else => @backingInt(n.kind),
+        };
+        return .{ .kind = @intCast(n.mode() >> 24), .path = (@as(u64, n.id) << 8) | path };
     }
     fn mode(n: Node) u32 {
+        if (n.kind == .draw) return 0x80000000;
         if (n.directory()) return 0x80000140;
         return switch (n.kind) {
             .index, .log, .rdsel => 0o400,
-            .errors, .wrsel => 0o200,
+            .errors, .wrsel, .editout => 0o200,
+            .consctl => 0,
+            .body, .tag => 0x40000000 | 0o600,
             else => 0o600,
         };
     }
     fn stat(n: Node, h: *Host) p.Stat {
+        const now: u32 = @intCast(Io.Timestamp.now(h.io, .real).toSeconds());
         return .{ .name = switch (n.kind) {
-            .root => "/",
+            .root => ".",
             .dir => h.windows.items[n.id - 1].number,
             else => @tagName(n.kind),
-        }, .qid = n.qid(), .uid = h.user, .gid = h.user, .mode = n.mode() };
+        }, .qid = n.qid(), .uid = h.user, .gid = h.user, .muid = h.user, .atime = now, .mtime = now, .mode = n.mode() };
     }
 };
 const Stamp = @import("metadata.zig").Stamp;
@@ -563,6 +596,7 @@ const Host = struct {
     log_entries: [256]?Str = @splat(null),
     log_end: u64 = 0,
     log_readers: usize = 0,
+    editout_busy: bool = false,
     fn measureTab(h: *Host, face: *Font) !i32 {
         return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
     }
@@ -828,6 +862,7 @@ const Session = struct {
         }
     }
     fn drop(s: *Session, f: Fid) void {
+        if (f.node.kind == .editout and f.node.id == 0 and f.mode != null) s.h.editout_busy = false;
         if (f.node.kind == .addr and f.mode != null) s.h.windows.items[f.node.id - 1].addr_open -= 1;
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
@@ -860,8 +895,9 @@ const Session = struct {
     fn step(s: *Session, n: Node, name: Str) !?Node {
         if (!n.directory()) return null;
         if (eq(name, "..")) return .{};
-        if (n.kind == .root) {
-            if (eq(name, "acme")) return .{};
+        if (n.kind == .draw) return null;
+        // /acme is an empty directory when listed, but accepts root walks.
+        if (n.kind == .root or n.kind == .acme) {
             for (roots) |kind| if (eq(name, @tagName(kind))) return if (kind == .new) .{ .kind = .dir, .id = (try s.h.create("")).id } else .{ .kind = kind };
             const id = std.fmt.parseInt(u32, name, 10) catch return null;
             if (s.h.get(id) == null) return null;
@@ -1023,6 +1059,13 @@ const Session = struct {
                     else => return failure("permission denied"),
                 };
                 if (f.mode != null or n.mode() & access != access) return failure("permission denied");
+                if (n.kind == .editout) {
+                    // The in-memory Edit evaluator never opens an external
+                    // insertion session. Preserve the idle service semantics.
+                    if (n.id != 0) return failure("permission denied");
+                    if (h.editout_busy) return failure("file in use");
+                    h.editout_busy = true;
+                }
                 if (n.kind == .log) {
                     f.log_at = h.log_end;
                     h.log_readers += 1;
@@ -1045,6 +1088,7 @@ const Session = struct {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
                 switch (n.kind) {
                     .label => {},
+                    .editout => return failure("permission denied"),
                     .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
                     else => {
                         const w = h.get(n.id) orelse return failure("window deleted");
@@ -4250,4 +4294,37 @@ test "Shift plus right button finds previous Unicode text and replays MR and Mr 
         try t.expectEqual(if (i == 0) @as(usize, (term ++ " one ").len) else 0, w.dot.start);
         try t.expectEqual(0, w.events.items.len);
     }
+}
+
+test "Acme QIDs and editout permissions match the idle file service" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    const w = try h.create("");
+    const dir = Node{ .kind = .dir, .id = w.id };
+    try t.expectEqual(0x100, dir.qid().path);
+    for ([_]Kind{ .body, .tag }, [_]u64{ 0x10b, 0x113 }) |kind, path| {
+        const stat = (Node{ .kind = kind, .id = w.id }).stat(&h);
+        try t.expectEqual(path, stat.qid.path);
+        try t.expectEqual(0x40, stat.qid.kind);
+        try t.expectEqual(0x40000000 | 0o600, stat.mode);
+        try t.expectEqualStrings(h.user, stat.muid);
+    }
+    const root = (try s.step(.{}, "editout")).?;
+    const local = (try s.step(dir, "editout")).?;
+    try t.expectEqual(5, root.qid().path);
+    try t.expectEqual(0x10e, local.qid().path);
+    try s.fids.put(h.a, 1, .{ .node = root });
+    try s.fids.put(h.a, 2, .{ .node = root });
+    try s.fids.put(h.a, 3, .{ .node = local });
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io)).kind);
+    try t.expectEqual(.Rerror, (try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io)).kind);
+    try t.expectEqual(.Rerror, (try s.dispatch(&.{ .kind = .Topen, .fid = 3, .mode = 1 }, h.io)).kind);
+    try t.expectEqual(.Rerror, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "inactive" }, h.io)).kind);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io)).kind);
+    s.reset();
+    try t.expect(!h.editout_busy);
 }
