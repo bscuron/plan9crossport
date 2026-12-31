@@ -766,3 +766,27 @@ test "PDF type 4 tint functions branch and clamp using their declared range" {
         "6 0 obj[/Separation/Ink/DeviceGray 7 0 R]endobj\n" ++
         "7 0 obj<</FunctionType 4/Domain[0 1]/Range[.1 .9]>>stream\n{dup .5 gt {dup mul} {1 exch sub} ifelse}\nendstream\nendobj\n", &.{ 230, 64, 230 });
 }
+
+test "PDF DeviceN sampled tint varies the first input fastest and interpolates both axes" {
+    try expectImageRow("/Pal cs 0 0 scn 0 0 .2 1 re f 1 0 scn .2 0 .2 1 re f 0 1 scn .4 0 .2 1 re f 1 1 scn .6 0 .2 1 re f .5 .5 scn .8 0 .2 1 re f", "6 0 obj[/DeviceN[/A/B]/DeviceGray 7 0 R]endobj\n" ++
+        "7 0 obj<</FunctionType 0/Domain[0 1 0 1]/Range[0 1]/Size[2 2]/BitsPerSample 8/Length 4>>stream\n\x00\x40\x80\xff\nendstream\nendobj\n", &.{ 0, 64, 128, 255, 112 });
+    try expectImageRow("/Im Do", "5 0 obj<</Subtype/Image/Width 2/Height 1/BitsPerComponent 8/ColorSpace/Pal/Length 4>>stream\n\x80\x80\xff\x00\nendstream\nendobj\n" ++
+        "6 0 obj[/DeviceN[/A/B]/DeviceGray 7 0 R]endobj\n" ++
+        "7 0 obj<</FunctionType 4/Domain[0 1 0 1]/Range[0 1]>>stream\n{mul}\nendstream\nendobj\n", &.{ 64, 0 });
+}
+
+test "PDF two-dimensional shading applies the inverse matrix and rejects points outside the domain" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 4 4]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Shading<</A 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n/A sh\nendstream\nendobj\n" ++
+        "5 0 obj<</ShadingType 1/ColorSpace/DeviceGray/Matrix[2 0 0 2 .5 .5]/Function 6 0 R>>endobj\n" ++
+        "6 0 obj<</FunctionType 4/Domain[0 1 0 1]/Range[0 1]>>stream\n{2 mul add 3 div}\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_][3]i32{ .{ 0, 3, 0 }, .{ 1, 3, 43 }, .{ 2, 3, 85 }, .{ 1, 2, 128 }, .{ 0, 1, 170 }, .{ 3, 3, 255 }, .{ 0, 0, 255 } }) |pt|
+        try t.expectEqual(@as(u32, @intCast(pt[2])), im.pixel(draw.Pt(pt[0], pt[1])));
+}

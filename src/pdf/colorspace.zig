@@ -49,16 +49,20 @@ pub fn resolve(p: anytype, key: Str) !Space {
     var it = pdf.Lexer.array(space);
     const kind = it.next() orelse return error.UnsupportedColorSpace;
     if (eq(kind, "/Separation") or eq(kind, "/DeviceN")) {
+        var count: usize = 1;
         var name = doc.resolve(it.value() orelse return error.InvalidColorSpace);
         if (eq(kind, "/DeviceN")) {
             var inks = pdf.Lexer.array(name);
             name = inks.next() orelse return error.InvalidColorSpace;
-            if (inks.next() != null) return error.UnsupportedColorSpace;
+            while (inks.next()) |ink| {
+                if (!pdf.starts(ink, "/") or count == 4) return error.UnsupportedColorSpace;
+                count += 1;
+            }
         }
         if (!pdf.starts(name, "/") or eq(name, "/None")) return error.UnsupportedColorSpace;
         const n = try channels(doc, doc.resolve(it.value() orelse return error.InvalidColorSpace));
         const tint = it.value() orelse return error.InvalidColorSpace;
-        return .{ .tint = try Function.parse(p, tint, n, 0) };
+        return .{ .samples = count, .tint = try Function.parseMulti(p, tint, count, n, 0) };
     }
     if (!eq(kind, "/Indexed") and !eq(kind, "/I")) return .{ .samples = try channels(doc, space) };
     const n = try channels(doc, doc.resolve(it.value() orelse return error.InvalidPalette));
@@ -96,7 +100,7 @@ pub fn shade(s: Space, parts: []const Str) !u32 {
 
 pub fn initial(s: Space) !u32 {
     if (s.palette) |pal| return pal[0];
-    if (s.tint != null) return s.convert(.{ 1, 0, 0, 0 });
+    if (s.tint != null) return s.convert(@splat(1));
     return 0;
 }
 
@@ -104,7 +108,8 @@ pub fn convert(s: Space, components: [4]f64) !u32 {
     var c = components;
     var count = s.samples;
     if (s.tint) |function| {
-        c = try function.eval(std.math.clamp(c[0], 0, 1));
+        for (c[0..count]) |*v| v.* = std.math.clamp(v.*, 0, 1);
+        c = try function.evalMulti(c[0..count]);
         count = function.count;
     }
     for (c[0..count]) |*v| v.* = std.math.clamp(v.*, 0, 1);
