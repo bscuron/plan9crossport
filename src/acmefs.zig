@@ -706,6 +706,9 @@ const Header = struct {
     dot: Range = zero,
     origin: usize = 0,
 
+    fn initial(len: usize) Header {
+        return .{ .dot = .{ .start = len, .end = len } };
+    }
     fn contents(header: *const Header, index: usize) Str {
         return if (header.text) |t| t.items else if (index == 0) View.row_text else View.col_text;
     }
@@ -715,13 +718,14 @@ const Header = struct {
             c.* = ' ';
         };
         if (header.text) |*t| t.deinit(a);
-        header.* = .{ .text = .fromOwnedSlice(bytes) };
+        header.* = initial(bytes.len);
+        header.text = .fromOwnedSlice(bytes);
     }
 };
 
 const Host = struct {
     // The first tag spans the row. The remaining eight follow the columns.
-    headers: [9]Header = @splat(.{}),
+    headers: [9]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([8]Header, @splat(Header.initial(View.col_text.len))),
     io: Io,
     a: Alloc,
     user: Str,
@@ -1571,7 +1575,6 @@ const View = struct {
     font: *Font,
     alternate: *Font,
     top: i32,
-    header_heights: [9]i32 = @splat(0),
     target: Image,
     warp: ?draw.Point = null,
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
@@ -1746,7 +1749,6 @@ const View = struct {
         defer h.a.free(cwd);
         try out.print("{s}\n{s}\n{s}\n", .{ cwd, h.fonts[0], h.fonts[1] });
         const width = draw.Dx(v.target.r);
-        try v.layoutHeaders();
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
             const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 50), column_base);
@@ -1842,30 +1844,11 @@ const View = struct {
         return minimum * @as(i32, @intCast(index)) + @as(i32, @intCast(@divTrunc(free * before, total)));
     }
     fn headerHeight(v: *const View, index: usize) i32 {
-        return @max(v.top, v.header_heights[index]);
+        _ = index;
+        return v.top;
     }
     fn bodyTop(v: *const View, i: usize) i32 {
         return v.headerHeight(0) + v.headerHeight(1 + v.columnAt(i));
-    }
-    fn layoutHeaders(v: *View) !void {
-        // Leave space for the file tag and at least one body line. The stock
-        // controls stay compact even when the desktop is narrow.
-        v.header_heights = @splat(0);
-        for (0..1 + v.visible()) |n| {
-            const index = if (n == 0) 0 else 1 + v.columnAt(n - 1);
-            const header = &v.host.headers[index];
-            const text = (header.text orelse continue).items;
-            if (std.mem.eql(u8, text, if (index == 0) row_text else col_text)) continue;
-            var r = if (n == 0) v.target.r else v.pane(n - 1);
-            r.min.x = @min(r.max.x, r.min.x + gutter);
-            r.max.y = @max(r.min.y + v.font.height, r.max.y - 2 * v.top - 1 - @as(i32, if (n == 0) v.top else 0));
-            var f = try Frame.init(v.host.a, v.font, r);
-            defer f.deinit();
-            f.maxtab = v.host.tabs[0];
-            try f.insert(0, text);
-            v.header_heights[index] = @as(i32, @intCast(f.nlines)) * v.font.height + 1;
-            if (advance(text, 0, f.count()) == text.len) header.origin = 0;
-        }
     }
     fn pane(v: *const View, i: usize) draw.Rectangle {
         const widths = v.widths[0..v.visible()];
@@ -1986,7 +1969,7 @@ const View = struct {
         try f.insert(0, text[tagstate.origin..]);
         const visible_end = advance(text, tagstate.origin, f.count());
         if (active and (v.cursor > visible_end or (v.cursor == visible_end and f.end.x >= f.r.max.x))) {
-            // The desktop cannot fit another line. Keep the caret visible.
+            // Row and column tags stay on one line. Scroll the text to the caret.
             var at = v.cursor;
             var room = draw.Dx(f.r) - 4;
             while (at > 0) {
@@ -2299,7 +2282,7 @@ const View = struct {
         w.dot = .{ .start = end, .end = end };
         try v.reveal(w);
     }
-    fn execute(v: *View, w: *Window, cmd: Str) !void {
+    fn execute(v: *View, w: *Window, cmd: Str) anyerror!void {
         v.warning = "";
         if (eq(cmd, "Incl")) {
             if (w.includes.items.len == 0) return;
@@ -2427,7 +2410,7 @@ const View = struct {
         const headers = &h.headers;
         if (headers[column + 1].text) |*t| t.deinit(h.a);
         std.mem.copyForwards(Header, headers[column + 1 .. v.ncol], headers[column + 2 .. v.ncol + 1]);
-        headers[v.ncol] = .{};
+        headers[v.ncol] = Header.initial(col_text.len);
         v.columns[end] = 0;
         v.widths[end] = 1000;
         v.ncol = end;
@@ -2475,7 +2458,6 @@ const View = struct {
     }
     fn paint(v: *View) !void {
         const active = v.activeWindow();
-        try v.layoutHeaders();
         v.target.fill(if (v.ncol == 0) 0xffffffff else 0x000000ff);
         try v.tag(0, .row, active, null);
         for (0..v.visible()) |i| {
@@ -2738,7 +2720,6 @@ const View = struct {
     }
     fn placeLook(v: *View, jump: bool) !void {
         const target = try v.current();
-        try v.layoutHeaders();
         try v.reveal(target);
         if (!jump) return;
         const body = v.bodyArea(@min(v.selected, v.visible() - 1), target);
@@ -3500,14 +3481,12 @@ const View = struct {
             // with the column. Preserve window IDs and open 9P fids.
             const columns = v.columns;
             const headers = v.host.headers;
-            const heights = v.header_heights;
             var mapping = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
             for (order[0..n], 0..) |old, j| {
                 const new = v.columnAt(j);
                 mapping[old] = new;
                 v.columns[new] = columns[old];
                 v.host.headers[new + 1] = headers[old + 1];
-                v.header_heights[new + 1] = heights[old + 1];
             }
             for (v.host.windows.items) |w| if (!w.deleted) {
                 w.column = mapping[w.column];
@@ -5500,7 +5479,7 @@ test "Acme QIDs and editout permissions match the idle file service" {
     try t.expect(!h.editout_busy);
 }
 
-test "wrapped Acme command bars grow per column, accept second-line clicks and drag across lines" {
+test "Acme row and column tags start at the end and scroll within one line" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -5512,32 +5491,24 @@ test "wrapped Acme command bars grow per column, accept second-line clicks and d
     defer v.entry.deinit(a);
     defer v.clip.deinit(a);
     const w = try v.newWindow();
-    const space = try font.stringWidth(" ");
-    const n: usize = @intCast(@divTrunc(800 - View.gutter, space));
-    const blank: [800]u8 = @splat(32);
-    try h.headers[0].init(a, blank[0..n]);
-    try h.headers[0].text.?.appendSlice(a, " Newcol");
     try v.paint();
-    try t.expectEqual(v.top + font.height, v.headerHeight(0));
-    const x = View.gutter + space + 1;
-    const y = font.height + 2;
-    try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
-    try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 2 });
-    try t.expectEqual(2, v.ncol);
-    const count: usize = @intCast(@divTrunc(draw.Dx(v.pane(0)) - View.gutter, space));
-    try h.headers[1].init(a, blank[0..count]);
-    try h.headers[1].text.?.appendSlice(a, " λ New");
-    try v.paint();
-    try t.expectEqual(v.bodyTop(1) + font.height, v.slot(0, w).min.y);
     const top = v.headerHeight(0);
-    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = top + 2, .time = 3 });
-    try v.mouse(.{ .buttons = 1, .x = x + try font.stringWidth("λ"), .y = top + y, .time = 4 });
-    try v.mouse(.{ .buttons = 0, .x = x + try font.stringWidth("λ"), .y = top + y, .time = 5 });
-    try t.expectEqual(count + " λ".len, h.headers[1].dot.end);
-    try v.key('X');
-    try v.paint();
-    try t.expectEqualStrings("X New", h.headers[1].contents(1));
-    try t.expectEqual(v.bodyTop(0), v.bodyTop(1));
+    for ([_]usize{ 0, 1 }) |index| {
+        const header = &h.headers[index];
+        const initial = header.contents(index).len;
+        try t.expectEqual(initial, header.dot.start);
+        try t.expectEqual(initial, header.dot.end);
+        const y = if (index == 0) 4 else top + 4;
+        for ([_]u32{ 1, 0 }) |button| try v.mouse(.{ .buttons = button, .x = 500, .y = y, .time = 1 });
+        for (0..140) |_| try v.key('x');
+        try v.paint();
+        try t.expectEqual(initial + 140, header.contents(index).len);
+        try t.expect(header.origin > 0);
+        try t.expectEqual(2 * top, v.slot(0, w).min.y);
+        try v.key(1);
+        try v.paint();
+        try t.expectEqual(0, header.origin);
+    }
     try t.expect(!w.doc.dirty);
 }
 

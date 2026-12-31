@@ -8,6 +8,7 @@ Positions are client pixels counted from zero. XTest supplied the clicks.
 | Finding | Reproduction and observation |
 | --- | --- |
 | VIS-03 | Confirmed. Start with `-W 800x600 -c2`, then middle-click Newcol. The reference column squares began at 0 and 480, then 0, 480 and 672. Zig began at 0 and 400 and redistributed to 0, 266 and 533. |
+| VIS-08, VIS-09 | Confirmed. Start with one file at `800x600 -c1`. The reference showed initial carets at x=216 and x=284, after the row and column commands. Zig showed both at the left edge. Click after the row commands and type 140 letters. The reference column remained at y=17. Zig moved the column from y=16 to y=31. |
 | VIS-10 | Confirmed. With no file arguments, pixel (315,210) in the empty first column was white in the reference and pale yellow in Zig. |
 | VIS-17 | Confirmed. With `-W 390x300 -c3 one` the reference showed columns at 0, 234 and 327. Zig showed only one. The reference splits the last column if it is at least 100 pixels wide. The reported 160-pixel minimum did not reproduce. The Zig cutoff was 200. |
 | VIS-16 | Confirmed crowded growth. Open four 50-line files with `-W 800x134 -c1`. Middle-click the first file square, then left-click the second twice. The reference showed one, two, then one body. The first window kept its tag after donating its last line. The Zig test exercises this sequence and a later 9P show on a collapsed pane. |
