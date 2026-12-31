@@ -670,6 +670,12 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
 
+`plan9.utf` decodes and writes runes and exposes the original case and
+classification functions, including `tolowerrune`, `totitlerune` and
+`isspacerune`. The tables match the pinned Plan 9 revision. Run
+`PLAN9=/path/to/plan9port sh tests/runetype.sh` to compare all code points
+with an installed original lib9.
+
 `plan9.mux.Mux` routes tagged responses to synchronous or asynchronous
 callers. A transport supplies `send`, `receive` and `discard`. Use `start` and
 `canFinish` for polling, or `rpc` to wait. Cancellation reserves the tag
