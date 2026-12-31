@@ -140,7 +140,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/bzip2` | 36 | Implemented bzip2 and bunzip2, adaptive Huffman tables, legacy randomized blocks and checksum verification. Upstream accepts -D silently |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (skips lines over 8191 bytes, timezone limitations as for date, host diagnostics differ) |
-| `src/cmd/cat.c` | 1 | Partial |
+| `src/cmd/cat.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/cb` | 5 | Partial (initializer nesting, comments, whitespace and long-line wrapping may differ) |
 | `src/cmd/cleanname.c` | 1 | Partial |
 | `src/cmd/cmp.c` | 1 | Partial |
@@ -195,7 +195,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/lp` | 8 | Partial (local FIFO queue, query, cancellation, direct output, noproc, PostScript, text and tr2post processing. lpsend and lpdsend support TCP submission and queue operations using unprivileged source ports. lpdaemon accepts local generic queue requests up to 256 MiB per connection. LOCK uses an exclusive owner file, psdev drains the FIFO synchronously. Background monitoring, process-group signaling and advanced filters pending) |
 | `src/cmd/ls.c` | 1 | Partial (Windows owner and group lookup, read-only attributes, executable suffixes and backslash paths. Unix owner and group lookup through libc where linked, account files otherwise. Full Windows ACL mapping pending) |
 | `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. map feature wrapper, MAPPROG override and track symbols. mapdemo timed course and offscreen frames. Optional world shoreline data absent upstream, grids shown without it. Some clipping and syntax cases pending) |
-| `src/cmd/md5sum.c` | 1 | Partial |
+| `src/cmd/md5sum.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/mk` | 33 | Partial (serial file and pattern rules, parallel jobs, archives, regex rules and some flags pending) |
 | `src/cmd/mkdir.c` | 1 | Partial (Parent creation, usage and existing directory diagnostics compared on OpenBSD) |
 | `src/cmd/mkfile` | 1 | Partial (Zig command registry and multicall install. Legacy generator rules pending) |
@@ -232,7 +232,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sed.c` | 1 | Partial (8192-rune input limit and backreference diagnostics. Oversize replacements, some file errors and escaped script line handling differ) |
 | `src/cmd/seq.c` | 1 | Partial (decimal and hexadecimal input prefixes, -w and floating formats. Finite values, single conversion, precision up to 200. Rounding edge cases may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |
-| `src/cmd/sha1sum.c` | 1 | Partial |
+| `src/cmd/sha1sum.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/sleep.c` | 1 | Partial |
 | `src/cmd/smugfs` | 16 | Pending |
 | `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. XQuartz to macOS pasteboard transfer. Windows and macOS execution, INCR and large transfers pending) |
@@ -265,7 +265,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, dated snapshots, merges, ordered path filters and incremental writes, unvac including incremental restore, vacfs over stdio or namespace, native mounts pending) |
 | `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and parallel writes, block deduplication probes and sparse restoration. disknfs and vnfs over loopback UDP with snapshot namespaces, nested mounts, live reconfiguration and disk refresh. vmount0 native read-only NFSv3 adapters for Linux, OpenBSD, FreeBSD and NetBSD. Linux, BSD and macOS mount-path discovery for vbackup. Kernel mount verification pending) |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, randtest, devnull, ro, conf and embedded configuration, fmtarenas, fmtisect, fmtindex and fmtbloom, offline buildindex and syncindex with sort limits, bounded checkindex with Bloom repair for regular files, printarena, Whack encoding and decoding, checkarenas and conservative fixarenas on intact clump logs, findscore, clumpstats, printarenapart, rdarena, wrarena, mirrorarenas on regular files, verifyarena, venti with in-memory or disk-based lookup, bounded-memory startup checks for disk-based lookup, index, block and lump caches, arena appends, optional bounded write queue, sealing and optional persistent index and Bloom updates) |
-| `src/cmd/wc.c` | 1 | Partial |
+| `src/cmd/wc.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/xd.c` | 1 | Partial (numeric, character, rune, byte-swap and repeated-row output compared) |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
 | `src/cmd/zerotrunc.c` | 1 | Partial |

@@ -89,7 +89,13 @@ compare cleanname ../a/../../b 'a//b/' .
 for cmd in cat wc md5sum sha1sum; do
     compare "$cmd"
     compare "$cmd" "$tmp/input" src/main.zig
+    compare "$cmd" "$tmp/input" "$tmp/missing" "$tmp/input"
+    compare "$cmd" "$tmp" "$tmp/input"
+    compare "$cmd" "$tmp/input/not-directory"
 done
+compare md5sum -x
+compare sha1sum -x
+compare wc -lwrbc "$tmp/input"
 for cmd in sum freq; do
     compare "$cmd"
     compare "$cmd" "$tmp/input" src/main.zig
