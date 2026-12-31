@@ -23,6 +23,7 @@ const Color = struct {
     samples: usize = 1,
     bits: u8,
     palette: ?Str = null,
+    tint: ?space = null,
     decode: [8]f64 = .{ 0, 1, 0, 1, 0, 1, 0, 1 },
     key: ?[8]u32 = null,
 
@@ -33,6 +34,7 @@ const Color = struct {
             const cs = try space.resolve(p, get(meta, "/ColorSpace"));
             result.samples = cs.samples;
             result.palette = cs.palette;
+            if (cs.tint != null) result.tint = cs;
             if (cs.palette != null) result.decode[1] = real((@as(u32, 1) << @as(u5, @intCast(bits))) - 1);
         }
         const decode = doc.resolve(get(meta, "/Decode"));
@@ -50,7 +52,7 @@ const Color = struct {
         }
         return result;
     }
-    fn value(c: *const Color, row: Str, x: usize) ?u32 {
+    fn value(c: *const Color, row: Str, x: usize) !?u32 {
         const max = (@as(u32, 1) << @as(u5, @intCast(c.bits))) - 1;
         var transparent = c.key != null;
         var v: [4]u8 = undefined;
@@ -60,6 +62,10 @@ const Color = struct {
             const lo = c.decode[2 * i];
             const hi = c.decode[2 * i + 1];
             const decoded = lo + real(raw) * (hi - lo) / real(max);
+            if (c.tint) |ink| {
+                if (transparent) return null;
+                return try ink.convert(.{ decoded, 0, 0, 0 });
+            }
             if (c.palette) |pal| {
                 if (transparent) return null;
                 return pal[@intFromFloat(@round(std.math.clamp(decoded, 0, real(pal.len - 1))))];
@@ -149,7 +155,7 @@ const Samples = struct {
     fn deinit(s: *Samples) void {
         if (s.image) |*im| im.deinit();
     }
-    fn sample(s: *const Samples, tx: f64, ty: f64) ?u32 {
+    fn sample(s: *const Samples, tx: f64, ty: f64) !?u32 {
         const sx: usize = @intFromFloat(tx * real(s.width));
         const sy: usize = @intFromFloat(ty * real(s.height));
         return s.color.value(s.data[sy * s.stride ..], sx);
@@ -169,7 +175,7 @@ const Opacity = struct {
         const obj = p.doc.objects.get(id) orelse return error.InvalidMask;
         var result = Opacity{ .samples = try Samples.load(p, obj, null) };
         errdefer result.samples.deinit();
-        if (result.samples.color.samples != 1 or result.samples.color.palette != null or result.samples.mask != (soft == null)) return error.InvalidMask;
+        if (result.samples.color.samples != 1 or result.samples.color.palette != null or result.samples.color.tint != null or result.samples.mask != (soft == null)) return error.InvalidMask;
         const matte = p.doc.resolve(get(obj.value, "/Matte"));
         if (soft != null and matte.len != 0) {
             var it = pdf.Lexer.array(matte);
@@ -178,12 +184,12 @@ const Opacity = struct {
                 const x = try pdf.num(it.next() orelse return error.InvalidMatte);
                 component.* = @intFromFloat(@round(std.math.clamp(x, 0, 1) * 255));
             }
-            result.matte = grey(v[0..color.samples]);
+            result.matte = if (color.tint) |ink| try ink.convert(.{ real(v[0]) / 255, 0, 0, 0 }) else grey(v[0..color.samples]);
         }
         return result;
     }
-    fn blend(o: *const Opacity, tx: f64, ty: f64, src: u32, dst: u32) u32 {
-        const alpha = o.samples.sample(tx, ty) orelse return dst;
+    fn blend(o: *const Opacity, tx: f64, ty: f64, src: u32, dst: u32) !u32 {
+        const alpha = try o.samples.sample(tx, ty) orelse return dst;
         if (o.samples.mask) return if (alpha == 0) src else dst;
         if (alpha == 0) return dst;
         // With Matte the source already contains a background contribution.
@@ -229,11 +235,11 @@ fn paintData(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !void {
             const ty = 1 - (v * m.a - u * m.b) / det;
             if (!(tx >= 0 and ty >= 0 and tx < 1 and ty < 1)) continue;
             if (!@import("../scanclip.zig").visible(p.state.clip, x, y)) continue;
-            const value = samples.sample(tx, ty) orelse continue;
+            const value = try samples.sample(tx, ty) orelse continue;
             if (samples.mask and value != 0) continue;
             const src = if (samples.mask) p.state.fill else value;
             const pt = draw.Pt(x, y);
-            raster.image.put(pt, if (opacity) |*o| o.blend(tx, ty, src, raster.image.pixel(pt)) else src);
+            raster.image.put(pt, if (opacity) |*o| try o.blend(tx, ty, src, raster.image.pixel(pt)) else src);
         }
     }
 }

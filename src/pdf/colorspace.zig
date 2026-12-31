@@ -6,9 +6,11 @@ const Str = []const u8;
 const eq = pdf.eq;
 const get = pdf.get;
 const Space = @This();
+const Function = @import("function.zig").Function;
 
 samples: usize = 1,
 palette: ?Str = null,
+tint: ?*const Function = null,
 
 pub fn grey(v: []const u8) u32 {
     if (v.len == 1) return v[0];
@@ -46,6 +48,18 @@ pub fn resolve(p: anytype, key: Str) !Space {
     if (!pdf.starts(space, "[")) return .{ .samples = try channels(doc, space) };
     var it = pdf.Lexer.array(space);
     const kind = it.next() orelse return error.UnsupportedColorSpace;
+    if (eq(kind, "/Separation") or eq(kind, "/DeviceN")) {
+        var name = doc.resolve(it.value() orelse return error.InvalidColorSpace);
+        if (eq(kind, "/DeviceN")) {
+            var inks = pdf.Lexer.array(name);
+            name = inks.next() orelse return error.InvalidColorSpace;
+            if (inks.next() != null) return error.UnsupportedColorSpace;
+        }
+        if (!pdf.starts(name, "/") or eq(name, "/None")) return error.UnsupportedColorSpace;
+        const n = try channels(doc, doc.resolve(it.value() orelse return error.InvalidColorSpace));
+        const tint = it.value() orelse return error.InvalidColorSpace;
+        return .{ .tint = try Function.parse(p, tint, n, 0) };
+    }
     if (!eq(kind, "/Indexed") and !eq(kind, "/I")) return .{ .samples = try channels(doc, space) };
     const n = try channels(doc, doc.resolve(it.value() orelse return error.InvalidPalette));
     const high = try std.fmt.parseInt(u8, doc.resolve(it.value() orelse return error.InvalidPalette), 10);
@@ -77,9 +91,26 @@ pub fn shade(s: Space, parts: []const Str) !u32 {
     }
     var c: [4]f64 = @splat(0);
     for (parts, 0..) |part, i| c[i] = std.math.clamp(try pdf.num(part), 0, 1);
-    if (s.samples == 4) for (c[0..3]) |*v| {
+    return s.convert(c);
+}
+
+pub fn initial(s: Space) !u32 {
+    if (s.palette) |pal| return pal[0];
+    if (s.tint != null) return s.convert(.{ 1, 0, 0, 0 });
+    return 0;
+}
+
+pub fn convert(s: Space, components: [4]f64) !u32 {
+    var c = components;
+    var count = s.samples;
+    if (s.tint) |function| {
+        c = try function.eval(std.math.clamp(c[0], 0, 1));
+        count = function.count;
+    }
+    for (c[0..count]) |*v| v.* = std.math.clamp(v.*, 0, 1);
+    if (count == 4) for (c[0..3]) |*v| {
         v.* = @max(0, 1 - c[3] - v.*);
     };
-    const gray = if (s.samples == 1) c[0] else (299 * c[0] + 587 * c[1] + 114 * c[2]) / 1000;
+    const gray = if (count == 1) c[0] else (299 * c[0] + 587 * c[1] + 114 * c[2]) / 1000;
     return @intFromFloat(@round(gray * 255));
 }
