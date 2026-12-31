@@ -786,7 +786,10 @@ expression. Call `deinit()` on the result when done. Options include
 offsets or `findRunes(input, start)` for rune offsets. Both return an
 optional match with group zero spanning the entire leftmost longest match.
 `match.substitute(input, replacement, writer)` expands `&` and numbered
-captures in UTF-8 replacements.
+captures in UTF-8 replacements. After `findRunes`, use
+`match.substituteRunes(input, replacement, dest)` with `u21` slices.
+The returned slice excludes the trailing zero. A nonempty destination
+reserves one rune for it and truncates excess output.
 
 ## Verification
 

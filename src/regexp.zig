@@ -15,11 +15,35 @@ pub const Options = struct {
 pub const Span = struct { start: usize, end: usize };
 pub const Match = Capture(128);
 
+const FixedRunes = struct {
+    buffer: []u21,
+    used: usize = 0,
+    fn writeAll(out: *FixedRunes, text: []const u21) error{}!void {
+        const n = @min(text.len, out.buffer.len - out.used);
+        @memcpy(out.buffer[out.used..][0..n], text[0..n]);
+        out.used += n;
+    }
+};
+
 fn Capture(comptime count: usize) type {
     return struct {
         groups: [count]?Span = @splat(null),
 
         pub fn substitute(m: *const @This(), input: Str, replacement: Str, out: *std.Io.Writer) !void {
+            try m.expand(u8, input, replacement, out);
+        }
+
+        /// Expand captures from findRunes into a bounded destination.
+        /// Reserve one rune for the trailing zero, as in rregsub.
+        pub fn substituteRunes(m: *const @This(), input: []const u21, replacement: []const u21, dest: []u21) []u21 {
+            if (dest.len == 0) return dest;
+            var out = FixedRunes{ .buffer = dest[0 .. dest.len - 1] };
+            m.expand(u21, input, std.mem.sliceTo(replacement, 0), &out) catch unreachable;
+            dest[out.used] = 0;
+            return dest[0..out.used];
+        }
+
+        fn expand(m: *const @This(), comptime T: type, input: []const T, replacement: []const T, out: anytype) !void {
             var i: usize = 0;
             while (i < replacement.len) : (i += 1) {
                 const group: usize = switch (replacement[i]) {
@@ -27,12 +51,12 @@ fn Capture(comptime count: usize) type {
                     '\\' => blk: {
                         i += 1;
                         if (i == replacement.len) return;
-                        if (std.ascii.isDigit(replacement[i])) break :blk replacement[i] - '0';
-                        try out.writeByte(replacement[i]);
+                        if (replacement[i] >= '0' and replacement[i] <= '9') break :blk replacement[i] - '0';
+                        try out.writeAll(replacement[i..][0..1]);
                         continue;
                     },
                     else => {
-                        try out.writeByte(replacement[i]);
+                        try out.writeAll(replacement[i..][0..1]);
                         continue;
                     },
                 };
@@ -451,4 +475,19 @@ test "editor matcher reuses capture threads and ignores groups over nine" {
         try std.testing.expectEqual(Span{ .start = 2, .end = 13 }, m.groups[0].?);
         try std.testing.expectEqual(Span{ .start = 10, .end = 11 }, m.groups[9].?);
     }
+}
+
+test "rune substitution handles captured spans, missing groups, escapes and bounded destinations" {
+    var re = try compile(std.testing.allocator, "(λ+)(界)", .{});
+    defer re.deinit();
+    const input = &[_]u21{ 'x', 'λ', 'λ', '界', 'x' };
+    const m = (try re.findRunes(input, 0)).?;
+    const replacement = &[_]u21{ '\\', '2', '\\', '9', '\\', '&', '\\', '1', '&', '\\', '\\', '\\' };
+    var buf: [16]u21 = undefined;
+    try std.testing.expectEqualSlices(u21, &.{ '界', '&', 'λ', 'λ', 'λ', 'λ', '界', '\\' }, m.substituteRunes(input, replacement, &buf));
+    try std.testing.expectEqual(0, buf[8]);
+    try std.testing.expectEqualSlices(u21, &.{ 'λ', 'λ' }, m.substituteRunes(input, &.{ '\\', '0' }, buf[0..3]));
+    try std.testing.expectEqual(0, buf[2]);
+    try std.testing.expectEqual(0, m.substituteRunes(input, replacement, buf[0..0]).len);
+    try std.testing.expectEqualSlices(u21, &.{'λ'}, m.substituteRunes(input, &.{ 'λ', 0, 'x' }, &buf));
 }

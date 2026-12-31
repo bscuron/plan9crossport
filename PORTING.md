@@ -296,7 +296,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libmux` | 6 | Partial (synchronous and polled tagged RPCs, cancellation and EOF. Dedicated I/O workers pending) |
 | `src/libndb` | 23 | Partial (tuple parser, relative includes, lookup, subnet inheritance, index writer. Linear scans, no DNS resolver or index reader) |
 | `src/libplumb` | 5 | Partial (message framing and attributes) |
-| `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |
+| `src/libregexp` | 16 | Partial (UTF-8 and rune search, streaming UTF-8 substitution and bounded rune substitution) |
 | `src/libsec` | 65 | Pending |
 | `src/libsunrpc` | 17 | Partial (XDR, RPC v2 envelopes, Unix identities, port mappings, read-only NFSv3 and MOUNTv3 dispatch) |
 | `src/libthread` | 25 | Partial (typed buffered and unbuffered channels, alt, reference counts. Scheduler and slave I/O pending) |
