@@ -50,7 +50,7 @@ pub const Kind = enum {
     }
     pub fn poles(kind: Kind) u2 {
         return switch (kind) {
-            .azequalarea, .azequidistant, .newyorker => 1,
+            .azequalarea, .azequidistant => 1,
             .cylequalarea, .gall, .mercator, .rectangular, .simpleconic, .sp_mercator, .trapezoidal => 3,
             else => 0,
         };

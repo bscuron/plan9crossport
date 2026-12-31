@@ -1,0 +1,543 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+const Args = []const [:0]const u8;
+const coord = @import("coordinates.zig");
+const Place = coord.Place;
+const Orientation = coord.Orientation;
+const rad = coord.rad;
+const pi: f64 = std.math.pi;
+const projections = @import("projection.zig");
+const Projection = projections.Projection;
+const Point = projections.Point;
+const Kind = projections.Kind;
+const fuzz: f64 = 0.0001;
+const earth = [4]f64{ -90, 90, -180, 180 };
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn option(s: Str) bool {
+    return s.len >= 2 and s[0] == '-' and !std.ascii.isDigit(s[1]) and s[1] != '.';
+}
+fn number(s: Str) !f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return error.Argument;
+    if (!std.math.isFinite(v)) return error.Argument;
+    return v;
+}
+fn values(args: *Args, dest: []f64) !usize {
+    var n: usize = 0;
+    while (n < dest.len and args.len > 0 and !option(args.*[0])) : (n += 1) {
+        dest[n] = try number(args.*[0]);
+        args.* = args.*[1..];
+    }
+    return n;
+}
+fn within(bounds: [4]f64, g: Place) bool {
+    const lat = g.lat.angle;
+    if (lat < bounds[0] * rad - 2 * fuzz or lat > bounds[1] * rad + 2 * fuzz) return false;
+    const lon = g.lon.angle;
+    for ([_]f64{ lon, lon + 2 * pi, lon - 2 * pi }) |x| if (x >= bounds[2] * rad - 2 * fuzz and x <= bounds[3] * rad + 2 * fuzz) return true;
+    return false;
+}
+fn reduce(lon: f64) f64 {
+    return if (lon > pi) lon - 2 * pi else if (lon < -pi) lon + 2 * pi else lon;
+}
+
+const File = struct {
+    name: Str,
+    color: Str,
+    style: Str = "solid",
+};
+
+const Map = struct {
+    io: Io,
+    a: Allocator,
+    out: *Io.Writer,
+    projection: Projection,
+    orientation: Orientation = undefined,
+    limits: [4]f64 = earth,
+    window: [4]f64 = earth,
+    survey: [4]f64 = earth,
+    custom_survey: bool = false,
+    grid: [3]f64 = .{ 10, 10, 2 },
+    center: [3]f64 = @splat(0),
+    position: [3]f64 = @splat(0),
+    scale: f64 = 0,
+    xcenter: f64 = 0,
+    ycenter: f64 = 0,
+    rotation: coord.Coordinate = undefined,
+    flip: bool = false,
+    reverse_sheet: bool = false,
+    unbounded: bool = false,
+    border: bool = true,
+    cut: bool = false,
+    long_lines: bool = false,
+    dlat: f64 = 0,
+    dlon: f64 = 0,
+    delta: usize = 1,
+    save_start: bool = false,
+    save_end: bool = false,
+    grid_color: Str = "z",
+    edge_color: Str = "z",
+    files: std.ArrayList(File) = .empty,
+    tracks: std.ArrayList(File) = .empty,
+    mapdir: Str = "",
+    old: Place = .degrees(0, 0),
+    ox: i64 = 32767,
+    oy: i64 = 32767,
+    vertices: [20]Point = undefined,
+    vertex_count: usize = 0,
+
+    fn options(m: *Map, env: *const std.process.Environ.Map, argv: Args) !void {
+        var args = argv;
+        var orientation = [3]f64{ 90, 0, 0 };
+        var oriented = false;
+        var color: Str = "z";
+        var use_default = true;
+        while (args.len > 0) {
+            const flag = args[0];
+            args = args[1..];
+            if (!option(flag)) return error.Argument;
+            switch (flag[1]) {
+                'm', 't', 'u' => |op| {
+                    if (op == 'm') use_default = false;
+                    const files = if (op == 'm') &m.files else &m.tracks;
+                    while (args.len != 0 and !option(args[0])) {
+                        try files.append(m.a, .{ .name = args[0], .style = if (op == 'u') "dotdash" else "solid", .color = color });
+                        args = args[1..];
+                    }
+                },
+                'r' => m.flip = true,
+                'x' => m.unbounded = true,
+                'v' => {
+                    if (m.projection.limb() == null) return error.Argument;
+                    m.reverse_sheet = true;
+                },
+                'b' => {
+                    m.border = false;
+                    var pair: [2]f64 = undefined;
+                    while (try values(&args, &pair) == 2) {
+                        if (m.vertex_count >= 19) return error.Argument;
+                        m.vertices[m.vertex_count] = .{ .x = pair[0], .y = pair[1] };
+                        m.vertex_count += 1;
+                    }
+                },
+                's' => if (eq(flag, "-s1")) {
+                    m.save_end = true;
+                } else {
+                    m.save_start = true;
+                },
+                'd' => {
+                    if (args.len > 0 and !option(args[0])) {
+                        m.delta = std.fmt.parseInt(usize, args[0], 10) catch return error.Argument;
+                        if (m.delta == 0) return error.Argument;
+                        args = args[1..];
+                    }
+                },
+                'C' => {
+                    if (args.len != 0 and !option(args[0])) {
+                        color = if (eq(args[0], "black")) "z" else args[0];
+                        args = args[1..];
+                    }
+                },
+                'g' => {
+                    m.grid_color = color;
+                    const n = try values(&args, &m.grid);
+                    if (n == 0) m.grid[0] = 0;
+                    if (n < 2) m.grid[1] = m.grid[0];
+                },
+                'o' => {
+                    _ = try values(&args, &orientation);
+                    oriented = true;
+                },
+                'l', 'w' => |opt| {
+                    m.edge_color = color;
+                    _ = try values(&args, if (opt == 'l') &m.limits else &m.window);
+                },
+                'k' => {
+                    m.custom_survey = true;
+                    _ = try values(&args, &m.survey);
+                },
+                'c' => {
+                    _ = try values(&args, &m.center);
+                },
+                'p' => if (try values(&args, &m.position) != 3 or m.position[2] <= 0) return error.Argument,
+                else => return error.Argument,
+            }
+        }
+        if (use_default) try m.files.append(m.a, .{ .name = env.get("MAP") orelse "world", .color = "z" });
+        m.mapdir = env.get("MAPDIR") orelse try std.fs.path.join(m.a, &.{ env.get("PLAN9") orelse "", "map" });
+        for ([_]*[4]f64{ &m.window, &m.limits, &m.survey }) |b| {
+            b[0] = @max(-90, b[0]);
+            b[1] = @min(90, b[1]);
+            if (b[2] > b[3] and b != &m.window) b[3] += 360;
+            if (b[1] <= b[0] or b[3] <= b[2] or b[3] - b[2] > 360 or @abs(b[2]) > 540) return error.Argument;
+        }
+        if (m.projection.kind == .sp_mercator and @abs(orientation[0]) != 90) return error.Tilt;
+        if (!oriented) orientation[2] = (m.limits[2] + m.limits[3]) / 2;
+        m.orientation = .init(orientation[0], orientation[1], orientation[2]);
+        const center = m.orientation.pole.lat.angle / rad;
+        const colat = 90 - m.window[0];
+        m.limits[0] = @max(m.limits[0], center - colat);
+        m.limits[1] = @min(m.limits[1], center + colat);
+        if (!m.custom_survey) m.survey = m.limits;
+        const bounds = if (m.custom_survey) m.survey else m.window;
+        m.dlat = @min(m.limits[1] - m.limits[0], bounds[1] - bounds[0]) / 16;
+        m.dlon = @min(m.limits[3] - m.limits[2], bounds[3] - bounds[2]) / 32;
+        const coarse = @min(m.dlat, m.dlon);
+        if (coarse < 1e-8 or m.grid[2] <= 0) return error.Argument;
+        m.grid[0] = @abs(m.grid[0]);
+        m.grid[1] = @abs(m.grid[1]);
+        while (m.grid[2] > coarse / 2) m.grid[2] /= 2;
+        for (m.grid) |distance| if (distance > 0 and distance < 1e-10) return error.Argument;
+        m.rotation = .degrees(m.center[2]);
+        if (m.projection.kind.cut()) {
+            var lat = m.window[0];
+            while (lat <= m.window[1]) : (lat += m.grid[2]) {
+                const g = Place{ .lat = .degrees(lat), .lon = .radians(pi) };
+                if (!within(m.window, g)) break;
+                if (within(m.limits, m.orientation.inverse().rotate(g))) {
+                    m.cut = true;
+                    break;
+                }
+            }
+            m.long_lines = !m.cut;
+        }
+    }
+
+    fn project(m: *const Map, g: Place, limb: bool) ?Point {
+        var t = m.projection.project(g) orelse return null;
+        if (!limb and t.back != m.reverse_sheet) return null;
+        if (!std.math.isFinite(t.x) or !std.math.isFinite(t.y)) return null;
+        if (m.flip) t.x = -t.x;
+        return t;
+    }
+
+    fn sample(m: *const Map, lat: f64, lon: f64, ignore_window: bool) ?Point {
+        const g = m.orientation.rotate(.degrees(lat, lon));
+        if (!ignore_window and !within(m.window, g)) return null;
+        return m.project(g, false);
+    }
+
+    fn prepare(m: *Map) !void {
+        var xmin: f64 = 100;
+        var xmax: f64 = -100;
+        var ymin: f64 = 100;
+        var ymax: f64 = -100;
+        if (m.vertex_count == 0) {
+            const step = @max(m.dlat, m.dlon);
+            var lat = m.survey[0];
+            while (lat < m.survey[1] + step - fuzz) : (lat += step) {
+                lat = @min(lat, m.survey[1]);
+                var lon = m.survey[2];
+                while (lon < m.survey[3] + step - fuzz) : (lon += step) {
+                    const t = m.sample(lat, lon + if (lon < m.survey[3]) @as(f64, fuzz) else -fuzz, m.custom_survey) orelse continue;
+                    xmin = @min(xmin, t.x);
+                    xmax = @max(xmax, t.x);
+                    ymin = @min(ymin, t.y);
+                    ymax = @max(ymax, t.y);
+                }
+            }
+        } else {
+            if (m.vertex_count < 2) return error.Argument;
+            for (m.vertices[0..m.vertex_count]) |*v| {
+                v.* = m.sample(v.x, v.y, false) orelse return error.Argument;
+                xmin = @min(xmin, v.x);
+                xmax = @max(xmax, v.x);
+                ymin = @min(ymin, v.y);
+                ymax = @max(ymax, v.y);
+            }
+            if (m.vertex_count == 2) {
+                m.vertices[2] = m.vertices[1];
+                m.vertices[1].x = m.vertices[0].x;
+                m.vertices[3] = .{ .x = m.vertices[2].x, .y = m.vertices[0].y };
+                m.vertex_count = 4;
+            }
+        }
+        if (xmax <= xmin or ymax <= ymin) return error.EmptyMap;
+        m.scale = 2 / @max(xmax - xmin, ymax - ymin);
+        m.xcenter = (xmin + xmax) / 2;
+        m.ycenter = (ymin + ymax) / 2;
+        if (m.position[2] != 0) {
+            const lat = m.position[0];
+            const lon = m.position[1];
+            const from = m.sample(lat - 0.5, lon, true) orelse return error.Argument;
+            const to = m.sample(lat + 0.5, lon, true) orelse return error.Argument;
+            const center = m.sample(lat, lon, true) orelse return error.Argument;
+            m.scale = 2 / (m.position[2] * std.math.hypot(to.x - from.x, to.y - from.y));
+            m.xcenter = center.x;
+            m.ycenter = center.y;
+        }
+        m.center[0] /= m.scale;
+        m.center[1] /= m.scale;
+        m.scale *= 8192 * 0.9;
+    }
+
+    fn pixel(m: *Map, g: Place, limb: bool, conn: u8) !u8 {
+        const t = m.project(g, limb) orelse return 0;
+        var sign: f64 = 0;
+        for (m.vertices[0..m.vertex_count], 0..) |v, i| {
+            const next = m.vertices[(i + 1) % m.vertex_count];
+            const side = (next.x - v.x) * (t.y - v.y) - (next.y - v.y) * (t.x - v.x);
+            if (@abs(side) < 10 * fuzz) continue;
+            if (sign * side < 0) return 0;
+            sign = side;
+        }
+        const x = t.x - m.xcenter;
+        const y = t.y - m.ycenter;
+        const px = @round((x * m.rotation.cos - y * m.rotation.sin + m.center[0]) * m.scale);
+        const py = @round((x * m.rotation.sin + y * m.rotation.cos + m.center[1]) * m.scale);
+        if (!(@abs(px) < 2147483648 and @abs(py) < 2147483648)) return 0;
+        const ix: i64 = @intFromFloat(px);
+        const iy: i64 = @intFromFloat(py);
+        const distance = @abs(ix - m.ox) + @abs(iy - m.oy);
+        if (!m.unbounded and (ix < -8192 or ix >= 8192 or iy < -8192 or iy >= 8192)) {
+            m.ox = 32767;
+            m.oy = 32767;
+            return 0;
+        }
+        if (conn == 0) try m.out.print("poi {d} {d}\n", .{ ix, iy }) else if (distance > if (m.long_lines) @as(u64, 32768) else 1024) {
+            m.ox = 32767;
+            m.oy = 32767;
+            return 0;
+        } else if (distance != 0) try m.out.print("v {d} {d}\n", .{ ix, iy });
+        m.ox = ix;
+        m.oy = iy;
+        return if (distance <= 2) 2 else 1;
+    }
+
+    fn plot(m: *Map, place: Place, connected: u8, limb: bool) !u8 {
+        if (!within(m.limits, place)) return 0;
+        var g = m.orientation.rotate(place);
+        if (!within(m.window, g)) return 0;
+        var conn = connected;
+        if (m.cut) {
+            var d1 = reduce(g.lon.angle - pi);
+            var d2 = reduce(m.old.lon.angle - pi);
+            const f1 = @abs(d1);
+            const f2 = @abs(d2);
+            if (f1 < fuzz) {
+                d1 = if (d2 < 0) -fuzz / 2 else fuzz / 2;
+                g.lon = .radians(reduce(pi + d1));
+            }
+            if (f2 < fuzz) {
+                d2 = if (d1 < 0) -fuzz / 2 else fuzz / 2;
+                m.old.lon = .radians(reduce(pi + d2));
+                _ = try m.pixel(m.old, limb, 0);
+            }
+            if (f1 < fuzz and f2 < fuzz and conn != 0) {
+                var drawn: u8 = 0;
+                for (0..2) |_| {
+                    g.lon = .radians(reduce(pi - reduce(g.lon.angle - pi)));
+                    m.old.lon = .radians(reduce(pi - reduce(m.old.lon.angle - pi)));
+                    if (!within(m.limits, m.orientation.inverse().rotate(g))) continue;
+                    if (m.project(g, limb) == null or m.project(m.old, limb) == null) continue;
+                    _ = try m.pixel(m.old, limb, 0);
+                    _ = try m.pixel(g, limb, 1);
+                    drawn = 1;
+                }
+                m.old = g;
+                return drawn;
+            }
+            if (f1 <= pi * 2 / 3 and f2 <= pi * 2 / 3 and d1 * d2 < 0) conn = 0;
+        }
+        m.old = g;
+        return m.pixel(g, limb, conn);
+    }
+
+    fn gridPoint(m: *Map, lat: f64, lon: f64, invert: bool, conn: u8) !u8 {
+        const g = Place.degrees(lat, lon);
+        return m.plot(if (invert) m.orientation.inverse().rotate(g) else g, conn, false);
+    }
+
+    fn line(m: *Map, lat0: f64, lat1: f64, lon0: f64, lon1: f64, invert: bool) !void {
+        const vertical = lat1 > lat0;
+        const normal_step = @min(m.grid[2], if (vertical) m.dlat else m.dlon);
+        var step = normal_step;
+        var conn: u8 = 0;
+        var x = if (vertical) lat0 else lon0;
+        const end = if (vertical) lat1 else lon1;
+        while (x <= end) : (x += step) {
+            const previous = conn;
+            conn = try m.gridPoint(if (vertical) x else lat0, if (vertical) lon0 else x, invert, conn);
+            if (conn == 0 and previous != 0 and step > 0.05) {
+                x -= step;
+                step /= 2;
+                conn = try m.gridPoint(if (vertical) x else lat0, if (vertical) lon0 else x, invert, conn);
+            } else if (conn == 2) {
+                step = normal_step;
+                conn = 1;
+            }
+        }
+        _ = try m.gridPoint(lat1, lon1, invert, conn);
+    }
+
+    fn edges(m: *Map, b: [4]f64, invert: bool) !void {
+        const poles = m.projection.kind.poles();
+        if (b[0] > -90 or (invert and poles & 1 != 0)) try m.line(b[0] + fuzz, b[0] + fuzz, b[2], b[3], invert);
+        if (b[1] < 90 or (invert and poles & 2 != 0)) try m.line(b[1] - fuzz, b[1] - fuzz, b[2], b[3], invert);
+        if (b[3] - b[2] < 360 or (invert and m.cut)) {
+            try m.line(b[0], b[1], b[2] + fuzz, b[2] + fuzz, invert);
+            try m.line(b[0], b[1], b[3] - fuzz, b[3] - fuzz, invert);
+        }
+    }
+
+    fn frame(m: *Map) !void {
+        const l = m.limits;
+        if (!m.save_start) try m.out.writeAll("o\ne\n");
+        try m.out.print("ra -8192 -8192 8192 8192\nco {s}\npe dotted\n", .{m.grid_color});
+        if (m.grid[0] > 0) {
+            var lat = @ceil(l[0] / m.grid[0]) * m.grid[0];
+            while (lat <= l[1]) : (lat += m.grid[0]) try m.line(lat, lat, l[2], l[3], false);
+        }
+        if (m.grid[1] > 0) {
+            var lon = @ceil(l[2] / m.grid[1]) * m.grid[1];
+            while (lon <= l[3]) : (lon += m.grid[1]) try m.line(l[0], l[1], lon, lon, false);
+        }
+        try m.out.print("co {s}\npe solid\n", .{m.edge_color});
+        if (m.border) {
+            if (m.projection.limb()) |lat| {
+                var conn: u8 = 0;
+                var lon: f64 = -180;
+                while (lon <= 180) : (lon += @min(m.dlat, m.dlon) / 4) conn = try m.plot(m.orientation.inverse().rotate(.degrees(lat, lon)), conn, true);
+            }
+            try m.edges(m.limits, false);
+            try m.edges(m.window, true);
+        }
+    }
+
+    fn track(m: *Map, file: File) !void {
+        const stdin = eq(file.name, "-");
+        const input = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(m.io, file.name, .{});
+        defer if (!stdin) input.close(m.io);
+        var buf: [8192]u8 = undefined;
+        var reader = input.readerStreaming(m.io, &buf);
+        try m.out.print("co {s}\npe {s}\n", .{ file.color, file.style });
+        var conn: u8 = 0;
+        const old = m.long_lines;
+        m.long_lines = true;
+        defer m.long_lines = old;
+        var latitude: ?f64 = null;
+        while (try reader.interface.takeDelimiter('\n')) |text| {
+            var words = std.mem.tokenizeAny(u8, text, " \t\r");
+            while (words.next()) |word| {
+                if (latitude == null) {
+                    if (std.mem.findScalar(u8, "+-.0123456789", word[0]) == null) {
+                        if (conn != 0) {
+                            const label = text[words.index - word.len + @as(usize, @intFromBool(word[0] == '"')) ..];
+                            const quote: Str = if (std.mem.startsWith(u8, label, " ")) "\"" else "";
+                            try m.out.print("t {s}{s}{s}\n", .{ quote, label, quote });
+                        }
+                        conn = 0;
+                        break;
+                    }
+                    latitude = try number(word);
+                } else {
+                    conn = try m.plot(.degrees(latitude.?, try number(word)), conn, false);
+                    latitude = null;
+                }
+            }
+        }
+    }
+
+    fn data(m: *Map, file: File) !void {
+        const cwd = Io.Dir.cwd();
+        const name = if (std.fs.path.isAbsolute(file.name) or (cwd.access(m.io, file.name, .{}) catch null) != null) file.name else try std.fs.path.join(m.a, &.{ m.mapdir, file.name });
+        const index = try std.mem.concat(m.a, u8, &.{ name, ".x" });
+        try m.out.print("co {s}\npe {s}\n", .{ file.color, file.style });
+        const directory = cwd.readFileAlloc(m.io, index, m.a, .unlimited) catch {
+            std.debug.print("\r\ncan't find map index {s}\n", .{index});
+            return error.Missing;
+        };
+        const bytes = cwd.readFileAlloc(m.io, name, m.a, .unlimited) catch {
+            std.debug.print("\r\ncan't find map data {s}\n", .{name});
+            return error.Missing;
+        };
+        var offsets: [18][36]usize = @splat(@splat(1));
+        var words = std.mem.tokenizeAny(u8, directory, " \n\t\r");
+        while (words.next()) |word| {
+            const i = try std.fmt.parseInt(i32, word, 10);
+            const j = try std.fmt.parseInt(i32, words.next() orelse return error.Argument, 10);
+            const offset = try std.fmt.parseInt(usize, words.next() orelse return error.Argument, 10);
+            if (i < -9 or i >= 9 or j < -18 or j >= 18) return error.Argument;
+            offsets[@intCast(i + 9)][@intCast(j + 18)] = offset;
+        }
+        var lat: i32 = @intFromFloat(@floor(m.limits[0] / 10));
+        while (@as(f64, @floatFromInt(lat * 10)) < m.limits[1]) : (lat += 1) {
+            var lon: i32 = @intFromFloat(@floor(m.limits[2] / 10));
+            while (@as(f64, @floatFromInt(lon * 10)) < m.limits[3]) : (lon += 1) {
+                const j = @mod(lon + 18, 36) - 18;
+                const pos = offsets[@intCast(lat + 9)][@intCast(j + 18)];
+                if (pos % 2 != 0 or pos >= bytes.len) continue;
+                var input = Io.Reader.fixed(bytes[pos..]);
+                while (input.bufferedLen() >= 4) {
+                    if (try input.takeByteSigned() != lat or try input.takeByteSigned() != j) break;
+                    const count = try input.takeInt(i16, .little);
+                    var x: i32 = 0;
+                    var y: i32 = 0;
+                    var conn: u8 = 0;
+                    if (count < 0) {
+                        x = 10 * @as(i32, try input.takeInt(i16, .little));
+                        y = 10 * @as(i32, try input.takeInt(i16, .little));
+                    }
+                    for (0..@abs(count)) |k| {
+                        if (count < 0) {
+                            x += try input.takeByteSigned();
+                            y += try input.takeByteSigned();
+                        } else {
+                            x = 10 * @as(i32, try input.takeInt(i16, .little));
+                            y = 10 * @as(i32, try input.takeInt(i16, .little));
+                        }
+                        if (k % m.delta != 0 and k + 1 != @abs(count)) continue;
+                        const g = Place{ .lat = .radians(1e-5 * @as(f64, @floatFromInt(x))), .lon = .radians(1e-5 * @as(f64, @floatFromInt(y))) };
+                        conn = try m.plot(g, conn, false);
+                        if (@abs(count) == 1) _ = try m.plot(g, conn, false);
+                    }
+                }
+            }
+        }
+    }
+};
+
+fn draw(io: Io, a: Allocator, env: *const std.process.Environ.Map, args: Args, out: *Io.Writer) !void {
+    if (args.len == 0) return error.Argument;
+    const kind = std.meta.stringToEnum(Kind, args[0]) orelse return error.InvalidProjection;
+    var rest = args[1..];
+    var params: [2]f64 = @splat(0);
+    if (try values(&rest, params[0..kind.params()]) != kind.params()) return error.Argument;
+    var m = Map{ .a = a, .io = io, .out = out, .projection = try Projection.init(kind, params[0], params[1]) };
+    try m.options(env, rest);
+    try m.prepare();
+    try m.frame();
+    for (m.tracks.items) |file| try m.track(file);
+    for (m.files.items) |file| try m.data(file);
+    try m.out.writeAll("m 8192 -8192\n");
+    if (!m.save_end) try m.out.writeAll("cl\n");
+}
+
+pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: Args, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    draw(io, arena.allocator(), env, args, out) catch |err| {
+        if (err == error.WriteFailed) return err;
+        if (err != error.Missing) std.debug.print("map: \r\n{s}\n", .{switch (err) {
+            error.Tilt => "can't tilt the spheroid",
+            error.EmptyMap => "map seems to be empty",
+            error.InvalidProjection => "unreasonable projection parameters",
+            else => "error in arguments",
+        }});
+        return 1;
+    };
+    // The installed reference exits 1 even after successful rendering.
+    return 1;
+}
+
+test "mapd empty frame and save flags" {
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqual(1, try run(std.testing.io, gpa, &std.process.Environ.Map.init(gpa), &.{ "mercator", "-m", "-b", "-g" }, &out));
+    try std.testing.expectEqualStrings("o\ne\nra -8192 -8192 8192 8192\nco z\npe dotted\nco z\npe solid\nm 8192 -8192\ncl\n", out.buffered());
+}

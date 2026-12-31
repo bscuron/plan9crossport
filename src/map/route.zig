@@ -58,15 +58,16 @@ pub fn run(argv: []const [:0]const u8, out: *std.Io.Writer) !u8 {
         const margin = 0.3 * distance;
         try out.print("-o {d:.4} {d:.4} {d:.4} -w {d:.2} {d:.2} {d:.2} {d:.2} \n", .{ pn, pw, theta, -margin, margin, -2 * margin, 2 * margin });
     }
-    return 0;
+    // The Plan 9 main wrapper exits 1 even on success.
+    return 1;
 }
 
 test "route orientation and short track" {
     var buf: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
-    try std.testing.expectEqual(0, try run(&.{ "40", "74", "35", "118" }, &out));
+    try std.testing.expectEqual(1, try run(&.{ "40", "74", "35", "118" }, &out));
     try std.testing.expectEqualStrings("-o -49.6173 83.4108 169.7420 -w -10.47 10.47 -20.94 20.94 \n", out.buffered());
     out.end = 0;
-    try std.testing.expectEqual(0, try run(&.{ "-t", "40", "74", "40.1", "74.1" }, &out));
+    try std.testing.expectEqual(1, try run(&.{ "-t", "40", "74", "40.1", "74.1" }, &out));
     try std.testing.expectEqualStrings("40.000000 74.000000\n40.100000 74.100000\n\"\n", out.buffered());
 }

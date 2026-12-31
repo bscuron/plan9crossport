@@ -81,6 +81,7 @@ are separate processes and require an installation of their own.
 | `hoc [file ...] [-e expression]` | Evaluate floating point expressions, functions and control flow |
 | `dc [file]` | Run a reverse Polish desk calculator with decimal scales, registers and macros |
 | `bc [-cls] [file ...]` | Compile arithmetic expressions, loops and functions to dc or execute them with the math library |
+| `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
 | `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
@@ -94,7 +95,7 @@ are separate processes and require an installation of their own.
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret
 slashes using Plan 9 conventions. Diagnostics and exit codes can differ from
-upstream. Upstream `fsize` returns 1 even on success, and this port preserves that status.
+upstream. Upstream `fsize`, `route` and `mapd` return 1 even on success, and this port preserves that status.
 Windows uses inherited permissions and does not enforce `mkdir -m` mode bits.
 See [the source inventory](PORTING.md) for the full remaining scope.
 

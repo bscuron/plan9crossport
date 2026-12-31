@@ -213,6 +213,10 @@ compare bc -s
 printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
 compare bc -l
 compare bc -cl
+printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
+compare mapd rectangular 0 -m -b -g -t -
+compare mapd mercator -m -g 30 -l -40 40 -70 70 -b -o 60 30 5 -u -
+compare mapd orthographic -m -g
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
