@@ -1111,6 +1111,9 @@ For screenshots, install the X11, Xfixes and Xtst libraries and run
 `python3 tests/rio-visual.py zig-out/windows zig-out/rio-shots`.
 This uses its own authenticated Xvfb display and temporary Wine prefix.
 A small X11 helper acknowledges Wine window requests on that display.
+For the Acme cut test, add `--acme-chord`. It opens Acme under rio, takes
+screenshots before and after a left-middle chord, and checks what Putall
+saved to a temporary file.
 The test creates two 9term windows, checks rc list expansion in each,
 moves and resizes them, then sweeps a third terminal over the first.
 It checks every pixel of the red outline during border drags, menu Move,

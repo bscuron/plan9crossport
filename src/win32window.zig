@@ -290,9 +290,9 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
         } else return api.DefWindowProcW(hwnd, id, w, l),
         0x102 => self.character(@truncate(w)),
         0x215 => { // WM_CAPTURECHANGED can arrive without button-up.
-            if (self.capturing and self.notify_capture_loss) {
+            if (self.capturing and @as(usize, @bitCast(l)) != @intFromPtr(hwnd)) {
                 self.capturing = false;
-                self.push(.{ .mouse = .{ .x = 0, .y = 0, .buttons = 0, .cancelled = true, .time = @bitCast(api.GetMessageTime()) } });
+                if (self.notify_capture_loss) self.push(.{ .mouse = .{ .x = 0, .y = 0, .buttons = 0, .cancelled = true, .time = @bitCast(api.GetMessageTime()) } });
             }
         },
         0x200, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20a => {
@@ -314,9 +314,12 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
                             @import("rioui.zig").forwardButton(manager, id, w, at.x, at.y)) return 0;
                     }
                 }
-                // ReleaseCapture synchronously notifies the old owner.
-                self.capturing = b != 0;
-                if (self.capturing) _ = api.SetCapture(hwnd) else _ = api.ReleaseCapture();
+                // A chord is one grab. Reacquiring on B2 can synchronously
+                // send WM_CAPTURECHANGED before Acme receives the cut.
+                if (self.capturing != (b != 0)) {
+                    self.capturing = b != 0;
+                    if (self.capturing) _ = api.SetCapture(hwnd) else _ = api.ReleaseCapture();
+                }
             }
             var m = Mouse{ .x = pt.x, .y = pt.y, .buttons = b, .time = @bitCast(api.GetMessageTime()), .shift = w & 4 != 0, .primary = if (w & 8 != 0) 2 else if (api.GetKeyState(0x12) < 0) 4 else 1 };
             self.push(.{ .mouse = m });

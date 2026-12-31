@@ -41,6 +41,9 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xd83d, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xde80, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x201, 5, (7 << 16) | 5) != 0);
+    // Adding and releasing B2 during a B1 drag must not cancel B1.
+    try t.expect(PostMessageW(w.hwnd, 0x207, 17, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x208, 1, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x202, 0, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x207, 16, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x215, 0, 0) != 0);

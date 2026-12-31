@@ -479,6 +479,52 @@ def reshape_checks(screen):
     screen.click(3, 950, 100)
 
 
+def acme_chord(screen, rio, env, wine):
+    # Exercise the native capture transitions rather than only posting
+    # messages. Check disk contents as well as recording the selection.
+    cwd = Path(env["WINEPREFIX"]) / "drive_c"
+    file = cwd / "chord.txt"
+    file.write_bytes("abcdeλ\nsecond\n".encode())
+    manager = sp.Popen([wine, str(rio)], cwd=cwd, env=env)
+    time.sleep(1)
+    editor = sp.Popen([wine, str(rio.with_name("acme.exe")), "-c1", "-W", "1000x600",
+                       "-f", "/mnt/font/Fixed/15/font", file.name], cwd=cwd, env=env)
+    try:
+        for _ in range(20):
+            time.sleep(.4)
+            shot = screen.snapshot("acme-original")
+            top = next((y for y in range(800) if shot.color(600, y) == "eaffff"), None)
+            if top is None:
+                continue
+            row = next((y for y in range(top, 700) if shot.color(600, y) == "ffffea"), None)
+            if row is not None:
+                break
+        else:
+            raise RuntimeError("Acme did not paint its first body")
+        left = next(x for x in range(1280) if shot.color(x, row + 90) == "ffffea")
+        screen.move(left + 17, row + 3)
+        screen.button(1, True)
+        screen.move(left + 62, row + 3)
+        screen.snapshot("acme-selection")
+        screen.button(2, True)
+        screen.button(2, False)
+        screen.snapshot("acme-cut")
+        screen.button(1, False)
+        screen.click(2, left + 142, top + 7)  # Putall
+        for _ in range(50):
+            if file.read_bytes() == "λ\nsecond\n".encode():
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError(("B1-B2 cut did not save the expected text", file.read_bytes()))
+        print("Acme B1-B2 cut under Windows rio passed")
+    finally:
+        for proc in (editor, manager):
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+
+
 def exercise(screen, rio, env, wine, font):
     # A predictable, private working directory keeps host paths off screen.
     cwd = Path(env["WINEPREFIX"]) / "drive_c"
@@ -662,6 +708,7 @@ def exercise(screen, rio, env, wine, font):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--acme-chord", action="store_true", help="exercise Acme cut in rio on a private desktop")
     parser.add_argument("prefix", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--font", type=Path, help="use a matching local X11 PCF menu font")
@@ -707,7 +754,10 @@ def main():
             try:
                 sp.run([wine, "wineboot", "-i"], env=env, timeout=90, check=True,
                        stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-                exercise(screen, rio, env, wine, args.font)
+                if args.acme_chord:
+                    acme_chord(screen, rio, env, wine)
+                else:
+                    exercise(screen, rio, env, wine, args.font)
                 check(host.is_alive(), "Private X11 host stopped unexpectedly")
             finally:
                 screen.x.XCloseDisplay(screen.display)
