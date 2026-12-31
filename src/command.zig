@@ -59,6 +59,8 @@ pub const Command = enum {
     htmlfmt,
     spell,
     sprog,
+    dict,
+    mkindex,
     grep,
     g,
     wc,
