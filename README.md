@@ -25,6 +25,8 @@ are separate processes and require an installation of their own.
 | --- | --- |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
 | `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
+| `man [-w] [section ...] name ...` | Find indexed pages. Prints source until troff is available, or paths with `-w` |
+| `lookman key ...` | Search manual keywords by prefix, intersecting results. Retains upstream status 1 |
 | `echo [-n] [text ...]` | Join arguments with spaces |
 | `basename [-d] path [suffix]` | Extract a filename or directory |
 | `cleanname [-d pwd] name ...` | Simplify slash-separated paths lexically |

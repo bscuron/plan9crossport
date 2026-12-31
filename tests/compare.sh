@@ -29,6 +29,13 @@ actual=0
 test "$actual" = 23
 compare echo -n a '' b
 compare echo
+(
+    export PLAN9="$(cd "$ref/.." && pwd)"
+    compare man -w echo 9p
+    compare man -w 1 basename
+    compare lookman unicode
+    compare lookman file system
+)
 compare zerotrunc
 compare read
 compare read -m

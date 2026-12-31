@@ -64,9 +64,9 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/kill` | 1 | Pending |
 | `bin/label` | 1 | Pending |
 | `bin/lc` | 1 | Pending |
-| `bin/lookman` | 1 | Pending |
+| `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Pending |
-| `bin/man` | 1 | Pending |
+| `bin/man` | 1 | Partial (indexed paths and raw source, formatters pending) |
 | `bin/mount` | 1 | Pending |
 | `bin/nobs` | 1 | Pending |
 | `bin/nroff` | 1 | Pending |
