@@ -569,3 +569,8 @@ for event in 'MX0 2 0 256 ' 'MX0 2 0 2 x' 'MX0 2 a' 'MX0 2 0 2 xy'; do
     printf %s "$event" > "$tmp/input"
     compare acmeevent
 done
+(
+    unset winid text9term TMUX
+    compare wintext
+)
+compare awd -bad

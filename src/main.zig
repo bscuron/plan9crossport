@@ -62,6 +62,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .namespace => return @import("namespace.zig").run(io, alloc, user, env, args, out),
         .plumb => return @import("plumb.zig").run(io, alloc, user, env, args),
         .acmeevent => return @import("acme.zig").run(io, out),
+        .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
+        .label, .awd => return @import("label.zig").run(io, alloc, env, args, cmd == .awd),
         .rc => return @import("rc.zig").run(io, alloc, env, args, out),
         .p => return @import("pager.zig").run(io, alloc, env, args, out),
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, env.get("DISPLAY"), args, out),
