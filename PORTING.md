@@ -119,7 +119,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `sky` | 4 | All four pinned files installed. Optional external scat database is separate |
 | `src build files` | 12 | Pending |
 | `src/cmd/9660` | 20 | Partial (mk9660 and dump9660 -M, uses actual sector count, Rock Ridge extensions limited to one continuation sector, incremental dumps and boot testing pending) |
-| `src/cmd/9660srv` | 9 | Partial (stdio -s -f, ISO, Joliet, Plan 9 and Rock Ridge names and modes, no service posting, attach paths, High Sierra or interleaving) |
+| `src/cmd/9660srv` | 9 | Partial (stdio -s -f, ISO, Joliet, Plan 9 and Rock Ridge names and modes, foreground namespace service, no mount, attach paths, High Sierra or interleaving) |
 | `src/cmd/9import.c` | 1 | Pending |
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Pending |

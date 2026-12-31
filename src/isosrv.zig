@@ -179,7 +179,7 @@ const Image = struct {
     }
 };
 
-pub fn run(io: Io, a: Allocator, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: Allocator, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var options: Options = .{};
     var path: ?Str = null;
     var stdio = false;
@@ -187,7 +187,7 @@ pub fn run(io: Io, a: Allocator, args: []const [:0]const u8, out: *Io.Writer) !u
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (arg.len < 2 or arg[0] != '-') return error.Usage;
+        if (arg.len < 2 or arg[0] != '-') break;
         for (arg[1..], 2..) |flag, j| switch (flag) {
             's' => stdio = true,
             'v' => debug = true,
@@ -205,15 +205,14 @@ pub fn run(io: Io, a: Allocator, args: []const [:0]const u8, out: *Io.Writer) !u
             else => return error.Usage,
         };
     }
-    if (!stdio or path == null) return error.Usage;
+    if (path == null or args.len - i != @as(usize, @intFromBool(!stdio))) return error.Usage;
     const disk = try Disk.open(io, Io.Dir.cwd(), path.?);
     defer disk.close();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var image = Image{ .disk = disk, .a = arena.allocator() };
     try image.index(options);
-    var buf: [8192]u8 = undefined;
-    var input = Io.File.stdin().readerStreaming(io, &buf);
-    try server.serveImage(io, a, disk, image.entries.items, image.format != .plan9 and image.format != .ridge, &input.interface, out, debug);
+    const host = server.Image{ .allocator = a, .disk = disk, .entries = image.entries.items, .fold = image.format != .plan9 and image.format != .ridge, .debug = debug };
+    try host.serve(user, env, if (stdio) null else args[i], out);
     return 0;
 }
