@@ -489,3 +489,84 @@ pub fn printArena(io: Io, a: Alloc, argv: []const [:0]const u8, out: *Io.Writer)
     try out.print("end offset {d}\n", .{off});
     return 0;
 }
+
+/// Clump directory blocks grow backwards from the arena trailer. Records
+/// within each block are in append order, with padding at the end.
+pub const Directory = struct {
+    arena: *const Arena,
+    buffer: []u8,
+    index: u32 = 0,
+    offset: u64 = 0,
+
+    pub const Record = struct {
+        number: u32,
+        offset: u64,
+        kind: u8,
+        stored: u16,
+        length: u16,
+        score: vt.Score,
+    };
+
+    pub fn next(d: *Directory) !?Record {
+        const a = d.arena;
+        const bs = a.head.blocksize;
+        if (d.buffer.len < bs) return error.ShortBuffer;
+        if (d.index >= a.tail.current.clumps) return null;
+        const per = bs / 25;
+        const i = d.index % per;
+        if (i == 0) {
+            const end = (@as(u64, d.index / per) + 2) * bs;
+            if (end > a.head.size - bs or a.tail.current.used + 4 > a.head.size - bs - end) return error.BadDirectory;
+            try a.disk.read(a.head.size - end, d.buffer[0..bs]);
+        }
+        const b = d.buffer[i * 25 ..][0..25];
+        const rec = Record{ .number = d.index, .offset = d.offset, .kind = vt.fromDisk(b[0]), .stored = mem.readInt(u16, b[1..3], .big), .length = mem.readInt(u16, b[3..5], .big), .score = b[5..25].* };
+        d.offset += Clump.size + @as(u64, rec.stored);
+        d.index += 1;
+        return rec;
+    }
+};
+
+/// Verify the reverse directory against the log, including the score of
+/// each expanded block. An uncommitted tail is reported without repairing it.
+pub fn check(a: Alloc, arena: *const Arena) !void {
+    const buf = try a.alloc(u8, arena.head.blocksize);
+    defer a.free(buf);
+    const data = try a.alloc(u8, 65535);
+    defer a.free(data);
+    var dir = Directory{ .arena = arena, .buffer = buf };
+    var compressed: u32 = 0;
+    var uncompressed: u64 = 0;
+    while (try dir.next()) |rec| {
+        const clump = try Clump.at(arena, rec.offset) orelse return error.TruncatedArena;
+        if (rec.kind != clump.kind or rec.length != clump.length or rec.stored != clump.stored or !mem.eql(u8, &rec.score, &clump.score)) return error.BadDirectory;
+        _ = try clump.read(a, arena, rec.offset, data);
+        if (clump.encoding == 2) compressed += 1;
+        uncompressed += clump.length;
+    }
+    const stats = arena.tail.current;
+    if (dir.offset != stats.used or compressed != stats.compressed or uncompressed != stats.uncompressed) return error.BadArenaStats;
+    if (try Clump.at(arena, dir.offset) != null) return error.UncommittedClump;
+}
+
+test "Venti reverse directory skips block padding" {
+    const t = std.testing;
+    var bytes: [4096]u8 = @splat(0);
+    for (0..21) |i| {
+        const start = bytes.len - (i / 20 + 2) * 512 + i % 20 * 25;
+        bytes[start] = 13;
+        bytes[start + 2] = 3;
+        bytes[start + 4] = 3;
+        bytes[start + 5] = @intCast(i);
+    }
+    const stats = Stats{ .clumps = 21, .used = 21 * 41, .compressed = 0, .uncompressed = 63, .sealed = false };
+    const arena = Arena{ .disk = Disk.memory(t.io, &bytes), .head = .{ .version = 5, .blocksize = 512, .name = @splat(0), .size = bytes.len, .magic = 0 }, .tail = .{ .current = stats, .disk = stats, .created = 0, .modified = 0, .score = @splat(0) } };
+    var buf: [512]u8 = undefined;
+    var d = Directory{ .arena = &arena, .buffer = &buf };
+    for (0..21) |i| {
+        const rec = (try d.next()).?;
+        try t.expectEqual(i, rec.score[0]);
+        try t.expectEqual(41 * i, rec.offset);
+    }
+    try t.expect(try d.next() == null);
+}

@@ -104,6 +104,11 @@ kill "$dst_pid"
 wait "$dst_pid" 2>/dev/null || :
 dst_pid=
 "$nine" venti/verifyarena dst
+"$nine" venti/checkarenas -a dst
+"$nine" venti/clumpstats dst.conf >out
+grep -q '^clumps = [1-9]' out
+"$nine" venti/findscore dst "$(cat archive.vac)" >out
+grep -q '^found 1 occurrences' out
 "$nine" venti/venti -rs -c dst.conf -a "unix!$tmp/read.sock" &
 dst_pid=$!
 wait_socket read.sock

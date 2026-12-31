@@ -260,6 +260,9 @@ are separate processes and require an installation of their own.
 | `venti/venti [-rsd] [-a address] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
+| `venti/checkarenas [-av] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
+| `venti/findscore [-v] file score` | Locate a block score in arena directories |
+| `venti/clumpstats config` | Count clumps by length and Venti type |
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
@@ -374,7 +377,10 @@ the first 256 KiB. The default is version 5 with 8192-byte blocks. Version
 pre-sized regular file. Raw devices and symlink targets are rejected.
 
 `plan9.ventiArena` reads version 3 partition maps and version 4 and 5
-arena headers and trailers. `venti/verifyarena` accepts a partition file
+arena headers and trailers. `venti/checkarenas` always scans complete
+logs and never repairs a partition. Run it on an idle partition.
+`venti/clumpstats` uses the `arenas` lines in a Venti configuration.
+`venti/verifyarena` accepts a partition file
 with optional arena names or one raw arena on stdin. It returns a failing
 status for malformed records or mismatched checksums. The tools accept
 regular files and limit the partition table to 16 MiB.
