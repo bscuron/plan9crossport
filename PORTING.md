@@ -302,5 +302,5 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libthread` | 25 | Pending |
 | `src/libventi` | 34 | Pending |
 | `tmac` | 47 | Pending |
-| `troff` | 139 | Partial (default devutf font metrics and tab.utf embedded) |
+| `troff` | 139 | Installed verbatim (devutf font metrics, charlib and terminal tables. Default devices also embedded) |
 | `unix` | 53 | Pending |
