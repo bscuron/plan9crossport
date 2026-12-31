@@ -119,7 +119,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `sky` | 4 | All four pinned files installed. Optional external scat database is separate |
 | `src build files` | 12 | Partial (Zig build, installation and mk2make and make2mk filters. Legacy mk rules pending) |
 | `src/cmd/9660` | 20 | Partial (mk9660 and incremental dump9660 with upstream dump records, shared file extents, -m and -n. Uses actual sector count. Rock Ridge extensions support chained continuation sectors and split symlink components. Boot testing pending) |
-| `src/cmd/9660srv` | 9 | Partial (stdio -s -f, High Sierra, ISO, Joliet, Plan 9 and Rock Ridge names and modes, interleaved ISO data, foreground namespace service, no mount or attach paths) |
+| `src/cmd/9660srv` | 9 | Partial (stdio and foreground namespace service, fixed -f images or per-attach regular image files when -f is omitted, High Sierra, ISO, Joliet, Plan 9 and Rock Ridge names and modes, interleaved ISO data. Native mounting pending) |
 | `src/cmd/9import.c` | 1 | Partial (explicit -A clear exportfs handshake, namespace posting, no auth, filters, encryption or mounts) |
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Partial (foreground Linux FUSE 7.23, stdio replay, lookup, read, write, directories, create, remove. Kernel mounts, setattr and rename unverified) |
