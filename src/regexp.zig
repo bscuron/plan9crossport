@@ -12,9 +12,8 @@ pub const Options = struct {
     grep: bool = false,
 };
 
-// grep compiles byte patterns. Preserve an invalid input byte as its own
-// non-Unicode symbol so a byte literal can still match it, while dot,
-// negated classes and a genuine U+FFFD cannot.
+// Grep compares literals directly to input bytes. Keep invalid input
+// outside the rune range for dot, classes and a genuine U+FFFD.
 fn decode(bytes: Str, grep: bool) ?utf.Rune {
     const r = utf.decode(bytes) orelse return null;
     if (grep and r.width == 1 and r.value == 0xfffd)
@@ -123,7 +122,7 @@ const Parser = struct {
 
     fn rune(p: *Parser) !u21 {
         _ = p.take('\\');
-        const c = decode(p.rest, p.re.options.grep) orelse return error.InvalidPattern;
+        const c = utf.decode(p.rest) orelse return error.InvalidPattern;
         p.rest = p.rest[c.width..];
         return c.value;
     }
@@ -148,6 +147,17 @@ const Parser = struct {
         return .{ .class = .{ .start = start, .end = p.re.ranges.items.len, .negated = negated } };
     }
 
+    fn character(p: *Parser) !u21 {
+        if (!p.re.options.grep) return p.rune();
+        // grep.y returns one LCHAR per byte. A quantifier after a UTF-8
+        // literal therefore applies only to its final byte.
+        _ = p.take('\\');
+        if (p.rest.len == 0) return error.InvalidPattern;
+        const byte = p.rest[0];
+        p.rest = p.rest[1..];
+        return byte;
+    }
+
     fn atom(p: *Parser) ParseError!Fragment {
         if (!p.re.options.literal and p.take('(')) {
             p.groups += 1;
@@ -164,9 +174,9 @@ const Parser = struct {
             p.link(inner.tail, tail);
             return .{ .start = start, .tail = tail };
         }
-        const op: Op = if (p.re.options.literal) .{ .char = try p.rune() } else if (p.take('[')) try p.class() else if (p.take('^')) .bol else if (p.take('$')) .eol else if (p.take('.')) .dot else switch (p.rest[0]) {
+        const op: Op = if (p.re.options.literal) .{ .char = try p.character() } else if (p.take('[')) try p.class() else if (p.take('^')) .bol else if (p.take('$')) .eol else if (p.take('.')) .dot else switch (p.rest[0]) {
             inline '*', '+', '?' => |op| return p.invalid("missing operand for " ++ &[_]u8{op}),
-            else => .{ .char = try p.rune() },
+            else => .{ .char = try p.character() },
         };
         const pc = try p.emit(op);
         return .{ .start = pc, .tail = pc };
@@ -271,6 +281,20 @@ pub const Regex = struct {
         return class.negated;
     }
 
+    // Grep advances a byte at a time so searches can also start inside a
+    // UTF-8 sequence. Dot and brackets still consume a whole valid rune.
+    // Return the number of continuation bytes to skip on this thread.
+    fn consume(re: *const Regex, op: Op, raw: u21, rune: utf.Rune) ?u3 {
+        switch (op) {
+            .char => |ch| return if (ch == (if (re.options.grep) raw else rune.value)) 0 else null,
+            .dot => if ((!re.options.dot_newline and rune.value == '\n') or
+                (re.options.grep and rune.value > 0xffff)) return null,
+            .class => |cl| if (!re.contains(cl, rune.value)) return null,
+            else => unreachable,
+        }
+        return if (re.options.grep) rune.width - 1 else 0;
+    }
+
     /// Return byte offsets in the original UTF-8 input, preserving line anchors.
     pub fn find(re: *const Regex, input: Str, start: usize) !?Match {
         var work: Workspace(128) = .{};
@@ -328,7 +352,7 @@ const Bounds = enum { normal, sam_text, sam_address };
 fn Workspace(comptime groups: usize) type {
     return struct {
         const State = Capture(groups);
-        const Thread = struct { pc: usize, match: State };
+        const Thread = struct { pc: usize, match: State, skip: u3 = 0 };
         current: std.ArrayList(Thread) = .empty,
         next: std.ArrayList(Thread) = .empty,
         visited: []usize = &.{},
@@ -374,6 +398,11 @@ fn Workspace(comptime groups: usize) type {
                 std.mem.reverse(Thread, current.items);
                 while (current.pop()) |thread| {
                     var t = thread;
+                    if (t.skip != 0) {
+                        t.skip -= 1;
+                        try next.append(alloc, t);
+                        continue;
+                    }
                     while (visited[t.pc] != pos) {
                         visited[t.pc] = pos;
                         const inst = re.code.items[t.pc];
@@ -381,13 +410,8 @@ fn Workspace(comptime groups: usize) type {
                         switch (inst.op) {
                             .char, .class, .dot => {
                                 if (rune == null) break;
-                                const matches = switch (inst.op) {
-                                    .char => |ch| c == ch,
-                                    .dot => (re.options.dot_newline or c != '\n') and (!re.options.grep or c <= 0xffff),
-                                    .class => |cl| re.contains(cl, c),
-                                    else => unreachable,
-                                };
-                                if (matches) try next.append(alloc, t);
+                                t.skip = re.consume(inst.op, input[pos], rune.?) orelse break;
+                                try next.append(alloc, t);
                                 break;
                             },
                             .bol => if (pos != 0 and input[pos - 1] != '\n') break,
@@ -416,7 +440,7 @@ fn Workspace(comptime groups: usize) type {
                 }
                 if (rune == null or (!reverse and best != null and next.items.len == 0)) break;
                 std.mem.swap(std.ArrayList(Thread), current, next);
-                pos += rune.?.width;
+                pos += if (re.options.grep) 1 else rune.?.width;
             }
             return best;
         }
@@ -453,7 +477,7 @@ test "invalid expressions clean up partial programs" {
 
 /// Reusable workspace for repeated searches that don't need captures.
 pub const Matcher = struct {
-    const State = struct { pc: usize, start: usize };
+    const State = struct { pc: usize, start: usize, skip: u3 = 0 };
     re: Regex,
     visited: []usize,
     active: std.ArrayList(State) = .empty,
@@ -504,6 +528,10 @@ pub const Matcher = struct {
             // Earlier starts must visit each instruction before later ones.
             if (!first) std.mem.reverse(State, m.active.items);
             while (m.active.pop()) |start| {
+                if (start.skip != 0) {
+                    try m.next.append(alloc, .{ .pc = start.pc, .start = start.start, .skip = start.skip - 1 });
+                    continue;
+                }
                 var pc = start.pc;
                 while (m.visited[pc] != pos) {
                     m.visited[pc] = pos;
@@ -521,13 +549,8 @@ pub const Matcher = struct {
                         .eol => if (rune != null and c != '\n') break,
                         else => {
                             if (rune == null) break;
-                            const ok = switch (inst.op) {
-                                .char => |ch| c == ch,
-                                .dot => (m.re.options.dot_newline or c != '\n') and (!m.re.options.grep or c <= 0xffff),
-                                .class => |cl| m.re.contains(cl, c),
-                                else => unreachable,
-                            };
-                            if (ok) try m.next.append(alloc, .{ .pc = inst.next, .start = start.start });
+                            const skip = m.re.consume(inst.op, input[pos], rune.?) orelse break;
+                            try m.next.append(alloc, .{ .pc = inst.next, .start = start.start, .skip = skip });
                             break;
                         },
                     }
@@ -536,7 +559,7 @@ pub const Matcher = struct {
             }
             if (rune == null or (best != null and m.next.items.len == 0)) return best;
             std.mem.swap(std.ArrayList(State), &m.active, &m.next);
-            pos += rune.?.width;
+            pos += if (m.re.options.grep) 1 else rune.?.width;
         }
     }
 };
@@ -613,4 +636,24 @@ test "grep distinguishes a malformed byte from a replacement rune" {
     try t.expect(try m.matches("\xff"));
     try t.expect(!try m.matches("\xfe"));
     try t.expect(!try m.matches("�"));
+}
+
+test "grep repeats literal bytes and whole classes" {
+    const t = std.testing;
+    const Case = struct { pattern: Str, input: Str, span: ?Span };
+    for ([_]Case{
+        .{ .pattern = "^é+$", .input = "éé", .span = null },
+        .{ .pattern = "^é+$", .input = "é\xa9", .span = .{ .start = 0, .end = 3 } },
+        .{ .pattern = "^é?$", .input = "\xc3", .span = .{ .start = 0, .end = 1 } },
+        .{ .pattern = "\xa9", .input = "é", .span = .{ .start = 1, .end = 2 } },
+        .{ .pattern = "^(é)+$", .input = "éé", .span = .{ .start = 0, .end = 4 } },
+        .{ .pattern = "^[日]+.$", .input = "日日é", .span = .{ .start = 0, .end = 8 } },
+        .{ .pattern = "^(.|é)+$", .input = "é日é", .span = .{ .start = 0, .end = 7 } },
+    }) |case| {
+        var m = try Matcher.init(t.allocator, case.pattern, .{ .grep = true });
+        defer m.deinit();
+        try t.expectEqual(case.span, try m.find(case.input, 0));
+        const hit = try m.re.find(case.input, 0);
+        try t.expectEqual(case.span, if (hit) |match| match.groups[0] else null);
+    }
 }
