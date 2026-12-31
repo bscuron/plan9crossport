@@ -16,7 +16,21 @@ def diagnostic(cmd, addr):
 
 
 with tempfile.TemporaryDirectory() as directory:
-    for addr in ("-", "/tmp", "localhost!123", "tcp!!80", "net!localhost!123",
+    # With -e, stdin EOF leaves the reader running until the file ends.
+    regular = Path(directory) / "日 test"
+    for data in (b"", bytes(range(256)) * 73):
+        regular.write_bytes(data)
+        for prefix in ("unix!", "net!"):
+            for cmd in commands:
+                result = subprocess.run([*cmd, "-e", prefix + str(regular)], input=b"",
+                                        capture_output=True, timeout=5)
+                assert (result.returncode, result.stdout, result.stderr) == (0, data, b""), cmd
+                assert regular.read_bytes() == data
+
+    # Wildcards force a diagnostic after service lookup, without connecting.
+    for addr in ("net!*!tftp", "tcp!*!ftp", "net!*!nicname", "udp!*!domain",
+                 "tcp!*!9fs", "net!*!dns", "udp!*!9fs", "net!*!none-such",
+                 "-", "/tmp", "localhost!123", "tcp!!80", "net!localhost!123",
                  "tcp!localhost!", "tcp!localhost!09", "tcp!127.0.0.1!nonesuch",
                  "tcp!*!80", "udp!0.0.0.0!1", "tcp!::!80", "other!localhost!1",
                  "unix!" + directory + "/absent", "net!" + directory + "/absent",

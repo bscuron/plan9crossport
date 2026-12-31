@@ -19,12 +19,16 @@ pub fn relay(io: Io, stream: Io.net.Stream, input: *Io.Reader, output: *Io.Write
     var wb: [8192]u8 = undefined;
     var r = stream.reader(io, &rb);
     var w = stream.writer(io, &wb);
+    try exchange(io, input, output, &r.interface, &w.interface, wait);
+}
+
+fn exchange(io: Io, input: *Io.Reader, output: *Io.Writer, remote_in: *Io.Reader, remote_out: *Io.Writer, wait: bool) !void {
     const Result = union(enum) { local: anyerror!void, remote: anyerror!void };
     var storage: [2]Result = undefined;
     var group = Io.Select(Result).init(io, &storage);
     defer group.cancelDiscard();
-    try group.concurrent(.local, copy, .{ input, &w.interface });
-    try group.concurrent(.remote, copy, .{ &r.interface, output });
+    try group.concurrent(.local, copy, .{ input, remote_out });
+    try group.concurrent(.remote, copy, .{ remote_in, output });
     while (true) switch (try group.await()) {
         .remote => |result| return result,
         .local => |result| {
@@ -73,6 +77,21 @@ pub fn run(io: Io, self: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
         dial.report(args[0], err);
         return 1;
     };
+    var buf: [8192]u8 = undefined;
+    var in = Io.File.stdin().readerStreaming(io, &buf);
+    // lib9 tries ORDWR before connecting a Unix socket. Both directions
+    // share the open file offset, so use streaming I/O even for disk files.
+    if (endpoint == .unix) {
+        if (Io.Dir.cwd().openFile(io, endpoint.unix, .{ .mode = .read_write })) |file| {
+            defer file.close(io);
+            var rb: [8192]u8 = undefined;
+            var wb: [8192]u8 = undefined;
+            var r = file.readerStreaming(io, &rb);
+            var w = file.writerStreaming(io, &wb);
+            try exchange(io, &in.interface, out, &r.interface, &w.interface, wait);
+            return 0;
+        } else |err| if (err == error.Canceled) return err;
+    }
     const stream = connect(io, endpoint) catch |err| {
         std.debug.print("{s}: dial: ", .{self});
         if (endpoint == .unix) std.debug.print("connect {s}: ", .{endpoint.unix});
@@ -80,8 +99,6 @@ pub fn run(io: Io, self: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
         return 1;
     };
     defer stream.close(io);
-    var buf: [8192]u8 = undefined;
-    var in = Io.File.stdin().readerStreaming(io, &buf);
     try relay(io, stream, &in.interface, out, wait);
     return 0;
 }
