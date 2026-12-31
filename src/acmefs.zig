@@ -330,9 +330,9 @@ const Window = struct {
         if (request.len == 0 or std.mem.indexOfAny(u8, request, "\x00\r\n") != null) return error.BadFont;
         const fix = std.mem.startsWith(u8, request, "fix ");
         const variable = std.mem.startsWith(u8, request, "var ");
-        const font_path = if (fix or variable) request[4..] else request;
-        if (eq(font_path, "fix") or eq(font_path, "var") or eq(font_path, h.fonts[0]) or eq(font_path, h.fonts[1])) {
-            w.fixed = eq(font_path, "fix") or eq(font_path, h.fonts[1]);
+        const font_path = if (fix or variable) request[4..] else if (eq(request, "fix") or eq(request, "var")) h.defaultFont(eq(request, "fix")) else request;
+        if (eq(font_path, h.fonts[0]) or eq(font_path, h.fonts[1])) {
+            w.fixed = eq(font_path, h.fonts[1]);
             w.clearFont(h.a);
             return;
         }
@@ -349,6 +349,30 @@ const Window = struct {
         w.clearFont(h.a);
         w.custom = custom;
         w.fixed = !variable;
+    }
+    fn fontCommand(w: *Window, h: *Host, args: Str) !void {
+        // Explicit "fix file" and "var file" forms also change the
+        // defaults for later commands and windows. Existing faces stay put.
+        var flag: ?bool = null;
+        var file: ?Str = null;
+        var fields = std.mem.tokenizeAny(u8, args, " \t\r\n");
+        while (fields.next()) |item| {
+            if (eq(item, "fix") or eq(item, "var")) flag = eq(item, "fix") else file = item;
+        }
+        const fix = flag orelse eq(w.fontName(h), h.defaultFont(false));
+        const request = file orelse if (fix) @as(Str, "fix") else "var";
+        const saved = if (flag != null and file != null) try h.a.dupe(u8, request) else null;
+        w.setFont(h, request) catch |err| {
+            if (saved) |name| h.a.free(name);
+            var buf: [256]u8 = undefined;
+            try h.warn("can't open font file {s}: {s}\n", .{ request, Host.reason(@errorName(err), &buf) });
+            return;
+        };
+        if (saved) |name| {
+            const i = @intFromBool(fix);
+            if (h.body_defaults[i]) |old| h.a.free(old);
+            h.body_defaults[i] = name;
+        }
     }
     fn clearDump(w: *Window, a: Alloc) void {
         if (w.dump_command) |text| a.free(text);
@@ -1009,6 +1033,7 @@ const Host = struct {
     a: Alloc,
     user: Str,
     fonts: [2]Str = .{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" },
+    body_defaults: [2]?Str = .{ null, null },
     root: Str = "src",
     tabstop: u16 = 4,
     tabs: [2]i32 = .{ 28, 36 },
@@ -1067,6 +1092,10 @@ const Host = struct {
         if (text.len > 4 * 1024 * 1024 - b.items.len) return error.TooLarge;
         try b.appendSlice(h.a, text);
     }
+    fn defaultFont(h: *Host, fixed: bool) Str {
+        const index = @intFromBool(fixed);
+        return h.body_defaults[index] orelse h.fonts[index];
+    }
     fn measureTab(h: *Host, face: *Font) !i32 {
         return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
     }
@@ -1091,6 +1120,7 @@ const Host = struct {
         while (next) |job| : (next = job.next) job.control.stop(h.io);
         h.mutex.unlock(h.io);
         h.commands.cancel(h.io);
+        for (h.body_defaults) |path| if (path) |name| h.a.free(name);
         h.clearCollection();
         h.clearLog();
         for (&h.headers) |*header| if (header.text) |*t| t.deinit(h.a);
@@ -1120,6 +1150,9 @@ const Host = struct {
         w.* = .{ .id = id, .number = number, .doc = doc };
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
+        if (h.body_defaults[0] != null) w.setFont(h, "var") catch |err| {
+            if (err == error.OutOfMemory) return err;
+        };
         const end = w.tag.items.len;
         w.tag_dot = .{ .start = end, .end = end };
         try h.order.ensureUnusedCapacity(h.a, 1);
@@ -1142,10 +1175,10 @@ const Host = struct {
         w.tag_dot = source.tag_dot;
         w.file_menu = source.file_menu;
         w.menu_state = source.menu_state;
-        if (source.custom) |custom| try w.setFont(h, custom.name);
+        if (source.custom) |custom| try w.setFont(h, custom.name) else w.clearFont(h.a);
         w.fixed = source.fixed;
         w.indent = source.indent;
-        w.tabstop = source.tabstop;
+        // A Zerox inherits the face, but starts with the global tab width.
         w.column = source.column;
         w.dot = source.dot;
         w.origin = source.origin;
@@ -2384,7 +2417,7 @@ const View = struct {
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
-        try out.print("{s}\n{s}\n{s}\n", .{ cwd, h.fonts[0], h.fonts[1] });
+        try out.print("{s}\n{s}\n{s}\n", .{ cwd, h.defaultFont(false), h.defaultFont(true) });
         const width = draw.Dx(v.target.r);
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
@@ -2411,7 +2444,7 @@ const View = struct {
                 const body = w.doc.body.items;
                 try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ kind, i, if (stored) ordinal else if (external) 0 else source orelse w.id, if (external) 0 else runes(body[0..w.dot.start]), if (external) 0 else runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
                 if (stored) try out.print("{d:>11} ", .{runes(body)});
-                if (w.fixed or w.custom != null) try out.writeAll(w.fontName(h));
+                if (!eq(w.fontName(h), h.defaultFont(false))) try out.writeAll(w.fontName(h));
                 try out.writeByte('\n');
                 try w.ctl(h, out, false);
                 for (w.tag.items) |c| try out.writeByte(if (c == '\n') 0xff else c);
@@ -3003,9 +3036,7 @@ const View = struct {
         if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
         if (eq(cmd, "Look")) return v.lookCommand(w, arg);
         if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
-        if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
-            v.warning = @errorName(err);
-        };
+        if (eq(cmd, "Font")) return w.fontCommand(v.host, arg);
         if (builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
     }
@@ -3100,7 +3131,7 @@ const View = struct {
         if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
             try v.host.fileWarning(false, w.tag.items[0..w.name_len], err);
         };
-        if (eq(cmd, "Font")) return w.setFont(v.host, if (w.fixed) "var" else "fix");
+        if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
             const column = w.column;
             w.control(v.host, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
@@ -6472,7 +6503,7 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     const copy = try h.zerox(w);
     try v.selectedCommand(w, "Tab 3");
     try t.expectEqual(21, w.tabWidth(&h));
-    try t.expectEqual(56, copy.tabWidth(&h));
+    try t.expectEqual(h.tabs[0], copy.tabWidth(&h));
     try v.selectedCommand(w, "Indent OFF");
     try t.expect(copy.indent == null and w.indent == null and !h.autoindent);
     w.dot = .{ .start = 2, .end = 4 };
@@ -8324,6 +8355,32 @@ test "Acme file and command warnings identify the file in +Errors and leave the 
     try t.expectEqualStrings("", v.warning);
 }
 
+test "Acme Font changes the selected face and future body defaults while Zerox resets Tab" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const old = try h.create("old");
+    const w = try h.create("current");
+    try v.selectedCommand(w, "Tab 7");
+    try v.selectedCommand(w, "Font var /mnt/font/Fixed/15/font");
+    const next = try h.create("new");
+    const peer = try h.zerox(w);
+    try t.expectEqualStrings(h.fonts[0], old.fontName(&h));
+    try t.expectEqualStrings("/mnt/font/Fixed/15/font", next.fontName(&h));
+    try t.expectEqualStrings(w.fontName(&h), peer.fontName(&h));
+    try t.expectEqual(7, w.tabstop.?);
+    try t.expect(peer.tabstop == null and next.tabstop == null);
+    try v.execute(w, "Font");
+    try t.expectEqualStrings(h.fonts[1], w.fontName(&h));
+    try v.execute(w, "Font");
+    try t.expectEqualStrings(peer.fontName(&h), w.fontName(&h));
+    try v.selectedCommand(w, "Font missing.font");
+    try t.expectEqualStrings(peer.fontName(&h), w.fontName(&h));
+    try t.expect(std.mem.startsWith(u8, h.get(h.error_window.?).?.doc.body.items, "can't open font file missing.font: "));
+}
+
 test "Acme Local uses the file directory, drops window variables and stdout, and retains stderr" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
@@ -8465,7 +8522,6 @@ test "Acme event menu follows the last reader, data clunk ends nomark and backsp
     try w.history(&h, false);
     try t.expectEqualStrings("zaβ", w.doc.body.items);
 }
-
 
 test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
     const t = std.testing;
