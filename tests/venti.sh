@@ -18,7 +18,7 @@ cleanup() {
     rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac "$tmp"/dated.vac \
         "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena \
-        "$tmp"/index.sock "$tmp"/bounded.sock "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
+        "$tmp"/original2 "$tmp"/index2 "$tmp"/index.sock "$tmp"/bounded.sock "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -176,8 +176,10 @@ cp dst mirror
 dd if=/dev/zero of=index bs=1048576 count=2 2>/dev/null
 dd if=/dev/zero of=bloom bs=1048576 count=1 2>/dev/null
 "$nine" venti/fmtbloom -N 8 bloom
+cp index index2
+"$nine" venti/fmtisect -b 8192 sec2 index2
 "$nine" venti/fmtisect -b 8192 sec index
-printf 'index ix\narenas mirror\nisect index\nbloom bloom\nicmem 4K\n' >index.conf
+printf 'index ix\narenas mirror\nisect index\nisect index2\nbloom bloom\nicmem 4K\n' >index.conf
 if "$nine" venti/conf index >out 2>/dev/null; then exit 1; fi
 "$nine" venti/conf -w index index.conf
 "$bin/venti/conf" index >out
@@ -187,19 +189,34 @@ if dd if=/dev/zero bs=8192 count=1 2>/dev/null | "$nine" venti/conf -w index 2>/
 cmp index.conf out
 "$nine" venti/fmtindex index
 cp index original
+cp index2 original2
 "$nine" venti/fmtindex -a index.conf
 cmp original index
+cmp original2 index2
 # A missing bucket must stop a paged service before it opens its listener.
 if "$nine" venti/venti -rs -c index -a invalid >out 2>&1; then exit 1; fi
 grep -q 'IndexMismatch' out
 if "$nine" venti/checkindex -f index >out 2>&1; then exit 1; fi
 grep -q 'IndexMismatch' out
 cmp index original
-"$nine" venti/buildindex index.conf
+cmp index2 original2
+if "$nine" venti/buildindex -M1 index.conf >out 2>&1; then exit 1; fi
+grep -q 'IndexMemoryTooSmall' out
+cmp index original
+cmp index2 original2
+# Limit the sort to four records. Rebuild each section independently.
+"$nine" venti/buildindex -M 152 -i sec index.conf
+cmp index2 original2
+"$nine" venti/buildindex -M 152 -b -i sec2 index.conf
 "$nine" venti/checkindex index.conf
 cp index original
+cp index2 original2
 "$nine" venti/syncindex index
 cmp original index
+cmp original2 index2
+"$nine" venti/syncindex -I 152 -B64K index
+cmp original index
+cmp original2 index2
 "$nine" venti/venti -s -c index -a "unix!$tmp/index.sock" &
 fs_pid=$!
 wait_socket index.sock
