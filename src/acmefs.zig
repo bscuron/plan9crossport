@@ -252,6 +252,15 @@ const Window = struct {
     // each insertion or erase separately to 9P event readers and Zerox.
     fn typedReplace(w: *Window, h: *Host, where: Range, data: Str, extend: bool) !void {
         const d = w.doc;
+        // texttype publishes the changed menu before the first typed
+        // rune. Both records are visible to event readers in that order.
+        if (data.len != 0 and where.start == where.end) {
+            for (d.views.items) |view| {
+                if (view.deleted or view.readers == 0) continue;
+                view.menu_origin = 'K';
+                try view.updateMenu(h, true);
+            }
+        }
         if (extend and d.revision != 0 and d.revision == d.changes.items.len and d.saved_revision != d.revision) {
             const c = &d.changes.items[d.revision - 1];
             if (!c.rename and c.at <= where.start and c.at + c.after.items.len == where.end) {
@@ -524,11 +533,15 @@ const Window = struct {
     // Match winsettag1. Invalidate the generated words when a keyboard
     // edit touches them. Keep the user's command suffix after the bar.
     fn syncMenu(w: *Window, h: *Host) !void {
+        const cached = if (h.editor) |v| v.hasTyping(w) else false;
+        return w.updateMenu(h, cached);
+    }
+    fn updateMenu(w: *Window, h: *Host, cached: bool) !void {
         const a = h.a;
         const menu_enabled = w.file_menu and !w.isdir and !std.mem.endsWith(u8, w.tag.items[0..w.name_len], "+Errors");
-        const undo = menu_enabled and w.doc.revision > 0;
+        const undo = menu_enabled and (cached or w.doc.revision > 0);
         const redo = menu_enabled and w.doc.revision < w.doc.changes.items.len;
-        const put = menu_enabled and w.name_len > 0 and w.doc.saved_revision != w.doc.revision;
+        const put = menu_enabled and w.name_len > 0 and (cached or w.doc.saved_revision != w.doc.revision);
         const state: u4 = @as(u4, @intFromBool(undo)) | (@as(u4, @intFromBool(redo)) << 1) |
             (@as(u4, @intFromBool(put)) << 2) | (@as(u4, @intFromBool(w.isdir)) << 3);
         if (w.menu_state == state) return;
@@ -785,6 +798,7 @@ const Window = struct {
     }
 
     fn putFile(w: *Window, h: *Host) !void {
+        if (h.editor) |v| v.commitTyping(w, h.event_origin);
         return w.saveFile(h, try w.path(), false);
     }
     fn trimSpaces(w: *Window, h: *Host) !void {
@@ -872,6 +886,11 @@ const Window = struct {
                 w.doc.warned = false;
                 w.doc.dirty = eq(line, "dirty");
                 if (!w.doc.dirty) w.resetHistory(h.a);
+                for (w.doc.views.items) |view| {
+                    if (view.deleted) continue;
+                    view.menu_origin = 'F';
+                    try view.syncMenu(h);
+                }
             } else if (eq(line, "cleartag")) {
                 const end = w.bar();
                 try w.tagEvents(h, end, w.tag.items.len, "", 'F');
@@ -894,6 +913,7 @@ const Window = struct {
                 if (field.*) |old| h.a.free(old);
                 field.* = copy;
             } else if (eq(line, "dot=addr")) {
+                if (h.editor) |v| v.commitTyping(w, 'F');
                 w.dot = w.address();
             } else if (eq(line, "limit=addr")) {
                 w.search_limit = w.address();
@@ -2077,6 +2097,9 @@ const Session = struct {
             return s.reply.items;
         }
         const w = h.get(n.id) orelse return error.Deleted;
+        if (n.kind == .body or n.kind == .addr or n.kind == .data or n.kind == .xdata) {
+            if (h.editor) |v| v.commitTyping(w, 'F');
+        }
         const body = w.doc.body.items;
         var out = Io.Writer.fixed(&s.buf);
         switch (n.kind) {
@@ -2835,7 +2858,7 @@ const View = struct {
     saved_pointer: ?struct { id: u32, point: draw.Point } = null,
     warp_del: ?u32 = null,
     compose: @import("compose.zig") = .{},
-    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
+    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize, committed: bool = false } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
     selection_scroll: ?struct { id: u32, generation: u64, lines: i32, due: i64 } = null,
@@ -5353,6 +5376,19 @@ const View = struct {
             else => {},
         }
     }
+    // The text itself is live. Retain Acme's distinction between an
+    // uncommitted keyboard run and its selection/history after a 9P read.
+    fn hasTyping(v: *View, w: *Window) bool {
+        const typed = v.typed orelse return false;
+        if (typed.tag or typed.committed or typed.generation != w.doc.generation) return false;
+        const owner = v.host.get(typed.id) orelse return false;
+        return owner.doc == w.doc;
+    }
+    fn commitTyping(v: *View, w: *Window, origin: u8) void {
+        if (!v.hasTyping(w)) return;
+        v.typed.?.committed = true;
+        for (w.doc.views.items) |view| view.menu_origin = origin;
+    }
     fn typingText(v: *View, w: *Window) Str {
         return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.tag.items else w.doc.body.items;
     }
@@ -6196,7 +6232,10 @@ const View = struct {
         const pressed = if (v.empty_press) m.buttons else m.buttons & ~v.buttons;
         v.empty_press = false;
         v.click_time = if (pressed == 1) m.time else null;
-        if (pressed != 0) v.typed = null;
+        if (pressed != 0) {
+            if (v.typed) |typed| if (v.host.get(typed.id)) |owner| v.commitTyping(owner, 'M');
+            v.typed = null;
+        }
         v.buttons = m.buttons;
         if (m.buttons != 1) v.selection_scroll = null;
         v.shift = m.shift;
@@ -6913,6 +6952,7 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     const w = try v.newWindow();
     h.extensions = true;
     w.doc.crlf = true;
+    w.file_menu = false; // Opening event disables generated file commands.
     w.readers = 1;
     try w.replace(&h, zero, "a\r\n  β");
     try v.key(10);
@@ -10287,6 +10327,38 @@ test "Acme ctl publishes changed tag ranges using rune offsets and file-server o
         "Fd18 19 0 0 \nFi18 28 0 10 Undo Put |\nFd18 28 0 0 \nFi18 19 0 1 |\n", w.events.items);
     try t.expectEqualStrings("renamed Del Snarf |", w.tag.items);
     try t.expectEqual(@as(u8, 'K'), h.event_origin);
+}
+
+test "Acme clean preserves the pending typing menu until a click or a body read" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    const w = try h.create("file");
+    w.readers = 1;
+    try v.key('x');
+    try t.expectEqualStrings("Kd15 16 0 0 \nKi15 25 0 10 Undo Put |\nKI0 1 0 1 x\n", w.events.items);
+    w.events.clearRetainingCapacity();
+    try w.control(&h, "clean");
+    try v.paint();
+    try t.expectEqual(0, w.events.items.len);
+    try v.mouse(.{ .x = 26, .y = v.bodyArea(0, w).min.y + 2, .buttons = 1, .time = 120 });
+    try v.paint();
+    try t.expectEqualStrings("Md15 25 0 0 \nMi15 16 0 1 |\n", w.events.items);
+    try v.mouse(.{ .x = 26, .y = v.bodyArea(0, w).min.y + 2, .buttons = 0, .time = 120 });
+    try v.key('y');
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var fid = Fid{ .node = .{ .kind = .body, .id = w.id } };
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 256 });
+    w.events.clearRetainingCapacity();
+    try w.control(&h, "clean");
+    try t.expectEqualStrings("Fd15 25 0 0 \nFi15 16 0 1 |\n", w.events.items);
 }
 
 test "Acme address stays at rune numbers across body edits and advances on data writes" {
