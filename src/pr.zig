@@ -25,6 +25,7 @@ const Options = struct {
     files: std.ArrayList(Str) = .empty,
     length: usize = 66,
     width: usize = 0,
+    page_capacity: usize = 0,
     margin: usize = 10,
     spacing: usize = 1,
     offset: usize = 0,
@@ -103,14 +104,13 @@ const Options = struct {
             }
         }
         if (o.files.items.len == 0) try o.files.append(a, "");
-        if (o.mode == .merge) {
-            o.columns = o.files.items.len;
-            if (o.columns > 9) return error.TooManyFiles;
-        }
+        if (o.mode == .merge) o.columns = o.files.items.len;
         if (o.length <= o.margin) o.margin = 0;
         if (o.columns > 1 and o.expand == 0) o.expand = 8;
         if (o.width == 0) o.width = if (o.columns > 1 and o.separator == null) 72 else 512;
         o.width -|= if (o.mode == .merge) o.num else o.num *| o.columns;
+        // nexbuf reserves a sentinel at the end of its rune buffer.
+        o.page_capacity = ((o.length - o.margin / 2) / o.spacing +| 1) *| (o.width +| 1);
         o.width = (o.width -| (o.columns - 1)) / o.columns;
         if (o.width == 0) return error.TooNarrow;
     }
@@ -126,6 +126,12 @@ const Input = struct {
     name: Str,
     reader: Io.File.Reader,
     eof: bool = false,
+    buffer_left: usize = 0,
+
+    fn bufferRune(in: *Input) !void {
+        if (in.buffer_left <= 1) return error.PageBufferOverflow;
+        in.buffer_left -= 1;
+    }
 
     fn hasData(in: *Input) !bool {
         if (in.eof) return false;
@@ -146,12 +152,21 @@ const Input = struct {
                 in.eof = true;
                 break;
             };
-            if (c.value == '\n' or (c.value == 12 and !down)) return .{ .text = text.items, .end = if (c.value == 12 and o.columns == 1) .feed else .newline };
+            if (c.value == '\n') {
+                if (down) try in.bufferRune();
+                return .{ .text = text.items };
+            }
+            if (c.value == 12 and !down) return .{ .text = text.items, .end = if (o.columns == 1) .feed else .newline };
             // nexbuf clips physical lines before expanding tabs or splitting
             // embedded form feeds into display rows.
             if (down) {
                 if (c.value >= 32) pos += 1;
-                const skip = pos > o.width or (c.value == 8 and pos == 0);
+                const skip = pos > o.width;
+                if (!skip) try in.bufferRune();
+                if (c.value == 8 and pos == 0) {
+                    in.buffer_left += 1;
+                    continue;
+                }
                 if (c.value == 8 or c.value == 27) pos -|= 1;
                 if (skip) continue;
             }
@@ -294,6 +309,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         const a = arena.allocator();
         var records: std.ArrayList(Record) = .empty;
         var forced = false;
+        if (down) inputs[0].buffer_left = o.page_capacity;
         if (o.mode == .merge and inputs.len > 1) {
             // An exhausted file supplies blank cells while any other
             // stream still has input. The last row stops at the last file
@@ -402,18 +418,24 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
     return page != 0;
 }
 
+fn fatal(out: *Io.Writer, message: Str) !u8 {
+    // die() writes the diagnostic on stderr but its newline on stdout.
+    try out.flush();
+    std.debug.print("pr: {s}", .{message});
+    try out.writeByte('\n');
+    return 1;
+}
+
 pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u8 {
     var o = Options{};
     defer o.files.deinit(alloc);
     o.parse(alloc, args) catch |err| {
         const msg: Str = switch (err) {
             error.TooNarrow => "width too small",
-            error.TooManyFiles => "too many files",
             error.OutOfMemory => return err,
             else => "bad option",
         };
-        std.debug.print("pr: {s}", .{msg});
-        return 1;
+        return fatal(out, msg);
     };
     const group = if (o.mode == .merge) o.columns else 1;
     var readers: [9]Input = undefined;
@@ -425,7 +447,8 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u
         defer for (readers[0..opened]) |in| {
             if (in.name.len != 0) in.file.close(io);
         };
-        for (o.files.items[start..][0..group]) |name| {
+        for (o.files.items[start..][0..group], 0..) |name, index| {
+            if (index == readers.len) return fatal(out, "too many files");
             const f = if (name.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, name, .{}) catch {
                 std.debug.print("pr: can't open {s}\n\n", .{name});
                 status = 1;
@@ -435,7 +458,11 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u
             opened += 1;
         }
         if (opened != group) continue;
-        if (!try printPages(io, alloc, zone, &o, readers[0..group], out) and o.mode != .merge) {
+        const nonempty = printPages(io, alloc, zone, &o, readers[0..group], out) catch |err| switch (err) {
+            error.PageBufferOverflow => return fatal(out, "page-buffer overflow"),
+            else => return err,
+        };
+        if (!nonempty and o.mode != .merge) {
             std.debug.print("pr: {s} -- empty file\n\n", .{readers[0].name});
             status = 1;
         }
