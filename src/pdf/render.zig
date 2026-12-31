@@ -34,7 +34,7 @@ const Matrix = struct {
     pub fn point(m: Matrix, x: f64, y: f64) XY {
         return .{ .x = m.a * x + m.c * y + m.e, .y = m.b * x + m.d * y + m.f };
     }
-    fn translate(m: *Matrix, x: f64, y: f64) void {
+    pub fn translate(m: *Matrix, x: f64, y: f64) void {
         const p = m.point(x, y);
         m.e = p.x;
         m.f = p.y;
@@ -212,13 +212,7 @@ const Page = struct {
             child.state.ctm = s.ctm.concat(try Matrix.fromArray(p.doc.resolve(get(obj.value, "/Matrix"))));
             child.initial = child.state.ctm;
             const box = p.doc.resolve(get(obj.value, "/BBox"));
-            if (box.len != 0) {
-                const v = try numbers(4, box);
-                const m = child.state.ctm;
-                try child.path.pts.appendSlice(child.a, &.{ m.point(v[0], v[1]), m.point(v[2], v[1]), m.point(v[2], v[3]), m.point(v[0], v[3]) });
-                try child.path.op(&child, "W", &.{});
-                try child.path.op(&child, "n", &.{});
-            }
+            if (box.len != 0) try child.clipBox(try numbers(4, box));
             return child.stream(name);
         } else if (eq(key, "BT")) {
             p.tm = .{};
@@ -269,6 +263,12 @@ const Page = struct {
             }
         } else try p.path.op(p, key, args);
     }
+    pub fn clipBox(p: *Page, v: [4]f64) anyerror!void {
+        const m = p.state.ctm;
+        try p.path.pts.appendSlice(p.a, &.{ m.point(v[0], v[1]), m.point(v[2], v[1]), m.point(v[2], v[3]), m.point(v[0], v[3]) });
+        try p.path.op(p, "W", &.{});
+        try p.path.op(p, "n", &.{});
+    }
     pub fn pattern(p: *Page, reference: Str, mask: []const Span) anyerror!void {
         if (mask.len == 0) return;
         if (p.depth >= 16 or p.remaining.* == 0) return error.InvalidPattern;
@@ -283,12 +283,15 @@ const Page = struct {
         child.state.clip = mask;
         child.state.fill_pattern = null;
         if (eq(kind, "2")) return @import("shading.zig").paintReference(&child, get(dict, "/Shading"));
+        if (eq(kind, "1")) return @import("tiles.zig").paint(&child, reference, mask);
         return error.UnsupportedPattern;
     }
     fn stream(p: *Page, source: Str) anyerror!void {
         const id = pdf.ref(source) orelse return error.MissingContents;
         const obj = p.doc.objects.get(id) orelse return error.MissingStream;
-        const data = try obj.contents(p.a);
+        return p.execute(try obj.contents(p.a));
+    }
+    pub fn execute(p: *Page, data: Str) anyerror!void {
         var l = Lexer{ .data = data };
         var args: [128]Str = undefined;
         var n: usize = 0;
@@ -880,4 +883,28 @@ test "PDF shading pattern fills honor the initial matrix, path holes and saved s
     defer im.deinit();
     for ([_]u32{ 255, 32, 96, 159, 223, 255 }, 0..) |ink, x| try t.expectEqual(ink, im.pixel(draw.Pt(@intCast(x), 0)));
     for ([_]u32{ 0, 32, 255, 159, 223, 255 }, 0..) |ink, x| try t.expectEqual(ink, im.pixel(draw.Pt(@intCast(x), 1)));
+}
+
+test "PDF rotated tiling cells clip to BBox and repeat colored and stencil patterns" {
+    const t = std.testing;
+    const head = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 4 4]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Pattern<</P 5 0 R>>/ColorSpace<</S[/Pattern/DeviceRGB]>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n";
+    const tail = " 0 0 4 4 re f\nendstream\nendobj\n5 0 obj<</PatternType 1/TilingType 1/BBox[0 0 1 1]/XStep -2/YStep 2/Matrix[0 1 -1 0 1 1]/Resources<<>>/PaintType ";
+    const cell = "-1 -1 4 4 re f\nendstream\nendobj\n";
+    for ([_]Str{
+        head ++ "/Pattern cs /P scn" ++ tail ++ "1>>stream\n.25 g " ++ cell,
+        head ++ "/S cs 1 0 0 /P scn" ++ tail ++ "2>>stream\n" ++ cell,
+    }, [_]u32{ 64, 76 }) |input, ink| {
+        var out = Io.Writer.Allocating.init(t.allocator);
+        defer out.deinit();
+        try render(t.allocator, input, 72, false, false, &out.writer);
+        var r = Io.Reader.fixed(out.written());
+        var im = try mem.readmemimage(t.allocator, &r);
+        defer im.deinit();
+        for (0..4) |x| {
+            for (0..4) |y| {
+                try t.expectEqual(if (x % 2 == 0 and y % 2 == 0) ink else 255, im.pixel(draw.Pt(@intCast(x), @intCast(y))));
+            }
+        }
+    }
 }

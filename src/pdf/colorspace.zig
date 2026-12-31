@@ -41,6 +41,9 @@ fn channels(doc: *const pdf.Document, name: Str) !usize {
 }
 
 pub fn resolve(p: anytype, key: Str) !Space {
+    return resolveSpace(p, key, false);
+}
+fn resolveSpace(p: anytype, key: Str, base: bool) anyerror!Space {
     const doc = p.doc;
     const spaces = doc.resolve(get(p.resources, "/ColorSpace"));
     var space = doc.resolve(key);
@@ -48,6 +51,7 @@ pub fn resolve(p: anytype, key: Str) !Space {
     if (!pdf.starts(space, "[")) return .{ .samples = try channels(doc, space) };
     var it = pdf.Lexer.array(space);
     const kind = it.next() orelse return error.UnsupportedColorSpace;
+    if (eq(kind, "/Pattern") and !base) return resolveSpace(p, it.value() orelse return error.UnsupportedColorSpace, true);
     if (eq(kind, "/Separation") or eq(kind, "/DeviceN")) {
         var count: usize = 1;
         var name = doc.resolve(it.value() orelse return error.InvalidColorSpace);
