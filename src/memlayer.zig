@@ -7,10 +7,18 @@ const R = draw.Rectangle;
 const P = draw.Point;
 const Alloc = std.mem.Allocator;
 
+/// Redraw only the supplied logical rectangle in layer.image. The screen
+/// composites it after the call. The callback must not change the layer list.
+pub const Refresh = struct {
+    call: *const fn (*Layer, R, ?*anyopaque) void,
+    context: ?*anyopaque = null,
+};
+
 pub const Layer = struct {
     image: Image,
     screenr: R,
     clear: bool = false,
+    refresh: ?Refresh = null,
     pub fn delta(l: *const Layer) P {
         return draw.subpt(l.screenr.min, l.image.r.min);
     }
@@ -48,18 +56,85 @@ pub const Screen = struct {
     fn index(s: *const Screen, layer: *Layer) ?usize {
         return std.mem.indexOfScalar(*Layer, s.layers.items, layer);
     }
+    /// Returning to saved contents first reconstructs even the hidden pixels.
+    pub fn setRefresh(s: *Screen, l: *Layer, refresh: ?Refresh) void {
+        if (s.index(l) == null) return;
+        if (refresh == null) {
+            if (l.refresh) |old| {
+                old.call(l, l.image.r, old.context);
+                s.expose(l.screenr);
+            }
+        }
+        l.refresh = refresh;
+    }
+    // Split into horizontal bands at obscuring edges. In each band, skip
+    // covered runs and visit the remaining spans once, without allocation.
+    fn refreshVisible(s: *Screen, l: *Layer, area: R, above: []const *Layer) void {
+        const refresh = l.refresh orelse return;
+        var r = area;
+        if (!draw.rectclip(&r, l.screenr) or !draw.rectclip(&r, s.image.r) or !draw.rectclip(&r, s.image.clipr)) return;
+        var y = r.min.y;
+        while (y < r.max.y) {
+            var bottom = r.max.y;
+            for (above) |other| {
+                const b = other.screenr;
+                if (b.max.x <= r.min.x or b.min.x >= r.max.x or b.max.y <= y) continue;
+                bottom = @min(bottom, if (b.min.y > y) b.min.y else b.max.y);
+            }
+            var x = r.min.x;
+            while (x < r.max.x) {
+                var right = r.max.x;
+                var skip = x;
+                for (above) |other| {
+                    const b = other.screenr;
+                    if (b.min.y > y or b.max.y <= y or b.max.x <= x) continue;
+                    if (b.min.x <= x) skip = @max(skip, b.max.x) else right = @min(right, b.min.x);
+                }
+                if (skip > x) {
+                    x = skip;
+                    continue;
+                }
+                refresh.call(l, draw.rectsubpt(draw.Rect(x, y, right, bottom), l.delta()), refresh.context);
+                x = right;
+            }
+            y = bottom;
+        }
+    }
+    /// Explicitly repaint a layer in screen coordinates.
+    pub fn exposeLayer(s: *Screen, l: *Layer, area: R) void {
+        const i = s.index(l) orelse return;
+        s.refreshVisible(l, area, s.layers.items[i + 1 ..]);
+        s.expose(area);
+    }
+    fn uncovered(s: *Screen, start: usize, end: usize, area: R) void {
+        for (s.layers.items[start..end], start..) |layer, i| {
+            s.refreshVisible(layer, area, s.layers.items[i + 1 ..]);
+        }
+    }
     pub fn delete(s: *Screen, layer: *Layer) void {
         const i = s.index(layer) orelse return;
         const r = layer.screenr;
         _ = s.layers.orderedRemove(i);
         layer.image.deinit();
         s.a.destroy(layer);
+        s.uncovered(0, i, r);
         s.expose(r);
     }
     fn restack(s: *Screen, l: *Layer, front: bool) void {
         const i = s.index(l) orelse return;
+        if (front and l.refresh != null) {
+            // Only the topmost previously obscuring layer contributes each pixel.
+            for (s.layers.items[i + 1 ..], i + 1..) |other, j| {
+                s.refreshVisible(l, other.screenr, s.layers.items[j + 1 ..]);
+            }
+        }
         _ = s.layers.orderedRemove(i);
-        if (front) s.layers.appendAssumeCapacity(l) else s.layers.insertAssumeCapacity(0, l);
+        if (front) {
+            s.layers.appendAssumeCapacity(l);
+        } else {
+            s.layers.insertAssumeCapacity(0, l);
+            s.uncovered(1, i + 1, l.screenr);
+        }
     }
     pub fn toFront(s: *Screen, l: *Layer) void {
         s.restack(l, true);
@@ -74,15 +149,24 @@ pub const Screen = struct {
         const old = l.screenr;
         if (draw.eqpt(old.min, physical) and draw.eqpt(l.image.r.min, logical)) return false;
         const size = draw.subpt(old.max, old.min);
-        if (!draw.eqpt(l.image.r.min, logical)) {
-            const moved = try Image.init(s.a, draw.Rpt(logical, draw.addpt(logical, size)), l.image.chan);
-            // Changing the logical origin can change sub-byte row alignment.
-            copy(moved, moved.r, l.image, l.image.r.min);
-            l.image.deinit();
-            l.image = moved;
-        }
+        var replacement: ?Image = if (!draw.eqpt(l.image.r.min, logical))
+            try Image.init(s.a, draw.Rpt(logical, draw.addpt(logical, size)), l.image.chan)
+        else
+            null;
         s.restack(l, true);
+        if (replacement) |*moved| {
+            moved.clipr = draw.rectaddpt(l.image.clipr, draw.subpt(logical, l.image.r.min));
+            // Changing the logical origin can change sub-byte row alignment.
+            copy(moved.*, moved.r, l.image, l.image.r.min);
+            l.image.deinit();
+            l.image = moved.*;
+        }
         l.screenr = draw.Rpt(physical, draw.addpt(physical, size));
+        if (!draw.eqpt(old.min, physical)) {
+            if (!draw.rectinrect(old, s.image.clipr) or !draw.rectinrect(old, s.image.r))
+                s.refreshVisible(l, l.screenr, &.{});
+            s.uncovered(0, s.layers.items.len - 1, old);
+        }
         s.expose(old);
         s.expose(l.screenr);
         return true;
@@ -165,4 +249,53 @@ test "covered updates survive stacking, moving and deletion" {
     screen.delete(lower);
     try std.testing.expectEqual(0, image.pixel(p));
     try std.testing.expectEqual(255, image.pixel(draw.Pt(7, 7)));
+}
+
+test "refresh callbacks receive disjoint exposed regions in logical coordinates" {
+    const Paint = struct {
+        pixels: usize = 0,
+        fn redraw(layer: *Layer, r: R, context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            std.debug.assert(draw.rectinrect(r, layer.image.r));
+            self.pixels += @intCast(draw.Dx(r) * draw.Dy(r));
+            var y = r.min.y;
+            while (y < r.max.y) : (y += 1) {
+                var x = r.min.x;
+                while (x < r.max.x) : (x += 1) layer.image.put(draw.Pt(x, y), 73);
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    var image = try Image.init(a, draw.Rect(0, 0, 8, 8), draw.GREY8);
+    defer image.deinit();
+    var screen = try Screen.init(a, image);
+    defer screen.deinit();
+    const lower = try screen.create(image.r, 0x000000ff);
+    _ = try screen.origin(lower, draw.Pt(-10, -20), draw.ZP);
+    var paint = Paint{};
+    screen.setRefresh(lower, .{ .call = Paint.redraw, .context = &paint });
+    const middle = try screen.create(draw.Rect(1, 1, 7, 7), 0xffffffff);
+    const upper = try screen.create(draw.Rect(3, 2, 5, 6), 0xffffffff);
+    screen.update(lower, lower.image.r);
+    try std.testing.expectEqual(0, paint.pixels);
+    screen.delete(middle);
+    try std.testing.expectEqual(36 - 8, paint.pixels);
+    try std.testing.expectEqual(73, image.pixel(draw.Pt(2, 3)));
+    try std.testing.expectEqual(255, image.pixel(draw.Pt(4, 3)));
+    try std.testing.expectEqual(0, image.pixel(draw.ZP));
+    paint.pixels = 0;
+    _ = try screen.origin(upper, draw.ZP, draw.Pt(4, 2));
+    try std.testing.expectEqual(4, paint.pixels);
+    screen.toRear(upper);
+    try std.testing.expectEqual(12, paint.pixels);
+    screen.toFront(upper);
+    _ = try screen.create(draw.Rect(5, 3, 7, 5), 0xffffffff);
+    paint.pixels = 0;
+    screen.toFront(lower);
+    try std.testing.expectEqual(8 + 4 - 2, paint.pixels);
+    screen.setRefresh(lower, null);
+    try std.testing.expectEqual(74, paint.pixels);
+    try std.testing.expectEqual(73, image.pixel(draw.ZP));
+    screen.exposeLayer(lower, image.r);
+    try std.testing.expectEqual(74, paint.pixels);
 }
