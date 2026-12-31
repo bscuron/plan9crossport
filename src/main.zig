@@ -17,6 +17,8 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
     const file_name = if (argv.len > 0) std.fs.path.basename(argv[0]) else "";
     const name = if (@import("builtin").os.tag == .windows) std.fs.path.stem(file_name) else file_name;
+    // libdraw launches DEVDRAW with its own client name in argv[0].
+    if (argv.len == 3 and eq(argv[0], argv[1]) and eq(argv[2], "(devdraw)")) return @import("devdraw.zig").run(init.io, init.gpa, &.{}, out);
     var command = @import("command.zig").lookupExecutable(if (argv.len > 0) argv[0] else "", name);
     var args = if (argv.len > 0) argv[1..] else argv;
     const invoked = if (command == null and args.len > 0) @import("command.zig").lookup(args[0]) else command;
@@ -76,6 +78,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .plumber => return @import("plumber.zig").run(io, alloc, user, env, args),
         .acmeevent => return @import("acme.zig").run(io, out),
         .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
+        .devdraw => return @import("devdraw.zig").run(io, alloc, args, out),
         .auxclog => return @import("console.zig").clog(io, env.get("timezone"), args),
         .readcons => return @import("console.zig").readcons(io, alloc, args, out),
         .adict => return @import("adict.zig").run(io, alloc, user, env, args),
