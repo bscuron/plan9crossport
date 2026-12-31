@@ -33,3 +33,11 @@ if test -f /usr/X11R6/lib/X11/fonts/misc/9x15.pcf.gz; then
     test -s "$tmp/file"
     cmp "$tmp/file" "$tmp/remote"
 fi
+if test -f /usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf; then
+    for file in DejaVuSans/19a/font DejaVuSans/19a/x0000e0.bit DejaVuSans/37/x000040.bit; do
+        "$nine" fontsrv -p "$file" > "$tmp/file"
+        "$nine" 9p read "testfont/$file" > "$tmp/remote"
+        test -s "$tmp/file"
+        cmp "$tmp/file" "$tmp/remote"
+    done
+fi

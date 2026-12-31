@@ -64,6 +64,7 @@ pub const Font = struct {
     ascent: i32,
     ranges: []Range,
     pcf: ?@import("pcf.zig") = null,
+    outline: ?*const @import("ttf.zig") = null,
     generated: ?*@import("fontsrv.zig").Generator = null,
 
     pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
@@ -98,6 +99,18 @@ pub const Font = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        if (std.ascii.endsWithIgnoreCase(path, ".ttf")) {
+            const Ttf = @import("ttf.zig");
+            const t = try a.create(Ttf);
+            t.* = try Ttf.open(io, a, path);
+            const ranges = try a.alloc(Range, t.blocks.count());
+            var iter = t.blocks.iterator(.{});
+            for (ranges) |*r| {
+                const lo: u21 = @intCast(iter.next().? * 32);
+                r.* = .{ .low = lo, .high = lo + 31, .offset = 0, .path = "" };
+            }
+            return .{ .io = io, .arena = arena, .ranges = ranges, .height = 16, .ascent = t.ascent(16), .outline = t };
+        }
         if (std.mem.endsWith(u8, path, ".pcf") or std.mem.endsWith(u8, path, ".pcf.gz")) {
             const pcf = try @import("pcf.zig").open(io, a, path);
             var ranges: std.ArrayList(Range) = .empty;
@@ -155,6 +168,7 @@ pub const Font = struct {
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
         for (f.ranges) |*r| {
             if (rune < r.low or rune > r.high or r.missing) continue;
+            if (r.sub == null and f.outline != null) r.sub = try f.outline.?.block(f.arena.allocator(), r.low, f.height, true);
             if (r.sub == null and f.generated != null) r.sub = try f.generated.?.block(f.arena.allocator(), r.low);
             if (r.sub == null and f.pcf != null) r.sub = try f.pcf.?.block(f.arena.allocator(), r.low);
             if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {

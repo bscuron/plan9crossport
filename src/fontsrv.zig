@@ -40,11 +40,22 @@ const Face = struct {
         for (blocks) |*b| b.* = @intCast(iter.next().? * 32);
         return .{ .name = name, .source = source, .blocks = blocks };
     }
+    fn ascent(f: *Face, size: i32) i32 {
+        if (f.source.outline) |t| return t.ascent(size);
+        return scale(f.source.ascent, size, f.source.height);
+    }
     fn descriptor(f: *Face, w: *Io.Writer, size: i32) !void {
-        try w.print("{d:>11} {d:>11}\n", .{ unsigned(size), unsigned(scale(f.source.ascent, size, f.source.height)) });
+        try w.print("{d:>11} {d:>11}\n", .{ unsigned(size), unsigned(f.ascent(size)) });
         for (f.blocks) |lo| try w.print("0x{x:0>6} 0x{x:0>6} x{x:0>6}.bit\n", .{ lo, lo + 31, lo });
     }
     fn subfont(f: *Face, a: Alloc, w: *Io.Writer, size: i32, aa: bool, lo: u21) !void {
+        if (f.source.outline) |t| {
+            const sf = try t.block(a, lo, size, aa);
+            defer a.free(sf.table);
+            var image = sf.bits;
+            defer image.deinit();
+            return pack(w, image, size, sf.ascent, sf.table);
+        }
         const height = f.source.height;
         var glyphs: [32]?font.Glyph = undefined;
         var table: [33 * 6]u8 = @splat(0);
@@ -89,10 +100,14 @@ const Face = struct {
                 }
             }
         }
+        try pack(w, bits, size, f.ascent(size), &table);
+    }
+    fn pack(w: *Io.Writer, bits: mem.Image, size: i32, baseline: i32, table: Str) !void {
+        const aa = bits.depth == 8;
         try w.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ if (aa) @as(Str, "k8") else "k1", 0, 0, unsigned(bits.r.max.x), unsigned(size) });
         try w.writeAll(bits.data);
-        try w.print("{d:>11} {d:>11} {d:>11} ", .{ 32, unsigned(size), unsigned(scale(f.source.ascent, size, height)) });
-        try w.writeAll(&table);
+        try w.print("{d:>11} {d:>11} {d:>11} ", .{ 32, unsigned(size), unsigned(baseline) });
+        try w.writeAll(table);
     }
 };
 fn unsigned(n: i32) u32 {
@@ -301,14 +316,17 @@ const Session = struct {
         }
     }
 };
-fn discover(io: Io, a: Alloc, faces: *std.ArrayList(Face), path: Str) !void {
+fn discover(io: Io, a: Alloc, faces: *std.ArrayList(Face), path: Str, depth: u8) !void {
     const dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
+        if (entry.kind == .directory and depth > 0) {
+            try discover(io, a, faces, try std.fs.path.join(a, &.{ path, entry.name }), depth - 1);
+        }
         if (entry.kind != .file or faces.items.len >= 65536) continue;
         const n = entry.name;
-        const suffix: usize = if (std.mem.endsWith(u8, n, ".pcf.gz")) 7 else if (std.mem.endsWith(u8, n, ".pcf")) 4 else continue;
+        const suffix: usize = if (std.mem.endsWith(u8, n, ".pcf.gz")) 7 else if (std.mem.endsWith(u8, n, ".pcf") or std.ascii.endsWithIgnoreCase(n, ".ttf")) 4 else continue;
         const name = n[0 .. n.len - suffix];
         if (name.len == 0 or eq(name, ".") or eq(name, "..")) continue;
         for (faces.items) |face| {
@@ -330,7 +348,12 @@ fn catalogue(io: Io, a: Alloc, root: Str, system: bool) ![]Face {
         try faces.append(a, try Face.init(a, spec[0], source));
     }
     if (system) {
-        for ([_]Str{ "/usr/X11R6/lib/X11/fonts/misc", "/usr/share/fonts/X11/misc", "/usr/share/fonts/misc", "/usr/local/share/fonts/misc", "/opt/X11/share/fonts/misc" }) |dir| try discover(io, a, &faces, dir);
+        if (@import("builtin").os.tag == .windows) {
+            try discover(io, a, &faces, "C:/Windows/Fonts", 0);
+        } else {
+            for ([_]Str{ "/usr/X11R6/lib/X11/fonts/misc", "/usr/X11R6/lib/X11/fonts/TTF", "/usr/share/fonts/X11/misc", "/usr/share/fonts/misc", "/opt/X11/share/fonts/misc", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts" }) |dir| try discover(io, a, &faces, dir, 0);
+            for ([_]Str{ "/usr/share/fonts/truetype", "/usr/share/fonts/TTF", "/usr/local/share/fonts" }) |dir| try discover(io, a, &faces, dir, 2);
+        }
         std.mem.sort(Face, faces.items, {}, Face.less);
     }
     return faces.items;
@@ -408,7 +431,7 @@ pub const Generator = struct {
         return g;
     }
     pub fn ascent(g: Generator) i32 {
-        return scale(g.face.source.ascent, g.size, g.face.source.height);
+        return g.face.ascent(g.size);
     }
     pub fn block(g: Generator, a: Alloc, lo: u21) anyerror!font.Subfont {
         var w = Io.Writer.Allocating.init(a);
