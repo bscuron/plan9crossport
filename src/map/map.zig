@@ -79,39 +79,98 @@ const File = struct {
 const Vertex = struct { x: f64, y: f64, move: bool };
 const Symbol = std.ArrayList(Vertex);
 
+const SymbolInput = struct {
+    rest: Str,
+
+    fn skip(input: *SymbolInput) void {
+        input.rest = std.mem.trimStart(u8, input.rest, &std.ascii.whitespace);
+    }
+
+    fn word(input: *SymbolInput, limit: usize) Str {
+        input.skip();
+        const end = @min(limit, std.mem.findAny(u8, input.rest, &std.ascii.whitespace) orelse input.rest.len);
+        const result = input.rest[0..end];
+        input.rest = input.rest[end..];
+        return result;
+    }
+
+    fn coordinate(input: *SymbolInput) !f64 {
+        input.skip();
+        const token = numeric.prefix(input.rest, false);
+        const value = number(token) catch return error.SymbolSyntax;
+        input.rest = input.rest[token.len..];
+        return value;
+    }
+};
+
 fn parseSymbols(m: *Map, path: Str) !void {
-    const contents = try Io.Dir.cwd().readFileAlloc(m.io, path, m.a, .unlimited);
-    var words = std.mem.tokenizeAny(u8, contents, " \t\r\n");
-    var factor: f64 = 8192;
-    var symbol: ?*Symbol = null;
+    const contents = Io.Dir.cwd().readFileAlloc(m.io, path, m.a, .unlimited) catch {
+        std.debug.print("\r\ncannot open {s}\n", .{path});
+        return error.Missing;
+    };
+    try parseSymbolData(m, contents);
+}
+
+fn parseSymbolData(m: *Map, contents: Str) !void {
+    var input = SymbolInput{ .rest = contents };
+    var range: f64 = 1;
+    var name: ?Str = null;
+    var vertices: Symbol = .empty;
+    var count: usize = 0;
+    var visible = true;
     var move = true;
-    while (words.next()) |word| {
-        if (eq(word, "o") or eq(word, "cl")) continue;
-        if (eq(word, "ra")) {
-            const xmin = try number(words.next() orelse return error.Argument);
-            const ymin = try number(words.next() orelse return error.Argument);
-            const xmax = try number(words.next() orelse return error.Argument);
-            const ymax = try number(words.next() orelse return error.Argument);
-            const side = @max(xmax - xmin, ymax - ymin);
-            if (side <= 0) return error.Argument;
-            factor = 16384 / side;
-        } else if (word[0] == ':') {
-            const name = if (word.len > 1) word[1..] else words.next() orelse return error.Argument;
-            const entry = try m.symbols.getOrPut(m.a, name);
-            symbol = entry.value_ptr;
-            symbol.?.* = .empty;
-            move = true;
-        } else {
-            const x = if (eq(word, "m") or eq(word, "v")) words.next() orelse return error.Argument else word;
-            const y = words.next() orelse return error.Argument;
-            const current = symbol orelse return error.Argument;
-            try current.append(m.a, .{ .x = try number(x) * factor, .y = try number(y) * factor, .move = move or eq(word, "m") });
-            move = false;
+    while (true) {
+        input.skip();
+        const cmd = if (input.rest.len == 0) 0 else input.rest[0];
+        if (cmd == ':' or cmd == 'o' or cmd == 'c' or cmd == 0) {
+            if (name) |key| {
+                // putsym searches the first 19 entries in order, stopping
+                // at the first empty symbol. A later duplicate cannot win.
+                if (vertices.items.len == 0) visible = false;
+                if (visible and !m.symbols.contains(key)) try m.symbols.put(m.a, key, vertices);
+                count += 1;
+                if (count == 19) return;
+                name = null;
+            }
+            if (cmd == 0) return;
+            if (cmd == ':') {
+                input.rest = input.rest[1..];
+                name = input.word(10);
+                if (name.?.len == 0) return;
+                vertices = .empty;
+                move = true;
+            } else {
+                const end = std.mem.findScalar(u8, input.rest, '\n') orelse return;
+                input.rest = input.rest[end + 1 ..];
+            }
+            continue;
         }
+        if (cmd == 'r') {
+            _ = input.word(input.rest.len);
+            const xmin = try input.coordinate();
+            const ymin = try input.coordinate();
+            const xmax = try input.coordinate();
+            const ymax = try input.coordinate();
+            range = @max(xmax - xmin, ymax - ymin) / 2;
+            if (range <= 0) return error.SymbolRange;
+            continue;
+        }
+        if (name == null) return error.SymbolSyntax;
+        if (cmd == 'm') {
+            input.rest = input.rest[1..];
+            move = true;
+            continue;
+        }
+        if (cmd == 'v') input.rest = input.rest[1..];
+        const x = try input.coordinate();
+        const y = try input.coordinate();
+        try vertices.append(m.a, .{ .x = x * 8192 / range, .y = y * 8192 / range, .move = move });
+        move = false;
     }
 }
 
 const Map = struct {
+    symbol_path: ?Str = null,
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
     io: Io,
     a: Allocator,
@@ -206,7 +265,7 @@ const Map = struct {
                 },
                 'y' => {
                     if (args.len == 0 or option(args[0])) continue;
-                    try parseSymbols(m, args[0]);
+                    m.symbol_path = args[0];
                     args = args[1..];
                 },
                 'C' => {
@@ -574,7 +633,7 @@ const Map = struct {
             const y0 = m.oy;
             var dx: f64 = 0;
             var dy: f64 = scale;
-            if (label[0] == ':') {
+            if (label[0] == ':' and !m.reverse_sheet) {
                 const g = m.old;
                 const base = m.project(g, false) orelse return;
                 for ([_]f64{ 1, -1 }) |sign| {
@@ -585,8 +644,9 @@ const Map = struct {
                     const y = (next.y - base.y) * sign;
                     const length = std.math.hypot(x, y);
                     if (length == 0) continue;
-                    dx = x * scale / length;
-                    dy = y * scale / length;
+                    const normalized = scale / length;
+                    dx = x * normalized;
+                    dy = y * normalized;
                     break;
                 }
             }
@@ -720,6 +780,7 @@ pub fn draw(io: Io, a: Allocator, env: *const std.process.Environ.Map, args: Arg
     var m = Map{ .a = a, .io = io, .out = out, .projection = try Projection.init(kind, params[0], params[1]) };
     try m.options(env, rest);
     try m.prepare();
+    if (m.symbol_path) |path| try parseSymbols(&m, path);
     try m.frame();
     for (m.tracks.items) |file| try m.track(file);
     for (m.files.items) |file| try m.data(file);
@@ -748,6 +809,8 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: Ar
         if (err != error.Missing) std.debug.print("map: \r\n{s}\n", .{switch (err) {
             error.MissingProjection => "usage: map projection params options",
             error.IncompletePosition => "incomplete positioning",
+            error.SymbolSyntax => "-y file syntax error",
+            error.SymbolRange => "bad ra command in -y file",
             error.InvalidPosition => "unreasonable position",
             error.InvalidLimb => "-v does not apply here",
             error.InvalidWindow => "unreasonable window",
@@ -779,6 +842,20 @@ test "geographic limits wrap past the date line while windows clip directly" {
         try t.expect(!b.contains(.degrees(35, 155)));
     }
     try t.expect(!window.contains(.degrees(-5, -155)));
+}
+
+test "map symbols read compact plot coordinates and keep the first definition" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out = Io.Writer.fixed(&.{});
+    var m = Map{ .a = arena.allocator(), .io = std.testing.io, .out = &out, .projection = try Projection.init(.mercator, 0, 0) };
+    try parseSymbolData(&m, "o open\nra 0 0 16384 16384\n:a\nm0 0v1.25-25m 1 3\n:a\n2 2\ncl close\n");
+    const points = m.symbols.get("a").?.items;
+    try std.testing.expectEqual(3, points.len);
+    try std.testing.expectEqual(Vertex{ .x = 1.25, .y = -25, .move = false }, points[1]);
+    try std.testing.expect(points[2].move);
+    try std.testing.expectError(error.SymbolRange, parseSymbolData(&m, "ra 0 0 0 0\n"));
+    try std.testing.expectError(error.SymbolSyntax, parseSymbolData(&m, "v 1 2\n"));
 }
 
 test "mapd empty frame and save flags" {
