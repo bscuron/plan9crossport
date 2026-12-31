@@ -127,7 +127,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             try @import("fossilcheck.zig").run(io, alloc, env, args, out);
             return 0;
         },
-        .@"fossil/conf", .@"fossil/flfmt", .@"fossil/last" => return @import("fossilcmd.zig").run(io, alloc, cmd, args, out),
+        .@"fossil/conf", .@"fossil/flfmt", .@"fossil/last" => return @import("fossilcmd.zig").run(io, alloc, env, cmd, args, out),
         .vnfs => return @import("vnfs.zig").run(io, alloc, env, args, out),
         .disknfs => return @import("disknfs.zig").run(io, alloc, args, out),
         .vbackup => return @import("vbackup.zig").backup(io, alloc, env, args, out),

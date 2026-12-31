@@ -163,6 +163,9 @@ pub const Entry = struct {
     }
     pub fn unpack(buf: Str) !Entry {
         var e = Entry{ .file = try vt.Entry.unpack(buf) };
+        // Some VAC writers leave the local bit set after writing a global
+        // score. A Fossil-local record always has seven leading zero bytes.
+        if (!mem.allEqual(u8, buf[20..27], 0)) e.file.flags &= ~@as(u8, vt.Entry.local);
         if (e.file.flags & vt.Entry.local != 0) {
             e.archive = buf[27];
             e.snap = get(u32, buf[28..]);
@@ -240,9 +243,53 @@ fn localEntry(bs: u16, l: Label, addr: u32, n: u48) ![40]u8 {
     return e.pack();
 }
 
+pub const Archive = struct {
+    entries: [120]u8,
+    qid: u64,
+
+    /// Fossil archives may wrap the three root entries in another source.
+    pub fn load(a: Alloc, c: *vt.Client, score: vt.Score, bs: u16) !Archive {
+        var root_buf: [vt.Root.size]u8 = undefined;
+        const root = try vt.Root.unpack(try c.read(score, vt.root_type, &root_buf));
+        if (!mem.eql(u8, root.kind, "vac") or root.blocksize > bs) return error.BadRoot;
+        var ar = Archive{ .entries = @splat(0), .qid = 0 };
+        var raw = try c.read(root.link, vt.dir_type, &ar.entries);
+        if (raw.len <= 80) {
+            vt.extend(vt.dir_type, &ar.entries, raw.len);
+            const outer = try vt.Entry.unpack(ar.entries[0..40]);
+            if (outer.kind != vt.dir_type or outer.flags & vt.Entry.active == 0) return error.BadRoot;
+            raw = try c.read(outer.link, vt.dir_type, &ar.entries);
+        }
+        if (raw.len <= 80) return error.BadRoot;
+        vt.extend(vt.dir_type, &ar.entries, raw.len);
+        for (0..3) |i| {
+            const block = ar.entries[i * 40 ..][0..40];
+            const e = try vt.Entry.unpack(block);
+            if (e.flags & vt.Entry.active == 0 or e.dsize > bs or e.psize > bs or (e.kind >= vt.dir_type) != (i == 0) or local(e.link) != null) return error.BadRoot;
+            block[8] &= ~@as(u8, vt.Entry.local);
+            if (i == 2) {
+                var file = try vt.File.open(a, c, e, bs);
+                defer file.close(a);
+                const buf = try a.alloc(u8, e.dsize);
+                defer a.free(buf);
+                const n = try file.readAt(0, buf);
+                const m = try vac.Meta.init(buf[0..n]);
+                const d = try m.get(0);
+                ar.qid = d.qidmax orelse return error.MissingQidRange;
+                if (ar.qid == 0) return error.MissingQidRange;
+            }
+        }
+        return ar;
+    }
+};
+
 /// Format a pre-sized regular file. The config sector and all space before
 /// the filesystem header are left intact.
 pub fn format(io: Io, a: Alloc, file: Io.File, bs: u16, name: Str, force: bool) !void {
+    return formatArchive(io, a, file, bs, name, force, null);
+}
+
+pub fn formatArchive(io: Io, a: Alloc, file: Io.File, bs: u16, name: Str, force: bool, archive: ?Archive) !void {
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.RegularFileRequired;
     const h = try Header.layout(stat.size, bs);
@@ -260,10 +307,19 @@ pub fn format(io: Io, a: Alloc, file: Io.File, bs: u16, name: Str, force: bool) 
         io.random(&rnd);
         l.* = .{ .kind = kind, .tag = if (i == 2) 1 else @max(get(u32, &rnd) & 0x7fffffff, 32) };
     }
-    // Populate the five allocated blocks before publishing the new header.
-    for (0..labels.len) |i| {
+    const allocated: usize = if (archive != null) 2 else labels.len;
+    if (archive) |ar| {
+        super.qid = ar.qid;
+        super.active = 1;
+        labels[0].kind = vt.dir_type;
+        labels[1] = labels[2];
+    }
+    // Populate the allocated blocks before publishing the new header.
+    for (0..allocated) |i| {
         @memset(buf, 0);
-        switch (i) {
+        if (archive) |ar| {
+            if (i == 0) @memcpy(buf[0..120], &ar.entries) else @memcpy(buf[0..40], &try localEntry(bs, labels[0], 0, 120));
+        } else switch (i) {
             0 => try meta(buf, &.{"root"}, 1, now),
             1 => {
                 @memcpy(buf[0..40], &try localEntry(bs, labels[3], 3, 240));
@@ -282,7 +338,7 @@ pub fn format(io: Io, a: Alloc, file: Io.File, bs: u16, name: Str, force: bool) 
     }
     @memset(buf, 0);
     for (h.label..h.data) |i| {
-        if (i == h.label) for (labels, 0..) |l, j| {
+        if (i == h.label) for (labels[0..allocated], 0..) |l, j| {
             @memcpy(buf[j * Label.size ..][0..Label.size], &l.pack());
         };
         try file.writePositionalAll(io, buf, h.blockOffset(@intCast(i)));

@@ -3,6 +3,7 @@ const Io = std.Io;
 const Str = []const u8;
 const Args = []const [:0]const u8;
 const Alloc = std.mem.Allocator;
+const vt = @import("venti.zig");
 const fs = @import("fossil.zig");
 const Disk = @import("diskfs.zig").Disk;
 const value = @import("services.zig").value;
@@ -14,8 +15,10 @@ fn blockSize(text: Str) !u16 {
     const n = try std.fmt.parseInt(u16, raw, 0);
     return std.math.mul(u16, n, if (kilo) 1024 else 1);
 }
-fn format(io: Io, a: Alloc, argv: Args) !void {
+fn format(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args) !void {
     var args = argv;
+    var host = env.get("venti");
+    var score: ?vt.Score = null;
     var force = false;
     var name: Str = "vfs";
     var size: u16 = 8192;
@@ -25,9 +28,14 @@ fn format(io: Io, a: Alloc, argv: Args) !void {
         if (std.mem.eql(u8, arg, "--")) break;
         for (arg[1..], 2..) |flag, end| switch (flag) {
             'y' => force = true,
-            'l', 'b' => {
+            'l', 'b', 'h', 'v' => {
                 const v = try value(arg[end..], &args);
-                if (flag == 'l') name = v else size = try blockSize(v);
+                switch (flag) {
+                    'l' => name = v,
+                    'b' => size = try blockSize(v),
+                    'h' => host = v,
+                    else => score = try vt.parse(v),
+                }
                 break;
             },
             else => return error.Usage,
@@ -36,7 +44,14 @@ fn format(io: Io, a: Alloc, argv: Args) !void {
     if (args.len != 1) return error.Usage;
     const f = try Io.Dir.cwd().openFile(io, args[0], .{ .mode = .read_write, .follow_symlinks = false });
     defer f.close(io);
-    try fs.format(io, a, f, size, name, force);
+    var archive: ?fs.Archive = null;
+    if (score) |link| {
+        var session: vt.Session = undefined;
+        try session.connect(io, host orelse return error.NoVentiAddress);
+        defer session.close(io);
+        archive = try fs.Archive.load(a, &session.client, link, size);
+    }
+    try fs.formatArchive(io, a, f, size, name, force, archive);
 }
 
 fn config(io: Io, argv: Args, out: *Io.Writer) !void {
@@ -68,10 +83,10 @@ fn config(io: Io, argv: Args, out: *Io.Writer) !void {
         try out.writeAll(std.mem.trimEnd(u8, buf[magic.len..1024], "\x00"));
     }
 }
-pub fn run(io: Io, a: Alloc, cmd: Command, args: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, cmd: Command, args: Args, out: *Io.Writer) !u8 {
     switch (cmd) {
         .@"fossil/conf" => try config(io, args, out),
-        .@"fossil/flfmt" => try format(io, a, args),
+        .@"fossil/flfmt" => try format(io, a, env, args),
         .@"fossil/last" => {
             if (args.len != 1) return error.Usage;
             const d = try Disk.open(io, .cwd(), args[0]);
