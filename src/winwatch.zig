@@ -1,0 +1,154 @@
+const std = @import("std");
+const X = @import("xclient.zig");
+const Window = @import("xwindow.zig");
+const Str = []const u8;
+const d = @import("draw.zig");
+const Image = @import("memdraw.zig").Image;
+const Font = @import("font.zig").Font;
+const regex = @import("regexp.zig");
+const Item = struct {
+    id: u32,
+    frame: u32,
+    label: Str,
+    r: d.Rectangle = undefined,
+    fn less(sort: bool, l: Item, r: Item) bool {
+        if (!sort) return l.frame < r.frame;
+        const n = @min(l.label.len, r.label.len);
+        const cmp = std.ascii.orderIgnoreCase(l.label[0..n], r.label[0..n]);
+        return if (cmp == .eq) l.label.len > r.label.len else cmp == .lt;
+    }
+    fn hit(items: []const Item, m: Window.Mouse) ?u32 {
+        for (items) |item| if (d.ptinrect(d.Pt(m.x, m.y), item.r)) return item.id;
+        return null;
+    }
+};
+fn layout(items: []Item, width: i32, height: i32, fh: i32) void {
+    const rows = @max(1, @divTrunc(height - 7, fh + 3));
+    const cols = @max(1, @divTrunc(@as(i32, @intCast(items.len)) + rows - 1, rows));
+    const cw = @divTrunc(width - 7, cols);
+    for (items, 0..) |*item, i| {
+        const x = 5 + @divTrunc(@as(i32, @intCast(i)), rows) * cw;
+        const y = 5 + @mod(@as(i32, @intCast(i)), rows) * (fh + 3);
+        item.r = d.Rect(x, y, x + cw - 3, y + fh);
+    }
+}
+fn render(items: []Item, im: Image, font: *Font) !void {
+    im.fill(0xdfffffff);
+    layout(items, d.Dx(im.r), d.Dy(im.r), font.height);
+    for (items) |item| {
+        const r = item.r;
+        if (!d.rectinrect(r, im.r) or d.Dx(r) < 3) continue;
+        var x = r.min.x;
+        while (x < r.max.x) : (x += 1) {
+            im.put(d.Pt(x, r.min.y), 0);
+            im.put(d.Pt(x, r.max.y - 1), 0);
+        }
+        var y = r.min.y;
+        while (y < r.max.y) : (y += 1) {
+            im.put(d.Pt(r.min.x, y), 0);
+            im.put(d.Pt(r.max.x - 1, y), 0);
+        }
+        var text = item.label;
+        x = r.min.x + 2;
+        while (@import("utf.zig").decode(text)) |rune| {
+            if (x >= r.max.x) break;
+            text = text[rune.width..];
+            const glyph = try font.glyph(rune.value) orelse continue;
+            glyph.render(im, d.Pt(x, r.min.y), r, 0xff);
+            x += glyph.advance;
+        }
+    }
+}
+fn activate(w: *Window, active: u32, id: u32) !void {
+    // Route EWMH activation to the manager, with XMapRaised as a fallback.
+    try w.request(25, 0, &.{ w.root, 0x180000, 33 | (32 << 8), id, active, 0, 0, 0, 0, 0 }, "");
+    try w.request(12, 0, &.{ id, 64, 0 }, "");
+    try w.request(8, 0, &.{id}, "");
+    try w.output.interface.flush();
+}
+pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
+    if (@import("builtin").os.tag == .windows) return error.NoDisplay;
+    var sort = false;
+    var titles = false;
+    var fontname: Str = "/lib/font/bit/lucsans/unicode.8.font";
+    var exclude: ?Str = null;
+    var spec = X.Rect{ .x = 0, .y = 0, .width = 240, .height = 320 };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len < 2 or arg[0] != '-') return error.Usage;
+        for (arg[1..], 2..) |c, j| switch (c) {
+            's' => sort = true,
+            'n' => titles = true,
+            'f', 'W', 'e' => {
+                const val = if (j < arg.len) arg[j..] else blk: {
+                    i += 1;
+                    if (i == args.len) return error.Usage;
+                    break :blk args[i];
+                };
+                switch (c) {
+                    'f' => fontname = val,
+                    'e' => exclude = val,
+                    else => spec = try @import("xshove.zig").geometry(val, spec),
+                }
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    var matcher = if (exclude) |s| try regex.Matcher.init(a, s, .{}) else null;
+    defer if (matcher) |*m| m.deinit();
+    var font = try Font.open(io, a, fontname);
+    defer font.deinit();
+    if (spec.width < 16 or spec.height < font.height + 10 or spec.width > 8192 or spec.height > 8192) return error.BadSize;
+    var im = try Image.init(a, d.Rect(0, 0, spec.width, spec.height), d.XRGB32);
+    defer im.deinit();
+    var conn: Window = undefined;
+    try conn.openHidden(io, a, env);
+    defer conn.close();
+    var w: Window = undefined;
+    try w.open(io, a, env, "winwatch", @intCast(spec.width), @intCast(spec.height));
+    defer w.close();
+    if (spec.x != 0 or spec.y != 0) try spec.configure(&w, w.id);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const q = X.Query{ .w = &conn, .a = arena.allocator() };
+    const name = try q.intern("_NET_WM_NAME");
+    const active = try q.intern("_NET_ACTIVE_WINDOW");
+    var pressed: ?u32 = null;
+    while (true) {
+        _ = arena.reset(.retain_capacity);
+        var items: std.ArrayList(Item) = .empty;
+        for (try q.list(name)) |client| {
+            const instance = client.instance orelse continue;
+            if (matcher) |*m| if (try m.matches(instance)) continue;
+            try items.append(q.a, .{ .id = client.id, .frame = client.frame, .label = if (titles) client.name else instance });
+        }
+        std.mem.sort(Item, items.items, sort, Item.less);
+        try render(items.items, im, &font);
+        try w.present(im);
+        while (try w.waitEvent(1000)) {
+            switch (try w.event()) {
+                .close => return 0,
+                .key => |k| if (k == 'q' or k == 127) return 0,
+                .expose => try w.present(im),
+                .mouse => |m| {
+                    const id = Item.hit(items.items, m);
+                    if (m.buttons == 4 and pressed == null) pressed = id else if (m.buttons != 4) {
+                        if (m.buttons == 0 and pressed != null and pressed == id) try activate(&w, active, id.?);
+                        pressed = null;
+                    }
+                },
+                .ignored => {},
+            }
+        }
+    }
+}
+test "window list fills columns vertically and sorts label prefixes last" {
+    var items = [_]Item{ .{ .id = 1, .frame = 1, .label = "a" }, .{ .id = 2, .frame = 2, .label = "AA" }, .{ .id = 3, .frame = 3, .label = "Z" } };
+    std.mem.sort(Item, &items, true, Item.less);
+    layout(&items, 207, 37, 12);
+    try std.testing.expectEqual(2, items[0].id);
+    try std.testing.expectEqual(105, items[2].r.min.x);
+    try std.testing.expectEqual(20, items[1].r.min.y);
+}
