@@ -66,6 +66,8 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 }
             }
             if(argc>1 && !strcmp(argv[1],"sam") && s && !strcmp(s,"sam")){
+                XResizeWindow(d,w,530,420);
+                XSync(d,False);
                 XEvent e={0};
                 e.xkey.type=KeyPress;
                 e.xkey.window=w;

@@ -666,6 +666,15 @@ const Terminal = struct {
     const draw = @import("draw.zig");
     const X = @import("window.zig").Window;
     const top = 124;
+    fn rows(t: *Terminal) usize {
+        return @intCast(@max(1, @divTrunc(t.image.r.max.y - top, t.font.height)));
+    }
+    fn resize(t: *Terminal, w: u16, h: u16) !void {
+        const image = try Image.init(t.menu.scratch, draw.Rect(0, 0, w, h), draw.XRGB32);
+        t.image.deinit();
+        t.image = image;
+        if (t.menu.current) |e| try t.reveal(e);
+    }
     menu: *Menu,
     font: *Font,
     image: Image,
@@ -692,11 +701,12 @@ const Terminal = struct {
         return p;
     }
     fn body(t: *Terminal, e: *Editor) !Frame {
-        var f = try Frame.init(t.menu.scratch, t.font, draw.Rect(14, top, 800, 600));
+        var f = try Frame.init(t.menu.scratch, t.font, draw.Rect(14, top, @max(14, t.image.r.max.x), @max(top, t.image.r.max.y)));
         errdefer f.deinit();
         t.origin = @min(t.origin, e.text.len);
         const rest = e.text[t.origin..];
-        const bytes = rest[0..@min(rest.len, 16384)];
+        const columns: usize = @intCast(@max(1, @divTrunc(t.image.r.max.x, try t.font.runeWidth('0'))));
+        const bytes = rest[0..offset(rest, columns * t.rows() + 1)];
         try f.insert(0, bytes);
         f.select(runeCount(bytes[0..@min(bytes.len, e.dot.start -| t.origin)]), runeCount(bytes[0..@min(bytes.len, e.dot.end -| t.origin)]));
         return f;
@@ -704,7 +714,9 @@ const Terminal = struct {
     fn paint(t: *Terminal) !void {
         const a = t.menu.scratch;
         t.image.fill(0x555555ff);
-        var cmd = try Frame.init(a, t.font, draw.Rect(4, 1, 800, 106));
+        const width = @max(4, t.image.r.max.x);
+        const height: usize = @intCast(t.image.r.max.y);
+        var cmd = try Frame.init(a, t.font, draw.Rect(4, 1, width, 106));
         defer cmd.deinit();
         const log = t.log.written();
         var i = log.len;
@@ -717,7 +729,7 @@ const Terminal = struct {
         try cmd.insert(0, log[i..]);
         try cmd.insert(cmd.count(), t.line.items);
         try cmd.redraw(t.image, .{ .back = 0xeaffffff }, t.command_focus);
-        var label = try Frame.init(a, t.font, draw.Rect(4, 107, 800, 123));
+        var label = try Frame.init(a, t.font, draw.Rect(4, 107, width, 123));
         defer label.deinit();
         if (t.menu.current) |e| {
             try label.insert(0, if (e.dirty()) "'-. " else " -. ");
@@ -726,9 +738,10 @@ const Terminal = struct {
             defer f.deinit();
             try f.redraw(t.image, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, !t.command_focus and e.dot.start >= t.origin and e.dot.start <= t.origin + offset(e.text[t.origin..], f.count()));
             const len = @max(1, e.text.len);
-            const y0 = top + (600 - top) * t.origin / len;
-            const y1 = @min(600, @max(y0 + 2, top + (600 - top) * (t.origin + offset(e.text[t.origin..], f.count())) / len));
-            for (y0..y1) |y| for (1..12) |x| t.image.put(draw.Pt(@intCast(x), @intCast(y)), 0xffffff);
+            const scale = height -| top;
+            const y0 = @min(height, top + scale * t.origin / len);
+            const y1 = @min(height, @max(y0 + 2, top + scale * (t.origin + offset(e.text[t.origin..], f.count())) / len));
+            for (y0..y1) |y| for (1..@max(1, @min(12, @as(usize, @intCast(t.image.r.max.x))))) |x| t.image.put(draw.Pt(@intCast(x), @intCast(y)), 0xffffff);
         } else try label.insert(0, "no current file");
         try label.redraw(t.image, .{ .back = 0x9999ccff }, false);
     }
@@ -758,14 +771,19 @@ const Terminal = struct {
         if (e.dot.start < t.origin) t.origin = e.dot.start;
         var f = try t.body(e);
         defer f.deinit();
-        if (f.full and f.p0 == f.count()) {
+        if (e.dot.start >= t.origin + offset(e.text[t.origin..], f.count()) and f.full) {
             t.origin = e.dot.start;
+            const context = t.rows() / 2;
+            const columns: usize = @intCast(@max(1, @divTrunc(t.image.r.max.x - 14, try t.font.runeWidth('0'))));
             var lines: usize = 0;
             var chars: usize = 0;
-            while (t.origin != 0 and lines < 16 and chars < 1200) : (chars += 1) {
+            while (t.origin != 0 and lines < context and chars < columns * context) : (chars += 1) {
                 t.origin = back(e.text, t.origin);
                 if (e.text[t.origin] == '\n') lines += 1;
             }
+            var check = try t.body(e);
+            defer check.deinit();
+            if (check.full and check.p0 == check.count()) t.origin = e.dot.start;
         }
     }
     fn key(t: *Terminal, k: u32) !bool {
@@ -840,6 +858,10 @@ const Terminal = struct {
         }
     }
 };
+pub fn graphicalEnabled(env: *const std.process.Environ.Map) bool {
+    const display: Str = env.get("PLAN9_DISPLAY") orelse "";
+    return (@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env);
+}
 pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -848,7 +870,7 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
     var font = try Terminal.Font.open(io, gpa, try std.fs.path.join(a, &.{ base, "font/fixed/unicode.9x15.font" }));
     defer font.deinit();
     var x: Terminal.X = undefined;
-    try x.open(io, gpa, env, "sam", 800, 600);
+    try x.openResizable(io, gpa, env, "sam", 800, 600);
     defer x.close();
     var log = Io.Writer.Allocating.init(a);
     var menu = Menu{ .shell = .{ .env = env, .graphical = true }, .a = a, .io = io, .scratch = gpa, .out = &log.writer };
@@ -867,7 +889,13 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
         switch (try x.event()) {
             .key => |k| if (!try t.key(k)) break,
             .mouse => |m| try t.mouse(m),
-            .close => break,
+            .close => {
+                if (@import("builtin").os.tag != .windows or !t.menu.dirty() or t.warned) break;
+                x.closing = false;
+                t.warned = true;
+                try t.log.writer.writeAll("?changed files, close again to discard\n");
+            },
+            .ignored => if (x.takeResize()) |size| try t.resize(size.w, size.h),
             else => {},
         }
     }
@@ -892,4 +920,34 @@ test "in-memory edits have no process runner" {
     for ([_]Str{ "!echo test", ",|cat", ",>cat", ",<echo test" }) |script| {
         try std.testing.expectError(error.Command, editBuffer(arena.allocator(), std.testing.allocator, "abc", span(0, 3), script));
     }
+}
+
+test "sam resize clips tiny panes and reveals a Unicode caret after long-line wrapping" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var font = try Terminal.Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env }, .out = &log.writer };
+    const e = try menu.add("");
+    menu.current = e;
+    const text = try a.alloc(u8, 10000);
+    for (0..5000) |i| @memcpy(text[2 * i ..][0..2], "λ");
+    e.text = text;
+    e.dot = span(8000, 8000);
+    var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 800, 600), Terminal.draw.XRGB32) };
+    defer term.image.deinit();
+    try term.resize(3, 3);
+    try term.paint();
+    term.origin = 0;
+    try term.resize(160, 195);
+    try term.paint();
+    var f = try term.body(e);
+    defer f.deinit();
+    try t.expect(term.origin != 0 and term.origin % 2 == 0);
+    try t.expect(f.p0 < f.count());
+    try t.expectEqual(e.dot.start, term.origin + Terminal.offset(e.text[term.origin..], f.p0));
 }

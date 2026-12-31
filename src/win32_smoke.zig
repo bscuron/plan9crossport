@@ -116,7 +116,7 @@ test "installed acme opens a visible window without a namespace or explicit disp
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
-    const h = try acmeWindow(editor.id.?);
+    const h = try editorWindow(editor.id.?, "acme");
     // Acme starts with an empty left column and a directory on the right.
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
@@ -160,13 +160,13 @@ test "installed acme opens a visible window without a namespace or explicit disp
     try t.expect((try editor.wait(io)).success());
 }
 
-fn acmeWindow(id: win.HANDLE) !win.HWND {
+fn editorWindow(id: win.HANDLE, comptime title: []const u8) !win.HWND {
     const wide = std.unicode.utf8ToUtf16LeStringLiteral;
     const pid = GetProcessId(id);
     for (0..200) |_| {
-        if (WaitForSingleObject(id, 50) == 0) return error.AcmeExitedBeforeOpening;
+        if (WaitForSingleObject(id, 50) == 0) return error.EditorExitedBeforeOpening;
         var prev: ?win.HWND = null;
-        while (FindWindowExW(null, prev, wide("Plan9ZigFramebuffer"), wide("acme"))) |h| {
+        while (FindWindowExW(null, prev, wide("Plan9ZigFramebuffer"), wide(title))) |h| {
             prev = h;
             var owner: u32 = 0;
             _ = GetWindowThreadProcessId(h, &owner);
@@ -174,7 +174,7 @@ fn acmeWindow(id: win.HANDLE) !win.HWND {
             return h;
         }
     }
-    return error.AcmeWindowNotFound;
+    return error.EditorWindowNotFound;
 }
 
 fn expectAcmeSave(id: win.HANDLE, dir: std.Io.Dir, file: []const u8, expected: []const u8, stage: []const u8) !void {
@@ -210,7 +210,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
-    const h = try acmeWindow(editor.id.?);
+    const h = try editorWindow(editor.id.?, "acme");
     try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
     // Save once, replace the entire buffer, undo, redo and undo again,
     // then append Unicode input and save a second time.
@@ -262,7 +262,7 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
-    const h = try acmeWindow(editor.id.?);
+    const h = try editorWindow(editor.id.?, "acme");
     const point = 20 | (50 << 16);
     try t.expect(PostMessageW(h, 0x204, 2, point) != 0);
     try t.expect(PostMessageW(h, 0x205, 0, point) != 0);
@@ -305,4 +305,28 @@ test "rio desktop region preserves monitor gaps and taskbars" {
     try t.expect(PtInRegion(region, 120, 150) != 0);
     try t.expect(rio.shapeDesktop(window.hwnd, areas[1..], areas[1]));
     try t.expect(GetWindowRgn(window.hwnd, region) == 0);
+}
+
+test "installed sam resizes and saves addressed edits without an explicit display" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "sam.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "sam test λ.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "before" });
+    const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
+    defer t.allocator.free(path);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\sam.exe", path } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const hwnd = try editorWindow(editor.id.?, "sam");
+    try t.expect(SetWindowPos(hwnd, null, 0, 0, 530, 420, 6) != 0);
+    for ([_]u16{ ',', 'c', '/', 0x03bb, '/', 13, 'w', 13, 'q', 13 }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
+    if (WaitForSingleObject(editor.id.?, 15000) != 0) return error.SamWriteQuitTimeout;
+    try t.expect((try editor.wait(io)).success());
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("λ", try tmp.dir.readFile(io, file, &buf));
 }
