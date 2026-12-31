@@ -782,3 +782,6 @@ printf 'before\n.PS\nbox "Hello"; arrow; circle "World"\n.PE\nafter\n' > "$tmp/i
 compare tpic
 printf '.PS\nellipse fill\n.PE\n.PS\nspline right then down\n.PE\n' > "$tmp/input"
 compare tpic
+
+compare B
+compare B +20
