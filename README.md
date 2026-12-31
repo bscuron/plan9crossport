@@ -164,6 +164,8 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `venti/root`, `venti/mkroot` | Inspect and create Venti root records |
 | `mntgen [-D] -s service` | Serve temporary, read-only mount point directories while clients hold their fids |
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
@@ -192,6 +194,11 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 `plan9.venti.Session` dials a TCP or Unix socket and negotiates version
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
+The `venti/` commands use `-h host` or the `venti` environment variable
+and default to TCP port 17034. A Unix socket can be specified as
+`unix!/path/to/socket`. Use `venti/write -z` to trim zero padding and
+`-t type` to select a block type. Root records use deterministic zero
+padding in the fixed-width name and type fields.
 
 `plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.

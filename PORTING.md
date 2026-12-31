@@ -93,7 +93,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/unmount` | 1 | Pending |
 | `bin/upas` | 6 | Pending |
-| `bin/venti` | 1 | Pending |
+| `bin/venti` | 1 | Partial (nested command installation) |
 | `bin/vmount` | 1 | Pending |
 | `bin/vwhois` | 1 | Pending |
 | `bin/web` | 1 | Pending |
@@ -264,7 +264,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |
-| `src/cmd/venti` | 90 | Pending |
+| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
