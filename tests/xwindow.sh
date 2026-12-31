@@ -99,19 +99,20 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XSync(d,False);
                 return 0;
             }
-            if(argc>1 && (!strcmp(argv[1],"run") || !strcmp(argv[1],"filter") || !strcmp(argv[1],"addressed")) && s && !strcmp(s,"acme")){
+            if(argc>1 && (!strcmp(argv[1],"run") || !strcmp(argv[1],"filter") || !strcmp(argv[1],"addressed") || !strcmp(argv[1],"openlist") || !strcmp(argv[1],"closelist")) && s && !strcmp(s,"acme")){
                 XEvent e={0};
                 e.xkey.type=KeyPress;
                 e.xkey.window=w;
                 e.xkey.state=ControlMask;
-                int edit=!strcmp(argv[1],"addressed");
+                int openlist=!strcmp(argv[1],"openlist"), closelist=!strcmp(argv[1],"closelist");
+                int edit=openlist || closelist || !strcmp(argv[1],"addressed");
                 e.xkey.keycode=XKeysymToKeycode(d,edit?'e':'r');
                 XSendEvent(d,w,False,KeyPressMask,&e);
                 e.xkey.state=0;
-                const char *script=edit?"1|wc -c\n":!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
+                const char *script=openlist?"B <echo collected\n":closelist?"D <echo collected\n":edit?"1|wc -c\n":!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
                 for(const char *p=script;*p;p++){
-                    e.xkey.state=(*p=='|')?ShiftMask:0;
-                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p);
+                    e.xkey.state=(*p=='|' || *p=='<' || *p=='B' || *p=='D')?ShiftMask:0;
+                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p=='<'?',':*p);
                     XSendEvent(d,w,False,KeyPressMask,&e);
                 }
                 XSync(d,False);
@@ -344,6 +345,24 @@ with tempfile.TemporaryDirectory() as root:
         subprocess.run([sys.argv[1],"9p","write",peer+"body"],input=b"shared",check=True)
         subprocess.run([sys.argv[1],"9p","write",peer+"ctl"],input=b"del\n",check=True)
         assert subprocess.check_output([sys.argv[1],"9p","read",path+"body"])==output+b"shared"
+        # Exercise the Edit prompt, process capture and root file list together.
+        with open(root+"/collected","wb") as f: f.write(b"opened")
+        subprocess.run([sys.argv[1],"9p","write","acme/1/ctl"],input=b"show\n",check=True)
+        before=windows()
+        subprocess.run([sys.argv[2],"openlist"],check=True)
+        for _ in range(150):
+            added=windows()-before
+            if added: break
+            time.sleep(.02)
+        assert len(added)==1,subprocess.check_output([sys.argv[1],"9p","read","acme/index"])
+        opened="acme/"+added.pop()+"/body"
+        assert subprocess.check_output([sys.argv[1],"9p","read",opened])==b"opened"
+        subprocess.run([sys.argv[2],"closelist"],check=True)
+        for _ in range(150):
+            if windows()==before: break
+            time.sleep(.02)
+        assert windows()==before,windows()
+        with open(root+"/collected","rb") as f: assert f.read()==b"opened"
     finally:
         p.terminate()
         p.wait()
