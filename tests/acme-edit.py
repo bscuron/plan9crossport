@@ -81,9 +81,9 @@ def multi_file(command, first, second):
             top = next(y for y in range(580) if shot.color(400, y) == "ffffea")
             changed = first, second
             for i, expected in enumerate((changed, (b"one", b"two"), changed)):
-                y = top + 15 * (i + 1) + 6
+                y = top + 15 * (i + 1 + command.count("\n")) + 6
                 if not i:
-                    screen.move(16, y)
+                    screen.move(16, top + 21)
                     screen.button(2, True)
                     screen.move(400, y)
                     screen.button(2, False)
@@ -104,3 +104,4 @@ def multi_file(command, first, second):
 
 multi_file("Edit X/file|second/ 1r source", b"xx", b"xx")
 multi_file("Edit X/file|second/ 1|tr a-z A-Z", b"ONE", b"TWO")
+multi_file("Edit X/file|second/ ,{\n1>cat\n1|tr a-z A-Z\n1>cat\n}", b"ONE", b"TWO")
