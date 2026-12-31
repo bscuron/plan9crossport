@@ -148,6 +148,12 @@ pub fn create(w: *Cocoa, title: Str, width: u16, height: u16, resizable: bool) !
     o.msg(void, app, "activateIgnoringOtherApps:", .{@as(u8, 1)});
     w.push(.expose);
 }
+pub fn foreground(w: *Cocoa) !void {
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    w.o.msg(void, w.window, "makeKeyAndOrderFront:", .{nil});
+    w.o.msg(void, w.app, "activateIgnoringOtherApps:", .{@as(u8, 1)});
+}
 pub fn close(w: *Cocoa) void {
     const pool = w.o.pool();
     defer w.o.drain(pool);

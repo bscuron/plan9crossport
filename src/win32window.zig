@@ -59,6 +59,8 @@ const api = struct {
     extern "user32" fn GetDC(HWND) callconv(.winapi) ?HDC;
     extern "user32" fn ReleaseDC(HWND, HDC) callconv(.winapi) i32;
     extern "user32" fn FindWindowW(Wide, Wide) callconv(.winapi) ?HWND;
+    extern "user32" fn IsIconic(HWND) callconv(.winapi) i32;
+    extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
     extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
     extern "user32" fn MapWindowPoints(HWND, HWND, *Point, u32) callconv(.winapi) i32;
     extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
@@ -151,6 +153,10 @@ pub fn close(self: *W) void {
     self.replaceCursor(null);
     _ = api.DestroyWindow(self.hwnd);
     active = null;
+}
+pub fn foreground(self: *W) !void {
+    if (api.IsIconic(self.hwnd) != 0) _ = api.ShowWindow(self.hwnd, 9); // SW_RESTORE
+    _ = api.SetForegroundWindow(self.hwnd);
 }
 pub fn label(self: *W, text: []const u8) !void {
     const title = try std.unicode.wtf8ToWtf16LeAllocZ(self.a, text);
