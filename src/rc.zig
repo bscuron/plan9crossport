@@ -108,8 +108,10 @@ const Shell = struct {
     vars: std.StringHashMapUnmanaged(Words) = .empty,
     functions: std.StringHashMapUnmanaged(Words) = .empty,
     status: u8 = 0,
+    pipe_status: ?Str = null,
     flags: [256]bool = @splat(false),
     exiting: bool = false,
+    check_errors: bool = false,
     last_if: bool = false,
     capture: bool = false,
     cwd: Str,
@@ -124,7 +126,7 @@ const Shell = struct {
 
     fn get(sh: *Shell, name: Str) !Words {
         if (eq(name, "PATH")) if (sh.vars.get("path")) |paths| return sh.one(try std.mem.join(sh.a, &.{std.fs.path.delimiter}, paths));
-        if (eq(name, "status")) return sh.one(if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status}));
+        if (eq(name, "status")) return sh.one(sh.pipe_status orelse if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status}));
         if (std.fmt.parseInt(usize, name, 10)) |i| {
             if (i > 0) {
                 const args = sh.vars.get("*") orelse return &.{};
@@ -244,7 +246,12 @@ const Shell = struct {
         var run_it = true;
         while (rest.len != 0 and !sh.exiting) {
             const end = try separator(rest, &.{ "&&", "||" });
-            if (run_it) try sh.command(rest[0..end]);
+            if (run_it) {
+                const saved = sh.check_errors;
+                defer sh.check_errors = saved;
+                if (end != rest.len) sh.check_errors = false;
+                try sh.command(rest[0..end]);
+            }
             if (end == rest.len) break;
             run_it = (sh.status == 0) == eq(rest[end], "&&");
             rest = rest[end + 1 ..];
@@ -285,7 +292,7 @@ const Shell = struct {
         const cmd = words[0];
         if (eq(cmd, "!")) {
             try sh.command(words[1..]);
-            sh.status = @intFromBool(sh.status == 0);
+            if (!sh.exiting) sh.status = @intFromBool(sh.status == 0);
             return;
         }
         if (eq(cmd, "{")) {
@@ -321,7 +328,12 @@ const Shell = struct {
                 return;
             }
             while (!sh.exiting) {
-                try sh.eval(cond);
+                {
+                    const saved = sh.check_errors;
+                    defer sh.check_errors = saved;
+                    sh.check_errors = false;
+                    try sh.eval(cond);
+                }
                 const yes = sh.status == 0;
                 if (yes) try sh.eval(body);
                 if (eq(cmd, "if")) {
@@ -352,7 +364,13 @@ const Shell = struct {
             return;
         }
         if (try separator(words, &.{ "|", "<", ">", ">>" }) != words.len) return sh.pipeline(words, null);
+        // rc checks simple commands before negation, leaving conditional
+        // tests and the left sides of && and || free to fail.
+        defer if (sh.check_errors and sh.status != 0) {
+            sh.exiting = true;
+        };
         const args = try sh.expandAll(words);
+        sh.pipe_status = null;
         if (args.len == 0) return;
         if (sh.functions.get(args[0])) |body| {
             const old = try sh.get("*");
@@ -548,6 +566,7 @@ const Shell = struct {
             rest = rest[@min(end + 1, rest.len)..];
         }
         sh.status = 0;
+        sh.pipe_status = null;
         if (sh.capture and children.items.len != 0) {
             if (children.items[children.items.len - 1].stdout) |file| {
                 var buf: [4096]u8 = undefined;
@@ -556,8 +575,21 @@ const Shell = struct {
             }
         }
         try relays.await(sh.io);
-        for (children.items) |*child| {
+        for (children.items, 0..) |*child, index| {
             const term = try child.wait(sh.io);
+            if (index + 1 == children.items.len) {
+                // The left subtree runs in a child shell. Only the rightmost
+                // command can trigger -e in this shell.
+                if (sh.check_errors and !term.success()) sh.exiting = true;
+                if (index != 0) {
+                    const right: u8 = switch (term) {
+                        .exited => |code| code,
+                        else => 1,
+                    };
+                    const left = if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status});
+                    sh.pipe_status = if (right == 0) try std.mem.concat(sh.a, u8, &.{ left, "|" }) else try std.fmt.allocPrint(sh.a, "{s}|{d}", .{ left, right });
+                }
+            }
             if (!term.success()) sh.status = switch (term) {
                 .exited => |code| code,
                 else => 1,
@@ -684,6 +716,7 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
             else => return err,
         }
     }
+    sh.check_errors = sh.flags['e'];
     if (code) |src| try sh.eval(try tokens(a, src));
     if (talk and !sh.flags['c']) try interactive(&sh) else if (code == null) {
         var buf: [4096]u8 = undefined;

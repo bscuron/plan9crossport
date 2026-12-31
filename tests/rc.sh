@@ -70,3 +70,17 @@ switch(a){case z; echo bad}'
 "$PLAN9/bin/rc" -c "$script" >"$tmp/ref"
 "$bin/rc" -c "$script" >"$tmp/out"
 cmp "$tmp/ref" "$tmp/out"
+for script in 'false; echo bad' '~ a b; echo bad' 'false && echo bad; echo ok' \
+    'true && false; echo bad' 'false || echo ok' 'if(false) echo bad; echo ok' \
+    'while(false) echo bad; echo ok' '! true; echo ok' '! false; echo bad' \
+    'false | true; echo ok' 'true | false; echo bad' 'for(i in a b){false; echo bad}'; do
+    expected=0
+    actual=0
+    "$PLAN9/bin/rc" -ec "$script" >"$tmp/ref" || expected=$?
+    "$bin/rc" -ec "$script" >"$tmp/out" || actual=$?
+    test "$expected" = "$actual" && cmp "$tmp/ref" "$tmp/out" || { echo "$script"; exit 1; }
+done
+script='false | true; echo $status; true | false; echo $status; true | true; echo $status'
+"$PLAN9/bin/rc" -c "$script" >"$tmp/ref"
+"$bin/rc" -c "$script" >"$tmp/out"
+cmp "$tmp/ref" "$tmp/out"
