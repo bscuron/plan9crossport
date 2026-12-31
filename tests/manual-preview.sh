@@ -21,10 +21,13 @@ if test "$(uname)" != Darwin; then
     "$nine" man -h 1 echo >"$tmp/url"
     grep '/man/man1/echo.html$' "$tmp/url"
     export PLAN9="$tmp" TMPDIR="$tmp"
-    printf '.TH SAMPLE 1\n.SH NAME\nsample manual\n' >"$tmp/man/man1/sample.1"
+    printf '.TH SAMPLE 1\n.SH NAME\nsample manual\n.SH "SEE ALSO"\n.MR echo 1 ,\n.HR https://example.org doc .\n' >"$tmp/man/man1/sample.1"
     "$nine" man -h 1 sample >"$tmp/url"
     grep '/man-.*\.html$' "$tmp/url"
     "$nine" man -t 1 sample | "$nine" troff2html >"$tmp/want"
     cmp "$tmp/want" "$tmp"/man-*.html
     grep 'sample manual' "$tmp"/man-*.html
+    grep '<p><font size=+1><b>SEE ALSO' "$tmp"/man-*.html
+    grep '<a href="../man1/echo.html"><i>echo</i>(1)</a>,' "$tmp"/man-*.html
+    grep '<a href="https://example.org">doc</a>\.' "$tmp"/man-*.html
 fi

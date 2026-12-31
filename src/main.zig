@@ -283,7 +283,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .tbl => return @import("tbl.zig").run(io, alloc, args, out),
         .eqn => return @import("eqn.zig").run(io, alloc, args, out),
         .troff, .nroff => return @import("troff.zig").run(io, alloc, env, args, out, cmd == .nroff),
-        .troff2html => return @import("troff2html.zig").run(io, alloc, args, out),
+        .troff2html => return @import("troff2html.zig").run(io, alloc, if (direct != null) self else "troff2html", args, out),
         .htmlroff => return @import("troff.zig").htmlRun(io, alloc, env, args, out),
         .lex => return @import("lex.zig").run(io, alloc, args, out),
         .yacc => return @import("yacc.zig").run(io, alloc, args, out),

@@ -10,10 +10,13 @@ port = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin").resolve()
 env = dict(os.environ, PLAN9=str(ref.parent), PATH=str(ref) + os.pathsep + os.environ["PATH"])
 
 
-def compare(cmd, *args, data=b""):
+def compare(cmd, *args, data=b"", normalize_program=False):
     def run(argv):
         p = sp.run([*argv, *args], cwd=root, env=env, input=data, capture_output=True, timeout=10)
-        return p.returncode, p.stdout, p.stderr
+        err = p.stderr
+        if normalize_program:
+            err = err.replace(os.fsencode(argv[0]) + b": ", os.fsencode(cmd) + b": ", 1)
+        return p.returncode, p.stdout, err
     expected = run([ref / cmd])
     for invocation in [[port / cmd], [port / "9", cmd]]:
         got = run(invocation)
@@ -262,3 +265,77 @@ with tempfile.TemporaryDirectory() as home:
         ("l l", "a\tb\n.T&\nr r.\nc\td"),
     ]
     compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in rules).encode())
+    compare("troff2html", data=b"""x T utf
+x res 720 1 1
+x font 1 R
+x font 2 I
+x font 3 CW
+x X html manhead SAMPLE 1
+H720
+f2
+cA
+x X html href page
+cB
+f1
+cC
+x X html /href
+cD
+n120 0
+H1044
+x X html <H4>
+f2
+cA
+x X html </H4>
+cB
+f1
+n120 0
+H720
+x X html manref start CP (1)
+f2
+cc
+cp
+f1
+c(
+c1
+c)
+c,
+x X html manref end CP (1)
+n120 0
+H720
+x X html href link
+f3
+cM
+x X html /href
+cN
+f1
+cO
+x X html manPP
+n120 0
+x X html <H4>
+x X html </H4>
+f2
+cA
+x X html <P>
+cB
+n120 0
+H720
+f1
+c`
+c`
+cA
+c'
+c'
+c,
+wc'
+f2
+c'
+n120 0
+""")
+    compare("troff2html", data=b'x font 1 R\nx font 5 CW\nH1044\nf5\ncA54 54 54 f1\ncB\nC"\nC<-\nn120 0\n')
+    compare("troff2html", "-ddd", data=b"x font 1 R\nx font 2 I\nf2\ncA\nf1\nn110 0\n")
+    compare("troff2html", "-Q")
+    compare("troff2html", "-t")
+    compare("troff2html", "missing-device-input", normalize_program=True)
+    for bad in ["x T post", "x res 360", "x font 11 R", "f12", "s0", "H20000", "n120 10000",
+                "10a\n3z", "cΩ\nZ"]:
+        compare("troff2html", data=(bad + "\n").encode(), normalize_program=True)

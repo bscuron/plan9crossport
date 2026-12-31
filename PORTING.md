@@ -66,7 +66,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/lc` | 1 | Partial (ls -p and mc pipeline with terminal and 9term sizing tested, shares ls and font limits) |
 | `bin/lookman` | 1 | Partial (case folding, prefix intersection and index path formatting tested with installed and synthetic indexes, native Windows checks pending) |
 | `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
-| `bin/man` | 1 | Partial (installed and custom sections, index lookup, unindexed page fallback, terminal pages, troff output, HTML, proof and page preview. Equation preprocessing enabled, full typesetter layout and complex equations pending) |
+| `bin/man` | 1 | Partial (installed and custom sections, index lookup, unindexed page fallback, terminal pages, troff output, HTML, proof and page preview. Typeset headings, manual and URL references, title lines and fixed-width examples. Terminal man -n matches all 302 successful installed reference runs. Full typesetter layout and complex equations pending) |
 | `bin/mount` | 1 | Partial (Linux kernel 9P routing and FUSE fallback, no live mounts tested) |
 | `bin/nobs` | 1 | Partial (sed overstrike removal tested on ASCII, Unicode and incomplete lines. Shares sed limits) |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
@@ -255,7 +255,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tpic` | 21 | Partial (TeX layout backend, labels, shapes, milliinch scaling, dashed strokes, dotted discs, .ps pen changes and zero-extent coordinates. Advanced pic syntax pending) |
 | `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
 | `src/cmd/troff` | 28 | Partial (UTF device output, terminal output, simple macros, strings, registers and nested line diversions, input, page and end traps. Terminal -man matches 303 installed pages with successful C runs. Terminal -ms supports pagination, running titles, abstracts, numbered headings, lists and displays. Advanced layout, footnotes, refilling diverted lines, and requests pending. Plain TeX and legacy suffix and digram hyphenation, .ha, .ht and .hw supported) |
-| `src/cmd/troff2html` | 3 | Partial (UTF device, manual links, entities, indentation. Nested attributes and diagnostic parity pending) |
+| `src/cmd/troff2html` | 3 | Partial (UTF device, manual links, entities, indentation, nested headings, anchors, fonts and paired quotes. Matches all 312 installed reference man -t streams. Debug traces, numeric ranges and device diagnostics supported. Malformed input recovery differs) |
 | `src/cmd/unicode.c` | 1 | Partial |
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (rune limits, lib9 number parsing, dimension diagnostics, definition and prompt recovery. Prefix range errors and repeated power diagnostics. Rounding near range limits for exponents above 65536 may differ) |

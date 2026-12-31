@@ -76,6 +76,35 @@ fn look(a: Allocator, io: Io, root: Str, args: Args, out: *Io.Writer) !u8 {
     return 1;
 }
 
+// Read only the selected .fp records. man/fonts is an rc script, but
+// the installed font sets use a quoted literal and need no shell execution.
+fn fontRequests(source: Str) Str {
+    var family: Str = "";
+    var selected = false;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.index) |offset| {
+        const raw = lines.next().?;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "MANFONT=")) family = std.mem.trim(u8, line[8..], " '\"");
+        if (std.mem.startsWith(u8, line, "case ")) selected = std.mem.eql(u8, line[5..], family);
+        if ((selected or family.len == 0) and std.mem.startsWith(u8, line, "FONTS='")) {
+            const body = std.mem.trimStart(u8, source[offset..], " \t\r")["FONTS='".len..];
+            const end = std.mem.findScalar(u8, body, '\'') orelse break;
+            var commands = std.mem.tokenizeScalar(u8, body[0..end], '\n');
+            while (commands.next()) |cmd| if (!std.mem.startsWith(u8, cmd, ".fp ")) return "";
+            return body[0..end];
+        }
+    }
+    return "";
+}
+fn typeset(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer) !void {
+    const config = try std.fs.path.join(a, &.{ root, "man", "fonts" });
+    const source = Io.Dir.cwd().readFileAlloc(io, config, a, .limited(1024 * 1024)) catch "";
+    const requests = std.mem.trimEnd(u8, fontRequests(source), "\r\n");
+    const page = if (requests.len == 0) input else try std.mem.concat(a, u8, &.{ requests, "\n", input });
+    try @import("troff.zig").formatManual(io, a, root, page, out, .device, false);
+}
+
 const View = enum { terminal, typeset, paths, proof, page, html };
 const Env = std.process.Environ.Map;
 fn preview(io: Io, a: Allocator, env: *const Env, root: Str, path: Str, view: View, out: *Io.Writer) !u8 {
@@ -89,7 +118,7 @@ fn preview(io: Io, a: Allocator, env: *const Env, root: Str, path: Str, view: Vi
     }
     const input = try cwd.readFileAlloc(io, path, a, .unlimited);
     var device = Io.Writer.Allocating.init(a);
-    try @import("troff.zig").formatManual(io, a, root, try @import("eqn.zig").manual(a, input), &device.writer, .device, false);
+    try typeset(io, a, root, try @import("eqn.zig").manual(a, input), &device.writer);
     switch (view) {
         .proof => return @import("proof.zig").show(io, a, env, device.written(), out),
         .page => {
@@ -247,7 +276,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, 
             const source = try Io.Dir.cwd().readFileAlloc(io, page, pa, .unlimited);
             const equations = try @import("eqn.zig").manual(pa, source);
             const prepared = if (mode == .terminal) try @import("tbl.zig").terminalManual(pa, equations) else equations;
-            try @import("troff.zig").formatManual(io, pa, root, prepared, out, mode, true);
+            if (mode == .device) try typeset(io, pa, root, prepared, out) else try @import("troff.zig").formatManual(io, pa, root, prepared, out, mode, true);
         }
     }
     return @intFromBool(!any);
@@ -351,4 +380,10 @@ pub fn sig(io: Io, gpa: Allocator, root: ?Str, args: Args, out: *Io.Writer) !u8 
         try systemMan(a, io, key, out);
     }
     return 0;
+}
+
+test "manual font selection accepts only literal font mounts" {
+    const source = "MANFONT=sample\ncase old\nFONTS='.fp 1 R Old\n'\ncase sample\nFONTS='.fp 1 R Roman\n.fp 2 I Italic\n'\n";
+    try std.testing.expectEqualStrings(".fp 1 R Roman\n.fp 2 I Italic\n", fontRequests(source));
+    try std.testing.expectEqualStrings("", fontRequests("FONTS='.fp 1 R Roman\n.so other\n'"));
 }
