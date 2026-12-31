@@ -935,3 +935,28 @@ test "PDF dashed stencil strokes clip tiles and preserve fill color" {
         try t.expectEqual(0, im.pixel(draw.Pt(i, 3)));
     }
 }
+
+test "PDF fallback glyphs trace stroke-only and fill-plus-stroke contours" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 180 90]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n1 w 0 G .5 g BT /F 100 Tf 10 10 Td 1 Tr (O) Tj 90 0 Td 2 Tr (O) Tj ET\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    var stroke: usize = 0;
+    var fill: usize = 0;
+    for (0..90) |y| {
+        for (0..90) |x| {
+            const pt = draw.Pt(@intCast(x), @intCast(y));
+            const a = im.pixel(pt);
+            const b = im.pixel(draw.Pt(pt.x + 90, pt.y));
+            if (a == 0) stroke += 1;
+            if (b == 128) fill += 1;
+            try t.expectEqual(if (b == 128) @as(u32, 255) else b, a);
+        }
+    }
+    try t.expect(stroke > 100 and fill > 100);
+}
