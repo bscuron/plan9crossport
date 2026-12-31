@@ -282,3 +282,9 @@ of an attached RFC 822 letter. tests/acme-mailfs.sh checks the two
 header namespaces, promotion of the letter's From and Subject to a
 bare wrapper, and retention of the last part of a truncated delivery.
 The private plumb UI case also still renders the expected mixed body.
+
+The pinned mailplumb implementation prints the sender, subject and byte
+count when -b is set, independently of the plumber. The private service
+test captures stdout and checks exactly one line for a new message,
+excluding the initial load and deletion. A stdio 9P server reserves
+stdout for protocol frames, so its biff output goes to stderr.

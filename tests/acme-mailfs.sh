@@ -8,7 +8,7 @@ cd "$NAMESPACE"
 printf 'From a Mon Jan 02 01:02:03 UTC 2006\nMessage-ID: <one@example.invalid>\nSubject: first\n\none\n' >one
 printf 'From b Tue Jan 03 01:02:03 UTC 2006\nSubject: second\n\ntwo\n' >two
 cat one two >inbox
-"$bin/upas/fs" -S mail -f inbox &
+"$bin/upas/fs" -b -S mail -f inbox >biff &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || :;wait "$pid" 2>/dev/null || :;cd /;rm -rf "$NAMESPACE"' EXIT
 n=0
@@ -36,6 +36,14 @@ cat one >>inbox
 if control 'delete mbox 2' 2>/dev/null; then exit 1; fi
 cat two one | cmp - inbox
 control refresh
+n=0
+until test -s biff; do
+    n=$((n+1))
+    test "$n" -lt 100
+    sleep .05
+done
+set -- $(wc -c <one)
+printf '[ a / first / %s ]\n' "$1" | cmp - biff
 test "$("$bin/9p" read mail/mbox/3/subject)" = first
 printf 'untouched' >other
 ln -s other link
@@ -131,6 +139,8 @@ test "$("$bin/9p" read mail/nested/1/3/body)" = truncated
 rootctl 'close nested'
 echo 'Local upas/fs multiple mailbox open, alias, close and isolated delete passed'
 
+# Deletion and opening existing mboxes do not report arrivals.
+printf '[ a / first / %s ]\n' "$1" | cmp - biff
 kill "$pid"
 wait "$pid" 2>/dev/null || :
 mkdir maildir
