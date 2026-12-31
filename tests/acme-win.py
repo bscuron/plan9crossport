@@ -52,8 +52,9 @@ def exercise(prefix, raw=False):
             window = C.c_ulong(int(windows[-1].split()[0], 16))
             screen.x.XSetInputFocus(screen.display, window, 1, 0)
             screen.x.XSync(screen.display, 0)
-            script = ("echo run; while ! test -f trigger; do sleep .1; done; "
-                      'echo delay; while read l; do echo "got-$l"; done')
+            script = (r"printf '\033];work/\007run\n'; while ! test -f trigger; do sleep .1; done; "
+                      r"printf '\033];work/-host\007delay\n'; "
+                      'while read l; do echo "got-$l"; done')
             if raw:
                 script = "stty -echo; echo 'nocook cook'; while read x; do echo got-$x; done"
             child = sp.Popen([tools / "win", "-n", "test", "/bin/sh", "-c", script],
@@ -87,11 +88,13 @@ def exercise(prefix, raw=False):
                 screen.type("d")
                 expect(initial + b"got-ab\ncd")
                 return
+            assert read("tag").startswith(b"work/-test ")
             screen.click(1, 18, 460)
             screen.type("ab")
             expect(b"run\nab")
             (cwd / "trigger").touch()
             expect(b"run\ndelay\nab")
+            assert read("tag").startswith(b"work/-host ")
             screen.type("cd\n")
             body = b"run\ndelay\nabcd\ngot-abcd\n"
             expect(body)

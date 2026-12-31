@@ -58,12 +58,25 @@ const Input = struct {
         in.chars.replaceRangeAssumeCapacity(0, n, &.{});
     }
 };
+// win labels are directory changes, with an optional /-sysname suffix.
+// Keep control characters out of the line-oriented Acme ctl file.
+fn labelCommand(buf: []u8, dir: Str, name: Str) ?Str {
+    if (std.mem.eql(u8, dir, "*9term-hold+") or !std.unicode.utf8ValidateSlice(dir)) return null;
+    for (dir) |c| if (c < ' ') return null;
+    if (std.mem.lastIndexOfScalar(u8, dir, '/')) |slash| {
+        if (std.mem.startsWith(u8, dir[slash..], "/-")) return std.fmt.bufPrint(buf, "name {s}\n", .{dir}) catch null;
+    }
+    const sep: Str = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+    return std.fmt.bufPrint(buf, "name {s}{s}-{s}\n", .{ dir, sep, name }) catch null;
+}
+
 // Serialize the address/data pair with updates to the rune position where
 // program output ends and editable, unsent input begins. A blocking PTY
 // write must release this lock so that output can still be drained.
 const Console = struct {
     io: Io,
     window: *acme.Window,
+    name: Str,
     typing: Input,
     cook: bool = true,
     mutex: Io.Mutex = .init,
@@ -72,6 +85,13 @@ const Console = struct {
         var buf: [32]u8 = undefined;
         try c.window.write("addr", try std.fmt.bufPrint(&buf, "#{d}", .{at}));
         try c.window.write("data", bytes);
+    }
+    fn label(c: *Console, dir: Str) !void {
+        var buf: [512]u8 = undefined;
+        const command = labelCommand(&buf, dir, c.name) orelse return;
+        try c.mutex.lock(c.io);
+        defer c.mutex.unlock(c.io);
+        try c.window.ctl(command);
     }
     fn display(c: *Console, bytes: Str) !void {
         try c.mutex.lock(c.io);
@@ -171,6 +191,21 @@ fn output(console: *Console, session: *pty.Session) anyerror!void {
         var end: usize = 0;
         var written: usize = 0;
         while (end < n) {
+            if (buf[end] == 27) {
+                const prefix = "\x1b];";
+                const rest = buf[end..n];
+                if (std.mem.startsWith(u8, prefix, rest)) break;
+                if (std.mem.startsWith(u8, rest, prefix)) {
+                    const title = rest[prefix.len..];
+                    if (std.mem.findScalar(u8, title, 7)) |stop| {
+                        try console.label(title[0..stop]);
+                        end += prefix.len + stop + 1;
+                        continue;
+                    }
+                    // Carry a split directory message into the next read.
+                    if (title.len < 512 and std.mem.findAny(u8, title, "\r\n") == null) break;
+                }
+            }
             const width = std.unicode.utf8ByteSequenceLength(buf[end]) catch 1;
             if (width > n - end) break;
             const r = utf.decode(buf[end..n]).?;
@@ -239,7 +274,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
     defer session.deinit();
     const Result = union(enum) { in: anyerror!void, out: anyerror!void };
     var results: [2]Result = undefined;
-    var console = Console{ .io = io, .window = &window, .typing = .{ .a = a } };
+    var console = Console{ .io = io, .window = &window, .name = label, .typing = .{ .a = a } };
     defer console.typing.chars.deinit(a);
     var tasks = Io.Select(Result).init(io, &results);
     defer tasks.cancelDiscard();
@@ -273,4 +308,13 @@ test "win raw input flushes pending runes without advancing over hidden text" {
     try std.testing.expectEqualStrings("aβc\x08\x08", out.written());
     try std.testing.expectEqual(2, in.start);
     try std.testing.expectEqual(0, in.chars.items.len);
+}
+
+test "Acme win appends its own name to directory labels only when needed" {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("name work/-host\n", labelCommand(&buf, "work/-host", "test").?);
+    try std.testing.expectEqualStrings("name work/-test\n", labelCommand(&buf, "work/", "test").?);
+    try std.testing.expectEqualStrings("name /tmp/-test\n", labelCommand(&buf, "/tmp", "test").?);
+    try std.testing.expect(labelCommand(&buf, "*9term-hold+", "test") == null);
+    try std.testing.expect(labelCommand(&buf, "a\nb", "test") == null);
 }
