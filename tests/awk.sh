@@ -33,3 +33,16 @@ compare '{print NR,NF,length($1),$NF}'
 compare 'BEGIN{printf "%.2f %.2f %.2f %.0f %.6g %.17g\n",2.675,.125,.375,.5,100000.5,.1}'
 compare 'BEGIN{print 1e12,100000.5,1e-5,1e-9,1e35;print sprintf("%#.4g %.3E %.17g",3,1e-40,1/3)}'
 compare 'BEGIN{for(i=1;i<=150;i++)printf "%7.2f %.6g %.16E %+#.8g\n",i/40,i/17,i*1e-11,-i/9}'
+compare 'BEGIN{s="日aα";print length(s),index(s,"a"),match(s,/aα/),RLENGTH,substr(s,1,3),match(s,/日/),RLENGTH; print split(s,a,""),length(a[1])}'
+compare 'BEGIN{s="日abc";print gsub(/a*/,"@",s),s;print match(s,""),RLENGTH}'
+compare 'BEGIN{s="ababa"; print gsub(/(a|ab)/,"[&]\\1\\&\\\\&",s),s}'
+compare 'BEGIN{for(i=1;i<100;i++){p="a" i;if(match(p,p))n++} print n}'
+python3 - >"$tmp/inputs" <<'PY'
+print("abbc" * 25000)
+PY
+compare '{print gsub(/(a|abb)/,"[&]"),length($0),substr($0,1,10)}'
+python3 - >"$tmp/inputs" <<'PY'
+for i in range(20000):
+    print("abbc:   value-" + str(i))
+PY
+compare -F ':[ ]+' '/abc|abbc/{n+=match($2,/[0-9]+/);m+=RLENGTH;t+=gsub(/b+/,"#",$1)} END{print NR,n,m,t}'
