@@ -125,6 +125,31 @@ fn acmeFileTags(dc: win.HDC, x: i32) usize {
     return count;
 }
 
+fn acmeMouse(h: win.HWND, button: enum { select, execute, look }, start: isize, end: isize) !void {
+    const down: u32 = switch (button) {
+        .select => 0x201,
+        .execute => 0x207,
+        .look => 0x204,
+    };
+    const mask: usize = switch (button) {
+        .select => 1,
+        .execute => 16,
+        .look => 2,
+    };
+    try t.expect(PostMessageW(h, down, mask, start) != 0);
+    if (start != end) try t.expect(PostMessageW(h, 0x200, mask, end) != 0);
+    try t.expect(PostMessageW(h, down + 1, 0, end) != 0);
+}
+fn acmeText(h: win.HWND, text: []const u8) !void {
+    const units = try std.unicode.wtf8ToWtf16LeAlloc(t.allocator, text);
+    defer t.allocator.free(units);
+    for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
+}
+fn acmePutall(h: win.HWND) !void {
+    const putall = (7 << 16) | (16 + 9 * "Newcol Kill Pu".len);
+    try acmeMouse(h, .execute, putall, putall);
+}
+
 test "installed acme sizes its initial window from the desktop without an explicit display" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const api = struct {
@@ -157,11 +182,7 @@ test "installed acme opens a visible window without a namespace or explicit disp
     // The suite runs from the install bin directory. Standalone zig test
     // remains usable when the installation is elsewhere.
     std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
-    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
-    var shortcuts = try t.environ.createMap(t.allocator);
-    defer shortcuts.deinit();
-    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
-    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-W", "800x600" } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-W", "800x600" } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -174,10 +195,8 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 479, 120) == 0 and GetPixel(dc, 477, 120) == 0xffffff and GetPixel(dc, 494, 120) == 0xeaffff) break;
     } else return error.AcmeMissingDivider;
-    // Place the pointer over the directory before Ctrl-N. Otherwise a
-    // desktop pointer in the left column changes the command target.
-    try t.expect(PostMessageW(h, 0x200, 0, (120 << 16) | 650) != 0);
-    try t.expect(PostMessageW(h, 0x102, 14, 0) != 0);
+    // Execute New in the right column tag.
+    try acmeMouse(h, .execute, (22 << 16) | 505, (22 << 16) | 505);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
@@ -203,8 +222,10 @@ test "installed acme opens a visible window without a namespace or explicit disp
     } else return error.AcmeDividerDidNotMove;
     // Send a harmless built-in rc command through the GUI. Its output
     // should add a third file tag without changing either existing file.
-    try t.expect(PostMessageW(h, 0x200, 0, (450 << 16) | 650) != 0);
-    for ([_]u16{ 18, 'e', 'c', 'h', 'o', ' ', 'r', 'e', 'a', 'd', 'y', 13 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    const row = 7 << 16;
+    try acmeMouse(h, .select, row | 17, row | 700);
+    try acmeText(h, "echo ready");
+    try acmeMouse(h, .execute, row | 17, row | 700);
     for (0..200) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
@@ -261,63 +282,108 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const file = "Acme test λ.txt";
-    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "old" });
+    const commands = "Undo Redo\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = commands ++ "old" });
     const dir = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(dir);
-    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
-    var shortcuts = try t.environ.createMap(t.allocator);
-    defer shortcuts.deinit();
-    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
-    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-b", "-c1", dir } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-b", "-c1", "-W", "1140x650", "-f", "/mnt/font/Fixed/15/font", dir } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    try t.expect(PostMessageW(h, 0x102, 5, 0) != 0); // Ctrl-E
-    // Save once, replace the entire buffer, undo, redo and undo again,
-    // then append Unicode input and save a second time.
+    const body = try acmeBodyY(h, editor.id.?, .top);
+    const second = body + (15 << 16);
+    try acmeMouse(h, .select, second | 120, second | 120);
     try t.expect(PostMessageW(h, 0x102, '!', 0) != 0);
     // A close request with unsaved changes must leave the editor open.
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
-    // The warning opens and focuses +Errors. Wait until the new pane is
-    // mapped, then click the original body before sending Ctrl-S.
+    // The warning opens +Errors. Wait for it before executing Putall.
     _ = try acmeBodyY(h, editor.id.?, .lower);
-    const original = try acmeBodyY(h, editor.id.?, .top) | 120;
-    try t.expect(PostMessageW(h, 0x201, 1, original) != 0);
-    try t.expect(PostMessageW(h, 0x202, 0, original) != 0);
-    try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
-    try expectAcmeSave(editor.id.?, tmp.dir, file, "old!", "first Put after close warning");
-    for ([_]u16{ 2, 'x', 26, 25, 26, 5, ' ' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try acmePutall(h);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, commands ++ "old!", "first Put after close warning");
+    // Replace the second line, then execute the literal commands on line one.
+    try acmeMouse(h, .select, second | 17, second | 120);
+    try acmeText(h, "x");
+    try acmeMouse(h, .execute, body | 30, body | 30);
+    try acmeMouse(h, .execute, body | 75, body | 75);
+    try acmeMouse(h, .execute, body | 30, body | 30);
+    try acmeMouse(h, .select, second | 120, second | 120);
+    try acmeText(h, " ");
     // Tap Alt and compose lambda, then send a UTF-16 surrogate pair.
     try t.expect(PostMessageW(h, 0x104, 0x12, 0) != 0);
     try t.expect(PostMessageW(h, 0x105, 0x12, 0) != 0);
-    for ([_]u16{ 'X', '0', '3', 'b', 'b', 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
-    try expectAcmeSave(editor.id.?, tmp.dir, file, "old! λ🚀", "second Put after undo and redo");
-    const new_file = "new α.txt";
-    const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
-    defer t.allocator.free(path);
-    const units = try std.unicode.wtf8ToWtf16LeAlloc(t.allocator, path);
-    defer t.allocator.free(units);
-    for ([_]u16{ 14, 'n', 'e', 'w', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
-    for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
-    try t.expect(PostMessageW(h, 0x102, 13, 0) != 0);
-    try expectAcmeSave(editor.id.?, tmp.dir, new_file, "new", "new file path entry");
-    // Open the same C:\... file by a sam line address. Apply a single
-    // selection-local substitution and Put the new file a second time.
-    try t.expect(PostMessageW(h, 0x102, 15, 0) != 0);
-    for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
-    for ([_]u16{ ':', '1', 13, 7, 's', '/', 'n', '/', 'N', '/', 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
-    try expectAcmeSave(editor.id.?, tmp.dir, new_file, "New", "addressed open and sam Edit");
+    for ([_]u16{ 'X', '0', '3', 'b', 'b', 0xd83d, 0xde80 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try acmePutall(h);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, commands ++ "old! λ🚀", "second Put after undo and redo");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     if (WaitForSingleObject(editor.id.?, 10000) != 0) return error.AcmeDidNotCloseAfterAllSaves;
     try t.expect((try editor.wait(io)).success());
     const saved = try tmp.dir.readFileAlloc(io, file, t.allocator, .limited(100));
     defer t.allocator.free(saved);
-    try t.expectEqualStrings("old! λ🚀", saved);
-    const created = try tmp.dir.readFileAlloc(io, new_file, t.allocator, .limited(100));
-    defer t.allocator.free(created);
-    try t.expectEqualStrings("New", created);
+    try t.expectEqualStrings(commands ++ "old! λ🚀", saved);
+}
+
+test "Acme New, addressed lookup and Edit for a Windows path with spaces" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Give the first pane enough lines to remain visible after New.
+    try tmp.dir.writeFile(io, .{ .sub_path = "initial", .data = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n" });
+    const initial = try tmp.dir.realPathFileAlloc(io, "initial", t.allocator);
+    defer t.allocator.free(initial);
+    const dir = std.fs.path.dirname(initial).?;
+    const new_file = "new α.txt";
+    const path = try std.fs.path.join(t.allocator, &.{ dir, new_file });
+    defer t.allocator.free(path);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-W", "1140x650", "-f", "/mnt/font/Fixed/15/font", initial } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try editorWindow(editor.id.?, "acme");
+    _ = try acmeBodyY(h, editor.id.?, .top);
+    const column = 22 << 16;
+    try acmeMouse(h, .execute, column | 24, column | 24);
+    const lower = try acmeBodyY(h, editor.id.?, .lower);
+    const tag = lower - (12 << 16);
+    try acmeMouse(h, .select, tag | 17, tag | 17);
+    try acmeText(h, path);
+    const body = lower + (64 << 16);
+    try acmeMouse(h, .select, body | 50, body | 50);
+    // Putall deliberately skips new paths. Execute Put from the body.
+    const script = "Put\nEdit s/n/N/\n";
+    try acmeText(h, "Put\rEdit s/n/N/\rnew");
+    const put = try acmePutPoint(h, editor.id.?, true);
+    try acmeMouse(h, .execute, put, put);
+    try expectAcmeSave(editor.id.?, tmp.dir, new_file, script ++ "new", "new file path entry");
+    // Look up the full path with a line address in the column tag.
+    try acmeMouse(h, .select, column | 17, column | 1090);
+    try acmeText(h, path);
+    try acmeText(h, ":3");
+    try acmeMouse(h, .look, column | 17, column | 1090);
+    const edit = (try acmeBodyY(h, editor.id.?, .lower)) + (15 << 16);
+    try acmeMouse(h, .execute, edit | 17, edit | 240);
+    try acmePutall(h);
+    try expectAcmeSave(editor.id.?, tmp.dir, new_file, script ++ "New", "addressed open and sam Edit");
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    if (WaitForSingleObject(editor.id.?, 10000) != 0) return error.AcmeDidNotCloseAfterAllSaves;
+    try t.expect((try editor.wait(io)).success());
+}
+
+// The tag can still be wrapping while WM_CHAR messages are queued.
+// Wait for the fixed font's Put command in the painted body before B2.
+fn acmePutPoint(h: win.HWND, id: win.HANDLE, lower: bool) !isize {
+    for (0..100) |_| {
+        const line = if (lower) try acmeBodyY(h, id, .lower) else try acmeBodyY(h, id, .top);
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        const y: i32 = @intCast(line >> 16);
+        if (GetPixel(dc, 17, y) == 0 and GetPixel(dc, 26, y + 3) == 0 and GetPixel(dc, 37, y + 1) == 0 and GetPixel(dc, 14, y) == 0xeaffff) return line | 24;
+    }
+    return error.AcmePutNotPainted;
 }
 
 // File names are fully visible in Acme. A long native path can wrap
@@ -385,11 +451,7 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "first\r\n  file" });
     const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(path);
-    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
-    var shortcuts = try t.environ.createMap(t.allocator);
-    defer shortcuts.deinit();
-    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
-    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-a", std.fs.path.dirname(path).? } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-a", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", std.fs.path.dirname(path).? } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -401,17 +463,18 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     // Opening a directory entry splits the 800x600 client into two
     // panes. Do not send edits while the directory still owns the focus.
     const lower = try acmeBodyY(h, editor.id.?, .lower);
-    try t.expect(PostMessageW(h, 0x200, 0, 20 | lower) != 0);
-    try t.expect(PostMessageW(h, 0x102, 2, 0) != 0); // Select all
-    try t.expect(PostMessageW(h, 0x100, 0x27, 0) != 0); // Right
-    for ([_]u16{ '!', 13, 'x', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
-    try expectAcmeSave(editor.id.?, tmp.dir, file, "first\r\n  file!\r\n  x", "directory entry Put");
+    const second = lower + (15 << 16);
+    try acmeMouse(h, .select, second | 120, second | 120);
+    try acmeText(h, "!\rx");
+    try acmePutall(h);
+    // Acme inserts LF, including in existing files containing CRLF.
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "first\r\n  file!\n  x", "directory entry Put");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
     try t.expect((try editor.wait(io)).success());
     const saved = try tmp.dir.readFileAlloc(io, file, t.allocator, .limited(100));
     defer t.allocator.free(saved);
-    try t.expectEqualStrings("first\r\n  file!\r\n  x", saved);
+    try t.expectEqualStrings("first\r\n  file!\n  x", saved);
 }
 
 extern "user32" fn GetWindowRgn(win.HWND, win.HANDLE) callconv(.winapi) i32;
@@ -466,7 +529,7 @@ test "installed sam resizes and saves addressed edits without an explicit displa
     // Undo a replacement and append a non-BMP character after End.
     for ([_]u16{ ',', 'c', '/', 0x03bb, '/', 13, 'w', 13, 27, 1, 'x', 26 }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
     try t.expect(PostMessageW(hwnd, 0x100, 0x23, 0) != 0);
-    for ([_]u16{ 0xd83d, 0xde80, 19, '!' }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
+    for ([_]u16{ 0xd83d, 0xde80, '!' }) |c| try t.expect(PostMessageW(hwnd, 0x102, c, 0) != 0);
     // Drag from new to write on the right-button file menu.
     try t.expect(PostMessageW(hwnd, 0x204, 2, (160 << 16) | 150) != 0);
     try t.expect(PostMessageW(hwnd, 0x200, 2, (196 << 16) | 150) != 0);
@@ -494,33 +557,28 @@ test "Acme inline path editing, modified square and Put on Windows" {
     const file = "inline δ.txt";
     const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(old).?, file });
     defer t.allocator.free(path);
-    const units = try std.unicode.wtf8ToWtf16LeAlloc(t.allocator, path);
-    defer t.allocator.free(units);
-    // This fixture drives the optional Ctrl shortcuts via WM_CHAR.
-    var shortcuts = try t.environ.createMap(t.allocator);
-    defer shortcuts.deinit();
-    try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
-    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-c1", "-f", "/mnt/font/Fixed/15/font", old } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-f", "/mnt/font/Fixed/15/font", old } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
     _ = try acmeBodyY(h, editor.id.?, .top);
-    try t.expect(PostMessageW(h, 0x201, 1, 18 | (37 << 16)) != 0);
-    try t.expect(PostMessageW(h, 0x202, 0, 18 | (37 << 16)) != 0);
-    try t.expect(PostMessageW(h, 0x102, 2, 0) != 0);
-    for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
+    try acmeMouse(h, .select, 17 | (37 << 16), 17 | (37 << 16));
+    // Ctrl-E and Ctrl-U operate on the full logical tag, even if it wraps.
+    try acmeText(h, "\x05\x15");
+    try acmeText(h, path);
     try t.expect(PostMessageW(h, 0x200, 0, 36 | (150 << 16)) != 0);
-    try t.expect(PostMessageW(h, 0x102, 'Z', 0) != 0);
+    try acmeText(h, "Put Z");
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 5, 37) == 0x990000) break;
     } else return error.MissingModifiedSquare;
-    try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
-    try expectAcmeSave(editor.id.?, tmp.dir, file, "Z", "inline filename Put");
+    const put = try acmePutPoint(h, editor.id.?, false);
+    try acmeMouse(h, .execute, put, put);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "Put Z", "inline filename Put");
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
