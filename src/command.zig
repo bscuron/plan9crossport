@@ -228,6 +228,7 @@ pub const Command = enum {
     toppm,
     ppm,
     png,
+    snarfer,
     @"9term",
     paint,
     ico,

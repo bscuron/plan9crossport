@@ -48,6 +48,12 @@ fn authorization(io: Io, a: Alloc, env: *const Env, display: Str) !Str {
     return "";
 }
 pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16) !void {
+    return w.create(io, gpa, env, title, width, height, true);
+}
+pub fn openHidden(w: *Window, io: Io, gpa: Alloc, env: *const Env) !void {
+    return w.create(io, gpa, env, "", 1, 1, false);
+}
+fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, visible: bool) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -96,6 +102,13 @@ pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: 
     w.id = u32le(setup[4..]);
     w.limit = @as(usize, u16le(setup[18..])) * 4;
     if (w.limit < 24 + @as(usize, width) * 4) return error.TooWide;
+    if (!visible) {
+        // Selection ownership needs a drawable but no mapped window,
+        // keyboard translation table or graphics context.
+        try w.request(1, 0, &.{ w.id, u32le(root), 0, 0x10001, 1 << 16, 0, 0 }, "");
+        try out.flush();
+        return;
+    }
     const first = setup[26];
     const last = setup[27];
     if (first == 0 or first > last) return error.InvalidKeyboard;
@@ -121,7 +134,7 @@ pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: 
 pub fn close(w: *Window) void {
     w.stream.close(w.io);
 }
-fn request(w: *Window, op: u8, aux: u8, words: []const u32, data: Str) !void {
+pub fn request(w: *Window, op: u8, aux: u8, words: []const u32, data: Str) !void {
     const out = &w.output.interface;
     const len = 1 + words.len + (data.len + 3) / 4;
     if (len > w.limit / 4) return error.LargeRequest;

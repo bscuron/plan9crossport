@@ -275,6 +275,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mc, .lc => return @import("columns.zig").run(io, alloc, env.get("timezone"), cmd == .lc, args, out),
         .crop => return @import("crop.zig").run(io, alloc, args, out),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
+        .snarfer => return @import("snarfer.zig").run(io, alloc, env, args, out),
         .@"9term" => return @import("term.zig").run(io, alloc, env, self, args),
         .paint => return @import("paint.zig").run(io, alloc, env, args),
         .ico => return @import("imageview.zig").rendered(io, alloc, env, args, out, "ico", @import("ico.zig").extract),
