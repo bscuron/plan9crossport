@@ -197,7 +197,7 @@ class Screen:
             # Win32 pads 16px cursors to the system cursor size. Compare
             # visible pixels relative to the hotspot, ignoring empty margins.
             visible = None
-            if name in DRAG_CURSORS or name in ("desktop", "first", "second", "inactive", "held", "released", "aim", "box", "target", "menu-target", "menu-press", "nested-aim") or name.startswith("border-"):
+            if name in DRAG_CURSORS or name in ("desktop", "first", "second", "inactive", "held", "released", "aim", "box", "target", "menu-target", "menu-press", "nested-aim") or name.startswith(("border-", "reshape-")):
                 visible = [f"{x-cur.xhot} {y-cur.yhot} {cur.pixels[y*w+x]:08x}\n"
                            for y in range(h) for x in range(w) if cur.pixels[y*w+x] >> 24]
                 check(visible, f"Empty {name} cursor")
@@ -401,6 +401,84 @@ def desktops(screen, first, background):
     check(screen.snapshot("03-start").data == first.data, "Wheel wrapped before desktop One")
 
 
+def reshape_checks(screen):
+    # Reshape is already selected. Use a second client so the original
+    # forward sweep and the following New still see their usual geometry.
+    first = (40, 160, 570, 328)
+    second = (655, 215, 503, 410)
+    smaller = (715, 265, 395, 300)
+
+    def cursor(stage, expected):
+        name = "reshape-" + stage
+        wanted = (screen.output / f"cursor-{expected}.txt").read_bytes()
+        for _ in range(10):
+            screen.pointer(name)
+            if (screen.output / f"cursor-{name}.txt").read_bytes() == wanted:
+                return
+            time.sleep(.05)
+        raise AssertionError(f"{name} did not show the {expected} cursor")
+
+    def pick():
+        screen.move(850, 380)
+        cursor("target", "target")
+        # A real click can finish between the manager's 16ms timer ticks.
+        for pressed in (1, 0):
+            screen.xt.XTestFakeButtonEvent(screen.display, 3, pressed, C.c_ulong(5))
+        screen.x.XSync(screen.display, 0)
+        cursor("aim", "aim")
+
+    # Releasing over another client aborts selectwin before the sweep.
+    screen.drag(3, 850, 380, -530, -70)
+    screen.move(950, 100)
+    cursor("pick-abort", "desktop")
+    unchanged = screen.snapshot("reshape-pick-abort")
+    check_frame(unchanged, *first, True)
+    check_frame(unchanged, *second, False)
+
+    # A second button during the sweep cancels even a valid rectangle.
+    screen.click(3, 950, 100)
+    pick()
+    screen.move(1110, 565)
+    screen.button(3, True)
+    screen.move(715, 265)
+    cursor("abort-box", "box")
+    check_outline(screen.snapshot("reshape-cancelling"), *smaller)
+    screen.button(1, True)
+    screen.button(1, False)
+    screen.button(3, False)
+    screen.move(950, 100)
+    cursor("sweep-abort", "desktop")
+    cancelled = screen.snapshot("reshape-cancelled")
+    check_frame(cancelled, *first, True)
+    check_frame(cancelled, *second, False)
+    check(cancelled.color(716, 266) != "dd0000", "Cancelled Reshape left its outline")
+
+    # Both endpoints and the entire reverse drag are over the client.
+    screen.click(3, 950, 100)
+    pick()
+    screen.move(1110, 565)
+    screen.button(3, True)
+    cursor("box", "box")
+    screen.move(915, 420)
+    screen.move(715, 265)
+    cursor("reverse", "box")
+    preview = screen.snapshot("reshape-reverse")
+    check_outline(preview, *smaller)
+    check_frame(preview, *second, False)
+    screen.button(3, False)
+    screen.move(850, 380)
+    cursor("released", "second")
+    changed = screen.snapshot("reshape-reversed")
+    check_frame(changed, *smaller, True)
+    check_frame(changed, *first, False)
+
+    screen.click(3, 950, 100)
+    screen.click(3, 850, 380)
+    check_outline(screen.drag(3, *second, "reshape-restoring"), *second)
+    check_frame(screen.snapshot("reshape-restored"), *second, True)
+    screen.click(3, 950, 100)
+
+
 def exercise(screen, rio, env, wine, font):
     # A predictable, private working directory keeps host paths off screen.
     cwd = Path(env["WINEPREFIX"]) / "drive_c"
@@ -534,6 +612,7 @@ def exercise(screen, rio, env, wine, font):
     # Reshape is one row above Move. Select the first terminal, then sweep.
     screen.drag(3, 950, 100, 0, -16)
     screen.pointer("target")
+    reshape_checks(screen)
     screen.click(3, 320, 310)
     shaping = screen.drag(3, 115, 145, 430, 515, "07-reshaping")
     check_outline(shaping, 115, 145, 430, 515)
