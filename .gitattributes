@@ -1,0 +1,3 @@
+# Embedded data, prologues and expected output must match across checkouts.
+* text=auto eol=lf
+postscript/prologues/set_ip.ps -text
