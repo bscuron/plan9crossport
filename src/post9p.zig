@@ -34,7 +34,9 @@ fn runListener(listener: *Io.net.Server, io: Io, context: anytype, comptime sess
             var wb: [8192 + 24]u8 = undefined;
             var r = stream.reader(task_io, &rb);
             var w = stream.writer(task_io, &wb);
-            session(ctx, &r.interface, &w.interface) catch return;
+            // Local openfd endpoints also send ancillary data after a frame.
+            const stream_writer = @typeInfo(@TypeOf(session)).@"fn".param_types[2] == *Io.net.Stream.Writer;
+            session(ctx, &r.interface, if (stream_writer) &w else &w.interface) catch return;
             w.interface.flush() catch return;
         }
     };

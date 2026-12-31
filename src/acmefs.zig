@@ -6,6 +6,7 @@ const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const p = @import("ninep.zig");
 const lib = @import("lib9p.zig");
+const fdpass = @import("openfd.zig");
 const Msg = p.Message;
 const Range = @import("regexp.zig").Span;
 const zero = Range{ .start = 0, .end = 0 };
@@ -776,7 +777,18 @@ const Window = struct {
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try w.syncMenu(h.a);
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.doc.dirty and !w.doc.warned) });
-        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), w.fontName(h), @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
+        if (!verbose) return;
+        const width: u32 = @intCast(@max(0, w.frame_width orelse @as(i32, @intCast(h.size.w))));
+        try out.print("{d:>11} ", .{width});
+        const font = w.fontName(h);
+        // Plan 9 %q quotes whitespace and doubles embedded apostrophes.
+        for (font) |c| {
+            if (c <= ' ' or c == '\'') {
+                try @import("flags.zig").quote(out, font);
+                break;
+            }
+        } else if (font.len == 0) try out.writeAll("''") else try out.writeAll(font);
+        try out.print(" {d:>11} {d:>11} {d:>11} ", .{ @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -793,7 +805,7 @@ const Window = struct {
             } else if (eq(line, "clean") or eq(line, "dirty")) {
                 w.doc.warned = false;
                 w.doc.dirty = eq(line, "dirty");
-                if (w.doc.dirty) w.doc.saved_revision = null else w.resetHistory(h.a);
+                if (!w.doc.dirty) w.resetHistory(h.a);
             } else if (eq(line, "cleartag")) {
                 w.tag.shrinkRetainingCapacity(w.bar());
                 w.tag_dot = zero;
@@ -836,7 +848,13 @@ const Window = struct {
             } else if (eq(line, "mark") or eq(line, "nomark")) {
                 w.nomark = eq(line, "nomark");
                 w.join_next = false;
-            } else if (std.mem.startsWith(u8, line, "name ")) try w.changeName(h, line[5..]) else return error.BadControl;
+            } else if (std.mem.startsWith(u8, line, "name ")) {
+                // A name supplied by a 9P client is a label. Mail/mbox/
+                // and similar names do not indicate a directory listing.
+                const directory = w.isdir;
+                try w.changeName(h, line[5..]);
+                w.isdir = directory;
+            } else return error.BadControl;
         }
     }
     fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
@@ -1053,6 +1071,7 @@ const Host = struct {
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
     commands: Io.Group = .init,
+    descriptors: Io.Group = .init,
     active_commands: usize = 0,
     running: ?*Command = null,
     command_env: ?*const std.process.Environ.Map = null,
@@ -1144,6 +1163,7 @@ const Host = struct {
         var next = h.running;
         while (next) |job| : (next = job.next) job.control.stop(h.io);
         h.mutex.unlock(h.io);
+        h.descriptors.cancel(h.io);
         h.commands.cancel(h.io);
         for (h.body_defaults) |path| if (path) |name| h.a.free(name);
         h.clearCollection();
@@ -1400,7 +1420,7 @@ const Host = struct {
         }
         h.changed = true;
     }
-    fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
+    fn session(h: *Host, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
         var s = Session{ .h = h };
         defer {
             h.mutex.lockUncancelable(h.io);
@@ -1562,7 +1582,88 @@ const Session = struct {
             try lib.send(out, frame);
         }
     }
-    fn serve(s: *Session, in: *Io.Reader, out: *Io.Writer) !void {
+    // Once the reply is sent the client may reuse its fid or disconnect.
+    // A private session keeps the open state until the descriptor closes.
+    fn openDescriptor(s: *Session, t: *const Msg, end: *?Io.net.Stream) !Msg {
+        if (t.mode & ~@as(u8, 0x13) != 0) return failure("bad openfd mode");
+        const h = s.h;
+        const ends = fdpass.pair(h.io) catch return failure("cannot create socket pair");
+        var transferred = false;
+        defer if (!transferred) {
+            for (ends) |stream| stream.close(h.io);
+        };
+        var request = t.*;
+        request.kind = .Topen;
+        var reply = try s.dispatch(&request, h.io);
+        if (reply.kind != .Ropen) return reply;
+        const f = s.fids.fetchRemove(t.fid).?.value;
+        h.descriptors.concurrent(h.io, descriptor, .{ h, f, ends[0] }) catch {
+            s.drop(f);
+            return failure("cannot start openfd");
+        };
+        transferred = true;
+        end.* = ends[1];
+        reply.kind = .Ropenfd;
+        // The receiving process fills unixfd from SCM_RIGHTS.
+        return reply;
+    }
+    fn descriptor(h: *Host, fid: Fid, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(h.io);
+        var s = Session{ .h = h };
+        h.mutex.lockUncancelable(h.io);
+        s.fids.put(h.a, 1, fid) catch {
+            s.drop(fid);
+            h.mutex.unlock(h.io);
+            return;
+        };
+        h.mutex.unlock(h.io);
+        defer {
+            h.mutex.lockUncancelable(h.io);
+            defer h.mutex.unlock(h.io);
+            s.reset();
+            s.reply.deinit(h.a);
+        }
+        const mode = fid.mode.?;
+        if (mode == 0 and fid.node.kind != .event and fid.node.kind != .log)
+            return s.copyFromFid(stream) catch {};
+        // For a blocking event/log read, monitor the other direction so
+        // that closing the peer cancels the pending read and drops the fid.
+        var reader = if (mode != 1) h.io.concurrent(copyFromFid, .{ &s, stream }) catch return else null;
+        defer if (reader) |*task| task.cancel(h.io) catch {};
+        var offset: u64 = 0;
+        var buf: [1024]u8 = undefined;
+        while (true) {
+            var buffers = [_][]u8{&buf};
+            const n = stream.read(h.io, &buffers) catch return;
+            if (n == 0 or mode == 0) return;
+            try h.mutex.lock(h.io);
+            defer h.mutex.unlock(h.io);
+            const r = s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = buf[0..n], .offset = offset }, h.io) catch return;
+            if (r.kind != .Rwrite) return;
+            offset += n;
+        }
+    }
+    fn copyFromFid(s: *Session, stream: Io.net.Stream) !void {
+        const h = s.h;
+        defer stream.shutdown(h.io, .send) catch {};
+        var offset: u64 = 0;
+        var buffer: [lib.max_frame]u8 = undefined;
+        var out = stream.writer(h.io, &.{});
+        while (true) {
+            const n = blk: {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                const r = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .offset = offset, .count = lib.max_frame - 24 }, h.io);
+                if (r.kind != .Rread or r.data.len == 0) return;
+                @memcpy(buffer[0..r.data.len], r.data);
+                break :blk r.data.len;
+            };
+            try out.interface.writeAll(buffer[0..n]);
+            offset += n;
+        }
+    }
+    fn serve(s: *Session, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
+        const out = &stream.interface;
         const h = s.h;
         var input: [lib.max_frame]u8 = undefined;
         var output: [lib.max_frame]u8 = undefined;
@@ -1570,6 +1671,8 @@ const Session = struct {
         defer s.pending.deinit(h.a);
         defer if (worker) |*task| task.cancel(h.io) catch {};
         while (try lib.receive(in, input[0..s.limit])) |t| {
+            var descriptor_end: ?Io.net.Stream = null;
+            defer if (descriptor_end) |end| end.close(h.io);
             const frame = blk: {
                 try h.mutex.lock(h.io);
                 defer h.mutex.unlock(h.io);
@@ -1590,21 +1693,57 @@ const Session = struct {
                     },
                     else => {},
                 }
+                if (fdpass.supported and t.kind == .Topenfd) {
+                    var reply = try s.openDescriptor(&t, &descriptor_end);
+                    reply.tag = t.tag;
+                    break :blk try reply.encode(output[0..s.limit]);
+                }
                 break :blk try s.encodeReply(&t, &output);
             };
             try s.send_lock.lock(h.io);
             defer s.send_lock.unlock(h.io);
             try lib.send(out, frame);
+            if (fdpass.supported) if (descriptor_end) |end| try fdpass.send(stream, end);
         }
     }
     fn release(s: *Session, w: *Window) void {
         w.ctl_owner = null;
         s.h.ready.broadcast(s.h.io);
     }
+    // Fixed ctl verbs can be concatenated. Only arguments require an
+    // explicit newline, and embedded spaces belong to the argument.
+    fn nextControl(rest: *Str) !Str {
+        const data = rest.*;
+        const line = blk: {
+            for ([_]Str{ "lock", "unlock", "clean", "dirty", "show", "delete", "del", "get", "put", "dot=addr", "addr=dot", "limit=addr", "nomark", "mark", "nomenu", "menu", "cleartag" }) |verb| {
+                if (std.mem.startsWith(u8, data, verb)) break :blk verb;
+            }
+            for ([_]Str{ "name ", "font ", "dump ", "dumpdir " }) |prefix| {
+                if (!std.mem.startsWith(u8, data, prefix)) continue;
+                const end = std.mem.findScalar(u8, data, '\n') orelse return error.BadControl;
+                const arg = data[prefix.len..end];
+                if (arg.len == 0) return error.BadControl;
+                if (std.mem.findScalar(u8, arg, 0) != null) {
+                    if (eq(prefix, "name ")) return error.NullName;
+                    if (eq(prefix, "font ")) return error.NullFont;
+                    if (eq(prefix, "dump ")) return error.NullDump;
+                    return error.NullDumpDir;
+                }
+                if (eq(prefix, "name ")) for (arg) |c| {
+                    if (c < ' ') return error.BadFileChar;
+                };
+                break :blk data[0..end];
+            }
+            return error.BadControl;
+        };
+        rest.* = std.mem.trimStart(u8, data[line.len..], "\n");
+        return line;
+    }
     fn control(s: *Session, f: *Fid, w: *Window, bytes: Str) !void {
         const h = s.h;
-        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
-        while (lines.next()) |line| {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const line = try nextControl(&rest);
             if (eq(line, "lock")) {
                 // The shared server processes one request per connection at
                 // a time. Only another connection can release a busy lock.
@@ -1619,7 +1758,18 @@ const Session = struct {
                 f.locked = false;
             } else {
                 h.changed = true;
-                try w.control(h, line);
+                if (eq(line, "put") or eq(line, "get")) {
+                    const saving = eq(line, "put");
+                    if (saving and w.isdir) continue;
+                    w.control(h, line) catch |err| try h.fileWarning(saving, w.tag.items[0..w.name_len], err);
+                } else if (std.mem.startsWith(u8, line, "font ")) {
+                    try w.fontCommand(h, line[5..]);
+                } else {
+                    // Unlike the local Del command, ctl del checks even
+                    // when the document has another live view.
+                    if (eq(line, "del") and w.otherView() and !try w.canDiscard(h)) return error.Dirty;
+                    try w.control(h, line);
+                }
                 if (w.deleted) return;
             }
         }
@@ -1762,6 +1912,7 @@ const Session = struct {
             .rdsel => return slice(f.snapshot.?, t.offset, buf.len),
             .event => {
                 while (w.events.items.len == 0 and !w.deleted) try h.ready.wait(h.io, &h.mutex);
+                if (w.deleted) return error.Deleted;
                 const len = @min(w.events.items.len, buf.len);
                 @memcpy(buf[0..len], w.events.items[0..len]);
                 w.events.replaceRangeAssumeCapacity(0, len, &.{});
@@ -1841,7 +1992,7 @@ const Session = struct {
             _ = s.fids.remove(t.fid);
             return if (t.kind == .Tclunk) .{ .kind = .Rclunk } else failure("permission denied");
         }
-        if (n.id != 0 and h.get(n.id) == null) return failure("window deleted");
+        if (n.id != 0 and h.get(n.id) == null) return failure("deleted window");
         switch (t.kind) {
             .Twalk => return s.walk(t, f.*),
             .Tstat => return .{ .kind = .Rstat, .stat = try n.stat(h).encode(&s.buf) },
@@ -1897,7 +2048,7 @@ const Session = struct {
             },
             .Tread => {
                 if (f.mode == null or f.mode == 1) return failure("permission denied");
-                return .{ .kind = .Rread, .data = s.read(f, t) catch return failure("read failed") };
+                return .{ .kind = .Rread, .data = s.read(f, t) catch |err| return failure(if (err == error.Deleted) "deleted window" else "read failed") };
             },
             .Twrite => {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
@@ -1914,9 +2065,18 @@ const Session = struct {
                     },
                     .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
                     else => {
-                        const w = h.get(n.id) orelse return failure("window deleted");
+                        const w = h.get(n.id) orelse return failure("deleted window");
                         (if (n.kind == .ctl) s.control(f, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(switch (err) {
                             error.BadControl => "ill-formed control message",
+                            error.NullName => "nulls in file name",
+                            error.NullDump => "nulls in dump string",
+                            error.NullDumpDir => "nulls in dump directory string",
+                            error.NullFont => "nulls in font string",
+                            error.BadFileChar => "bad character in file name",
+                            error.Dirty => "file dirty",
+                            error.Deleted => "deleted window",
+                            error.AlreadyLocked => "window already locked",
+                            error.NotLocked => "window not locked",
                             error.Address, error.Search => "address out of range",
                             error.BadAddress => "bad address syntax",
                             else => @errorName(err),
@@ -2265,7 +2425,10 @@ fn previous(text: Str, pos: usize) usize {
     return i;
 }
 
+const Plumbing = @import("acmeplumb.zig");
 const View = struct {
+    plumbing: ?*Plumbing = null,
+    untitled: u32 = 0,
     host: *Host,
     font: *Font,
     alternate: *Font,
@@ -2943,7 +3106,8 @@ const View = struct {
                 sweep.point = at;
                 return;
             }
-            if (offset >= f.count()) return;
+            // Past the last glyph frcharofpt returns the tag's end.
+            // B2 and B3 can expand backwards to the final word there.
             v.sweep = Sweep.start(w, true, at, v.buttons, v.shift);
             return;
         }
@@ -3494,8 +3658,11 @@ const View = struct {
             defer h.a.free(path);
             try v.openPath(path);
         }
+        return v.applyAddress(raw[sep + 1 ..]);
+    }
+    fn applyAddress(v: *View, expression: Str) !void {
+        const h = v.host;
         const target = try v.current();
-        const expression = raw[sep + 1 ..];
         // Acme accepts ?pattern/ for backward addresses. sam uses matching
         // delimiters, so normalize only the terminal slash in that case.
         const backward = if (expression.len > 1 and expression[0] == '?' and expression[expression.len - 1] == '/') try h.a.dupe(u8, expression) else null;
@@ -3591,6 +3758,49 @@ const View = struct {
             v.warning = @errorName(err);
         };
     }
+    fn sendLook(v: *View, w: ?*Window, text: Str, r: Range) bool {
+        const plumbing = v.plumbing orelse return false;
+        if (!plumbing.ready.load(.acquire)) return false;
+        const h = v.host;
+        const dir = if (w) |owner| v.editPath(owner, h.a, ".") catch return false else std.process.currentPathAlloc(h.io, h.a) catch return false;
+        defer h.a.free(dir);
+        return plumbing.send(dir, text, r.start, r.end) catch false;
+    }
+    fn receiveLook(v: *View, msg: Plumbing.Message) !bool {
+        if (!eq(msg.kind, "text")) return false;
+        const requested = msg.lookup("action") orelse "showfile";
+        const show = eq(requested, "showdata");
+        if (!show and !eq(requested, "showfile")) return false;
+        if (std.mem.findScalar(u8, msg.data, 0) != null or !std.unicode.utf8ValidateSlice(msg.data)) return false;
+        var buf: [32]u8 = undefined;
+        const name = if (show) msg.lookup("filename") orelse blk: {
+            v.untitled +%= 1;
+            break :blk try std.fmt.bufPrint(&buf, "Untitled-{d}", .{v.untitled});
+        } else msg.data;
+        if (name.len == 0 or name.len >= 32 * 1024 + 24 or std.mem.findAny(u8, name, "\x00\r\n") != null or
+            std.mem.findAny(u8, msg.wdir, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(name) or !std.unicode.utf8ValidateSlice(msg.wdir)) return false;
+        const h = v.host;
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        const path = try std.fs.path.resolve(h.a, &.{ cwd, msg.wdir, name });
+        defer h.a.free(path);
+        if (show) {
+            const w = try h.create(path);
+            try w.doc.body.appendSlice(h.a, msg.data);
+            v.placeFile(w, v.selected, null);
+        } else {
+            try v.openPathFrom(path, null, v.selected, true);
+            if (msg.lookup("addr")) |addr| if (addr.len != 0) try v.applyAddress(addr);
+            try v.placeLook(true);
+        }
+        return true;
+    }
+    fn receivePlumb(v: *View, plumbing: *Plumbing) !bool {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const msg = try plumbing.next(arena.allocator()) orelse return false;
+        return v.receiveLook(msg);
+    }
     fn actionWithArg(v: *View, w: *Window, op: u8, where: Range, external: bool, argument: ?Argument) !void {
         const in_tag = std.ascii.isLower(op);
         const reverse = op == 'r' or op == 'R';
@@ -3601,6 +3811,10 @@ const View = struct {
         var hi = where.end;
         var literal_word = false;
         const selected_click = lo == hi and selection.start < selection.end and selection.start <= lo and lo <= selection.end;
+        // Event readers receive first refusal. Never forward synthetic
+        // look requests over the 9P event interface to a command-capable
+        // plumber. Genuine mouse gestures may fall back to local search.
+        if (lookup and !external and w.readers == 0 and v.sendLook(w, text, if (selected_click) selection else where)) return;
         if (!lookup) {
             const r = executionRange(text, selection, where);
             lo = r.start;
@@ -4276,7 +4490,9 @@ const View = struct {
             w.tag_expanded = down;
             return;
         }
-        if (m.x < rect.min.x) return;
+        // Only the scrollbar itself consumes the wheel. The four
+        // pixels between it and the text belong to the body.
+        if (m.x < v.pane(col).min.x + v.scroll_width) return;
         const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
         if (lines == 0) return;
         const amount = draw.mousescrollsize(v.host.wheel_setting, lines);
@@ -5040,6 +5256,8 @@ const View = struct {
             if (s.lookup) {
                 var lo = @min(s.anchor, s.point);
                 var hi = @max(s.anchor, s.point);
+                const selected = lo == hi and state.dot.start < state.dot.end and state.dot.start <= lo and lo <= state.dot.end;
+                if (v.sendLook(null, text, if (selected) state.dot else .{ .start = lo, .end = hi })) return;
                 if (lo == hi) {
                     if (lo >= state.dot.start and lo < state.dot.end) {
                         lo = state.dot.start;
@@ -5341,6 +5559,14 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     defer listener.deinit(io);
     var worker = try io.concurrent(service, .{ &listener, h });
     defer worker.cancel(io) catch {};
+    const ns = std.fs.path.dirname(listener.path) orelse ".";
+    const addr = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns});
+    defer a.free(addr);
+    var slot: [1]Str = undefined;
+    var plumbing = Plumbing{ .io = io, .address = addr, .user = h.user, .queue = .init(&slot) };
+    var subscription = io.concurrent(Plumbing.run, .{&plumbing}) catch return editLoop(h, &view, &x);
+    defer plumbing.stop(&subscription);
+    view.plumbing = &plumbing;
     return editLoop(h, &view, &x);
 }
 fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
@@ -5357,6 +5583,15 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                 view.warning = @errorName(err);
             };
             if (try view.showRequested()) repaint = true;
+            if (view.plumbing) |plumbing| {
+                if (view.receivePlumb(plumbing) catch |err| blk: {
+                    view.warning = @errorName(err);
+                    break :blk true;
+                }) {
+                    try x.foreground();
+                    repaint = true;
+                }
+            }
             switch (event) {
                 .key => |k| {
                     try view.keyboardInput(k);
@@ -6267,6 +6502,40 @@ test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
     try t.expect(!w.doc.dirty);
 }
 
+test "Acme ctl writes require complete string arguments and dirty does not add Put" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    for ([_]Str{ "\nshow", "name x", "font x", "dumpdir x", "dump x", "name \n" }) |invalid|
+        try t.expectError(error.BadControl, s.control(&ctl, w, invalid));
+    try t.expectError(error.BadFileChar, s.control(&ctl, w, "name a\tb\n"));
+    try t.expectError(error.NullName, s.control(&ctl, w, "name a\x00b\n"));
+    try t.expectError(error.NullFont, s.control(&ctl, w, "font a\x00b\n"));
+    try t.expectError(error.NullDump, s.control(&ctl, w, "dump a\x00b\n"));
+    try t.expectError(error.NullDumpDir, s.control(&ctl, w, "dumpdir a\x00b\n"));
+    try s.control(&ctl, w, "cleanshow\n\ndirty");
+    try t.expect(w.show_pending and w.doc.dirty);
+    h.fonts[0] = "/Ben's fonts/path";
+    w.frame_width = 690;
+    var buf: [512]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try w.ctl(&h, &out, true);
+    try t.expect(std.mem.find(u8, out.buffered(), "        690 '/Ben''s fonts/path' ") != null);
+    try t.expect(std.mem.find(u8, w.tag.items, " Put") == null);
+    const peer = try h.zerox(w);
+    try t.expectError(error.Dirty, s.control(&ctl, w, "del"));
+    try t.expect(!w.deleted and !peer.deleted);
+    try s.fids.put(h.a, 1, .{ .node = .{ .id = w.id, .kind = .body }, .mode = 0 });
+    try s.control(&ctl, w, "delete");
+    const reply = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 8 }, h.io);
+    try t.expectEqualStrings("deleted window", reply.ename);
+    try t.expect(!peer.deleted);
+}
+
 test "Acme ctl locks belong to an open fid and release on clunk or disconnect" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
@@ -6946,6 +7215,15 @@ test "middle button sweeps command text and cancels on a right chord or a concur
     try v.paint();
     try v.mouse(.{ .buttons = 0, .x = 700, .y = y - v.top, .time = 7 });
     try t.expectEqual(7, w.tabstop);
+    try w.write(&h, .tag, " word");
+    w.readers = 1;
+    for ([_]u32{ 2, 4 }, [_]Str{ "Mx", "Ml" }) |button, event| {
+        w.events.clearRetainingCapacity();
+        try v.mouse(.{ .buttons = button, .x = 725, .y = y - v.top, .time = 8 });
+        try v.mouse(.{ .buttons = 0, .x = 725, .y = y - v.top, .time = 9 });
+        try t.expect(std.mem.startsWith(u8, w.events.items, event));
+        try t.expect(std.mem.endsWith(u8, w.events.items, " 0 4 word\n"));
+    }
 }
 
 test "middle-left Acme chord supplies a selection from another file and its rune address" {
@@ -7553,6 +7831,12 @@ test "scrollbar repeats after debounce without mouse motion and stops on button 
     try t.expectEqual(206, w.origin);
     try v.mouse(.{ .buttons = 0, .x = 30, .y = y, .time = 10 });
     try t.expectEqual(zero, w.dot);
+    w.origin = 0;
+    for ([_]i32{ 11, 12, 15, 16 }, [_]usize{ 0, 3, 6, 9 }) |x, expected| {
+        try v.mouse(.{ .buttons = 16, .x = x, .y = point, .time = 11 });
+        try v.mouse(.{ .buttons = 0, .x = x, .y = point, .time = 12 });
+        try t.expectEqual(expected, w.origin);
+    }
 }
 
 test "Acme cancels tag drags on extra buttons without changing focus or opening empty panes" {

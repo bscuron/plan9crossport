@@ -217,6 +217,7 @@ pub const Command = enum {
     @"upas/fs",
     msgcat,
     nedmail,
+    Mail,
     mail,
     spam,
     unspam,
