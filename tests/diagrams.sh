@@ -70,6 +70,7 @@ if !(1>2) && (2+2==4) then {box} else {circle}
 if sprintf("%g",1) == "1" then {box} else {ellipse}
 foo = bar = 1; box wid foo ht bar
 box sprintf("%g %g %g",2^3^2,-2^2,7.7%2.1)
+for i=1 to 3 do {box; i=i+1}
 for i=1 to 3 do {if i%2 == 0 then {box} else {circle}}
 PICTURES
 
@@ -162,6 +163,17 @@ while IFS= read -r statement; do
     printf '.G1\ncoord x 0,100 y 0,100\n%s\n.G2\n' "$statement" >"$tmp/input"
     compare_diagram grap -l
 done <<'GRAPH'
+coords x 0,20 y 0,30; 1 2
+tick top from 1 to 5 step 2
+gridlines y tick off from 1 to 3
+gridline x dotted at 2,4
+grids left at 10,20
+labels top "aliased"
+for i=1 to 5 step 2 do {next at i,i}
+for i=1 to 3 do {next at i,i; i=i+1}
+ticks top in sqrt(0.01) at 1,2
++ 1 - 2, + 3
+1 2 # trailing comment
 frame ht frameht+1 wid framewid*2
 line from (1+2),3 to 4,5
 plot 3 "%.1f" size + 2 at 1,2
