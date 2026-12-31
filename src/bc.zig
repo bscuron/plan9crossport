@@ -102,7 +102,8 @@ const Compiler = struct {
     a: Allocator,
     lexer: Lexer,
     token: Str = "",
-    emitted: std.ArrayList(u8) = .empty,
+    session: *Session,
+    source_len: usize,
     next_reg: usize,
     level: usize = 0,
     loop_level: usize = 0,
@@ -139,9 +140,12 @@ const Compiler = struct {
         return p.take();
     }
     fn emit(p: *Compiler, parts: []const Str) !void {
-        for (parts) |part| try p.emitted.appendSlice(p.a, part);
+        try p.session.output(try p.join(parts));
     }
     fn tail(p: *Compiler) !bool {
+        // bc.y increments ln only on reducing tail, never on a discarded
+        // newline. getch resets ln at each file boundary.
+        if (eq(p.token, "\n") and p.lexer.text.len < p.source_len) p.session.lineno += 1;
         return try p.accept(";") or try p.accept("\n");
     }
     fn setting(name: Str) ?Expr {
@@ -337,10 +341,10 @@ const Compiler = struct {
         if (!eq(p.token, ")")) try p.bind(&pre, false);
         try p.expect(")");
         try p.expect("{");
-        while (try p.tail()) {}
+        if (!try p.tail()) return error.Syntax;
         while (try p.accept("auto")) {
             try p.bind(&pre, true);
-            while (try p.tail()) {}
+            if (!try p.tail()) return error.Syntax;
         }
         p.level = 1;
         p.in_function = true;
@@ -356,6 +360,7 @@ const Session = struct {
     compile_only: bool = false,
     reserved: usize = 128,
     quit: bool = false,
+    lineno: usize = 1,
 
     // getch in bc.y consumes files and then stdin as one byte stream.
     // Keep the unfinished statement, including partial delimiters, between
@@ -369,8 +374,8 @@ const Session = struct {
         if (s.compile_only) try s.machine.out.writeAll(code) else try s.machine.program(code);
         try s.machine.out.flush();
     }
-    fn compile(s: *Session, a: Allocator, text: *Str) !void {
-        var p = Compiler{ .a = a, .lexer = .{ .text = text.*, .a = a }, .silent = s.silent, .next_reg = s.reserved };
+    fn compile(s: *Session, a: Allocator, text: *Str, source_len: usize) !void {
+        var p = Compiler{ .session = s, .source_len = source_len, .a = a, .lexer = .{ .text = text.*, .a = a }, .silent = s.silent, .next_reg = s.reserved };
         errdefer text.* = p.lexer.digit_tail orelse p.lexer.text;
         p.token = try p.lexer.next();
         while (p.token.len > 0) {
@@ -385,8 +390,6 @@ const Session = struct {
                 if (!try p.tail()) return error.Syntax;
                 try p.emit(&.{ code, if (s.silent and !p.expression_result) "0" else "", "\n" });
             }
-            try s.output(p.emitted.items);
-            p.emitted.clearRetainingCapacity();
             p.next_reg = s.reserved;
         }
     }
@@ -396,7 +399,8 @@ const Session = struct {
     }
 
     fn source(s: *Session, input: *Io.Reader, filename: Str) !void {
-        var lineno: usize = 1;
+        s.lineno = 1;
+        var previous_len = s.pending.items.len;
         var scratch = std.heap.ArenaAllocator.init(s.machine.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -454,7 +458,6 @@ const Session = struct {
                     if (!std.mem.startsWith(u8, lexer.text, "de")) continue;
                 },
                 '\n', ';' => if (s.braces != 0 or (c == ';' and s.parens != 0)) {
-                    if (c == '\n') lineno += 1;
                     continue;
                 },
                 else => continue,
@@ -465,22 +468,23 @@ const Session = struct {
             // bc.y restarts yyparse after an error, retaining any suffix
             // after the unexpected token, even on the same line.
             var rest: Str = s.pending.items;
+            const source_len = rest.len - previous_len;
+            previous_len = 0;
             while (rest.len != 0) {
                 defer _ = scratch.reset(.retain_capacity);
                 const before = rest.len;
-                s.compile(a, &rest) catch |err| switch (err) {
+                s.compile(a, &rest, source_len) catch |err| switch (err) {
                     error.Quit => {
                         s.quit = true;
                         return;
                     },
                     error.Syntax => {
-                        try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ lineno, if (filename.len == 0) "<nil>" else filename }));
+                        try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ s.lineno, if (filename.len == 0) "<nil>" else filename }));
                         if (rest.len >= before) break;
                         continue;
                     },
                     else => return err,
                 };
-                if (c == '\n') lineno += 1;
                 break;
             }
         }
@@ -668,4 +672,19 @@ test "bc syntax recovery retains same-line expressions and counts accepted newli
         \\ 3 ps.
         \\
     , out.written());
+}
+
+test "bc reduces tails and emits control registers before nested syntax errors" {
+    const t = std.testing;
+    var input = Io.Reader.fixed("if(1)2\n3+\n4\n}\n9\n");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine, .compile_only = true };
+    defer s.deinit();
+    var first = Io.Reader.fixed("{\n1\n");
+    try s.source(&first, "first");
+    try s.source(&input, "second");
+    try t.expectEqualStrings("[ 2 ]s<128>\nc[syntax error:2, second]pc\n 4 ps.\nc[syntax error:3, second]pc\n\n 9 ps.\n", out.written());
 }

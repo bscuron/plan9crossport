@@ -136,7 +136,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/auxstats` | 11 | Partial (OpenBSD, Linux and Windows collectors, load only on other BSDs and macOS) |
 | `src/cmd/awk` | 12 | Partial (printf widths, integer precision, flags and CONVFMT. Exact binary64 decimal rounding. Preflight validation of -safe scripts. Extreme precisions, regexp edge cases and diagnostics differ. Explicit shell commands use the host command interpreter) |
 | `src/cmd/basename.c` | 1 | Partial |
-| `src/cmd/bc.y` | 1 | Partial (array arguments, local arrays, stacked assignments, lexical quit, abbreviated keywords, constants spanning comments and escapes, continuous input across files and stdin, same-line error recovery. Nested diagnostics and quoting may differ) |
+| `src/cmd/bc.y` | 1 | Partial (array arguments, local arrays, stacked assignments, lexical quit, abbreviated keywords, constants spanning comments and escapes, continuous input across files and stdin, same-line and nested error recovery. Incomplete blocks and quoting may differ) |
 | `src/cmd/bzip2` | 36 | Implemented bzip2 and bunzip2, adaptive Huffman tables, legacy randomized blocks and checksum verification. Upstream accepts -D silently |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (matches Brdline limits, embedded NUL handling, numeric prefixes and missing-file diagnostics. Timezone limitations as for date) |

@@ -51,6 +51,8 @@ const Text = struct {
     conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
+    back_lines: ?usize = null,
+    origin: ?usize = null,
     dropped: usize = 0,
     show: ?usize = null,
     escape: enum { none, esc, csi, osc, osc_end } = .none,
@@ -71,6 +73,27 @@ const Text = struct {
     }
     fn len(t: *const Text) usize {
         return t.input.items.len + t.output.items.len;
+    }
+    // Upward motion counts newline-delimited lines, bounded to 128
+    // runes each. Downward motion uses visible frame rows instead.
+    fn back(t: *Text, at: usize, count: usize) usize {
+        var pos = at;
+        const n = if (count == 0 and pos > 0 and t.rune(pos - 1) != '\n') 1 else count;
+        for (0..n) |_| {
+            if (pos == 0) break;
+            const limit = pos -| 128;
+            pos -= 1;
+            while (pos > limit and t.rune(pos - 1) != '\n') pos -= 1;
+        }
+        return pos;
+    }
+    fn nextLine(t: *Text, at: usize) usize {
+        var pos = at;
+        while (pos < @min(t.len(), at + 256)) {
+            pos += 1;
+            if (t.rune(pos - 1) == '\n') break;
+        }
+        return pos;
     }
     fn rune(t: *Text, i: usize) u21 {
         return if (i < t.output.items.len) t.output.items[i] else t.input.items[i - t.output.items.len];
@@ -402,7 +425,7 @@ const Text = struct {
         }
         switch (k) {
             0xf00e, 0xf00f => {
-                t.top -|= @max(1, rows * (if (k == 0xf00e) @as(usize, 1) else 2) / 3);
+                t.back_lines = @max(1, rows * (if (k == 0xf00e) @as(usize, 1) else 2) / 3);
                 return;
             },
             0x80, 0xf013 => {
@@ -596,15 +619,11 @@ const Grid = struct {
     lh: i32,
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
-    fn jump(g: *Grid, t: *Text, home: bool) !void {
+    fn jump(g: *Grid, t: *Text, home: bool) void {
         const lines = g.lines.items;
         const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else t.len();
         if (if (home) lines[g.first] > t.last_input else end < t.last_input) {
-            // wbacknl counts at most 128 runes, stepping over a final newline.
-            var start = t.last_input -| 1;
-            while (start > t.last_input -| 128 and t.rune(start - 1) != '\n') start -= 1;
-            t.top = 0;
-            try g.reflow(t, start);
+            t.origin = t.back(t.last_input, 1);
         } else {
             t.show = if (home) 0 else t.len();
         }
@@ -612,10 +631,40 @@ const Grid = struct {
     fn layout(g: *Grid, t: *Text) !void {
         // wresize keeps the first visible rune, even partway through
         // a wrapped line. Account for scrollback removed since the last frame.
-        const origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
+        var origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
+        if (t.origin) |at| {
+            origin = at;
+            t.origin = null;
+            t.top = 0;
+        }
+        if (t.back_lines) |count| {
+            origin = t.back(@min(origin, t.len()), count);
+            t.back_lines = null;
+            t.top = 0;
+        }
         if (t.dropped != 0 and origin == 0) t.top = 0;
         t.dropped = 0;
         try g.reflow(t, origin);
+        if (t.show) |q| {
+            t.show = null;
+            const at = @min(q, t.len());
+            if (!g.visible(at)) {
+                // wshow leaves a fifth of the frame for more output,
+                // then advances past wrapped lines until the target fits.
+                const start = t.back(at, 4 * g.rows / 5);
+                if (!(at > origin and start < origin)) try g.setOrigin(t, start);
+                while (g.first + g.rows < g.lines.items.len and at > g.lines.items[g.first + g.rows]) {
+                    try g.setOrigin(t, t.nextLine(g.lines.items[g.first] + 1));
+                }
+            }
+        }
+        t.top = g.first;
+    }
+    fn setOrigin(g: *Grid, t: *Text, start: usize) !void {
+        // Most origins already fall on existing line boundaries.
+        while (g.first > 0 and g.lines.items[g.first] > start) g.first -= 1;
+        while (g.first + 1 < g.lines.items.len and g.lines.items[g.first] < start) g.first += 1;
+        if (g.lines.items[g.first] != start) try g.reflow(t, start);
     }
     fn reflow(g: *Grid, t: *Text, origin: usize) !void {
         g.lines.clearRetainingCapacity();
@@ -624,23 +673,14 @@ const Grid = struct {
         for (0..t.len()) |i| {
             const c = t.rune(i);
             x += if (c == '\t') g.tab - x % g.tab else 1;
-            if (c == '\n' or x >= g.cols or i + 1 == origin) {
+            const wrap = x >= g.cols and i + 1 < t.len() and t.rune(i + 1) != '\n';
+            if (c == '\n' or wrap or i + 1 == origin) {
                 if (i + 1 == origin) t.top = g.lines.items.len;
                 try g.lines.append(g.a, i + 1);
                 x = 0;
             }
         }
         g.first = @min(t.top, g.lines.items.len - 1);
-        if (t.show) |at| {
-            t.show = null;
-            if (!g.visible(at)) {
-                var row = g.lines.items.len - 1;
-                while (row != 0 and g.lines.items[row] > at) row -= 1;
-                // wshow leaves one fifth of the frame for new text.
-                g.first = row -| (4 * g.rows / 5);
-            }
-        }
-        t.top = g.first;
     }
     fn visible(g: *const Grid, at: usize) bool {
         const lines = g.lines.items;
@@ -699,20 +739,13 @@ const Grid = struct {
         const dy: usize = @intCast(std.math.clamp(y - 2, 0, @max(0, height - 4)));
         const n = dy / @as(usize, @intCast(g.lh));
         if (buttons & 1 != 0) {
-            t.top -|= n;
+            t.back_lines = n;
         } else if (buttons & 4 != 0) {
             t.top +|= n;
         } else if (buttons & 2 != 0) {
             const offset = @min(dy, span -| 2);
             const target = if (t.len() > 1024 * 1024) (((t.len() >> 10) * offset / span) << 10) else t.len() * offset / span;
-            const lines = g.lines.items;
-            var lo: usize = 0;
-            var hi = lines.len;
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                if (lines[mid] <= target) lo = mid + 1 else hi = mid;
-            }
-            t.top = if (target == 0) 0 else lo;
+            t.origin = if (target == 0) 0 else t.nextLine(target);
         }
     }
     fn caret(g: *const Grid, im: mem.Image, x: i32, y: i32) void {
@@ -1189,7 +1222,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 }
                 if (editing and (k == 0xf00d or k == 0xf018)) {
                     if (dirty) try grid.layout(&text);
-                    try grid.jump(&text, k == 0xf00d);
+                    grid.jump(&text, k == 0xf00d);
                 } else if (editing and (k == 6 or k == 0xf014)) {
                     editor.complete(&text, .cwd()) catch {};
                 } else {
@@ -1254,7 +1287,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 if (chord) continue;
                 if (pressed & 24 != 0) {
                     const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
-                    if (pressed & 8 != 0) text.top -|= step else text.top +|= step;
+                    if (pressed & 8 != 0) text.back_lines = step else text.top +|= step;
                 } else if (buttons & 1 != 0) {
                     if (dirty) try grid.layout(&text);
                     selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
@@ -1366,7 +1399,8 @@ test "queued 9term snapshots accept independently of the window pump" {
     var grid = Grid{ .a = a, .rows = 2, .cols = 80, .tab = 8, .cw = 8, .lh = 12 };
     defer grid.lines.deinit(a);
     try grid.layout(&text);
-    try t.expectEqual(1, grid.first);
+    // A partial final line already counts toward wshow's one line of context.
+    try t.expectEqual(2, grid.first);
     try text.insert('!');
     try snapshot(&group, try requests.getOne(io), io, &text);
     var bytes: [32]u8 = undefined;
@@ -1794,4 +1828,37 @@ test "9term remembers the input line across incoming output and history edits" {
     text.last_input = text.cursor;
     try text.receive("more\n");
     try t.expectEqual(text.len(), text.last_input);
+}
+
+test "9term counts logical lines upwards and frame rows downwards" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 29, .cols = 80, .tab = 8, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try text.receive(&@as([80]u8, @splat('x')));
+    try text.receive("\ny\n");
+    try text.receive(&@as([81]u8, @splat('z')));
+    try text.receive("\nt\n");
+    try grid.layout(&text);
+    try t.expectEqualSlices(usize, &.{ 0, 81, 83, 163, 165, 167 }, grid.lines.items);
+    for (0..80) |_| {
+        try text.receive(&@as([100]u8, @splat('a')));
+        try text.receive("\n");
+    }
+    text.show = text.len();
+    for ([_]usize{ 363, 315, 213, 239, 288 }, 0..) |thumb, step| {
+        switch (step) {
+            1 => text.back_lines = 9,
+            2 => text.back_lines = 19,
+            3 => text.top += 9,
+            4 => text.top += 19,
+            else => {},
+        }
+        try grid.layout(&text);
+        try t.expectEqual(thumb, 1 + grid.lines.items[grid.first] * 438 / text.len());
+    }
+    try text.receive(&@as([512]u8, @splat('b')));
+    try t.expectEqual(text.len() - 128, text.back(text.len(), 1));
+    try t.expectEqual(text.len() - 256, text.nextLine(text.len() - 512));
 }

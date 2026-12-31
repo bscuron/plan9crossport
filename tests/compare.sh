@@ -539,6 +539,13 @@ quux
 99
 BC
 compare bc -c
+printf '{\n2\n4\nif(1)2\nfoo\n7\n}\n' > "$tmp/input"
+compare bc -c
+printf '{\n1\n' > "$tmp/lines"
+printf 'if(1)2\n3+\n4\n}\n9\n' > "$tmp/input"
+compare bc -c "$tmp/lines"
+printf 'define f(x){return(x)}\ndefine g(a){\nauto b return(a+b)}\n' > "$tmp/input"
+compare bc -c
 printf '1/' > "$tmp/lines"
 printf '*;\n{***/' > "$tmp/created"
 printf '2\\\n3;4+;5\n6+7' > "$tmp/input"
