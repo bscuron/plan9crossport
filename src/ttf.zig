@@ -1,6 +1,7 @@
 // SFNT TrueType outlines. This reader uses unhinted horizontal metrics and
 // maps Unicode scalar values through format 4 and 12 cmap subtables.
 const Ttf = @This();
+const Cff = @import("cff.zig");
 const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
@@ -10,6 +11,7 @@ const draw = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Map = std.AutoHashMapUnmanaged(u21, u16);
 const Blocks = std.StaticBitSet(0x110000 / 32);
+cff: ?Cff = null,
 glyf: Str,
 loca: Str,
 hmtx: Str,
@@ -50,12 +52,14 @@ fn parse(a: Alloc, file: Str, index: usize) !Ttf {
         if (base > file.len) return error.BadTrueType;
     } else if (index != 0) return error.BadTrueType;
     const version = try read(u32, file, base);
-    if (version != 0x10000 and version != 0x74727565) return error.BadTrueType;
+    if (version != 0x10000 and version != 0x74727565 and version != 0x4f54544f) return error.BadTrueType;
     const head = try table(file, base, "head");
     const hhea = try table(file, base, "hhea");
+    const cff = version == 0x4f54544f;
     var t = Ttf{
-        .glyf = try table(file, base, "glyf"),
-        .loca = try table(file, base, "loca"),
+        .cff = if (cff) try Cff.parse(try table(file, base, "CFF ")) else null,
+        .glyf = if (cff) "" else try table(file, base, "glyf"),
+        .loca = if (cff) "" else try table(file, base, "loca"),
         .hmtx = try table(file, base, "hmtx"),
         .long_offsets = try read(i16, head, 50) == 1,
         .n = try read(u16, try table(file, base, "maxp"), 4),
@@ -363,6 +367,9 @@ fn render(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool, scale: f64, bas
     @memset(table_bytes, 0);
     var ids: [32]?u16 = @splat(null);
     var bearings: [32]i32 = @splat(0);
+    var cubics: [32]?Cff.Outline = @splat(null);
+    var paths = std.heap.ArenaAllocator.init(a);
+    defer paths.deinit();
     var width: i32 = 0;
     for (0..32) |i| {
         const ch = table_bytes[6 * i ..];
@@ -372,12 +379,20 @@ fn render(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool, scale: f64, bas
         const advance = try read(u16, t.hmtx, @as(usize, @min(id, t.metrics - 1)) * 4);
         if (advance == 0) continue;
         ch[5] = std.math.lossyCast(u8, @max(1, rounded(scale * number(advance))));
-        const g = try t.glyph(id);
-        if (g.len == 0) continue;
-        const x0: i32 = @intFromFloat(@floor(number(try read(i16, g, 2)) * scale));
-        const y0: i32 = @intFromFloat(@floor(number(try read(i16, g, 4)) * scale));
-        const x1: i32 = @intFromFloat(@ceil(number(try read(i16, g, 6)) * scale));
-        const y1: i32 = @intFromFloat(@ceil(number(try read(i16, g, 8)) * scale));
+        const bounds: [4]f64 = if (t.cff) |c| blk: {
+            const shape = try c.outline(paths.allocator(), id, scale);
+            if (shape.points.items.len == 0) continue;
+            cubics[i] = shape;
+            break :blk .{ shape.min.x, shape.min.y, shape.max.x, shape.max.y };
+        } else blk: {
+            const g = try t.glyph(id);
+            if (g.len == 0) continue;
+            break :blk .{ number(try read(i16, g, 2)), number(try read(i16, g, 4)), number(try read(i16, g, 6)), number(try read(i16, g, 8)) };
+        };
+        const x0: i32 = @intFromFloat(@floor(bounds[0] * scale));
+        const y0: i32 = @intFromFloat(@floor(bounds[1] * scale));
+        const x1: i32 = @intFromFloat(@ceil(bounds[2] * scale));
+        const y1: i32 = @intFromFloat(@ceil(bounds[3] * scale));
         if (x1 < x0 or y1 < y0 or x1 - x0 > size * 8) return error.BadTrueType;
         ch[2] = @intCast(std.math.clamp(base - y1, 0, size));
         ch[3] = @intCast(std.math.clamp(base - y0, 0, size));
@@ -400,7 +415,10 @@ fn render(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool, scale: f64, bas
         const right = std.mem.readInt(u16, ch[6..8], .little);
         if (left == right or ch[2] >= ch[3]) continue;
         var shape = Shape{ .a = scratch.allocator() };
-        try shape.outline(t, id, 0);
+        if (cubics[i]) |outline| {
+            for (outline.points.items) |pt| try shape.points.append(shape.a, .{ .x = pt.x, .y = pt.y });
+            try shape.ends.appendSlice(shape.a, outline.ends.items);
+        } else try shape.outline(t, id, 0);
         for (shape.points.items) |*pt| {
             pt.x = pt.x * scale - number(bearings[i]);
             pt.y = number(base) - pt.y * scale;
@@ -486,7 +504,7 @@ pub fn names(io: Io, a: Alloc, path: Str) ![]Name {
             try readAt(io, file, base, &header);
         }
         const version = try read(u32, &header, 0);
-        if (version != 0x10000 and version != 0x74727565) continue;
+        if (version != 0x10000 and version != 0x74727565 and version != 0x4f54544f) continue;
         var records: [4096]u8 = undefined;
         const num = try read(u16, &header, 4);
         if (num > records.len / 16) continue;
@@ -558,4 +576,16 @@ test "collection offsets and shared TrueType tables" {
     const face = try parse(a, collection, 1);
     try t.expect(face.mapping.contains('λ'));
     try t.expectError(error.BadTrueType, parse(a, collection, 2));
+}
+
+test "local OpenType CFF Ethiopic outlines" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const face = open(t.io, a, "/usr/X11R6/lib/X11/fonts/OTF/GohaTibebZemen.otf", 0) catch |err| if (err == error.FileNotFound) return error.SkipZigTest else return err;
+    try t.expect(face.cff != null);
+    try t.expect(face.mapping.contains(0x1200));
+    const sf = try face.pointBlock(a, 0x1200, 18, true);
+    try t.expectEqual(255, std.mem.max(u8, sf.bits.data));
 }
