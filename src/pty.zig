@@ -107,6 +107,9 @@ const PosixSession = struct {
         attr.lflag.ICANON = true;
         attr.lflag.ECHO = !std.mem.eql(u8, program, "win");
         attr.oflag.ONLCR = false;
+        if (os != .macos and @hasField(@TypeOf(attr.oflag), "ONOCR")) attr.oflag.ONOCR = true;
+        attr.cc[@backingInt(posix.V.ERASE)] = 8;
+        attr.cc[@backingInt(posix.V.INTR)] = 127;
         try posix.tcsetattr(pair.slave.handle, .NOW, attr);
         var vars = try env.clone(a);
         defer vars.deinit();
