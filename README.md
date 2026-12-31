@@ -336,13 +336,13 @@ For offline edits, open a local image with `fsys main open -V` and use
 `wstat path name uid gid mode length` in subsequent `-c` commands.
 Use `d755` for a directory, `644` for a regular file, and `-` for
 unchanged fields in `wstat`. The commands are staged together. The writer
-takes an exclusive lock on a regular file, stores a fresh tree in free
-blocks and syncs its labels before publishing the root source. It then
+takes an exclusive lock on a regular file, retains unchanged file data blocks,
+writes changed data and new directories in free space and syncs labels before publishing the root source. It then
 frees superseded blocks. Interrupted updates may leave unreachable blocks.
 Use a backup and check with `fossil/flchk` after an interruption.
 
 Writes require a single epoch, no archived or remote data, enough free
-space for a second copy of the active tree, and less than 512 MiB of
+space for the modified blocks and directory and pointer trees, and less than 512 MiB of
 in-memory file contents. The editor accepts standard files and directories,
 including append and exclusive flags. It reserves 2048 additional entries
 per session.
@@ -359,8 +359,8 @@ VAC score. Export leaves the source image unchanged, reuses existing
 Venti data scores and stores local file data as needed.
 For writable 9P access, omit `-r`. The startup edit restrictions apply.
 Writable attaches must name the user running the service. The service
-checks file permissions and serializes changes across connections. Every
-mutation writes a fresh tree before replying. After a storage failure,
+checks file permissions and serializes changes across connections. Each
+mutation publishes the updated tree before replying. After a storage failure,
 restart and check the image. The server handles one volume without user
 authentication. Keep its socket in a private namespace.
 

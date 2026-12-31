@@ -404,7 +404,7 @@ pub const Reader = struct {
         }
     }
 
-    pub fn leaf(r: *const Reader, e: Entry, index: u64, scratch: []u8) !Str {
+    pub fn leafScore(r: *const Reader, e: Entry, index: u64, scratch: []u8) !vt.Score {
         const f = e.file;
         if (f.dsize > scratch.len or f.psize > scratch.len or f.dsize < 256 or f.psize < 256) return error.InvalidBlockSize;
         const per = f.psize / 20;
@@ -422,6 +422,12 @@ pub const Reader = struct {
             try r.block(link, (f.kind & 8) + level, e.tag, scratch[0..f.psize]);
             link = scratch[path[level - 1] * 20 ..][0..20].*;
         }
+        return link;
+    }
+
+    pub fn leaf(r: *const Reader, e: Entry, index: u64, scratch: []u8) !Str {
+        const link = try r.leafScore(e, index, scratch);
+        const f = e.file;
         const dest = scratch[0..f.dsize];
         try r.block(link, f.kind & 8, e.tag, dest);
         return dest;
