@@ -40,33 +40,7 @@ const Sequence = struct {
     }
 };
 
-// C atof consumes the longest valid prefix and accepts hexadecimal
-// significands. Zig's parser otherwise accepts underscores and needs the
-// whole string, so delimit the token before converting it.
-fn atof(input: Str) f64 {
-    const s = std.mem.trimStart(u8, input, &std.ascii.whitespace);
-    if (s.len == 0) return 0;
-    var i: usize = @intFromBool(s[0] == '-' or s[0] == '+');
-    if (std.ascii.startsWithIgnoreCase(s[i..], "inf") or std.ascii.startsWithIgnoreCase(s[i..], "nan")) return std.math.nan(f64);
-    const hex = std.ascii.startsWithIgnoreCase(s[i..], "0x");
-    if (hex) i += 2;
-    var dot = false;
-    while (i < s.len) : (i += 1) {
-        if (if (hex) std.ascii.isHex(s[i]) else std.ascii.isDigit(s[i])) continue;
-        if (s[i] != '.' or dot) break;
-        dot = true;
-    }
-    const marker: u8 = if (hex) 'p' else 'e';
-    if (i < s.len and std.ascii.toLower(s[i]) == marker) {
-        var j = i + 1;
-        if (j < s.len and (s[j] == '+' or s[j] == '-')) j += 1;
-        if (j < s.len and std.ascii.isDigit(s[j])) {
-            while (j < s.len and std.ascii.isDigit(s[j])) j += 1;
-            i = j;
-        }
-    }
-    return std.fmt.parseFloat(f64, s[0..i]) catch 0;
-}
+const atof = @import("atof.zig").atof;
 
 pub fn run(argv: Args, out: *Writer) !u8 {
     var args = argv;

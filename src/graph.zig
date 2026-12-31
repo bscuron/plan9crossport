@@ -228,7 +228,10 @@ const Axis = struct {
 
 fn argNumber(args: *Args) ?f32 {
     if (args.len == 0) return null;
-    const value = std.fmt.parseFloat(f32, std.mem.trimStart(u8, args.*[0], "+")) catch return null;
+    const arg = std.mem.trimStart(u8, args.*[0], "+");
+    if (arg.len == 0) return null;
+    if (!std.ascii.isDigit(arg[0]) and arg[0] != '.' and !(arg[0] == '-' and (arg.len == 1 or arg[1] < 'A'))) return null;
+    const value: f32 = @floatCast(@import("atof.zig").atof(arg));
     if (!std.math.isFinite(value)) return null;
     args.* = args.*[1..];
     return value;
@@ -262,10 +265,12 @@ const Plot = struct {
                 'l', 'c', 'p' => |c| {
                     if (args.len == 0) continue;
                     const arg = args[0];
+                    // An absent palette leaves the next option untouched.
+                    if (c == 'p' and std.mem.findNone(u8, arg, "bcgkmrwy") != null) continue;
                     args = args[1..];
                     if (c == 'l') p.title = arg else if (c == 'c') p.symbol = arg else {
-                        if (arg.len == 0 or std.mem.findNone(u8, arg, "bcgkmrwy") != null) return error.BadArgument;
-                        p.first = arg[0];
+                        p.first = if (arg.len == 0) 0 else arg[0];
+                        p.palette[0] = 0;
                         for (arg, 0..) |color, i| p.palette[color] = arg[(i + 1) % arg.len];
                     }
                 },
@@ -284,7 +289,7 @@ const Plot = struct {
                 },
                 's' => p.erase = false,
                 'g' => {
-                    const style = argNumber(&args) orelse std.fmt.parseFloat(f32, option[1..]) catch 0;
+                    const style = argNumber(&args) orelse if (option.len > 1 and std.ascii.isDigit(option[1])) @as(f32, @floatFromInt(option[1] - '0')) else 0;
                     p.style = if (style >= 0 and style <= 2) @intFromFloat(style) else 0;
                 },
                 't' => p.transpose = true,
@@ -356,6 +361,7 @@ const Plot = struct {
             const mode: usize = if (p.mode == -1) curve % (modes.len - 1) + 1 else @intCast(p.mode);
             if (mode != 0) try out.print("pe {s}\n", .{modes[mode]});
             defer color = p.palette[color];
+            if (color == 0) try out.writeAll("co (null)\n");
             for (colors) |name| if (name[0] == color) try out.print("co {s}\n", .{name});
             var connect = false;
             var i = curve;
@@ -391,18 +397,10 @@ const Input = struct {
     }
     fn number(in: *Input) ?f32 {
         in.space();
-        const text = in.text;
-        var n: usize = 0;
-        if (n < text.len and (text[n] == '+' or text[n] == '-')) n += 1;
-        while (n < text.len and (std.ascii.isDigit(text[n]) or text[n] == '.')) n += 1;
-        if (n < text.len and std.ascii.toLower(text[n]) == 'e') {
-            n += 1;
-            if (n < text.len and (text[n] == '+' or text[n] == '-')) n += 1;
-            while (n < text.len and std.ascii.isDigit(text[n])) n += 1;
-        }
-        const value = std.fmt.parseFloat(f32, text[0..n]) catch return null;
+        const number_text = @import("atof.zig").prefix(in.text, false);
+        const value = std.fmt.parseFloat(f32, number_text) catch return null;
         if (!std.math.isFinite(value)) return null;
-        in.text = text[n..];
+        in.text = in.text[number_text.len..];
         return value;
     }
     fn label(in: *Input) ?Str {
@@ -414,13 +412,17 @@ const Input = struct {
                 const s = in.text[1..];
                 const i = std.mem.findAny(u8, s, "\"\n") orelse s.len;
                 in.text = std.mem.trimStart(u8, s[i..], "\"");
-                return if (i == 0) "\"" else s[0..i];
+                if (s.len == 0) return null;
+                if (i == 0) return "\"";
+                const label_text = std.mem.sliceTo(s[0..i], 0);
+                return if (label_text.len == 0) null else label_text;
             },
             else => {
                 const s = in.text;
                 const i = std.mem.findAny(u8, s, " \t\r\n\x0b\x0c") orelse s.len;
                 in.text = s[i..];
-                return s[0..i];
+                const label_text = std.mem.sliceTo(s[0..i], 0);
+                return if (label_text.len == 0) null else label_text;
             },
         }
     }
@@ -477,4 +479,20 @@ test "graph overlays follow palette links, including duplicate colors" {
     try std.testing.expectEqual(65537, p.overlay);
     try std.testing.expectEqual('g', p.palette[p.first]);
     try std.testing.expectEqual('r', p.palette['g']);
+}
+
+test "graph leaves incomplete exponents for labels and parses option prefixes" {
+    var p: Plot = .{};
+    try p.options(&.{ "-p", "-g1suffix", "-w", "1.25in", "-x", "+1s", "3x" });
+    try std.testing.expectEqual(1, p.style);
+    try std.testing.expectEqual(1.25, p.x.size);
+    try std.testing.expectEqual(1, p.x.low);
+    try std.testing.expectEqual(3, p.x.high);
+    var input: Input = .{ .text = "5.2.4E+ 6 8e1 label\x00junk" };
+    try std.testing.expectEqual(@as(f32, 5.2), input.number().?);
+    try std.testing.expectEqual(@as(f32, 0.4), input.number().?);
+    try std.testing.expectEqualStrings("E+", input.label().?);
+    try std.testing.expectEqual(6, input.number().?);
+    try std.testing.expectEqual(80, input.number().?);
+    try std.testing.expectEqualStrings("label", input.label().?);
 }
