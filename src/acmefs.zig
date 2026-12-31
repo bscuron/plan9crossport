@@ -4139,7 +4139,11 @@ const View = struct {
         }
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
-        const result = try sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items);
+        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items) catch |err| switch (err) {
+            error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
+            error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
+            else => return err,
+        };
         if (!eq(h.edit_pattern.items, result.pattern)) {
             try h.edit_pattern.ensureTotalCapacity(h.a, result.pattern.len);
             h.edit_pattern.clearRetainingCapacity();
@@ -4223,9 +4227,10 @@ const View = struct {
         const whole = where.start == 0 and where.end == w.doc.body.items.len;
         if (op == 'w') {
             if (same and whole) return w.putFile(h);
-            // A new target has no trusted file identity. An export must
-            // not replace an unrelated existing file or mark the source clean.
-            const stamp = try Stamp.save(h.io, path, if (same and w.doc.stamp != null) w.doc.stamp.?.stamp else null, w.doc.body.items[where.start..where.end]);
+            // An explicit export may replace an existing file. Recheck its
+            // identity on the open handle, as for Put with a filename.
+            const expected = if (!same) Stamp.get(h.io, path) else if (w.doc.stamp) |old| old.stamp else null;
+            const stamp = try Stamp.save(h.io, path, expected, w.doc.body.items[where.start..where.end]);
             if (w.name_len == 0) try w.changeName(h, path);
             if (eq(w.tag.items[0..w.name_len], path)) {
                 w.doc.stamp = .init(stamp, w.doc.body.items[where.start..where.end]);
@@ -6314,6 +6319,12 @@ test "Acme Edit selects, prints addresses, reuses patterns and groups changes ac
     try t.expectEqualStrings("hitwO\nend", w.doc.body.items);
     try w.history(&h, false);
     try t.expectEqualStrings("One\ntwO\nOne\n", w.doc.body.items);
+    try v.editCommand(w, "1k");
+    try v.editCommand(w, "'p");
+    try v.editCommand(w, ",{\n3c/END/\n1c/HI/\n}");
+    try t.expectEqualStrings("HItwO\nOnEND", w.doc.body.items);
+    try t.expectEqualStrings("HI", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expect(std.mem.endsWith(u8, h.windows.items[1].doc.body.items, "Edit: unknown command k\nEdit: can't handle '\nwarning: changes out of sequence\n"));
 }
 
 test "Acme Look wraps and Edit applies sam substitutions as one undoable change" {
@@ -7875,7 +7886,10 @@ test "Acme Edit e r w resolve local addresses and check file identity before sav
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings("λ\r\n", try tmp.dir.readFile(t.io, "exported", &buf));
     try t.expect(w.doc.dirty);
-    try t.expectError(error.PathAlreadyExists, v.submitEntry(w));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "exported", .data = "old contents" });
+    try v.submitEntry(w);
+    try t.expectEqualStrings("λ\r\n", try tmp.dir.readFile(t.io, "exported", &buf));
+    try t.expect(w.doc.dirty);
     try v.requestEntry(.edit, "w");
     try v.submitEntry(w);
     try t.expect(!w.doc.dirty);

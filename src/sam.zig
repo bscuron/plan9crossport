@@ -163,6 +163,7 @@ const Editor = struct {
     limit: ?Range = null,
     acme_address: bool = false,
     acme_edit: bool = false,
+    unordered: bool = false,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
     owner: ?*Menu = null,
@@ -350,6 +351,7 @@ const Editor = struct {
             },
             '\'' => blk: {
                 _ = p.take();
+                if (e.acme_edit) return error.AcmeMarkAddress;
                 break :blk e.mark;
             },
             '$' => blk: {
@@ -433,16 +435,45 @@ const Editor = struct {
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
         if (d.start == d.end and s.len == 0) return;
-        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) return error.Sequence;
+        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) {
+            if (!e.acme_edit) return error.Sequence;
+            if (!e.unordered) try e.out.writeAll("warning: changes out of sequence\n");
+            e.unordered = true;
+        };
         try e.changes.append(e.a, .{ .range = d, .text = s });
     }
     fn beginChanges(e: *Editor) void {
+        e.unordered = false;
         e.changes.clearRetainingCapacity();
         e.substitution = null;
         e.transfer_dot = null;
     }
+    // Acme applies its edit log backwards. Overlapping changes can move a
+    // later target past EOF, so constrain the original rune addresses at
+    // each step. Leave the usual ordered path linear.
+    fn applyUnordered(e: *Editor) !Str {
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(e.a, e.text);
+        var i = e.changes.items.len;
+        while (i != 0) {
+            i -= 1;
+            const edit = e.changes.items[i];
+            const lo = offset(buf.items, runeCount(e.text[0..edit.range.start]));
+            const hi = offset(buf.items, runeCount(e.text[0..edit.range.end]));
+            try buf.replaceRange(e.a, lo, hi - lo, edit.text);
+            if (i == e.changes.items.len - 1) {
+                e.dot = span(lo, lo + edit.text.len);
+            } else {
+                for ([_]*usize{ &e.dot.start, &e.dot.end }) |point| {
+                    if (point.* > lo) point.* = @max(hi, point.*) - hi + lo + edit.text.len;
+                }
+            }
+        }
+        return buf.items;
+    }
     fn prepare(e: *Editor) !Str {
         try e.history.ensureUnusedCapacity(e.a, 1);
+        if (e.unordered) return e.applyUnordered();
         var result = Io.Writer.Allocating.init(e.a);
         var pos: usize = 0;
         var substart: ?usize = null;
@@ -529,7 +560,9 @@ const Editor = struct {
                 }
                 if (e.acme_edit) e.substitution = d;
             },
-            'k' => e.mark = d,
+            'k' => if (e.acme_edit) return error.AcmeMarkCommand else {
+                e.mark = d;
+            },
             'd' => try e.change(d, ""),
             'a', 'i', 'c' => {
                 const delim = p.take();
