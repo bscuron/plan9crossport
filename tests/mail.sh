@@ -89,3 +89,18 @@ cmp "$tmp/expected" "$tmp/got"
 "$nine" upas/addhash -o "$tmp/good" "$tmp/good" 1 "$tmp/bad" -1
 printf '# hash table\nwork\t8 2000000000\n' >"$tmp/expected"
 cmp "$tmp/expected" "$tmp/good"
+(
+    export HOME="$tmp/home"
+    mkdir -p "$HOME/mail" "$tmp/box/1"
+    cp "$tmp/msg/rawunix" "$tmp/box/1/rawunix"
+    printf '# hash table\n' >"$HOME/mail/_prof.mbox"
+    printf '# hash table\n' >"$HOME/mail/_prof.spam"
+    "$nine" upas/spam "$tmp/msg"
+    grep -q '^Subject\*Hello' "$HOME/mail/_prof.spam"
+    "$nine" upas/unspambox "$tmp/box" > "$tmp/progress"
+    grep -q '^Subject\*Hello' "$HOME/mail/_prof.mbox"
+    status=0
+    "$nine" upas/isspam "$tmp/msg" >"$tmp/verdict" || status=$?
+    test "$status" = 1
+    grep -q '^ok$' "$tmp/verdict"
+)

@@ -86,6 +86,7 @@ are separate processes and require an installation of their own.
 | `upas/msgcat message` | Display a local message or mailfs rawunix file with decoded headers and MIME text. |
 | `upas/nedmail [-rn] [-f mbox | -s message | -S service]` | Browse local and 9P messages, inspect MIME parts and save selected text or raw messages. |
 | `mail [-rn] [-f mbox]` | Read a mailbox with nedmail. Outbound delivery is pending. |
+| `upas/isspam`, `upas/spam`, `upas/unspam`, `upas/spambox`, `upas/unspambox` | Classify or update existing mail profiles for a message or numbered mailbox. |
 | `upas/msgtok [-D] [-n length] [-r classify.re] [file]` | Tokenize mail using the pinned Upas classifier tables. |
 | `upas/addhash [-o file] profile scale ...` | Merge weighted Upas profiles and expire stale tokens. |
 | `upas/bayes [-Dk] [-m limit] profiles ... ~ messages ...` | Rank message hashes against mail profiles and report significant keywords. |

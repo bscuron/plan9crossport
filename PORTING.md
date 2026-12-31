@@ -92,7 +92,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/u` | 1 | Partial (executable, sourcing pending) |
 | `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/unmount` | 1 | Pending |
-| `bin/upas` | 6 | Partial (msgcat reads rawunix files, local messages and stdin. Spam profile scripts pending) |
+| `bin/upas` | 6 | Partial (msgcat reads rawunix files, local messages and stdin. Profile scripts read local or 9P messages. Updates replace each file separately, concurrent writers and live mailbox changes pending) |
 | `bin/venti` | 1 | Partial (nested command installation) |
 | `bin/vmount` | 1 | Pending |
 | `bin/vwhois` | 1 | Partial (plumb to seemail) |

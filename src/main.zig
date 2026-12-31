@@ -220,6 +220,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .msgcat => return @import("mail.zig").msgcat(io, alloc, env, args, out),
         .nedmail => return @import("nedmail.zig").run(io, alloc, env, user, args, out),
         .mail => return @import("nedmail.zig").run(io, alloc, env, user, args, out),
+        .spam, .unspam, .spambox, .unspambox, .isspam => return @import("mailfilter.zig").run(io, alloc, env, cmd, args, out),
         .msgtok => return @import("msgtok.zig").run(io, alloc, args, out),
         .addhash => return @import("bayes.zig").addhash(io, alloc, args, out),
         .bayes => return @import("bayes.zig").bayes(io, alloc, args, out),
