@@ -504,7 +504,7 @@ const Window = struct {
         const name = if (w.name_len == 0) "unnamed file" else w.tag.items[0..w.name_len];
         const message = try std.fmt.allocPrint(h.a, "{s} modified\n", .{name});
         defer h.a.free(message);
-        try h.output(w.id, message);
+        try h.output(0, message);
         w.doc.warned = true;
         return false;
     }
@@ -874,6 +874,7 @@ const Host = struct {
     command_env: ?*const std.process.Environ.Map = null,
     command_bin: Str = "",
     error_window: ?u32 = null,
+    visible_columns: usize = 1,
     autoindent: bool = false,
     reverse_scroll: bool = false,
     click_focus: bool = false,
@@ -1068,13 +1069,36 @@ const Host = struct {
         try h.output(0, message);
     }
     fn output(h: *Host, source: u32, bytes: Str) !void {
+        const owner = h.get(source);
+        const dir = if (owner) |w| blk: {
+            const name = w.tag.items[0..w.name_len];
+            break :blk if (w.isdir) name else std.fs.path.dirname(name) orelse "";
+        } else "";
+        try h.outputIn(source, dir, bytes);
+    }
+    fn outputIn(h: *Host, source: u32, dir: Str, bytes: Str) !void {
         if (bytes.len == 0) return;
-        const current = if (h.error_window) |id| h.get(id) else null;
-        const w = if (current != null and !current.?.doc.dirty and eq(current.?.tag.items[0..current.?.name_len], "+Errors")) current.? else blk: {
-            const out = try h.create("+Errors");
-            if (h.get(source)) |owner| out.column = owner.column;
-            h.error_window = out.id;
+        const name = try std.fs.path.join(h.a, &.{ if (eq(dir, ".")) "" else dir, "+Errors" });
+        defer h.a.free(name);
+        const w = blk: {
+            for (h.windows.items) |out| {
+                if (!out.deleted and !out.doc.dirty and eq(out.tag.items[0..out.name_len], name)) break :blk out;
+            }
+            const out = try h.create(name);
+            out.column = h.visible_columns -| 1;
+            out.file_menu = false;
             break :blk out;
+        };
+        h.error_window = w.id;
+        if (h.get(source)) |owner| if (owner != w) {
+            for (owner.includes.items) |inc| {
+                for (w.includes.items) |known| {
+                    if (eq(known, inc)) break;
+                } else {
+                    try w.includes.ensureUnusedCapacity(h.a, 1);
+                    w.includes.appendAssumeCapacity(try h.a.dupe(u8, inc));
+                }
+            }
         };
         const pos = w.doc.body.items.len;
         try w.editFrom(h, .{ .start = pos, .end = pos }, bytes, 'F');
@@ -1474,6 +1498,7 @@ const Command = struct {
     env: std.process.Environ.Map = undefined,
     bin: Str = "",
     dir: Str = "",
+    output_dir: Str = "",
     text: Str = "",
     input: ?Str = null,
     replace: bool = false,
@@ -1486,6 +1511,9 @@ const Command = struct {
         std.heap.page_allocator.destroy(job);
     }
     fn start(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8) !void {
+        return startArg(h, owner, script, address, list, null);
+    }
+    fn startArg(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str) !void {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -1498,6 +1526,8 @@ const Command = struct {
         errdefer job.free();
         const a = job.arena.allocator();
         job.env = try parent.clone(a);
+        _ = job.env.swapRemove("acmeaddr");
+        if (chord_address) |value| try job.env.put("acmeaddr", value);
         const cwd = try std.process.currentPathAlloc(h.io, a);
         job.dir = cwd;
         if (owner) |w| {
@@ -1505,8 +1535,8 @@ const Command = struct {
             try job.env.put("winid", w.number);
             try job.env.put("samfile", name);
             try job.env.put("%", name);
-            try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..where.start]), runes(w.doc.body.items[0..where.end]) }));
             job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+            if (w.isdir or std.fs.path.dirname(name) != null) job.output_dir = job.dir;
             job.generation = w.doc.generation;
         }
         const mode = script[0];
@@ -1547,11 +1577,11 @@ const Command = struct {
             errdefer h.clearCollection();
             if (!captured.success or w == null) {
                 h.clearCollection();
-                return h.output(job.id, captured.diagnostics);
+                return h.outputIn(job.id, job.output_dir, captured.diagnostics);
             }
             try h.collect(captured.out);
             h.collection.?.done = true;
-            return h.output(job.id, captured.diagnostics);
+            return h.outputIn(job.id, job.output_dir, captured.diagnostics);
         }
         var result = captured;
         if (job.is_filter and w != null) {
@@ -1563,11 +1593,11 @@ const Command = struct {
             const selected = std.meta.eql(w.?.dot, job.where);
             try w.?.replace(h, job.where, result.out);
             if (selected) w.?.dot = .{ .start = job.where.start, .end = job.where.start + result.out.len };
-            return h.output(job.id, result.diagnostics);
+            return h.outputIn(job.id, job.output_dir, result.diagnostics);
         }
         const warning: Str = if (job.replace and result.success) "acme: buffer changed, filter output follows\n" else "";
         const data = try std.mem.concat(job.arena.allocator(), u8, &.{ warning, result.out, result.diagnostics });
-        try h.output(job.id, data);
+        try h.outputIn(job.id, job.output_dir, data);
     }
     fn worker(job: *Command) Io.Cancelable!void {
         defer job.free();
@@ -1841,6 +1871,7 @@ const View = struct {
     fn activate(v: *View, id: u32) void {
         const w = v.host.get(id) orelse return;
         v.ncol = @max(v.ncol, w.column + 1);
+        v.host.visible_columns = v.ncol;
         v.selected = w.column;
         v.prompt = .none;
         v.tagging = false;
@@ -1887,6 +1918,7 @@ const View = struct {
         }
         v.selected = v.ncol;
         v.ncol += 1;
+        v.host.visible_columns = v.ncol;
     }
     fn percent(pos: i32, total: i32) f64 {
         return 100 * @as(f64, @floatFromInt(pos)) / @as(f64, @floatFromInt(@max(1, total)));
@@ -1945,6 +1977,7 @@ const View = struct {
         try dest.link(io);
     }
     fn initialLayout(v: *View, start_directory: bool) void {
+        defer v.host.visible_columns = v.ncol;
         const windows = v.host.windows.items;
         const count = v.host.columns orelse @max(2, (windows.len + 7) / 8);
         v.ncol = 1;
@@ -1966,7 +1999,7 @@ const View = struct {
                 };
                 const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.headerHeight(0));
                 if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.headerHeight(0)))))));
-            } else w.column = if (start_directory or std.mem.endsWith(u8, w.tag.items[0..w.name_len], "/guide")) v.ncol - 1 else @min(i / 8, v.ncol - 1);
+            } else w.column = if (start_directory or w.scratch()) v.ncol - 1 else @min(i / 8, v.ncol - 1);
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
         if (windows.len != 0) v.activate(windows[0].id);
@@ -2448,14 +2481,14 @@ const View = struct {
             if (w.includes.items.len == 0) return;
             const paths = try std.mem.join(v.host.a, " ", w.includes.items);
             defer v.host.a.free(paths);
-            try v.host.output(w.id, paths);
-            return v.host.output(w.id, "\n");
+            try v.host.output(0, paths);
+            return v.host.output(0, "\n");
         }
         if (eq(cmd, "Tab") or eq(cmd, "ID")) {
             const a = v.host.a;
             const msg = if (eq(cmd, "ID")) try std.fmt.allocPrint(a, "/mnt/acme/{d}/\n", .{w.id}) else try std.fmt.allocPrint(a, "{s}: Tab {d}\n", .{ w.tag.items[0..w.name_len], w.tabstop orelse v.host.tabstop });
             defer a.free(msg);
-            return v.host.output(w.id, msg);
+            return v.host.output(0, msg);
         }
         if (eq(cmd, "Indent")) {
             v.warning = if (w.indent orelse v.host.autoindent) "Indent on" else "Indent off";
@@ -2565,7 +2598,7 @@ const View = struct {
             if (w.readers + w.addr_open + w.data_open == 0) continue;
             const msg = try std.fmt.allocPrint(h.a, "can't delete column; {s} is running an external command\n", .{w.tag.items[0..w.name_len]});
             defer h.a.free(msg);
-            return h.output(w.id, msg);
+            return h.output(0, msg);
         }
         for (h.windows.items) |w| {
             if (w.deleted) continue;
@@ -2581,6 +2614,7 @@ const View = struct {
         v.columns[end] = 0;
         v.widths[end] = 1000;
         v.ncol = end;
+        v.host.visible_columns = v.ncol;
         v.focusAfterDelete(@min(column, v.ncol -| 1));
     }
     fn bodyArea(v: *View, i: usize, w: *Window) draw.Rectangle {
@@ -2625,6 +2659,9 @@ const View = struct {
         return s.windows[s.active];
     }
     fn paint(v: *View) !void {
+        if (v.ncol == 0) {
+            if (v.host.error_window) |id| if (v.host.get(id) != null) v.activate(id);
+        }
         const active = v.activeWindow();
         v.target.fill(if (v.ncol == 0) 0xffffffff else 0x000000ff);
         try v.tag(0, .row, active, null);
@@ -2913,7 +2950,7 @@ const View = struct {
             w.tag.items[0..w.name_len],
         });
         defer h.a.free(msg);
-        try h.output(w.id, msg);
+        try h.output(0, msg);
     }
     fn editPath(v: *View, w: *Window, a: Alloc, file: Str) !Str {
         const cwd = try std.process.currentPathAlloc(v.host.io, a);
@@ -2960,7 +2997,7 @@ const View = struct {
                 if (other.deleted or other.doc == w.doc or !eq(path, other.tag.items[0..other.name_len])) continue;
                 const msg = try std.fmt.allocPrint(h.a, "warning: duplicate file name \"{s}\"\n", .{path});
                 defer h.a.free(msg);
-                try h.output(w.id, msg);
+                try h.output(0, msg);
                 break;
             }
             if (!eq(w.tag.items[0..w.name_len], path)) {
@@ -2991,7 +3028,7 @@ const View = struct {
         }
         w.dot = result.dot;
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
-        try h.output(w.id, result.output);
+        try h.output(0, result.output);
     }
     fn editFiles(v: *View, w: *Window, op: u8, list: Str) !void {
         const h = v.host;
@@ -6296,7 +6333,8 @@ test "Acme Delcol warns all dirty files, refuses clients, and disposes only the 
         _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
     }
     try v.execute(first, "Delcol");
-    try t.expect(first.deleted and second.deleted and messages.deleted);
+    try t.expect(first.deleted and second.deleted and !messages.deleted);
+    try t.expectEqual(0, messages.column);
     try t.expectEqual(0, first.doc.body.items.len);
     try t.expectEqual(0, second.doc.body.items.len);
     try t.expect(!keep.deleted);
@@ -6846,4 +6884,32 @@ test "Acme autoindent Put trims spaces and tabs as one undo group and keeps line
     try w.putFile(&h);
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings(original, try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Acme directory +Errors is shared by command output and the source window, independent of console warnings" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test", .visible_columns = 3 };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ "folder", "file" });
+    defer a.free(path);
+    const log = try std.fs.path.join(a, &.{ "folder", "+Errors" });
+    defer a.free(log);
+    const owner = try h.create(path);
+    try owner.addInclude(&h, ".");
+    try h.output(owner.id, "window error\n");
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings(log, try messages.path());
+    try t.expectEqual(2, messages.column);
+    try t.expect(!messages.file_menu);
+    try t.expectEqual(1, messages.includes.items.len);
+    try h.output(0, "warning\n");
+    const console = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("+Errors", try console.path());
+    var job = Command{ .host = &h, .id = owner.id, .output_dir = "folder" };
+    defer job.arena.deinit();
+    try owner.control(&h, "name elsewhere");
+    try job.publish(.{ .out = "command\n", .success = true });
+    try t.expectEqualStrings("window error\ncommand\n", messages.doc.body.items);
+    try t.expectEqualStrings("warning\n", console.doc.body.items);
 }
