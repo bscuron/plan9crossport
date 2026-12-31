@@ -130,3 +130,8 @@ hidden-window restoration passed on both managers.
   rules described under RIO-10, 26 and 27. Hidden entries use up to
   255 UTF-16 units, stop at a colon and fall back to class then no label.
   Native icon labels and X11 WM_ICON_NAME are not interchangeable.
+* RIO-31. A reference launch with -nostalgia -debug -virtuals -1
+  logged events and defaulted to four desktops. Its arrow had a
+  (1,1) hotspot and 149 visible pixels and its first window's origin
+  was (3,3). Zig rejected the flags. The hints test now checks both
+  managers. Debug traces use Zig's own X11 event diagnostics.

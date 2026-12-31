@@ -109,26 +109,33 @@ pub fn rect(d: Drag, p: Point) Rect {
     }
     return r;
 }
-pub fn init(w: *Window) !void {
-    const shapes = @import("riocursors.zig");
+fn createCursors(w: *Window, comptime blit: bool) !void {
+    const shapes = if (blit) [_]cursors.Blit{ cursors.blittarget, cursors.blitsweep, cursors.blitsweep, cursors.blitarrow } else [_]cursors.Shape{ cursors.target, cursors.aim, cursors.box, cursors.arrow };
+    const side = if (blit) 18 else 16;
+    const stride = (side + 7) / 8;
+    const dimensions = side | (side << 16);
     const src = w.id + 15;
     const mask = w.id + 16;
     const gc = w.id + 17;
-    for ([_]u32{ src, mask }) |id| try w.request(53, 1, &.{ id, w.root, 16 | (16 << 16) }, "");
+    for ([_]u32{ src, mask }) |id| try w.request(53, 1, &.{ id, w.root, dimensions }, "");
     try w.request(55, 0, &.{ gc, src, 0 }, "");
-    for ([_]shapes.Shape{ shapes.target, shapes.aim, shapes.box, shapes.arrow }, 0..) |shape, index| {
-        for ([_]u32{ src, mask }, [_][32]u8{ shape.fore, shape.mask }) |id, image| {
-            var bits: [64]u8 = @splat(0);
-            for (image, 0..) |byte, k| bits[(k / 2) * 4 + k % 2] = if (w.bitmap_msb) @bitReverse(byte) else byte;
-            try w.request(72, 2, &.{ id, gc, 16 | (16 << 16), 0, 1 << 8 }, &bits);
+    for (shapes, 0..) |shape, index| {
+        for ([_]u32{ src, mask }, [_][stride * side]u8{ shape.fore, shape.mask }) |id, image| {
+            var bits: [4 * side]u8 = @splat(0);
+            for (image, 0..) |byte, k| bits[(k / stride) * 4 + k % stride] = if (w.bitmap_msb) @bitReverse(byte) else byte;
+            try w.request(72, 2, &.{ id, gc, dimensions, 0, 1 << 8 }, &bits);
         }
         const cursor_id = if (index == 3) w.id + 33 else w.id + 12 + @as(u32, @intCast(index));
-        const hotspot: u32 = if (index == 3) 0 else 7 | (7 << 16);
+        const offset: u32 = if (index == 3) 0 else 7;
+        const hotspot = (offset + @as(u32, @intFromBool(blit))) * 0x10001;
         try w.request(93, 0, &.{ cursor_id, src, mask, 0, 0xffff0000, 0xffffffff, hotspot }, "");
         if (index == 3) try w.request(2, 0, &.{ w.root, 1 << 14, cursor_id }, "");
     }
     try w.request(60, 0, &.{gc}, "");
     for ([_]u32{ src, mask }) |id| try w.request(54, 0, &.{id}, "");
+}
+pub fn init(w: *Window, blit: bool) !void {
+    if (blit) try createCursors(w, true) else try createCursors(w, false);
     // Use the same core cursor font pairs as rio/cursor.c. In Direction
     // order the even glyph is the foreground and its successor the mask.
     const font = w.id + 15;
@@ -151,8 +158,8 @@ pub fn erase(d: *Drag, w: *Window) !void {
 pub fn motion(d: *Drag, w: *Window, p: Point) !void {
     const r = d.rect(p);
     if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return d.erase(w);
-    const dx = @min(4, r.width);
-    const dy = @min(4, r.height);
+    const dx = @min(@max(1, d.border), r.width);
+    const dy = @min(@max(1, d.border), r.height);
     const strips = [_]Rect{
         .{ .x = r.x, .y = r.y, .width = dx, .height = r.height },
         .{ .x = r.x + r.width - dx, .y = r.y, .width = dx, .height = r.height },
