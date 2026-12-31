@@ -139,7 +139,7 @@ test "installed acme opens a visible window without a namespace or explicit disp
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 790, 315) == 0 and GetPixel(dc, 790, 316) == 0xffffea and GetPixel(dc, 390, 316) == 0xffffff) break;
+        if (GetPixel(dc, 790, 315) == 0 and GetPixel(dc, 790, 316) == 0 and GetPixel(dc, 790, 317) == 0xffffea and GetPixel(dc, 390, 316) == 0xffffff) break;
     } else return error.AcmeMissingFileTag;
     // Move the right column's square 40 pixels across the client.
     try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 485) != 0);
@@ -165,7 +165,7 @@ test "installed acme opens a visible window without a namespace or explicit disp
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 790, 409) == 0 and GetPixel(dc, 790, 410) == 0xffffea) break;
+        if (GetPixel(dc, 790, 410) == 0 and GetPixel(dc, 790, 411) == 0xffffea) break;
     } else return error.AcmeMissingCommandOutput;
     try t.expect(SetWindowPos(h, null, 0, 0, 580, 400, 6) != 0);
     // Allow late namespace errors to surface before closing.

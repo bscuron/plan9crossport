@@ -154,7 +154,7 @@ const Window = struct {
     isdir: bool = false,
     column: usize = 0,
     weight: i32 = 1000,
-    zoom: enum { normal, tags, full } = .normal,
+    zoom: enum { normal, full } = .normal,
     dump_command: ?Str = null,
     dump_dir: ?Str = null,
     dump_id: ?usize = null,
@@ -1665,6 +1665,10 @@ const View = struct {
     const menu = " Del Snarf |";
     const file_text = menu ++ " Look ";
     const gutter = 16;
+    const border = 2;
+    fn dividerBefore(has_next: bool) i32 {
+        return if (has_next) border else 0;
+    }
     const Band = enum { row, column, file };
 
     // Painting and input routing must not create a 9P window. In
@@ -1816,8 +1820,8 @@ const View = struct {
                     stop = other.dump_top;
                     break;
                 };
-                const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.top);
-                if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.top))))));
+                const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.headerHeight(0));
+                if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.headerHeight(0)))))));
             } else w.column = if (start_directory or std.mem.endsWith(u8, w.tag.items[0..w.name_len], "/guide")) v.ncol - 1 else @min(i / 8, v.ncol - 1);
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
@@ -1845,7 +1849,7 @@ const View = struct {
     }
     fn headerHeight(v: *const View, index: usize) i32 {
         _ = index;
-        return v.top;
+        return v.font.height + border;
     }
     fn bodyTop(v: *const View, i: usize) i32 {
         return v.headerHeight(0) + v.headerHeight(1 + v.columnAt(i));
@@ -1854,7 +1858,7 @@ const View = struct {
         const widths = v.widths[0..v.visible()];
         const width = draw.Dx(v.target.r);
         const minimum = @min(column_base, @divTrunc(width, @as(i32, @intCast(@max(1, widths.len)))));
-        return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - @as(i32, @intFromBool(i + 1 < widths.len)), v.target.r.max.y);
+        return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
     fn hitColumn(v: *const View, x: i32) usize {
         for (1..v.visible()) |i| if (x < v.pane(i).min.x) return i - 1;
@@ -1880,7 +1884,7 @@ const View = struct {
             }
         }
         // Fit a tag per window and leave room for one body line in the column.
-        const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - v.bodyTop(i) - v.top, v.top)))));
+        const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - v.bodyTop(i) - v.top, v.headerHeight(0))))));
         for (v.host.order.items) |w| {
             if (w.deleted or w.column != col) continue;
             if (s.len < capacity) {
@@ -1909,7 +1913,7 @@ const View = struct {
             // Keep complete tags visible. If a share cannot fit even one
             // line, return those pixels to the active pane. A zero weight
             // records a deliberately packed tag across focus changes.
-            const spare = height - v.top * @as(i32, @intCast(s.len));
+            const spare = height - v.headerHeight(0) * @as(i32, @intCast(s.len));
             var total: i64 = 0;
             for (weights[0..s.len]) |weight| total += weight;
             if (total == 0) {
@@ -1925,14 +1929,8 @@ const View = struct {
                 weights[s.active] += reclaimed;
             }
         }
-        if (s.len > 1 and s.windows[s.active].zoom == .tags) {
-            const spare = height - v.top * @as(i32, @intCast(s.len));
-            r.min.y = y + v.top * @as(i32, @intCast(index)) + if (index > s.active) spare else 0;
-            r.max.y = r.min.y + v.top + if (index == s.active) spare else 0;
-            return r;
-        }
-        r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, v.top));
-        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, v.top) - 1;
+        r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, v.headerHeight(0)));
+        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, v.headerHeight(0)) - border;
         return r;
     }
     fn fileHeight(v: *View, w: *Window) i32 {
@@ -1945,8 +1943,8 @@ const View = struct {
             .file => v.slot(i, w.?),
         };
         r.max.y = r.min.y + switch (band) {
-            .row => v.headerHeight(0) - 1,
-            .column => v.headerHeight(1 + v.columnAt(i)) - 1,
+            .row => v.headerHeight(0) - border,
+            .column => v.headerHeight(1 + v.columnAt(i)) - border,
             .file => v.fileHeight(w.?) - 1,
         };
         return r;
@@ -2109,7 +2107,9 @@ const View = struct {
             rect.max.y = rect.min.y + w.tag_height - 1;
             try f.setRects(rect);
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
-            const square = draw.Rect(left, rect.min.y, left + 12, rect.min.y + v.font.height);
+            const line = @as(i32, @intFromBool(rect.max.y < v.slot(i, w).max.y));
+            v.fill(draw.Rect(left, rect.max.y, rect.max.x, rect.max.y + line), 0x8888cc);
+            const square = draw.Rect(left, rect.min.y, left + 12, rect.min.y + v.font.height + line);
             v.fill(square, 0x8888cc);
             v.fill(draw.insetrect(square, 2), if (w.modified()) 0x000099 else 0xeaffff);
         }
@@ -2419,6 +2419,7 @@ const View = struct {
     fn bodyArea(v: *View, i: usize, w: *Window) draw.Rectangle {
         var rect = v.slot(i, w);
         rect.min.y = @min(rect.max.y, rect.min.y + v.fileHeight(w));
+        if (draw.Dy(rect) < v.bodyFont(w).height) rect.min.y = rect.max.y;
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
         return rect;
     }
@@ -3495,10 +3496,10 @@ const View = struct {
         } else {
             // rowdragcol places the divider at the pointer, leaving
             // 80 pixels of text and a scrollbar on either side.
-            const lo = starts[from - 1] + 93;
+            const lo = starts[from - 1] + 92 + border;
             const hi = starts[from + 1] - 92;
             if (lo > hi) return;
-            starts[from] = std.math.clamp(x, lo - 1, hi - 1) + 1;
+            starts[from] = std.math.clamp(x, lo - border, hi - border) + border;
         }
         for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - column_base;
         v.warp = draw.Pt(starts[target] + 6, v.headerHeight(0) + @divTrunc(v.font.height, 2));
@@ -3513,17 +3514,17 @@ const View = struct {
         var weights: [16]i32 = undefined;
         for (s.windows[0..s.len], 0..) |member, j| {
             const r = v.slot(i, member);
-            weights[j] = @max(0, (draw.Dy(r) + @as(i32, @intFromBool(j + 1 < s.len)) - v.top) * 10);
+            weights[j] = @max(0, (draw.Dy(r) + dividerBefore(j + 1 < s.len) - v.headerHeight(0)) * 10);
         }
         for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
     }
     fn divideFiles(v: *View, upper: *Window, lower: *Window, start: i32, end: i32, y: i32) void {
-        const minimum = v.top;
+        const minimum = v.headerHeight(0);
         const body = start + v.fileHeight(upper);
         const line = v.bodyFont(upper).height;
         var divider = y;
         if (divider > body) divider -= @mod(divider - body, line);
-        const boundary_y = std.math.clamp(divider + 1, start + minimum, @max(start + minimum, end - minimum));
+        const boundary_y = std.math.clamp(divider + border, start + minimum, @max(start + minimum, end - minimum));
         upper.weight = @max(0, (boundary_y - start - minimum) * 10);
         lower.weight = @max(0, (end - boundary_y - minimum) * 10);
     }
@@ -3533,7 +3534,7 @@ const View = struct {
         v.measureStack(from, s);
         if (s.len > 1) {
             const neighbour = s.windows[if (s.active + 1 < s.len) s.active + 1 else s.active - 1];
-            neighbour.weight += w.weight + 10 * v.top;
+            neighbour.weight += w.weight + 10 * v.headerHeight(0);
             v.columns[w.column] = neighbour.id;
         } else v.columns[w.column] = 0;
         w.column = v.ncol; // omit it from the destination stack until the divider
@@ -3552,7 +3553,7 @@ const View = struct {
             const body = v.bodyArea(to, landing);
             const divider = if (y < v.bodyTop(to)) body.min.y + @divTrunc(draw.Dy(body), 2) else y;
             v.measureStack(to, members);
-            v.divideFiles(landing, w, r.min.y, r.max.y + @as(i32, @intFromBool(landing != members.windows[members.len - 1])), divider);
+            v.divideFiles(landing, w, r.min.y, r.max.y + dividerBefore(landing != members.windows[members.len - 1]), divider);
             // Only presentation order changes. File IDs, 9P references
             // and the underlying document remain stable.
             const order = v.host.order.items;
@@ -3584,7 +3585,6 @@ const View = struct {
         }
         if (button == 2) {
             for (s.windows[0..s.len]) |member| member.weight = if (member == w) 1000 else 0;
-            w.zoom = .tags;
             return;
         }
         // colgrow takes lines from the nearest lower window, then the
@@ -3652,7 +3652,7 @@ const View = struct {
         if (s.active == 0) return;
         const above = s.windows[s.active - 1];
         const start = v.slot(i, above).min.y;
-        const end = v.slot(i, w).max.y + @as(i32, @intFromBool(s.active + 1 < s.len));
+        const end = v.slot(i, w).max.y + dividerBefore(s.active + 1 < s.len);
         v.measureStack(i, s);
         v.divideFiles(above, w, start, end, m.y);
         v.warpFile(i, w);
@@ -4066,6 +4066,7 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.mouse(.{ .buttons = 0, .x = 500, .y = v.top + 2, .time = 4 });
     try v.key('B');
     try v.paint();
+    try t.expectEqual(0, v.target.pixel(draw.Pt(478, 100)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(479, 100)));
     try t.expectEqualStrings("B", (try v.current()).doc.body.items);
     try v.mouse(.{ .buttons = 1, .x = 30, .y = 3 * v.top + 2, .time = 3 });
@@ -4205,8 +4206,15 @@ test "Stacked Acme file panes keep focus and selection through resizing and dele
     const top = v.bodyArea(0, first);
     const bottom = v.bodyArea(0, second);
     try t.expectEqual(2, v.stack(0).len);
-    try t.expectEqual(top.max.y + 1 + v.top, bottom.min.y);
-    try t.expectEqual(0, v.target.pixel(draw.Pt(790, top.max.y)));
+    try t.expectEqual(top.max.y + 2 + v.top, bottom.min.y);
+    for (0..2) |dy| {
+        const offset: i32 = @intCast(dy);
+        try t.expectEqual(0, v.target.pixel(draw.Pt(790, top.max.y + offset)));
+        try t.expectEqual(0, v.target.pixel(draw.Pt(790, font.height + offset)));
+        try t.expectEqual(0, v.target.pixel(draw.Pt(790, 2 * font.height + 2 + offset)));
+    }
+    try t.expectEqual(0x8888cc, v.target.pixel(draw.Pt(790, top.min.y - 1)));
+    try t.expectEqual(0x8888cc, v.target.pixel(draw.Pt(5, top.min.y - 1)));
     try v.mouse(.{ .buttons = 1, .x = 18, .y = top.min.y + 1, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = 18, .y = top.min.y + 1, .time = 2 });
     try v.key('!');
@@ -4251,17 +4259,17 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try t.expectEqual(480, v.pane(1).min.x);
     try t.expect(v.drag != null);
     try v.mouse(.{ .buttons = 0, .x = 525, .y = v.top + 4, .time = 3 });
-    try t.expectEqual(526, v.pane(1).min.x);
-    try t.expectEqual(draw.Pt(532, v.top + @divTrunc(font.height, 2)), v.warp.?);
+    try t.expectEqual(527, v.pane(1).min.x);
+    try t.expectEqual(draw.Pt(533, v.top + 1 + @divTrunc(font.height, 2)), v.warp.?);
     const y = v.slot(1, lower).min.y + 4;
     try v.mouse(.{ .buttons = 1, .x = 531, .y = y, .time = 4 });
     try v.mouse(.{ .buttons = 1, .x = 531, .y = y - 80, .time = 5 });
     try t.expectEqual(y - 4, v.slot(1, lower).min.y);
     try v.mouse(.{ .buttons = 0, .x = 531, .y = y - 80, .time = 5 });
     const changed = v.slot(1, lower).min.y;
-    try t.expectEqual(y - 79 - @mod(y - 80 - v.bodyArea(1, upper).min.y, font.height), changed);
-    try t.expectEqual(draw.Pt(532, changed + @divTrunc(font.height, 2)), v.warp.?);
-    try t.expectEqual(v.slot(1, upper).max.y + 1, changed);
+    try t.expectEqual(y - 78 - @mod(y - 80 - v.bodyArea(1, upper).min.y, font.height), changed);
+    try t.expectEqual(draw.Pt(533, changed + @divTrunc(font.height, 2)), v.warp.?);
+    try t.expectEqual(v.slot(1, upper).max.y + 2, changed);
     try v.mouse(.{ .buttons = 1, .x = 531, .y = changed + 4, .time = 6 });
     try v.mouse(.{ .buttons = 0, .x = 100, .y = 250, .time = 7 });
     try t.expectEqual(0, lower.column);
@@ -4374,7 +4382,7 @@ test "Acme double-click selection and button chords use the active buffer and de
     const line = View.doubleClick(text, "x λabc (x(y)z)".len);
     try t.expectEqualStrings("x λabc (x(y)z)\r\n", text[line.start..line.end]);
     const x = View.gutter + try font.stringWidth("x λa") + 1;
-    const y = 3 * v.top + 1;
+    const y = v.bodyArea(0, w).min.y + 1;
     for ([_]u32{ 1, 0, 1, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(10 * i) });
     try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.doc.body.items);
     try t.expectEqualStrings("λabc", try v.clip.read(a));
@@ -4423,7 +4431,7 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     defer h.deinit();
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 130, 3 * (font.height + 1) + font.height * 6), draw.XRGB32), .top = font.height + 1 };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 130, 3 * (font.height + 1) + 2 + font.height * 6), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const w = try v.newWindow();
     for (0..1000) |_| try w.doc.body.appendSlice(a, "x\r\n");
@@ -4439,7 +4447,7 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     try v.key(0xf00f);
     try t.expectEqual(0, w.origin);
     h.reverse_scroll = true;
-    try v.mouse(.{ .buttons = 1, .x = 5, .y = 3 * v.top + font.height * 2, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 5, .y = v.bodyArea(0, w).min.y + font.height * 2, .time = 1 });
     try t.expectEqual(6, w.origin);
     for (0..50000) |_| try w.doc.body.appendSlice(a, "λ");
     try v.key(0xf018);
@@ -5225,12 +5233,12 @@ test "Acme square clicks grow, pack to tags and fill one column" {
                 try t.expectEqual(above, v.slot(0, first));
             },
             1 => {
-                try t.expectEqual(v.top, draw.Dy(v.slot(0, first)));
-                try t.expectEqual(v.top, draw.Dy(v.slot(0, last)));
+                try t.expectEqual(v.font.height, draw.Dy(v.slot(0, first)));
+                try t.expectEqual(v.font.height + 2, draw.Dy(v.slot(0, last)));
             },
             2 => {
                 try t.expectEqual(1, v.stack(0).len);
-                try t.expectEqual(600 - 2 * v.top, draw.Dy(v.slot(0, last)));
+                try t.expectEqual(600 - v.bodyTop(0), draw.Dy(v.slot(0, last)));
             },
             else => try t.expectEqualSlices(*Window, &.{ last, middle, first }, v.stack(0).windows[0..3]),
         }
@@ -5391,7 +5399,7 @@ test "Acme right button sweeps a phrase, cancels on a chord and sends direct ML 
     const w = try v.newWindow();
     const phrase = "λ and ψ";
     try w.write(&h, .body, phrase ++ "\n" ++ phrase);
-    const y = v.top * 3 + 2;
+    const y = v.bodyArea(0, w).min.y + 2;
     for (0..3) |i| {
         if (i != 0) w.readers = 1;
         try v.mouse(.{ .buttons = 4, .x = 200, .y = y, .time = 1 });
@@ -5530,7 +5538,7 @@ test "Acme file tags wrap commands and selections above an independently editabl
     try w.tag.appendSlice(a, blank[0..n]);
     try w.tag.appendSlice(a, " Font λ");
     try v.paint();
-    try t.expectEqual(3 * v.top + font.height, v.bodyArea(0, w).min.y);
+    try t.expectEqual(3 * v.top + 2 + font.height, v.bodyArea(0, w).min.y);
     const x = View.gutter + space + 1;
     const y = 2 * v.top + font.height + 2;
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
@@ -5542,7 +5550,7 @@ test "Acme file tags wrap commands and selections above an independently editabl
     try v.key(8);
     try v.paint();
     try t.expectEqualStrings(View.file_text, w.tag.items);
-    try t.expectEqual(3 * v.top, v.bodyArea(0, w).min.y);
+    try t.expectEqual(3 * v.top + 2, v.bodyArea(0, w).min.y);
     try t.expect(!w.doc.dirty);
 }
 
@@ -5847,7 +5855,7 @@ test "Acme wheels use the hovered pane height without moving typing focus" {
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
     const top = font.height + 1;
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 3 * top + 6 * font.height), draw.XRGB32), .top = top };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 3 * top + 2 + 6 * font.height), draw.XRGB32), .top = top };
     defer v.target.deinit();
     const w = try v.newWindow();
     for (0..60) |_| try w.doc.body.appendSlice(a, "λ\n");
@@ -5886,7 +5894,7 @@ test "scrollbar repeats after debounce without mouse motion and stops on button 
     defer h.deinit();
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 3 * (font.height + 1) + 10 * font.height + 2), draw.XRGB32), .top = font.height + 1 };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 3 * (font.height + 1) + 10 * font.height + 4), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const w = try v.newWindow();
     for (0..50) |_| try w.doc.body.appendSlice(a, "λ\n");

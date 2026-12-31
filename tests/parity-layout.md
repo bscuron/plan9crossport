@@ -7,6 +7,7 @@ Positions are client pixels counted from zero. XTest supplied the clicks.
 
 | Finding | Reproduction and observation |
 | --- | --- |
+| VIS-01, VIS-02, VIS-20 | Confirmed. At 800×600, the reference had two black rows at y=15–16 and 32–33. A single file had a 16-pixel square starting at y=34 and blue rule (8888cc) at y=49. Zig had single black rows, a 15-pixel square and black rule. Rechecked both column cases and one-file pixels after patching. |
 | VIS-03 | Confirmed. Start with `-W 800x600 -c2`, then middle-click Newcol. The reference column squares began at 0 and 480, then 0, 480 and 672. Zig began at 0 and 400 and redistributed to 0, 266 and 533. |
 | VIS-08, VIS-09 | Confirmed. Start with one file at `800x600 -c1`. The reference showed initial carets at x=216 and x=284, after the row and column commands. Zig showed both at the left edge. Click after the row commands and type 140 letters. The reference column remained at y=17. Zig moved the column from y=16 to y=31. |
 | VIS-10 | Confirmed. With no file arguments, pixel (315,210) in the empty first column was white in the reference and pale yellow in Zig. |
