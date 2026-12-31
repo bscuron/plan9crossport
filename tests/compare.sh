@@ -1019,6 +1019,18 @@ cmp src/index-test.txt "$tmp/got"
 printf '... Rx 3 first\n... Rx 5 second\nText\n.Rf first   punctuation\n.Rf unknown\n.Rf second\n' > "$tmp/input"
 compare tref
 compare tref inputfile=sample "$tmp/input"
+(
+    export PLAN9="$(cd "$ref/.." && pwd)"
+    export PATH="$PLAN9/bin:$PATH"
+    compare tref 'inputfile=chapter\040one'
+    compare tref "$tmp/absent"
+    compare tref "$tmp/input" "$tmp/absent"
+    printf '... Rx 004 first\n' > "$tmp/lines"
+    compare tref "$tmp/lines" "$tmp/absent"
+    compare tref "$tmp/lines" inputfile=chapter - inputfile=unused
+    printf '...,Rx,004,key;.Rf,key,,extra,;unchanged\000tail;' > "$tmp/input"
+    compare tref FS=, 'RS=;' OFS=: 'ORS=\t'
+)
 printf 'before\n.TS\nl n r.\nx\t4\ta\ny\t12\tworld\n.TE\nafter\n' > "$tmp/input"
 compare tbl
 printf '.TS\nallbox;\nl l.\na\tb\nxx\t12.3\n.TE\n' > "$tmp/input"
