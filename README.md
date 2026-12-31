@@ -37,6 +37,7 @@ use the `.exe` suffix.
 | `touch [-c] [-t time] files ...` | Set modification time in seconds since the Unix epoch |
 | `mtime file ...` | Print modification times and names |
 | `fsize file ...` | Print file lengths, reporting zero for directories |
+| `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
 | `unutf` | Print one hexadecimal value per rune on standard input |
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
