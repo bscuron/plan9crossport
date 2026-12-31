@@ -608,3 +608,19 @@ compare awd -bad
     compare dict -d re
     test "$("$nine" mkindex -d re)" = "$(printf '0\tcat\n19\tdog\n')"
 )
+(
+    export PLAN9="$tmp" HOME="$tmp"
+    mkdir "$tmp/news" "$tmp/lib"
+    trap 'rm -f "$tmp/news/"* "$tmp/lib/newstime"; rmdir "$tmp/news" "$tmp/lib"' EXIT
+    printf '\n\nfirst\n\n\nsecond' > "$tmp/news/item"
+    printf 'ignored\n' > "$tmp/news/core"
+    : > "$tmp/news/empty"
+    compare news -a
+    compare news -n
+    compare news item absent
+    compare news -z
+    "$nine" news > "$tmp/got"
+    test -f "$tmp/lib/newstime"
+    "$ref/news" -a > "$tmp/ref"
+    cmp "$tmp/ref" "$tmp/got"
+)

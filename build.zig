@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(.{ .source_dir = b.path("src/data"), .install_dir = .prefix, .install_subdir = "lib" });
     b.installDirectory(.{ .source_dir = b.path("man"), .install_dir = .prefix, .install_subdir = "man", .exclude_extensions = &.{ "mkfile", "mkindex", "secindex" } });
     b.installDirectory(.{ .source_dir = b.path("plumb"), .install_dir = .prefix, .install_subdir = "plumb" });
+    b.installDirectory(.{ .source_dir = b.path("news"), .install_dir = .prefix, .install_subdir = "news" });
     const copies = b.option(bool, "copies", "Install a separate executable for every command") orelse true;
     const suffix = mod.resolved_target.?.result.exeFileExt();
     const names = std.meta.fieldNames(@import("src/command.zig").Command);

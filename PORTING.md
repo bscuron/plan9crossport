@@ -111,7 +111,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `mail` | 8 | Pending |
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Pending |
-| `news` | 1 | Pending |
+| `news` | 1 | Partial (sample bulletin installed) |
 | `plumb` | 3 | Partial (rules installed, execution pending) |
 | `postscript` | 503 | Pending |
 | `proto` | 1 | Pending |
@@ -207,7 +207,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/ndb` | 22 | Pending |
 | `src/cmd/netfiles` | 10 | Pending |
 | `src/cmd/netkey.c` | 1 | Pending |
-| `src/cmd/news.c` | 1 | Pending |
+| `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
 | `src/cmd/page` | 15 | Pending |
 | `src/cmd/paint` | 3 | Pending |
