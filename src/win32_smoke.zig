@@ -599,3 +599,54 @@ test "Acme inline path editing, modified square and Put on Windows" {
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 5000));
     try t.expect((try editor.wait(io)).success());
 }
+
+test "installed Paint draws Cmd and exports the canvas through topng" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(io, "paint.exe", .{}) catch return error.SkipZigTest;
+    const exe = try cwd.realPathFileAlloc(io, "paint.exe", t.allocator);
+    defer t.allocator.free(exe);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    _ = env.swapRemove("font");
+    var child = try std.process.spawn(io, .{ .argv = &.{exe}, .cwd = .{ .path = dir }, .environ_map = &env });
+    defer if (child.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = child.wait(io) catch {};
+    };
+    const id = child.id.?;
+    const h = try editorWindow(id, "paint");
+    const dc = GetDC(h) orelse return error.NoDC;
+    defer _ = ReleaseDC(h, dc);
+    for (0..150) |_| {
+        if (WaitForSingleObject(id, 40) == 0) return error.PaintExited;
+        if (GetPixel(dc, 180, 160) == 0xffffff) break;
+    } else return error.PaintNotReady;
+    const point = (160 << 16) | 180;
+    try acmeMouse(h, .select, point, point);
+    try acmeText(h, "> topng > paint_drawing.png");
+    // 31 cells including "Cmd ", plus six pixels on either side.
+    for (0..250) |_| {
+        if (WaitForSingleObject(id, 40) == 0) return error.PaintExited;
+        if (GetPixel(dc, 174, 139) == 0xcc8888 and GetPixel(dc, 177, 142) == 0xf2e2e2 and
+            GetPixel(dc, 464, 139) == 0xcc8888 and GetPixel(dc, 459, 150) == 0) break;
+    } else return error.MissingPaintCommand;
+    try acmeText(h, "\r");
+    var buf: [4096]u8 = undefined;
+    for (0..250) |_| {
+        if (WaitForSingleObject(id, 40) == 0) return error.PaintExited;
+        const data = tmp.dir.readFile(io, "paint_drawing.png", &buf) catch continue;
+        if (!std.mem.endsWith(u8, data, "IEND\xaeB\x60\x82") or GetPixel(dc, 180, 160) != 0) continue;
+        try t.expect(std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n"));
+        try t.expectEqualSlices(u8, "\x00\x00\x00\x03\x00\x00\x00\x03", data[16..24]);
+        break;
+    } else return error.PaintExportTimeout;
+    try acmeText(h, "q\r");
+    try t.expectEqual(0, WaitForSingleObject(id, 5000));
+    try t.expect((try child.wait(io)).success());
+}
