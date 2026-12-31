@@ -85,8 +85,7 @@ const Node = struct {
     fn stat(n: Node, h: *Host) p.Stat {
         const now: u32 = @intCast(Io.Timestamp.now(h.io, .real).toSeconds());
         return .{ .name = switch (n.kind) {
-            .root => ".",
-            .dir => h.windows.items[n.id - 1].number,
+            .root, .dir => ".",
             else => @tagName(n.kind),
         }, .qid = n.qid(), .uid = h.user, .gid = h.user, .muid = h.user, .atime = now, .mtime = now, .mode = n.mode() };
     }
@@ -1129,6 +1128,7 @@ const Header = struct {
 
 const Host = struct {
     mountpoint: ?Str = null,
+    native_user: ?Str = null,
     debug_threads: bool = false,
     log_file: ?Io.File = null,
 
@@ -1592,7 +1592,14 @@ const Listing = struct {
         var index: usize = roots.len;
         for (l.h.windows.items) |w| {
             if (w.deleted) continue;
-            if (index == i) return (Node{ .kind = .dir, .id = w.id }).stat(l.h);
+            if (index == i) {
+                // fsysread synthesizes numeric directory entries. A direct
+                // stat after walking to that directory describes ".".
+                var entry = (Node{ .kind = .dir, .id = w.id }).stat(l.h);
+                entry.name = w.number;
+                entry.mode = 0x80000000 | 0o700;
+                return entry;
+            }
             index += 1;
         }
         return null;
@@ -2071,6 +2078,7 @@ const Session = struct {
                 return .{ .kind = .Rversion, .msize = s.limit, .version = "9P2000" };
             },
             .Tattach => {
+                if (!eq(t.uname, h.user) and !(h.native_user != null and eq(t.uname, h.native_user.?))) return failure("permission denied");
                 if (s.fids.contains(t.fid)) return failure("duplicate fid");
                 try s.fids.put(h.a, t.fid, .{});
                 return .{ .kind = .Rattach, .qid = (Node{}).qid() };
@@ -2426,6 +2434,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
     defer h.deinit();
+    h.native_user = try @import("ls.zig").localUser(io, a);
+    defer if (h.native_user) |account| a.free(account);
     var load_file: ?Str = null;
     var rest = args;
     while (rest.len > 0 and rest[0].len > 1 and rest[0][0] == '-') {
@@ -7675,6 +7685,20 @@ test "Acme QIDs and editout permissions match the idle file service" {
     const w = try h.create("");
     const dir = Node{ .kind = .dir, .id = w.id };
     try t.expectEqual(0x100, dir.qid().path);
+    try t.expectEqualStrings(".", dir.stat(&h).name);
+    try t.expectEqual(0x80000000 | 0o500, dir.stat(&h).mode);
+    const windows = Listing{ .h = &h, .node = .{} };
+    const one = windows.generate(roots.len).?;
+    try t.expectEqualStrings("1", one.name);
+    try t.expectEqual(0x80000000 | 0o700, one.mode);
+    h.native_user = "local";
+    for ([_]Str{ "test", "local", "unrelated" }, 10..) |user, fid| {
+        const attach = try s.dispatch(&.{ .kind = .Tattach, .fid = @intCast(fid), .uname = user }, h.io);
+        if (eq(user, "unrelated")) {
+            try t.expectEqualStrings("permission denied", attach.ename);
+            try t.expect(!s.fids.contains(@intCast(fid)));
+        } else try t.expectEqual(.Rattach, attach.kind);
+    }
     for ([_]Kind{ .body, .tag }, [_]u64{ 0x10b, 0x113 }) |kind, path| {
         const stat = (Node{ .kind = kind, .id = w.id }).stat(&h);
         try t.expectEqual(path, stat.qid.path);

@@ -126,7 +126,7 @@ touch "$NAMESPACE/requested"
 HELPER
     chmod +x "$NAMESPACE/tools/mount9p"
     cp "$NAMESPACE/tools/mount9p" "$NAMESPACE/tools/9pfuse"
-    PATH="$NAMESPACE/tools:$PATH" PLAN9_DISPLAY=offscreen "$bin/acme" -D -m "$NAMESPACE/mount" -l "$NAMESPACE/acme.dump" "$NAMESPACE/ignored" &
+    USER=acme-fixture PATH="$NAMESPACE/tools:$PATH" PLAN9_DISPLAY=offscreen "$bin/acme" -D -m "$NAMESPACE/mount" -l "$NAMESPACE/acme.dump" "$NAMESPACE/ignored" &
     reload=$!
     trap 'kill "$reload" 2>/dev/null || :; wait "$reload" 2>/dev/null || :' EXIT
     n=0
@@ -139,6 +139,10 @@ HELPER
     test "$("$bin/9p" read acme/1/body)" = αβγ
     test "$("$bin/9p" read acme/2/body)" = "on disk"
     if "$bin/9p" read acme/index | grep -q ignored; then exit 1; fi
+    USER=acme-fixture "$bin/9p" read acme/index >/dev/null
+    "$PLAN9/bin/9p" read acme/index >/dev/null
+    if USER=unrelated-acme-fixture "$bin/9p" read acme/index 2>"$NAMESPACE/refused"; then exit 1; fi
+    grep -q 'permission denied' "$NAMESPACE/refused"
     grep -q 'client worker started' "$NAMESPACE/acme.tlog"
 )
 python3 "$(dirname "$0")/acme-mux.py" "$bin/9p"

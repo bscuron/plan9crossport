@@ -86,6 +86,22 @@ const Names = struct {
     }
 };
 
+// The native plan9port 9p client identifies the local account by uid.
+// Keep ownership lookup identical to ls even in a libc-free Linux build.
+pub fn localUser(io: Io, a: std.mem.Allocator) !?Str {
+    const id = switch (@import("builtin").os.tag) {
+        .linux => std.os.linux.getuid(),
+        .openbsd, .netbsd, .freebsd, .dragonfly, .macos => std.c.getuid(),
+        else => return null,
+    };
+    if (Names.native) return try Names.systemName(a, id, false);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const db = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch return null;
+    return try a.dupe(u8, try account(scratch, db, id));
+}
+
 // Zig's Windows stat reports default_file for permissions. Query the native
 // attributes and the two ownership fields only for long-format output.
 const WindowsNames = struct {
