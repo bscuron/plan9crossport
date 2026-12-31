@@ -1,6 +1,7 @@
 // Public Zig APIs shared by Plan 9 programs.
 pub const regexp = @import("regexp.zig");
 pub const string = @import("string.zig");
+pub const Bin = @import("bin.zig");
 pub const avl = @import("avl.zig");
 pub const complete = @import("complete.zig");
 pub const utf = @import("utf.zig");
@@ -11,6 +12,7 @@ pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
     _ = avl;
+    _ = Bin;
     _ = string;
     _ = regexp;
     _ = complete;

@@ -137,6 +137,9 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
 
+`plan9.Bin` groups aligned allocations for release with `binfree`. Use
+`binalloc` and `bingrow` with the zero-fill flag when initializing new bytes.
+
 The build exports the `plan9` module rooted at `src/plan9.zig`. It includes
 an intrusive AVL tree, filename completion, extensible strings, rune I/O,
 the 9P2000 codec,
