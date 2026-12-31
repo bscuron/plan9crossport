@@ -109,6 +109,10 @@ pub const Label = struct {
     pub const archived = 4;
     pub const closed = 8;
     pub const bad = 255;
+    pub const iso_tag = 0x96609660;
+    pub fn isoReserved(l: Label) bool {
+        return l.kind == 0 and l.tag == iso_tag and (l.state == allocated or l.state == allocated | closed);
+    }
 
     kind: u8,
     state: u8 = allocated,

@@ -105,6 +105,7 @@ const Checker = struct {
         for (c.seen, 0..) |mark, addr| {
             if (mark & 1 != 0) continue;
             const l = try im.label(@intCast(addr));
+            if (l.isoReserved()) continue;
             if (l.state == 0 or l.close <= im.super.low or l.close == l.epoch) {
                 free += 1;
             } else if (l.state & fs.Label.closed == 0) {
@@ -146,6 +147,10 @@ pub fn owned(a: Alloc, r: fs.Reader) ![]u8 {
     for (seen, 0..) |*mark, i| {
         const label = try im.label(@intCast(i));
         if (label.state == 0 and mark.* == 0) continue;
+        if (mark.* == 0 and label.isoReserved()) {
+            mark.* = 2;
+            continue;
+        }
         if (mark.* == 0) return error.UnsupportedLabel;
         if (label.epoch == im.super.high and label.state == fs.Label.allocated) mark.* = 1 else if (label.epoch < im.super.high and label.state == fs.Label.allocated | fs.Label.closed and label.close == label.epoch + 1) mark.* = 2 else return error.UnsupportedLabel;
     }

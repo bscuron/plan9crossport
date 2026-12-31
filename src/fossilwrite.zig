@@ -28,6 +28,7 @@ const Tx = struct {
     owned: []const u8,
     pending: []u8,
     before: []const ?fs.Entry,
+    iso: []const ?u32 = &.{},
     after: []?fs.Entry,
     snapshots: Snapshots = .empty,
     next: u32 = 0,
@@ -51,9 +52,9 @@ const Tx = struct {
     }
 
     fn source(t: *Tx, base: u8, data: Str) !fs.Entry {
-        return t.build(base, data, null);
+        return t.build(base, data, null, null);
     }
-    fn build(t: *Tx, base: u8, data: Str, previous: ?fs.Entry) !fs.Entry {
+    fn build(t: *Tx, base: u8, data: Str, previous: ?fs.Entry, iso_addr: ?u32) !fs.Entry {
         const bs = t.im.header.block_size;
         const ps = bs - bs % 40;
         var e = fs.Entry{ .file = .{ .kind = base, .dsize = bs, .psize = ps, .size = std.math.cast(u48, data.len) orelse return error.FileTooBig } };
@@ -69,6 +70,14 @@ const Tx = struct {
         const links = try t.a.alloc(vt.Score, (data.len - 1) / bs + 1);
         defer t.a.free(links);
         for (links, 0..) |*link, i| {
+            if (iso_addr) |start| {
+                const addr = try std.math.add(u32, start, @intCast(i));
+                if (addr >= t.owned.len or t.owned[addr] != 2 or t.pending[addr] != 2) return error.BadIsoExtent;
+                t.pending[addr] = 1;
+                e.tag = fs.Label.iso_tag;
+                link.* = fs.reference(addr);
+                continue;
+            }
             const raw = data[i * bs ..];
             const bytes = raw[0..@min(bs, raw.len)];
             if (old) |prev| if (i * bs < prev.file.size) {
@@ -140,7 +149,7 @@ const Tx = struct {
                 try t.entry(&data, &index, pair.data);
                 try t.entry(&data, &index, pair.metadata);
             } else {
-                const stored = try t.build(0, node.data.items, t.before[i]);
+                const stored = try t.build(0, node.data.items, t.before[i], if (t.iso.len == 0) null else t.iso[i]);
                 t.after[i] = stored;
                 try t.entry(&data, &index, stored);
             }
@@ -234,12 +243,12 @@ fn save(a: Alloc, im: fs.Image, nodes: []const ?Node, qid: u64) !void {
     const prior = try a.alloc(?fs.Entry, nodes.len);
     defer a.free(prior);
     @memset(prior, null);
-    try saveTree(a, im, nodes, qid, owned, prior, .empty);
+    try saveTree(a, im, nodes, qid, owned, prior, .empty, &.{});
 }
 
 // Keep maps for both versions until the commit succeeds. Only identical
 // file leaves are shared. Source pointers and directories are rebuilt.
-fn saveTree(a: Alloc, im: fs.Image, nodes: []const ?Node, qid: u64, owned: []u8, prior: []?fs.Entry, snapshots: Snapshots) !void {
+fn saveTree(a: Alloc, im: fs.Image, nodes: []const ?Node, qid: u64, owned: []u8, prior: []?fs.Entry, snapshots: Snapshots, iso: []const ?u32) !void {
     const pending = try a.alloc(u8, owned.len);
     defer a.free(pending);
     @memset(pending, 0);
@@ -252,7 +261,7 @@ fn saveTree(a: Alloc, im: fs.Image, nodes: []const ?Node, qid: u64, owned: []u8,
     @memset(after, null);
     const buf = try a.alloc(u8, im.header.block_size);
     defer a.free(buf);
-    var t = Tx{ .snapshots = snapshots, .a = a, .im = im, .nodes = nodes, .owned = owned, .buf = buf, .before = prior, .after = after, .pending = pending };
+    var t = Tx{ .iso = iso, .snapshots = snapshots, .a = a, .im = im, .nodes = nodes, .owned = owned, .buf = buf, .before = prior, .after = after, .pending = pending };
     defer t.blocks.deinit(a);
     const root = try t.root();
     try t.commit(root, qid);
@@ -730,7 +739,7 @@ pub const Editor = struct {
             if (mark.* != 2) continue;
             const addr: u32 = @intCast(i);
             const label = try e.im.label(addr);
-            if (label.close > low) continue;
+            if (label.isoReserved() or label.close > low) continue;
             try file.writePositionalAll(d.io, &clear, try h.labelOffset(addr));
             mark.* = 0;
         }
@@ -772,8 +781,49 @@ pub const Editor = struct {
         }
         if (changed) try e.flush();
     }
+    /// Import an ISO catalogue whose data blocks have already been
+    /// validated and reserved. The initial snapshot keeps those blocks.
+    pub fn importIso(e: *Editor, entries: []const ram.ImageEntry, base: u64, zone: ?Str) !void {
+        const start = e.nodes.items.len;
+        const size = try std.math.add(usize, start, entries.len);
+        try e.nodes.resize(e.a, size);
+        @memset(e.nodes.items[start..], null);
+        try e.prior.resize(e.a, size);
+        @memset(e.prior.items[start..], null);
+        const iso = try e.a.alloc(?u32, size);
+        defer e.a.free(iso);
+        @memset(iso, null);
+        const active = e.find(0, "active") orelse return error.BadRoot;
+        for (entries[1..], 1..) |entry, i| {
+            if (entry.parent >= i) return error.BadRecord;
+            const parent = if (entry.parent == 0) active else start + entry.parent;
+            var s = entry.stat;
+            s.qid.path = e.qid;
+            e.qid += 1;
+            s.mode &= dir | 0o777;
+            s.muid = s.uid;
+            const index = start + i;
+            e.nodes.items[index] = try Node.init(e.a, parent, s);
+            const node = &e.nodes.items[index].?;
+            if (node.isDir()) {
+                node.stat.length = 0;
+            } else if (s.length > 0) {
+                e.total += s.length;
+                if (e.total >= max_file / 2) return error.FileTooBig;
+                const offset = entry.offset - base;
+                const bs = e.im.header.block_size;
+                iso[index] = @intCast(offset / bs);
+                try node.resize(e.a, @intCast(s.length));
+                try e.im.disk.read(e.im.header.blockOffset(e.im.header.data) + offset, node.data.items);
+            }
+        }
+        try saveTree(e.a, e.im, e.nodes.items, e.qid, e.owned, e.prior.items, e.snapshots, iso);
+        e.im.super.qid = e.qid;
+        try e.snapshot("", zone, null);
+    }
+
     pub fn flush(e: *Editor) !void {
-        try saveTree(e.a, e.im, e.nodes.items, e.qid, e.owned, e.prior.items, e.snapshots);
+        try saveTree(e.a, e.im, e.nodes.items, e.qid, e.owned, e.prior.items, e.snapshots, &.{});
         e.im.super.qid = e.qid;
     }
 };

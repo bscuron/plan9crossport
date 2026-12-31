@@ -7,7 +7,7 @@ const Disk = @import("diskfs.zig").Disk;
 const Entry = server.ImageEntry;
 const Sector = [2048]u8;
 const Format = enum { iso9660, joliet, plan9, ridge };
-const Options = struct { plan9: bool = true, joliet: bool = true, rock: bool = true };
+const Options = struct { plan9: bool = true, joliet: bool = true, rock: bool = true, lengths: bool = false };
 
 fn number(p: Str) u32 {
     return std.mem.readInt(u32, p[0..4], .little);
@@ -151,7 +151,7 @@ const Image = struct {
         while (i < self.entries.items.len) : (i += 1) {
             const dir = self.entries.items[i];
             if (dir.stat.qid.kind == 0) continue;
-            self.entries.items[i].stat.length = 0;
+            if (!options.lengths) self.entries.items[i].stat.length = 0;
             var pos: u64 = 0;
             while (pos < dir.stat.length) {
                 const off = dir.offset + pos;
@@ -178,6 +178,15 @@ const Image = struct {
         }
     }
 };
+
+/// Retain directory sizes for hybrid Fossil layout checks. The caller
+/// owns the arena backing this catalogue and all names.
+pub fn plan9Entries(a: Allocator, disk: Disk) ![]Entry {
+    var image = Image{ .disk = disk, .a = a };
+    try image.index(.{ .joliet = false, .rock = false, .lengths = true });
+    if (image.format != .plan9 or image.block != 2048) return error.NotPlan9Iso;
+    return image.entries.items;
+}
 
 pub fn run(io: Io, a: Allocator, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var options: Options = .{};
