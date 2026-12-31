@@ -2,7 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 const meta = @import("metadata.zig");
-const cwd = Io.Dir.cwd();
 const Item = struct {
     name: Str,
     time: i64,
@@ -20,7 +19,7 @@ const News = struct {
     out: *Io.Writer,
     fn print(n: News, name: Str) !void {
         const path = try std.fs.path.join(n.a, &.{ n.root, name });
-        const file = cwd.openFile(n.io, path, .{}) catch |err| {
+        const file = Io.Dir.cwd().openFile(n.io, path, .{}) catch |err| {
             std.debug.print("news: {s}: {s}\n", .{ path, meta.errorText(err) });
             return;
         };
@@ -50,14 +49,14 @@ const News = struct {
         var since: i64 = std.math.minInt(i64);
         if (n.home) |home| {
             const marker = try std.fs.path.join(n.a, &.{ home, "lib", "newstime" });
-            if (cwd.statFile(n.io, marker, .{})) |info| {
+            if (Io.Dir.cwd().statFile(n.io, marker, .{})) |info| {
                 since = info.mtime.toSeconds();
             } else |_| {}
             if (mode == 0) {
-                if (cwd.createFile(n.io, marker, .{})) |file| file.close(n.io) else |_| {}
+                if (Io.Dir.cwd().createFile(n.io, marker, .{})) |file| file.close(n.io) else |_| {}
             }
         }
-        const dir = cwd.openDir(n.io, n.root, .{ .iterate = true }) catch |err| {
+        const dir = Io.Dir.cwd().openDir(n.io, n.root, .{ .iterate = true }) catch |err| {
             std.debug.print("news: {s}: {s}\n", .{ n.root, meta.errorText(err) });
             return 1;
         };
@@ -85,7 +84,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
     defer arena.deinit();
     const a = arena.allocator();
     const base = env.get("PLAN9") orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
-    const n = News{ .io = io, .a = a, .root = try std.fs.path.join(a, &.{ base, "news" }), .home = env.get("HOME"), .zone = env.get("timezone"), .db = cwd.readFileAlloc(io, "/etc/passwd", a, .limited(1 << 24)) catch "", .out = out };
+    const n = News{ .io = io, .a = a, .root = try std.fs.path.join(a, &.{ base, "news" }), .home = env.get("HOME"), .zone = env.get("timezone"), .db = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", a, .limited(1 << 24)) catch "", .out = out };
     var args = argv;
     if (args.len == 0) return n.list(0);
     while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
