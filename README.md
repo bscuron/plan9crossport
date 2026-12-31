@@ -1119,8 +1119,12 @@ For Acme, run `python3 tests/acme-mouse.py zig-out` or
 `python3 tests/acme-mouse.py zig-out/windows --wine`. Add `--output DIR`
 to retain screenshots. The test starts Paint from interactive rc,
 checks that the shell remains usable, verifies the Cmd popup and a PNG
-export, then exercises Acme scrolling,
-right-click searches, middle-button execution, column dragging and Delcol.
+export, then exercises Acme scrolling, right-click searches, middle-button
+execution, column dragging and Delcol. Run
+`python3 tests/acme-mouse.py --reference-paint "$PLAN9"` with the original
+installation to recheck the four 900×600 frames on a private display.
+The reference check stops before submitting the command. The Zig builds
+also submit it and verify the exported PNG in a temporary directory.
 
 Both Rio scripts use private 1280×800 Xvfb sessions and verify
 interactive rc output. The reference script runs the installed rio with
