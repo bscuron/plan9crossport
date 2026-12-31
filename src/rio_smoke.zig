@@ -16,6 +16,10 @@ extern "user32" fn FindWindowExW(?HWND, ?HWND, Wide, ?Wide) callconv(.winapi) ?H
 extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
 extern "user32" fn GetWindowRect(HWND, *Rect) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
+extern "user32" fn GetWindowLongW(HWND, i32) callconv(.winapi) u32;
+extern "user32" fn SetWindowLongW(HWND, i32, u32) callconv(.winapi) u32;
+extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
+extern "user32" fn IsZoomed(HWND) callconv(.winapi) i32;
 extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
 extern "user32" fn IsWindow(HWND) callconv(.winapi) i32;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) ?HWND;
@@ -371,6 +375,13 @@ pub fn main(init: std.process.Init) !void {
     if (GetWindowRect(first, &after) == 0 or !std.meta.eql(before, after)) return error.GeometryNotRestored;
     std.debug.print("delete and exit restore passed\n", .{});
 
+    // Model an independent app with custom chrome. It still provides
+    // sizing and maximize controls but no standard caption.
+    const custom = (GetWindowLongW(first, -16) & ~@as(u32, 0xc00000)) | 0x80000000;
+    if (SetWindowLongW(first, -16, custom) == 0) return error.StyleFailed;
+    _ = SetWindowPos(first, null, 0, 0, 0, 0, 0x37);
+    _ = ShowWindow(first, 3);
+    if (IsZoomed(first) == 0) return error.MaximizeFailed;
     // One desktop has no button 2 popup except for Shift-Control.
     var blit = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ args[1], "-nostalgia", "-debug", "-font", "nonexistent-font-for-rio" } });
     defer if (blit.id) |id| {
@@ -382,6 +393,8 @@ pub fn main(init: std.process.Init) !void {
     const edge = try waitForWindow(blit_pid, wide("Plan9RioFrame"));
     var rect: Rect = undefined;
     if (GetWindowRect(edge, &rect) == 0 or (rect.right - rect.left != 3 and rect.bottom - rect.top != 3)) return error.WrongBlitBorder;
+    if (IsZoomed(first) != 0 or GetWindowLongW(first, -16) & 0xc40000 != 0x40000) return error.CustomFrameLost;
+
     const xy = (220 << 16) | 320;
     if (PostMessageW(host, 0x207, 0x1c, xy) == 0) return error.PostFailed;
     const popup = try waitForWindow(blit_pid, wide("Plan9RioMenu"));
@@ -397,5 +410,9 @@ pub fn main(init: std.process.Init) !void {
         Sleep(50);
     } else return error.ExitFailed;
     if (!(try blit.wait(init.io)).success()) return error.RioFailed;
+    if (IsZoomed(first) == 0) return error.MaximizeNotRestored;
+    _ = ShowWindow(first, 9);
+    try expectBox(first, before);
+    std.debug.print("Maximized captionless client adoption and restoration passed\n", .{});
     std.debug.print("Blit frames and Shift-Control version popup passed\n", .{});
 }

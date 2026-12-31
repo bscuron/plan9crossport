@@ -60,16 +60,6 @@ extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.
 extern "user32" fn GetWindowRect(HWND, *Rect) callconv(.winapi) i32;
 extern "user32" fn GetWindowLongW(HWND, i32) callconv(.winapi) u32;
 extern "user32" fn SetWindowLongW(HWND, i32, u32) callconv(.winapi) u32;
-const Placement = extern struct {
-    length: u32 = @sizeOf(Placement),
-    flags: u32 = 0,
-    show: u32 = 0,
-    min: Point = .{},
-    max: Point = .{},
-    normal: Rect = undefined,
-};
-extern "user32" fn GetWindowPlacement(HWND, *Placement) callconv(.winapi) i32;
-extern "user32" fn SetWindowPlacement(HWND, *const Placement) callconv(.winapi) i32;
 extern "user32" fn MapWindowPoints(?HWND, ?HWND, *Point, u32) callconv(.winapi) i32;
 extern "user32" fn GetCapture() callconv(.winapi) ?HWND;
 extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
@@ -167,7 +157,7 @@ const Saved = struct {
     style: u32,
     ex: u32,
     r: Rect,
-    maximized: ?Placement = null,
+    maximized: bool = false,
     stripped: bool = false,
 };
 
@@ -300,7 +290,7 @@ const Client = struct {
     fn fitMaximized(h: HWND, r: Rect) void {
         const areas = active.?.areas.items;
         const a = if (areas.len != 0) areas[monitors.nearest(areas, r)] else workarea();
-        _ = ShowWindow(h, 9);
+        if (IsZoomed(h) != 0) _ = ShowWindow(h, 9);
         _ = SetWindowPos(h, null, a.left + border, a.top + border, a.right - a.left - 2 * border, a.bottom - a.top - 2 * border, 0x34);
     }
     fn syncFrame(c: *Client) void {
@@ -349,11 +339,6 @@ const Client = struct {
         var r: Rect = undefined;
         if (GetWindowRect(h, &r) == 0) return false;
         c.saved = .{ .style = GetWindowLongW(h, -16), .ex = GetWindowLongW(h, -20), .r = r };
-        if (IsZoomed(h) != 0) {
-            var placement: Placement = .{};
-            if (GetWindowPlacement(h, &placement) == 0) return false;
-            c.saved.maximized = placement;
-        }
         const shift: i32 = @intCast((order % 7) * 24 + 14);
         const work = workarea();
         var b = Box{ .x = if (launched) work.left + shift else r.left, .y = if (launched) work.top + shift else r.top, .w = r.right - r.left, .h = r.bottom - r.top };
@@ -365,6 +350,18 @@ const Client = struct {
             };
         }
         c.box = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        // Query the actual restored rectangle in screen coordinates.
+        // SetWindowPlacement does not restore another process's normal
+        // rectangle reliably under Wine. Save it before changing styles.
+        if (IsZoomed(h) != 0) {
+            _ = ShowWindow(h, 9);
+            if (IsZoomed(h) != 0 or GetWindowRect(h, &c.saved.r) == 0) {
+                _ = ShowWindow(h, 3);
+                c.destroyFrames();
+                return false;
+            }
+            c.saved.maximized = true;
+        }
         // Remove only native nonclient edges. Keep application menus and
         // taskbar membership. Never change the parent or owner.
         // Chromium and other custom frames use these style bits for
@@ -372,13 +369,15 @@ const Client = struct {
         if (!custom and c.saved.style & caption == caption) {
             const next = (c.saved.style & ~@as(u32, caption | thick_frame)) | 0x80000000;
             if (SetWindowLongW(h, -16, next) == 0) {
+                if (c.saved.maximized) _ = ShowWindow(h, 3);
                 c.destroyFrames();
                 return false;
             }
             c.saved.stripped = true;
             _ = SetWindowLongW(h, -20, c.saved.ex & ~@as(u32, 0x20301));
         }
-        if (launched) c.layout(host, b) else if (c.saved.maximized != null) {
+        if (launched) c.layout(host, b) else if (c.saved.maximized) {
+            fitMaximized(h, r);
             c.syncFrame();
         } else {
             _ = SetWindowPos(h, null, b.x + border, b.y + border, @max(1, b.w - border * 2), @max(1, b.h - border * 2), 0x34);
@@ -397,14 +396,10 @@ const Client = struct {
                 _ = SetWindowLongW(h, -16, (style & ~@as(u32, 0x80c40000)) | (c.saved.style & 0x80c40000));
                 _ = SetWindowLongW(h, -20, GetWindowLongW(h, -20) | (c.saved.ex & 0x20301));
             }
-            if (c.saved.maximized) |placement| {
-                // Restore the normal rectangle too, so Restore Down works.
-                _ = SetWindowPos(h, null, 0, 0, 0, 0, 0x37);
-                _ = SetWindowPlacement(h, &placement);
-                return;
-            }
             _ = SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x34);
-            if (!c.visible(desktop)) _ = ShowWindow(h, 4);
+            if (c.saved.maximized) {
+                _ = ShowWindow(h, 3);
+            } else if (!c.visible(desktop)) _ = ShowWindow(h, 4);
         }
     }
     fn live(c: Client) bool {
