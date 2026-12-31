@@ -88,6 +88,12 @@ const Parser = struct {
     re: Regex,
     rest: Str,
     groups: usize = 0,
+    message: Str = "bad regular expression",
+
+    fn invalid(p: *Parser, message: Str) error{InvalidPattern} {
+        p.message = message;
+        return error.InvalidPattern;
+    }
 
     fn emit(p: *Parser, op: Op) !usize {
         const pc = p.re.code.items.len;
@@ -113,6 +119,9 @@ const Parser = struct {
     }
 
     fn class(p: *Parser) !Op {
+        errdefer {
+            p.message = "malformed '[]'";
+        }
         const negated = p.take('^');
         const start = p.re.ranges.items.len;
         while (!p.take(']')) {
@@ -132,25 +141,28 @@ const Parser = struct {
     fn atom(p: *Parser) ParseError!Fragment {
         if (!p.re.options.literal and p.take('(')) {
             p.groups += 1;
-            if (p.groups >= 128) return error.TooManyGroups;
+            if (p.groups >= 128) {
+                p.message = "too many subexpressions";
+                return error.TooManyGroups;
+            }
             const group = p.groups;
             const start = try p.emit(.{ .open = group });
             const inner = try p.expression();
-            if (!p.take(')')) return error.InvalidPattern;
+            if (!p.take(')')) return p.invalid("unmatched left paren");
             const tail = try p.emit(.{ .close = group });
             p.link(start, inner.start);
             p.link(inner.tail, tail);
             return .{ .start = start, .tail = tail };
         }
         const op: Op = if (p.re.options.literal) .{ .char = try p.rune() } else if (p.take('[')) try p.class() else if (p.take('^')) .bol else if (p.take('$')) .eol else if (p.take('.')) .dot else switch (p.rest[0]) {
-            '*', '+', '?' => return error.InvalidPattern,
+            inline '*', '+', '?' => |op| return p.invalid("missing operand for " ++ &[_]u8{op}),
             else => .{ .char = try p.rune() },
         };
         const pc = try p.emit(op);
         return .{ .start = pc, .tail = pc };
     }
 
-    fn sequence(p: *Parser) ParseError!Fragment {
+    fn sequence(p: *Parser, after_bar: bool) ParseError!Fragment {
         var result: ?Fragment = null;
         while (p.rest.len != 0) {
             if (!p.re.options.literal and (p.rest[0] == ')' or p.rest[0] == '|')) break;
@@ -171,13 +183,22 @@ const Parser = struct {
             }
             result = item;
         }
-        return result orelse error.InvalidPattern;
+        if (result) |frag| return frag;
+        if (p.rest.len != 0 and p.rest[0] == ')' and p.groups == 0)
+            return p.invalid("unmatched right paren");
+        if (after_bar or (p.rest.len != 0 and p.rest[0] == '|'))
+            return p.invalid("missing operand for |");
+        // A previous operand can satisfy the open parenthesis on the
+        // Plan 9 operator stack. It then fails at the final balance check.
+        if (p.re.code.items.len > p.groups)
+            return p.invalid(if (p.rest.len == 0) "unmatched left paren" else "missing operand for ");
+        return p.invalid("missing operand for (");
     }
 
     fn expression(p: *Parser) ParseError!Fragment {
-        var left = try p.sequence();
+        var left = try p.sequence(false);
         while (p.take('|')) {
-            const right = try p.sequence();
+            const right = try p.sequence(true);
             const split = try p.emit(.{ .split = left.start });
             p.link(split, right.start);
             const tail = try p.emit(.jump);
@@ -190,10 +211,26 @@ const Parser = struct {
 };
 
 pub fn compile(alloc: Allocator, pattern: Str, options: Options) ParseError!Regex {
-    var p = Parser{ .re = .{ .alloc = alloc, .options = options }, .rest = pattern };
+    var message: Str = undefined;
+    return compileDiagnostic(alloc, pattern, options, &message);
+}
+
+/// Return the libregexp parser's diagnostic separately from the Zig error.
+pub fn compileDiagnostic(alloc: Allocator, pattern: Str, options: Options, message: *Str) ParseError!Regex {
+    // nextc reads a dangling escape as the expression terminator.
+    const escapes = pattern.len - std.mem.trimEnd(u8, pattern, "\\").len;
+    const source = pattern[0 .. pattern.len - escapes % 2];
+    var p = Parser{ .re = .{ .alloc = alloc, .options = options }, .rest = source };
+    errdefer {
+        message.* = p.message;
+    }
     errdefer p.re.deinit();
+    if (source.len == 0) {
+        p.re.start = try p.emit(.accept);
+        return p.re;
+    }
     const frag = try p.expression();
-    if (p.rest.len != 0) return error.InvalidPattern;
+    if (p.rest.len != 0) return p.invalid("unmatched right paren");
     p.link(frag.tail, try p.emit(.accept));
     p.re.start = frag.start;
     return p.re;
@@ -505,4 +542,17 @@ test "rune substitution handles captured spans, missing groups, escapes and boun
     try std.testing.expectEqual(0, buf[2]);
     try std.testing.expectEqual(0, m.substituteRunes(input, replacement, buf[0..0]).len);
     try std.testing.expectEqualSlices(u21, &.{'λ'}, m.substituteRunes(input, &.{ 'λ', 0, 'x' }, &buf));
+}
+
+test "regcomp accepts empty expressions and consumes a final escape as end" {
+    for ([_]Str{ "", "\\" }) |pattern| {
+        var re = try compile(std.testing.allocator, pattern, .{});
+        defer re.deinit();
+        const hit = (try re.find("ab", 1)).?;
+        try std.testing.expectEqual(Span{ .start = 1, .end = 1 }, hit.groups[0].?);
+    }
+    var re = try compile(std.testing.allocator, "\\\\", .{});
+    defer re.deinit();
+    try std.testing.expect((try re.find("ab", 0)) == null);
+    try std.testing.expect((try re.find("a\\b", 0)) != null);
 }

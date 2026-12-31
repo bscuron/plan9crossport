@@ -113,6 +113,17 @@ for suffix in aa ab; do
     rm "$tmp/ref$suffix" "$tmp/got$suffix"
 done
 test ! -e "$tmp/gotac"
+compare split "$tmp/missing"
+compare split -f "$tmp/missing/piece"
+for pattern in '[' '[a-]' 'a(' 'a)' 'a|' '*' '+' '?'; do
+    compare split -e "$pattern" -f "$tmp/piece"
+done
+printf 'a\nb\n' | "$ref/split" -e '' -f "$tmp/ref"
+printf 'a\nb\n' | "$nine" split -e '' -f "$tmp/got"
+for suffix in aa ab; do
+    cmp "$tmp/ref$suffix" "$tmp/got$suffix"
+    rm "$tmp/ref$suffix" "$tmp/got$suffix"
+done
 printf 'before\nfile One\n1\nfile TWO\n2\n' > "$tmp/lines"
 "$ref/split" -ix -e '^file' -f "$tmp/ref" "$tmp/lines"
 "$nine" split -ix -e '^file' -f "$tmp/got" "$tmp/lines"
