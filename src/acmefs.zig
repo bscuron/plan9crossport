@@ -3008,7 +3008,8 @@ const View = struct {
                 sweep.point = at;
                 return;
             }
-            if (offset >= f.count()) return;
+            // Past the last glyph frcharofpt returns the tag's end.
+            // B2 and B3 can expand backwards to the final word there.
             v.sweep = Sweep.start(w, true, at, v.buttons, v.shift);
             return;
         }
@@ -4391,7 +4392,9 @@ const View = struct {
             w.tag_expanded = down;
             return;
         }
-        if (m.x < rect.min.x) return;
+        // Only the scrollbar itself consumes the wheel. The four
+        // pixels between it and the text belong to the body.
+        if (m.x < v.pane(col).min.x + v.scroll_width) return;
         const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
         if (lines == 0) return;
         const amount = draw.mousescrollsize(v.host.wheel_setting, lines);
@@ -7114,6 +7117,15 @@ test "middle button sweeps command text and cancels on a right chord or a concur
     try v.paint();
     try v.mouse(.{ .buttons = 0, .x = 700, .y = y - v.top, .time = 7 });
     try t.expectEqual(7, w.tabstop);
+    try w.write(&h, .tag, " word");
+    w.readers = 1;
+    for ([_]u32{ 2, 4 }, [_]Str{ "Mx", "Ml" }) |button, event| {
+        w.events.clearRetainingCapacity();
+        try v.mouse(.{ .buttons = button, .x = 725, .y = y - v.top, .time = 8 });
+        try v.mouse(.{ .buttons = 0, .x = 725, .y = y - v.top, .time = 9 });
+        try t.expect(std.mem.startsWith(u8, w.events.items, event));
+        try t.expect(std.mem.endsWith(u8, w.events.items, " 0 4 word\n"));
+    }
 }
 
 test "middle-left Acme chord supplies a selection from another file and its rune address" {
@@ -7721,6 +7733,12 @@ test "scrollbar repeats after debounce without mouse motion and stops on button 
     try t.expectEqual(206, w.origin);
     try v.mouse(.{ .buttons = 0, .x = 30, .y = y, .time = 10 });
     try t.expectEqual(zero, w.dot);
+    w.origin = 0;
+    for ([_]i32{ 11, 12, 15, 16 }, [_]usize{ 0, 3, 6, 9 }) |x, expected| {
+        try v.mouse(.{ .buttons = 16, .x = x, .y = point, .time = 11 });
+        try v.mouse(.{ .buttons = 0, .x = x, .y = point, .time = 12 });
+        try t.expectEqual(expected, w.origin);
+    }
 }
 
 test "Acme cancels tag drags on extra buttons without changing focus or opening empty panes" {
