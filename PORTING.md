@@ -84,7 +84,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
 | `bin/src` | 1 | Partial (scripts, PATH, -n and -s, embedded ELF, PE and Mach-O DWARF and B. PDB and external debug files pending) |
 | `bin/ssam` | 1 | Partial (stream editing, -n, -e, -f. Shares sam command limits) |
-| `bin/stack` | 1 | Pending |
+| `bin/stack` | 1 | Partial (core files, PIDs, matching psu entries, db arguments and command input. Compared with the script using a stand-in debugger. Needs external db until the debugger is ported) |
 | `bin/start` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/stop` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/tref` | 1 | Partial (inputfile assignments and reference substitution) |
