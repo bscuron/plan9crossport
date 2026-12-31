@@ -72,6 +72,7 @@ const Editor = struct {
     quiet: bool = true,
     substitution: ?Range = null,
     scratch: Alloc = std.heap.page_allocator,
+    loaded: bool = false,
     io: ?Io = null,
     name: Str = "",
     saved: ?Str = null,
@@ -395,6 +396,81 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     try command.writer.writeByte('/');
     return command.written();
 }
+const Menu = struct {
+    a: Alloc,
+    io: Io,
+    out: *Io.Writer,
+    scratch: Alloc,
+    files: std.ArrayList(*Editor) = .empty,
+    current: ?*Editor = null,
+    fn find(m: *Menu, path: Str) ?*Editor {
+        for (m.files.items) |e| if (std.mem.eql(u8, e.name, path)) return e;
+        return null;
+    }
+    fn add(m: *Menu, path: Str) !*Editor {
+        if (m.find(path)) |e| return e;
+        const e = try m.a.create(Editor);
+        e.* = .{ .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .saved = "", .dot = span(0, 0) };
+        var i: usize = 0;
+        while (i < m.files.items.len and std.mem.lessThan(u8, m.files.items[i].name, path)) i += 1;
+        try m.files.insert(m.a, i, e);
+        return e;
+    }
+    fn display(m: *Menu, e: *Editor) void {
+        std.debug.print("{c}-{c} {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), @as(u8, if (e == m.current) '.' else ' '), e.name });
+    }
+    fn load(m: *Menu, e: *Editor) void {
+        if (e.loaded) return;
+        e.loaded = true;
+        m.display(e);
+        if (e.name.len == 0) return;
+        e.text = Io.Dir.cwd().readFileAlloc(m.io, e.name, m.a, .unlimited) catch |err| {
+            std.debug.print("?can't open \"{s}\": {s}\n", .{ e.name, @import("metadata.zig").errorText(err) });
+            return;
+        };
+        e.saved = e.text;
+    }
+    fn dirty(m: *Menu) bool {
+        for (m.files.items) |e| if (e.dirty()) return true;
+        return false;
+    }
+    fn command(m: *Menu, line: Str) !void {
+        const op = line[0];
+        const arg = std.mem.trim(u8, line[1..], " \t");
+        switch (op) {
+            'n' => for (m.files.items) |e| m.display(e),
+            'b', 'B' => {
+                const target = if (op == 'B') try m.add(arg) else m.find(arg) orelse {
+                    std.debug.print("?not in menu: \"{s}\"\n", .{arg});
+                    return;
+                };
+                m.current = target;
+                if (target.loaded) m.display(target) else m.load(target);
+            },
+            'D' => {
+                const target = (if (arg.len == 0) m.current else m.find(arg)) orelse return error.NoFile;
+                if (target.dirty()) return error.Changed;
+                for (m.files.items, 0..) |e, i| if (e == target) {
+                    _ = m.files.orderedRemove(i);
+                    if (m.current == target) m.current = null;
+                    break;
+                };
+            },
+            'X', 'Y' => {
+                var p = Parser{ .s = arg };
+                var filter = if (line.len > 1 and !std.ascii.isWhitespace(line[1])) try re.compile(m.scratch, try p.field(m.a, p.take(), .pattern), .{}) else null;
+                defer if (filter) |*r| r.deinit();
+                p.skip();
+                for (m.files.items) |e| {
+                    if (filter) |*r| if ((try r.find(e.name, 0) != null) != (op == 'X')) continue;
+                    m.load(e);
+                    try e.command(if (p.s.len == 0) "f" else p.s);
+                }
+            },
+            else => try (m.current orelse return error.NoFile).command(line),
+        }
+    }
+};
 fn usage() u8 {
     std.debug.print("usage: ssam [-n] [-e script] [-f sfile] [ file ... ]\n", .{});
     return 1;
@@ -442,29 +518,33 @@ pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
     var buf: [8192]u8 = undefined;
     var reader = Io.File.stdin().readerStreaming(io, &buf);
     if (stream and args.len == 0) _ = try reader.interface.streamRemaining(&input.writer);
-    for (args) |file| {
-        try input.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited));
-        if (!stream) break;
+    var menu = Menu{ .a = a, .io = io, .scratch = gpa, .out = out };
+    if (stream) {
+        for (args) |file| try input.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited));
+    } else {
+        for (args) |file| _ = try menu.add(file);
+        if (args.len == 0) _ = try menu.add("");
+        menu.current = menu.files.items[0];
+        menu.load(menu.current.?);
     }
-    const name: Str = if (args.len != 0) args[0] else "";
-    var e = Editor{ .io = io, .name = if (stream) "" else name, .saved = input.written(), .a = a, .out = out, .text = input.written(), .dot = span(0, if (stream) input.written().len else 0), .scratch = gpa, .quiet = stream };
-    e.status();
+    var e = Editor{ .io = io, .saved = input.written(), .a = a, .out = out, .text = input.written(), .dot = span(0, input.written().len), .scratch = gpa };
     var source = Io.Reader.fixed(script.written());
     const commands = if (stream) &source else &reader.interface;
     var warned = false;
     while (try readCommand(a, commands, 0)) |raw| {
         const line = if (raw.len == 0) @as(Str, "+p") else raw;
         if (std.mem.eql(u8, line, "q")) {
-            if (stream or warned or !e.dirty()) break;
+            if (stream or warned or !menu.dirty()) break;
             std.debug.print("?changed files\n", .{});
             warned = true;
             continue;
         }
-        e.command(line) catch |err| {
+        (if (stream) e.command(line) else menu.command(line)) catch |err| {
             if (!stream) std.debug.print("?{s}\n", .{@as(Str, switch (err) {
                 error.Substitution => "substitution",
                 error.Address => "address range",
                 error.Search => "search",
+                error.NoFile => "no current file",
                 error.Changed => "changes to file",
                 error.NoName => "no file name",
                 else => "command",
@@ -473,7 +553,7 @@ pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
         };
         try out.flush();
     }
-    if (!stream and !warned and e.dirty()) std.debug.print("?changed files\n", .{});
+    if (!stream and !warned and menu.dirty()) std.debug.print("?changed files\n", .{});
     if (print) try out.writeAll(e.text);
     return 0;
 }

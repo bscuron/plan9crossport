@@ -841,3 +841,5 @@ compare sam -d "$tmp/lines"
 printf '1w %s\n' "$tmp/created" > "$tmp/input"
 compare sam -d "$tmp/lines"
 test "$(cat "$tmp/created")" = aa
+printf 'n\nX ,p\nb %s\nn\n' "$tmp/lines" > "$tmp/input"
+compare sam -d "$tmp/lines" "$tmp/created"

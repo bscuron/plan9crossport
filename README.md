@@ -160,7 +160,7 @@ are separate processes and require an installation of their own.
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
 | `B`, `E` | Open paths at an optional line in sam or via plumbing. E waits for the first file to change. |
 | `bundle` | Generate a self-extracting shell archive of text files |
-| `sam -d`, `ssam` | Apply addressed edits, substitutions, loops and undo in a single text buffer |
+| `sam -d`, `ssam` | Apply addressed edits, substitutions, loops and undo across text buffers |
 | `samsave` | Save recovered editor text with a prompt or `-f` |
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
