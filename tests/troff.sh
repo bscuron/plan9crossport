@@ -109,7 +109,7 @@ for name in echo basename comm calendar hget look plot sleep tail cat seq p wint
     "$(dirname "$nine")/man" -n 1 "$name" >"$tmp/have"
     cmp "$tmp/want" "$tmp/have"
 done
-for name in lex fmt paint label; do
+for name in lex fmt paint label col ssam kill ps git xd yesterday; do
     page="$PLAN9/man/man1/$name.1"
     "$ref/troff" -N -man "$page" >"$tmp/want"
     "$nine" troff -N -man "$page" >"$tmp/have"
