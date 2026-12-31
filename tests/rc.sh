@@ -52,3 +52,21 @@ echo 'echo $#* $0 $*' > "$HOME/lib/profile"
 "$PLAN9/bin/rc" -c "$script" outer >"$tmp/ref"
 "$bin/rc" -c "$script" outer >"$tmp/out"
 cmp "$tmp/ref" "$tmp/out"
+script='for(i in α.txt other z foo){
+    switch($i){
+    case [α-δ].txt *.md
+        echo text $i
+        echo case
+    case other xxx
+        switch($i){case other; echo nested; case *; echo bad}
+    case z
+    case *
+        echo fallback $i
+    }
+}
+switch(a b){case a; echo bad; case a?b; echo joined}
+switch(){case *; echo empty}
+switch(a){case z; echo bad}'
+"$PLAN9/bin/rc" -c "$script" >"$tmp/ref"
+"$bin/rc" -c "$script" >"$tmp/out"
+cmp "$tmp/ref" "$tmp/out"

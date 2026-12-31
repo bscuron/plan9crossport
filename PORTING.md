@@ -220,7 +220,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11, AppKit and Win32, Times fonts, drawing primitives, magnification, offsets and split views. Tracking, custom fonts and MAP files pending) |
 | `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
-| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, rune-aware patterns and filename expansion. Job control, signal traps and full startup behavior pending) |
+| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, switch and nested case matching, rune-aware patterns and filename expansion. Job control, signal traps and full startup behavior pending) |
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
