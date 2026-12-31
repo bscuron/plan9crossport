@@ -260,7 +260,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
-| `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Mailbox editing, live updates, filtering, composition and transport still pending) |
+| `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, unvac including incremental restore, vacfs over stdio or namespace, advanced archive options and native mounts pending) |
 | `src/cmd/vbackup` | 28 | Pending |

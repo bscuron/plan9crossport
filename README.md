@@ -94,6 +94,7 @@ are separate processes and require an installation of their own.
 | `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. Interactive windows are pending. |
 | `upas/aliasmail [-df] [-n namefiles] names ...` | Resolve system aliases and local self references. |
 | `upas/filter [-hb] recipient mailbox [regexp mailbox ...]` | Select a local mailbox by sender, header or message pattern and append under an exclusive lock. |
+| `upas/marshal -o draft [-8n] [-s subject] [-C cc] [-t type] [-a file] [-A inline] [recipients ...]` | Compose an offline MIME draft. Use -o - for stdout. Delivery is unavailable. |
 | `auxpm [-mpercent] [files ...]` | Single-column troff page composition with margins, spacing and page titles. |
 | `troff2png [troff options] [files ...]` | Render a cropped manuscript page with embedded Times bitmap fonts at 144 dpi. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
