@@ -93,6 +93,7 @@ const Document = struct {
 const Window = struct {
     doc: *Document,
     name_len: usize = 0,
+    includes: std.ArrayList(Str) = .empty,
     fixed: bool = false,
     custom: ?*CustomFont = null,
     frame_width: ?i32 = null,
@@ -250,7 +251,31 @@ const Window = struct {
         w.doc = source.doc;
         w.doc.views.appendAssumeCapacity(w);
     }
+    fn copyIncludes(w: *Window, a: Alloc, source: *Window) !void {
+        try w.includes.ensureUnusedCapacity(a, source.includes.items.len);
+        for (source.includes.items) |dir| w.includes.appendAssumeCapacity(try a.dupe(u8, dir));
+    }
+    fn addInclude(w: *Window, h: *Host, dir: Str) !void {
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        const name = w.tag.items[0..w.name_len];
+        const parent = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
+        for ([_]Str{ cwd, parent }, 0..) |base, i| {
+            const full = try std.fs.path.resolve(h.a, &.{ cwd, base, dir });
+            const info = Io.Dir.cwd().statFile(h.io, full, .{}) catch |err| {
+                h.a.free(full);
+                if (i == 0 and err == error.FileNotFound and !std.fs.path.isAbsolute(dir)) continue;
+                return err;
+            };
+            errdefer h.a.free(full);
+            if (info.kind != .directory) return error.NotDir;
+            try w.includes.append(h.a, full);
+            return;
+        }
+    }
     fn deinit(w: *Window, a: Alloc) void {
+        for (w.includes.items) |dir| a.free(dir);
+        w.includes.deinit(a);
         w.clearDump(a);
         w.clearFont(a);
         w.detach(a);
@@ -607,6 +632,7 @@ const Host = struct {
         w.column = source.column;
         w.dot = source.dot;
         w.origin = source.origin;
+        try w.copyIncludes(h.a, source);
         try w.share(h.a, source);
         h.logWindow(w, "zerox");
         return w;
@@ -1690,7 +1716,7 @@ const View = struct {
         }
     }
     fn builtin(text: Str) bool {
-        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " ID Indent Tab Send", ' ');
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " ID Incl Indent Tab Send", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
@@ -1700,6 +1726,13 @@ const View = struct {
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
         if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
+        if (eq(cmd, "Incl")) {
+            var paths = std.mem.tokenizeAny(u8, arg, " \t");
+            while (paths.next()) |dir| w.addInclude(v.host, dir) catch |err| {
+                v.warning = @errorName(err);
+            };
+            return;
+        }
         if (eq(cmd, "Tab")) {
             const n = std.fmt.parseInt(u16, arg, 10) catch 0;
             if (n != 0) w.tabstop = n else v.warning = "Expected a positive tab width";
@@ -1737,6 +1770,13 @@ const View = struct {
     fn execute(v: *View, w: *Window, cmd: Str) !void {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
+        if (eq(cmd, "Incl")) {
+            if (w.includes.items.len == 0) return;
+            const paths = try std.mem.join(v.host.a, " ", w.includes.items);
+            defer v.host.a.free(paths);
+            try v.host.output(w.id, paths);
+            return v.host.output(w.id, "\n");
+        }
         if (eq(cmd, "Tab") or eq(cmd, "ID")) {
             const a = v.host.a;
             const msg = if (eq(cmd, "ID")) try std.fmt.allocPrint(a, "/mnt/acme/{d}/\n", .{w.id}) else try std.fmt.allocPrint(a, "{s}: Tab {d}\n", .{ w.tag.items[0..w.name_len], w.tabstop orelse v.host.tabstop });
@@ -1941,6 +1981,7 @@ const View = struct {
             opened.deinit(h.a);
         }
         try opened.getFile(h);
+        if (h.get(v.focus)) |source| try opened.copyIncludes(h.a, source);
         opened.column = v.selected;
         v.activate(opened.id);
     }
@@ -1984,6 +2025,24 @@ const View = struct {
             v.activate(w.id);
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
         }
+    }
+    fn openInclude(v: *View, w: *Window, needle: Str) !bool {
+        if (std.fs.path.isAbsolute(needle) or std.mem.startsWith(u8, needle, "./")) return false;
+        const h = v.host;
+        const plan9 = try std.fs.path.join(h.a, &.{ h.root, "include" });
+        defer h.a.free(plan9);
+        const defaults = [_]Str{ plan9, "/sys/include", "/usr/local/plan9/include", "/usr/local/include", "/usr/include" };
+        const count = w.includes.items.len;
+        const system = if (@import("builtin").os.tag == .windows) defaults[0..1] else defaults[0..];
+        for (0..count + system.len) |i| {
+            const dir = if (i < count) w.includes.items[count - 1 - i] else system[i - count];
+            v.openReference(needle, dir, false) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => return err,
+            };
+            return true;
+        }
+        return false;
     }
     fn look(v: *View, w: *Window, pos: usize) !void {
         try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
@@ -2033,6 +2092,7 @@ const View = struct {
             }
             return v.execute(w, needle);
         }
+        if (!w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>' and try v.openInclude(w, needle)) return;
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
@@ -3706,4 +3766,35 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     try t.expectEqual(.edit, v.prompt);
     try t.expectEqualStrings(",s/λ/x/", v.entry.items);
     try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme Incl resolves angle-bracket names most recent first and inherits search paths" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path, "source.c" });
+    defer a.free(path);
+    try tmp.dir.createDir(t.io, "include-a", .default_dir);
+    try tmp.dir.createDir(t.io, "include-b", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "include-a/abc.h", .data = "first" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "include-b/abc.h", .data = "second" });
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    const w = try h.create(path);
+    try w.write(&h, .body, "#include <abc.h>\n");
+    try v.selectedCommand(w, "Incl include-a include-b");
+    try v.look(w, 11);
+    const header = try v.current();
+    try t.expectEqualStrings("second", header.doc.body.items);
+    try t.expectEqual(2, header.includes.items.len);
+    const copy = try h.zerox(header);
+    try t.expectEqual(2, copy.includes.items.len);
+    try t.expectEqualStrings(w.includes.items[1], copy.includes.items[1]);
 }

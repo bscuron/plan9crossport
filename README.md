@@ -357,7 +357,8 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   tab width or `Indent on` to enable autoindent. Uppercase `ON` and
   `OFF` apply to all windows. `ID` prints the window path in `+Errors`.
   `Send` appends the selection or clipboard to the current file and adds
-  a final newline if needed.
+  a final newline if needed. Use `Incl dir` to add a directory for
+  right-click lookups of angle-bracket names such as `<stdio.h>`.
 - **Look and Edit.** Ctrl-F searches forward for literal text and wraps.
   Middle-click `Look` to find the next occurrence of the current selection.
   Ctrl-E or `Edit` accepts a single in-memory sam command, such as
