@@ -385,6 +385,11 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
 
+`plan9.mux.Mux` routes tagged responses to synchronous or asynchronous
+callers. A transport supplies `send`, `receive` and `discard`. Use `start` and
+`canFinish` for polling, or `rpc` to wait. Cancellation reserves the tag
+until the outstanding response arrives.
+
 `plan9.thread.Channel(T)` uses caller-owned storage. Pass an empty slice for
 a rendezvous. Channels in the same `Domain` can exchange different payload
 types in one `alt` call. Null alternatives are disabled. A nonblocking call

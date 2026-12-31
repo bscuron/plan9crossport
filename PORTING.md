@@ -293,7 +293,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Vector primitives pending) |
 | `src/libmemlayer` | 13 | Partial (saved backgrounds, stacking, origin changes, hit testing and repaint. Refresh callbacks pending) |
 | `src/libmp` | 38 | Pending |
-| `src/libmux` | 6 | Pending |
+| `src/libmux` | 6 | Partial (synchronous and polled tagged RPCs, cancellation and EOF. Dedicated I/O workers pending) |
 | `src/libndb` | 23 | Partial (tuple parser, relative includes, lookup, subnet inheritance, index writer. Linear scans, no DNS resolver or index reader) |
 | `src/libplumb` | 5 | Partial (message framing and attributes) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |

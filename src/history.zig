@@ -6,7 +6,7 @@ const Str = []const u8;
 const Args = []const [:0]const u8;
 const Env = std.process.Environ.Map;
 const day = 86400;
-const cwd = Io.Dir.cwd();
+const cwd = Io.Dir.cwd;
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -52,7 +52,7 @@ const Store = struct {
     }
     fn latest(s: Store) !Str {
         const year = try std.fmt.allocPrint(s.a, "{s}/{d}", .{ s.root, s.civil(s.now).year });
-        const dir = try cwd.openDir(s.io, year, .{ .iterate = true });
+        const dir = try cwd().openDir(s.io, year, .{ .iterate = true });
         defer dir.close(s.io);
         var best: ?Str = null;
         var time: i96 = std.math.minInt(i96);
@@ -75,14 +75,14 @@ const Store = struct {
         switch (mode) {
             'c', 'C' => {
                 if (mode == 'C') {
-                    const old = try cwd.readFileAlloc(s.io, saved, s.a, .unlimited);
-                    if (cwd.readFileAlloc(s.io, path, s.a, .unlimited)) |new| {
+                    const old = try cwd().readFileAlloc(s.io, saved, s.a, .unlimited);
+                    if (cwd().readFileAlloc(s.io, path, s.a, .unlimited)) |new| {
                         if (eq(old, new)) return 0;
                     } else |err| if (err != error.FileNotFound) return err;
                 }
                 try s.out.print("cp {s} {s}\n", .{ saved, path });
                 try s.out.flush();
-                try cwd.copyFile(saved, cwd, path, s.io, .{});
+                try cwd().copyFile(saved, cwd(), path, s.io, .{});
             },
             'd' => {
                 try s.out.print("diff -c {s} {s}\n", .{ saved, path });
@@ -123,7 +123,7 @@ const Store = struct {
         for (0..10) |offset| {
             const suffix = try stamp(s.a, s.civil(time - @as(i64, @intCast(offset)) * day));
             const dir = try std.fs.path.join(s.a, &.{ s.root, suffix });
-            const found = cwd.statFile(s.io, dir, .{}) catch null;
+            const found = cwd().statFile(s.io, dir, .{}) catch null;
             if (found) |info| modified = info.mtime.toSeconds();
             if (found == null or modified > time) {
                 if (s.verbose) try s.out.print("{d} earlier {s}\n", .{ modified, dir });
@@ -133,7 +133,7 @@ const Store = struct {
             var i: usize = 1;
             while (true) : (i += 1) {
                 const later = try std.fmt.allocPrint(s.a, "{s}{d}", .{ dir, i });
-                const st = cwd.statFile(s.io, later, .{}) catch break;
+                const st = cwd().statFile(s.io, later, .{}) catch break;
                 if (st.mtime.toSeconds() > time) break;
                 if (s.verbose) try s.out.print("{d} later {s}\n", .{ st.mtime.toSeconds(), later });
                 best = later;
@@ -144,18 +144,18 @@ const Store = struct {
     }
     fn history(s: Store, file: Str, date: ?Str) !void {
         var newer: ?Str = null;
-        if (cwd.statFile(s.io, file, .{})) |st| {
+        if (cwd().statFile(s.io, file, .{})) |st| {
             try s.record(file, st);
             newer = file;
         } else |_| std.debug.print("history: warning: {s} does not exist\n", .{file});
         const year = try std.fmt.allocPrint(s.a, "{s}/{d}/", .{ s.root, s.civil(s.now).year });
-        cwd.access(s.io, year, .{}) catch return s.out.print("cannot access {s}\n", .{year});
+        cwd().access(s.io, year, .{}) catch return s.out.print("cannot access {s}\n", .{year});
         const path = try std.fs.path.resolve(s.a, &.{ s.base, file });
         var time = if (date) |arg| try s.start(arg) else s.now;
         var scan = time;
         var missing = false;
         while (try s.before(path, scan)) |name| {
-            const info = cwd.statFile(s.io, name, .{}) catch null;
+            const info = cwd().statFile(s.io, name, .{}) catch null;
             if (info == null or info.?.mtime.toSeconds() >= time) {
                 if (info == null and !s.force) return;
                 if (info == null and !missing) {
@@ -224,7 +224,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, hist: bool, argv: Args, out: *Io
         for (args) |name| try s.history(name, date);
         return 0;
     }
-    if (!eq(short, "am")) cwd.access(io, s.root, .{}) catch {
+    if (!eq(short, "am")) cwd().access(io, s.root, .{}) catch {
         std.debug.print("no dumps on {s}\n", .{host});
         return 1;
     };
