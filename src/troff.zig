@@ -715,6 +715,7 @@ const Formatter = struct {
                     const here = f.input_x;
                     for (f.tabs) |t| if (t > here) {
                         if (inside) {
+                            f.no_break = true;
                             f.inner_gap += t - here;
                         } else {
                             f.pending += t - here;

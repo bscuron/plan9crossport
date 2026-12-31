@@ -110,6 +110,16 @@ pub fn run(io: Io, alloc: Allocator, configured: ?Str, search: bool, argv: Args,
                 found = true;
             }
         }
+        // Some local manuals are installed without rebuilding INDEX.
+        if (!found and std.fs.path.basename(word).len == word.len) {
+            for ("134789") |sec| {
+                if (specified and !sections[sec - '0']) continue;
+                const path = try std.fmt.allocPrint(a, "{s}/man/man{c}/{s}.{c}", .{ root, sec, word, sec });
+                Io.Dir.cwd().access(io, path, .{}) catch continue;
+                try pages.put(a, path, {});
+                found = true;
+            }
+        }
         if (!found) std.debug.print("man: no manual page {s}\n", .{word});
     }
     std.mem.sort(Str, pages.keys(), {}, order);
@@ -119,7 +129,8 @@ pub fn run(io: Io, alloc: Allocator, configured: ?Str, search: bool, argv: Args,
             defer per_page.deinit();
             const pa = per_page.allocator();
             const source = try Io.Dir.cwd().readFileAlloc(io, page, pa, .unlimited);
-            try @import("troff.zig").formatManual(io, pa, root, source, out, mode, true);
+            const prepared = if (mode == .terminal) try @import("tbl.zig").terminalManual(pa, source) else source;
+            try @import("troff.zig").formatManual(io, pa, root, prepared, out, mode, true);
         }
     }
     return @intFromBool(pages.count() == 0);

@@ -76,7 +76,7 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
     if (!terminal and cmd.len == 1) return try std.fmt.allocPrint(a, "\\f{c}{s}\\fP", .{ if (cmd[0] == 'L') @as(u8, '5') else cmd[0], all });
     return all;
 }
-fn terminalWidth(input: Str) usize {
+pub fn terminalWidth(input: Str) usize {
     var s = input;
     var n: usize = 0;
     while (s.len > 0) {

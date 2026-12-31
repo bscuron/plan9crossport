@@ -186,6 +186,63 @@ const Table = struct {
         }
         try t.rows.append(t.a, .{ .cells = cells });
     }
+    // For man -n, resolve the same tab stops and decimal alignment in
+    // terminal columns without emitting typesetter field-control requests.
+    fn terminal(t: *Table) !void {
+        const width = @import("manmacros.zig").terminalWidth;
+        const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0 };
+        const columns = try t.a.alloc(Measure, t.cols.len);
+        @memset(columns, .{});
+        for (t.rows.items) |row| {
+            for (row.cells, 0..) |cell, i| {
+                const col = &columns[i];
+                if (cell.after) |after| {
+                    col.left = @max(col.left, width(cell.text));
+                    col.right = @max(col.right, width(after));
+                    col.size = @max(col.size, col.left + col.right);
+                } else if (i + 1 == row.cells.len or row.cells[i + 1].fmt.kind != 's') {
+                    col.size = @max(col.size, width(cell.text));
+                }
+            }
+        }
+        var edge: usize = 0;
+        for (columns, t.cols) |*col, spec| {
+            col.start = edge;
+            edge += col.size + spec.gap;
+        }
+        const out = t.out;
+        try out.writeAll(".nf\n");
+        for (t.rows.items) |row| {
+            if (row.raw.len != 0) {
+                try out.print("{s}\n", .{row.raw});
+                continue;
+            }
+            try out.writeAll("\\&");
+            var pos: usize = 0;
+            for (row.cells, 0..) |cell, i| {
+                const tail = cell.after orelse "";
+                if (cell.text.len + tail.len == 0) continue;
+                const col = columns[i];
+                var last = i;
+                while (last + 1 < row.cells.len and row.cells[last + 1].fmt.kind == 's') last += 1;
+                const size = columns[last].start + columns[last].size - col.start;
+                const text = width(cell.text);
+                const pad = if (cell.after != null)
+                    (size -| (col.left + col.right)) / 2 + col.left - text
+                else switch (cell.fmt.kind) {
+                    'c', 'n', 'a' => (size -| text) / 2,
+                    'r' => size -| text,
+                    else => 0,
+                };
+                while (pos < col.start + pad) : (pos += 1) try out.writeByte(' ');
+                try out.writeAll(cell.text);
+                try out.writeAll(tail);
+                pos += text + width(tail);
+            }
+            try out.writeByte('\n');
+        }
+        try out.writeAll(".fi\n");
+    }
     fn widths(t: *Table) !void {
         const out = t.out;
         try out.writeAll(prologue);
@@ -294,12 +351,22 @@ const Table = struct {
     }
 };
 pub fn process(a: Allocator, input: Str, file: Str, out: *Io.Writer) !void {
+    return format(a, input, file, out, false);
+}
+
+pub fn terminalManual(a: Allocator, input: Str) !Str {
+    if (std.mem.find(u8, input, ".TS") == null) return input;
+    var buffer = Io.Writer.Allocating.init(a);
+    try format(a, input, "-", &buffer.writer, true);
+    return buffer.written();
+}
+fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, terminal: bool) !void {
     var lines = std.mem.splitScalar(u8, input, '\n');
     var line: usize = 0;
     while (lines.next()) |s| {
         if (s.len == 0 and lines.index == null) break;
         line += 1;
-        try out.print("{s}\n", .{s});
+        if (!terminal or !starts(s, ".TS")) try out.print("{s}\n", .{s});
         if (!starts(s, ".TS")) continue;
         const start = line;
         var t = Table{ .a = a, .out = out };
@@ -309,7 +376,7 @@ pub fn process(a: Allocator, input: Str, file: Str, out: *Io.Writer) !void {
             line += 1;
             var text = raw;
             if (starts(text, ".TE")) {
-                try t.emit(file, start, line, text);
+                if (terminal) try t.terminal() else try t.emit(file, start, line, text);
                 break;
             }
             if (starts(text, ".T&")) {

@@ -757,6 +757,7 @@ For larger text fixtures, run `sh tests/awk.sh`, `sh tests/editors.sh`,
 `sh tests/troff.sh`, `sh tests/manuscript.sh` and `sh tests/generators.sh`. The generator comparisons
 compile the resulting C with the host compiler. To compare terminal output
 for every installed manual page, run `python3 tests/manual-pages.py --report`.
+Add `--compact` to compare `man -n` section lookup and preprocessing.
 This reports formatting differences and reference crashes separately. Omit
 `--report` for a strict comparison or specify pages such as `echo.1 9p.3`.
 

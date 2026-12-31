@@ -13,8 +13,9 @@ if os.name == "posix":
 
 
 def render(command, page):
+    options = ["-n", page.suffix[1:], "--", page.stem] if args.compact else ["-N", "-man", page]
     return subprocess.run(
-        [*command, "-N", "-man", page], env=env, stdin=subprocess.DEVNULL,
+        [*command, *options], env=env, stdin=subprocess.DEVNULL,
         capture_output=True, timeout=30,
     )
 
@@ -29,6 +30,7 @@ def difference(a, b):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--compact", action="store_true", help="compare man -n lookup and formatting by section")
 parser.add_argument("--report", action="store_true", help="report known formatting differences without failing")
 parser.add_argument("pages", nargs="*", help="manual names, for example sleep.1 or 9p.3")
 args = parser.parse_args()
@@ -45,10 +47,11 @@ if not pages:
     parser.error("no manual pages found, set PLAN9 to the pinned installation")
 
 equal = failed = skipped = mismatches = 0
+tool = "man" if args.compact else "troff"
 for page in pages:
-    want = render([root / "bin/troff"], page)
-    actual = render([nine, "troff"], page)
-    direct = render([nine.with_name("troff")], page)
+    want = render([root / "bin" / tool], page)
+    actual = render([nine, tool], page)
+    direct = render([nine.with_name(tool)], page)
     if actual.returncode or direct.returncode or (actual.stdout, actual.stderr) != (direct.stdout, direct.stderr):
         print(page.name, "Zig failed or invocations disagreed", actual.stderr[:200], direct.stderr[:200])
         failed += 1
