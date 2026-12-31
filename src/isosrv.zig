@@ -51,6 +51,119 @@ const Interleaved = struct {
     }
 };
 
+const protocol = @import("lib9p.zig");
+const Msg = @import("ninep.zig").Message;
+
+// When no image was fixed with -f, an attach names a regular ISO file.
+// Each connection owns its file handles and catalogues through the last
+// clunk. Multiple roots may have identical on-disk qids.
+const Mount = struct {
+    arena: std.heap.ArenaAllocator,
+    name: Str,
+    tree: server.Image,
+    state: server.ImageSession,
+
+    fn open(host: *const Host, path: Str, limit: u32) !*Mount {
+        if (std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
+        if (@import("builtin").os.tag == .windows) switch (std.fs.path.parsePathWindows(u8, path).kind) {
+            .unc_absolute, .local_device, .root_local_device => return error.BadPathName,
+            else => {},
+        };
+        const cwd = Io.Dir.cwd();
+        if ((try cwd.statFile(host.io, path, .{ .follow_symlinks = false })).kind != .file) return error.NotPlainFile;
+        const disk = try Disk.open(host.io, cwd, path);
+        errdefer disk.close();
+        if ((try disk.source.file.stat(host.io)).kind != .file) return error.NotPlainFile;
+        const m = try host.a.create(Mount);
+        errdefer host.a.destroy(m);
+        m.arena = std.heap.ArenaAllocator.init(host.a);
+        errdefer m.arena.deinit();
+        const alloc = m.arena.allocator();
+        m.name = try alloc.dupe(u8, path);
+        var image = Image{ .disk = disk, .a = alloc };
+        try image.index(host.options);
+        m.tree = image.tree(host.a, host.debug);
+        m.state = try server.ImageSession.init(&m.tree, limit);
+        return m;
+    }
+
+    fn close(m: *Mount, a: Allocator) void {
+        m.state.deinit();
+        m.tree.disk.close();
+        m.arena.deinit();
+        a.destroy(m);
+    }
+};
+
+const Host = struct {
+    io: Io,
+    a: Allocator,
+    options: Options,
+    debug: bool,
+
+    fn session(host: *const Host, in: *Io.Reader, out: *Io.Writer) !void {
+        var c = Connection{ .host = host };
+        defer c.reset();
+        try protocol.serve(host.io, in, out, .{ .debug_name = if (host.debug) "9660srv" else null }, &c, Connection.respond);
+    }
+};
+
+const Connection = struct {
+    host: *const Host,
+    limit: u32 = protocol.max_frame,
+    mounts: std.ArrayList(*Mount) = .empty,
+
+    fn reset(c: *Connection) void {
+        for (c.mounts.items) |m| m.close(c.host.a);
+        c.mounts.deinit(c.host.a);
+        c.mounts = .empty;
+    }
+
+    fn find(c: *Connection, fid: u32) ?usize {
+        for (c.mounts.items, 0..) |m, i| if (m.state.contains(fid)) return i;
+        return null;
+    }
+
+    fn reject(reason: Str) Msg {
+        return .{ .kind = .Rerror, .ename = reason };
+    }
+
+    fn respond(c: *Connection, t: *const Msg, _: Io) !Msg {
+        switch (t.kind) {
+            .Tversion => {
+                c.reset();
+                if (!std.mem.startsWith(u8, t.version, "9P2000")) return reject("unknown 9P version");
+                if (t.msize < 24) return reject("message too small");
+                c.limit = @min(t.msize, protocol.max_frame);
+                return .{ .kind = .Rversion, .msize = c.limit, .version = "9P2000" };
+            },
+            .Tauth => return reject("9660srv: no authentication required"),
+            .Tflush => return .{ .kind = .Rflush },
+            .Tattach => {
+                if (c.find(t.fid) != null) return reject("bad fid");
+                if (t.aname.len == 0) return reject("no file system specified");
+                for (c.mounts.items) |m| if (std.mem.eql(u8, t.aname, m.name)) return m.state.respond(t);
+                try c.mounts.ensureUnusedCapacity(c.host.a, 1);
+                const m = Mount.open(c.host, t.aname, c.limit) catch |err| switch (err) {
+                    error.NotPlainFile => return reject("attach name not a plain file"),
+                    error.AccessDenied, error.PermissionDenied, error.BadPathName, error.FileNotFound, error.NotDir => return reject("file does not exist"),
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return reject("unknown format"),
+                };
+                c.mounts.appendAssumeCapacity(m);
+                return m.state.respond(t);
+            },
+            .Twalk => if (t.fid != t.newfid and c.find(t.newfid) != null) return reject("bad fid"),
+            else => {},
+        }
+        const i = c.find(t.fid) orelse return reject("unassigned fid");
+        const m = c.mounts.items[i];
+        const response = try m.state.respond(t);
+        if (m.state.empty()) c.mounts.swapRemove(i).close(c.host.a);
+        return response;
+    }
+};
+
 const Image = struct {
     disk: Disk,
     a: Allocator,
@@ -58,6 +171,10 @@ const Image = struct {
     block: u16 = 2048,
     skip: u8 = 0,
     entries: std.ArrayList(Entry) = .empty,
+
+    fn tree(self: *const Image, alloc: Allocator, debug: bool) server.Image {
+        return .{ .allocator = alloc, .disk = self.disk, .entries = self.entries.items, .fold = self.format != .plan9 and self.format != .ridge, .debug = debug };
+    }
 
     fn load(self: *Image, off: u64, buf: []u8) !void {
         try self.disk.read(off, buf);
@@ -255,22 +372,28 @@ pub fn run(io: Io, a: Allocator, user: Str, env: *const std.process.Environ.Map,
             else => return error.Usage,
         };
     }
-    if (path == null or args.len - i != @as(usize, @intFromBool(!stdio))) return error.Usage;
+    if (args.len - i != @as(usize, @intFromBool(!stdio))) return error.Usage;
+    if (path == null) {
+        const host = Host{ .io = io, .a = a, .options = options, .debug = debug };
+        if (stdio) {
+            var buf: [protocol.max_frame]u8 = undefined;
+            var input = Io.File.stdin().readerStreaming(io, &buf);
+            try host.session(&input.interface, out);
+        } else try @import("post9p.zig").serve(io, a, user, env, args[i], &host, Host.session);
+        return 0;
+    }
     const disk = try Disk.open(io, Io.Dir.cwd(), path.?);
     defer disk.close();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var image = Image{ .disk = disk, .a = arena.allocator() };
     try image.index(options);
-    const host = server.Image{ .allocator = a, .disk = disk, .entries = image.entries.items, .fold = image.format != .plan9 and image.format != .ridge, .debug = debug };
+    const host = image.tree(a, debug);
     try host.serve(user, env, if (stdio) null else args[i], out);
     return 0;
 }
 
-test "High Sierra descriptor and flag offsets" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
+fn highSierraFixture(contents: *const [3]u8) [20 * 2048]u8 {
     var data: [20 * 2048]u8 = @splat(0);
     const pvd = data[16 * 2048 ..];
     @memcpy(pvd[8..15], "\x01CDROM\x01");
@@ -288,7 +411,15 @@ test "High Sierra descriptor and flag offsets" {
     rec[10] = 3;
     rec[32] = 6;
     @memcpy(rec[33..39], "TEST;1");
-    @memcpy(data[19 * 2048 ..][0..3], "xyz");
+    @memcpy(data[19 * 2048 ..][0..3], contents);
+    return data;
+}
+
+test "High Sierra descriptor and flag offsets" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const data = highSierraFixture("xyz");
     var image = Image{ .a = arena.allocator(), .disk = Disk.memory(t.io, &data) };
     try image.index(.{});
     try t.expectEqual(2, image.entries.items.len);
@@ -325,4 +456,40 @@ test "interleaved ISO partial reads span multiple gaps" {
     try t.expectError(error.ShortImage, image.record(&record_bytes, 0, false));
     record_bytes[26] = 0;
     try t.expectError(error.BadInterleave, image.record(&record_bytes, 0, false));
+}
+
+test "9660srv attach names isolate images and release them at last clunk or version" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const host = Host{ .io = io, .a = t.allocator, .options = .{}, .debug = false };
+    var c = Connection{ .host = &host };
+    defer c.reset();
+    const version = Msg{ .kind = .Tversion, .version = "9P2000", .msize = 256 };
+    try t.expectEqual(256, (try c.respond(&version, io)).msize);
+    try t.expectEqualStrings("no file system specified", (try c.respond(&.{ .kind = .Tattach, .fid = 1 }, io)).ename);
+    for ([_]Str{ "one", "two" }, 1..) |name, i| {
+        const data = highSierraFixture(name[0..3]);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &data });
+        const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, name });
+        defer t.allocator.free(path);
+        const fid: u32 = @intCast(i);
+        try t.expectEqual(.Rattach, (try c.respond(&.{ .kind = .Tattach, .fid = fid, .aname = path }, io)).kind);
+        var walk = Msg{ .kind = .Twalk, .fid = fid, .newfid = fid + 10, .nwalk = 1 };
+        walk.names[0] = "test";
+        try t.expectEqual(.Rwalk, (try c.respond(&walk, io)).kind);
+        try t.expectEqual(.Rclunk, (try c.respond(&.{ .kind = .Tclunk, .fid = fid }, io)).kind);
+    }
+    try t.expectEqual(2, c.mounts.items.len);
+    try t.expectEqualStrings("bad fid", (try c.respond(&.{ .kind = .Twalk, .fid = 11, .newfid = 12 }, io)).ename);
+    for ([_]Str{ "one", "two" }, 11..) |name, i| {
+        const fid: u32 = @intCast(i);
+        try t.expectEqual(.Ropen, (try c.respond(&.{ .kind = .Topen, .fid = fid }, io)).kind);
+        try t.expectEqualStrings(name, (try c.respond(&.{ .kind = .Tread, .fid = fid, .count = 99 }, io)).data);
+    }
+    try t.expectEqual(.Rclunk, (try c.respond(&.{ .kind = .Tclunk, .fid = 11 }, io)).kind);
+    try t.expectEqual(1, c.mounts.items.len);
+    try t.expectEqual(.Rversion, (try c.respond(&version, io)).kind);
+    try t.expectEqual(0, c.mounts.items.len);
 }

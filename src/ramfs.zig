@@ -113,17 +113,46 @@ pub const Image = struct {
     }
 
     fn session(image: *const Image, in: *Io.Reader, out: *Io.Writer) !void {
+        var state = try ImageSession.init(image, max_frame);
+        defer state.deinit();
+        try serveLoop(image.disk.io, &state.server, in, out, image.debug);
+    }
+};
+
+/// Image servers that multiplex several read-only trees on one connection
+/// can route requests by fid. The borrowed image must outlive this session.
+pub const ImageSession = struct {
+    server: Server,
+
+    pub fn init(image: *const Image, limit: u32) !ImageSession {
+        if (limit < 24 or limit > max_frame) return error.InvalidLength;
         const entries = image.entries;
         if (entries.len == 0) return error.InvalidImage;
         const nodes = try image.allocator.alloc(?Node, entries.len);
         @memset(nodes, null);
-        var s = Server{ .a = image.allocator, .nodes = nodes, .image = image };
-        defer s.deinit();
+        var s = Server{ .a = image.allocator, .nodes = nodes, .image = image, .limit = limit };
+        errdefer s.deinit();
         for (nodes, entries) |*node, e| {
             if (e.parent >= nodes.len or e.offset +| e.stat.length == std.math.maxInt(u64)) return error.InvalidImage;
             node.* = .{ .parent = e.parent, .stat = e.stat };
         }
-        try serveLoop(image.disk.io, &s, in, out, image.debug);
+        return .{ .server = s };
+    }
+
+    pub fn deinit(state: *ImageSession) void {
+        state.server.deinit();
+    }
+
+    pub fn contains(state: *ImageSession, fid: u32) bool {
+        return state.server.lookup(fid) != null;
+    }
+
+    pub fn empty(state: *ImageSession) bool {
+        return state.server.fids.items.len == 0;
+    }
+
+    pub fn respond(state: *ImageSession, t: *const Msg) !Msg {
+        return dispatch(&state.server, t, state.server.image.?.disk.io);
     }
 };
 
