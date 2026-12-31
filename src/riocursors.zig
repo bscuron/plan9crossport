@@ -225,8 +225,8 @@ extern "user32" fn CreateCursor(?win.HINSTANCE, i32, i32, i32, i32, *const anyop
 extern "user32" fn SetCursor(?Handle) callconv(.winapi) ?Handle;
 extern "user32" fn DestroyCursor(Handle) callconv(.winapi) i32;
 
-const Direction = enum { n, ne, e, se, s, sw, w, nw };
-fn direction(x: i32, y: i32, w: i32, h: i32, corner: i32) Direction {
+pub const Direction = enum { n, ne, e, se, s, sw, w, nw };
+pub fn direction(x: i32, y: i32, w: i32, h: i32, corner: i32) Direction {
     if (x <= corner) {
         if (y <= corner) return .nw;
         if (y >= h - corner) return .sw;

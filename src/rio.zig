@@ -213,7 +213,7 @@ const Manager = struct {
                 // Replace the synchronous passive client grab with an
                 // asynchronous root grab for the whole gesture. Motion must
                 // continue when the pointer crosses another client or strip.
-                try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 14, 0 }, "");
+                try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, drag.cursor(m.w), 0 }, "");
                 try m.w.request(35, 0, &.{0}, "");
             } else {
                 if (button == 1) try m.activate(i);
