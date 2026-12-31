@@ -69,7 +69,10 @@ const Lexer = struct {
         } else if (std.ascii.isLower(c)) {
             while (i < text.len and std.ascii.isLower(text[i])) i += 1;
             l.text = text[i..];
-            return word(text[0..i]);
+            const name = word(text[0..i]);
+            // quit terminates scanning even inside an unexecuted branch.
+            if (eq(name, "quit")) return error.Quit;
+            return name;
         } else if (digit(c) or c == '.' or c == '_') {
             return l.constant();
         } else if (text.len > 1 and ((text[1] == '=' and std.mem.findScalar(u8, "+-*/%^<>=!", c) != null) or (c == text[1] and (c == '+' or c == '-')))) i = 2;
@@ -94,6 +97,7 @@ const Compiler = struct {
     level: usize = 0,
     loop_level: usize = 0,
     restore: Str = "",
+    in_function: bool = false,
     silent: bool,
     expression_result: bool = false,
     depth: usize = 0,
@@ -262,11 +266,23 @@ const Compiler = struct {
         if (p.token.len == 0 or eq(p.token, ";") or eq(p.token, "\n")) return "";
         if (try p.accept("{")) return p.block();
         if (eq(p.token, "for") or eq(p.token, "while") or eq(p.token, "if")) return p.control(try p.take());
+        // ~a pops a register in an expression. Only the statement
+        // ~a=e pushes a fresh value, without changing the previous one.
+        if (eq(p.token, "~")) {
+            var look = p.lexer;
+            const name = try look.next();
+            if (name.len == 1 and std.ascii.isLower(name[0]) and eq(try look.next(), "=")) {
+                p.lexer = look;
+                p.token = try p.lexer.next();
+                return p.join(&.{ (try p.expr(1)).code, "S", name });
+            }
+        }
         if (try p.accept("di")) return "fY";
         if (try p.accept("print")) return p.join(&.{ (try p.expr(1)).code, "ps." });
         if (try p.accept("break")) return p.join(&.{ try p.decimal(p.level - p.loop_level), "Q" });
         if (try p.accept("return")) {
             const value = if (eq(p.token, ";") or eq(p.token, "\n") or eq(p.token, "}")) "0" else (try p.expr(1)).code;
+            if (!p.in_function) return value;
             return p.join(&.{ value, p.restore, try p.decimal(p.level), "Q" });
         }
         if (p.token[0] == '"') {
@@ -307,6 +323,8 @@ const Compiler = struct {
             while (try p.tail()) {}
         }
         p.level = 1;
+        p.in_function = true;
+        defer p.in_function = false;
         const body = try p.block();
         try p.emit(&.{ "[", pre, body, p.restore, "0 1Q]s", register, "\n\n" });
     }
@@ -335,10 +353,6 @@ const Session = struct {
         var p = Compiler{ .a = a, .lexer = .{ .text = text, .a = a }, .silent = s.silent, .next_reg = s.reserved };
         p.token = try p.lexer.next();
         while (p.token.len > 0) {
-            if (eq(p.token, "quit")) {
-                s.quit = true;
-                return;
-            }
             if (try p.accept("define")) {
                 try p.definition();
                 s.reserved = p.next_reg;
@@ -429,6 +443,10 @@ const Session = struct {
             defer s.pending.clearRetainingCapacity();
             defer _ = scratch.reset(.retain_capacity);
             s.compile(a, s.pending.items) catch |err| switch (err) {
+                error.Quit => {
+                    s.quit = true;
+                    return;
+                },
                 error.Syntax => {
                     try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ lineno, if (filename.len == 0) "<nil>" else filename }));
                     continue;
@@ -572,4 +590,18 @@ test "bc joins partial input files and emits only terminated statements" {
     try s.source(&second, "second");
     try s.source(&input, "second");
     try t.expectEqualStrings(" 123 ps.\nc[syntax error:1, second]pc\n 5 ps.\n", out.written());
+}
+
+test "bc stacked assignments, quoted delimiters and lexical quit" {
+    const t = std.testing;
+    var input = Io.Reader.fixed("~a=3\n~a=4\n~a+1\n~a\nif(1) ~a=7\n~a\n\"{;/*quit*/\n}\"\nif(0) quit\n8\n");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine };
+    defer s.deinit();
+    try s.source(&input, "");
+    try t.expectEqualStrings("5\n3\n7\n{;/*quit*/\n}", out.written());
+    try t.expect(s.quit);
 }
