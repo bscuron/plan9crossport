@@ -4,7 +4,7 @@ const Io = std.Io;
 const Str = []const u8;
 const Msg = p.Message;
 const Args = []const [:0]const u8;
-const Operation = enum { read, write, create, rm, stat, ls, rdwr };
+const Operation = enum { read, write, create, rm, stat, ls, rdwr, con };
 const capacity = 8192 + 24;
 
 fn eq(a: Str, b: Str) bool {
@@ -44,22 +44,28 @@ pub const Client = struct {
     quiet: bool = false,
     remote_error: Str = "", // Rerror text, valid until the next request.
 
-    /// Forward a request preserving an Rerror for a downstream 9P client.
-    pub fn exchange(c: *Client, request: Msg) !Msg {
+    fn nextTag(c: *Client, pending: ?u16) u16 {
+        while (true) {
+            const tag = c.tag;
+            c.tag = if (tag == p.notag - 1) 0 else tag + 1;
+            if (tag != pending) return tag;
+        }
+    }
+    fn send(c: *Client, request: Msg, pending: ?u16) !u16 {
         var t = request;
-        t.tag = if (t.kind == .Tversion) p.notag else c.tag;
-        c.tag = if (c.tag == p.notag - 1) 0 else c.tag + 1;
+        t.tag = if (t.kind == .Tversion) p.notag else c.nextTag(pending);
         if (c.debug) std.debug.print("9p -> {s} {d}\n", .{ @tagName(t.kind), t.tag });
         try c.writer.writeAll(try t.encode(c.frame[0..c.limit]));
         try c.writer.flush();
-        try c.reader.readSliceAll(c.frame[0..4]);
-        const size = std.mem.readInt(u32, c.frame[0..4], .little);
-        if (size < 7 or size > c.limit) return error.InvalidLength;
-        try c.reader.readSliceAll(c.frame[4..size]);
-        const r = try Msg.decode(c.frame[0..size]);
+        return t.tag;
+    }
+    /// Forward a request preserving an Rerror for a downstream 9P client.
+    pub fn exchange(c: *Client, request: Msg) !Msg {
+        const tag = try c.send(request, null);
+        const r = try receive(c.reader, c.frame[0..c.limit]);
         if (c.debug) std.debug.print("9p <- {s} {d}\n", .{ @tagName(r.kind), r.tag });
-        if (r.tag != t.tag) return error.InvalidTag;
-        if (r.kind != .Rerror and @as(u16, @backingInt(r.kind)) != @as(u16, @backingInt(t.kind)) + 1) return error.UnexpectedReply;
+        if (r.tag != tag) return error.InvalidTag;
+        if (r.kind != .Rerror and @as(u16, @backingInt(r.kind)) != @as(u16, @backingInt(request.kind)) + 1) return error.UnexpectedReply;
         return r;
     }
     pub fn call(c: *Client, request: Msg) !Msg {
@@ -141,6 +147,7 @@ const Options = struct {
     aname: Str = "",
     debug: bool = false,
     lines: bool = false,
+    preserve_cr: bool = false,
     directory: bool = false,
     long: bool = false,
     now: i64 = 0,
@@ -227,6 +234,75 @@ fn list(io: Io, c: *Client, a: std.mem.Allocator, opts: Options, out: *Io.Writer
     if (opts.sort) std.mem.sort(p.Stat, entries.items, opts.time, before);
     try listEntries(io, entries.items, opts, out);
 }
+// 9p con keeps a read in flight while writing to the same fid. A single
+// event loop serializes sends and advances the shared offset on each reply.
+fn console(io: Io, c: *Client, preserve_cr: bool, out: *Io.Writer) !void {
+    try c.open(2);
+    var input: [4096]u8 = undefined;
+    var response: [capacity]u8 = undefined;
+    const Result = union(enum) { local: anyerror!usize, remote: anyerror!Msg };
+    var results: [2]Result = undefined;
+    var tasks = Io.Select(Result).init(io, &results);
+    defer tasks.cancelDiscard();
+    var offset: u64 = 0;
+    var read_tag = try c.send(.{ .kind = .Tread, .fid = c.fid, .offset = offset, .count = c.unit }, null);
+    var write_tag: ?u16 = null;
+    var pending: usize = 0;
+    try tasks.concurrent(.local, consoleInput, .{ io, input[0..c.unit] });
+    try tasks.concurrent(.remote, receive, .{ c.reader, response[0..c.limit] });
+    while (true) switch (try tasks.await()) {
+        .local => |result| {
+            pending = try result;
+            if (pending == 0 or input[0] == 0x12) return;
+            write_tag = try c.send(.{ .kind = .Twrite, .fid = c.fid, .offset = offset, .data = input[0..pending] }, read_tag);
+        },
+        .remote => |result| {
+            const r = result catch |err| if (err == error.EndOfStream) return else return err;
+            if (c.debug) std.debug.print("9p <- {s} {d}\n", .{ @tagName(r.kind), r.tag });
+            if (r.tag == read_tag) {
+                if (r.kind == .Rerror) return;
+                if (r.kind != .Rread) return error.UnexpectedReply;
+                if (r.data.len == 0) return;
+                if (r.data.len > c.unit) return error.InvalidLength;
+                offset += r.data.len;
+                if (preserve_cr) {
+                    try out.writeAll(r.data);
+                } else {
+                    var lines = std.mem.splitScalar(u8, r.data, '\r');
+                    while (lines.next()) |chunk| try out.writeAll(chunk);
+                }
+                try out.flush();
+                read_tag = try c.send(.{ .kind = .Tread, .fid = c.fid, .offset = offset, .count = c.unit }, write_tag);
+            } else if (r.tag == write_tag) {
+                switch (r.kind) {
+                    .Rerror => std.debug.print("write: {s}\n", .{r.ename}),
+                    .Rwrite => {
+                        if (r.count > pending) return error.InvalidLength;
+                        if (r.count != pending) std.debug.print("write: short write\n", .{});
+                        offset += r.count;
+                    },
+                    else => return error.UnexpectedReply,
+                }
+                write_tag = null;
+                try tasks.concurrent(.local, consoleInput, .{ io, input[0..c.unit] });
+            } else return error.InvalidTag;
+            try tasks.concurrent(.remote, receive, .{ c.reader, response[0..c.limit] });
+        },
+    };
+}
+
+fn consoleInput(io: Io, buf: []u8) anyerror!usize {
+    return Io.File.stdin().readStreaming(io, &.{buf}) catch |err| if (err == error.EndOfStream) 0 else err;
+}
+
+fn receive(reader: *Io.Reader, frame: []u8) anyerror!Msg {
+    try reader.readSliceAll(frame[0..4]);
+    const size = std.mem.readInt(u32, frame[0..4], .little);
+    if (size < 7 or size > frame.len) return error.InvalidLength;
+    try reader.readSliceAll(frame[4..size]);
+    return Msg.decode(frame[0..size]);
+}
+
 fn transfer(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Writer) !void {
     try c.open(switch (opts.operation) {
         .read => 0,
@@ -308,6 +384,7 @@ fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, ou
                 _ = try c.call(.{ .kind = .Tremove, .fid = 2 });
                 return;
             },
+            .con => return console(io, c, opts.preserve_cr, out),
             .ls => try list(io, c, a, opts, out),
             .stat => try printStat(out, try c.stat()),
             .read, .write, .rdwr => try transfer(io, a, c, opts, out),
@@ -343,7 +420,11 @@ pub fn runWithZone(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, dis
             break;
         }
         for (args[0][1..]) |flag| {
-            if (opts.operation == .write and flag == 'l') opts.lines = true else if (opts.operation == .ls) switch (flag) {
+            if (opts.operation == .write and flag == 'l') {
+                opts.lines = true;
+            } else if (opts.operation == .con and flag == 'r') {
+                opts.preserve_cr = true;
+            } else if (opts.operation == .ls) switch (flag) {
                 'd' => opts.directory = true,
                 'l' => opts.long = true,
                 'n' => opts.sort = false,
@@ -566,4 +647,11 @@ test "9p ls long mode bits, column widths, quoting and exact six-month cutoff" {
     defer buf.deinit();
     try listEntries(t.io, &entries, .{ .operation = .ls, .address = "", .long = true, .now = 180 * 86400, .zone = "" }, &buf.writer);
     try t.expectEqualStrings("dlrwxr-xr-x M 0 a   team   5 Jan  1  1970 'a b'\naLrw------- M 0 bee g    109 Jan  1 01:01 'ali''s'\n", buf.written());
+}
+
+test "console skips a pending tag across wraparound" {
+    var client = Client{ .reader = undefined, .writer = undefined, .tag = p.notag - 1 };
+    try std.testing.expectEqual(p.notag - 1, client.nextTag(0));
+    try std.testing.expectEqual(1, client.nextTag(0));
+    try std.testing.expectEqual(2, client.nextTag(null));
 }
