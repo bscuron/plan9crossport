@@ -947,3 +947,6 @@ compare hist
 compare dial
 compare dial -x
 compare 9pfuse
+compare mount
+compare vmount
+compare unmount
