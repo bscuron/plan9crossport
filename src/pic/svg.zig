@@ -63,7 +63,7 @@ fn primitive(d: Device, o: Object) !void {
         .arc => {
             const a = d.point(o.path[0]);
             const b = d.point(o.path[1]);
-            try out.print("<path d=\"M {d:.3} {d:.3} A {d:.3} {d:.3} 0 0 0 {d:.3} {d:.3}", .{ a.x, a.y, rx, ry, b.x, b.y });
+            try out.print("<path d=\"M {d:.3} {d:.3} A {d:.3} {d:.3} 0 0 0 {d:.3} {d:.3}", .{ a.x, a.y, o.arc_radius * d.sx, o.arc_radius * d.sy, b.x, b.y });
             try style(d, o, true, false);
         },
         .line, .arrow => for (o.path[1..], 0..) |p, i| {
