@@ -337,7 +337,10 @@ Ctrl-C and Delete insert their bytes as in plan9port.
 Set `PLAN9PORT_EXTENSIONS=1` before launching Acme to enable the optional
 Ctrl-B/C/X/V and Ctrl-Z/Y shortcuts, forward deletion, CRLF-aware typing
 and paste, and sam marks in Edit. This also enables Ctrl-O/N/P/S for
-files and Ctrl-L/G/R for Look, Edit and Run. On Windows the same setting
+files and Ctrl-L/G/R for Look, Edit and Run. It enables the Open, Run,
+Next and Name commands, the bare Edit prompt, Shift-click gestures,
+scrolling during left-button selection and clicking empty column space
+to create a window. On Windows the same setting
 enables Rio's extra desktop keys, including Q to exit.
 
 - **Layout.** Middle-click `Newcol` to split the editor or `New` to stack
@@ -407,22 +410,21 @@ enables Rio's extra desktop keys, including Q to exit.
   right-click lookups of angle-bracket names such as `<stdio.h>`.
 - **Look and Edit.** Look searches forward for literal text and wraps.
   Middle-click `Look` to find the next occurrence of the current selection.
-  `Edit` accepts sam commands, such as
-  `,s/old/new/g`. Enter applies it as one undoable change. Escape cancels.
-  You can also confirm an addressed filter such as `1,3|sort` to
+  Select and middle-click a sam command such as `Edit ,s/old/new/g`
+  to apply it as one undoable change. Use `Edit 1,3|sort` to
   replace just the first three lines. During an Edit filter that replaces
   text, the window’s `editout` file accepts up to 4 MiB of additional
   text. A successful filter inserts it before the command’s output.
   `Edit B one two` opens named files relative to the current window.
   `Edit D one two` closes their windows. Use `Edit B <command` or
   `Edit D <command` to read a list of names from a local command.
-  In the Edit prompt, press Enter to run the command.
+  With extensions enabled, middle-click `Edit` for a prompt. Enter runs the command and Escape cancels.
   `Edit f` reports the name and status. Use `Edit f newname` to rename
   a file and `Edit b name` to switch files. `Edit u2` undoes two changes
   and `Edit u-2` redoes them. `Edit e file` loads a file, `Edit 2r file`
   replaces line two with its contents and `Edit 2w copy` writes just line
   two to the named file, overwriting its contents if it exists.
-- **Run.** Middle-click `Run` to open the command entry field. Press Enter to run it
+- **Run.** With extensions enabled, middle-click `Run` to open the command entry field. Press Enter to run it
   with rc in the file’s directory. You can also select a command and its
   arguments in the body and middle-click to run it directly. Output appears
   in `+Errors`. Window commands get `winid` and `samfile`. An argument chord also sets `acmeaddr`.
@@ -444,6 +446,14 @@ enables Rio's extra desktop keys, including Q to exit.
   `Font` to switch the current file between them. To choose another
   font for one window, write `font /mnt/font/Fixed/24/font` to its
   `ctl` file. `font fix` and `font var` return to the configured pair.
+
+### Acme Mail
+
+`9 Mail` opens numbered messages from the local upas/fs service. It
+supports reply drafts, attachments, archiving and deletion marks. Start
+the plumber first for showmail, seemail and sendmail notifications.
+Post requires an absolute path to a local delivery helper in
+`PLAN9_MAIL_MARSHAL`. Without a helper, no mail is sent.
 
 ### Windows rio
 
