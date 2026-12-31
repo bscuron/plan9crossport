@@ -42,8 +42,11 @@ pub const Menu = struct {
             }
             const text = if (m.items) |items| items[k] else try std.fmt.bufPrint(&buf, "{c}page {d}", .{ if (index == k) @as(u8, '>') else ' ', k + 1 });
             var x = r.min.x + 4;
-            for (text) |ch| {
-                const glyph = try font.glyph(ch) orelse continue;
+            var rest = text;
+            while (@import("utf.zig").decode(rest)) |rune| {
+                if (x >= r.max.x) break;
+                rest = rest[rune.width..];
+                const glyph = try font.glyph(rune.value) orelse continue;
                 glyph.render(s, d.Pt(x, y + 1), r, if (selected) 0xffffffff else 0xff);
                 x += glyph.advance;
             }

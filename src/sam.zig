@@ -469,6 +469,9 @@ const Menu = struct {
     }
     fn add(m: *Menu, path: Str) !*Editor {
         if (m.find(path)) |e| return e;
+        return m.create(path);
+    }
+    fn create(m: *Menu, path: Str) !*Editor {
         const e = try m.a.create(Editor);
         e.* = .{ .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .saved = "", .dot = span(0, 0) };
         var i: usize = 0;
@@ -673,6 +676,7 @@ const Terminal = struct {
         const image = try Image.init(t.menu.scratch, draw.Rect(0, 0, w, h), draw.XRGB32);
         t.image.deinit();
         t.image = image;
+        t.popup = null;
         if (t.menu.current) |e| try t.reveal(e);
     }
     menu: *Menu,
@@ -687,6 +691,10 @@ const Terminal = struct {
     origin: usize = 0,
     anchor: ?usize = null,
     buttons: u32 = 0,
+    popup: ?@import("viewmenu.zig").Menu = null,
+    labels: std.ArrayList(Str) = .empty,
+    close_warning: ?*Editor = null,
+    chord: bool = false,
 
     fn back(text: Str, pos: usize) usize {
         var p = pos -| 1;
@@ -746,6 +754,7 @@ const Terminal = struct {
             for (y0..y1) |y| for (1..@max(1, @min(12, @as(usize, @intCast(t.image.r.max.x))))) |x| t.image.put(draw.Pt(@intCast(x), @intCast(y)), 0xffffff);
         } else try label.insert(0, "no current file");
         try label.redraw(t.image, .{ .back = 0x9999ccff }, false);
+        if (t.popup) |popup| try popup.draw(t.image, t.font, 0);
     }
     fn execute(t: *Terminal) !bool {
         t.typing = null;
@@ -836,6 +845,11 @@ const Terminal = struct {
     }
     fn key(t: *Terminal, k: u32) !bool {
         const kb = @import("keyboard.zig");
+        if (t.popup != null) {
+            if (k == kb.Kesc) t.popup = null;
+            return true;
+        }
+        t.close_warning = null;
         if (k == kb.Kesc) {
             t.command_focus = !t.command_focus;
             t.typing = null;
@@ -909,10 +923,113 @@ const Terminal = struct {
         try t.reveal(e);
         return true;
     }
-    fn mouse(t: *Terminal, m: X.Mouse) !void {
+    const edits = [_]Str{ "cut", "paste", "snarf", "look", "undo" };
+    const files = [_]Str{ "new", "close", "write" };
+    fn openMenu(t: *Terminal, p: draw.Point, button: u32) !void {
+        t.labels.clearRetainingCapacity();
+        const a = t.menu.scratch;
+        if (button == 2) try t.labels.appendSlice(a, &edits) else {
+            try t.labels.appendSlice(a, &files);
+            for (t.menu.files.items) |e| {
+                try t.labels.append(a, if (e.name.len == 0) "(unnamed)" else e.name);
+            }
+        }
+        var popup = @import("viewmenu.zig").Menu.open(t.image, p, button, 0, 0, t.labels.items, t.font);
+        var width: i32 = 110;
+        for (t.labels.items) |item| width = @max(width, 8 + try t.font.stringWidth(item));
+        width = @min(width, t.image.r.max.x);
+        popup.rect.min.x = std.math.clamp(p.x - @divTrunc(width, 2), 0, t.image.r.max.x - width);
+        popup.rect.max.x = popup.rect.min.x + width;
+        popup.hit(p);
+        t.popup = popup;
+    }
+    fn choose(t: *Terminal, button: u32, index: usize) !void {
+        const menu = t.menu;
+        if (button == 2) {
+            const e = menu.current orelse return;
+            t.command_focus = false;
+            if (index == 3) {
+                const needle = e.text[e.dot.start..e.dot.end];
+                if (needle.len == 0) return;
+                const at = if (std.mem.find(u8, e.text[e.dot.end..], needle)) |pos| e.dot.end + pos else std.mem.find(u8, e.text, needle) orelse return;
+                e.dot = span(at, at + needle.len);
+                try t.reveal(e);
+            } else _ = try t.key(switch (index) {
+                0 => 24,
+                1 => 22,
+                2 => 3,
+                4 => 26,
+                else => return,
+            });
+            return;
+        }
+        const old = menu.current;
+        switch (index) {
+            0 => {
+                menu.current = try menu.create("");
+                menu.current.?.loaded = true;
+            },
+            1 => {
+                const e = old orelse return;
+                if (e.dirty() and t.close_warning != e) {
+                    t.close_warning = e;
+                    try t.log.writer.writeAll("?changed file, repeat close to discard\n");
+                    return;
+                }
+                for (menu.files.items, 0..) |file, i| if (file == e) {
+                    _ = menu.files.orderedRemove(i);
+                    menu.current = if (menu.files.items.len == 0) null else menu.files.items[@min(i, menu.files.items.len - 1)];
+                    break;
+                };
+            },
+            2 => {
+                t.command_focus = false;
+                _ = try t.key(19);
+                return;
+            },
+            else => menu.current = menu.files.items[index - files.len],
+        }
+        t.close_warning = null;
+        t.typing = null;
+        t.origin = 0;
+        t.command_focus = menu.current == null;
+        if (menu.current) |e| {
+            menu.load(e);
+            try t.reveal(e);
+        }
+    }
+    fn mouse(t: *Terminal, event: X.Mouse) !void {
+        var m = event;
+        if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~t.buttons;
         t.buttons = m.buttons;
+        const point = draw.Pt(m.x, m.y);
+        if (t.popup) |*popup| {
+            if (m.buttons & popup.button != 0) {
+                if (point.y < popup.rect.min.y) popup.start -|= 1;
+                if (point.y >= popup.rect.max.y and popup.start + popup.count < t.labels.items.len) popup.start += 1;
+            }
+            popup.hit(point);
+            if (m.buttons != popup.button) {
+                const button = popup.button;
+                const selected = popup.selected;
+                t.popup = null;
+                if (m.buttons == 0) if (selected) |index| try t.choose(button, index);
+            }
+            return;
+        }
+        if (m.buttons == 0) t.chord = false;
         if (m.buttons & 1 == 0) t.anchor = null;
+        if (m.buttons & 1 != 0 and t.anchor != null and pressed & 6 != 0) {
+            t.chord = true;
+            _ = try t.key(if (pressed & 2 != 0) 24 else 22);
+            return;
+        }
+        if (t.chord) return;
+        if (pressed == 4 or (pressed == 2 and m.y >= top)) {
+            t.typing = null;
+            return t.openMenu(point, pressed);
+        }
         if (pressed != 0) t.typing = null;
         if (m.y < top) {
             if (pressed & 1 != 0) t.command_focus = true;
@@ -965,6 +1082,7 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
     defer t.image.deinit();
     t.clip.attach(io, env, &x);
     defer t.clip.deinit(gpa);
+    defer t.labels.deinit(gpa);
     while (true) {
         try t.paint();
         try x.present(t.image);
@@ -1059,4 +1177,55 @@ test "sam keyboard editing and headless clipboard preserve Unicode and CRLF" {
     try t.expect(!e.dirty());
     for ([_]u32{ kb.Khome, kb.Kright, kb.Kright, kb.Kdel }) |k| _ = try term.key(k);
     try t.expectEqualStrings("αbλc", e.text);
+}
+
+test "sam mouse menus edit, cancel, switch and protect dirty files" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var font = try Terminal.Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env }, .out = &log.writer };
+    const e = try menu.add("α");
+    menu.current = e;
+    e.loaded = true;
+    e.text = "αβ αβ";
+    e.saved = e.text;
+    e.dot = span(0, 4);
+    var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 320, 320), Terminal.draw.XRGB32) };
+    defer term.image.deinit();
+    defer term.clip.deinit(t.allocator);
+    defer term.labels.deinit(t.allocator);
+    const pick = struct {
+        fn run(s: *Terminal, button: u32, row: ?usize) !void {
+            try s.mouse(.{ .buttons = button, .x = 150, .y = 160, .time = 0 });
+            try s.paint();
+            const m = s.popup.?;
+            const y = if (row) |i| m.rect.min.y + m.row * @as(i32, @intCast(i)) + 2 else 0;
+            try s.mouse(.{ .buttons = button, .x = 150, .y = y, .time = 1 });
+            try s.mouse(.{ .buttons = 0, .x = 150, .y = y, .time = 2 });
+        }
+    }.run;
+    try pick(&term, 2, null);
+    try t.expectEqualStrings("αβ αβ", e.text);
+    try pick(&term, 2, 3);
+    try t.expectEqual(span(5, 9), e.dot);
+    try pick(&term, 2, 0);
+    try t.expectEqualStrings("αβ ", e.text);
+    try pick(&term, 2, 1);
+    try t.expectEqualStrings("αβ αβ", e.text);
+    try pick(&term, 4, 0);
+    const other = menu.current.?;
+    try t.expect(other != e);
+    _ = try term.key('δ');
+    try pick(&term, 4, 4);
+    try t.expectEqual(e, menu.current.?);
+    try pick(&term, 4, 3);
+    try pick(&term, 4, 1);
+    try t.expectEqual(other, menu.current.?);
+    try pick(&term, 4, 1);
+    try t.expectEqual(e, menu.current.?);
 }
