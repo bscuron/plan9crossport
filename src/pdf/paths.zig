@@ -150,6 +150,10 @@ pub const Path = struct {
                 const table = p.doc.resolve(pdf.get(p.resources, "/Pattern"));
                 const pattern = pdf.get(table, args[args.len - 1]);
                 if (pattern.len == 0) return error.InvalidPattern;
+                if (args.len > 1) {
+                    const base = s.fill_space orelse return error.UnsupportedColorSpace;
+                    s.fill = try base.shade(args[0 .. args.len - 1]);
+                }
                 s.fill_pattern = pattern;
                 return;
             }
