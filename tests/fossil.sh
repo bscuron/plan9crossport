@@ -5,7 +5,16 @@ nine=${NINE:-zig-out/bin/9}
 bin=$(cd "$(dirname "$nine")" && pwd)
 nine=$bin/9
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/image" "$tmp/conf" "$tmp/out"; rmdir "$tmp"' EXIT
+pid=
+cleanup() {
+    if test -n "$pid"; then
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+    fi
+    rm -f "$tmp/image" "$tmp/conf" "$tmp/out" "$tmp/fstest"
+    rmdir "$tmp"
+}
+trap cleanup EXIT
 cd "$tmp"
 dd if=/dev/zero of=image bs=1048576 count=8 2>/dev/null
 printf 'fsys main config image\n' >conf
@@ -24,3 +33,20 @@ grep -q 'lost=0(0.0%)' out
 grep -qx '/active/' out
 grep -qx '/archive/' out
 grep -qx '/snapshot/' out
+
+export NAMESPACE="$tmp"
+printf 'fsys main config *\nfsys main open -rV\nsrv fstest\n' | "$nine" fossil/conf -w image
+"$nine" fossil/fossil -f image &
+pid=$!
+i=0
+while ! test -S fstest; do
+    i=$((i+1))
+    test "$i" -lt 100 || exit 1
+    sleep .05
+done
+"$nine" 9p -A main ls fstest/ >out
+grep -qx active out
+grep -qx archive out
+grep -qx snapshot out
+"$nine" 9p ls fstest/ >out
+test ! -s out

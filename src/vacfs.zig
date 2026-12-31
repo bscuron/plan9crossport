@@ -9,6 +9,28 @@ const vt = @import("venti.zig");
 const fs = @import("ramfs.zig");
 const Disk = @import("diskfs.zig").Disk;
 
+pub fn imageEntry(a: Alloc, parent: usize, d: vac.Dir, offset: u64, length: u64) !fs.ImageEntry {
+    var mode = d.mode & 0o777;
+    if (d.isDir()) mode |= 0x80000000;
+    if (d.mode & (1 << 12) != 0) mode |= 0x40000000;
+    if (d.mode & (1 << 13) != 0) mode |= 0x20000000;
+    if (d.mode & vac.symlink != 0) mode |= 0x02000000;
+    if (d.mode & (1 << 21) != 0) mode |= 0x00800000;
+    if (d.mode & (1 << 22) != 0) mode |= 0x00200000;
+
+    return fs.ImageEntry{ .parent = parent, .offset = 0, .stat = .{
+        .name = try a.dupe(u8, d.name),
+        .uid = try a.dupe(u8, d.uid),
+        .gid = try a.dupe(u8, d.gid),
+        .muid = try a.dupe(u8, d.mid),
+        .mode = mode,
+        .atime = d.atime,
+        .mtime = d.mtime,
+        .qid = .{ .kind = @intCast(mode >> 24), .path = try std.math.add(u64, offset, d.qid), .version = d.mcount },
+        .length = if (d.isDir()) 0 else length,
+    } };
+}
+
 const Source = struct {
     host: *Catalog,
     entry: vt.Entry,
@@ -47,25 +69,8 @@ const Catalog = struct {
         defer it.deinit();
         while (try it.next()) |item| {
             const d = item.dir;
-            var mode = d.mode & 0o777;
-            if (d.isDir()) mode |= 0x80000000;
-            if (d.mode & (1 << 12) != 0) mode |= 0x40000000;
-            if (d.mode & (1 << 13) != 0) mode |= 0x20000000;
-            if (d.mode & vac.symlink != 0) mode |= 0x02000000;
-            if (d.mode & (1 << 21) != 0) mode |= 0x00800000;
-            if (d.mode & (1 << 22) != 0) mode |= 0x00200000;
             const offset = try std.math.add(u64, base, d.qidoffset);
-            var entry = fs.ImageEntry{ .parent = parent, .offset = 0, .stat = .{
-                .name = try h.arena.dupe(u8, d.name),
-                .uid = try h.arena.dupe(u8, d.uid),
-                .gid = try h.arena.dupe(u8, d.gid),
-                .muid = try h.arena.dupe(u8, d.mid),
-                .mode = mode,
-                .atime = d.atime,
-                .mtime = d.mtime,
-                .qid = .{ .kind = @intCast(mode >> 24), .path = try std.math.add(u64, offset, d.qid), .version = d.mcount },
-                .length = if (d.isDir()) 0 else item.data.size,
-            } };
+            var entry = try imageEntry(h.arena, parent, d, offset, item.data.size);
             if (!d.isDir()) {
                 const src = try h.arena.create(Source);
                 src.* = .{ .host = h, .entry = item.data };
