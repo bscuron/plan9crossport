@@ -265,6 +265,7 @@ pub fn run(io: Io, alloc: Allocator, cmd: Command, user: Str, env: *const std.pr
     var service: ?Str = null;
     var debug = false;
     var seconds = false;
+    var block_size: u32 = 512;
     var passwd: Str = "";
     var groups: Str = "";
     var i: usize = 0;
@@ -275,14 +276,18 @@ pub fn run(io: Io, alloc: Allocator, cmd: Command, user: Str, env: *const std.pr
             'i' => stdio = true,
             'v' => debug = true,
             'n' => seconds = true,
-            's', 'p', 'g' => {
+            's', 'p', 'g', 'b' => {
                 var value: Str = arg[j..];
                 if (value.len == 0) {
                     i += 1;
                     if (i >= args.len) return error.Usage;
                     value = args[i];
                 }
-                if (flag == 's') service = value else {
+                if (flag == 'b') {
+                    if (cmd != .@"32vfs") return error.Usage;
+                    block_size = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
+                    if (block_size != 512 and block_size != 1024) return error.Usage;
+                } else if (flag == 's') service = value else {
                     const data = try Io.Dir.cwd().readFileAlloc(io, value, a, .limited(1 << 24));
                     if (flag == 'p') passwd = data else groups = data;
                 }
@@ -299,6 +304,7 @@ pub fn run(io: Io, alloc: Allocator, cmd: Command, user: Str, env: *const std.pr
     var cache = ZipCache{ .a = alloc, .disk = disk };
     defer cache.deinit();
     switch (cmd) {
+        .v6fs, .v10fs, .@"32vfs" => try UnixFile.populate(&tree, cmd == .v6fs, if (cmd == .v10fs) 4096 else block_size),
         .zipfs => try tree.zip(&cache, env.get("timezone")),
         .tarfs => try tree.tar(),
         .cpiofs => try tree.cpio(),
@@ -352,5 +358,169 @@ test "tap and tp tapes use PDP-11 words and sector offsets" {
         try t.expectEqual(0x01020304, file.stat.mtime);
         try t.expectEqual(1024, file.offset);
         try t.expectEqual(3, file.stat.length);
+    }
+}
+// V6, 32V and V10 all store sixteen-byte directory entries. Their inode
+// widths and block maps differ, including PDP-11 word ordering in V6.
+const UnixFile = struct {
+    disk: Disk,
+    block_size: u32,
+    v6: bool,
+    flags: u16,
+    blocks: [13]u32 = @splat(0),
+    info: Record,
+
+    fn load(tree: *Tree, v6: bool, bs: u32, id: u16) !*UnixFile {
+        if (id == 0) return error.BadInode;
+        const width: usize = if (v6) 32 else 64;
+        var raw: [64]u8 = undefined;
+        try tree.disk.read(2 * bs + @as(u64, id - 1) * width, raw[0..width]);
+        const flags = little(&raw);
+        const kind = flags & 0o160000;
+        const dir = kind == if (v6) @as(u16, 0o140000) else 0o40000;
+        const file = try tree.a.create(UnixFile);
+        file.* = .{ .disk = tree.disk, .block_size = bs, .v6 = v6, .flags = flags, .info = .{
+            .mode = (flags & 0o777) | @as(u32, if (dir) directory else 0),
+            .offset = 0,
+            .uid = if (v6) raw[3] else little(raw[4..]),
+            .gid = if (v6) raw[4] else little(raw[6..]),
+            .size = if (!dir and kind != 0o100000) 0 else if (v6) (@as(u32, raw[5]) << 16) | little(raw[6..]) else std.mem.readInt(u32, raw[8..12], .little),
+            .mtime = if (v6) pdp(raw[28..]) else std.mem.readInt(u32, raw[56..60], .little),
+            .reader = .{ .context = file, .read = read },
+        } };
+        if (v6) {
+            for (file.blocks[0..8], 0..) |*addr, i| addr.* = little(raw[8 + i * 2 ..]);
+        } else {
+            for (&file.blocks, 0..) |*addr, i| addr.* = std.mem.readInt(u24, raw[12 + i * 3 ..][0..3], .little);
+        }
+        return file;
+    }
+
+    fn indirect(f: *const UnixFile, addr: u32, index: u64) !u32 {
+        if (addr == 0) return 0;
+        const width: usize = if (f.v6) 2 else 4;
+        if (index >= f.block_size / width) return error.BadBlock;
+        var buf: [4]u8 = undefined;
+        try f.disk.read(@as(u64, addr) * f.block_size + index * width, buf[0..width]);
+        return if (f.v6) little(&buf) else std.mem.readInt(u32, &buf, .little);
+    }
+    fn block(f: *const UnixFile, index: u64) !u32 {
+        if (f.v6) {
+            if (f.flags & 0o10000 == 0 and f.info.size <= 4096) {
+                if (index >= 8) return error.BadBlock;
+                return f.blocks[@intCast(index)];
+            }
+            const slot = index / 256;
+            const addr = if (slot < 7) f.blocks[@intCast(slot)] else try f.indirect(f.blocks[7], slot - 7);
+            return f.indirect(addr, index % 256);
+        }
+        if (index < 10) return f.blocks[@intCast(index)];
+        const per: u64 = f.block_size / 4;
+        var logical = index - 10;
+        var capacity = per;
+        for (10..13) |i| {
+            if (logical >= capacity) {
+                logical -= capacity;
+                capacity *= per;
+                continue;
+            }
+            var addr = f.blocks[i];
+            while (capacity > 1 and addr != 0) {
+                capacity /= per;
+                addr = try f.indirect(addr, logical / capacity);
+                logical %= capacity;
+            }
+            return addr;
+        }
+        return error.BadBlock;
+    }
+
+    fn read(ctx: *anyopaque, off: u64, out: []u8) anyerror!void {
+        const file: *UnixFile = @ptrCast(@alignCast(ctx));
+        if (off > file.info.size or out.len > file.info.size - off) return error.PastEnd;
+        var done: usize = 0;
+        while (done < out.len) {
+            const pos = off + done;
+            const addr = try file.block(pos / file.block_size);
+            const skip = pos % file.block_size;
+            const len: usize = @intCast(@min(file.block_size - skip, out.len - done));
+            const buf = out[done..][0..len];
+            if (addr == 0) @memset(buf, 0) else try file.disk.read(@as(u64, addr) * file.block_size + skip, buf);
+            done += len;
+        }
+    }
+    fn populate(tree: *Tree, v6: bool, bs: u32) !void {
+        const Dir = struct { file: *UnixFile, path: Str };
+        const root_id: u16 = if (v6) 1 else 2;
+        const top = try load(tree, v6, bs, root_id);
+        if (top.info.mode & directory == 0) return error.BadDirectory;
+        const root = &tree.entries.items[0].stat;
+        root.mode = top.info.mode;
+        root.mtime = top.info.mtime;
+        var queue: std.ArrayList(Dir) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u16, void) = .empty;
+        try seen.put(tree.a, root_id, {});
+        try queue.append(tree.a, .{ .file = top, .path = "" });
+        var buf: [4096]u8 = undefined;
+        var index: usize = 0;
+        while (index < queue.items.len) : (index += 1) {
+            const dir = queue.items[index];
+            const size = dir.file.info.size;
+            if (size > tree.disk.size or size % 16 != 0) return error.BadDirectory;
+            var off: u64 = 0;
+            while (off < size) : (off += bs) {
+                const n: usize = @intCast(@min(size - off, bs));
+                try read(dir.file, off, buf[0..n]);
+                var pos: usize = 0;
+                while (pos < n) : (pos += 16) {
+                    const id = little(buf[pos..]);
+                    if (id == 0) continue;
+                    const name = std.mem.sliceTo(buf[pos + 2 .. pos + 16], 0);
+                    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or dir.path.len + name.len > 4095) return error.BadName;
+                    const path = try std.mem.concat(tree.a, u8, &.{ dir.path, "/", name });
+                    const file = try load(tree, v6, bs, id);
+                    try tree.add(path, file.info);
+                    if (file.info.mode & directory != 0) {
+                        if ((try seen.getOrPut(tree.a, id)).found_existing) return error.BadDirectory;
+                        try queue.append(tree.a, .{ .file = file, .path = path });
+                    }
+                }
+            }
+        }
+    }
+};
+
+test "PDP-11 V6, 32V and V10 directory entries and unaligned cross-block reads" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]u32{ 512, 512, 1024, 4096 }, 0..) |bs, i| {
+        const v6 = i == 0;
+        var bytes: [6 * 4096]u8 = @splat(0);
+        const inode = bytes[2 * bs + @as(usize, if (v6) 0 else 64) ..];
+        std.mem.writeInt(u16, inode[0..2], if (v6) 0o140755 else 0o40755, .little);
+        const size_at: usize = if (v6) 6 else 8;
+        const blocks: usize = if (v6) 8 else 12;
+        inode[size_at] = 16;
+        inode[blocks] = 3;
+        const file = inode[@as(usize, if (v6) 32 else 64)..];
+        std.mem.writeInt(u16, file[0..2], 0o100644, .little);
+        std.mem.writeInt(u16, file[size_at..][0..2], @intCast(bs + 2), .little);
+        file[blocks] = 5;
+        file[blocks + @as(usize, if (v6) 2 else 3)] = 4;
+        bytes[3 * bs] = if (v6) 2 else 3;
+        @memcpy(bytes[3 * bs + 2 ..][0..4], "file");
+        @memcpy(bytes[6 * bs - 2 ..][0..2], "ab");
+        @memcpy(bytes[4 * bs ..][0..2], "cd");
+        var tree = Tree{ .a = arena.allocator(), .disk = Disk.memory(t.io, &bytes) };
+        try tree.root("sys", 0);
+        try UnixFile.populate(&tree, v6, bs);
+        const entry = tree.entries.items[1];
+        try t.expectEqualStrings("file", entry.stat.name);
+        var buf: [4]u8 = undefined;
+        const src = entry.reader.?;
+        try src.read(src.context, bs - 2, &buf);
+        try t.expectEqualStrings("abcd", &buf);
     }
 }
