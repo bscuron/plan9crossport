@@ -226,7 +226,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old!", "first Put after close warning");
-    for ([_]u16{ 1, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for ([_]u16{ 2, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old! λ🚀", "second Put after undo and redo");
     const new_file = "new α.txt";
     const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
@@ -241,7 +241,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     // selection-local substitution and Put the new file a second time.
     try t.expect(PostMessageW(h, 0x102, 15, 0) != 0);
     for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
-    for ([_]u16{ ':', '1', 13, 5, 's', '/', 'n', '/', 'N', '/', 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for ([_]u16{ ':', '1', 13, 7, 's', '/', 'n', '/', 'N', '/', 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, new_file, "New", "addressed open and sam Edit");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     if (WaitForSingleObject(editor.id.?, 10000) != 0) return error.AcmeDidNotCloseAfterAllSaves;
@@ -429,7 +429,7 @@ test "Acme inline path editing, modified square and Put on Windows" {
     _ = try acmeBodyY(h, editor.id.?, .top);
     try t.expect(PostMessageW(h, 0x201, 1, 18 | (37 << 16)) != 0);
     try t.expect(PostMessageW(h, 0x202, 0, 18 | (37 << 16)) != 0);
-    try t.expect(PostMessageW(h, 0x102, 1, 0) != 0);
+    try t.expect(PostMessageW(h, 0x102, 2, 0) != 0);
     for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
     for ([_]u16{ 27, 'Z' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     for (0..100) |_| {
