@@ -58,7 +58,8 @@ fn parse(a: Alloc, data: Str) !Pcf {
         const len = try src.takeInt(u32, .little);
         const offset = try src.takeInt(u32, .little);
         if (ty == 2 or ty == 256) {
-            // Some PCFs omit padding on the final accelerator table.n            if (offset > data.len or data.len - offset < 20 or len < 20) return error.BadPcf;
+            // Some PCFs omit padding on the final accelerator table.
+            if (offset > data.len or data.len - offset < 20 or len < 20) return error.BadPcf;
             const order: Endian = if (flags & 4 == 0) .little else .big;
             const section = data[offset..][0..20];
             const up = std.mem.readInt(i32, section[12..16], order);
@@ -157,18 +158,28 @@ test "one compressed metric, LSB-first bitmap and sparse encoding" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var buf: [128]u8 = undefined;
+    var buf: [160]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     try w.writeAll("\x01fcp");
     // One three-pixel glyph at code point 65, with one byte of padding.
-    for ([_]u32{ 3, 4, 256, 12, 56, 8, 0, 31, 68, 32, 0, 16, 99 }) |n| try w.writeInt(u32, n, .little);
+    for ([_]u32{ 4, 4, 256, 12, 72, 8, 0, 31, 84, 32, 0, 16, 115, 256, 4, 100, 131 }) |n| try w.writeInt(u32, n, .little);
     try w.writeInt(u32, 256, .little);
     try w.writeAll(&.{ 1, 0, 128, 131, 132, 131, 128, 0 });
     for ([_]u32{ 0, 1, 0, 3, 6, 12, 24 }) |n| try w.writeInt(u32, n, .little);
     try w.writeAll(&.{ 2, 5, 7 });
     try w.writeInt(u32, 0, .little);
     for ([_]u16{ 65, 65, 0, 0, 65, 0 }) |n| try w.writeInt(u16, n, .little);
+    // BDF accelerators specify logical line metrics independently of ink.
+    // A padded table size can extend past EOF. Only the header is needed.
+    try w.writeInt(u32, 4, .little);
+    try w.splatByteAll(0, 8);
+    try w.writeInt(i32, 13, .big);
+    try w.writeInt(i32, 2, .big);
     const pcf = try parse(a, w.buffered());
+    try t.expectEqual(13, pcf.line.?.ascent);
+    try t.expectEqual(15, pcf.line.?.height);
+    try t.expectEqual(3, pcf.height);
+    try t.expectError(error.BadPcf, parse(a, w.buffered()[0..150]));
     const sf = try pcf.block(a, 64);
     try t.expectEqual(4, sf.table[11]);
     try t.expectEqualSlices(u8, &.{ 0x40, 0xa0, 0xe0 }, sf.bits.data);
