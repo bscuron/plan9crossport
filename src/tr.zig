@@ -158,6 +158,13 @@ pub fn run(io: Io, a: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     var buf: [4096]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
     translate(a, &input.interface, out, opts, args[0], if (one) "" else args[1]) catch |err| switch (err) {
+        error.ReadFailed => return fail("read error"),
+        error.WriteFailed => {
+            // The launcher flushes on return. Do not retry a failed write
+            // or replace tr's diagnostic with a second failure.
+            out.end = 0;
+            return fail("write error");
+        },
         error.InvalidRange => return fail("Invalid range specification"),
         error.InvalidOctal => return fail("char>0377"),
         error.Ambiguous => return fail("ambiguous translation"),
