@@ -950,3 +950,4 @@ compare 9pfuse
 compare mount
 compare vmount
 compare unmount
+compare auxstats -z

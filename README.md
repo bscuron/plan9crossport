@@ -559,3 +559,8 @@ Native tests have run on OpenBSD. Windows, Linux, macOS and FreeBSD have
 cross-compiled with `-Doptimize=ReleaseSmall`. NetBSD x86-64 type-checks,
 but Zig on this host passes incompatible `--execute-only` and `--no-rosegment`
 flags when linking the NetBSD libc stub.
+
+`auxstats` emits samples every 900 ms. OpenBSD uses sysctl and interface
+counters, Linux reads procfs, and Windows reports CPU, power and memory
+statistics. Other BSDs and macOS currently report load only. The remote
+form launches the host SSH client.
