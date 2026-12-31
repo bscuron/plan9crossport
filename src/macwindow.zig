@@ -56,6 +56,12 @@ pub const Window = union(enum) {
             inline else => |*window| try window.setCursor(shape),
         }
     }
+    pub fn enableEditorKeys(w: *Window) !void {
+        switch (w.*) {
+            .cocoa => |*window| window.editor_keys = true,
+            .x11 => |*window| try window.enableEditorKeys(),
+        }
+    }
     pub fn present(w: *Window, im: Image) !void {
         switch (w.*) {
             inline else => |*window| try window.present(im),

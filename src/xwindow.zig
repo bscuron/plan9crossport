@@ -26,6 +26,8 @@ limit: usize,
 min_keycode: u8 = 8,
 max_keycode: u8 = 255,
 keys: [256][2]u32,
+editor_keys: bool,
+alt_down: bool,
 width: u16,
 height: u16,
 pending_size: ?Size,
@@ -87,6 +89,8 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     const n = try std.fmt.parseInt(u16, number, 10);
     const addr = try Io.net.UnixAddress.init(try std.fmt.allocPrint(a, "/tmp/.X11-unix/X{d}", .{n}));
     w.io = io;
+    w.editor_keys = false;
+    w.alt_down = false;
     w.stream = try addr.connect(io);
     errdefer w.close();
     w.input = w.stream.reader(io, &w.rb);
@@ -183,6 +187,13 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     try w.label(title);
     try w.request(8, 0, &.{w.id}, "");
     try out.flush();
+}
+pub fn enableEditorKeys(w: *Window) !void {
+    // Include KeyRelease for an Alt tap, and FocusChange to disarm Alt
+    // when a window manager intercepts an Alt-Tab sequence.
+    try w.request(2, 0, &.{ w.id, 1 << 11, 0x2804d | 2 | 1 << 21 }, "");
+    try w.output.interface.flush();
+    w.editor_keys = true;
 }
 pub fn close(w: *Window) void {
     w.stream.close(w.io);
@@ -308,14 +319,32 @@ pub fn event(w: *Window) !Event {
         // A window manager may defer mapping. In that case the focus
         // request can report BadMatch while the view is still hidden.
         0 => if (msg[1] != 8 or msg[10] != 42) return error.XRequestFailed,
-        2 => {
+        2, 3 => {
             const pair = w.keys[msg[1]];
             const caps = state & 2 != 0 and pair[0] >= 'a' and pair[0] <= 'z';
             const shifted = (state & 1 != 0) != caps;
             const sym = if (shifted and pair[1] != 0) pair[1] else pair[0];
+            if (w.editor_keys) {
+                const held = state & (7 << 8) != 0;
+                switch (sym) {
+                    0xffe7...0xffea, 0xff20 => {
+                        const tap = w.alt_down and op == 3;
+                        w.alt_down = op == 2 and !held;
+                        if (tap or (op == 2 and held)) return .{ .key = keyboard.Kalt };
+                        return .ignored;
+                    },
+                    0xffe3, 0xffe4 => if (held and op == 2) return .{ .key = keyboard.Kctl },
+                    else => if (op == 2) {
+                        w.alt_down = false;
+                    },
+                }
+            }
+            if (op == 3) return .ignored;
             return .{ .key = key(sym, state & 4 != 0) orelse return .ignored };
         },
+        10 => w.alt_down = false,
         4, 5, 6 => {
+            if (op == 4) w.alt_down = false;
             var buttons: u32 = (state >> 8) & 31;
             if (op != 6 and msg[1] >= 1 and msg[1] <= 5) {
                 const bit = @as(u32, 1) << @intCast(msg[1] - 1);
