@@ -596,10 +596,10 @@ const Editor = struct {
                 const nth = if (cmd == 's') try p.num(1) else 1;
                 const delim = p.take();
                 if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
-                var r = try e.regex(&p, delim);
+                var r = re.EditorMatcher{ .re = try e.regex(&p, delim) };
                 defer r.deinit();
                 if (cmd == 'g' or cmd == 'v') {
-                    if ((try r.find(s, 0) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
+                    if ((try r.findSam(e.text, d) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
                     return;
                 }
                 const replacement = if (cmd == 's') try p.field(e.a, delim, .replace) else "";
@@ -608,28 +608,26 @@ const Editor = struct {
                     if (global) _ = p.take();
                     try p.finish();
                 }
-                var pos: usize = 0;
-                var prev: usize = 0;
+                var pos = d.start;
+                var prev = d.start;
                 var n: usize = 0;
-                while (pos <= s.len) {
-                    const m = try r.find(s, pos) orelse break;
-                    const h = m.groups[0].?;
-                    if (h.start == s.len) break;
-                    pos = if (h.start == h.end) next(s, h.end) else h.end;
-                    if (h.start == h.end and prev == h.end and n > 0) continue;
+                while (pos <= d.end) {
+                    const m = try r.findSam(e.text, span(pos, d.end)) orelse break;
+                    const hit = m.groups[0].?;
+                    pos = if (hit.start == hit.end) next(e.text, hit.end) else hit.end;
+                    if (hit.start == hit.end and prev == hit.end and n > 0) continue;
                     n += 1;
-                    const hit = span(d.start + h.start, d.start + h.end);
                     if (cmd == 's') {
                         if (n >= nth) {
                             var value = Io.Writer.Allocating.init(e.a);
-                            try m.substitute(s, replacement, &value.writer);
+                            try m.substitute(e.text, replacement, &value.writer);
                             try e.change(hit, value.written());
                             if (!global) break;
                         }
-                    } else try e.execute(group, p.s, if (cmd == 'x') hit else span(d.start + prev, hit.start), depth + 1);
-                    prev = h.end;
+                    } else try e.execute(group, p.s, if (cmd == 'x') hit else span(prev, hit.start), depth + 1);
+                    prev = hit.end;
                 }
-                if (cmd == 'y') try e.execute(group, p.s, span(d.start + prev, d.end), depth + 1);
+                if (cmd == 'y') try e.execute(group, p.s, span(prev, d.end), depth + 1);
                 if (cmd == 's' and n >= nth) e.substitution = d;
                 if (cmd == 's' and n < nth and !group.text_loop and !group.file_loop) return error.Substitution;
             },
@@ -2124,4 +2122,27 @@ test "sam quoted range operands retain the original file until a valid selection
     try menu.command("{7:\"src\"1p2:2p");
     try t.expectEqual(dst, menu.current.?);
     try t.expectEqualStrings("αline\nγδ\n", log.written());
+}
+
+test "sam substitutions keep document anchors and allow zero-width ranges at the search limit" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "αβ\nγδ";
+    var out = Io.Writer.Allocating.init(a);
+    var e = Editor{ .a = a, .scratch = t.allocator, .text = text, .out = &out.writer, .dot = span(0, 0) };
+    try t.expectError(error.Substitution, e.command("#1,#2s/^/x/"));
+    try t.expectError(error.Substitution, e.command("#1,#2s/$/x/"));
+    try e.command("#1,#2s/(.+)$/[\\1]/");
+    try t.expectEqualStrings("α[β]\nγδ", e.text);
+    try e.command("u");
+    try e.command(",s/.*$/x/g");
+    try t.expectEqualStrings("x\nγδ", e.text);
+    try e.command("u");
+    try e.command(",s/x*/Q/g");
+    try t.expectEqualStrings("QαQβQ\nQγQδQ", e.text);
+    try e.command("u");
+    try e.command("0s/^/zero/");
+    try t.expectEqualStrings("zeroαβ\nγδ", e.text);
 }

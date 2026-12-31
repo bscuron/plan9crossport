@@ -269,7 +269,7 @@ pub const Regex = struct {
     pub fn findWithin(re: *const Regex, input: Str, region: Span, reverse: bool) !?Match {
         var work: Workspace(128) = .{};
         defer work.deinit(re.alloc);
-        return work.bounded(re, u8, input, region.start, @min(region.end, input.len), reverse);
+        return work.bounded(re, u8, input, region.start, @min(region.end, input.len), reverse, false);
     }
 
     /// Return rune offsets when searching a decoded buffer.
@@ -296,6 +296,13 @@ pub const EditorMatcher = struct {
     pub fn find(m: *EditorMatcher, input: Str, start: usize) !?Capture(10) {
         return m.work.search(&m.re, u8, input, start);
     }
+
+    /// sam's text commands search a range of the original document. A
+    /// newline is required for $, and a match may start at the limit only
+    /// when the search starts there too. Keep the queues across iterations.
+    pub fn findSam(m: *EditorMatcher, input: Str, region: Span) !?Capture(10) {
+        return m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), false, true);
+    }
 };
 
 fn Workspace(comptime groups: usize) type {
@@ -313,9 +320,9 @@ fn Workspace(comptime groups: usize) type {
         }
 
         fn search(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize) !?State {
-            return work.bounded(re, T, input, start, input.len, false);
+            return work.bounded(re, T, input, start, input.len, false, false);
         }
-        fn bounded(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize, end: usize, reverse: bool) !?State {
+        fn bounded(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize, end: usize, reverse: bool, comptime sam: bool) !?State {
             const alloc = re.alloc;
             const current = &work.current;
             const next = &work.next;
@@ -329,7 +336,7 @@ fn Workspace(comptime groups: usize) type {
             while (pos <= end) {
                 const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) utf.decode(input[pos..]) else .{ .value = input[pos], .width = 1 };
                 const c = if (rune) |r| r.value else 0;
-                if (reverse or best == null) {
+                if ((reverse or best == null) and (!sam or pos < end or start == end)) {
                     var initial = State{};
                     initial.groups[0] = .{ .start = pos, .end = pos };
                     try current.append(alloc, .{ .pc = re.start, .match = initial });
@@ -356,7 +363,7 @@ fn Workspace(comptime groups: usize) type {
                                 break;
                             },
                             .bol => if (pos != 0 and input[pos - 1] != '\n') break,
-                            .eol => if (rune != null and c != '\n') break,
+                            .eol => if ((sam or rune != null) and c != '\n') break,
                             .jump => {},
                             .split => |other| try current.append(alloc, .{ .pc = other, .match = t.match }),
                             .open => |i| {

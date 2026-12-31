@@ -967,6 +967,11 @@ printf '3=#\n4=#\n$+=#\n$+0=#\n$-=#\n1-0=#\n2+0=#\n#2-0=#\n#2+0=#\n0/^/=#\n0/$/=
 compare sam -d "$tmp/lines"
 printf '#6?aba?=#\n#6+?aba?=#\n#6-?aba?=#\n#6-/aba/=#\n#6+/aba/=#\n#6/aba/=#\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines"
+printf 'αβ\nγδ' > "$tmp/lines"
+for cmd in ',s/x*/Q/g' ',s/.*$/Q/g' '0s/^/zero/' '$s/^/Q/' '#1,#2s/^/Q/' '#1,#2s/$/Q/' '#1,#2s/.+$/Q/' '#1,#1s/x*/Q/' ',x/$/a/Q/' ',x/^/a/Q/' '2s/(γ)/(&-\1)/'; do
+    printf '%s\n,p\nq\nq\n' "$cmd" > "$tmp/input"
+    compare sam -d "$tmp/lines"
+done
 printf 'aa\nb\nabé\n' > "$tmp/lines"
 cp "$tmp/lines" "$tmp/input"
 compare ssam
