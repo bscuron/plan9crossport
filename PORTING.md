@@ -177,7 +177,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/grap` | 15 | Partial (numeric series, frames, labels, linear and logarithmic axes, ticks, grids, drawing and pic output. Loops, branches and copy thru supported. Named coordinate systems, independent series, arithmetic and geometric tick iterators, numeric format strings and grid labels. Multi-string styles, label shifts and numeric sprintf. Combined tick lists, per-list directions and grid styles, and side-specific label suppression. print, declaration-only graphs, marker formats and frame defaults across graphs. Full statement grammar and diagnostics pending) |
 | `src/cmd/graph` | 5 | Partial (streamed grid marks, linked color palettes and overlays. Empty input uses deterministic zero bounds. Malformed values may differ) |
 | `src/cmd/grep` | 6 | Partial (grep-specific character classes and 16 KiB read boundaries. Pipe chunk sizes, malformed input and diagnostics may differ) |
-| `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip including ZIP64 sizes, offsets, counts and streaming descriptors. Debug tracing pending) |
+| `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip including ZIP64 sizes, offsets, counts and streaming descriptors. Compression tracing reports emitted block types and costs. Alternative Huffman estimates differ) |
 | `src/cmd/hget.c` | 1 | Partial (HTTP only. Alternate network mounts, authentication, cookies, TLS, FTP and retry logic pending) |
 | `src/cmd/hist.c` | 1 | Partial (file versions, dated searches and diffs. Forced scans end at gaps beyond ten days) |
 | `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
@@ -283,7 +283,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little- and big-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views and read-only NFSv3 integration) |
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap, PCF and TrueType fonts, virtual font paths, DPI pairs, scaled glyph rendering, server protocol subset and local X11, AppKit and Win32. Synchronous devdraw client. Concurrent input handling pending) |
-| `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
+| `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums, error strings and compression traces. Alternative Huffman estimates differ) |
 | `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Drag selection, chord termination and timed scroll callbacks. Native gesture parity pending) |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions, space stacks and constrained qball tracking. Native pointer parity pending) |
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |

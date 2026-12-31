@@ -19,6 +19,7 @@ const Options = struct {
     archive: ?Str = null,
     zone: ?Str = null,
     verbose: usize = 0,
+    debug: usize = 0,
     level: usize = 6,
     stdout: bool = false,
     table: bool = false,
@@ -39,7 +40,7 @@ fn parse(argv: Args, decode: bool) !Options {
             if (std.mem.findScalar(u8, if (decode) "DcifstTv" else "Dfv123456789", flag) == null) return error.Usage;
             switch (flag) {
                 'v' => opts.verbose += 1,
-                'D' => {},
+                'D' => opts.debug += 1,
                 'f' => {
                     if (i < arg.len) opts.archive = arg[i..] else {
                         if (args.len == 0) return error.Usage;
@@ -140,7 +141,7 @@ const Archive = struct {
         var input = file.readerStreaming(a.io, &inbuf);
         var outbuf: [8192]u8 = undefined;
         var counter = a.out.hashed(Count{}, &outbuf);
-        const stats = try flate.deflate(a.alloc, &input.interface, &counter.writer, a.options.level);
+        const stats = try flate.deflateDebug(a.alloc, &input.interface, &counter.writer, a.options.level, a.options.debug);
         try counter.writer.flush();
         m.crc = stats.crc;
         m.size = stats.size;
