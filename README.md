@@ -334,6 +334,7 @@ ask you to pick a window with the right button. Delete requests a normal
 application close. Restore a hidden window by choosing its title from the menu.
 The menu remembers your last selection. Drag a border with the right button
 to move the window, or with the left or middle button to resize it.
+A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel.
 
