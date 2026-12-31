@@ -1003,6 +1003,7 @@ const Terminal = struct {
     image: Image,
     log: *Io.Writer.Allocating,
     line: std.ArrayList(u8) = .empty,
+    caret: usize = 0,
     pending: std.ArrayList(u8) = .empty,
     groups: usize = 0,
     input_text: bool = false,
@@ -1038,23 +1039,57 @@ const Terminal = struct {
         f.select(runeCount(bytes[0..@min(bytes.len, e.dot.start -| t.origin)]), runeCount(bytes[0..@min(bytes.len, e.dot.end -| t.origin)]));
         return f;
     }
+    fn commandView(t: *Terminal) !Frame {
+        const a = t.menu.scratch;
+        const width = @max(4, t.image.r.max.x);
+        var f = try Frame.init(a, t.font, draw.Rect(4, 1, width, 106));
+        errdefer f.deinit();
+        const cols: usize = @intCast(@max(1, @divTrunc(width - 4, @max(1, try t.font.runeWidth('0')))));
+        // Bound layout work to a screenful, including wrapped commands with
+        // no newlines. Walk backward by whole runes from the insertion point.
+        const limit = f.maxlines * cols;
+        var left = t.caret;
+        var remaining = limit;
+        while (left != 0 and remaining != 0) : (remaining -= 1) left = back(t.line.items, left);
+        const log = t.log.written();
+        var start = log.len;
+        var lines: usize = 0;
+        while (start != 0 and remaining != 0) : (remaining -= 1) {
+            start = back(log, start);
+            if (log[start] == '\n') lines += 1;
+            if (lines >= f.maxlines) {
+                start += 1;
+                break;
+            }
+        }
+        const rest = t.line.items[t.caret..];
+        const tail = rest[0..offset(rest, limit)];
+        while (true) {
+            f.clear();
+            if (start < log.len) try f.insert(0, log[start..]);
+            if (left < t.caret) try f.insert(f.count(), t.line.items[left..t.caret]);
+            if (!f.full) {
+                const at = f.count();
+                if (tail.len != 0) try f.insert(at, tail);
+                f.select(at, at);
+                if (draw.ptinrect(f.pointOfChar(at), f.r)) break;
+            }
+            if (start == log.len and left == t.caret) break;
+            const skip = @max(1, f.charOfPoint(draw.Pt(f.r.min.x, f.r.min.y + t.font.height)));
+            if (start != log.len) {
+                const n = offset(log[start..], skip);
+                start += n;
+            } else left += offset(t.line.items[left..t.caret], skip);
+        }
+        return f;
+    }
     fn paint(t: *Terminal) !void {
         const a = t.menu.scratch;
         t.image.fill(0x555555ff);
         const width = @max(4, t.image.r.max.x);
         const height: usize = @intCast(t.image.r.max.y);
-        var cmd = try Frame.init(a, t.font, draw.Rect(4, 1, width, 106));
+        var cmd = try t.commandView();
         defer cmd.deinit();
-        const log = t.log.written();
-        var i = log.len;
-        var n: usize = 0;
-        while (i != 0 and n < 6 and log.len - i < 430) {
-            i = back(log, i);
-            if (log[i] == '\n') n += 1;
-        }
-        if (i < log.len and log[i] == '\n') i += 1;
-        try cmd.insert(0, log[i..]);
-        try cmd.insert(cmd.count(), t.line.items);
         try cmd.redraw(t.image, .{ .back = 0xeaffffff }, t.command_focus);
         var label = try Frame.init(a, t.font, draw.Rect(4, 107, width, 123));
         defer label.deinit();
@@ -1078,6 +1113,7 @@ const Terminal = struct {
         t.input_text = false;
         t.pending.clearRetainingCapacity();
         t.line.clearRetainingCapacity();
+        t.caret = 0;
     }
     fn collect(t: *Terminal) !?Str {
         const line = t.line.items;
@@ -1105,7 +1141,10 @@ const Terminal = struct {
     }
     fn execute(t: *Terminal) !bool {
         t.typing = null;
-        defer t.line.clearRetainingCapacity();
+        defer {
+            t.line.clearRetainingCapacity();
+            t.caret = 0;
+        }
         const script = (t.collect() catch |err| {
             t.cancelInput();
             try t.log.writer.print("?{s}\n", .{commandError(err)});
@@ -1210,9 +1249,23 @@ const Terminal = struct {
             switch (k) {
                 10, 13 => return t.execute(),
                 7 => t.cancelInput(),
-                21 => t.line.clearRetainingCapacity(),
-                kb.Kbs, kb.Kdel => t.line.shrinkRetainingCapacity(back(t.line.items, t.line.items.len)),
-                else => try t.line.appendSlice(t.menu.a, w.buffered()),
+                21 => {
+                    t.line.clearRetainingCapacity();
+                    t.caret = 0;
+                },
+                kb.Kleft => t.caret = back(t.line.items, t.caret),
+                kb.Kright => t.caret = forward(t.line.items, t.caret),
+                kb.Khome => t.caret = 0,
+                kb.Kend => t.caret = t.line.items.len,
+                kb.Kbs, kb.Kdel => {
+                    const begin = back(t.line.items, t.caret);
+                    t.line.replaceRangeAssumeCapacity(begin, t.caret - begin, "");
+                    t.caret = begin;
+                },
+                else => if (w.buffered().len != 0) {
+                    try t.line.insertSlice(t.menu.a, t.caret, w.buffered());
+                    t.caret += w.buffered().len;
+                },
             }
             return true;
         }
@@ -1408,7 +1461,15 @@ const Terminal = struct {
         }
         if (pressed != 0) t.typing = null;
         if (m.y < top) {
-            if (pressed & 1 != 0) t.command_focus = true;
+            if (pressed & 1 != 0) {
+                t.command_focus = true;
+                var f = try t.commandView();
+                defer f.deinit();
+                const pos = f.charOfPoint(point);
+                if (pos >= f.p0) t.caret += offset(t.line.items[t.caret..], pos - f.p0) else {
+                    for (0..f.p0 - pos) |_| t.caret = back(t.line.items, t.caret);
+                }
+            }
             return;
         }
         const e = t.menu.current orelse return;
@@ -1798,4 +1859,31 @@ test "graphical sam collects nested groups and multiline literal text until the 
     for ("u\n,c\ncancel\n\x07") |c| try t.expect(try term.key(c));
     try t.expectEqualStrings("abc", e.text);
     try t.expect(!term.input_text and term.groups == 0 and term.pending.items.len == 0);
+}
+
+test "sam command caret stays visible in wrapped output and moves over entire Unicode characters" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var font = try Terminal.Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 68, 225), Terminal.draw.XRGB32) };
+    defer term.image.deinit();
+    for (0..300) |_| try log.writer.writeAll("long output\t");
+    for (0..100) |_| _ = try term.key('λ');
+    const kb = @import("keyboard.zig");
+    for ([_]u32{ kb.Kleft, 'β', kb.Kleft, kb.Kbs, 'X' }) |k| _ = try term.key(k);
+    try t.expectEqualStrings("Xβλ", term.line.items[196..]);
+    var f = try term.commandView();
+    defer f.deinit();
+    try t.expect(Terminal.draw.ptinrect(f.pointOfChar(f.p0), f.r));
+    _ = try term.key(kb.Khome);
+    try term.paint();
+    try t.expectEqual(0, term.caret);
+    _ = try term.key(kb.Kend);
+    try t.expectEqual(term.line.items.len, term.caret);
 }

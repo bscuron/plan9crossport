@@ -91,8 +91,9 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XEvent e={0};
                 e.xkey.type=KeyPress;
                 e.xkey.window=w;
-                for(const char *p=",c\nabc\n.\nw\nq\n";*p;p++){
-                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p);
+                /* Insert the middle character with Left in sam's command pane. */
+                for(const char *p=",c\nac\001b\n.\nw\nq\n";*p;p++){
+                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p==1?0xff51:*p);
                     XSendEvent(d,w,False,KeyPressMask,&e);
                 }
                 XSync(d,False);
