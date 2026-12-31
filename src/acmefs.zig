@@ -3469,6 +3469,43 @@ const View = struct {
         v.activate(w.id);
         v.warpFile(to, w);
     }
+    fn growFile(v: *View, i: usize, w: *Window, button: u32) void {
+        w.zoom = .normal;
+        const s = v.stack(i);
+        if (button == 4) {
+            // A full-column window stays first when the others reappear.
+            const order = v.host.order.items;
+            const first = std.mem.findScalar(*Window, order, s.windows[0]).?;
+            const here = std.mem.findScalar(*Window, order, w).?;
+            if (here != first) std.mem.swap(*Window, &order[first], &order[here]);
+            w.zoom = .full;
+            return;
+        }
+        if (button == 2) {
+            w.zoom = .tags;
+            return;
+        }
+        // colgrow takes lines from the nearest lower window, then the
+        // nearest upper one, working outwards until the request is met.
+        if (s.len <= 1) return;
+        const height = v.bodyFont(w).height;
+        const lines = @divTrunc(draw.Dy(v.bodyArea(i, w)), height);
+        var want: i32 = @max(2, @divTrunc(lines, 2));
+        v.measureStack(i, s);
+        for (1..s.len) |distance| {
+            for ([_]usize{ s.active + distance, s.active -% distance }) |j| {
+                if (want == 0) return;
+                if (j >= s.len) continue;
+                const donor = s.windows[j];
+                const unit = 10 * v.bodyFont(donor).height;
+                const available = @divTrunc(donor.weight - 1, unit);
+                const take = @min(want, @divTrunc(available + 1, 2));
+                donor.weight -= take * unit;
+                w.weight += take * unit;
+                want -= take;
+            }
+        }
+    }
     fn dragTag(v: *View, m: XWindow.Mouse) void {
         const drag = v.drag orelse return;
         // As in coldragwin and rowdragcol, keep geometry and focus unchanged
@@ -3490,26 +3527,7 @@ const View = struct {
         if (w.column != v.columnAt(i)) return;
         v.activate(w.id);
         if (click) {
-            w.zoom = switch (drag.button) {
-                4 => .full,
-                2 => .tags,
-                else => .normal,
-            };
-            if (drag.button == 1) {
-                // Grow by half the current body, sharing the remaining space
-                // among the other windows in their existing proportions.
-                const members = v.stack(i);
-                var total: i64 = 0;
-                for (members.windows[0..members.len]) |member| total += member.weight;
-                const others = total - w.weight;
-                const extra = @min(@divTrunc(others, 2), @max(1, @divTrunc(w.weight, 2)));
-                for (members.windows[0..members.len]) |member| {
-                    if (member == w) continue;
-                    const transfer: i32 = @intCast(@divTrunc(extra * member.weight, others));
-                    member.weight -= transfer;
-                    w.weight += transfer;
-                }
-            }
+            v.growFile(i, w, drag.button);
             v.warpFile(i, w);
             return;
         }
@@ -5064,6 +5082,7 @@ test "Acme square clicks grow, pack to tags and fill one column" {
     const middle = try v.newWindow();
     const last = try v.newWindow();
     const height = draw.Dy(v.slot(0, middle));
+    const above = v.slot(0, first);
     for ([_]u32{ 1, 2, 4, 1 }, [_]*Window{ middle, middle, last, last }, 0..) |button, window, index| {
         const y = v.slot(0, window).min.y + 4;
         try v.mouse(.{ .buttons = button, .x = 4, .y = y, .time = 1 });
@@ -5071,7 +5090,10 @@ test "Acme square clicks grow, pack to tags and fill one column" {
         try v.paint();
         try t.expectEqual(window.id, v.focus);
         switch (index) {
-            0 => try t.expect(draw.Dy(v.slot(0, middle)) > height),
+            0 => {
+                try t.expect(draw.Dy(v.slot(0, middle)) > height);
+                try t.expectEqual(above, v.slot(0, first));
+            },
             1 => {
                 try t.expectEqual(v.top, draw.Dy(v.slot(0, first)));
                 try t.expectEqual(v.top, draw.Dy(v.slot(0, last)));
@@ -5080,7 +5102,7 @@ test "Acme square clicks grow, pack to tags and fill one column" {
                 try t.expectEqual(1, v.stack(0).len);
                 try t.expectEqual(600 - 2 * v.top, draw.Dy(v.slot(0, last)));
             },
-            else => try t.expectEqual(3, v.stack(0).len),
+            else => try t.expectEqualSlices(*Window, &.{ last, middle, first }, v.stack(0).windows[0..3]),
         }
     }
 }
