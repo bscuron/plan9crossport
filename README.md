@@ -79,6 +79,7 @@ are separate processes and require an installation of their own.
 | `htmlroff [-iu] [-m package] [-r register] [files ...]` | Render roff paragraphs, spacing, fonts and character escapes directly to HTML. |
 | `tpic [files ...]` | Translate pic diagrams to TeX graph boxes and drawing specials, sharing pic layout and macros. |
 | `lex [-tvn9] [files ...]` | Generate C scanners with ordered longest matches, named patterns, start conditions and C actions. |
+| `yacc [-advSl] [-o file] [-s stem] [-D level] grammar` | Build LALR parsing tables and C parser source with typed actions, precedence, error recovery, headers and state reports. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
