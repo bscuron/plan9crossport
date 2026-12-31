@@ -48,7 +48,7 @@ const Node = struct {
 
 // Rock Ridge SUSP entries. Long records live in continuation areas
 // addressed by the CE entry of the corresponding directory record.
-fn rockData(buf: *Sector, n: *Node, special: ?u8) !Str {
+fn rockData(buf: []u8, n: *Node, special: ?u8) !Str {
     @memset(buf, 0);
     const e = n.source;
     const root = n == n.parent;
@@ -98,21 +98,34 @@ fn rockData(buf: *Sector, n: *Node, special: ?u8) !Str {
         while (parts.next()) |part| {
             if (part.len == 0 and !first) continue;
             const flag: u8 = if (part.len == 0) 8 else if (std.mem.eql(u8, part, ".")) 2 else if (std.mem.eql(u8, part, "..")) 4 else 0;
-            const count = if (flag == 0) part.len else 0;
-            if (count > 248 or at + 7 + count > buf.len) return error.NameTooLong;
-            if (first or at - last + 2 + count > 255) {
-                @memcpy(buf[at..][0..2], "SL");
-                buf[at + 3] = 1;
-                buf[at + 4] = 1;
-                last = at;
-                at += 5;
+            var rest = if (flag == 0) part else part[0..0];
+            var new_field = first or at - last + 3 > 255;
+            while (true) {
+                // Each SL field has a five-byte header, plus two bytes per
+                // component. Bit zero continues either a component or field.
+                if (at + 7 + @min(248, rest.len) > buf.len) return error.NameTooLong;
+                if (new_field) {
+                    @memcpy(buf[at..][0..2], "SL");
+                    buf[at + 3] = 1;
+                    buf[at + 4] = 1;
+                    last = at;
+                    at += 5;
+                }
+                // Some readers concatenate SL fields literally. Split inside
+                // components where possible so separators remain unambiguous.
+                const room = 255 - (at - last + 2);
+                var count = @min(room, rest.len);
+                if (count > 1 and count == rest.len and room - count < 3 and parts.peek() != null) count -= 1;
+                buf[at] = if (count < rest.len) 1 else flag;
+                buf[at + 1] = @intCast(count);
+                @memcpy(buf[at + 2 ..][0..count], rest[0..count]);
+                at += 2 + count;
+                buf[last + 2] = @intCast(at - last);
+                first = false;
+                rest = rest[count..];
+                if (rest.len == 0) break;
+                new_field = true;
             }
-            buf[at] = flag;
-            buf[at + 1] = @intCast(count);
-            @memcpy(buf[at + 2 ..][0..count], part[0..count]);
-            at += 2 + count;
-            buf[last + 2] = @intCast(at - last);
-            first = false;
         }
         if (!first) buf[last + 4] = 0;
     }
@@ -130,6 +143,61 @@ fn rockData(buf: *Sector, n: *Node, special: ?u8) !Str {
     at += 33;
     return buf[0 .. at + at % 2];
 }
+
+// SUSP continuation pointers cannot split a field. Reserve space for
+// the next CE entry in every sector except the last.
+const Continuation = struct {
+    data: Str,
+    rest: Str,
+
+    fn first(rr: Str) Continuation {
+        if (rr.len <= 2048) return .{ .data = rr, .rest = "" };
+        var end: usize = 0;
+        while (end + rr[end + 2] <= 2048 - 28) {
+            std.debug.assert(rr[end + 2] >= 4);
+            end += rr[end + 2];
+        }
+        return .{ .data = rr[0..end], .rest = rr[end..] };
+    }
+
+    fn pointer(buf: []u8, lba: u32, rr: Str) void {
+        const part = first(rr);
+        @memcpy(buf[0..4], "CE\x1c\x01");
+        both(u32, buf[4..], lba);
+        both(u32, buf[12..], 0);
+        both(u32, buf[20..], @intCast(part.data.len + @as(usize, if (part.rest.len == 0) 0 else 28)));
+    }
+
+    fn count(rr: Str) !u32 {
+        var remaining = rr;
+        var n: u32 = 0;
+        while (remaining.len != 0) {
+            n += 1;
+            if (n > 8) return error.NameTooLong;
+            remaining = first(remaining).rest;
+        }
+        return n;
+    }
+
+    fn write(out: *Io.Writer, start: u32, rr: Str) !void {
+        var remaining = rr;
+        var lba = start;
+        while (remaining.len != 0) {
+            const part = first(remaining);
+            try out.writeAll(part.data);
+            var padding = 2048 - part.data.len;
+            remaining = part.rest;
+            if (remaining.len != 0) {
+                var ce: [28]u8 = undefined;
+                lba += 1;
+                pointer(&ce, lba, remaining);
+                try out.writeAll(&ce);
+                padding -= ce.len;
+            }
+            try out.splatByteAll(0, padding);
+        }
+    }
+};
 
 const Options = struct {
     plan9: bool = false,
@@ -270,7 +338,7 @@ const Tree = struct {
     }
 
     fn prepareRock(tree: *Tree, alloc: Allocator) !void {
-        var buf: Sector = undefined;
+        var buf: [8 * 2048]u8 = undefined;
         for (tree.dirs.items) |dir| for (dir.children) |*node| {
             if (dir.retained) continue;
             node.rr = try alloc.dupe(u8, try rockData(&buf, node, null));
@@ -299,10 +367,7 @@ const Tree = struct {
         }
         if (tree.rock and buf.len > 34) {
             if (n.continuation != 0 and special == null) {
-                @memcpy(buf[end..][0..4], "CE\x1c\x01");
-                both(u32, buf[end + 4 ..], n.continuation);
-                both(u32, buf[end + 12 ..], 0);
-                both(u32, buf[end + 20 ..], @intCast(n.rr.len));
+                Continuation.pointer(buf[end..], n.continuation, n.rr);
                 end += 28;
             } else {
                 var scratch: Sector = undefined;
@@ -363,7 +428,7 @@ const Tree = struct {
             pos.* += sectors(d.len);
             for (d.children) |*n| if (n.continuation != 0) {
                 n.continuation = pos.*;
-                pos.* += 1;
+                pos.* += try Continuation.count(n.rr);
             };
         }
         if (group == .snapshot) return;
@@ -378,8 +443,7 @@ const Tree = struct {
             if (!tree.include(d, group)) continue;
             _ = try tree.directory(d, out);
             for (d.children) |n| if (n.continuation != 0) {
-                try out.writeAll(n.rr);
-                try out.splatByteAll(0, 2048 - n.rr.len);
+                try Continuation.write(out, n.continuation, n.rr);
             };
         }
         if (group == .snapshot) return;
@@ -553,10 +617,10 @@ fn build(io: Io, alloc: Allocator, top: *Entry, path: Str, volume: ?Str, options
         for (views) |*tree| try tree.write(out, .catalog);
     } else if (!early) for (views) |*tree| try tree.write(out, .all);
     try out.flush();
-    if (options.archive != null) {
-        if ((try dest.file.stat(io)).size != @as(u64, next) * 2048) return error.BadImageSize;
-        try dest.file.sync(io);
-    }
+    // The temporary output may be write-only on Windows. After a
+    // successful flush, the writer position is the emitted image length.
+    if (writer.logicalPos() != @as(u64, next) * 2048) return error.BadImageSize;
+    if (options.archive != null) try dest.file.sync(io);
     if (old != null) try dest.replace(io) else try dest.link(io);
 }
 
@@ -625,4 +689,60 @@ test "ISO numbers contain both byte orders" {
     var buf: [8]u8 = undefined;
     both(u32, &buf, 0x01020304);
     try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 1, 2, 3, 4 }, &buf);
+}
+
+test "Rock Ridge splits a long link across SL fields and chained CE sectors" {
+    const t = std.testing;
+    var target: [255 + 201 * 19]u8 = @splat('y');
+    @memset(target[0..255], 'x');
+    for (0..19) |i| target[255 + 201 * i] = '/';
+    var source: Entry = .{ .name = "link", .source = "", .mode = 0o777, .size = 0, .mtime = 0, .uid = "", .gid = "", .link = &target };
+    var node: Node = .{ .source = &source, .name = source.name, .parent = undefined };
+    node.parent = &node;
+    var buf: [8192]u8 = undefined;
+    const rr = try rockData(&buf, &node, null);
+    try t.expectEqual(3, try Continuation.count(rr));
+    var sectors_buf: [3 * 2048]u8 = undefined;
+    var out = Io.Writer.fixed(&sectors_buf);
+    var first: [28]u8 = undefined;
+    Continuation.pointer(&first, 42, rr);
+    try Continuation.write(&out, 42, rr);
+    try t.expectEqual(sectors_buf.len, out.buffered().len);
+    var ce: Str = &first;
+    var link: [target.len]u8 = undefined;
+    var result = Io.Writer.fixed(&link);
+    var component = false;
+    var more = true;
+    for (0..3) |index| {
+        try t.expectEqualStrings("CE\x1c\x01", ce[0..4]);
+        try t.expectEqual(42 + index, std.mem.readInt(u32, ce[4..8], .little));
+        try t.expectEqual(42 + index, std.mem.readInt(u32, ce[8..12], .big));
+        const len = std.mem.readInt(u32, ce[20..24], .little);
+        try t.expectEqual(len, std.mem.readInt(u32, ce[24..28], .big));
+        try t.expect(len <= 2048);
+        var fields: Str = sectors_buf[index * 2048 ..][0..len];
+        ce = "";
+        while (fields.len >= 4) {
+            const field = fields[0..fields[2]];
+            fields = fields[field.len..];
+            if (std.mem.eql(u8, field[0..2], "CE")) {
+                try t.expectEqual(0, fields.len);
+                ce = field;
+            } else if (std.mem.eql(u8, field[0..2], "SL")) {
+                try t.expect(more);
+                more = field[4] == 1;
+                var parts = field[5..];
+                while (parts.len > 0) {
+                    if (!component and result.buffered().len > 0) try result.writeByte('/');
+                    component = parts[0] == 1;
+                    try result.writeAll(parts[2..][0..parts[1]]);
+                    parts = parts[2..][parts[1]..];
+                }
+                // libarchive joins adjacent SL fields without an extra slash.
+                if (more) try t.expect(component);
+            }
+        }
+    }
+    try t.expect(!component and !more and ce.len == 0);
+    try t.expectEqualStrings(&target, result.buffered());
 }
