@@ -81,3 +81,21 @@ with tempfile.TemporaryDirectory() as directory:
     for options in ("-tm -s:", "-tm -s: -l1", "-tm -w7 -s:", "-tm -n:2 -w13 -s:",
                     "-tm -o2 -i -s:", "-tm -l1 -f", "-tm -w16 -i -e"):
         check(b"", options, files)
+
+# The down-column buffer uses floor(body / 2) rows for -d. On odd
+# lengths the extra display row runs out of data and stops the file.
+for data in (b"1\n2\n3\n4\n5\n6\n7\n8\n9\n", b"a\fb\nc\nd\fe\nf\n5\n6\n7\n8\n"):
+    for options in ("-t2 -l1 -d", "-t2 -l3 -d", "-t2 -l5 -d", "-t2 -l6 -d",
+                    "-t2 -l7 -d", "-t2 -l5 -d +2", "-t2 -l5 -d -f -p",
+                    "-ta2 -l5 -d", "-t2 -l3 -d -b"):
+        check(data, options + " -s:")
+
+# Fixed timestamps keep header comparison independent of the wall clock.
+with tempfile.TemporaryDirectory() as directory:
+    files = [Path(directory) / name for name in ("first file", "second file")]
+    for path, timestamp in zip(files, (951782400, 1234567890)):
+        path.write_bytes(b"first\nsecond\nthird\nfourth\nfifth\nsixth\n")
+        os.utime(path, (timestamp, timestamp))
+    for options in ("-l13 -d -2", "-l12 -d -2", "-l14 -d -2", "-l11 -d -2",
+                    "-l15 -h custom -o8 -i", "-l12 -n:2 -d +2", "-l14 -n:2 -d -p -f"):
+        check(b"", options, files)

@@ -272,7 +272,9 @@ const Row = struct {
 fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: []Input, out: *Io.Writer) !bool {
     const down = o.mode == .down and o.columns > 1;
     const body = o.length - o.margin;
-    const max_rows = @max(1, if (down) body / o.spacing else (body +| o.spacing - 1) / o.spacing);
+    const display_rows = (body +| (o.spacing - 1)) / o.spacing;
+    const max_rows = if (down) body / o.spacing else display_rows;
+    if (max_rows == 0) return inputs[0].hasData();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var page: usize = 0;
@@ -286,7 +288,8 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
             Io.Timestamp.now(io, .real).toSeconds();
         try @import("calendar.zig").writeDate(io, zone, seconds, &date);
     }
-    while (true) {
+    var finished = false;
+    while (!finished) {
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
         var records: std.ArrayList(Record) = .empty;
@@ -326,7 +329,16 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         const count = records.items.len;
         if (count == 0) break;
         const cols = if (down) try columns(a, records.items, o, max_rows) else &.{};
-        const rows = if (down) @min(cols[0].len, max_rows) else (count + o.columns - 1) / o.columns;
+        // nexbuf fills only complete double-spaced rows. On an odd body
+        // putpage asks for another row, and exhausting any column on
+        // that row stops the file even if physical input remains.
+        if (down) {
+            finished = cols.len < o.columns;
+            for (cols) |column| {
+                if (column.len < display_rows) finished = true;
+            }
+        }
+        const rows = if (down) @min(cols[0].len, display_rows) else (count + o.columns - 1) / o.columns;
         if (rows == 0) return true;
         page += 1;
         if (page < o.first) {
