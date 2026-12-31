@@ -164,7 +164,10 @@ const Page = struct {
     }
     fn showCode(p: *Page, c: u16) !void {
         const s = p.state;
-        const m = s.ctm.concat(p.tm);
+        var m = s.ctm.concat(p.tm);
+        // Vertical origins are measured from the horizontal glyph origin.
+        const vertical = if (s.font.vertical) s.font.verticalMetric(c) else null;
+        if (vertical) |v| m.translate(-v.x * s.size * s.stretch, -v.y * s.size);
         const pt = m.point(0, s.rise);
         const size = @abs(s.size) * @sqrt(m.c * m.c + m.d * m.d);
         if (s.font.type3) |font| {
@@ -200,6 +203,7 @@ const Page = struct {
                 try sink.path.glyph(p, sink.a);
             } else try text.bitmap(p, code, glyph);
         }
+        if (vertical) |v| return p.tm.translate(0, v.advance * s.size + s.spacing);
         const step = s.size * s.font.advance(c) + s.spacing + (if (c == ' ' and !s.font.composite) s.word_spacing else 0);
         p.tm.translate(s.stretch * step, 0);
     }
@@ -277,7 +281,10 @@ const Page = struct {
             if (args.len == 0) return error.MissingString;
             var l = Lexer.array(args[0]);
             while (l.next()) |v| {
-                if (v[0] == '(' or v[0] == '<') try p.show(v) else p.tm.translate(-(try num(v)) * s.size * s.stretch / 1000, 0);
+                if (v[0] == '(' or v[0] == '<') try p.show(v) else {
+                    const shift = -(try num(v)) * s.size / 1000;
+                    if (s.font.vertical) p.tm.translate(0, shift) else p.tm.translate(shift * s.stretch, 0);
+                }
             }
         } else if (key.len == 2 and key[0] == 'T' and args.len != 0) {
             switch (key[1]) {
@@ -1019,4 +1026,21 @@ test "PDF recursive Type 3 glyph does not exhaust the interpreter stack" {
     var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
     try t.expectError(error.InvalidCharProcs, render(t.allocator, input, 72, false, false, &out.writer));
+}
+
+test "PDF Identity-V uses individual, range and default vertical origins and TJ displacements" {
+    const t = std.testing;
+    const head = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 50 60]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Font<</F 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\nBT /F 10 Tf ";
+    const tail = " ET\nendstream\nendobj\n5 0 obj<</Type/Font/Subtype/Type0/Encoding/Identity-";
+    const desc = "/DescendantFonts[6 0 R]>>endobj\n6 0 obj<</Subtype/CIDFontType2/DW 1000/DW2[900 -1100]/W2[65[-1000 400 800]66 66 -1200 300 700]>>endobj\n";
+    const vertical = head ++ "25 55 Td [<0041> 100 <00420043>] TJ" ++ tail ++ "V" ++ desc;
+    const horizontal = head ++ "21 47 Td <0041> Tj 1 -10 Td <0042> Tj -2 -14 Td <0043> Tj" ++ tail ++ "H" ++ desc;
+    var a = Io.Writer.Allocating.init(t.allocator);
+    defer a.deinit();
+    var b = Io.Writer.Allocating.init(t.allocator);
+    defer b.deinit();
+    try render(t.allocator, vertical, 72, false, false, &a.writer);
+    try render(t.allocator, horizontal, 72, false, false, &b.writer);
+    try t.expectEqualSlices(u8, b.written(), a.written());
 }
