@@ -51,7 +51,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, args, out),
         .date => return @import("calendar.zig").date(io, env.get("timezone"), args, out),
         .calendar => return @import("calendar.zig").calendar(io, env, args, out),
-        .units => return @import("units.zig").run(io, alloc, args, out),
+        .units => return @import("units.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .graph => return @import("graph.zig").run(io, alloc, args, out),
         .hoc => return @import("hoc.zig").run(io, alloc, args, out),
         .cal => return @import("calendar.zig").cal(io, env.get("timezone"), args, out),
@@ -110,7 +110,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             _ = try input.interface.streamDelimiterEnding(out, 0);
         },
         .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
-        .look => return @import("look.zig").run(io, args, out),
+        .look => return @import("look.zig").run(io, alloc, env.get("PLAN9"), args, out),
+        .fortune => return @import("fortune.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .join => return @import("join.zig").run(io, args, out),
         .fmt => return @import("fmt.zig").run(io, alloc, env.get("tabstop"), args, out),
         .col => return @import("col.zig").run(io, alloc, args, out),

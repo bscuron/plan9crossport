@@ -221,6 +221,9 @@ compare comm - "$tmp/created"
 compare comm -11 -2 "$tmp/input" "$tmp/created"
 compare comm -3 "$tmp/input" "$tmp/created"
 
+printf "only one\nignored" > "$tmp/lines"
+compare fortune "$tmp/lines"
+compare fortune "$tmp/missing"
 compare look aardv
 compare look -x AARDVARK
 printf 'a\nA-b\nabacus\nb\nc\n' > "$tmp/created"
