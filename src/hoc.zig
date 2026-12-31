@@ -92,9 +92,13 @@ const Parser = struct {
     token: Token,
     depth: usize = 0,
 
-    fn init(arena: Allocator, text: Str) !Parser {
+    machine: *Machine,
+    defining: ?Str = null,
+    procedure: bool = false,
+
+    fn init(machine: *Machine, arena: Allocator, text: Str) !Parser {
         var lexer = Lexer{ .rest = text, .arena = arena };
-        return .{ .token = try lexer.next(), .lexer = lexer };
+        return .{ .machine = machine, .token = try lexer.next(), .lexer = lexer };
     }
     fn take(p: *Parser) !Token {
         const t = p.token;
@@ -109,8 +113,24 @@ const Parser = struct {
     fn expect(p: *Parser, text: Str) !void {
         if (!try p.accept(text)) return error.Syntax;
     }
+    const Symbol = enum { variable, function, procedure, intrinsic, keyword, read };
+    fn symbol(p: *Parser) Symbol {
+        if (p.token.kind != .name) return .keyword;
+        const name = p.token.text;
+        if (p.defining) |self| {
+            if (eq(name, self)) return if (p.procedure) .procedure else .function;
+        }
+        if (p.machine.functions.get(name)) |func| return if (func.procedure) .procedure else .function;
+        if (eq(name, "read")) return .read;
+        for ([_]Str{ "proc", "func", "return", "if", "else", "while", "for", "print" }) |kw| {
+            if (eq(name, kw)) return .keyword;
+        }
+        if (std.meta.stringToEnum(Intrinsic, name) != null) return .intrinsic;
+        return .variable;
+    }
+
     fn ident(p: *Parser) !Str {
-        if (p.token.kind != .name) return error.Syntax;
+        if (p.symbol() != .variable) return error.Syntax;
         return (try p.take()).text;
     }
     fn node(p: *Parser, n: Node) !*Node {
@@ -132,28 +152,47 @@ const Parser = struct {
         return 0;
     }
 
+    fn call(p: *Parser, sym: Symbol) anyerror!*Node {
+        const name = (try p.take()).text;
+        try p.expect("(");
+        var args: std.ArrayList(*Node) = .empty;
+        const a = p.lexer.arena;
+        if (sym == .read) {
+            try args.append(a, try p.node(.{ .kind = .variable, .name = try p.ident() }));
+        } else if (sym == .intrinsic) {
+            try args.append(a, try p.expression(1));
+        } else if (!eq(p.token.text, ")")) {
+            while (true) {
+                try args.append(a, try p.expression(1));
+                if (!try p.accept(",")) break;
+            }
+        }
+        try p.expect(")");
+        return p.node(.{ .kind = .call, .name = name, .children = args.items });
+    }
+
     fn expression(p: *Parser, min: u8) anyerror!*Node {
         if (p.depth >= 128) return error.Nesting;
         p.depth += 1;
         defer p.depth -= 1;
-        const token = try p.take();
+        const token = p.token;
         var lhs: *Node = undefined;
         switch (token.kind) {
-            .number => lhs = try p.node(.{ .kind = .number, .value = token.value }),
-            .name => {
-                if (try p.accept("(")) {
-                    var children: std.ArrayList(*Node) = .empty;
-                    if (!try p.accept(")")) {
-                        while (true) {
-                            try children.append(p.lexer.arena, try p.expression(1));
-                            if (!try p.accept(",")) break;
-                        }
-                        try p.expect(")");
-                    }
-                    lhs = try p.node(.{ .kind = .call, .name = token.text, .children = children.items });
-                } else if (try p.accept("++")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = 1 }) else if (try p.accept("--")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = -1 }) else lhs = try p.node(.{ .kind = .variable, .name = token.text });
+            .number => {
+                _ = try p.take();
+                lhs = try p.node(.{ .kind = .number, .value = token.value });
+            },
+            .name => switch (p.symbol()) {
+                .keyword, .procedure => return error.Syntax,
+                .function, .read, .intrinsic => |sym| lhs = try p.call(sym),
+                .variable => {
+                    _ = try p.take();
+                    if (try p.accept("++")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = 1 }) else if (try p.accept("--")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = -1 }) else lhs = try p.node(.{ .kind = .variable, .name = token.text });
+                },
             },
             .operator => {
+                if (token.text.len == 0 or std.mem.findScalar(u8, "(!+-", token.text[0]) == null) return error.Syntax;
+                _ = try p.take();
                 if (eq(token.text, "(")) {
                     lhs = try p.node(.{ .kind = .group, .children = &.{try p.expression(1)} });
                     try p.expect(")");
@@ -201,6 +240,7 @@ const Parser = struct {
         }
         if (try p.accept("return")) {
             if (p.token.kind != .end and !eq(p.token.text, "\n") and !eq(p.token.text, "}") and !eq(p.token.text, "else")) try children.append(a, try p.expression(1));
+            if (p.defining == null) return error.ReturnOutside;
             return p.node(.{ .kind = .ret, .children = children.items });
         }
         if (try p.accept("for")) {
@@ -222,6 +262,7 @@ const Parser = struct {
             if (conditional and try p.accept("else")) try children.append(a, try p.statement());
             return p.node(.{ .kind = if (conditional) .conditional else .loop, .children = children.items });
         }
+        if (p.symbol() == .procedure) return p.call(.procedure);
         return p.expression(1);
     }
 
@@ -241,8 +282,25 @@ const Parser = struct {
     }
 };
 
+const Intrinsic = enum { sin, cos, tan, atan, asin, acos, sinh, cosh, tanh, log, log10, exp, sqrt, int, abs };
 fn builtin(name: Str, x: f64) !?f64 {
-    const value = if (eq(name, "sin")) @sin(x) else if (eq(name, "cos")) @cos(x) else if (eq(name, "tan")) @tan(x) else if (eq(name, "atan")) std.math.atan(x) else if (eq(name, "asin")) std.math.asin(x) else if (eq(name, "acos")) std.math.acos(x) else if (eq(name, "sinh")) std.math.sinh(x) else if (eq(name, "cosh")) std.math.cosh(x) else if (eq(name, "tanh")) std.math.tanh(x) else if (eq(name, "log")) @log(x) else if (eq(name, "log10")) @log10(x) else if (eq(name, "exp")) @exp(x) else if (eq(name, "sqrt")) @sqrt(x) else if (eq(name, "int")) (if (x < -2147483648 or x > 2147483647) return error.Domain else @trunc(x)) else if (eq(name, "abs")) @abs(x) else return null;
+    const value = switch (std.meta.stringToEnum(Intrinsic, name) orelse return null) {
+        .sin => @sin(x),
+        .cos => @cos(x),
+        .tan => @tan(x),
+        .atan => std.math.atan(x),
+        .asin => std.math.asin(x),
+        .acos => std.math.acos(x),
+        .sinh => std.math.sinh(x),
+        .cosh => std.math.cosh(x),
+        .tanh => std.math.tanh(x),
+        .log => @log(x),
+        .log10 => @log10(x),
+        .exp => @exp(x),
+        .sqrt => @sqrt(x),
+        .int => (if (x < -2147483648 or x > 2147483647) return error.Domain else @trunc(x)),
+        .abs => @abs(x),
+    };
     if (std.math.isNan(value)) return error.Domain;
     if (std.math.isInf(value)) return error.Range;
     return value;
@@ -418,19 +476,32 @@ const Machine = struct {
         m.returning = false;
         m.result = null;
         m.context = "";
-        var parser = try Parser.init(a, text);
+        var parser = try Parser.init(m, a, text);
         if (parser.token.kind == .end) return;
         if (!m.source.terminated) return error.Syntax;
-        if (eq(parser.token.text, "func") or eq(parser.token.text, "proc")) {
-            var persistent = try Parser.init(m.storage, try m.storage.dupe(u8, text));
-            const procedure = eq((try persistent.take()).text, "proc");
-            const name = try persistent.ident();
-            const function = try persistent.definition(procedure);
-            try m.functions.put(m.storage, name, function);
-            return;
-        }
-        const root = try parser.statement();
-        if (parser.token.kind != .end) return error.Syntax;
+        const root = blk: {
+            errdefer {
+                // The physical reader has already consumed all lines of the block.
+                // A parser error is reported at its lookahead token instead.
+                m.source.line -|= std.mem.countScalar(u8, parser.lexer.rest, '\n') + @as(usize, @intFromBool(parser.token.kind != .end));
+            }
+            if (parser.token.kind == .name and (eq(parser.token.text, "func") or eq(parser.token.text, "proc"))) {
+                parser = try Parser.init(m, m.storage, try m.storage.dupe(u8, text));
+                parser.procedure = eq((try parser.take()).text, "proc");
+                switch (parser.symbol()) {
+                    .variable, .function, .procedure => {},
+                    else => return error.Syntax,
+                }
+                const name = (try parser.take()).text;
+                parser.defining = name;
+                const function = try parser.definition(parser.procedure);
+                try m.functions.put(m.storage, name, function);
+                return;
+            }
+            const stmt = try parser.statement();
+            if (parser.token.kind != .end) return error.Syntax;
+            break :blk stmt;
+        };
         const value = try m.eval(root);
         switch (root.kind) {
             .assignment, .print, .block, .conditional, .loop, .for_loop, .ret => return,
@@ -444,7 +515,7 @@ const Machine = struct {
     }
 
     fn report(m: *Machine, err: anyerror) void {
-        std.debug.print("hoc: ", .{});
+        std.debug.print("{s}: ", .{m.source.program});
         switch (err) {
             error.Undefined => std.debug.print("undefined variable {s}", .{m.context}),
             error.DivZero => std.debug.print("division by zero", .{}),
@@ -478,6 +549,7 @@ const Source = struct {
     terminated: bool = true,
     line: usize = 1,
     name: ?Str = null,
+    program: Str,
 
     fn close(s: *Source) void {
         if (s.file) |f| f.close(s.io);
@@ -499,7 +571,7 @@ const Source = struct {
             } else if (std.mem.startsWith(u8, arg, "-e")) {
                 const expression = if (arg.len > 2) arg[2..] else blk: {
                     if (s.args.len == 0) {
-                        std.debug.print("hoc: no argument for -e\n", .{});
+                        std.debug.print("{s}: no argument for -e\n", .{s.program});
                         return false;
                     }
                     const txt = s.args[0];
@@ -511,7 +583,7 @@ const Source = struct {
                 s.input = &s.expr_reader;
             } else {
                 s.file = Io.Dir.cwd().openFile(s.io, arg, .{}) catch {
-                    std.debug.print("hoc: can't open {s}\n", .{arg});
+                    std.debug.print("{s}: can't open {s}\n", .{ s.program, arg });
                     continue;
                 };
                 s.file_reader = s.file.?.readerStreaming(s.io, &s.buf);
@@ -588,10 +660,10 @@ const Source = struct {
     }
 };
 
-fn interpret(io: Io, gpa: Allocator, args: Args, in: *Io.Reader, out: *Io.Writer) !void {
+fn interpret(io: Io, gpa: Allocator, program: Str, args: Args, in: *Io.Reader, out: *Io.Writer) !void {
     var storage = std.heap.ArenaAllocator.init(gpa);
     defer storage.deinit();
-    var source = Source{ .io = io, .gpa = gpa, .args = if (args.len == 0) &.{"-"} else args, .stdin = in };
+    var source = Source{ .io = io, .program = program, .gpa = gpa, .args = if (args.len == 0) &.{"-"} else args, .stdin = in };
     defer source.close();
     var m = Machine{ .storage = storage.allocator(), .gpa = gpa, .source = &source, .out = out };
     try m.set("PI", std.math.pi);
@@ -609,6 +681,7 @@ fn interpret(io: Io, gpa: Allocator, args: Args, in: *Io.Reader, out: *Io.Writer
                 else => {
                     m.report(err);
                     if (source.name != null) break;
+                    in.toss(in.bufferedLen());
                 },
             };
             try out.flush();
@@ -616,10 +689,10 @@ fn interpret(io: Io, gpa: Allocator, args: Args, in: *Io.Reader, out: *Io.Writer
     }
 }
 
-pub fn run(io: Io, gpa: Allocator, args: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, gpa: Allocator, program: Str, args: Args, out: *Io.Writer) !u8 {
     var buf: [16384]u8 = undefined;
     var in = Io.File.stdin().readerStreaming(io, &buf);
-    try interpret(io, gpa, args, &in.interface, out);
+    try interpret(io, gpa, program, args, &in.interface, out);
     return 0;
 }
 
@@ -628,7 +701,7 @@ test "hoc definitions, recursion, loops, precedence and previous value" {
     var in = Io.Reader.fixed("func fact(n) {\nif(n<2) return 1\nreturn n*fact(n-1)\n}\nfor(i=1;i<5;i++) print fact(i)\nprint \"\\n\"\n2^3^2\n_+1\n");
     var out = Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try interpret(std.testing.io, gpa, &.{ "-e", "x=3", "-ex++", "-e", "x", "-" }, &in, &out.writer);
+    try interpret(std.testing.io, gpa, "hoc", &.{ "-e", "x=3", "-ex++", "-e", "x", "-" }, &in, &out.writer);
     try std.testing.expectEqualStrings("3\n4\n1 2 6 24 \n512\n513\n", out.written());
 }
 
@@ -653,7 +726,7 @@ test "hoc block line breaks, bare returns and prefix increment before exponentia
     );
     var out = Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try interpret(std.testing.io, gpa, &.{}, &in, &out.writer);
+    try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
     try std.testing.expectEqualStrings("9\n1 x3 \n3\n", out.written());
 }
 
@@ -662,7 +735,7 @@ test "hoc read leaves following operators for the next statement" {
     var in = Io.Reader.fixed("read(x)\n1.2E-2-3\nx\nread(x)\n123");
     var out = Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try interpret(std.testing.io, gpa, &.{}, &in, &out.writer);
+    try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
     try std.testing.expectEqualStrings("1\n-3\n0.012\n0\n", out.written());
 }
 
@@ -671,6 +744,6 @@ test "hoc decimal input and lib9 round-trip formatting" {
     var in = Io.Reader.fixed("1.23456789012345678\n8.2135123477802658964e-134\n8.8096357947470369815e+160\n");
     var out = Io.Writer.Allocating.init(gpa);
     defer out.deinit();
-    try interpret(std.testing.io, gpa, &.{}, &in, &out.writer);
+    try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
     try std.testing.expectEqualStrings("1.2345678901234566\n8.21351234778027e-134\n8.809635794747038e+160\n", out.written());
 }

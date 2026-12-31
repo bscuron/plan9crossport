@@ -180,7 +180,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip including ZIP64 sizes, offsets, counts and streaming descriptors. Windows backslash arguments, nested archive round trips and read-only attribute recording. Compression tracing uses Plan 9 Huffman cost estimates for the emitted tokens. Match choices and block boundaries differ) |
 | `src/cmd/hget.c` | 1 | Partial (HTTP only. Alternate network mounts, authentication, cookies, TLS, FTP and retry logic pending) |
 | `src/cmd/hist.c` | 1 | Partial (file versions, dated searches and diffs. Forced scans end at gaps beyond ten days) |
-| `src/cmd/hoc` | 7 | Partial (block statement boundaries, streamed long lines, lib9 decimal conversion and read lookahead. Diagnostics, procedure checks and floating point rounding may differ) |
+| `src/cmd/hoc` | 7 | Partial (block statement boundaries, streamed long lines, lib9 decimal conversion, read lookahead, procedure and intrinsic syntax checks, diagnostic line numbers and input recovery. Deep recursion and floating point rounding may differ) |
 | `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |
 | `src/cmd/idiff.c` | 1 | Partial. Interactive merge and rc escapes. EOF cancels the merge. |
