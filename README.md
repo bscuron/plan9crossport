@@ -343,6 +343,10 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Middle-click `Look` to find the next occurrence of the current selection.
   Ctrl-E or `Edit` accepts a single in-memory sam command, such as
   `,s/old/new/g`. Enter applies it as one undoable change. Escape cancels.
+- **Run.** Ctrl-R opens the command entry field. You can also select a
+  command and its arguments in the body and middle-click the selection.
+  Press Enter to run it with rc in the file’s directory. Output appears
+  in `+Errors`. Commands inherit `winid`, `samfile` and `acmeaddr`.
 - **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
   `Font` to switch the current file between them.
 
