@@ -25,6 +25,7 @@ All writes and deletes used temporary files.
 | CMD-12 | Append two lines, echo first and echo second, to a scratch body. Replay one MX range covering both lines. Both outputs appeared in order in folder/+Errors. The port regression test sweeps the same two lines locally. |
 | CMD-14, CMD-16, CMD-24 | Set HOME and home to the private directory. Dump created acme.dump there. Dump foo.dump used the editor process directory. Load appended a second dirty copy of the saved sibling window without replacing the live one. The reference overwrote a scratch acme.dump. The port still warns on an existing dump and does not save on hangup, pending approval of automatic writes. |
 | CMD-39 | Select argument one and argument two across a newline on the private display. Hold B2 over echo, press and release B1, then release B2. The reference printed both lines. The Zig tests cover a single multiline argument and a chorded Tab builtin. |
+| KEY-37, CMD-36 | In an unnamed window Put and Get each appended no file name to +Errors. A missing include, load, create or Get identified the target and reported No such file or directory. Tab nonsense printed the current tab width. These cases have specific messages. Less common port errors use a readable fallback whose wording can differ. |
 
 Runtime Load restores the saved windows, layout and tags. It resolves paths
 against the saved directory while retaining the running process directory
