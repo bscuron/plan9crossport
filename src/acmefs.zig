@@ -1158,7 +1158,16 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                     try view.mouse(m);
                     repaint = true;
                 },
-                .close => return,
+                .close => {
+                    // WM_CLOSE leaves the HWND intact until we destroy it.
+                    // Consume the request once so the warning can be read
+                    // and the buffer saved before a second close.
+                    if (@import("builtin").os.tag != .windows) return;
+                    x.closing = false;
+                    view.prompt = .none;
+                    try view.execute(try view.current(), "Exit");
+                    repaint = true;
+                },
                 .expose => repaint = true,
                 .ignored => if (x.takeResize()) |size| {
                     const resized = try Image.init(h.a, draw.Rect(0, 0, size.w, size.h), draw.XRGB32);
@@ -1263,6 +1272,13 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.paint();
     try t.expectEqual(1, v.visible());
     try t.expectEqual(2, v.ncol);
+    try v.execute(w, "Exit");
+    try t.expect(!v.closing and v.warning.len > 0);
+    try v.key('!');
+    try v.execute(w, "Exit");
+    try t.expect(!v.closing);
+    try v.execute(w, "Exit");
+    try t.expect(v.closing);
 }
 
 test "Acme path entry edits Unicode, cancels, protects existing files and focuses unsaved windows" {
