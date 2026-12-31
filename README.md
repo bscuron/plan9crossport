@@ -556,7 +556,14 @@ match the loopback address in order. Mounted images open on first use.
 Read `/+refreshconfig` to reload the configuration. Invalid changes leave
 the running configuration intact. Handles for unchanged snapshots survive
 a reload. Read `/+refreshdisk` to invalidate open disk caches and reload
-filesystem metadata. Nested filesystem overlays are pending.
+filesystem metadata.
+
+Mounts can be nested. For example, with images mounted at `/host` and
+`/host/usr/local`, `/host/usr` lists both `local` and the other entries
+from the first image. The nested image takes precedence at `local`.
+Missing intermediate directories are created in the virtual namespace.
+Changes to the parent image leave handles for an unchanged nested mount
+valid.
 
 `plan9.venti` packs and unpacks Venti roots and directory entries, including
 large block sizes and legacy empty files. The module also formats block
