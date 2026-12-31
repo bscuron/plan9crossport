@@ -871,10 +871,31 @@ const App = struct {
     }
 };
 
+// A single existing directory names a mailbox already posted by upas/fs.
+// An explicit path or alias asks the root ctl to post a new directory.
+fn posted(io: Io, address: Str, user: Str, name: Str) !bool {
+    var s: App.Session = undefined;
+    try s.connect(io, address, user, "", false);
+    defer s.close(io);
+    s.client.quiet = true;
+    s.client.walk(name) catch |err| switch (err) {
+        error.Remote => return false,
+        else => return err,
+    };
+    return true;
+}
+fn rootControl(s: *App.Session, io: Io, address: Str, user: Str) !void {
+    try s.connect(io, address, user, "", false);
+    errdefer s.close(io);
+    try s.client.walk("ctl");
+    try s.client.open(1);
+}
+
 pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, args: []const [:0]const u8) !u8 {
     var service: Str = "mail";
     var outgoing: ?Str = null;
-    var name: Str = "mbox";
+    var source: ?Str = null;
+    var alias: ?Str = null;
     var short: u8 = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -883,13 +904,49 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
             i += 1;
             if (i == args.len) return error.Usage;
             if (eq(opt, "-n")) service = args[i] else outgoing = args[i];
-        } else if (i + 1 == args.len and !std.mem.startsWith(u8, opt, "-")) name = opt else return error.Usage;
+        } else {
+            if (std.mem.startsWith(u8, opt, "-") or args.len - i > 2) return error.Usage;
+            source = std.mem.trimEnd(u8, opt, "/");
+            if (args.len - i == 2) alias = args[i + 1];
+            break;
+        }
     }
-    for ([_]Str{ service, name }) |part| if (!@import("post9p.zig").validName(part) or std.mem.findAny(u8, part, "\r\n!") != null) return error.BadServiceName;
+    const base = alias orelse if (source) |file| std.fs.path.basename(file) else "mbox";
+    for ([_]Str{ service, base }) |part| if (!@import("post9p.zig").validName(part) or std.mem.findAny(u8, part, "\r\n! \t") != null) return error.BadServiceName;
+    if (eq(base, "ctl")) return error.BadMailboxName;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+    const mail_address = try std.fmt.allocPrint(a, "unix!{s}/{s}", .{ ns, service });
+    var name = base;
+    var lease: App.Session = undefined;
+    var close: ?Str = null;
+    defer if (close) |command| {
+        lease.client.write(0, command) catch {};
+        lease.close(io);
+    };
+    if (source) |file| {
+        if (file.len == 0 or std.mem.findAny(u8, file, "\r\n! \t") != null) return error.BadMailboxName;
+        if (alias != null or !eq(file, base) or !try posted(io, mail_address, user, name)) {
+            var attempt: usize = 0;
+            while (try posted(io, mail_address, user, name)) : (attempt += 1) {
+                if (attempt == 9) return error.MailboxNameInUse;
+                name = try std.fmt.allocPrint(a, "{s}-{d}", .{ base, attempt });
+            }
+            var opening: App.Session = undefined;
+            try rootControl(&opening, io, mail_address, user);
+            defer opening.close(io);
+            const command = try std.fmt.allocPrint(a, "open {s} {s}", .{ file, name });
+            if (command.len > opening.client.unit) return error.CommandTooLong;
+            const ending = try std.fmt.allocPrint(a, "close {s}", .{name});
+            try opening.client.write(0, command);
+            // Bind close to the newly published snapshot. An externally
+            // closed and reopened name must not be removed by our cleanup.
+            try rootControl(&lease, io, mail_address, user);
+            close = ending;
+        }
+    }
     var app = App{
         .message_arena = .init(gpa),
         .env = env,
@@ -904,7 +961,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         .states = &.{},
         .mailbox_name = name,
         .plumber = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns}),
-        .mail_address = try std.fmt.allocPrint(a, "unix!{s}/{s}", .{ ns, service }),
+        .mail_address = mail_address,
         .control_path = try std.fmt.allocPrint(a, "{s}/ctl", .{name}),
     };
     defer app.message_arena.deinit();

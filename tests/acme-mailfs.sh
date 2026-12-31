@@ -48,3 +48,40 @@ printf 'delete mbox 2' | "$bin/9p" write mail/ctl
 cmp inbox one
 test "$("$bin/9p" read mail/mbox/3/subject)" = first
 echo 'Private upas/fs save, deferred deletion, refresh and conflict checks passed'
+
+rootctl() { printf '%s\n' "$1" | "$bin/9p" write mail/ctl; }
+rootctl "open $NAMESPACE/stored archive"
+test "$("$bin/9p" read mail/archive/1/subject)" = second
+test "$("$bin/9p" read mail/archive/2/subject)" = first
+for command in 'open ../stored' 'open link' 'open other' 'open one ctl' 'open two archive' 'open stored duplicate'; do
+    if rootctl "$command" 2>/dev/null; then exit 1; fi
+done
+rootctl 'delete archive 2'
+cmp inbox one
+cmp stored two
+rootctl 'close archive'
+if "$bin/9p" read mail/archive/1/subject 2>/dev/null; then exit 1; fi
+rootctl 'open stored'
+test "$("$bin/9p" read mail/stored/1/subject)" = second
+rootctl 'close stored'
+test "$("$bin/9p" read mail/mbox/3/subject)" = first
+echo 'Local upas/fs multiple mailbox open, alias, close and isolated delete passed'
+
+kill "$pid"
+wait "$pid" 2>/dev/null || :
+mkdir maildir
+mv stored maildir/
+mkdir home
+mv maildir home/mail
+HOME="$NAMESPACE/home" "$bin/upas/fs" -p -n -S empty &
+pid=$!
+n=0
+until test -S "$NAMESPACE/empty"; do
+    n=$((n+1))
+    test "$n" -lt 100
+    sleep .05
+done
+if "$bin/9p" read empty/mbox/ctl 2>/dev/null; then exit 1; fi
+printf 'open stored' | "$bin/9p" write empty/ctl
+test "$("$bin/9p" read empty/stored/1/subject)" = second
+echo 'Local upas/fs -n opens a named mailbox without a default'
