@@ -1,0 +1,99 @@
+"""Exercise ICCCM client hints on rio's private Xvfb display."""
+import ctypes as C
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import sys
+import time
+
+fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
+client = r"""
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    Display *d = XOpenDisplay(NULL);
+    if (!d) return 1;
+    int x = atoi(argv[2]), y = atoi(argv[3]);
+    Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), x, y, 240, 150, 1, 0, 0xeeeeee);
+    XStoreName(d, w, argv[1]);
+    XSizeHints sz = {.flags=PSize, .width=240, .height=150, .x=x, .y=y};
+    if (!strcmp(argv[1], "position")) sz.flags |= USPosition;
+    if (!strcmp(argv[1], "icon")) {
+        XWMHints wm = {.flags=StateHint, .initial_state=IconicState};
+        XSetWMHints(d, w, &wm);
+    }
+    if (argc > 4) XSetTransientForHint(d, w, strtoul(argv[4], NULL, 0));
+    XSetWMNormalHints(d, w, &sz);
+    XSelectInput(d, w, StructureNotifyMask);
+    XMapWindow(d, w);
+    XFlush(d);
+    printf("0x%lx\n", w);
+    fflush(stdout);
+    for (;;) {
+        XEvent e;
+        XNextEvent(d, &e);
+    }
+}
+"""
+
+def exercise(manager):
+    with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
+        src = cwd / "hints.c"
+        src.write_text(client)
+        sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
+                "-o", str(cwd / "probe")], check=True)
+        s.xt.XTestGrabControl(s.display, 1)
+        s.x.XSync(s.display, 0)
+        procs = []
+
+        def run(*args):
+            proc = sp.Popen(args, cwd=cwd, env=env, stdout=sp.PIPE)
+            procs.append(proc)
+            return proc
+
+        def focus():
+            w = C.c_ulong()
+            mode = C.c_int()
+            s.x.XGetInputFocus(s.display, C.byref(w), C.byref(mode))
+            return hex(w.value)
+
+        def probe(name, x, y, *args, expected=None, active=None):
+            proc = run("./probe", name, str(x), str(y), *args)
+            w = proc.stdout.readline().decode().strip()
+            time.sleep(.3)
+            geom, visible = dimensions(w)
+            assert geom == [*(expected or (x,y)), 240, 150], (name, geom)
+            assert visible == (name != "icon"), name
+            assert focus() == (active or w), (name, focus(), active or w)
+            return w
+
+        def dimensions(w):
+            out = sp.check_output(["xwininfo", "-id", w], env=env, text=True)
+            geom = [int(line.split()[-1]) for line in out.splitlines()
+                    if "Absolute upper-left" in line or "Width:" in line or "Height:" in line]
+            border = next(int(line.split()[-1]) for line in out.splitlines() if "Border width:" in line)
+            # Original rio reparents clients. Zig uses a native X border.
+            geom[:2] = [v + border for v in geom[:2]]
+            return geom, "IsViewable" in out
+
+        try:
+            rio = run(manager, "-virtuals", "2")
+            time.sleep(.6)
+            assert rio.poll() is None
+            first = probe("first", 0, 0, expected=(4, 4))
+            second = probe("second", 0, 0, expected=(24, 24))
+            probe("position", 350, 180, active=second)
+            probe("icon", 600, 350, active=second)
+            probe("transient1", 300, 420, first, active=second)
+            probe("transient2", 400, 450, second)
+        finally:
+            for proc in reversed(procs):
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
+exercise(str(Path(sys.argv[1]).absolute()))
