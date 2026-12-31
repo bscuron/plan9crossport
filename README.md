@@ -369,8 +369,10 @@ to build an in-memory index and verifies each block on read. With
 index and optional `bloom` file before listening. This startup check has
 the memory requirements of `checkindex`. There is no HTTP interface.
 
-The default mode appends uncompressed blocks up to 56 KiB to
-regular-file partitions. Writes are deduplicated by score and block type.
+The default mode accepts blocks up to 56 KiB on regular-file partitions.
+Writes are deduplicated by score and block type. The server uses
+`plan9.whack.Encoder` for compression when it reduces the stored size.
+`plan9.whack.decode` decodes these blocks before verification.
 The server syncs the clump data and reverse directory before publishing
 the trailer. When the next clump cannot fit, it seals the full arena
 with its checksum and moves on to the next arena. It skips sealed arenas
