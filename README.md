@@ -738,7 +738,9 @@ the 9P2000 codec,
 a synchronous client and the stream-based RAM filesystem server.
 Use `plan9.ar.Header` for fixed-width archive members and `plan9.keyboard`
 for special key runes. `plan9.cursor.scalecursor` doubles the masks and
-offset of a 16-pixel cursor. `Display.setCursor` installsnthe supplied 32-pixel shape or doubles the 16-pixel one. Pass two nullsnto restore the standard arrow. `plan9.mach.source` finds a named function
+offset of a 16-pixel cursor. `Display.setCursor` installs
+the supplied 32-pixel shape or doubles the 16-pixel one. Pass two nulls
+to restore the standard arrow. `plan9.mach.source` finds a named function
 in an ELF image with embedded DWARF.
 Keep registered AVL walks at a stable address until `end()`. Release an
 owned filename completion with `deinit()`.
@@ -809,7 +811,12 @@ The last screenshots show an independent Notepad window before and
 after rio exits.
 
 To compare the Windows build to an installed X11 plan9port, set `PLAN9`
-to its installation root. Use a fresh output directory for each run.
+to its installation root. Run both test sessions and generate a report with
+`sh tests/rio-parity.sh zig-out/windows zig-out/rio-tests`. An optional third
+argument gives the X11 menu font path for a second, pixel-exact check.
+Each run keeps its own screenshots and HTML reports in a fresh directory.
+
+For separate captures and a report at a fixed path, run the steps individually.
 
 ```sh
 python3 tests/rio-reference.py zig-out/reference
