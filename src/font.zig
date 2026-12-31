@@ -28,15 +28,20 @@ pub const Glyph = struct {
     bearing: i32,
     advance: i32,
     baseline: i32,
+    scale: i32 = 1,
 
     pub fn render(g: Glyph, dst: mem.Image, origin: draw.Point, clip: draw.Rectangle, color: u32) void {
-        var y = g.rect.min.y;
-        while (y < g.rect.max.y) : (y += 1) {
-            var x = g.rect.min.x;
-            while (x < g.rect.max.x) : (x += 1) {
-                const point = draw.Pt(origin.x + g.bearing + (x - g.rect.min.x), origin.y + g.baseline + y);
-                if (!draw.ptinrect(point, clip) or !draw.ptinrect(point, dst.r) or !draw.ptinrect(point, dst.clipr)) continue;
-                const alpha = g.image.rgba(draw.Pt(x, y)) >> 24;
+        const left = origin.x +| g.bearing;
+        const top = origin.y +| g.baseline +| g.rect.min.y * g.scale;
+        var rect = draw.Rect(left, top, left +| draw.Dx(g.rect) * g.scale, top +| draw.Dy(g.rect) * g.scale);
+        if (!draw.rectclip(&rect, clip) or !draw.rectclip(&rect, dst.r) or !draw.rectclip(&rect, dst.clipr)) return;
+        var y = rect.min.y;
+        while (y < rect.max.y) : (y += 1) {
+            var x = rect.min.x;
+            while (x < rect.max.x) : (x += 1) {
+                const point = draw.Pt(x, y);
+                const src = draw.Pt(g.rect.min.x + @divTrunc(x - left, g.scale), g.rect.min.y + @divTrunc(y - top, g.scale));
+                const alpha = g.image.rgba(src) >> 24;
                 if (alpha == 0) continue;
                 const bg = dst.rgba(point);
                 var result: u32 = 0;
@@ -63,12 +68,13 @@ pub const Font = struct {
     height: i32,
     ascent: i32,
     ranges: []Range,
+    scale: i32 = 1,
     pcf: ?@import("pcf.zig") = null,
     outline: ?*const @import("ttf.zig") = null,
     generated: ?*@import("fontsrv.zig").Generator = null,
 
     pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
-        if (!alias(path)) return openLocal(io, gpa, path);
+        if (!alias(path) and std.mem.findAny(u8, path, "*,") == null) return openLocal(io, gpa, path);
         const bin = try std.process.executableDirPathAlloc(io, gpa);
         defer gpa.free(bin);
         return openAt(io, gpa, std.fs.path.dirname(bin) orelse ".", path);
@@ -81,6 +87,40 @@ pub const Font = struct {
     }
     /// Resolve virtual names against a caller-supplied PLAN9 installation.
     pub fn openAt(io: Io, gpa: Alloc, root: Str, path: Str) !Font {
+        return openDpiAt(io, gpa, root, path, false);
+    }
+    /// Select the alternate name after a comma for high DPI displays. Without
+    /// one, double the requested fontsrv size or expand the bitmap pixels.
+    pub fn openDpiAt(io: Io, gpa: Alloc, root: Str, spec: Str, high: bool) !Font {
+        const pair = std.mem.cutScalar(u8, spec, ',');
+        var path = if (pair) |names| (if (high) names[1] else names[0]) else spec;
+        var factor: i32 = 1;
+        if (std.mem.cutScalar(u8, path, '*')) |scaled| {
+            if (scaled[0].len > 0) {
+                const n = std.fmt.parseInt(u8, scaled[0], 10) catch 0;
+                if (n != 0) {
+                    factor = n;
+                    path = scaled[1];
+                }
+            }
+        }
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (high and pair == null) {
+            if (std.mem.startsWith(u8, path, "/mnt/font/")) {
+                const rest = std.mem.cutScalar(u8, path[10..], '/') orelse return error.BadFont;
+                var n: usize = 0;
+                while (n < rest[1].len and std.ascii.isDigit(rest[1][n])) n += 1;
+                const size = try std.fmt.parseInt(u8, rest[1][0..n], 10);
+                if (size <= 127) path = try std.fmt.bufPrint(&buf, "/mnt/font/{s}/{d}{s}", .{ rest[0], size * 2, rest[1][n..] }) else factor *= 2;
+            } else factor *= 2;
+        }
+        var f = try openBase(io, gpa, root, path);
+        f.scale = factor;
+        f.height *= factor;
+        f.ascent *= factor;
+        return f;
+    }
+    fn openBase(io: Io, gpa: Alloc, root: Str, path: Str) !Font {
         if (std.mem.startsWith(u8, path, "/mnt/font/")) {
             var arena = std.heap.ArenaAllocator.init(gpa);
             errdefer arena.deinit();
@@ -171,7 +211,7 @@ pub const Font = struct {
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
         for (f.ranges) |*r| {
             if (rune < r.low or rune > r.high or r.missing) continue;
-            if (r.sub == null and f.outline != null) r.sub = try f.outline.?.block(f.arena.allocator(), r.low, f.height, true);
+            if (r.sub == null and f.outline != null) r.sub = try f.outline.?.block(f.arena.allocator(), r.low, @divTrunc(f.height, f.scale), true);
             if (r.sub == null and f.generated != null) r.sub = try f.generated.?.block(f.arena.allocator(), r.low);
             if (r.sub == null and f.pcf != null) r.sub = try f.pcf.?.block(f.arena.allocator(), r.low);
             if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {
@@ -188,7 +228,7 @@ pub const Font = struct {
             if (ch[5] == 0) continue;
             const rect = draw.Rect(std.mem.readInt(u16, ch[0..2], .little), ch[2], std.mem.readInt(u16, ch[6..8], .little), ch[3]);
             if (!draw.rectinrect(rect, sf.bits.r)) return error.BadSubfont;
-            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i8, @bitCast(ch[4])), .advance = ch[5], .baseline = f.ascent - sf.ascent };
+            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * f.scale, .advance = @as(i32, ch[5]) * f.scale, .baseline = f.ascent - sf.ascent * f.scale, .scale = f.scale };
         }
         return null;
     }
@@ -228,4 +268,30 @@ test "read X11 9x15 when installed" {
     try t.expectEqual(9, try f.runeWidth('A'));
     const glyph = (try f.glyphExact('A')).?;
     try t.expect(std.mem.max(u8, glyph.image.data) > 0);
+}
+test "DPI pairing and integer scaling duplicate the source pixels" {
+    const t = std.testing;
+    var raw = try Font.openDpiAt(t.io, t.allocator, "src", "*default*,/mnt/font/Fixed/20/font", false);
+    defer raw.deinit();
+    var pair = try Font.openDpiAt(t.io, t.allocator, "src", "*default*,/mnt/font/Fixed/20/font", true);
+    defer pair.deinit();
+    var doubled = try Font.openDpiAt(t.io, t.allocator, "src", "/mnt/font/Fixed/15a/font", true);
+    defer doubled.deinit();
+    try t.expectEqual(20, pair.height);
+    try t.expectEqual(30, doubled.height);
+    try t.expectEqual(1, doubled.scale);
+    var scaled = try Font.openAt(t.io, t.allocator, "src", "2**default*");
+    defer scaled.deinit();
+    try t.expectEqual(30, scaled.height);
+    try t.expectEqual(18, try scaled.runeWidth('W'));
+    var small = try mem.Image.init(t.allocator, draw.Rect(0, 0, 9, 15), draw.GREY8);
+    defer small.deinit();
+    var large = try mem.Image.init(t.allocator, draw.Rect(0, 0, 18, 30), draw.GREY8);
+    defer large.deinit();
+    (try raw.glyph('W')).?.render(small, draw.ZP, small.r, 0xffffffff);
+    (try scaled.glyph('W')).?.render(large, draw.ZP, large.r, 0xffffffff);
+    try t.expect(std.mem.max(u8, small.data) > 0);
+    for (0..30) |y| for (0..18) |x| {
+        try t.expectEqual(small.data[y / 2 * 9 + x / 2], large.data[y * 18 + x]);
+    };
 }
