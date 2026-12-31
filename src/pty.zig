@@ -81,7 +81,7 @@ pub const Session = struct {
         try ioctl(pair.slave.handle, if (os == .linux) posix.T.IOCSWINSZ else 0x80087467, @intFromPtr(&size));
         var attr = try posix.tcgetattr(pair.slave.handle);
         attr.lflag.ICANON = true;
-        attr.lflag.ECHO = true;
+        attr.lflag.ECHO = !std.mem.eql(u8, program, "win");
         attr.oflag.ONLCR = false;
         try posix.tcsetattr(pair.slave.handle, .NOW, attr);
         var vars = try env.clone(a);

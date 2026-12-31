@@ -200,6 +200,7 @@ are separate processes and require an installation of their own.
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
 | `snarfer [-v]` | Keep local X11 text clipboard contents available after the selection owner exits. The -v flag prints each new value |
+| `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window |
 | `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11 terminal for a command or the default shell. Escape toggles hold, arrow keys edit and scroll, middle click sends selected text |
 | `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, q to exit |
 | `ico [-dm] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) as a stream of native images, or build an indexed icon collection |
