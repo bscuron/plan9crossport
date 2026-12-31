@@ -237,9 +237,13 @@ const Formatter = struct {
     prev: Style = .{},
     fill: bool = true,
     hy: u8 = 1,
+    hyphen_char: ?u21 = null,
+    translations: std.StringHashMapUnmanaged(Str) = .empty,
     no_break: bool = false,
     inner_gap: i64 = 0,
     manual_pages: bool = false,
+    manual_start: bool = true,
+    manual_left: i64 = 50,
     patterns: @import("troff/hyphen.zig") = .{},
     adjust: Adjust = .both,
     spacing: i64 = 120,
@@ -332,6 +336,20 @@ const Formatter = struct {
             }, -100000000, 100000000);
         }
         return total;
+    }
+    fn indentation(f: *Formatter, arg: Str) i64 {
+        // nroff quantizes the final position to terminal columns. A
+        // half-column tie stays at the lower stop, even on a relative move.
+        if (f.terminal() and std.mem.endsWith(u8, arg, "i")) {
+            if (std.fmt.parseFloat(f64, arg[0 .. arg.len - 1])) |inches| {
+                if (std.math.isFinite(inches)) {
+                    const base: f64 = if (starts(arg, "+") or starts(arg, "-")) @floatFromInt(f.indent) else 0;
+                    const units = @trunc(std.math.clamp(inches * 240, -1e8, 1e8));
+                    return @intFromFloat(@ceil(base + units / 24 - 0.5));
+                }
+            } else |_| {}
+        }
+        return f.relative(arg, 'm', f.indent);
     }
     fn relative(f: *Formatter, arg: Str, units: u8, initial: i64) i64 {
         const n = f.value(arg, units);
@@ -492,6 +510,12 @@ const Formatter = struct {
             try div.lines.append(f.d.a, .{ .glyphs = try f.d.a.dupe(Glyph, glyphs), .indent = left, .spacing = spacing });
             return;
         }
+        if (f.manual_pages) {
+            if (f.manual_start and glyphs.len == 0) return;
+            f.manual_left -= spacing;
+            f.manual_start = f.manual_left <= 0;
+            if (f.manual_start) f.manual_left = 52;
+        }
         try f.pageStart();
         if (glyphs.len == 0) {
             const limit = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
@@ -521,7 +545,10 @@ const Formatter = struct {
     }
 
     fn flush(f: *Formatter, justify: bool) !void {
-        if (f.line.items.len == 0) return;
+        if (f.line.items.len == 0) {
+            f.pending = 0;
+            return;
+        }
         var left = f.temp orelse f.indent;
         const extra = @max(0, f.length - left - f.position);
         if (f.center > 0 or f.adjust == .center) left += @divTrunc(extra, 2) else if (f.adjust == .right) left += extra else if (justify and f.adjust == .both) {
@@ -561,7 +588,7 @@ const Formatter = struct {
         if (f.hy & 2 != 0) {
             const until = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
             if (until - f.d.y <= f.spacing) return 0;
-            if (f.manual_pages and @mod(f.d.y, 52) == 50) return 0;
+            if (f.manual_pages and f.manual_left == 1) return 0;
         }
         var letters: [498]u8 = undefined;
         var start: usize = 0;
@@ -626,13 +653,14 @@ const Formatter = struct {
         try f.putWord(f.word.items);
         f.word.clearRetainingCapacity();
     }
-    fn add(f: *Formatter, code: Str, special: bool) !void {
+    fn add(f: *Formatter, raw: Str, special: bool) !void {
+        const code = if (special) raw else f.translations.get(raw) orelse raw;
         try f.word.append(f.d.a, .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special), .gap = f.inner_gap });
         f.inner_gap = 0;
     }
     fn text(f: *Formatter, input: Str) !void {
         var s = input;
-        if (s.len == 0) {
+        if (s.len == 0 or (!f.fill and trim(s).len == 0)) {
             try f.appendWord();
             try f.flush(false);
             try f.output(&.{}, 0, f.spacing);
@@ -659,6 +687,11 @@ const Formatter = struct {
                 s = s[2..];
                 switch (c) {
                     'f' => f.font(name(&s)),
+                    'k' => {
+                        var here = f.position + f.pending + f.inner_gap;
+                        for (f.word.items) |g| here += g.width + g.gap;
+                        try f.regs.put(f.d.a, name(&s), here);
+                    },
                     's' => {
                         var n: usize = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) 1 else 0;
                         if (n < s.len and std.ascii.isDigit(s[n])) n += 1;
@@ -710,7 +743,9 @@ const Formatter = struct {
                 continue;
             }
             const rune = utf.decode(s).?;
-            try f.add(s[0..rune.width], false);
+            if (f.hyphen_char == rune.value) {
+                if (f.word.items.len == 0) f.no_break = true else f.word.items[f.word.items.len - 1].optional = true;
+            } else try f.add(s[0..rune.width], false);
             s = s[rune.width..];
         }
         try f.appendWord();
@@ -763,7 +798,10 @@ const Formatter = struct {
     }
     fn request(f: *Formatter, line_input: Str, depth: u8) anyerror!void {
         var line_text = line_input[1..];
-        const cmd = takeWord(&line_text);
+        const cmd = if (starts(line_text, "ti") and line_text.len > 2 and std.ascii.isDigit(line_text[2])) blk: {
+            line_text = line_text[2..];
+            break :blk "ti";
+        } else takeWord(&line_text);
         if (cmd.len == 0) return;
         if (f.saved.get(cmd)) |lines| return f.replay(lines);
         if (f.macros.get(cmd)) |body| return f.invoke(body, line_text, depth);
@@ -792,6 +830,21 @@ const Formatter = struct {
         }
         if (eq(cmd, "ht")) {
             f.patterns.threshold = if (arg.len == 0) 160 else f.value(arg, 'u');
+            return;
+        }
+        if (eq(cmd, "hc")) {
+            f.hyphen_char = if (utf.decode(arg)) |rune| rune.value else null;
+            return;
+        }
+        if (eq(cmd, "tr")) {
+            var pairs = std.mem.trimStart(u8, line_input[3..], " ");
+            while (utf.decode(pairs)) |from| {
+                const key = pairs[0..from.width];
+                pairs = pairs[from.width..];
+                const len = if (utf.decode(pairs)) |to| to.width else 0;
+                try f.translations.put(f.d.a, key, if (len == 0) " " else pairs[0..len]);
+                pairs = pairs[len..];
+            }
             return;
         }
         if (eq(cmd, "hw")) return f.patterns.add(f.d.a, trim(line_input[3..]));
@@ -927,8 +980,8 @@ const Formatter = struct {
             if (eq(cmd, "bp") and arg.len != 0) f.d.page = f.value(arg, 'u');
             return;
         }
-        if (eq(cmd, "in")) f.indent = std.math.clamp(f.relative(arg, 'm', f.indent), 0, 1000000);
-        if (eq(cmd, "ti")) f.temp = std.math.clamp(f.relative(arg, 'm', f.indent), 0, 1000000);
+        if (eq(cmd, "in")) f.indent = std.math.clamp(f.indentation(arg), 0, 1000000);
+        if (eq(cmd, "ti")) f.temp = std.math.clamp(f.indentation(arg), 0, 1000000);
         if (eq(cmd, "ce")) f.center = if (arg.len == 0) 1 else f.value(arg, 'u');
         if (eq(cmd, "fi")) f.fill = true;
         if (eq(cmd, "nf")) f.fill = false;
@@ -945,7 +998,7 @@ const Formatter = struct {
                 var rest = trim(raw[3..]);
                 const ignore = starts(raw, ".ig");
                 const key = if (ignore) "" else takeWord(&rest);
-                const stop = if (rest.len == 0) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
+                const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
                 var body = Io.Writer.Allocating.init(f.d.a);
                 if (starts(raw, ".am")) try body.writer.writeAll(f.macros.get(key) orelse "");
                 while (lines.next()) |part| {
@@ -1019,6 +1072,7 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     try f.strings.put(a, "9", root);
     if (terminal) {
         f.manual_pages = !compact;
+        if (page.preamble) f.manual_left = 52;
         for (&f.tabs, 1..) |*tab, i| tab.* = @intCast(i * 5);
         f.d.offset = 5;
         f.d.page_len = 1000000;
