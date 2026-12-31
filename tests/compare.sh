@@ -4,7 +4,7 @@ set -eu
 ref=${PLAN9:-../plan9port}/bin
 nine=${NINE:-zig-out/bin/9}
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/err" "$tmp/referr" "$tmp/lines" "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
+trap 'rm -f "$tmp/link" "$tmp/dangling" "$tmp/err" "$tmp/referr" "$tmp/lines" "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
 printf 'a\rb\t\342\202\254\n\000\377\360\237\230\200\302' > "$tmp/input"
 compare() {
     cmd=$1
@@ -316,6 +316,19 @@ grep -q "r .* /bin/echo timed" "$tmp/err"
 if "$nine" time /bin/sh -c 'kill -USR1 $$' 2>"$tmp/err"; then exit 1; fi
 grep -q ' # status= sys: usr1$' "$tmp/err"
 compare fsize . "$tmp/input"
+compare fsize
+compare mtime -x
+compare touch -x
+compare mkdir -x
+compare mkdir "$tmp"
+compare touch -c "$tmp/nonexistent"
+compare mtime "$tmp/nonexistent" "$tmp/input"
+compare fsize "$tmp/nonexistent" "$tmp/input"
+ln -s input "$tmp/link"
+ln -s nonexistent "$tmp/dangling"
+compare fsize "$tmp/link" "$tmp/dangling"
+compare mtime "$tmp/link" "$tmp/dangling"
+rm "$tmp/link" "$tmp/dangling"
 compare mtime "$tmp/input"
 "$nine" mkdir -pm700 "$tmp/d/sub"
 test -d "$tmp/d/sub"

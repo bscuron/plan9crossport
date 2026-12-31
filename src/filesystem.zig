@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const metadata = @import("metadata.zig");
 const Command = @import("command.zig").Command;
 const Args = []const [:0]const u8;
 
@@ -99,7 +100,17 @@ fn touch(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, stamp: Io.File.Se
 
 pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
-    const opts = try parse(cmd, &args);
+    const opts = parse(cmd, &args) catch {
+        const usage: []const u8 = switch (cmd) {
+            .mkdir => "mkdir [-p] [-m mode] dir...",
+            .touch => "touch [-c] [-t time] files",
+            .mtime => "mtime file...",
+            .fsize => "fsize file...",
+            else => unreachable,
+        };
+        std.debug.print("usage: {s}\n", .{usage});
+        return 1;
+    };
     const seconds: i64 = opts.time orelse Io.Timestamp.now(io, .real).toSeconds();
     const stamp: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = @as(i96, seconds) * std.time.ns_per_s } };
     // fsize.c returns from p9main, so lib9 main.c calls exits("main").
@@ -109,17 +120,30 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
             .mkdir, .touch => {
                 const result = if (cmd == .mkdir) mkdir(Io.Dir.cwd(), io, path, opts) else touch(Io.Dir.cwd(), io, path, opts, stamp);
                 result catch |err| {
-                    std.debug.print("{s}: {s}: {s}\n", .{ @tagName(cmd), path, @errorName(err) });
+                    if (cmd == .mkdir) {
+                        if (err == error.PathAlreadyExists)
+                            std.debug.print("mkdir: {s} already exists\n", .{path})
+                        else
+                            std.debug.print("mkdir: can't create {s}: {s}\n", .{ path, metadata.errorText(err) });
+                    } else {
+                        std.debug.print("touch: {s}: cannot {s}: {s}\n", .{ path, if (opts.existing) "wstat" else "create", metadata.errorText(err) });
+                    }
                     status = 1;
                 };
             },
             .mtime, .fsize => {
-                const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
-                    std.debug.print("{s}: {s}: {s}\n", .{ @tagName(cmd), path, @errorName(err) });
+                const info = metadata.stat(io, Io.Dir.cwd(), path) catch |err| {
+                    if (cmd == .mtime)
+                        std.debug.print("stat {s}: {s}\n", .{ path, metadata.errorText(err) })
+                    else
+                        std.debug.print("dirstat {s}: {s}", .{ path, metadata.errorText(err) });
                     status = 1;
                     continue;
                 };
-                if (cmd == .mtime) try out.print("{d:>11} {s}\n", .{ @as(u32, @truncate(@as(u64, @bitCast(info.mtime.toSeconds())))), path }) else try out.print("{s}: {d}\n", .{ path, if (info.kind == .directory) 0 else info.size });
+                if (cmd == .mtime)
+                    try out.print("{d:>11} {s}\n", .{ metadata.seconds(info, false), path })
+                else
+                    try out.print("{s}: {d}\n", .{ path, info.size });
             },
             else => unreachable,
         }

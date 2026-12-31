@@ -52,6 +52,15 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     if (cwd / "copied data").read_bytes() != raw:
         raise RuntimeError("tee changed binary data")
     run(prefix / "bin" / ("cat" + ext), ["copied data"], output=raw)
+    # Upstream fsize returns status 1 even when every stat succeeds.
+    run(nine, ["fsize", filename, "."], status=1,
+        output=f"{filename}: {len(raw)}\n.: 0\n".encode())
+    run(nine, ["touch", "-t", "1234567890", "copied data"])
+    run(nine, ["mtime", "copied data"], output=b" 1234567890 copied data\n")
+    missing = run(nine, ["mtime", "missing", "copied data"], status=1,
+                  output=b" 1234567890 copied data\n")
+    if b"stat missing: No such file or directory" not in missing.stderr:
+        raise RuntimeError(f"unexpected mtime diagnostic: {missing.stderr!r}")
     run(nine, ["rm", "copied data"])
     if (cwd / "copied data").exists():
         raise RuntimeError("rm left copied data behind")
