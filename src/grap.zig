@@ -13,6 +13,8 @@ const G = struct {
     pub fn format(self: G, w: *Writer) !void {
         var buf: [600]u8 = undefined;
         if (std.math.signbit(self.v)) try w.writeByte('-');
+        if (std.math.isNan(self.v)) return w.writeAll("nan");
+        if (std.math.isInf(self.v)) return w.writeAll("inf");
         try w.writeAll((Format{ .printf = true }).render(&buf, @abs(self.v)) catch return error.WriteFailed);
     }
 };
@@ -581,7 +583,13 @@ const Graph = struct {
             return;
         }
         if (eq(op, "print")) {
-            if (try graph.stringValue(&l)) |text| std.debug.print("\t{s}\n", .{text}) else std.debug.print("\t{f}\n", .{g(try graph.val(&l))});
+            if (try graph.stringValue(&l)) |text| {
+                std.debug.print("\t{s}\n", .{text});
+            } else {
+                var expression = graph.expr;
+                expression.allow_nonfinite = true;
+                std.debug.print("\t{f}\n", .{g(try expression.value(&l, 1))});
+            }
             return;
         }
         if (!eq(op, "coord") and !eq(op, "draw") and !eq(op, "new")) graph.code = true;
@@ -633,10 +641,10 @@ const Graph = struct {
                     axis.explicit = true;
                     graph.margin = 0;
                 } else if (eq(word, "log")) {
-                    if (l.accept("x")) c.x.log = true else if (l.accept("y")) c.y.log = true else {
+                    if (l.accept("x")) c.x.log = true else if (l.accept("y")) c.y.log = true else if (l.accept("log")) {
                         c.x.log = true;
                         c.y.log = true;
-                    }
+                    } else return error.InvalidCoordinate;
                 } else if (!eq(word, ",")) return error.InvalidCoordinate;
             }
         } else if (eq(op, "draw") or eq(op, "new")) {
@@ -765,17 +773,22 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, args: []const [:0]const u8, out: *Wri
     defer arena.deinit();
     const a = arena.allocator();
     var c = Context{ .io = io, .alloc = a, .out = out, .lib = try std.fs.path.join(a, &.{ root orelse ".", "lib", "grap.defines" }) };
-    var files = false;
-    for (args) |arg| {
-        if (eq(arg, "-l")) {
-            c.lib = null;
-            continue;
-        }
-        if (arg.len > 0 and arg[0] == '-') continue;
-        files = true;
-        try c.process(try Io.Dir.cwd().readFileAlloc(io, arg, a, .unlimited), arg);
+    var files = args;
+    while (files.len != 0 and std.mem.startsWith(u8, files[0], "-")) : (files = files[1..]) {
+        if (std.mem.startsWith(u8, files[0], "-l")) c.lib = null;
     }
-    if (!files) {
+    if (files.len != 0) {
+        for (files) |path| {
+            const source = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => {
+                    std.debug.print("grap: can't open {s}\n", .{path});
+                    return 1;
+                },
+            };
+            try c.process(source, path);
+        }
+    } else {
         var buf: [8192]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
         try c.process(try input.interface.allocRemaining(a, .unlimited), "-");
@@ -883,4 +896,15 @@ test "grap applies each tick or grid list with its active attributes" {
     try t.expect(std.mem.find(u8, result, "ticklen = 0.3\n\tline  down ticklen from (x_gg(4),0)") != null);
     try t.expectEqual(1, std.mem.count(u8, result, "rjust"));
     try t.expectEqual(3, std.mem.count(u8, result, "line dashed right framewid"));
+}
+
+test "grap log log leaves explicit ranges for both axes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    var c = Context{ .io = std.testing.io, .alloc = a, .out = &out.writer, .lib = null };
+    try c.process(".G1\ncoord log log x 1,100 y 1,100\n1 1\n10 10\n.G2\n", "-");
+    try std.testing.expect(std.mem.find(u8, out.written(), "at xy_gg(0,0)") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "at xy_gg(1,1)") != null);
 }

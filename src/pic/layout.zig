@@ -206,6 +206,7 @@ fn dist(d: P) f64 {
 pub const Layout = struct {
     io: ?std.Io = null,
     grap: bool = false,
+    allow_nonfinite: bool = false,
     a: Alloc,
     vars: *Variables,
     objects: std.ArrayList(Object) = .empty,
@@ -357,13 +358,13 @@ pub const Layout = struct {
                 '+' => v + rhs,
                 '-' => v - rhs,
                 '*' => v * rhs,
-                '/' => v / rhs,
+                '/' => if (self.grap and rhs == 0) return error.DivisionByZero else v / rhs,
                 '%' => if (@trunc(rhs) == 0) return error.DivisionByZero else @rem(@trunc(v), @trunc(rhs)),
                 '^' => std.math.pow(f64, v, rhs),
                 else => unreachable,
             };
         }
-        if (!std.math.isFinite(v)) return error.BadNumber;
+        if (!self.allow_nonfinite and !std.math.isFinite(v)) return error.BadNumber;
         return v;
     }
     pub fn sprintf(self: *Layout, l: *Lexer, raw_without_args: bool) !Str {
