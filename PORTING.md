@@ -208,11 +208,11 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/netfiles` | 10 | Pending |
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Pending |
-| `src/cmd/p.c` | 1 | Pending |
+| `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
 | `src/cmd/page` | 15 | Pending |
 | `src/cmd/paint` | 3 | Pending |
 | `src/cmd/pbd.c` | 1 | Pending |
-| `src/cmd/pic` | 20 | Pending |
+| `src/cmd/pic` | 20 | Partial (console behavior, shell input and long records need native checks) |
 | `src/cmd/plot` | 38 | Pending |
 | `src/cmd/plumb` | 7 | Pending |
 | `src/cmd/postscript` | 86 | Pending |
