@@ -29,6 +29,12 @@ cases = [
     "p+=3\np", "i-=2\ni", "i*=2\ni", "i/=4\ni", "i%=2\ni",
     "x=1\nx/=0\nx", "x/=0\nx", "int(2e10)", 'print "unclosed',
     "q=3\nfunc f(q,q) return q\nf(1,2)\nq",
+    "func f(n) if(n<=0) return 1 else return f(n-1)+1\nf(98)",
+    "func f(n) {\nif(n<=0) return 1\nreturn n+(2+(3+f(n-1)))\n}\nf(93)",
+    "func f(n) {\nfor(i=0;i<=5;i++) if(i==n) return 2*i\nreturn 1\n}\nf(3)\nf(10)",
+    "func f(n) {\nwhile(n>0) {\nif(n==7)return n\nn--\n}\nreturn n\n}\nf(10)\nf(1)",
+    "proc p(n) if(n) p(n-1) else print 99\np(98)",
+    "func f(n) {\nif(n) return f(n-1)\nreturn 1/0\n}\nf(98)",
     "print 42,unknown()", "print 42,1/0",
 ]
 
