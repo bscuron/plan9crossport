@@ -34,6 +34,16 @@ class Image:
         return self.row(x, y, 1).hex()
 
 
+class XImage(C.Structure):
+    _fields_ = [
+        ("width", C.c_int), ("height", C.c_int), ("offset", C.c_int),
+        ("format", C.c_int), ("data", C.c_void_p), ("order", C.c_int),
+        ("unit", C.c_int), ("bit_order", C.c_int), ("pad", C.c_int),
+        ("depth", C.c_int), ("stride", C.c_int), ("bits_per_pixel", C.c_int),
+        ("red", C.c_ulong), ("green", C.c_ulong), ("blue", C.c_ulong),
+    ]
+
+
 class Screen:
     def __init__(self, env, output):
         self.env = env
@@ -55,6 +65,13 @@ class Screen:
         self.x.XSync(self.display, 0)
         time.sleep(.2)
 
+    def drag(self, button, x, y, dx, dy):
+        self.move(x, y)
+        self.button(button, True)
+        for i in range(1, 8):
+            self.move(x + dx * i // 7, y + dy * i // 7)
+        self.button(button, False)
+
     def type(self, chars):
         self.x.XKeycodeToKeysym.restype = C.c_ulong
         shift = self.x.XKeysymToKeycode(self.display, C.c_ulong(0xffe1))
@@ -74,28 +91,44 @@ class Screen:
         time.sleep(.5)
 
     def snapshot(self, name):
-        # Xvfb depth 24, TrueColor, packed ZPixmap. Keep screenshots lossless.
-        raw = sp.check_output(["xwd", "-root", "-silent"], env=self.env, timeout=5)
-        h = struct.unpack_from(">25I", raw)
-        width, height, stride = h[4], h[5], h[12]
-        if h[1:4] != (7, 2, 24) or h[11] not in (24, 32) or h[14:17] != (0xff0000, 0xff00, 0xff):
-            raise RuntimeError("Unexpected Xvfb image format " + repr(h))
-        pixels = raw[h[0] + 12 * h[19]:]
-        step = h[11] // 8
-        image = bytearray()
-        for y in range(height):
-            row = pixels[y * stride:y * stride + step * width]
-            rgb = bytearray(width * 3)
-            for i, src in enumerate((2, 1, 0) if h[7] == 0 else range(step - 3, step)):
-                rgb[i::3] = row[src::step]
-            image.append(0)
-            image.extend(rgb)
+        # Read the composed screen directly. Some builds of xwd replace
+        # the narrow frame windows with black strips.
+        # The display is always a private 24-bit Xvfb screen.
+        width, height = 1280, 800
+        self.x.XDefaultRootWindow.restype = C.c_ulong
+        root = self.x.XDefaultRootWindow(self.display)
+        self.x.XGetImage.restype = C.POINTER(XImage)
+        raw = self.x.XGetImage(self.display, C.c_ulong(root), 0, 0, width, height, C.c_ulong(-1), 2)
+        if not raw:
+            raise RuntimeError("XGetImage failed")
+        try:
+            h = raw.contents
+            step = h.bits_per_pixel // 8
+            if step not in (3, 4) or (h.red, h.green, h.blue) != (0xff0000, 0xff00, 0xff):
+                raise RuntimeError("Unexpected Xvfb image format")
+            image = bytearray()
+            for y in range(height):
+                row = C.string_at(h.data + h.stride * y, width * step)
+                rgb = bytearray(width * 3)
+                for i, src in enumerate((2, 1, 0) if h.order == 0 else range(step - 3, step)):
+                    rgb[i::3] = row[src::step]
+                image.append(0)
+                image.extend(rgb)
+        finally:
+            self.x.XDestroyImage(raw)
         png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0))
         png += png_chunk(b"IDAT", zlib.compress(image)) + png_chunk(b"IEND", b"")
         path = self.output / (name + ".png")
         path.write_bytes(png)
         print(path, flush=True)
         return Image(width, height, image)
+
+
+def check_frame(shot, x, y, w, h, active):
+    color = "55aaaa" if active else "9eeeee"
+    for dx, dy in ((2, h // 2), (w - 2, h // 2), (w // 2, 2), (w // 2, h - 2)):
+        check(shot.color(x + dx, y + dy) == color,
+              f"Wrong frame color at {x + dx},{y + dy}")
 
 
 def exercise(screen, rio, env, wine):
@@ -114,10 +147,7 @@ def exercise(screen, rio, env, wine):
             check(menu.color(590, 110) == "448844" and menu.color(590, 180) == "e9ffe9",
                   "Missing New selection or menu background")
         screen.button(3, False)
-        screen.move(x, y)
-        screen.button(3, True)
-        screen.move(x + 570, y + 410)
-        screen.button(3, False)
+        screen.drag(3, x, y, 570, 410)
         time.sleep(1)
         screen.move(x + 200, y + 180)
         screen.button(1, True)
@@ -133,22 +163,32 @@ def exercise(screen, rio, env, wine):
         shot = screen.snapshot("04-pair" if i else "03-first")
         check(shot.color(x + 200, y + 180) == "ffffff", "Missing 9term text area")
         check(expanded, "rc list expansion failed in " + label + " terminal")
-        check(shot.color(x + 200, y + 1) != "4d4d4d", "Missing rio border")
+        check_frame(shot, x, y, 570, 410, True)
+    check_frame(shot, 40, 90, 570, 410, False)
     screen.move(632, 340)
     screen.button(3, True)
     overlay = screen.snapshot("04-menu-over-terminals")
     check(overlay.color(594, 340) == "448844", "Menu hidden behind 9term")
     screen.move(640, 510)
     screen.button(3, False)
+    # Button three moves a frame. Button one resizes an edge.
+    screen.drag(3, 330, 92, 20, 110)
+    moved = screen.snapshot("05-moved")
+    check_frame(moved, 60, 200, 570, 410, True)
+    check_frame(moved, 655, 215, 570, 410, False)
+    screen.drag(1, 1223, 434, -65, 0)
+    resized = screen.snapshot("06-resized")
+    check_frame(resized, 60, 200, 570, 410, False)
+    check_frame(resized, 655, 215, 505, 410, True)
     # Start a GUI app independently of rio, then verify that rio releases it.
     note = sp.Popen([wine, "notepad"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     time.sleep(1)
-    managed = screen.snapshot("05-notepad")
-    check(note.poll() is None and managed.data != shot.data, "Notepad failed to appear")
+    managed = screen.snapshot("07-notepad")
+    check(note.poll() is None and managed.data != resized.data, "Notepad failed to appear")
     sp.run([wine, str(rio), "exit"], cwd=cwd, env=env, timeout=10, check=True)
     check(proc.wait(timeout=10) == 0, "rio exit failed")
     time.sleep(.5)
-    restored = screen.snapshot("06-restored")
+    restored = screen.snapshot("08-restored")
     check(note.poll() is None and restored.data != managed.data, "External window lost on exit")
 
 
