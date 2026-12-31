@@ -1,0 +1,212 @@
+const std = @import("std");
+const Io = std.Io;
+const draw = @import("draw.zig");
+const R = draw.Rectangle;
+const P = draw.Point;
+const Alloc = std.mem.Allocator;
+
+/// Native Plan 9 scanlines, byte aligned and packed from the most significant
+/// bit for sub-byte pixels. Multibyte pixels are little endian.
+pub const Image = struct {
+    a: Alloc,
+    r: R,
+    clipr: R,
+    repl: bool = false,
+    chan: u32,
+    depth: u8,
+    stride: usize,
+    data: []u8,
+
+    pub fn init(a: Alloc, r: R, chan: u32) !Image {
+        const depth = draw.chantodepth(chan);
+        if (depth == 0) return error.InvalidChannel;
+        const w = @as(i64, r.max.x) - r.min.x;
+        const h = @as(i64, r.max.y) - r.min.y;
+        if (w <= 0 or h <= 0 or w > std.math.maxInt(i32) or h > std.math.maxInt(i32)) return error.InvalidRectangle;
+        const stride = draw.bytesperline(r, depth);
+        const size = try std.math.mul(usize, stride, @intCast(h));
+        const data = try a.alloc(u8, size);
+        @memset(data, 0);
+        return .{ .a = a, .r = r, .clipr = r, .chan = chan, .depth = depth, .stride = stride, .data = data };
+    }
+    pub fn deinit(im: *Image) void {
+        im.a.free(im.data);
+        im.* = undefined;
+    }
+    fn bit(im: Image, p: P) usize {
+        std.debug.assert(draw.ptinrect(p, im.r));
+        const row: usize = @intCast(p.y - im.r.min.y);
+        const x: usize = @intCast(p.x - im.r.min.x);
+        return row * im.stride * 8 + x * im.depth + @as(usize, @intCast(@mod(@as(i64, im.r.min.x) * im.depth, 8)));
+    }
+    pub fn pixel(im: Image, p: P) u32 {
+        const offset = im.bit(p);
+        const index = offset / 8;
+        if (im.depth < 8) {
+            const shift: u3 = @intCast(8 - im.depth - offset % 8);
+            return (im.data[index] >> shift) & ((@as(u32, 1) << @intCast(im.depth)) - 1);
+        }
+        var v: u32 = 0;
+        for (im.data[index..][0 .. im.depth / 8], 0..) |byte, i| v |= @as(u32, byte) << @intCast(i * 8);
+        return v;
+    }
+    pub fn put(im: Image, p: P, v: u32) void {
+        const offset = im.bit(p);
+        const index = offset / 8;
+        if (im.depth < 8) {
+            const shift: u3 = @intCast(8 - im.depth - offset % 8);
+            const mask: u8 = ((@as(u8, 1) << @intCast(im.depth)) - 1) << shift;
+            im.data[index] = (im.data[index] & ~mask) | (@as(u8, @truncate(v)) << shift & mask);
+        } else for (im.data[index..][0 .. im.depth / 8], 0..) |*byte, i| {
+            byte.* = @truncate(v >> @intCast(i * 8));
+        }
+    }
+    pub fn rgba(im: Image, p: P) u32 {
+        return decode(im.chan, im.pixel(p));
+    }
+    pub fn fill(im: Image, color: u32) void {
+        const value = encode(im.chan, color);
+        var y = im.r.min.y;
+        while (y < im.r.max.y) : (y += 1) {
+            var x = im.r.min.x;
+            while (x < im.r.max.x) : (x += 1) im.put(draw.Pt(x, y), value);
+        }
+    }
+};
+
+fn spread(v: u32, bits: u8) u32 {
+    var n = bits;
+    var result = v;
+    while (n < 8) : (n *= 2) result = result << @intCast(n) | result;
+    return result >> @intCast(n - 8);
+}
+pub fn decode(channel: u32, value: u32) u32 {
+    var desc = channel;
+    var v = value;
+    var rgb: u32 = 0;
+    var alpha: u32 = 255;
+    while (desc != 0) : (desc >>= 8) {
+        const n: u5 = @intCast(desc & 15);
+        const part = v & ((@as(u32, 1) << n) - 1);
+        const byte = spread(part, n);
+        switch ((desc >> 4) & 15) {
+            0 => rgb |= byte << 16,
+            1 => rgb |= byte << 8,
+            2 => rgb |= byte,
+            3 => rgb = byte * 0x010101,
+            4 => alpha = byte,
+            5 => rgb = draw.cmap2rgb(@intCast(part)),
+            else => {},
+        }
+        v >>= n;
+    }
+    return (rgb << 8) | alpha;
+}
+pub fn encode(channel: u32, color: u32) u32 {
+    const r = color >> 24;
+    const g = (color >> 16) & 255;
+    const b = (color >> 8) & 255;
+    var desc = channel;
+    var v: u32 = 0;
+    var shift: u8 = 0;
+    while (desc != 0) : (desc >>= 8) {
+        const n: u5 = @intCast(desc & 15);
+        const byte: u32 = switch ((desc >> 4) & 15) {
+            0 => r,
+            1 => g,
+            2 => b,
+            3 => (156763 * r + 307758 * g + 59769 * b) >> 19,
+            4 => color & 255,
+            5 => draw.rgb2cmap(@intCast(r), @intCast(g), @intCast(b)),
+            else => 0,
+        };
+        v |= (byte >> (8 - n)) << @intCast(shift);
+        shift += n;
+    }
+    return v;
+}
+
+fn number(field: []const u8) !i32 {
+    return std.fmt.parseInt(i32, std.mem.trim(u8, field, " "), 10);
+}
+
+pub fn readmemimage(a: Alloc, in: *Io.Reader) !Image {
+    var header: [60]u8 = undefined;
+    try in.readSliceAll(header[0..11]);
+    const compressed = std.mem.eql(u8, header[0..11], "compressed\n");
+    try in.readSliceAll(header[if (compressed) @as(usize, 0) else 11..]);
+    if (header[11] != ' ') return error.InvalidHeader;
+    const legacy = std.mem.trim(u8, header[0..10], " ").len == 0;
+    const chan = if (legacy) blk: {
+        if (header[10] < '0' or header[10] > '3') return error.InvalidDepth;
+        break :blk draw.drawld2chan[header[10] - '0'];
+    } else draw.strtochan(header[0..11]);
+    const r = draw.Rect(try number(header[12..24]), try number(header[24..36]), try number(header[36..48]), try number(header[48..60]));
+    var im = try Image.init(a, r, chan);
+    errdefer im.deinit();
+    if (!compressed) {
+        try in.readSliceAll(im.data);
+        if (legacy) for (im.data) |*p| {
+            p.* = ~p.*;
+        };
+        return im;
+    }
+    var y = r.min.y;
+    while (y < r.max.y) {
+        var block: [24]u8 = undefined;
+        try in.readSliceAll(&block);
+        const end = try number(block[0..12]);
+        const count = try number(block[12..24]);
+        if (end <= y or end > r.max.y or count <= 0 or count > @max(6000, im.stride * 2)) return error.InvalidBlock;
+        const data = try a.alloc(u8, @intCast(count));
+        defer a.free(data);
+        try in.readSliceAll(data);
+        const offset = @as(usize, @intCast(y - r.min.y)) * im.stride;
+        const len = @as(usize, @intCast(end - y)) * im.stride;
+        try unpack(im.data[offset..][0..len], im.stride, data, legacy);
+        y = end;
+    }
+    return im;
+}
+
+fn unpack(dest: []u8, stride: usize, src: []const u8, legacy: bool) !void {
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (pos < dest.len) {
+        if (i == src.len) return error.ShortBlock;
+        const code = src[i];
+        i += 1;
+        const count: usize = if (code >= 128) code - 127 else (code >> 2) + 3;
+        if (count > stride - pos % stride) return error.ScanlineOverrun;
+        if (code >= 128) {
+            if (count > src.len - i) return error.ShortBlock;
+            for (src[i..][0..count]) |b| {
+                dest[pos] = if (legacy) ~b else b;
+                pos += 1;
+            }
+            i += count;
+        } else {
+            if (i == src.len) return error.ShortBlock;
+            const back = 1 + @as(usize, src[i]) + (@as(usize, code & 3) << 8);
+            i += 1;
+            for (0..count) |_| {
+                dest[pos] = if (pos < back) 0 else dest[pos - back];
+                pos += 1;
+            }
+        }
+    }
+}
+
+test "sub-byte rows use absolute x alignment and preserve neighbors" {
+    var im = try Image.init(std.testing.allocator, draw.Rect(-2, 0, 2, 1), draw.GREY2);
+    defer im.deinit();
+    for (0..4) |i| im.put(draw.Pt(@as(i32, @intCast(i)) - 2, 0), @intCast(i));
+    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0xb0 }, im.data);
+    try std.testing.expectEqual(0xaaaaaaff, im.rgba(draw.Pt(0, 0)));
+}
+test "compressed blocks allow overlapping references but stay inside a row" {
+    var data: [8]u8 = undefined;
+    try unpack(&data, 4, &.{ 128, 'a', 0, 0, 4, 0 }, false);
+    try std.testing.expectEqualStrings("aaaaaaaa", &data);
+    try std.testing.expectError(error.ScanlineOverrun, unpack(&data, 4, &.{ 8, 0 }, false));
+}
