@@ -183,11 +183,21 @@ pub const Machine = struct {
         try m.push(.{ .text = s.items });
     }
 
-    fn register(m: *Machine, a: Allocator, cmd: u8, key: u8) !void {
-        const r = &m.registers[key];
+    fn register(m: *Machine, a: Allocator, cmd: u8, in: *Io.Reader) !void {
+        // Validate operands before consuming the register name. On failure
+        // the next input byte remains a command.
+        if ((cmd == 's' or cmd == 'S') and m.stack.items.len == 0)
+            return m.out.writeAll(if (cmd == 's') "save:args\n" else "save: args\n");
+        var slot: u16 = undefined;
+        if (cmd == ':' or cmd == ';') {
+            const index = try m.popInt(a);
+            if (index < 0) return m.out.writeAll("neg index\n");
+            if (index >= 2048) return m.out.writeAll("index too big\n");
+            slot = @intCast(index);
+        }
+        const r = &m.registers[try registerKey(in)];
         switch (cmd) {
             's', 'S' => {
-                if (m.stack.items.len == 0) return m.out.writeAll(if (cmd == 's') "save:args\n" else "save: args\n");
                 if (cmd == 's') if (r.pop()) |v| {
                     var old = v;
                     old.dispose(m.gpa);
@@ -203,10 +213,6 @@ pub const Machine = struct {
                 m.stack.appendAssumeCapacity(r.pop() orelse return m.out.writeAll("L?\n"));
             },
             ':', ';' => {
-                const index = try m.popInt(a);
-                if (index < 0) return m.out.writeAll("neg index\n");
-                if (index >= 2048) return m.out.writeAll("index too big\n");
-                const slot: u16 = @intCast(index);
                 if (cmd == ';') {
                     if (r.getLastOrNull()) |v| {
                         if (v == .array) if (v.array.get(slot)) |item| return m.push(item);
@@ -324,6 +330,13 @@ pub const Machine = struct {
             ' ', '\n' => {},
             '0'...'9', 'A'...'F', '.', '_' => try m.number(a, in, cmd),
             '+', '-', '*', '/', '%', '^' => {
+                // subt negates the top operand before testing for a second.
+                if (cmd == '-' and m.stack.items.len == 1) {
+                    var n = try (try m.pop(a)).num(a);
+                    if (!n.mantissa.eqlZero()) n.mantissa.negate();
+                    try m.push(.{ .number = n });
+                    return error.Empty;
+                }
                 const pair_ = try m.pair(a);
                 const result = pair_[0].binary(a, cmd, pair_[1], m.scale) catch |err| {
                     if (err == error.FractionalExponent) try m.push(.{ .number = pair_[0] });
@@ -376,16 +389,31 @@ pub const Machine = struct {
                 const v = try m.pop(a);
                 if (v == .text) try m.out.writeAll(std.mem.sliceTo(v.text, 0)) else try writeBlock(a, m.out, try v.num(a));
             },
-            's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, try registerKey(in)),
+            's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, in),
             '[' => try m.string(a, in),
             'x' => try m.macro(try m.pop(a), depth, in),
             '?' => try m.question(a, in, depth),
             'q' => m.quit = 2,
             'Q' => {
-                const n = try m.popInt(a);
-                if (n < 0) return m.out.writeAll("neg Q\n");
-                if (n > depth) return m.out.writeAll("readstk?\n");
-                m.quit = @intCast(n);
+                // Q consumes the first byte of a block of at most two
+                // bytes, including the scale byte, without rescaling it.
+                const value = try m.pop(a);
+                const count: usize = switch (value) {
+                    .number => |n| blk: {
+                        const first = n.mantissa.toInt(i32) catch return m.out.writeAll("Q?\n");
+                        if (first < -1 or first > 99) return m.out.writeAll("Q?\n");
+                        if (first < 0) return m.out.writeAll("neg Q\n");
+                        break :blk if (first == 0) n.scale else @intCast(first);
+                    },
+                    .text => |text| blk: {
+                        if (text.len > 2) return m.out.writeAll("Q?\n");
+                        if (text.len == 0 or text[0] >= 128) return m.out.writeAll("neg Q\n");
+                        break :blk text[0];
+                    },
+                    .array => return m.out.writeAll("Q?\n"),
+                };
+                m.quit = @min(count, depth);
+                for (m.quit..count) |_| try m.out.writeAll("readstk?\n");
             },
             '<', '>', '=', '!' => {
                 if (cmd == '!' and std.mem.findScalar(u8, "<>=", try in.peekByte()) == null) {
@@ -517,4 +545,16 @@ test "dc switches files within tokens and reads continued input from question" {
     defer m.deinit();
     try m.executeFile(&file);
     try std.testing.expectEqualStrings("1234\n123\n4567\n", out.written());
+}
+
+test "dc validates register operands before reading keys and unwinds available macro frames" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("3-fcs3pcS4pc_1;5pc2048:6pc\n100Q2p _1Q3p _2Q4p [2Q2p]x3p [[3Q2p]x4p]x5p\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, 0);
+    try std.testing.expectEqualStrings("stack empty\n-3\nsave:args\n3\nsave: args\n4\nneg index\n5\nindex too big\n6\n" ++
+        "Q?\n2\nneg Q\n3\nQ?\n4\nreadstk?\n3\nreadstk?\n5\n", out.written());
 }

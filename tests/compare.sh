@@ -491,6 +491,8 @@ printf '1.23456789012345678\nread(x)\n1.2E-2-3\nx\nread(x)\n123' > "$tmp/input"
 compare hoc
 printf '[AB]Xp[AB]Zp[AB]p[12]1+p[]Xp[]Zp[echo]Zp[echo]Xp[abcd]p _65P12.345P_1234567P0.01P123456789123456789123P\n' > "$tmp/input"
 compare dc
+printf '3-fcs3pcS4pc_1;5pc2048:6pc\n100Q2p _1Q3p _2Q4p [2Q2p]x3p [[3Q2p]x4p]x5p\n' > "$tmp/input"
+compare dc
 printf '?p 1' > "$tmp/lines"
 printf '12\\\n34\n23p?45\\\n67p\n?89p' > "$tmp/input"
 compare dc -d "$tmp/lines"
