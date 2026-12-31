@@ -110,6 +110,12 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .lp => return @import("lp.zig").run(io, alloc, env, args, out),
         .page, .psv => return @import("page.zig").run(io, alloc, args, out),
         .proof => return @import("proof.zig").run(io, alloc, args, out),
+        .postreverse => return @import("postreverse.zig").run(io, alloc, args, out),
+        .hardcopy, .printfont, .psencoding => return @import("postscript/tools.zig").run(io, alloc, env.get("PLAN9"), switch (cmd) {
+            .hardcopy => .hardcopy,
+            .printfont => .printfont,
+            else => .psencoding,
+        }, args, out),
         .tr2post => return @import("tr2post.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .psdownload, .psfonts => return @import("psdownload.zig").run(io, alloc, env.get("PLAN9"), args, cmd == .psfonts, out),
         .grap => return @import("grap.zig").run(io, alloc, env.get("PLAN9"), args, out),
