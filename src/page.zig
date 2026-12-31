@@ -67,12 +67,13 @@ fn native(a: Alloc, bytes: Str, reverse: bool, out: *Io.Writer) !void {
 fn document(a: Alloc, options: Options, bytes: Str, name: Str, out: *Io.Writer) !void {
     if (bytes.len == 0) return error.EmptyInput;
     const post = starts(bytes, "%!") or starts(bytes, "\x04%!");
-    if (starts(bytes, "x T ") or post) {
+    const dvi = starts(bytes, "\xf7\x02");
+    if (starts(bytes, "x T ") or post or dvi) {
         const dpi = options.ppi orelse 100;
         var rendered = Io.Writer.Allocating.init(a);
         defer rendered.deinit();
         const target = if (options.reverse) &rendered.writer else out;
-        if (post) try @import("postscript/dpost.zig").render(a, bytes, dpi, target) else try proof.render(a, bytes, dpi, target);
+        if (dvi) try @import("dvi.zig").render(a, bytes, dpi, target) else if (post) try @import("postscript/dpost.zig").render(a, bytes, dpi, target) else try proof.render(a, bytes, dpi, target);
         if (options.reverse) try native(a, rendered.written(), true, out);
         return;
     }
