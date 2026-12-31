@@ -166,6 +166,76 @@ pub fn decode(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, initial
     }
 }
 
+const os = @import("builtin").os.tag;
+
+fn foreground(io: Io) !bool {
+    const err = Io.File.stderr();
+    if (!try err.isTty(io)) return false;
+    switch (os) {
+        .windows => return Io.File.stdin().isTty(io),
+        .linux => {
+            const linux = std.os.linux;
+            var group: linux.pid_t = undefined;
+            if (linux.tcgetpgrp(err.handle, &group) != 0 or group <= 0) return false;
+            return linux.getpgid(0) == @as(usize, @intCast(group));
+        },
+        .macos, .openbsd, .netbsd, .freebsd, .dragonfly => {
+            const c = struct {
+                extern "c" fn tcgetpgrp(fd: c_int) c_int;
+                extern "c" fn getpgrp() c_int;
+            };
+            return c.tcgetpgrp(err.handle) == c.getpgrp();
+        },
+        else => return false,
+    }
+}
+
+fn response(r: *Io.Reader) !bool {
+    const first = r.takeByte() catch |err| if (err == error.EndOfStream) return false else return err;
+    if (first != '\n') _ = r.discardDelimiterInclusive('\n') catch |err| if (err == error.EndOfStream) return false else return err;
+    return first == 'y';
+}
+
+fn confirm(io: Io, dest: Str) !bool {
+    std.debug.print("{s} already exists;", .{dest});
+    if (try foreground(io)) {
+        std.debug.print(" do you wish to overwrite {s} (y or n)? ", .{dest});
+        const tty = if (os == .windows) Io.File.stdin() else Io.File.stderr();
+        var byte: [1]u8 = undefined;
+        var r = tty.readerStreaming(io, &byte);
+        if (response(&r.interface) catch false) return true;
+    }
+    std.debug.print("\tnot overwritten\n", .{});
+    return false;
+}
+
+// Read identity from the open file, even if its name has since changed.
+fn copyOwner(io: Io, src: Io.File, dest: Io.File) void {
+    switch (os) {
+        .linux => {
+            const linux = std.os.linux;
+            var info: linux.Statx = undefined;
+            if (linux.statx(src.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .GID = true }, &info) != 0) return;
+            if (info.mask.UID and info.mask.GID) dest.setOwner(io, info.uid, info.gid) catch {};
+        },
+        .macos, .openbsd, .netbsd, .freebsd, .dragonfly => {
+            var info: std.c.Stat = undefined;
+            if (std.c.fstat(src.handle, &info) == 0) dest.setOwner(io, info.uid, info.gid) catch {};
+        },
+        else => {},
+    }
+}
+
+test "compress prompts accept lowercase y and consume exactly one complete line" {
+    var r = Io.Reader.fixed("no\nyes\nY\n\ny");
+    const t = std.testing;
+    try t.expect(!try response(&r));
+    try t.expect(try response(&r));
+    try t.expect(!try response(&r));
+    try t.expect(!try response(&r));
+    try t.expect(!try response(&r));
+}
+
 fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io.Writer) !u8 {
     var src: Str = path orelse "stdin";
     const cwd = Io.Dir.cwd();
@@ -192,14 +262,21 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
     defer if (atomic) |*a| a.deinit(io);
     var outbuf: [8192]u8 = undefined;
     var writer: Io.File.Writer = undefined;
+    var overwrite = opts.force;
+    var info: Io.File.Stat = undefined;
     if (path != null and !opts.stdout) {
-        if (!opts.force) {
+        info = try file.stat(io);
+        if (info.kind != .file) {
+            std.debug.print("{s}:  -- not a regular file: unchanged\n", .{src});
+            return 1;
+        }
+        if (!overwrite) {
             if (cwd.statFile(io, dest, .{})) |_| {
-                std.debug.print("{s} already exists;\tnot overwritten\n", .{dest});
-                return 0;
+                if (!try confirm(io, dest)) return 0;
+                overwrite = true;
             } else |_| {}
         }
-        atomic = try cwd.createFileAtomic(io, dest, .{ .replace = opts.force });
+        atomic = try cwd.createFileAtomic(io, dest, .{ .replace = overwrite, .permissions = if (os == .windows) .default_file else .fromMode(0o600) });
         writer = atomic.?.file.writerStreaming(io, &outbuf);
         if (opts.verbose) std.debug.print("{s}: ", .{src});
     }
@@ -217,10 +294,10 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
         if (status == 2 and !opts.force) {
             if (opts.verbose) std.debug.print(" -- file unchanged", .{});
         } else {
-            const info = try file.stat(io);
-            a.file.setPermissions(io, info.permissions) catch {};
-            try a.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = info.mtime } });
-            if (opts.force) try a.replace(io) else try a.link(io);
+            try a.file.setTimestamps(io, .{ .access_timestamp = .init(info.atime), .modify_timestamp = .{ .new = info.mtime } });
+            a.file.setPermissions(io, if (os == .windows) info.permissions else .fromMode(info.permissions.toMode() & 0o777)) catch {};
+            copyOwner(io, file, a.file);
+            if (overwrite) try a.replace(io) else try a.link(io);
             status = 0;
         }
     }
