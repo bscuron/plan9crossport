@@ -374,6 +374,10 @@ compare svgpic
 printf '.PS\ndefine sym @circle rad $1 at $2@\nsym(.1,(1,2))\nfor i=1 to 3 do {box wid i/4}\n.PE\n' > "$tmp/input"
 compare pic
 compare svgpic
+printf '.G1\n1 2\n2 4\n.G2\n' > "$tmp/input"
+compare grap -l
+printf '.G1\ncoord x 0,10 y 0,20\nticks off\nlabel left "time"\nlabel bot "day"\ndraw dashed\n0 0\n1 2\n.G2\n' > "$tmp/input"
+compare grap -l
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1

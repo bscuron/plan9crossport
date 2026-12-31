@@ -78,6 +78,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .calendar => return @import("calendar.zig").calendar(io, env, args, out),
         .units => return @import("units.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .plot => return @import("plot.zig").run(io, alloc, args, out),
+        .grap => return @import("grap.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .graph => return @import("graph.zig").run(io, alloc, args, out),
         .hoc => return @import("hoc.zig").run(io, alloc, args, out),
         .bc => return @import("bc.zig").run(io, alloc, env, args, out),
