@@ -1,0 +1,370 @@
+//! Interpreter for plot(7). The offscreen backend writes a Plan 9 image.
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const canvas = @import("plot/canvas.zig");
+const Canvas = canvas.Canvas;
+const XY = canvas.XY;
+const mem = @import("memdraw.zig");
+const Command = enum {
+    a,
+    bo,
+    ca,
+    cf,
+    ci,
+    cl,
+    co,
+    cs,
+    de,
+    di,
+    ds,
+    e,
+    fi,
+    fr,
+    fs,
+    g,
+    id,
+    in,
+    li,
+    ls,
+    m,
+    o,
+    par,
+    pe,
+    pau,
+    poi,
+    pol,
+    ra,
+    re,
+    rm,
+    rv,
+    sa,
+    sb,
+    sp,
+    t,
+    v,
+    fn identify(s: Str) ?Command {
+        inline for (comptime std.meta.fieldNames(Command)) |field| {
+            if (s.len >= field.len and std.ascii.eqlIgnoreCase(s[0..field.len], field)) return @field(Command, field);
+        }
+        return null;
+    }
+    fn arity(op: Command) usize {
+        return switch (op) {
+            .a => 7,
+            .par => 6,
+            .bo, .fr, .li, .ra, .sb => 4,
+            .ci, .di => 3,
+            .m, .poi, .rm, .rv, .v => 2,
+            .g => 1,
+            else => 0,
+        };
+    }
+};
+fn color(text: Str) u32 {
+    var parts = std.mem.splitScalar(u8, text, '/');
+    while (parts.next()) |s| {
+        if (s.len == 0) continue;
+        switch (s[0]) {
+            'k', 'z' => return 0x000000ff,
+            'r' => return 0xff0000ff,
+            'g' => return 0x00ff00ff,
+            'b' => return 0x0000ffff,
+            'c' => return 0x00ffffff,
+            'm' => return 0xff00ffff,
+            'y' => return 0xffff00ff,
+            'w' => return 0xffffffff,
+            'R' => return std.fmt.parseInt(u32, s[1..], 10) catch 0,
+            '0'...'9' => return std.fmt.parseInt(u32, s, 0) catch 0,
+            else => {},
+        }
+    }
+    return 0xff;
+}
+const Input = struct {
+    data: Str,
+    line: usize = 1,
+    fn peek(in: *Input) u8 {
+        return if (in.data.len == 0) 0 else in.data[0];
+    }
+    fn take(in: *Input) u8 {
+        const ch = in.peek();
+        if (ch == '\n') in.line += 1;
+        if (in.data.len > 0) in.data = in.data[1..];
+        return ch;
+    }
+    fn skip(in: *Input, chars: Str) void {
+        while (in.data.len > 0 and std.mem.findScalar(u8, chars, in.peek()) != null) _ = in.take();
+    }
+    fn word(in: *Input) Str {
+        const start = in.data;
+        while (std.ascii.isAlphabetic(in.peek())) _ = in.take();
+        return start[0 .. start.len - in.data.len];
+    }
+    fn string(in: *Input) Str {
+        in.skip(" \t");
+        const quote = in.peek();
+        if (quote == '\'' or quote == '"') _ = in.take();
+        const start = in.data;
+        while (in.data.len != 0 and in.peek() != '\n') _ = in.take();
+        var s = start[0 .. start.len - in.data.len];
+        _ = in.take();
+        if ((quote == '\'' or quote == '"') and s.len != 0 and s[s.len - 1] == quote) s = s[0 .. s.len - 1];
+        return s;
+    }
+    fn number(in: *Input) !f64 {
+        in.skip(" ,\t\r\n()[]{}:");
+        const start = in.data;
+        if (in.peek() == '+' or in.peek() == '-') _ = in.take();
+        in.skip("0123456789.");
+        if (in.peek() == 'E' or in.peek() == 'e') {
+            _ = in.take();
+            if (in.peek() == '+' or in.peek() == '-') _ = in.take();
+            in.skip("0123456789");
+        }
+        const n = std.fmt.parseFloat(f64, start[0 .. start.len - in.data.len]) catch return error.BadNumber;
+        if (!std.math.isFinite(n)) return error.BadNumber;
+        return n;
+    }
+};
+fn spline(c: *Canvas, op: Command, p: []const XY) void {
+    const last = p.len - 1;
+    if (op == .pol or p.len < 3) {
+        c.state.pos = p[0];
+        for (p[1..]) |pt| c.vec(pt);
+        return;
+    }
+    if (op == .cs) {
+        c.parabola(p[last].midpoint(p[last - 1]), p[last].midpoint(p[0]), p[last]);
+        c.parabola(p[last].midpoint(p[0]), p[0].midpoint(p[1]), p[0]);
+    } else if (op == .fs or op == .ds) c.line(p[0], p[0].midpoint(p[1]));
+    for (1..last) |i| c.parabola(p[i].midpoint(p[i - 1]), p[i].midpoint(p[i + 1]), p[i]);
+    if (op == .ls or op == .ds) c.line(p[last - 1].midpoint(p[last]), p[last]);
+}
+fn polygons(c: *Canvas, op: Command, in: *Input) !void {
+    var points: [4096]XY = undefined;
+    var ends: [256]usize = undefined;
+    var n: usize = 0;
+    var groups: usize = 0;
+    var start: usize = 0;
+    in.skip(" \t");
+    var braces: usize = 0;
+    while (true) {
+        in.skip(" \t\r,()");
+        const ch = in.peek();
+        if (ch == '{') {
+            _ = in.take();
+            braces += 1;
+            continue;
+        }
+        if (ch == '\n' and braces > 0) {
+            _ = in.take();
+            continue;
+        }
+        if (ch == '}' or ch == '\n' or ch == 0 or std.ascii.isAlphabetic(ch)) {
+            if (n > start) {
+                if (groups == ends.len) return error.TooManyPolygons;
+                ends[groups] = n;
+                groups += 1;
+                if (op != .fi) spline(c, op, points[start..n]);
+                start = n;
+            }
+            if (ch == 0 or std.ascii.isAlphabetic(ch)) break;
+            _ = in.take();
+            if (braces == 0) break;
+            braces -= 1;
+            if (braces == 0) break;
+            continue;
+        }
+        if (n == points.len) return error.TooManyPoints;
+        points[n] = .{ .x = try in.number(), .y = try in.number() };
+        n += 1;
+    }
+    if (op == .fi) try c.fill(points[0..n], ends[0..groups]);
+}
+const Interpreter = struct {
+    io: Io,
+    arena: std.mem.Allocator,
+    c: *Canvas,
+    defs: std.StringHashMapUnmanaged(Str) = .empty,
+    stack: [8]canvas.State = undefined,
+    sp: usize = 0,
+    fn numeric(self: *Interpreter, op: Command, x: [7]f64) void {
+        const c = self.c;
+        const state = &c.state;
+        const a = XY{ .x = x[0], .y = x[1] };
+        const b = XY{ .x = x[2], .y = x[3] };
+        const h = XY{ .x = x[4], .y = x[5] };
+        switch (op) {
+            .a => c.arc(a, b, h, x[6] < 0),
+            .par => c.parabola(a, b, h),
+            .bo, .sb => c.box(a, b, op == .sb),
+            .ci, .di => c.circle(a, x[2], op == .di),
+            .li => c.line(a, b),
+            .fr => c.frame(a, b),
+            .ra => state.range(a, b),
+            .m => state.pos = a,
+            .rm => state.pos = state.pos.add(a),
+            .rv => c.vec(state.pos.add(a)),
+            .v => c.vec(a),
+            .poi => c.line(a, a),
+            .g => state.grade = @max(0.01, x[0]),
+            else => unreachable,
+        }
+    }
+    fn process(self: *Interpreter, data: Str, scale: f64, depth: usize) anyerror!void {
+        if (depth >= 50) return error.InputStackOverflow;
+        var in = Input{ .data = data };
+        var previous: ?Command = null;
+        const c = self.c;
+        while (true) {
+            in.skip(" \r\n\t");
+            if (in.peek() == 0) break;
+            if (in.peek() == ':') {
+                _ = in.string();
+                continue;
+            }
+            while (in.data.len > 1 and in.peek() == '.' and !std.ascii.isDigit(in.data[1])) _ = in.take();
+            const word = in.word();
+            if (word.len != 0) previous = Command.identify(word) orelse {
+                std.debug.print("line {d}, {s} unknown\n", .{ in.line, word });
+                return error.BadCommand;
+            };
+            const op = previous orelse return error.MissingCommand;
+            const n = op.arity();
+            if (n != 0) {
+                var x: [7]f64 = @splat(0);
+                for (x[0..n]) |*v| v.* = scale * (try in.number());
+                self.numeric(op, x);
+                continue;
+            }
+            previous = null;
+            switch (op) {
+                .fi, .pol, .cs, .ds, .fs, .ls, .sp => try polygons(c, op, &in),
+                .de => {
+                    in.skip(" \t");
+                    const name = in.word();
+                    in.skip(" \r\t\n");
+                    if (name.len == 0 or in.take() != '{') return error.BadDefinition;
+                    var level: usize = 1;
+                    const start = in.data;
+                    while (level > 0) switch (in.take()) {
+                        '{' => level += 1,
+                        '}' => level -= 1,
+                        0 => return error.BadDefinition,
+                        else => {},
+                    };
+                    try self.defs.put(self.arena, name, start[0 .. start.len - in.data.len - 1]);
+                },
+                else => {
+                    const arg = in.string();
+                    switch (op) {
+                        .ca => {
+                            var args = std.mem.tokenizeAny(u8, arg, " ,\t");
+                            const name = args.next() orelse return error.MissingName;
+                            const body = self.defs.get(name) orelse return error.UndefinedObject;
+                            const factor = if (args.next()) |s| try std.fmt.parseFloat(f64, s) else 1;
+                            try self.process(body, scale * factor, depth + 1);
+                        },
+                        .in => try self.process(try Io.Dir.cwd().readFileAlloc(self.io, arg, self.arena, .unlimited), scale, depth + 1),
+                        .cf => c.state.bg = color(arg),
+                        .co => c.state.fg = color(arg),
+                        .t => c.text(arg),
+                        .o => c.state = c.base,
+                        .e => c.image.fill(c.state.bg),
+                        .sa => {
+                            if (self.sp >= self.stack.len) return error.SaveOverflow;
+                            self.stack[self.sp] = c.state;
+                            self.sp += 1;
+                        },
+                        .re => {
+                            if (self.sp == 0) return error.RestoreUnderflow;
+                            self.sp -= 1;
+                            c.state = self.stack[self.sp];
+                        },
+                        .pe, .id, .pau, .cl => {},
+                        else => unreachable,
+                    }
+                },
+            }
+        }
+    }
+};
+fn dimensions(s: Str) ![2]i32 {
+    var nums = std.mem.tokenizeAny(u8, s, "xX, ");
+    var x: [4]i32 = undefined;
+    for (&x, 0..) |*v, i| {
+        const token = nums.next() orelse return if (i == 2) [2]i32{ x[0], x[1] } else error.InvalidSize;
+        v.* = try std.fmt.parseInt(u16, token, 10);
+    }
+    return .{ x[2] - x[0], x[3] - x[1] };
+}
+pub fn run(io: Io, gpa: std.mem.Allocator, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var size = [2]i32{ 512, 512 };
+    for (args) |arg| if (std.mem.startsWith(u8, arg, "-W")) {
+        size = try dimensions(arg[2..]);
+    };
+    var c = try Canvas.init(gpa, size[0], size[1]);
+    defer c.deinit();
+    var interpreter = Interpreter{ .io = io, .c = &c, .arena = arena.allocator() };
+    var files = false;
+    for (args) |arg| {
+        if (arg.len >= 2 and arg[0] == '-') {
+            switch (arg[1]) {
+                'c' => c.state.fg = color(arg[2..]),
+                'f' => c.state.bg = color(arg[2..]),
+                'e' => c.image.fill(c.state.bg),
+                'g' => c.state.grade = @max(0.01, try std.fmt.parseFloat(f64, arg[2..])),
+                'T', 'D', 'd', 'o', 'C', 'w', 'p', 'W' => {},
+                else => {
+                    std.debug.print("{s} not allowed as argument\n", .{arg[1..]});
+                    return 1;
+                },
+            }
+        } else {
+            try interpreter.process(try Io.Dir.cwd().readFileAlloc(io, arg, arena.allocator(), .unlimited), 1, 0);
+            files = true;
+        }
+    }
+    if (!files) {
+        var buf: [4096]u8 = undefined;
+        var in = Io.File.stdin().readerStreaming(io, &buf);
+        try interpreter.process(try in.interface.allocRemaining(arena.allocator(), .unlimited), 1, 0);
+    }
+    try mem.writememimage(c.image, out);
+    return 0;
+}
+
+test "plot frame, color stack, repeated vec, macros, text and fill holes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c = try Canvas.init(std.testing.allocator, 109, 109);
+    defer c.deinit();
+    var plot = Interpreter{ .io = std.testing.io, .arena = arena.allocator(), .c = &c };
+    try plot.process("open\nrange 0 0 100 100\nsa\nco r\nfill {{10 10 90 10 90 90 10 90}{30 30 70 30 70 70 30 70}}\nre\ndefine zig {\nmove 0 0 vec 10 0 10 10\n}\ncall zig,2\n", 1, 0);
+    try std.testing.expectEqual(0xff0000ff, c.image.pixel(.{ .x = 18, .y = 18 }));
+    try std.testing.expectEqual(0xffffffff, c.image.pixel(.{ .x = 54, .y = 54 }));
+    try std.testing.expectEqual(0x000000ff, c.image.pixel(.{ .x = 24, .y = 96 }));
+    try plot.process("move 50 50\ntext \\Chello\n", 1, 0);
+    try std.testing.expectEqual(50, c.state.pos.x);
+}
+
+test "plot shapes survive native image compression" {
+    const gpa = std.testing.allocator;
+    var c = try Canvas.init(gpa, 209, 109);
+    defer c.deinit();
+    var plot = Interpreter{ .io = std.testing.io, .arena = gpa, .c = &c };
+    try plot.process("o\nra 0 0 100 100\nco green\nci 50 50 30\nco red\ndi 50 50 10\nco blue\nline -1000000 3 1000000 3\ncspline 0 0 20 0 20 20 0 20\n", 1, 0);
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try mem.writememimage(c.image, &out.writer);
+    var input = Io.Reader.fixed(out.written());
+    var result = try mem.readmemimage(gpa, &input);
+    defer result.deinit();
+    const pt = @import("draw.zig").Pt;
+    try std.testing.expectEqual(0xff0000ff, result.rgba(pt(104, 54)));
+    try std.testing.expectEqual(0x00ff00ff, result.rgba(pt(134, 54)));
+    try std.testing.expectEqual(0x0000ffff, result.rgba(pt(4, 101)));
+}
