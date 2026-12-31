@@ -58,6 +58,10 @@ const api = struct {
     extern "user32" fn ValidateRect(HWND, ?*const Rect) callconv(.winapi) i32;
     extern "user32" fn GetDC(HWND) callconv(.winapi) ?HDC;
     extern "user32" fn ReleaseDC(HWND, HDC) callconv(.winapi) i32;
+    extern "user32" fn FindWindowW(Wide, Wide) callconv(.winapi) ?HWND;
+    extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
+    extern "user32" fn MapWindowPoints(HWND, HWND, *Point, u32) callconv(.winapi) i32;
+    extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
     extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
     extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
     extern "user32" fn ScreenToClient(HWND, *Point) callconv(.winapi) i32;
@@ -81,6 +85,7 @@ first: usize = 0,
 count: usize = 0,
 high: ?u16 = null,
 closing: bool = false,
+rio_menu_left: ?i32 = null,
 resizable: bool = false,
 pending_size: ?Size = null,
 const Size = struct { w: u16, h: u16 };
@@ -225,6 +230,18 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
             const coords: usize = @bitCast(l);
             var pt = Point{ .x = signed(coords), .y = signed(coords >> 16) };
             var b = buttons(w);
+            // A plain button 3 in a rio terminal belongs to the manager.
+            // Leave the scrollbar and selection chords with 9term.
+            if (id == 0x204 and b == 4 and pt.x >= (self.rio_menu_left orelse std.math.maxInt(i32))) {
+                const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+                if (api.FindWindowW(wide("Plan9Rio"), wide("rio"))) |manager| {
+                    var p = pt;
+                    _ = api.MapWindowPoints(hwnd, manager, &p, 1);
+                    const xy = (@as(u32, @bitCast(p.y)) << 16) | (@as(u32, @bitCast(p.x)) & 0xffff);
+                    _ = api.SetForegroundWindow(manager);
+                    if (api.PostMessageW(manager, id, w, @bitCast(@as(usize, xy))) != 0) return 0;
+                }
+            }
             if (id == 0x20a) {
                 _ = api.ScreenToClient(hwnd, &pt);
                 b |= if (signed(w >> 16) > 0) @as(u32, 8) else 16;

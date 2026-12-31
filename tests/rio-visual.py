@@ -140,7 +140,7 @@ def exercise(screen, rio, env, wine):
     desktop = screen.snapshot("01-desktop")
     check(desktop.color(500, 500) == "4d4d4d", "Missing rio desktop")
     for i, (x, y, label) in enumerate(((40, 90, "first"), (655, 215, "second"))):
-        screen.move(620, 110)
+        screen.move(620 if i == 0 else 260, 110)
         screen.button(3, True)
         if i == 0:
             menu = screen.snapshot("02-menu")

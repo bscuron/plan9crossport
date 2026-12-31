@@ -325,7 +325,8 @@ startup and windows started by other programs. Explorer and the taskbar stay
 running. Minimized, maximized, owned, utility, shell and elevated windows may
 be skipped. The background covers the primary work area.
 
-Hold the right mouse button on the background and release over a menu item.
+Hold the right mouse button on the background or in the text area of a
+terminal opened by rio. Release over a menu item.
 Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
 The `-term` option sets a different command line. **Move**, **Reshape**, **Hide** and **Delete** first
