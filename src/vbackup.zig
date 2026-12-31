@@ -150,6 +150,63 @@ const Worker = struct {
     }
 };
 
+// Match the kernel mount table on Linux, or the BSD mount listing. The
+// source is compared as data and is never interpolated into a command.
+fn mountedAt(list: Str, source: Str, listing: bool) ?Str {
+    var lines = std.mem.tokenizeScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
+        const dev = fields.next() orelse continue;
+        const raw_disk = std.mem.startsWith(u8, source, "/dev/rdisk") and std.mem.startsWith(u8, dev, "/dev/disk") and std.mem.eql(u8, source[10..], dev[9..]);
+        if (!raw_disk and !std.mem.eql(u8, dev, source)) continue;
+        if (listing and !std.mem.eql(u8, fields.next() orelse continue, "on")) continue;
+        const path = fields.next() orelse continue;
+        if (path[0] != '/' or std.mem.findAny(u8, path, "#\\") != null) continue;
+        // A path containing whitespace cannot be represented in a vnfs
+        // mount record. Do not silently truncate a BSD volume name.
+        if (listing) {
+            const next = fields.next() orelse continue;
+            if (next[0] != '(' and !std.mem.eql(u8, next, "type")) continue;
+        }
+        return std.mem.trimEnd(u8, path, "/");
+    }
+    return null;
+}
+
+fn guessPlace(io: Io, a: Alloc, source: Str) !?Str {
+    const os = @import("builtin").os.tag;
+    const table = switch (os) {
+        .linux => try Io.Dir.cwd().readFileAlloc(io, "/proc/self/mounts", a, .limited(8 * 1024 * 1024)),
+        .macos, .openbsd, .freebsd, .netbsd, .dragonfly => blk: {
+            const listing = try std.process.run(a, io, .{ .argv = &.{"/sbin/mount"}, .stdout_limit = .limited(8 * 1024 * 1024) });
+            defer a.free(listing.stderr);
+            if (listing.term != .exited or listing.term.exited != 0) {
+                a.free(listing.stdout);
+                return null;
+            }
+            break :blk listing.stdout;
+        },
+        else => return null,
+    };
+    defer a.free(table);
+    const path = mountedAt(table, source, os != .linux) orelse return null;
+    return try a.dupe(u8, path);
+}
+
+test "vbackup mount place matches exact devices and macOS raw disks" {
+    const t = std.testing;
+    const mounts = "/dev/sda10 /other ext2 rw 0 0\n/dev/sda1 / ext2 rw 0 0\n/image /home/ ext2 ro 0 0\n";
+    try t.expectEqualStrings("", mountedAt(mounts, "/dev/sda1", false).?);
+    try t.expectEqualStrings("/home", mountedAt(mounts, "/image", false).?);
+    try t.expect(mountedAt(mounts, "/dev/sda", false) == null);
+    const bsd = "/dev/disk1s2 on /Volumes/backup (hfs, local)\n/dev/sd0a on /home type ffs (local)\n";
+    try t.expectEqualStrings("/Volumes/backup", mountedAt(bsd, "/dev/rdisk1s2", true).?);
+    try t.expectEqualStrings("/home", mountedAt(bsd, "/dev/sd0a", true).?);
+    try t.expect(mountedAt("/data on /Volumes/Mac HD (hfs, local)", "/data", true) == null);
+    try t.expect(mountedAt("/data /Volumes/Mac\\040HD ext2 ro", "/data", false) == null);
+    try t.expect(mountedAt(bsd, "/dev/rdisk1s2; echo bogus", true) == null);
+}
+
 pub fn backup(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     const o = try options(&args);
@@ -228,13 +285,15 @@ pub fn backup(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u
     var hostbuf: [if (windows) 0 else std.posix.HOST_NAME_MAX]u8 = undefined;
     const hostname: Str = if (windows) env.get("COMPUTERNAME") orelse "gnot" else std.posix.gethostname(&hostbuf) catch "gnot";
     const host = o.mount orelse env.get("sysname") orelse std.mem.sliceTo(hostname, '.');
+    const guessed = if (o.place == null) guessPlace(io, a, args[0]) catch null else null;
+    defer if (guessed) |path| a.free(path);
     const now = Io.Timestamp.now(io, .real);
     const t = @import("calendar.zig").Civil.localTime(io, env.get("timezone"), now.toSeconds());
     var date_buf: [32]u8 = undefined;
     const date = try std.fmt.bufPrint(&date_buf, "{d}/{d:0>2}{d:0>2}", .{ t.year, t.month, t.day });
     const hour = t.time.getHoursIntoDay();
     const min = t.time.getMinutesIntoHour();
-    try out.print("mount /{s}/{s}{s} {s}:{x} {s}/{d:0>2}{d:0>2}\n", .{ host, date, o.place orelse args[0], kind, &result, date, hour, min });
+    try out.print("mount /{s}/{s}{s} {s}:{x} {s}/{d:0>2}{d:0>2}\n", .{ host, date, o.place orelse guessed orelse args[0], kind, &result, date, hour, min });
     try out.print("# {s} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s} {s}:{x}\n", .{ date, hour, min, t.time.getSecondsIntoMinute(), @as(u16, @intCast(@mod(now.toMilliseconds(), 1000))), args[0], kind, &result });
     return 0;
 }
