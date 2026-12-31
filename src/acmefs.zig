@@ -3695,6 +3695,19 @@ const View = struct {
         v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
     }
     fn mouse(v: *View, event: XWindow.Mouse) !void {
+        // Losing Win32 capture must not commit a drag or run a partial
+        // command, and a held scrollbar must stop even without a release.
+        if (@import("builtin").os.tag == .windows and event.cancelled) {
+            v.drag = null;
+            v.sweep = null;
+            v.header_sweep = null;
+            v.scroll_hold = null;
+            v.warp = null;
+            v.anchor = null;
+            v.buttons = 0;
+            v.chord = false;
+            return;
+        }
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
@@ -3818,6 +3831,7 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     if (font.height > 290 or alternate.height > 290) return error.FontTooLarge;
     var x: XWindow = undefined;
     try x.openResizable(io, a, env, "acme", h.size.w, h.size.h);
+    if (@import("builtin").os.tag == .windows) x.notify_capture_loss = true;
     defer x.close();
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, h.size.w, h.size.h), draw.XRGB32) };
     defer view.target.deinit();

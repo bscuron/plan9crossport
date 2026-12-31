@@ -37,24 +37,32 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
         try t.expectEqual(0x0000ff, GetPixel(dc, 4, 3));
         try t.expectEqual(0xff0000, GetPixel(dc, 4, 124));
     }
+    w.notify_capture_loss = true;
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xd83d, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xde80, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x201, 5, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x202, 0, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x207, 16, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x215, 0, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x10, 0, 0) != 0);
     var key = false;
     var button = false;
+    var cancellations: usize = 0;
     for (0..100) |_| {
         if (!try w.waitEvent(100)) continue;
         switch (try w.event()) {
             .key => |k| key = key or k == 0x1f680,
-            .mouse => |m| button = button or (m.x == 5 and m.y == 7 and m.buttons == 1 and m.shift),
+            .mouse => |m| {
+                if (m.cancelled) cancellations += 1;
+                button = button or (m.x == 5 and m.y == 7 and m.buttons == 1 and m.shift);
+            },
             .expose => try w.present(frame),
             .close => break,
             else => {},
         }
     } else return error.NoClose;
     try t.expect(key and button);
+    try t.expectEqual(1, cancellations);
 }
 
 extern "user32" fn SetWindowPos(win.HWND, ?win.HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
