@@ -1,0 +1,59 @@
+// Native macOS GUI by default for graphical commands. XQuartz remains an
+// explicit option for workflows using a local X11 server.
+const std = @import("std");
+const Cocoa = @import("cocoa.zig");
+const X = @import("xwindow.zig");
+const Io = std.Io;
+const Image = @import("memdraw.zig").Image;
+pub const Window = union(enum) {
+    cocoa: Cocoa,
+    x11: X,
+    pub const Event = Cocoa.Event;
+    pub const Mouse = Cocoa.Mouse;
+    pub fn open(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
+        if (std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11")) {
+            w.* = .{ .x11 = undefined };
+            try w.x11.open(io, a, env, title, width, height);
+        } else {
+            w.* = .{ .cocoa = undefined };
+            try w.cocoa.open(title, width, height);
+        }
+    }
+    pub fn close(w: *Window) void {
+        switch (w.*) {
+            inline else => |*window| window.close(),
+        }
+    }
+    pub fn label(w: *Window, text: []const u8) !void {
+        switch (w.*) {
+            inline else => |*window| try window.label(text),
+        }
+    }
+    pub fn present(w: *Window, im: Image) !void {
+        switch (w.*) {
+            inline else => |*window| try window.present(im),
+        }
+    }
+    pub fn waitEvent(w: *Window, ms: i32) !bool {
+        return switch (w.*) {
+            inline else => |*window| try window.waitEvent(ms),
+        };
+    }
+    pub fn ready(w: *Window, buffered: bool) !bool {
+        return switch (w.*) {
+            inline else => |*window| try window.ready(buffered),
+        };
+    }
+    pub fn event(w: *Window) !Event {
+        return switch (w.*) {
+            .cocoa => |*window| try window.event(),
+            .x11 => |*window| switch (try window.event()) {
+                .mouse => |m| .{ .mouse = .{ .x = m.x, .y = m.y, .time = m.time, .buttons = m.buttons } },
+                .key => |k| .{ .key = k },
+                .ignored => .ignored,
+                .expose => .expose,
+                .close => .close,
+            },
+        };
+    }
+};

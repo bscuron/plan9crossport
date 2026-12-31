@@ -390,6 +390,15 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         if (windows) {
             output = session.ready();
             keyboard = try win.waitEvent(if (output) 0 else 10);
+        } else if (@import("builtin").os.tag == .macos) {
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = session.master.handle, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = if (service) |s| s.listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            _ = try std.posix.poll(&fds, 0);
+            output = fds[0].revents != 0;
+            capture = fds[1].revents != 0;
+            keyboard = try win.waitEvent(if (output or capture) 0 else 10);
         } else {
             var fds = [_]std.posix.pollfd{
                 .{ .fd = win.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },

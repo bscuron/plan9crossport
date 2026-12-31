@@ -16,14 +16,19 @@ The build installs the reference manuals in `man/` and the word list,
 units database and fortunes in `lib/`. Set `PLAN9` to use data from another
 installation. Without it, these three databases are built into the executable.
 
-Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows or
+Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows,
+`PLAN9_DISPLAY=cocoa` for native macOS AppKit windows, or
 `PLAN9_DISPLAY=win32` for native Win32 windows. This enables interactive
 `devdraw`, `sam`, `acme`, `faces` and document viewers. `paint` launches a
 window directly. The Windows backend displays top-down 32-bit memory images
 through GDI and uses the Win32 message queue for input. Its client size is
 fixed. Windows builds have been cross-compiled only. Without `NAMESPACE`,
-graphical Acme on Windows runs without its 9P service. `9term` uses a Unix
-PTY on X11 or ConPTY on Windows.
+graphical Acme on Windows runs without its 9P service. `9term` uses
+a Unix PTY or Windows ConPTY. On macOS, `9term` and `paint` default to AppKit.
+The macOS backend loads system frameworks at runtime and uses fixed-size
+windows. Command-W and Command-Q close the window. Desktop behavior remains
+untested on macOS. Run `zig test src/cocoa_smoke.zig` on a logged-in Mac
+to exercise AppKit presentation and window closure.
 
 ```powershell
 $env:PLAN9_DISPLAY = "win32"
@@ -202,7 +207,7 @@ are separate processes and require an installation of their own.
 | `xshove [-s screen] [window rectangle]` | List local X11 clients and adjust matching windows by ID, class or instance |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY |
-| `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11 or Win32 terminal for a command or the default shell. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Middle click sends selected text |
+| `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Middle click sends selected text |
 | `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, q to exit |
 | `ico [-dm] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) as a stream of native images, or build an indexed icon collection |
 | `jpg [-39cdefFJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures, paired fields and concatenated field movies, with YCbCr or RGB dithering |
