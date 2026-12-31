@@ -199,7 +199,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/mk` | 33 | Partial (serial file and pattern rules, parallel jobs, archives, regex rules and some flags pending) |
 | `src/cmd/mkdir.c` | 1 | Partial |
 | `src/cmd/mkfile` | 1 | Pending |
-| `src/cmd/mnihongo` | 4 | Partial (ditroff Jp glyph masks using the packaged bitmap font. Buffers stdin) |
+| `src/cmd/mnihongo` | 4 | Partial (ditroff Jp glyph masks using the packaged bitmap font. Buffers stdin, successful output exits 0 vs rebuilt disabled C filter exiting 1) |
 | `src/cmd/mntgen.c` | 1 | Partial (foreground namespace service, no native mount) |
 | `src/cmd/mpm` | 12 | Partial (auxpm single-column composition, floating blocks, column balancing and debugging pending) |
 | `src/cmd/mtime.c` | 1 | Partial |
