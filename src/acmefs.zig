@@ -1004,45 +1004,17 @@ const Command = struct {
         errdefer h.active_commands -= 1;
         try h.commands.concurrent(h.io, worker, .{job});
     }
-    const Result = struct { out: Str = "", diagnostics: Str = "", success: bool = false };
-    const cap = 4 * 1024 * 1024;
-    fn feed(io: Io, file: Io.File, data: Str) anyerror!void {
-        defer file.close(io);
-        file.writeStreamingAll(io, data) catch |err| if (err != error.BrokenPipe) return err;
-    }
+    const Result = @import("editorpipe.zig").Result;
     fn capture(job: *Command) !Result {
-        const a = job.arena.allocator();
-        const io = job.host.io;
-        var child = try std.process.spawn(io, .{
-            .argv = &.{ job.bin, "rc", "-c", job.text },
-            .cwd = .{ .path = job.dir },
-            .environ_map = &job.env,
-            .stdin = if (job.input == null) .ignore else .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-            .create_no_window = true,
+        return @import("editorpipe.zig").capture(job.host.io, job.arena.allocator(), .{
+            .runner = job.bin,
+            .dir = job.dir,
+            .env = &job.env,
+            .command = job.text,
+            .input = job.input,
+            .cap = 4 * 1024 * 1024,
+            .label = "acme",
         });
-        // Drain both child streams while feeding stdin. Writing the
-        // entire selection first would deadlock on large filters.
-        var feeder: ?Io.Future(anyerror!void) = null;
-        defer if (feeder) |*f| f.cancel(io) catch {};
-        defer child.kill(io);
-        if (job.input) |data| {
-            feeder = try io.concurrent(feed, .{ io, child.stdin.?, data });
-            child.stdin = null;
-        }
-        var storage: Io.File.MultiReader.Buffer(2) = undefined;
-        var streams: Io.File.MultiReader = undefined;
-        streams.init(a, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
-        defer streams.deinit();
-        while (streams.fill(4096, .none)) |_| {
-            if (streams.reader(0).bufferedLen() > cap or streams.reader(1).bufferedLen() > cap) return error.StreamTooLong;
-        } else |err| if (err != error.EndOfStream) return err;
-        try streams.checkAnyError();
-        const term = try child.wait(io);
-        if (feeder) |*f| try f.await(io);
-        const status: Str = if (term.success()) "" else try std.fmt.allocPrint(a, "acme: {f}\n", .{term});
-        return .{ .out = try streams.toOwnedSlice(0), .diagnostics = try std.mem.concat(a, u8, &.{ streams.reader(1).buffered(), status }), .success = term.success() };
     }
     fn publish(job: *Command, result: Result) !void {
         const h = job.host;
