@@ -142,6 +142,12 @@ compare gunzip -c "$tmp/created"
 cmp "$tmp/created" "$tmp/got"
 grep -q '^block: bytes=' "$tmp/err"
 grep -q 'lit 61 a' "$tmp/err"
+grep -q 'encoded=.*type=' "$tmp/err"
+for payload in '' abc 'hello world' mississippi abcdefabcdefabcdefabc; do
+    printf %s "$payload" | "$ref/gzip" -Dc > "$tmp/ref" 2>"$tmp/referr"
+    printf %s "$payload" | "$nine" gzip -Dc > "$tmp/got" 2>"$tmp/err"
+    cmp "$tmp/referr" "$tmp/err"
+done
 "$ref/gunzip" -c "$tmp/created" > "$tmp/got"
 cmp "$tmp/input" "$tmp/got"
 rm "$tmp/created"

@@ -169,7 +169,7 @@ are separate processes and require an installation of their own.
 | `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
 | `32vfs`, `v6fs`, `v10fs` | Serve old Unix disk images with the archive server options. `32vfs -b` selects 512 or 1024 bytes per block |
 | `tarfs`, `zipfs`, `cpiofs`, `tapfs`, `tpfs` | Serve a read-only archive using `-i` for standard I/O or `-s name` for a foreground 9P service. Accepts `-p passwd`, `-g group`, `-n` and `-v` |
-| `9660srv [-s9Jrv] -f image [service]` | Serve ISO 9660 or High Sierra over 9P on standard I/O (-s) or a named socket |
+| `9660srv [-s9Jrv] [-f image] [service]` | Serve ISO 9660 or High Sierra over 9P on standard I/O (-s) or a named socket. Without -f, clients name local regular image files at attach time |
 | `mkfs [-prvUx] [-s source] [-z blocksize] (-a or -d dest) proto ...` | Write a Plan 9 archive or update a destination tree |
 | `mkext [-huvT] [-d dest] [file ...]` | List or unpack a Plan 9 archive under the destination, defaulting to the current directory |
 | `mk9660 [-:9cjr] [-b bootfile] [-p proto] [-s src] [-v volume] image` | Write ISO 9660 with optional El Torito, Plan 9, Joliet or Rock Ridge extensions |
@@ -945,10 +945,11 @@ readers and writers, bounded block operations, CRC tables and Adler-32.
 Stream operations return the uncompressed size and CRC-32. Zig allocators
 and errors replace explicit initialization and numeric return codes.
 For a DEFLATE block trace on stderr, use `deflateDebug` or pass `-D`
-to `gzip` or `zip`. The trace reports the encoded block type, bit costs,
-literal count and match count. The encoder exposes its actual encoded
-cost in place of plan9port’s estimates for alternative Huffman tables.
-`-DDD` also prints input literals and distance/length pairs.
+to `gzip` or `zip`. The trace reports literal and match counts plus
+estimated bit costs for stored, fixed, dynamic and literal-only blocks.
+The estimates use plan9port’s length-limited Huffman model with Zig’s
+block boundaries and matches. `-DD` adds the emitted block type and
+bit cost. `-DDD` also prints input literals and distance/length pairs.
 
 ## Regular expressions
 
