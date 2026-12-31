@@ -81,7 +81,7 @@ def exercise(screen, editor, cwd):
         raise RuntimeError("B2 selection did not execute the rc command")
     # Middle-click the word Newcol in the body, then drag its new square.
     screen.click(2, x+30, body+6)
-    divider = x + 400
+    divider = x + 480
     before = screen.snapshot("newcol")
     check(before.color(divider+5, row+4) == "8888cc", "Body B2 did not execute Newcol")
     screen.move(divider+5, row+4)
