@@ -54,6 +54,17 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     return 0;
                 }
             }
+            if(argc>1 && !strcmp(argv[1],"sam") && s && !strcmp(s,"sam")){
+                XEvent e={0};
+                e.xkey.type=KeyPress;
+                e.xkey.window=w;
+                for(const char *p=",c/abc/\nw\nq\n";*p;p++){
+                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p);
+                    XSendEvent(d,w,False,KeyPressMask,&e);
+                }
+                XSync(d,False);
+                return 0;
+            }
             if(!faces && s && !strcmp(s,acme?"acme":"Zig test")){
                 XImage *im=XGetImage(d,w,0,0,10,10,AllPlanes,ZPixmap);
                 if(acme || XGetPixel(im,5,5)==0xff0000){
@@ -134,6 +145,18 @@ with tempfile.TemporaryDirectory() as root:
     try:
         subprocess.run([sys.argv[2],"faces"],check=True)
         assert p.wait(timeout=3)==0
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()
+
+with tempfile.TemporaryDirectory() as root:
+    path=root+"/sample"
+    with open(path,"w") as f: f.write("before")
+    p=subprocess.Popen([sys.argv[1],"sam",path])
+    try:
+        subprocess.run([sys.argv[2],"sam"],check=True)
+        assert p.wait(timeout=5)==0
+        with open(path) as f: assert f.read()=="abc"
     finally:
         if p.poll() is None: p.kill()
         p.wait()

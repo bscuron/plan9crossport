@@ -197,6 +197,7 @@ are separate processes and require an installation of their own.
 | `B`, `E` | Open paths at an optional line in sam or via plumbing. E waits for the first file to change. |
 | `bundle` | Generate a self-extracting shell archive of text files |
 | `sam -d`, `ssam` | Apply addressed edits, substitutions, loops and undo across text buffers |
+| `sam` | Graphical file and command panes with `PLAN9_DISPLAY=x11`. Escape switches input focus |
 | `samsave` | Save recovered editor text with a prompt or `-f` |
 | `web`, `osxvers` | Launch a browser for links or local files and report the macOS compiler flag |
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
