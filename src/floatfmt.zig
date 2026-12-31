@@ -62,8 +62,13 @@ pub const Format = struct {
 
     pub fn render(fmt: Format, buf: *[600]u8, v: f64) !Str {
         if (!std.math.isFinite(v)) return if (std.math.isNan(v)) "NaN" else if (v > 0) "+Inf" else "-Inf";
-        if (fmt.printf) {
-            const digits = try @import("awkfloat.zig").render(fmt, buf, @abs(v));
+        // At high precision the original fmt may choose a different final
+        // digit from Zig's shortest representation of the same double.
+        if (fmt.precision > 200) return error.InvalidFormat;
+        const careful = fmt.precision >= 15 or (fmt.verb == 'f' and @abs(v) >= @import("charstod.zig").powers[14 -| fmt.precision]);
+        if (fmt.printf or careful) {
+            const decimal = @import("awkfloat.zig");
+            const digits = if (fmt.printf) try decimal.render(fmt, buf, @abs(v)) else try decimal.renderPlan9(fmt, buf, @abs(v));
             if (!std.math.signbit(v)) return digits;
             std.mem.copyBackwards(u8, buf[1 .. digits.len + 1], digits);
             buf[0] = '-';

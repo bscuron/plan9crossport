@@ -61,7 +61,7 @@ const Decimal = struct {
         d.digits[0] = '0';
         return d;
     }
-    fn round(d: *Decimal, keep: i32) void {
+    fn round(d: *Decimal, keep: i32, half_up: bool) void {
         if (keep >= d.n) return;
         if (keep < 0) {
             d.* = .zero();
@@ -70,7 +70,7 @@ const Decimal = struct {
         const at: usize = @intCast(keep);
         const next = d.digits[at];
         const odd = at > 0 and (d.digits[at - 1] & 1) != 0;
-        const up = next > '5' or (next == '5' and (odd or !std.mem.allEqual(u8, d.digits[at + 1 .. d.n], '0')));
+        const up = next > '5' or (next == '5' and (half_up or odd or !std.mem.allEqual(u8, d.digits[at + 1 .. d.n], '0')));
         d.n = at;
         if (!up) {
             if (at == 0) d.* = .zero();
@@ -99,14 +99,80 @@ pub fn render(f: Format, buf: *[600]u8, value: f64) !Str {
         return if (upper) "INF" else "inf";
     }
     if (f.precision > 200) return error.InvalidFormat;
-    var d = try Decimal.from(value);
+    return renderDigits(f, buf, try Decimal.from(value), false);
+}
+
+// Plan 9 fmt first chooses a decimal representation that reads back as the
+// original double. Several adjacent 17-digit strings can meet this test.
+fn scale10(exponent: i32) f64 {
+    const powers = @import("charstod.zig").powers;
+    var n = @abs(exponent);
+    var factor: f64 = 1;
+    while (n >= powers.len) : (n -= powers.len - 1) factor *= powers[powers.len - 1];
+    factor *= powers[n];
+    return if (exponent < 0) 1.0 / factor else factor;
+}
+
+fn readBack(digits: u64, exponent: i32) !f64 {
+    var buf: [32]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{d}e{d}", .{ digits, exponent - 16 });
+    return std.fmt.parseFloat(f64, text);
+}
+
+fn plan9(value: f64) !Decimal {
+    if (value == 0) return .zero();
+    if (value < 1e-308) return Decimal.from(value);
+    var exp: i32 = @intFromFloat(@as(f64, @floatFromInt(std.math.frexp(value).exponent)) * 0.301029995664);
+    var g = value * scale10(-exp);
+    while (g < 1 and exp > -308) {
+        exp -= 1;
+        g = value * scale10(-exp);
+    }
+    while (g >= 10) {
+        exp += 1;
+        g = value * scale10(-exp);
+    }
+    var digits: u64 = 0;
+    for (0..17) |_| {
+        digits = digits * 10 + @as(u64, @intFromFloat(g));
+        g = (g - @floor(g)) * 10;
+    }
+    for (0..10) |_| {
+        const back = try readBack(digits, exp);
+        if (back == value) break;
+        if (back < value) digits += 1 else digits -= 1;
+    }
+    // Prefer trailing 9s with a possible carry, then trailing 0s.
+    for ([_]u64{ 10, 100, 1000 }) |unit| {
+        const candidate = digits - digits % unit + unit - 1;
+        if (candidate != digits and try readBack(candidate, exp) != value) break;
+        digits = candidate;
+    }
+    if (digits % 10 == 9 and try readBack(digits + 1, exp) == value) digits += 1;
+    for ([_]u64{ 10, 100, 1000 }) |unit| {
+        const candidate = digits - digits % unit;
+        if (candidate != digits and try readBack(candidate, exp) != value) break;
+        digits = candidate;
+    }
+    var d = Decimal{};
+    d.n = (try std.fmt.bufPrint(&d.digits, "{d}", .{digits})).len;
+    d.exp = exp + @as(i32, @intCast(d.n)) - 17;
+    return d;
+}
+
+pub fn renderPlan9(f: Format, buf: *[600]u8, value: f64) !Str {
+    return renderDigits(f, buf, try plan9(value), true);
+}
+
+fn renderDigits(f: Format, buf: *[600]u8, initial: Decimal, half_up: bool) !Str {
+    var d = initial;
     const verb = std.ascii.toLower(f.verb);
     const precision: i32 = @intCast(if (verb == 'g') @max(1, f.precision) else f.precision);
     d.round(switch (verb) {
         'e' => precision + 1,
         'g' => precision,
         else => d.exp + 1 + precision,
-    });
+    }, half_up);
     const sci = verb == 'e' or (verb == 'g' and (d.exp < -4 or d.exp >= precision));
     const integer = if (sci) 1 else d.exp + 1;
     const fraction = if (verb == 'g') precision - integer else precision;
