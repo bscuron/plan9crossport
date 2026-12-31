@@ -56,7 +56,11 @@ cmp "$tmp/result" "$tmp/again"
         [ "$i" -lt 100 ] || exit 1
         sleep 0.05
     done
-    test "$("$nine" 9p read upasfs/mbox/1/subject)" = Hello
+    # fs.c returns subject822 directly for subject. The header and info
+    # readers perform RFC 2047 conversion separately.
+    test "$("$nine" 9p read upasfs/mbox/1/subject)" = '=?UTF-8?B?SGVsbG8=?='
+    "$nine" 9p read upasfs/mbox/1/header | grep -q '^Subject: Hello$'
+    "$nine" 9p read upasfs/mbox/1/info | grep -q '^Hello$'
     test "$("$nine" 9p read upasfs/mbox/1/2/body)" = 'One message.'
     "$nine" upas/msgcat upasfs/mbox/1 > "$tmp/remote"
     cmp "$tmp/result" "$tmp/remote"
