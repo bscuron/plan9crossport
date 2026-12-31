@@ -465,3 +465,12 @@ test "resolve installed and dynamic font paths without an external mount" {
         try t.expectEqual(if (f.height == 30) @as(i32, 54) else 27, try f.stringWidth("Aλé"));
     }
 }
+
+test "moving a generated font preserves its allocator across lazy compose glyph loads" {
+    const t = std.testing;
+    var initial = try font.Font.openAt(t.io, t.allocator, "src", "/mnt/font/Fixed/15/font");
+    var moved = initial;
+    initial = undefined;
+    defer moved.deinit();
+    for ([_]u21{ 'a', 'é', '↔', 'λ' }) |ch| try t.expect(try moved.glyph(ch) != null);
+}
