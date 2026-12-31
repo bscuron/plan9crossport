@@ -81,3 +81,16 @@ unmatched unlock terminated the isolated reference Acme. The port keeps
 returning explicit errors for unbalanced unlock and a second lock from
 the same connection. Invalid control characters in a name leave the old
 file name intact.
+
+## FS-16 and FS-17 win
+
+Run `python3 tests/acme-win.py "$PLAN9"` and repeat with the Zig install
+prefix. Both sessions use private Xvfb, a private namespace and a shell
+that reads lines and responds with got- followed by the line. After typing
+ab and triggering delay output, installed win showed delay before ab.
+Typing cd and Enter then produced got-abcd. B2 on run and Send on a
+selection each added run and got-run to the transcript. Before the fix,
+the port appended delay after ab, dropped the rest of the line and
+showed the B2 response without the clicked command. Send then appended
+run without delivering it to the child. Both implementations now pass
+the same byte-for-byte transcript checks.
