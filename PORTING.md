@@ -151,7 +151,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions or GMT fallback, native validation pending) |
 | `src/cmd/db` | 15 | Pending |
 | `src/cmd/dc.c` | 1 | Pending |
-| `src/cmd/dd.c` | 1 | Pending |
+| `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Pending |
 | `src/cmd/deroff.c` | 1 | Pending |
 | `src/cmd/devdraw` | 29 | Pending |

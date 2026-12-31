@@ -30,6 +30,7 @@ pub const Command = enum {
     freq,
     tee,
     tail,
+    dd,
     xd,
     split,
     mkdir,

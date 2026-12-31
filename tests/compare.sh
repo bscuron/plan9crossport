@@ -71,6 +71,14 @@ done
 printf 'file %s/One\n1\n' "$tmp" | "$nine" split -x -e '^file (.*)' -s .txt
 test "$(cat "$tmp/One.txt")" = 1
 rm "$tmp/One.txt"
+compare dd
+compare dd -bs 6 -conv swab,sync
+compare dd -ibs 3 -obs 4 -skip 1 -count 2
+compare dd -conv block,ucase -cbs 4
+compare dd -conv ascii -cbs 5
+compare dd -conv ebcdic -quiet 1
+compare dd -conv ibm -cbs 8
+compare dd -if src/main.zig -bs 2x3 -iseek 1 -count 5
 compare xd
 compare xd -ao -bo -2d -lx -vo
 compare xd -c -R "$tmp/input" src/main.zig

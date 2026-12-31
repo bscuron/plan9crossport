@@ -116,6 +116,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         },
         .split => return @import("split.zig").run(io, alloc, args, out),
         .xd => return @import("xd.zig").run(io, alloc, args, out),
+        .dd => return @import("dd.zig").run(io, alloc, args, out),
         .tail => return @import("tail.zig").run(io, alloc, args, out),
         .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, args, out),
         .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, args, out),
