@@ -23,8 +23,8 @@ pub const Kind = enum {
     globular,
     gnomonic,
     guyou,
-    hex,
     harrison,
+    hex,
     homing,
     lagrange,
     lambert,
@@ -45,8 +45,8 @@ pub const Kind = enum {
     square,
     stereographic,
     tetra,
-    vandergrinten,
     trapezoidal,
+    vandergrinten,
 
     pub fn params(kind: Kind) usize {
         return switch (kind) {
