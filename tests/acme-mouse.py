@@ -58,15 +58,15 @@ def exercise(screen, editor, cwd):
     screen.button(1, True)
     time.sleep(.6)
     screen.button(1, False)
-    check(thumb(screen.snapshot("back")) < released, "No B1 repeat")
+    check(wait_thumb("back", lambda y: y < released) < released, "No B1 repeat")
     screen.move(bar, body + (end-body)//2)
     screen.button(2, True)
-    middle = thumb(screen.snapshot("middle"))
+    middle = wait_thumb("middle", lambda y: y > body + (end-body)//3)
     screen.move(bar, body + (end-body)*3//4)
     screen.button(2, False)
-    check(thumb(screen.snapshot("drag")) > middle > body + (end-body)//3, "No B2 drag")
+    check(wait_thumb("drag", lambda y: y > middle) > middle > body + (end-body)//3, "No B2 drag")
     screen.click(2, bar, body+1)
-    check(thumb(screen.snapshot("reset")) == body, "B2 did not return to top")
+    check(wait_thumb("reset", lambda y: y == body) == body, "B2 did not return to top")
     # Search twice without moving the mouse. The second click must wrap.
     screen.click(3, x+32, body+20)
     for target in (body+41, body+26):
@@ -95,8 +95,13 @@ def exercise(screen, editor, cwd):
     # Middle-click the word Newcol in the body, then drag its new square.
     screen.click(2, x+30, body+6)
     divider = x + 480
-    before = screen.snapshot("newcol")
+    for _ in range(20):
+        before = screen.snapshot("newcol")
+        if before.color(divider+5, row+4) == "8888cc":
+            break
+        time.sleep(.05)
     check(before.color(divider+5, row+4) == "8888cc", "Body B2 did not execute Newcol")
+    check(before.color(divider+1, body-10) == "8888cc", "Newcol omitted the unnamed file")
     screen.move(divider+5, row+4)
     screen.button(1, True)
     screen.move(divider+100, row+4)
@@ -104,9 +109,8 @@ def exercise(screen, editor, cwd):
     check(during.color(divider+5, row+4) == "8888cc", "Column moved before release")
     screen.button(1, False)
     check(screen.snapshot("moved").color(divider+104, row+4) == "8888cc", "Divider did not move")
-    # Put a new buffer in the right column, then delete the left. Moving
-    # the file to the right or deleting the right column leaves a scrollbar.
-    screen.click(2, divider+122, row+5)
+    # Newcol already opened an unnamed file. Delete the left column,
+    # then verify its original document and scrollbar disappeared.
     screen.click(2, x+16+9*len("New Cut Paste Snarf Sort Zerox ")+5, row+5)
     after = screen.snapshot("delcol")
     check(after.color(divider+104, row+4) != "8888cc", "Delcol left both columns")
