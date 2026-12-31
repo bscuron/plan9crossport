@@ -361,9 +361,11 @@ use external index sections, Bloom filters or an HTTP interface.
 The default mode appends uncompressed blocks up to 56 KiB to standalone
 regular-file partitions. Writes are deduplicated by score and block type.
 The server syncs the clump data and reverse directory before publishing
-the trailer. It skips sealed arenas and stops writing after an I/O failure.
+the trailer. When the next clump cannot fit, it seals the full arena
+with its checksum and moves on to the next arena. It skips sealed arenas
+and stops writing after an I/O failure.
 Use `-r` for read-only access. Configurations containing `isect` or `bloom`
-require `-r`. Automatic sealing and crash recovery are pending.
+require `-r`. Crash recovery is pending.
 
 `venti/fmtarenas` overwrites the target file’s arena layout. It preserves
 the first 256 KiB. The default is version 5 with 8192-byte blocks. Version
