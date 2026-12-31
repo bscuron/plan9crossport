@@ -841,3 +841,9 @@ compare sam -d "$tmp/lines"
 printf '1w %s\n' "$tmp/created" > "$tmp/input"
 compare sam -d "$tmp/lines"
 test "$(cat "$tmp/created")" = aa
+printf '.LP\nPlain\n.PP\nSecond\n' > "$tmp/input"
+compare troff -ms
+compare troff -N -ms
+compare htmlroff -ms
+printf '.PP\nOne\n.SH\nHeader\n.LP\nBody\n' > "$tmp/input"
+compare troff -ms

@@ -301,6 +301,6 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libsunrpc` | 17 | Pending |
 | `src/libthread` | 25 | Pending |
 | `src/libventi` | 34 | Pending |
-| `tmac` | 47 | Partial (packages installed from pinned source. Common man macros built into the formatter) |
+| `tmac` | 47 | Partial (packages installed from pinned source. Common man and ms macros built into the formatter) |
 | `troff` | 139 | Installed verbatim (devutf font metrics, charlib and terminal tables. Default devices also embedded) |
 | `unix` | 53 | Pending |
