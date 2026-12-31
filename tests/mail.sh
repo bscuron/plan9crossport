@@ -94,6 +94,29 @@ printf '2 messages\n: 1\n: 1\n: 2\n: 1\n2\n: 1\n: 2\n: 1\n: 1\n2\n: !search\n: !
 cmp "$tmp/expected" "$tmp/search"
 printf '2p\n?Hello?=\nq\n' | "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/reverse"
 grep -q '^2: 1$' "$tmp/reverse"
+# Multipart locations persist in the prompt. A blank line advances to
+# the next part, then to the next enclosing message when parts run out.
+"$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/parts" <<'COMMANDS'
+1.1,1.2=
+1.$=
+2.1=
+1.1p
++=
+
+=
+
+=
+q
+COMMANDS
+grep -q '^: !no sub parts$' "$tmp/parts"
+grep -q '^1.1: 2$' "$tmp/parts"
+grep -q '^1.1: One message\.$' "$tmp/parts"
+grep -q '^1.2: 2$' "$tmp/parts"
+grep -q '^2: 2$' "$tmp/parts"
+if grep -Eq '!address|!null address range' "$tmp/parts"; then exit 1; fi
+printf '1"\nq\n' | "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/quoted"
+grep -q '^> One message\.$' "$tmp/quoted"
+if grep -q 'other' "$tmp/quoted"; then exit 1; fi
 printf '1p\n2.2w %s\n2H\nq\n' "$tmp/body" | "$nine" mail -f "$tmp/mbox" >"$tmp/display"
 grep -q '^2 messages$' "$tmp/display"
 grep -q '^Second message\.$' "$tmp/display"
