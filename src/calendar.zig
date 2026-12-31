@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const epoch = std.time.epoch;
+const strtol = @import("strtol.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
 pub const months = [_]Str{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
@@ -22,6 +23,8 @@ pub const Zone = struct {
 
     // Like lib9, use the initial block of 32-bit transitions in TZif v1 and v2.
     pub fn lookup(data: Str, seconds: i64) Zone {
+        // lib9 gett4 maps all pre-epoch transitions to time zero.
+        if (seconds < 0) return .{};
         if (data.len < 44 or !std.mem.startsWith(u8, data, "TZif") or (data[4] != 0 and data[4] != '2')) return .{};
         const times: usize = std.mem.readInt(u32, data[32..36], .big);
         const types: usize = std.mem.readInt(u32, data[36..40], .big);
@@ -36,8 +39,12 @@ pub const Zone = struct {
         if (index >= types) return .{};
         const record = records[index * 6 ..][0..6];
         const name_index: usize = record[5];
-        if (name_index + 3 > chars) return .{};
-        return .{ .offset = std.mem.readInt(i32, record[0..4], .big), .name = records[types * 6 + name_index ..][0..3].* };
+        if (name_index >= chars) return .{};
+        const label = std.mem.sliceTo(records[types * 6 + name_index ..][0 .. chars - name_index], 0);
+        var name: [3]u8 = @splat(0);
+        const n = @min(label.len, name.len);
+        @memcpy(name[0..n], label[0..n]);
+        return .{ .offset = std.mem.readInt(i32, record[0..4], .big), .name = name };
     }
 };
 
@@ -185,26 +192,6 @@ pub const Civil = struct {
     }
 };
 
-pub fn integerPrefix(s: Str) i64 {
-    var digits = std.mem.trimStart(u8, s, " \t\n\r");
-    const negative = std.mem.startsWith(u8, digits, "-");
-    if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
-    var base: u8 = 10;
-    if (std.mem.startsWith(u8, digits, "0")) {
-        base = 8;
-        if (digits.len >= 2 and std.ascii.toLower(digits[1]) == 'x') {
-            base = 16;
-            digits = digits[2..];
-        }
-    }
-    var result: u64 = 0;
-    for (digits) |c| {
-        const d = std.fmt.charToDigit(c, base) catch break;
-        result = result *| base +| d;
-    }
-    return @bitCast(if (negative) 0 -% result else result);
-}
-
 pub fn date(io: Io, zone_path: ?Str, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var gmt = false;
@@ -222,7 +209,7 @@ pub fn date(io: Io, zone_path: ?Str, argv: Args, out: *Io.Writer) !u8 {
             },
         };
     }
-    const now = if (args.len == 1) integerPrefix(args[0]) else Io.Timestamp.now(io, .real).toSeconds();
+    const now: i64 = if (args.len == 1) @bitCast(strtol.number(args[0], false).value) else Io.Timestamp.now(io, .real).toSeconds();
     if (as_number) {
         try out.print("{d}\n", .{now});
         return 0;
@@ -237,17 +224,29 @@ pub fn writeDate(io: Io, zone_path: ?Str, now: i64, out: *Io.Writer) !void {
 
 pub fn formatDate(now: i64, zone: Zone, out: *Io.Writer) !u8 {
     const civil = Civil.fromSeconds(now, zone);
-    // lib9's asctime emits only 19xx or 20xx, even for post-2099 dates.
-    const year = @as(i64, if (civil.year >= 2000) 2000 else 1900) + @mod(civil.year, 100);
-    try out.print("{s} {s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2} {s} {d}\n", .{
-        weekdays[civil.weekday], months[civil.month - 1][0..3], civil.day, civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour(), civil.time.getSecondsIntoMinute(), zone.name, year,
+    const label = std.mem.sliceTo(&zone.name, 0);
+    try out.print("{s} {s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2} {s}", .{
+        weekdays[civil.weekday], months[civil.month - 1][0..3], civil.day, civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour(), civil.time.getSecondsIntoMinute(), label,
     });
+    // asctime copies three bytes from zone. A shorter name puts a NUL
+    // before the year and terminates the string printed by date.
+    if (label.len == 3) {
+        // ct_numb writes the two low digits of tm.year+100 and pads with
+        // a space for values below ten, including dates before 1800.
+        const n = civil.year - 1800;
+        const tens: u8 = if (n < 10) ' ' else @intCast('0' + @rem(@divTrunc(n, 10), 10));
+        const units: u8 = @intCast('0' + @rem(n, 10));
+        try out.print(" {s}{c}{c}\n", .{ if (civil.year >= 2000) "20" else "19", tens, units });
+    }
     return 0;
 }
 
 test "date accepts base prefixes, pre-epoch and leap day timestamps" {
     const cases = [_]struct { Args, Str }{
         .{ &.{ "-n", "0x123" }, "291\n" },
+        .{ &.{ "-n", "\x0b123" }, "123\n" },
+        .{ &.{ "-n", "--", "-18446744073709551617" }, "-1\n" },
+        .{ &.{ "-u", "--", "-5059651971" }, "Fri Sep  1 05:07:09 GMT 19 9\n" },
         .{ &.{ "-u", "--", "-1" }, "Wed Dec 31 23:59:59 GMT 1969\n" },
         .{ &.{ "-u", "951782400" }, "Tue Feb 29 00:00:00 GMT 2000\n" },
         .{ &.{ "-u", "4294967295" }, "Sun Feb  7 06:28:15 GMT 2006\n" },
@@ -258,6 +257,23 @@ test "date accepts base prefixes, pre-epoch and leap day timestamps" {
         try std.testing.expectEqual(0, try date(std.testing.io, null, case[0], &out));
         try std.testing.expectEqualStrings(case[1], out.buffered());
     }
+}
+
+test "TZif transitions before 1970 take effect at the epoch" {
+    const t = std.testing;
+    var data: [58]u8 = @splat(0);
+    @memcpy(data[0..4], "TZif");
+    data[35] = 1;
+    data[39] = 1;
+    data[43] = 3;
+    std.mem.writeInt(i32, data[44..48], -3600, .big);
+    std.mem.writeInt(i32, data[49..53], 3600, .big);
+    @memcpy(data[55..57], "AB");
+    try t.expectEqual(Zone{}, Zone.lookup(&data, -1));
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try t.expectEqual(0, try formatDate(0, Zone.lookup(&data, 0), &out));
+    try t.expectEqualStrings("Thu Jan  1 01:00:00 AB", out.buffered());
 }
 
 fn isMonth(s: Str, month: usize) bool {
@@ -330,7 +346,7 @@ pub fn calendar(io: Io, env: *const std.process.Environ.Map, argv: Args, out: *I
                     args = args[1..];
                     break :blk arg;
                 };
-                ahead = @truncate(integerPrefix(s));
+                ahead = strtol.atoi(s);
                 break;
             },
             else => return usage(),
