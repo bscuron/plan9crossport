@@ -77,6 +77,7 @@ are separate processes and require an installation of their own.
 | `troff [-Na] [-Tutf] [-rname] [-mpackage] [files ...]` and `nroff` | Set paragraphs using UTF device metrics, ASCII or terminal output, simple macros, strings and numeric registers. |
 | `troff2html [-t title] [files ...]` | Read UTF troff device output and generate HTML with font changes, indentation, symbols and manual links. |
 | `htmlroff [-iu] [-m package] [-r register] [files ...]` | Render roff paragraphs, spacing, fonts and character escapes directly to HTML. |
+| `tpic [files ...]` | Translate pic diagrams to TeX graph boxes and drawing specials, sharing pic layout and macros. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
