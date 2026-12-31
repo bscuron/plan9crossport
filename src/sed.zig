@@ -6,6 +6,11 @@ const Str = []const u8;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const Bytes = std.ArrayList(u8);
+const line_size = 8192;
+
+fn runeCount(value: Str) usize {
+    return std.unicode.utf8CountCodepoints(value) catch value.len;
+}
 
 const Address = union(enum) {
     none,
@@ -68,6 +73,7 @@ const Program = struct {
     files: std.StringHashMapUnmanaged(Io.File) = .empty,
     labels: std.StringHashMapUnmanaged(usize) = .empty,
     blocks: std.ArrayList(usize) = .empty,
+    text_left: usize = 10000,
     rest: Str = "",
     line: Str = "",
 
@@ -148,9 +154,22 @@ const Program = struct {
         p.space();
         const n = if (definition) std.mem.findAny(u8, p.rest, "; \t#") orelse p.rest.len else p.rest.len;
         const name = p.rest[0..n];
-        if ((std.unicode.utf8CountCodepoints(name) catch name.len) > 7) return error.LabelTooLong;
+        if (runeCount(name) > 7) return error.LabelTooLong;
         p.rest = p.rest[n..];
         return name;
+    }
+
+    // fcomp shares addspace across all -e and -f scripts. Each compiled
+    // string includes a terminating rune, and an escaped substitution
+    // character takes two slots (escape marker and literal).
+    fn text(p: *Program, delim: Str, replacement: bool) !Str {
+        const source = p.rest;
+        const value = try p.string(delim, replacement);
+        const stored = if (replacement) source[0..source.len - p.rest.len -| delim.len] else value;
+        const need = runeCount(stored) + 1;
+        if (need > p.text_left) return if (replacement) error.Syntax else error.TooMuchText;
+        p.text_left -= need;
+        return value;
     }
 
     fn outputFile(p: *Program, cmd: *Command) !void {
@@ -228,17 +247,17 @@ const Program = struct {
                 'c', 'a', 'i' => {
                     _ = p.take('\\');
                     if (!p.take('\n')) return error.Syntax;
-                    cmd.value = try p.string("\n", false);
+                    cmd.value = try p.text("\n", false);
                 },
                 'r' => {
                     if (!p.take(' ')) return error.Syntax;
-                    cmd.value = try p.string("\n", false);
+                    cmd.value = try p.text("\n", false);
                 },
                 'w' => try p.outputFile(&cmd),
                 's' => {
                     const delim = try p.delimiter();
                     cmd.re = try p.expression(delim);
-                    cmd.value = try p.string(delim, true);
+                    cmd.value = try p.text(delim, true);
                     cmd.global = p.take('g') or p.global;
                     if (p.take('p')) cmd.print = 'p';
                     if (p.take('P')) cmd.print = 'P';
@@ -338,7 +357,7 @@ const Input = struct {
             const start = buf.items.len;
             // The reference reserves 8192 runes for the pattern space.
             // Consume the rest of an oversized input line without emitting it.
-            var left = @as(usize, 8192) -| (std.unicode.utf8CountCodepoints(buf.items) catch buf.items.len);
+            var left = @as(usize, line_size) -| runeCount(buf.items);
             var terminated = false;
             while (try utf.read(r)) |c| {
                 if (c.value == '\n') {
@@ -435,10 +454,12 @@ const Editor = struct {
         var at: usize = 0;
         var start: usize = 0;
         const text = e.pattern.items;
-        var changed = false;
+        var remaining: ?usize = null;
+        var written: usize = 0;
         while (try c.re.?.find(text, start)) |m| {
             const span = m.groups[0].?;
             try result.writer.writeAll(text[at..span.start]);
+            const begin = result.written().len;
             // sed uses \1 through \9 for subexpressions. \0 is literal.
             var i: usize = 0;
             while (i < c.value.len) : (i += 1) {
@@ -462,19 +483,27 @@ const Editor = struct {
                 };
                 try result.writer.writeAll(text[sub.start..sub.end]);
             }
-            changed = true;
+            // dosub checks each rune copied into the replacement and
+            // suffix on every match. Count the suffix once, then subtract
+            // consumed text to avoid rescanning the line for each match.
+            const prefix = written + runeCount(text[at..span.start]);
+            written = prefix + runeCount(result.written()[begin..]);
+            remaining = (remaining orelse runeCount(text)) -| runeCount(text[at..span.end]);
+            const length = written + remaining.?;
+            const warnings = length -| @max(prefix, line_size - 1);
+            for (0..warnings) |_| std.debug.print("sed: Output line too long.\n", .{});
             at = span.end;
             start = at;
             if (!c.global or start == text.len) break;
             if (span.start == span.end) start += utf.decode(text[start..]).?.width;
             if (start == text.len) break;
         }
-        if (changed) {
+        if (remaining != null) {
             try result.writer.writeAll(text[at..]);
             try replace(a, &e.pattern, result.written(), false);
             e.replaced = true;
         }
-        return changed;
+        return remaining != null;
     }
 
     fn execute(e: *Editor) !void {
