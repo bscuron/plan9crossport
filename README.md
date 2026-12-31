@@ -143,6 +143,9 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
 
+`plan9.memdraw.Image` holds packed scanlines. `readmemimage` reads compressed
+or uncompressed Plan 9 images, including legacy depth headers.
+
 `plan9.draw` supplies half-open rectangles, clipping, replication, scanline
 sizes, channel descriptors and Plan 9 palette conversion.
 
