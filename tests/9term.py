@@ -230,6 +230,47 @@ def raw_input(prefix, custom_interrupt=False):
                 proc.wait(timeout=5)
 
 
+def held_eot(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        script = "stty raw -echo; /bin/dd bs=1 count=5 of=typed 2>/dev/null; wintext >seen"
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         record_listener + script + wait_for_done],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            typed = cwd / "typed"
+            for _ in range(60):
+                if typed.exists():
+                    break
+                time.sleep(.1)
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+            screen.escape()
+            screen.type("ab")
+            control(screen, "d")
+            screen.type("c")
+            time.sleep(.3)
+            check(typed.read_bytes() == b"", "Ctrl-D bypassed hold")
+            screen.escape()
+            time.sleep(.3)
+            check(typed.read_bytes() == b"ab\x04", "Release should send only through Ctrl-D")
+            screen.type("\n")
+            for _ in range(50):
+                if (cwd / "seen").exists() and (cwd / "seen").read_bytes():
+                    break
+                time.sleep(.1)
+            check(typed.read_bytes() == b"ab\x04c\n", "Wrong input after Ctrl-D")
+            check((cwd / "seen").read_bytes() == typed.read_bytes(), "Ctrl-D lost from wintext")
+        finally:
+            if not (cwd / "seen").exists() and proc.poll() is None:
+                # Finish dd even on a failed check so the listener can close.
+                screen.type("12345\n")
+                screen.escape()
+                screen.type("12345\n")
+            finish(proc, cwd)
+
+
 def cooked_input(prefix):
     with private_display(prefix) as (screen, env, cwd):
         lines = b"".join(b"line %03d\n" % i for i in range(80))
@@ -536,6 +577,7 @@ if __name__ == "__main__":
     for root in prefixes:
         defaults(root)
         transcript(root)
+        held_eot(root)
         cooked_input(root)
         plumbing(root)
         raw_input(root)

@@ -142,6 +142,9 @@ const Options = struct {
     debug: bool = false,
     lines: bool = false,
     directory: bool = false,
+    long: bool = false,
+    now: i64 = 0,
+    zone: ?Str = null,
     mark_directories: bool = false,
     sort: bool = true,
     time: bool = false,
@@ -150,9 +153,61 @@ fn before(time: bool, a: p.Stat, b: p.Stat) bool {
     if (time) return a.mtime < b.mtime;
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
-fn list(c: *Client, a: std.mem.Allocator, opts: Options, out: *Io.Writer) !void {
+const calendar = @import("calendar.zig");
+
+fn modeString(mode: u32) [11]u8 {
+    var result = "-----------".*;
+    for ("daADSP", [_]u32{ 0x80000000, 0x40000000, 0x08000000, 0x00800000, 0x00100000, 0x00200000 }) |ch, mask| {
+        if (mode & mask != 0) {
+            result[0] = ch;
+            break;
+        }
+    }
+    if (mode & 0x20000000 != 0) result[1] = 'l' else if (mode & 0x02000000 != 0) result[1] = 'L';
+    for ("rwxrwxrwx", 0..) |ch, i| {
+        if (mode & (@as(u32, 0o400) >> @intCast(i)) != 0) result[2 + i] = ch;
+    }
+    return result;
+}
+
+fn digits(n: u64) usize {
+    return if (n == 0) 1 else std.math.log10_int(n) + 1;
+}
+
+fn listEntries(io: Io, entries: []const p.Stat, opts: Options, out: *Io.Writer) !void {
+    var uid: usize = 0;
+    var gid: usize = 0;
+    var length: usize = 0;
+    if (opts.long) for (entries) |d| {
+        uid = @max(uid, d.uid.len);
+        gid = @max(gid, d.gid.len);
+        length = @max(length, digits(d.length));
+    };
+    for (entries) |d| {
+        if (opts.long) {
+            // 9p ls reports mounted entries as type M, device zero.
+            try out.print("{s} M 0 {s}", .{ modeString(d.mode), d.uid });
+            try out.splatByteAll(' ', uid + 1 - d.uid.len);
+            try out.writeAll(d.gid);
+            try out.splatByteAll(' ', gid + 1 - d.gid.len + length - digits(d.length));
+            const civil = if (@import("builtin").os.tag == .windows and opts.zone == null)
+                calendar.Civil.localTime(io, null, d.mtime)
+            else
+                calendar.Civil.fromSeconds(d.mtime, calendar.Zone.lookup(opts.zone orelse "", d.mtime));
+            try out.print("{d} {s} {d:>2} ", .{ d.length, calendar.months[civil.month - 1][0..3], civil.day });
+            if (opts.now - d.mtime < 180 * 86400) {
+                try out.print("{d:0>2}:{d:0>2} ", .{ civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour() });
+            } else try out.print("{d:>5} ", .{@as(u32, @intCast(civil.year))});
+        }
+        if (opts.mark_directories) {
+            try out.print("{s}{s}\n", .{ d.name, if (d.mode & 0x80000000 != 0) "/" else "" });
+        } else try printName(out, d.name);
+    }
+}
+
+fn list(io: Io, c: *Client, a: std.mem.Allocator, opts: Options, out: *Io.Writer) !void {
     const info = try c.stat();
-    if (opts.directory or info.mode & 0x80000000 == 0) return printName(out, info.name);
+    if (opts.directory or info.mode & 0x80000000 == 0) return listEntries(io, &.{info}, opts, out);
     try c.open(0);
     var entries: std.ArrayList(p.Stat) = .empty;
     var offset: u64 = 0;
@@ -170,11 +225,7 @@ fn list(c: *Client, a: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
         }
     }
     if (opts.sort) std.mem.sort(p.Stat, entries.items, opts.time, before);
-    for (entries.items) |d| {
-        if (opts.mark_directories) {
-            try out.print("{s}{s}\n", .{ d.name, if (d.mode & 0x80000000 != 0) "/" else "" });
-        } else try printName(out, d.name);
-    }
+    try listEntries(io, entries.items, opts, out);
 }
 fn transfer(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Writer) !void {
     try c.open(switch (opts.operation) {
@@ -257,7 +308,7 @@ fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, ou
                 _ = try c.call(.{ .kind = .Tremove, .fid = 2 });
                 return;
             },
-            .ls => try list(c, a, opts, out),
+            .ls => try list(io, c, a, opts, out),
             .stat => try printStat(out, try c.stat()),
             .read, .write, .rdwr => try transfer(io, a, c, opts, out),
             .create => unreachable,
@@ -266,6 +317,9 @@ fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, ou
     _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
 }
 pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?Str, argv: Args, out: *Io.Writer) !u8 {
+    return runWithZone(io, a, user, namespace, display, null, argv, out);
+}
+pub fn runWithZone(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?Str, timezone: ?Str, argv: Args, out: *Io.Writer) !u8 {
     var opts = Options{ .operation = .ls, .address = "" };
     var args = argv;
     while (args.len > 0 and std.mem.startsWith(u8, args[0], "-")) {
@@ -291,6 +345,7 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?S
         for (args[0][1..]) |flag| {
             if (opts.operation == .write and flag == 'l') opts.lines = true else if (opts.operation == .ls) switch (flag) {
                 'd' => opts.directory = true,
+                'l' => opts.long = true,
                 'n' => opts.sort = false,
                 't' => opts.time = true,
                 else => return error.Usage,
@@ -300,6 +355,15 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?S
     }
     if (args.len == 0 and opts.operation == .ls) args = &.{"."};
     if (args.len == 0 or (args.len != 1 and opts.operation != .ls and opts.operation != .rm and opts.operation != .create)) return error.Usage;
+    var zone: ?[]u8 = null;
+    defer if (zone) |bytes| a.free(bytes);
+    if (opts.long) {
+        opts.now = Io.Timestamp.now(io, .real).toSeconds();
+        if (@import("builtin").os.tag != .windows or timezone != null) {
+            zone = Io.Dir.cwd().readFileAlloc(io, timezone orelse "/etc/localtime", a, .limited(65536)) catch null;
+            opts.zone = zone orelse "";
+        }
+    }
     var status: u8 = 0;
     for (args) |path| {
         var arena = std.heap.ArenaAllocator.init(a);
@@ -428,7 +492,7 @@ pub fn fetchBuffer(io: Io, a: std.mem.Allocator, user: Str, address: Str, path: 
     if (directory) {
         var names = Io.Writer.Allocating.init(a);
         defer names.deinit();
-        try list(c, a, .{ .address = address, .operation = .ls, .mark_directories = true }, &names.writer);
+        try list(io, c, a, .{ .address = address, .operation = .ls, .mark_directories = true }, &names.writer);
         try @import("columns.zig").arrange(a, names.written(), out);
     } else try transfer(io, a, c, .{ .address = address, .operation = .read }, out);
     _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
@@ -490,4 +554,16 @@ pub fn netfile(io: Io, alloc: std.mem.Allocator, user: Str, env: *const std.proc
         return 1;
     };
     return 0;
+}
+
+test "9p ls long mode bits, column widths, quoting and exact six-month cutoff" {
+    const t = std.testing;
+    const entries = [_]p.Stat{
+        .{ .mode = 0xa00001ed, .uid = "a", .gid = "team", .length = 5, .mtime = 0, .name = "a b" },
+        .{ .mode = 0x42000180, .uid = "bee", .gid = "g", .length = 109, .mtime = 3660, .name = "ali's" },
+    };
+    var buf = Io.Writer.Allocating.init(t.allocator);
+    defer buf.deinit();
+    try listEntries(t.io, &entries, .{ .operation = .ls, .address = "", .long = true, .now = 180 * 86400, .zone = "" }, &buf.writer);
+    try t.expectEqualStrings("dlrwxr-xr-x M 0 a   team   5 Jan  1  1970 'a b'\naLrw------- M 0 bee g    109 Jan  1 01:01 'ali''s'\n", buf.written());
 }
