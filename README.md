@@ -166,6 +166,7 @@ are separate processes and require an installation of their own.
 | `web`, `osxvers` | Launch a browser for links or local files and report the macOS compiler flag |
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
+| `quote1`, `quote2` | Find previous commands in the current window and rerun the latest match with rc |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |

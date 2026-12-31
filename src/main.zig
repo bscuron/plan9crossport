@@ -76,6 +76,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .plumber => return @import("plumber.zig").run(io, alloc, user, env, args),
         .acmeevent => return @import("acme.zig").run(io, out),
         .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
+        .quote1, .quote2 => return @import("wintext.zig").quote(io, alloc, user, env, args, out, cmd == .quote2),
         .web => return @import("desktop.zig").web(io, alloc, env, args),
         .osxvers => return @import("desktop.zig").osxvers(io, alloc, out),
         .macedit => return @import("plumb.zig").macedit(io, alloc, user, env, args),

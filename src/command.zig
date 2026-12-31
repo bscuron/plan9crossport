@@ -27,6 +27,8 @@ pub const Command = enum {
     plumber,
     acmeevent,
     wintext,
+    quote1,
+    quote2,
     web,
     osxvers,
     vwhois,

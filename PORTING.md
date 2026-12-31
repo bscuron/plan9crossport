@@ -75,8 +75,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/psfonts` | 1 | Pending |
 | `bin/psu` | 1 | Pending |
 | `bin/psv` | 1 | Pending |
-| `bin/quote1` | 1 | Pending |
-| `bin/quote2` | 1 | Pending |
+| `bin/quote1` | 1 | Partial (prompt filtering and history from wintext) |
+| `bin/quote2` | 1 | Partial (shares rc limitations) |
 | `bin/samsave` | 1 | Partial (force and terminal confirmation) |
 | `bin/sig` | 1 | Pending |
 | `bin/slay` | 1 | Pending |
