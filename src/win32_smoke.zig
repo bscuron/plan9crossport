@@ -203,20 +203,10 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (acmeFileTags(dc, 481) == 2 and GetPixel(dc, 390, 316) == 0xffffff) break;
     } else return error.AcmeMissingFileTag;
-    // Move the right column's square 40 pixels across the client.
-    try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 485) != 0);
-    try t.expect(PostMessageW(h, 0x200, 1, (21 << 16) | 525) != 0);
-    // A column drag shows only the box cursor until release.
-    try t.expectEqual(258, WaitForSingleObject(editor.id.?, 100));
-    {
-        const dc = GetDC(h) orelse return error.NoDeviceContext;
-        defer _ = ReleaseDC(h, dc);
-        try t.expectEqual(0, GetPixel(dc, 479, 120));
-    }
-    // Finish the hold in place, then deliver the entire drag together.
-    // SetCapture can generate an extra unpressed WM_MOUSEMOVE while
-    // synthetic button messages are paused for the framebuffer check.
-    try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 485) != 0);
+    // Post one uninterrupted gesture. Holding synthetic input across a
+    // pause for GetPixel lets Windows inject an unpressed WM_MOUSEMOVE
+    // at the physical pointer when Acme takes capture. The XTest suite
+    // uses an actual held button to check the intermediate geometry.
     try acmeMouse(h, .select, (21 << 16) | 485, (21 << 16) | 525);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
@@ -226,7 +216,11 @@ test "installed acme opens a visible window without a namespace or explicit disp
     } else {
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        std.debug.print("Acme divider after release: old={x} target={x}\n", .{ GetPixel(dc, 479, 120), GetPixel(dc, 525, 120) });
+        var x: i32 = 0;
+        while (x < 800) : (x += 1) {
+            if (GetPixel(dc, x, 120) == 0 and GetPixel(dc, x - 1, 120) == 0xffffff) break;
+        }
+        std.debug.print("Acme divider after release at {d}, expected 525, old={x} target={x}\n", .{ x, GetPixel(dc, 479, 120), GetPixel(dc, 525, 120) });
         return error.AcmeDividerDidNotMove;
     }
     // Send a harmless built-in rc command through the GUI. Its output
