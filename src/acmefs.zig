@@ -63,6 +63,7 @@ const Window = struct {
     dirty: bool = false,
     isdir: bool = false,
     column: usize = 0,
+    weight: i32 = 1000,
     deleted: bool = false,
     readers: usize = 0,
     origin: usize = 0,
@@ -564,6 +565,8 @@ const View = struct {
 
     // Remember the active file in each column, even when a resize hides it.
     columns: [8]u32 = @splat(0),
+    widths: [8]i32 = @splat(1000),
+    drag: ?struct { band: Band, id: u32, offset: i32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
     warning: Str = "",
@@ -627,11 +630,35 @@ const View = struct {
     fn visible(v: *const View) usize {
         return @min(v.ncol, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
     }
+    // Divide the space left after the minimum tag and text sizes
+    // proportionally. Keep those proportions when the desktop resizes.
+    fn boundary(weights: []const i32, index: usize, span: i32, minimum: i32) i32 {
+        if (index == 0) return 0;
+        if (index >= weights.len) return span;
+        var before: i64 = 0;
+        var total: i64 = 0;
+        for (weights, 0..) |weight, j| {
+            if (j < index) before += weight;
+            total += weight;
+        }
+        const free = span - minimum * @as(i32, @intCast(weights.len));
+        return minimum * @as(i32, @intCast(index)) + @as(i32, @intCast(@divTrunc(free * before, total)));
+    }
+    fn adjust(left: *i32, right: *i32, span: i32, point: i32, minimum: i32) void {
+        if (span <= 2 * minimum) return;
+        const total = left.* + right.*;
+        const pos = std.math.clamp(point, minimum, span - minimum) - minimum;
+        left.* = std.math.clamp(@as(i32, @intCast(@divTrunc(@as(i64, pos) * total, span - 2 * minimum))), 1, total - 1);
+        right.* = total - left.*;
+    }
     fn pane(v: *const View, i: usize) draw.Rectangle {
-        const n: i32 = @intCast(v.visible());
-        const index: i32 = @intCast(i);
+        const widths = v.widths[0..v.visible()];
         const width = draw.Dx(v.target.r);
-        return draw.Rect(@divTrunc(width * index, n), v.top, @divTrunc(width * (index + 1), n) - @as(i32, @intFromBool(index + 1 < n)), v.target.r.max.y);
+        return draw.Rect(boundary(widths, i, width, 160), v.top, boundary(widths, i + 1, width, 160) - @as(i32, @intFromBool(i + 1 < widths.len)), v.target.r.max.y);
+    }
+    fn hitColumn(v: *const View, x: i32) usize {
+        for (1..v.visible()) |i| if (x < v.pane(i).min.x) return i - 1;
+        return v.visible() - 1;
     }
     const Stack = struct {
         windows: [16]*Window = undefined,
@@ -664,14 +691,14 @@ const View = struct {
         var r = v.pane(i);
         const y = 2 * v.top;
         const height = @max(0, r.max.y - y);
-        const n: i32 = @intCast(@max(1, s.len));
-        var index: i32 = 0;
-        for (s.windows[0..s.len], 0..) |member, j| if (member == w) {
-            index = @intCast(j);
-            break;
-        };
-        r.min.y = @min(r.max.y, y + @divTrunc(index * height, n));
-        if (index + 1 < n) r.max.y = y + @divTrunc((index + 1) * height, n) - 1;
+        var index: usize = 0;
+        var weights: [16]i32 = undefined;
+        for (s.windows[0..s.len], 0..) |member, j| {
+            if (member == w) index = j;
+            weights[j] = member.weight;
+        }
+        r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, 2 * v.top));
+        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, 2 * v.top) - 1;
         return r;
     }
     fn area(v: *View, i: usize, band: Band, w: *Window) draw.Rectangle {
@@ -818,7 +845,9 @@ const View = struct {
                 if (other.column > v.selected or (other.column == v.selected and v.selected > 0)) other.column -= 1;
             }
             std.mem.copyForwards(u32, v.columns[v.selected .. v.ncol - 1], v.columns[v.selected + 1 .. v.ncol]);
+            std.mem.copyForwards(i32, v.widths[v.selected .. v.ncol - 1], v.widths[v.selected + 1 .. v.ncol]);
             v.ncol -= 1;
+            v.widths[v.ncol] = 1000;
             v.selected = @min(v.selected, v.ncol - 1);
             v.focus = v.columns[v.selected];
         }
@@ -1108,13 +1137,42 @@ const View = struct {
             }
         }
     }
+    fn dragTag(v: *View, m: XWindow.Mouse) void {
+        const drag = v.drag orelse return;
+        const released = m.buttons & 1 == 0;
+        if (released) v.drag = null;
+        const w = v.host.get(drag.id) orelse return;
+        const i = @min(w.column, v.visible() - 1);
+        if (drag.band == .column) {
+            if (i == 0) return;
+            const start = v.pane(i - 1).min.x;
+            const end = v.pane(i).max.x + @as(i32, @intFromBool(i + 1 < v.visible()));
+            adjust(&v.widths[i - 1], &v.widths[i], end - start, m.x - start - drag.offset, 160);
+            return;
+        }
+        const destination = v.columnAt(v.hitColumn(m.x));
+        if (destination != w.column) {
+            if (released) {
+                w.column = destination;
+                w.weight = 1000;
+                v.activate(w.id);
+            }
+            return;
+        }
+        const s = v.stack(i);
+        if (s.len == 0 or s.active == 0 or s.windows[s.active] != w) return;
+        const above = s.windows[s.active - 1];
+        const start = v.slot(i, above).min.y;
+        const end = v.slot(i, w).max.y + @as(i32, @intFromBool(s.active + 1 < s.len));
+        adjust(&above.weight, &w.weight, end - start, m.y - start - drag.offset, 2 * v.top);
+    }
     fn mouse(v: *View, m: XWindow.Mouse) !void {
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
         if (pressed != 0) v.prompt = .none;
         if (m.buttons & 1 == 0) v.anchor = null;
-        const x: usize = @intCast(@max(0, m.x));
-        const i = @min(v.visible() - 1, x * v.visible() / @as(usize, @intCast(@max(1, v.target.r.max.x))));
+        if (v.drag != null) return v.dragTag(m);
+        const i = v.hitColumn(m.x);
         if (pressed != 0 and m.y >= v.top) {
             if (v.paneWindow(i, m.y)) |pane_window| v.activate(pane_window.id) else {
                 v.selected = v.columnAt(i);
@@ -1125,8 +1183,11 @@ const View = struct {
         const w = try v.current();
         const text = w.body.items;
         if (m.y < v.slot(i, w).min.y + v.top and v.anchor == null) {
-            if (pressed & 2 != 0 or (pressed & 1 != 0 and m.primary == 2)) {
-                const band: Band = if (m.y < v.top) .row else if (m.y < 2 * v.top) .column else .file;
+            const band: Band = if (m.y < v.top) .row else if (m.y < 2 * v.top) .column else .file;
+            const rect = v.area(i, band, w);
+            if (band != .row and pressed & 1 != 0 and m.x < rect.min.x + 12) {
+                v.drag = .{ .band = band, .id = w.id, .offset = if (band == .column) m.x - rect.min.x else m.y - rect.min.y };
+            } else if (pressed & 2 != 0 or (pressed & 1 != 0 and m.primary == 2)) {
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
             }
             return;
@@ -1481,4 +1542,38 @@ test "Stacked Acme file panes keep focus and selection through resizing and dele
     try t.expectEqual(second, v.stack(0).windows[0]);
     v.cycle();
     try t.expectEqual(first, v.stack(0).windows[0]);
+}
+
+test "Acme tag drags resize neighboring panes and move a file across columns" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    _ = try v.newWindow();
+    try v.split();
+    const upper = try v.current();
+    const lower = try v.newWindow();
+    try v.key('b');
+    try v.mouse(.{ .buttons = 1, .x = 405, .y = v.top + 4, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 525, .y = v.top + 4, .time = 2 });
+    try v.mouse(.{ .buttons = 0, .x = 525, .y = v.top + 4, .time = 3 });
+    try t.expectEqual(520, v.pane(1).min.x);
+    const y = v.slot(1, lower).min.y + 4;
+    try v.mouse(.{ .buttons = 1, .x = 525, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 0, .x = 525, .y = y - 80, .time = 5 });
+    const changed = v.slot(1, lower).min.y;
+    try t.expect(@abs(changed - (y - 84)) <= 1);
+    try t.expectEqual(v.slot(1, upper).max.y + 1, changed);
+    try v.mouse(.{ .buttons = 1, .x = 525, .y = changed + 4, .time = 6 });
+    try v.mouse(.{ .buttons = 0, .x = 100, .y = 250, .time = 7 });
+    try t.expectEqual(0, lower.column);
+    try t.expectEqual(2, v.stack(0).len);
+    try t.expectEqual(1, v.stack(1).len);
+    try v.key('c');
+    try t.expectEqualStrings("bc", lower.body.items);
+    try v.paint();
 }

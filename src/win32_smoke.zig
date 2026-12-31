@@ -136,6 +136,16 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 790, 315) == 0 and GetPixel(dc, 790, 316) == 0xffffea and GetPixel(dc, 390, 316) == 0xeaffff) break;
     } else return error.AcmeMissingFileTag;
+    // Move the right column's square 120 pixels across the client.
+    try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 405) != 0);
+    try t.expect(PostMessageW(h, 0x200, 1, (21 << 16) | 525) != 0);
+    try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 525) != 0);
+    for (0..100) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 519, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
+    } else return error.AcmeDividerDidNotMove;
     try t.expect(SetWindowPos(h, null, 0, 0, 580, 400, 6) != 0);
     // Allow late namespace errors to surface before closing.
     try t.expectEqual(258, WaitForSingleObject(editor.id.?, 500));
