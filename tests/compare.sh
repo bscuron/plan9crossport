@@ -35,6 +35,20 @@ for cmd in cat wc md5sum sha1sum; do
     compare "$cmd"
     compare "$cmd" "$tmp/input" src/main.zig
 done
+for cmd in sum freq; do
+    compare "$cmd"
+    compare "$cmd" "$tmp/input" src/main.zig
+done
+compare sum -r src/main.zig
+compare sum -r5 src/main.zig
+compare freq -r
+compare freq -xc "$tmp/input"
+compare tee -iu "$tmp/created"
+cmp "$tmp/input" "$tmp/created"
+"$nine" tee -a "$tmp/created" < "$tmp/input" > "$tmp/got"
+cat "$tmp/input" "$tmp/input" > "$tmp/ref"
+cmp "$tmp/ref" "$tmp/created"
+rm "$tmp/created"
 compare wc -lwrbc
 compare wc -rb "$tmp/input" src/main.zig
 compare sleep 0

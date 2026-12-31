@@ -1,0 +1,228 @@
+const std = @import("std");
+const Io = std.Io;
+const utf = @import("utf.zig");
+const Command = @import("command.zig").Command;
+const Args = []const [:0]const u8;
+
+const Mode = enum { crc, research, system_v };
+const Options = struct {
+    mode: Mode = .crc,
+    decimal: bool = false,
+    hex: bool = false,
+    octal: bool = false,
+    char: bool = false,
+    runes: bool = false,
+    append: bool = false,
+    ignore: bool = false,
+};
+
+pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var opts: Options = .{};
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        for (arg[1..]) |c| switch (cmd) {
+            .sum => switch (c) {
+                'r' => opts.mode = .research,
+                '5' => opts.mode = .system_v,
+                else => {
+                    std.debug.print("Usage: sum [-r5] [files]\n", .{});
+                    return 1;
+                },
+            },
+            .freq => switch (c) {
+                'd' => opts.decimal = true,
+                'x' => opts.hex = true,
+                'o' => opts.octal = true,
+                'c' => opts.char = true,
+                'r' => opts.runes = true,
+                else => {
+                    std.debug.print("freq: unknown option {c}\n", .{c});
+                    return 1;
+                },
+            },
+            .tee => switch (c) {
+                'i' => opts.ignore = true,
+                'a' => opts.append = true,
+                'u' => {},
+                else => {
+                    std.debug.print("usage: tee [-ai] [file ...]\n", .{});
+                    return 1;
+                },
+            },
+            else => unreachable,
+        };
+    }
+    if (cmd == .tee) return tee(io, alloc, opts, args, out);
+    if (!opts.decimal and !opts.hex and !opts.octal and !opts.char) {
+        opts.decimal = true;
+        opts.hex = true;
+        opts.octal = true;
+        opts.char = true;
+    }
+    const counts = try alloc.alloc(u64, if (cmd == .sum) 0 else if (opts.runes) utf.max + 1 else 256);
+    defer alloc.free(counts);
+    var status: u8 = 0;
+    for (0..@max(1, args.len)) |idx| {
+        const name = if (args.len == 0) null else args[idx];
+        const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
+            if (cmd == .sum) {
+                std.debug.print("sum: {s}: {s}\n", .{ n, @errorName(err) });
+                status = 1;
+            } else std.debug.print("cannot open {s}\n", .{n});
+            continue;
+        } else Io.File.stdin();
+        defer if (name != null) file.close(io);
+        var buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(io, &buf);
+        if (cmd == .sum) {
+            var sum: Sum = .{};
+            while (true) {
+                const n = file.readStreaming(io, &.{&buf}) catch |err| {
+                    if (err == error.EndOfStream) {
+                        try sum.report(opts.mode, out);
+                        if (name) |n| try out.print(" {s}", .{n});
+                        try out.writeByte('\n');
+                    } else {
+                        std.debug.print("sum: {s}: read error: {s}\n", .{ name orelse "<stdin>", @errorName(err) });
+                        status = 1;
+                    }
+                    break;
+                };
+                sum.update(opts.mode, buf[0..n]);
+            }
+        } else {
+            @memset(counts, 0);
+            count(&reader.interface, opts.runes, counts) catch {
+                std.debug.print("freq: read error on {s}\n", .{name orelse "-"});
+            };
+            try frequencies(opts, counts, out);
+            try out.flush();
+        }
+    }
+    return status;
+}
+
+const Crc = std.hash.crc.Generic(u32, .{
+    .polynomial = 0x04c11db7,
+    .initial = 0,
+    .reflect_input = true,
+    .reflect_output = true,
+    .xor_output = 0,
+});
+
+const Sum = struct {
+    len: u64 = 0,
+    crc: Crc = .init(),
+    rotated: u16 = 0,
+    total: u32 = 0,
+
+    fn update(self: *Sum, mode: Mode, data: []const u8) void {
+        self.len += data.len;
+        switch (mode) {
+            .crc => self.crc.update(data),
+            .research => for (data) |b| {
+                self.rotated = std.math.rotr(u16, self.rotated, 1) +% b;
+            },
+            .system_v => for (data) |b| {
+                self.total +%= b;
+            },
+        }
+    }
+
+    fn report(self: Sum, mode: Mode, out: *Io.Writer) !void {
+        switch (mode) {
+            .crc => {
+                // Plan 9 feeds four masked length bytes back through the CRC.
+                var trailer: [4]u8 = undefined;
+                std.mem.writeInt(u32, &trailer, @as(u32, @truncate(self.len)) ^ 0xcc55cc55, .big);
+                var crc = self.crc;
+                crc.update(&trailer);
+                try out.print("{x:0>8} {d:>6}", .{ crc.final(), self.len });
+            },
+            .research => try out.print("{d:0>5}{d:>6}", .{ self.rotated, (self.len + 1023) / 1024 }),
+            .system_v => try out.print("{d:0>5}{d:>6}", .{ (self.total +% (self.total >> 16)) & 0xffff, (self.len + 511) / 512 }),
+        }
+    }
+};
+
+fn count(reader: *Io.Reader, runes: bool, counts: []u64) !void {
+    if (runes) {
+        while (try utf.read(reader)) |r| counts[r.value] += 1;
+    } else {
+        while (true) {
+            const b = reader.takeByte() catch |err| if (err == error.EndOfStream) return else return err;
+            counts[b] += 1;
+        }
+    }
+}
+
+fn frequencies(opts: Options, counts: []const u64, out: *Io.Writer) !void {
+    for (counts, 0..) |n, i| {
+        if (n == 0) continue;
+        if (opts.decimal) try out.print("{d:>3} ", .{i});
+        if (opts.octal) try out.print("{o:0>3} ", .{i});
+        if (opts.hex) try out.print("{x:0>2} ", .{i});
+        if (opts.char) {
+            try utf.write(out, if (i <= 0x20 or (i >= 0x7f and i < 0xa0)) '-' else @intCast(i));
+            try out.writeByte(' ');
+        }
+        try out.print("{d:>8}\n", .{n});
+    }
+}
+
+extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const anyopaque, add: i32) callconv(.winapi) i32;
+
+fn ignoreInterrupt() void {
+    if (@import("builtin").os.tag == .windows) {
+        _ = SetConsoleCtrlHandler(null, 1);
+    } else if (std.posix.Sigaction != void) {
+        std.posix.sigaction(.INT, &.{
+            .handler = .{ .handler = @ptrFromInt(1) },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        }, null);
+    }
+}
+
+fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args, out: *Io.Writer) !u8 {
+    if (opts.ignore) ignoreInterrupt();
+    const files = try alloc.alloc(Io.File, args.len);
+    defer alloc.free(files);
+    var used: usize = 0;
+    defer for (files[0..used]) |file| file.close(io);
+    for (args) |path| {
+        const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = !opts.append }) catch |err| {
+            std.debug.print("tee: cannot open {s}: {s}\n", .{ path, @errorName(err) });
+            continue;
+        };
+        if (opts.append) {
+            var writer = file.writerStreaming(io, &.{});
+            writer.seekTo(file.length(io) catch 0) catch {};
+        }
+        files[used] = file;
+        used += 1;
+    }
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch break;
+        for (files[0..used]) |file| file.writeStreamingAll(io, buf[0..n]) catch {};
+        try out.writeAll(buf[0..n]);
+        try out.flush();
+    }
+    return 0;
+}
+
+test "sum modes preserve state across reads" {
+    for ([_]Mode{ .crc, .research, .system_v }, [_][]const u8{ "05c435fb      3", "16556     1", "00294     1" }) |mode, expected| {
+        var sum: Sum = .{};
+        sum.update(mode, "a");
+        sum.update(mode, "bc");
+        var buf: [32]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try sum.report(mode, &out);
+        try std.testing.expectEqualStrings(expected, out.buffered());
+    }
+}
