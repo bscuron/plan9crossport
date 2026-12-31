@@ -92,3 +92,128 @@ test "machine aliases are anchored before dictionary lookup" {
     try std.testing.expectEqualStrings("other", try translate(arena.allocator(), "other.example", data));
     try std.testing.expectEqualStrings("test.example.com", try translate(arena.allocator(), "test.example.com", data));
 }
+
+const Raster = @import("raster.zig").Raster;
+const Message = @import("mailbox.zig").Message;
+
+fn bitmap(a: Alloc, bytes: Str) !mem.Image {
+    if (!std.mem.startsWith(u8, bytes, "0x")) {
+        var r = Io.Reader.fixed(bytes);
+        var im = try mem.readmemimage(a, &r);
+        if (draw.Dx(im.r) != 48 or draw.Dy(im.r) != 48) {
+            im.deinit();
+            return error.BadFace;
+        }
+        return im;
+    }
+    var im = try mem.Image.init(a, draw.Rect(0, 0, 48, 48), if (bytes.len > 10 and bytes[10] == ',') draw.GREY2 else draw.GREY1);
+    errdefer im.deinit();
+    var words = std.mem.tokenizeAny(u8, bytes, " ,\r\t\n");
+    var i: usize = 0;
+    while (words.next()) |token| {
+        if (!std.mem.startsWith(u8, token, "0x") or token.len % 2 != 0) return error.BadFace;
+        var j: usize = 2;
+        while (j < token.len) : (j += 2) {
+            if (i >= im.data.len) return error.BadFace;
+            im.data[i] = ~try std.fmt.parseInt(u8, token[j .. j + 2], 16);
+            i += 1;
+        }
+    }
+    if (i != im.data.len) return error.BadFace;
+    return im;
+}
+fn label(r: *Raster, x: i32, y: i32, s: Str) !void {
+    var buf: [8]u8 = undefined;
+    var n: usize = 0;
+    var rest = s;
+    while (n < buf.len) : (n += 1) {
+        const rune = @import("utf.zig").decode(rest) orelse break;
+        buf[n] = if (rune.value < 128) @intCast(rune.value) else '?';
+        rest = rest[rune.width..];
+    }
+    var px = x + 24 - @as(i32, @intCast(n)) * 3;
+    for (buf[0..n]) |c| {
+        try r.glyph(&.{c}, "R", 11, px * 10, y * 10);
+        px += 6;
+    }
+}
+fn address(m: *const Message) Str {
+    const from = m.field("from");
+    if (std.mem.cutScalar(u8, from, '<')) |v| return std.mem.sliceTo(v[1], '>');
+    if (from.len != 0) return std.mem.sliceTo(from, ' ');
+    if (m.unixheader.len > 5) return std.mem.sliceTo(m.unixheader[5..], ' ');
+    return "unknown";
+}
+fn paint(db: Database, r: *Raster, m: *const Message, x: i32, y: i32) !void {
+    const addr = address(m);
+    const pair = std.mem.cutScalar(u8, addr, '@') orelse .{ addr, db.default_domain };
+    const image = if (try db.find(pair[1], pair[0])) |path| blk: {
+        if (Io.Dir.cwd().readFileAlloc(db.io, path, db.a, .unlimited)) |data| break :blk try bitmap(db.a, data) else |_| {}
+        break :blk null;
+    } else null;
+    const icon = image orelse try bitmap(db.a, @embedFile("face/48x48x2/u/unknown.1"));
+    for (0..48) |j| for (0..48) |i| {
+        const offset = draw.Pt(@intCast(i), @intCast(j));
+        const color = icon.rgba(draw.addpt(icon.r.min, offset));
+        r.image.put(draw.addpt(draw.Pt(x, y), offset), mem.encode(draw.GREY8, color));
+    };
+    try label(r, x, y + 60, pair[0]);
+    var time: Str = "";
+    var tokens = std.mem.tokenizeAny(u8, if (m.field("date").len > 0) m.field("date") else m.unixheader, " \t\n");
+    while (tokens.next()) |tok| if (tok.len >= 5 and tok[2] == ':') {
+        time = tok[0..5];
+        break;
+    };
+    try label(r, x, y + 74, if (time.len > 0) time else pair[1]);
+}
+pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: Args, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const db = try Database.init(io, a, env);
+    var width: i32 = 540;
+    var height: i32 = 168;
+    var boxes: std.ArrayList(Str) = .empty;
+    var history = false;
+    var initload = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "-i")) initload = true else if (eq(arg, "-h")) history = true else if (eq(arg, "-m") or eq(arg, "-W")) {
+            i += 1;
+            if (i == args.len) return error.Usage;
+            if (eq(arg, "-m")) try boxes.append(a, args[i]) else {
+                const dims = std.mem.cutScalar(u8, args[i], 'x') orelse return error.Usage;
+                width = try std.fmt.parseInt(i32, dims[0], 10);
+                height = try std.fmt.parseInt(i32, dims[1], 10);
+            }
+        } else return error.Usage;
+    }
+    if (width < 54 or height < 84 or width > 8192 or height > 8192) return error.InvalidSize;
+    var screen = try Raster.init(a, width, height, 72);
+    defer screen.deinit();
+    if (boxes.items.len == 0 and initload) try boxes.append(a, "mbox");
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var index: i32 = 0;
+    const cols = @divTrunc(width, 54);
+    for (boxes.items) |path| {
+        const msgs = if (eq(path, "mbox")) try @import("nedmail.zig").remote(io, a, env, user, "mail") else try @import("mailbox.zig").mbox(a, try @import("mail.zig").load(io, a, env, path));
+        var n = msgs.len;
+        while (n > 0 and index < cols * @divTrunc(height, 84)) {
+            n -= 1;
+            const m = &msgs[n];
+            if (!history and (try seen.getOrPut(a, address(m))).found_existing) continue;
+            try paint(db, &screen, m, 3 + 54 * @mod(index, cols), 3 + 84 * @divTrunc(index, cols));
+            index += 1;
+        }
+    }
+    try mem.writememimage(screen.image, out);
+    return 0;
+}
+test "decode the pinned two-bit unknown face as a grayscale mask" {
+    var im = try bitmap(std.testing.allocator, @embedFile("face/48x48x2/u/unknown.1"));
+    defer im.deinit();
+    try std.testing.expectEqual(2, im.depth);
+    try std.testing.expectEqual(3, im.pixel(draw.ZP));
+    try std.testing.expect(std.mem.min(u8, im.data) < 255);
+}

@@ -164,7 +164,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, line limits, some error cases and interactive shell behavior differ) |
 | `src/cmd/eqn` | 26 | Partial (inline and display expressions, fractions, scripts, radicals. Matrices, accents, limits, sizing and device tuning pending) |
-| `src/cmd/faces` | 7 | Partial (dblook lookup. Rendering and live UI pending) |
+| `src/cmd/faces` | 7 | Partial (dblook, 48-pixel face loading and offscreen contact sheets. Interactive UI, history and plumb events pending) |
 | `src/cmd/factor.c` | 1 | Pending |
 | `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/file.c` | 1 | Partial (host device types and rare headers need further checks) |

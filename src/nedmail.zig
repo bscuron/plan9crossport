@@ -12,7 +12,7 @@ const eq = struct {
         return std.mem.eql(u8, x, y);
     }
 }.same;
-fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Message {
+pub fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Message {
     const path = try std.fmt.allocPrintSentinel(a, "{s}/mbox", .{service}, 0);
     var listing = Io.Writer.Allocating.init(a);
     const status = try @import("client.zig").run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "ls", "--", path }, &listing.writer);

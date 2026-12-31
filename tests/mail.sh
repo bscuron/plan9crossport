@@ -114,3 +114,6 @@ cmp "$tmp/expected" "$tmp/good"
     test "$("$nine" dblook alice server.mail.example)" = "$HOME/lib/face/48x48x8/a/alice.8"
     test "$("$nine" dblook bob mail.example)" = "$HOME/lib/face/48x48x2/u/fallback.1"
 )
+"$nine" faces -i -m "$tmp/mbox" -W 108x84 >"$tmp/faces"
+"$nine" topng "$tmp/faces" >"$tmp/faces.png"
+test -s "$tmp/faces.png"

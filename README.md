@@ -91,6 +91,7 @@ are separate processes and require an installation of their own.
 | `upas/addhash [-o file] profile scale ...` | Merge weighted Upas profiles and expire stale tokens. |
 | `upas/bayes [-Dk] [-m limit] profiles ... ~ messages ...` | Rank message hashes against mail profiles and report significant keywords. |
 | `dblook name domain` | Resolve face dictionaries and domain aliases in user and distribution face directories. |
+| `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. Interactive windows are pending. |
 | `auxpm [-mpercent] [files ...]` | Single-column troff page composition with margins, spacing and page titles. |
 | `troff2png [troff options] [files ...]` | Render a cropped manuscript page with embedded Times bitmap fonts at 144 dpi. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |

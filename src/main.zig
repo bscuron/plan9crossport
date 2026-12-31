@@ -230,6 +230,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .addhash => return @import("bayes.zig").addhash(io, alloc, args, out),
         .bayes => return @import("bayes.zig").bayes(io, alloc, args, out),
         .dblook => return @import("faces.zig").dblook(io, alloc, env, args, out),
+        .faces => return @import("faces.zig").run(io, alloc, env, user, args, out),
         .auxpm => return @import("auxpm.zig").run(io, alloc, args, out),
         .troff2png => return @import("troff2png.zig").run(io, alloc, env, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
