@@ -356,16 +356,17 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Each tag and body retains its own cursor or selection. Edit the path
   directly in the file tag. Acme updates the commands before the vertical
   bar as the file changes. Keep custom commands after the bar.
-  File tags and customized row and column tags wrap as you type or resize a column.
+  File tags wrap. Row and column tags scroll horizontally.
+  Typing follows the pointer. Use `acme -b` for click-to-focus.
   Drag to select text, then type to replace it or middle-click a selected
   command. In a file tag or body, drag with the middle button to select
   a command in red. Release to use it or press the right button while
-  dragging to cancel. To pass a body selection as an argument, hold
+  dragging to cancel. To pass a body or tag selection as an argument, hold
   the middle button on the command, click the left button and release
   both. The selection may come from another file. A local
   middle-button release can run a command immediately, so check the
   selected text first. Replayed 9P events cannot launch external commands.
-  Press Enter or Escape while editing the tag to return to the body.
+  Tab and Enter insert a tab and a line break in the tag.
   The blue square marks a modified file. Acme adds `Undo`, `Redo` and
   `Put` to the tag when available. A discard warning appears in `+Errors`.
   Repeat the command to discard the edits, or use `Put` to save first.
@@ -376,7 +377,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   right-click also accept sam addresses such as `file.zig:42` or
   `file.zig:#5,#8`. Select and middle-click `New one two` to open both
   names relative to the source file’s directory. Use `Put` to create
-  missing files on disk.
+  missing files on disk. If the file has changed on disk, review the
+  warning in `+Errors` before repeating Put. Reading a file removes NUL
+  bytes and replaces invalid UTF-8. Put writes the converted text.
 - **Text.** Double-click a word, a line boundary or inside paired brackets
   to select text. Right-click a word to look it up or drag with the right
   button to look up a phrase highlighted in green. Hold Shift to search
@@ -384,7 +387,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   again without moving the mouse. Click another button during the drag
   to cancel the lookup.
   Hold the left button and click the middle or right button to cut or
-  paste. Ctrl-A and Ctrl-E go to the beginning and end of the line.
+  paste. While holding the left button in the body, repeating the same
+  chord has no effect. Switching from cut to paste or back undoes the
+  preceding chord. Ctrl-A and Ctrl-E go to the beginning and end of the line.
   Ctrl-W erases a word and Ctrl-U erases to the start of the line.
   Ctrl-F or Insert completes a path. Up and Down scroll a third of a page.
   Ctrl-B/C/X/V select all, copy, cut and paste. Ctrl-Z/Y undo and redo.

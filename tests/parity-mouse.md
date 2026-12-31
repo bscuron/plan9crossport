@@ -1,0 +1,31 @@
+# Acme mouse comparisons
+
+The reference was the local plan9port at `5eb5c9fa`. Each XTest run used a
+private Xvfb display, home, namespace and temporary files. Use
+`python3 tests/acme-mouse.py zig-out` for the port, or pass
+`zig-out/windows --wine` for the Windows build. The script records frames
+during the gesture and checks the effects after release.
+
+* MOUSE-01 and MOUSE-02. Open a file ending in `word def`, select `wor`
+  with button 1 held, tap 2 twice and 3 once, then release 1. Compare
+  body, tag and rdsel over 9P. The reference retained the original body,
+  offered Redo and selected `wor`. The old port left the file dirty.
+  Holding button 1 at the start and tapping 3 twice inserted one copy in
+  the reference and two in the old port. Cutting the first three characters
+  of the file tag with 1-2 also worked only in the reference. The port now
+  matches these three probes.
+* MOUSE-06 and CMD-38. With an event reader open, click inside `word`
+  at rune 17, hold 2 on Undo and tap 1. The reference sent `word`
+  and a location ending in `:#16,#20`. The old port sent an empty
+  argument and `:#17`. A selection in the file tag supplied the selected
+  text and an empty location in the reference. Both cases now produce
+  the corresponding argument and location records. File name resolution
+  for compound paths remains to be checked.
+* MOUSE-07, MOUSE-10 and MOUSE-26. The desktop script sweeps an rc
+  command and checks that the redirected file appears only after release.
+  It also exercises Newcol, checks the divider while dragging and after
+  release, and deletes the selected column. The scrollbar checks cover
+  held buttons 1 and 3 and absolute dragging with button 2. Repeating a
+  button 3 lookup tests pointer placement and wraparound.
+
+The X11 and Wine checks do not establish native macOS touchpad behavior.

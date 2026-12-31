@@ -62,13 +62,15 @@ for client in "$PLAN9/bin/9p" "$bin/9p"; do
     if "$client" read acme/index | grep -q '/work '; then exit 1; fi
 done
 
-# Console and per-window diagnostics share +Errors and leave the file intact.
+# Console warnings use +Errors. Window diagnostics use the file directory.
 printf 'label' | "$bin/9p" write acme/label
 test -z "$("$bin/9p" read acme/label)"
-printf 'first ' | "$PLAN9/bin/9p" write acme/cons
+printf 'first' | "$PLAN9/bin/9p" write acme/cons
 printf 'second' | "$bin/9p" write acme/1/errors
 errors=$("$bin/9p" read acme/index | awk '$6 == "+Errors" {print $1}')
-test "$("$bin/9p" read acme/"$errors"/body)" = 'first second'
+window_errors=$("$bin/9p" read acme/index | awk -v name="$NAMESPACE/+Errors" '$6 == name {print $1}')
+test "$("$bin/9p" read acme/"$errors"/body)" = 'first'
+test "$("$bin/9p" read acme/"$window_errors"/body)" = 'second'
 
 # Only the private namespace's scratch files are saved.
 printf put | "$bin/9p" write acme/1/ctl
