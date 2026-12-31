@@ -102,7 +102,26 @@ fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
     errdefer a.free(path);
     if (@import("builtin").os.tag == .openbsd and path.len >= 104) return error.NameTooLong;
     const address = try Io.net.UnixAddress.init(path);
-    var listener = try address.listen(io, .{});
+    var listener = address.listen(io, .{}) catch |err| retry: {
+        if (err != error.AddressInUse) return err;
+        // Match lib9/announce.c for stale Unix sockets. Never follow a
+        // symlink, replace a regular file or assume a busy listener is dead.
+        const cwd = Io.Dir.cwd();
+        const before = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return err;
+        if (before.kind != .unix_domain_socket) return err;
+        if (address.connect(io)) |stream| {
+            stream.close(io);
+            return err;
+        } else |why| switch (why) {
+            error.ConnectionRefused => {},
+            error.Canceled => return error.Canceled,
+            else => return err,
+        }
+        const now = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return err;
+        if (now.kind != .unix_domain_socket or now.inode != before.inode) return err;
+        try cwd.deleteFile(io, path);
+        break :retry try address.listen(io, .{});
+    };
     errdefer listener.deinit(io);
     const stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     return .{ .listener = listener, .path = path, .allocator = a, .inode = stat.inode };
@@ -165,4 +184,22 @@ test "TCP listeners accept an explicit loopback address" {
     defer l.deinit(t.io);
     try t.expect(l.tcp.socket.address.getPort() != 0);
     try t.expectError(error.BadAddress, Listener.init(t.io, t.allocator, "tcp!localhost"));
+}
+
+test "repost a refused Unix socket without replacing other files" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "acme" });
+    defer t.allocator.free(path);
+    const address = try Io.net.UnixAddress.init(path);
+    var old = try address.listen(t.io, .{});
+    old.deinit(t.io);
+    var current = try listenPath(t.io, t.allocator, path);
+    current.deinit(t.io);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "acme", .data = "keep" });
+    try t.expectError(error.AddressInUse, listenPath(t.io, t.allocator, path));
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("keep", try tmp.dir.readFile(t.io, "acme", &buf));
 }

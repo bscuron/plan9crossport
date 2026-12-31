@@ -33,3 +33,9 @@ and stored a literal backspace.
 For FS-21, set nomark, insert D at rune six through data, close data,
 append zzz through body, then middle-click Undo. The reference removes
 only zzz. The old port also removed D. Closing data now ends the group.
+
+FS-28. Bind a Unix socket at the temporary namespace's acme path and
+close the socket before starting Acme. The reference started normally.
+The old port exited with AddressInUse. The listener now retries only
+after a refused connection and a second check of the socket inode and
+file type. The service tests cover live listeners and ordinary files.
