@@ -1,0 +1,86 @@
+#!/bin/sh
+# Exercise a private X server. No physical display or user input is needed.
+set -eu
+tmp=$(mktemp -d)
+server=
+trap 'if test -n "$server"; then kill "$server" 2>/dev/null || :; wait "$server" || :; fi; rm -f "$tmp/probe" "$tmp/probe.c" "$tmp/auth"; rmdir "$tmp"' EXIT
+export DISPLAY=:$((5000 + $$ % 3000)) XAUTHORITY="$tmp/auth"
+touch "$XAUTHORITY"
+xauth add "$DISPLAY" . "$(openssl rand -hex 16)"
+Xvfb "$DISPLAY" -screen 0 800x600x24 -nolisten tcp -auth "$XAUTHORITY" &
+server=$!
+cat >"$tmp/probe.c" <<'C'
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <string.h>
+#include <unistd.h>
+static void key(Display *d, Window w, KeySym sym) {
+    XEvent e = {0};
+    e.xkey.type = KeyPress;
+    e.xkey.window = w;
+    e.xkey.keycode = XKeysymToKeycode(d, sym);
+    XSendEvent(d,w,False,KeyPressMask,&e);
+}
+static void click(Display *d, Window w, int x, int y) {
+    XEvent e = {0};
+    e.xbutton.type = ButtonPress;
+    e.xbutton.window = w;
+    e.xbutton.button = 1;
+    e.xbutton.x = x;
+    e.xbutton.y = y;
+    XSendEvent(d,w,False,ButtonPressMask,&e);
+    e.xbutton.type = ButtonRelease;
+    XSendEvent(d,w,False,ButtonReleaseMask,&e);
+}
+int main(void){
+    Display *d=XOpenDisplay(0);
+    if(!d) return 1;
+    Window root=DefaultRootWindow(d), parent, *wins;
+    unsigned n;
+    for(int i=0;i<100;i++){
+        XQueryTree(d,root,&root,&parent,&wins,&n);
+        if(n){
+            Window w=wins[0];
+            char *s=0;
+            XFetchName(d,w,&s);
+            if(s && !strcmp(s,"paint")){
+                key(d,w,'f');
+                click(d,w,350,250);
+                key(d,w,'u');
+                click(d,w,75,510);
+                key(d,w,'0');
+                click(d,w,350,250);
+                key(d,w,'w');
+                key(d,w,0xff0d);
+                key(d,w,'q');
+                XSync(d,False);
+                return 0;
+            }
+            if(s) XFree(s);
+        }
+        if(wins) XFree(wins);
+        usleep(20000);
+    }
+    return 2;
+}
+C
+cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
+kill -0 "$server"
+PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
+import subprocess,sys,tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    path=tmp+'/canvas'
+    def pic(center):
+        data='P3\n3 1\n255\n255 255 255 '+center+' 255 255 255\n'
+        return subprocess.check_output([sys.argv[1],"ppm","-3"],input=data.encode())
+    with open(path,'wb') as f:
+        f.write(pic('255 255 255'))
+    p=subprocess.Popen([sys.argv[1],"paint",path])
+    try:
+        subprocess.run([sys.argv[2]],check=True,timeout=5)
+        assert p.wait(timeout=10)==0
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()
+    assert open(path,'rb').read()==pic('104 55 43')
+PY
