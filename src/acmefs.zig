@@ -111,6 +111,7 @@ const Window = struct {
     isdir: bool = false,
     column: usize = 0,
     weight: i32 = 1000,
+    zoom: enum { normal, tags, full } = .normal,
     dump_command: ?Str = null,
     dump_dir: ?Str = null,
     dump_id: ?usize = null,
@@ -1286,7 +1287,7 @@ const View = struct {
     // Remember the active file in each column, even when a resize hides it.
     columns: [8]u32 = @splat(0),
     widths: [8]i32 = @splat(1000),
-    drag: ?struct { band: Band, id: u32, offset: i32 } = null,
+    drag: ?struct { band: Band, id: u32, offset: i32, start: draw.Point, button: u32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
     warning: Str = "",
@@ -1331,6 +1332,9 @@ const View = struct {
         v.tagging = false;
         v.header = null;
         v.focus = id;
+        if (v.host.get(v.columns[v.selected])) |old| {
+            if (old != w and old.column == v.selected) old.zoom = .normal;
+        }
         v.columns[v.selected] = id;
         v.anchor = null;
     }
@@ -1480,6 +1484,13 @@ const View = struct {
     fn stack(v: *View, i: usize) Stack {
         var s = Stack{};
         const col = v.columnAt(i);
+        if (v.host.get(v.columns[col])) |active| {
+            if (active.column == col and active.zoom == .full) {
+                s.windows[0] = active;
+                s.len = 1;
+                return s;
+            }
+        }
         // Reserve room for at least one body line below every file tag.
         const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - 2 * v.top, 2 * v.top)))));
         for (v.host.order.items) |w| {
@@ -1505,6 +1516,12 @@ const View = struct {
         for (s.windows[0..s.len], 0..) |member, j| {
             if (member == w) index = j;
             weights[j] = member.weight;
+        }
+        if (s.len > 1 and s.windows[s.active].zoom == .tags) {
+            const spare = height - v.top * @as(i32, @intCast(s.len));
+            r.min.y = y + v.top * @as(i32, @intCast(index)) + if (index > s.active) spare else 0;
+            r.max.y = r.min.y + v.top + if (index == s.active) spare else 0;
+            return r;
         }
         r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, 2 * v.top));
         if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, 2 * v.top) - 1;
@@ -1921,7 +1938,7 @@ const View = struct {
         const s = v.stack(i);
         if (s.len == 0) return null;
         if (y >= 2 * v.top) for (s.windows[0..s.len]) |w| {
-            if (y <= v.slot(i, w).max.y) return w;
+            if (y < v.slot(i, w).max.y) return w;
         };
         return s.windows[s.active];
     }
@@ -1942,6 +1959,7 @@ const View = struct {
                 var r = v.slot(i, w);
                 const body = v.bodyArea(i, w);
                 w.frame_width = draw.Dx(body);
+                if (draw.Dy(body) == 0) continue;
                 r.min.y = body.min.y;
                 v.fill(r, 0xffffea);
                 var f = try v.bodyFrame(w, body);
@@ -2443,7 +2461,7 @@ const View = struct {
     }
     fn dragTag(v: *View, m: XWindow.Mouse) void {
         const drag = v.drag orelse return;
-        const released = m.buttons & 1 == 0;
+        const released = m.buttons & drag.button == 0;
         if (released) v.drag = null;
         const w = v.host.get(drag.id) orelse return;
         const i = @min(w.column, v.visible() - 1);
@@ -2454,6 +2472,31 @@ const View = struct {
             adjust(&v.widths[i - 1], &v.widths[i], end - start, m.x - start - drag.offset, 160);
             return;
         }
+        if (@abs(m.x - drag.start.x) < 5 and @abs(m.y - drag.start.y) < 5) {
+            if (!released or m.buttons != 0) return;
+            w.zoom = switch (drag.button) {
+                4 => .full,
+                2 => .tags,
+                else => .normal,
+            };
+            if (drag.button == 1) {
+                // Grow by half the current body, sharing the remaining space
+                // among the other windows in their existing proportions.
+                const members = v.stack(i);
+                var total: i64 = 0;
+                for (members.windows[0..members.len]) |member| total += member.weight;
+                const others = total - w.weight;
+                const extra = @min(@divTrunc(others, 2), @max(1, @divTrunc(w.weight, 2)));
+                for (members.windows[0..members.len]) |member| {
+                    if (member == w) continue;
+                    const transfer: i32 = @intCast(@divTrunc(extra * member.weight, others));
+                    member.weight -= transfer;
+                    w.weight += transfer;
+                }
+            }
+            return;
+        }
+        w.zoom = .normal;
         const destination = v.columnAt(v.hitColumn(m.x));
         if (destination != w.column) {
             if (released) {
@@ -2541,7 +2584,15 @@ const View = struct {
         if (pressed & ~@as(u32, 1) != 0) v.last_click = null;
         const i = v.hitColumn(m.x);
         if (pressed != 0 and m.y >= v.top) {
-            if (v.paneWindow(i, m.y)) |pane_window| v.activate(pane_window.id) else {
+            if (v.paneWindow(i, m.y)) |pane_window| {
+                // Selecting a collapsed window restores its previous height.
+                // Keep this click relative to the tag that was hit.
+                const old_top = v.slot(i, pane_window).min.y;
+                v.activate(pane_window.id);
+                if (m.y >= old_top and m.y < old_top + v.top) {
+                    m.y += v.slot(i, pane_window).min.y - old_top;
+                }
+            } else {
                 if (m.y < 2 * v.top and (pressed & 6 != 0 or m.x >= v.pane(i).min.x + gutter)) {
                     const owner = try v.current();
                     v.selected = v.columnAt(i);
@@ -2557,8 +2608,8 @@ const View = struct {
         if (m.y < v.slot(i, w).min.y + v.top and v.anchor == null) {
             const band: Band = if (m.y < v.top) .row else if (m.y < 2 * v.top) .column else .file;
             const rect = v.area(i, band, w);
-            if (band != .row and pressed & 1 != 0 and m.x < rect.min.x + 12) {
-                v.drag = .{ .band = band, .id = w.id, .offset = if (band == .column) m.x - rect.min.x else m.y - rect.min.y };
+            if ((band == .file and pressed & 7 != 0 or band == .column and pressed & 1 != 0) and m.x < rect.min.x + 12) {
+                v.drag = .{ .start = draw.Pt(event.x, event.y), .button = pressed & 7, .band = band, .id = w.id, .offset = if (band == .column) m.x - rect.min.x else m.y - rect.min.y };
             } else if (pressed & 7 != 0) {
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
             }
@@ -3853,4 +3904,38 @@ test "Acme New opens multiple names relative to the original file and waits for 
     try v.execute(fresh, "Put");
     var data: [32]u8 = undefined;
     try t.expectEqualStrings("second", try tmp.dir.readFile(t.io, "λ", &data));
+}
+
+test "Acme square clicks grow, pack to tags and fill one column" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const first = try v.newWindow();
+    const middle = try v.newWindow();
+    const last = try v.newWindow();
+    const height = draw.Dy(v.slot(0, middle));
+    for ([_]u32{ 1, 2, 4, 1 }, [_]*Window{ middle, middle, last, last }, 0..) |button, window, index| {
+        const y = v.slot(0, window).min.y + 4;
+        try v.mouse(.{ .buttons = button, .x = 4, .y = y, .time = 1 });
+        try v.mouse(.{ .buttons = 0, .x = 5, .y = y + 1, .time = 2 });
+        try v.paint();
+        try t.expectEqual(window.id, v.focus);
+        switch (index) {
+            0 => try t.expect(draw.Dy(v.slot(0, middle)) > height),
+            1 => {
+                try t.expectEqual(v.top, draw.Dy(v.slot(0, first)));
+                try t.expectEqual(v.top, draw.Dy(v.slot(0, last)));
+            },
+            2 => {
+                try t.expectEqual(1, v.stack(0).len);
+                try t.expectEqual(600 - 2 * v.top, draw.Dy(v.slot(0, last)));
+            },
+            else => try t.expectEqual(3, v.stack(0).len),
+        }
+    }
 }
