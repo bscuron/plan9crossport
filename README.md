@@ -287,7 +287,7 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
-| `fossil/fossil [-Di] [-c command] [-f image]` | Edit local Fossil images and serve trees over 9P |
+| `fossil/fossil [-Dit] [-c command] [-f image]` | Edit local Fossil images and serve trees over 9P |
 | `fossil/flchk [-fv] [-c cacheblocks] [-h host] image` | Check epochs, labels, references and directories, reporting unreachable blocks |
 | `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
 | `fossil/flfmt [-y] [-b blocksize] [-l label] [-h host] [-v score] image` | Format a pre-sized regular file as a new Fossil filesystem |
@@ -348,6 +348,13 @@ configuration sector in place without creating a backup.
 `fossil/flchk` runs read-only. Pass `-v` to print directory names and
 `-f` to skip fetching Venti blocks. The checker stops on invalid block
 links, and directory checks require accessible metadata.
+
+Run `9 fossil/fossil -t` for a console on standard input and output.
+Use `fsys main config image` then `open -V`, or supply startup commands
+with `-c`. The console supports `stat`, `df`, `epoch`, `sync`, `check`,
+`vac`, edits, snapshots and `close`. Use `help` to list commands and
+`exit` to quit. A console takes the image lock for each command. Run
+9P service sessions separately. Console arguments are split on whitespace.
 
 For offline edits, open a local image with `fsys main open -V` and use
 `create path uid gid perm`, `remove path ...` or
