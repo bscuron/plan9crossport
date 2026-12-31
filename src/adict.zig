@@ -51,12 +51,9 @@ const App = struct {
             const raw = event.original;
             if (raw.origin != 'M') continue;
             switch (raw.op) {
-                'x', 'X' => {
-                    var buf: [64]u8 = undefined;
-                    try events.write(try std.fmt.bufPrint(&buf, "M{c}{d} {d}\n", .{ raw.op, raw.q0, raw.q1 }));
-                },
+                'x', 'X' => try events.reply(&event),
                 'l', 'L' => {
-                    const target = event.expanded.text.bytes();
+                    const target = event.target().text.bytes();
                     if (target.len == 0 or std.mem.indexOfAny(u8, target, "\r\n") != null) continue;
                     if (book.len == 0) try app.spawn(target, "") else try app.spawn(book, target);
                 },

@@ -139,10 +139,7 @@ const App = struct {
                 break :blk event.original.op != 'L' and event.original.op != 'l';
             };
             if (!handled) {
-                var buf: [80]u8 = undefined;
-                var out = Io.Writer.fixed(&buf);
-                event.reply(&out) catch continue;
-                events.write(out.buffered()) catch break;
+                events.reply(&event) catch break;
             }
         }
     }
@@ -164,7 +161,7 @@ const App = struct {
     }
 
     fn handle(app: *App, a: Alloc, w: *acme.Window, name: *Str, event: acme.Event) !bool {
-        const text = event.expanded.text.bytes();
+        const text = event.target().text.bytes();
         switch (event.original.op) {
             'l', 'L' => try app.show(a, try Target.parse(a, name.*, text, null), false),
             'x', 'X' => {

@@ -63,8 +63,13 @@ pub const Event = struct {
         }
         return e;
     }
+    /// As in winreadevent, consume any expansion but only use it for
+    /// an empty selection. The command-line formatter shows both ranges.
+    pub fn target(e: *const Event) *const Record {
+        return if (e.original.q0 == e.original.q1) &e.expanded else &e.original;
+    }
     pub fn reply(e: *const Event, w: *Io.Writer) !void {
-        const b = if (e.original.q0 == e.original.q1) e.expanded else e.original;
+        const b = e.target();
         try w.print("{c}{c}{d} {d} \n", .{ b.origin, b.op, b.q0, b.q1 });
     }
     pub fn print(e: *const Event, w: *Io.Writer) !void {
@@ -259,6 +264,12 @@ pub const Events = struct {
             ev.offset += part.len;
         }
     }
+    pub fn reply(ev: *Events, event: *const Event) !void {
+        var buf: [64]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try event.reply(&out);
+        try ev.write(out.buffered());
+    }
     pub fn write(ev: *Events, bytes: Str) !void {
         const c = &ev.window.session.client;
         c.fid = 4;
@@ -296,4 +307,17 @@ test "libacme reassembles split event headers, 256-rune expansions and chorded a
     try std.testing.expectError(error.Number, ev.pop());
     var cli = Io.Reader.fixed(input);
     try std.testing.expectError(error.TooLong, Event.readLimit(&cli, 255));
+}
+
+test "explicit Acme selections take precedence over expansions and leave the next event intact" {
+    var input = Io.Reader.fixed("ML2 3 2 1 λ\nML0 3 0 3 xyλ\nML1 1 2 0 \nML0 3 0 3 xyλ\n");
+    const selected = (try Event.read(&input)).?;
+    const clicked = (try Event.read(&input)).?;
+    try std.testing.expectEqualStrings("λ", selected.target().text.bytes());
+    try std.testing.expectEqualStrings("xyλ", clicked.target().text.bytes());
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try selected.reply(&out);
+    try clicked.reply(&out);
+    try std.testing.expectEqualStrings("ML2 3 \nML0 3 \n", out.buffered());
 }

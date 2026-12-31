@@ -64,12 +64,9 @@ fn input(events: *acme.Events, session: *pty.Session, a: Alloc, debug: bool) any
         switch (e.op) {
             'I', 'D' => try in.edit(event, session),
             'x', 'X', 'L', 'l', 'R', 'r' => {
-                const command = if (e.q0 == e.q1) event.expanded.text.bytes() else e.text.bytes();
+                const command = event.target().text.bytes();
                 if (e.flag & 1 != 0 or (e.op != 'x' and e.op != 'X')) {
-                    var buf: [128]u8 = undefined;
-                    var out = Io.Writer.fixed(&buf);
-                    try event.reply(&out);
-                    try events.write(out.buffered());
+                    try events.reply(&event);
                     continue;
                 }
                 if (command.len == 0) continue;
