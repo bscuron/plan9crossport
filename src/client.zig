@@ -228,7 +228,7 @@ fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, ou
     }
     _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
 }
-pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?Str, argv: Args, out: *Io.Writer) !u8 {
     var opts = Options{ .operation = .ls, .address = "" };
     var args = argv;
     while (args.len > 0 and std.mem.startsWith(u8, args[0], "-")) {
@@ -270,7 +270,7 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, argv: Args,
         var options = opts;
         var remote: Str = path;
         if (opts.address.len == 0) {
-            const ns = namespace orelse return error.NamespaceNotSet;
+            const ns = try @import("namespace.zig").getns(io, arena.allocator(), user, namespace, display);
             const parts = std.mem.cutScalar(u8, path, '/') orelse .{ path, "" };
             const endpoint = try std.fs.path.join(arena.allocator(), &.{ ns, parts[0] });
             options.address = try std.fmt.allocPrint(arena.allocator(), "unix!{s}", .{endpoint});

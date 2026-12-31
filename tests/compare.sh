@@ -64,6 +64,12 @@ compare rc -c 'shift; echo $*' a b c
     printf "xx\bZ\n" > "$tmp/lines"
     compare nobs "$tmp/lines"
 )
+(
+    export NAMESPACE="$tmp/directory"
+    compare namespace
+    unset NAMESPACE DISPLAY
+    compare namespace
+)
 compare zerotrunc
 compare read
 compare read -m
