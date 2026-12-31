@@ -334,7 +334,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   another file in a column. Drag the square on a column or file tag to
   resize it. Drag a file square across columns to move the file.
 - **Tags.** Click after the vertical bar in a file tag to edit its commands.
-  Press Enter or Escape to return to the body. Click the file name to
+  Drag to select text, then type to replace it or middle-click a selected
+  command with arguments to review it in the Run prompt. Press Enter or
+  Escape while editing the tag to return to the body. Click the file name to
   edit its path in the top row.
 - **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle
   buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
