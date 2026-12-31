@@ -298,7 +298,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libplumb` | 5 | Partial (message framing and attributes) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |
 | `src/libsec` | 65 | Pending |
-| `src/libsunrpc` | 17 | Pending |
+| `src/libsunrpc` | 17 | Partial (XDR, RPC v2 envelopes, Unix identities and port mappings) |
 | `src/libthread` | 25 | Pending |
 | `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation and cached random reads) |
 | `tmac` | 47 | Partial (packages installed from pinned source. Common man and ms macros built into the formatter) |

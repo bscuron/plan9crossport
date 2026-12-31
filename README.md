@@ -238,6 +238,10 @@ The archive servers are available under `bin/fs/` and `mkfs` and `mkext`
 under `bin/disk/`. The launcher also recognizes these paths, for example
 `9 disk/mkfs -a -s ./tree proto` and `9 fs/tarfs -i archive.tar`.
 
+`plan9.sunrpc` supplies bounded XDR encoders and decoders, Sun RPC v2
+calls and replies, AUTH_SYS records and port mapper entries. Decoded
+slices borrow the original packet buffer.
+
 `plan9.venti` packs and unpacks Venti roots and directory entries, including
 large block sizes and legacy empty files. The module also formats block
 data with `extend` and `truncate`, calculates scores and parses score text.

@@ -15,6 +15,7 @@ pub const geometry = @import("geometry.zig");
 pub const Bin = @import("bin.zig");
 pub const avl = @import("avl.zig");
 pub const complete = @import("complete.zig");
+pub const sunrpc = @import("sunrpc.zig");
 pub const diskfs = @import("diskfs.zig");
 pub const disk = @import("disk.zig");
 pub const vac = @import("vac.zig");
@@ -39,6 +40,7 @@ test {
     _ = acme;
     _ = ip;
     _ = ndb;
+    _ = sunrpc;
     _ = diskfs;
     _ = disk;
     _ = vac;
