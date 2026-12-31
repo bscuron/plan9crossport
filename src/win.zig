@@ -12,14 +12,16 @@ const Input = struct {
     a: Alloc,
     chars: std.ArrayList(u21) = .empty,
     start: usize = 0,
-    fn edit(in: *Input, event: acme.Event, text: Str, out: *Io.Writer) !void {
+    fn edit(in: *Input, event: acme.Event, text: Str, raw: bool, out: *Io.Writer) !void {
         const e = event.original;
         if (e.origin != 'K' and e.origin != 'M') return;
         if (e.op == 'D') {
             const first = @min(in.chars.items.len, e.q0 -| in.start);
             const last = @min(in.chars.items.len, e.q1 -| in.start);
             if (last > first) in.chars.replaceRangeAssumeCapacity(first, last - first, &.{});
-            in.start -|= @min(e.q1, in.start) -| e.q0;
+            const removed = @min(e.q1, in.start) -| e.q0;
+            if (raw and e.q1 >= in.start) try out.splatByteAll(8, removed);
+            in.start -|= removed;
             return;
         }
         if (e.op != 'I') return;
@@ -29,9 +31,11 @@ const Input = struct {
         }
         const index = e.q0 - in.start;
         if (index > in.chars.items.len) return;
-        try in.insert(index, text, out);
+        try in.insert(index, text, raw, out);
+        // In raw mode the caller removed this insertion from Acme.
+        if (raw) in.start -|= e.q1 -| e.q0;
     }
-    fn insert(in: *Input, index: usize, text: Str, out: *Io.Writer) !void {
+    fn insert(in: *Input, index: usize, text: Str, raw: bool, out: *Io.Writer) !void {
         var bytes = text;
         var pos: usize = index;
         while (utf.decode(bytes)) |r| {
@@ -47,6 +51,7 @@ const Input = struct {
         for (in.chars.items, 0..) |r, i| if (r == '\n' or r == 4) {
             n = i + 1;
         };
+        if (raw) n = in.chars.items.len;
         if (n == 0) return;
         for (in.chars.items[0..n]) |r| try utf.write(out, r);
         in.start += n;
@@ -60,6 +65,7 @@ const Console = struct {
     io: Io,
     window: *acme.Window,
     typing: Input,
+    cook: bool = true,
     mutex: Io.Mutex = .init,
 
     fn writeAt(c: *Console, at: usize, bytes: Str) !void {
@@ -74,17 +80,26 @@ const Console = struct {
         c.typing.start += utf.utflen(bytes);
         try c.window.ctl("show\n");
     }
-    fn handle(c: *Console, event: acme.Event, out: *Io.Writer) !void {
+    fn handle(c: *Console, received: acme.Event, echo: bool, out: *Io.Writer) !void {
         try c.mutex.lock(c.io);
         defer c.mutex.unlock(c.io);
         const in = &c.typing;
-        const e = event.original;
+        var event = received;
+        const e = &event.original;
         if (e.origin == 'E') {
             if (e.op == 'I') in.start += e.q1 -| e.q0;
             if (e.op == 'D') in.start -|= e.q1 -| e.q0;
             return;
         }
-        if (e.op == 'D') return in.edit(event, "", out);
+        const raw = !c.cook and !echo;
+        if (e.op == 'D') return in.edit(event, "", raw, out);
+        // A burst of key events may already be queued before Acme
+        // processes our deletion of the previous raw character.
+        const end = in.start + in.chars.items.len;
+        if (raw and e.op == 'I' and e.q0 > end) {
+            e.q1 = @intCast(end + (e.q1 -| e.q0));
+            e.q0 = @intCast(end);
+        }
         const target = if (e.op == 'I') &event.original else event.target();
         var text = Io.Writer.Allocating.init(in.a);
         defer text.deinit();
@@ -94,7 +109,24 @@ const Console = struct {
             try c.window.write("addr", try std.fmt.bufPrint(&buf, "#{d},#{d}", .{ target.q0, target.q1 }));
             try c.window.read("xdata", &text.writer);
         } else try text.writer.writeAll(target.text.bytes());
-        if (e.op == 'I') return in.edit(event, text.written(), out);
+        if (e.op == 'I') {
+            if (raw and e.q0 >= in.start and e.q0 <= in.start + in.chars.items.len) {
+                var buf: [48]u8 = undefined;
+                try c.window.write("addr", try std.fmt.bufPrint(&buf, "#{d},#{d}", .{ e.q0, e.q1 }));
+                try c.window.write("data", "");
+            }
+            try in.edit(event, text.written(), raw, out);
+            if (std.mem.endsWith(u8, text.written(), "\n")) c.cook = true;
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(text.written(), "cook")) {
+            c.cook = true;
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(text.written(), "nocook")) {
+            c.cook = false;
+            return;
+        }
         if (event.arg.bytes().len != 0) {
             if (text.written().len != 0) try text.writer.writeByte(' ');
             try text.writer.writeAll(event.arg.bytes());
@@ -105,7 +137,7 @@ const Console = struct {
         // transcript before any response from the child.
         try c.writeAt(in.start + in.chars.items.len, text.written());
         try c.window.ctl("dot=addr\nshow\n");
-        try in.insert(in.chars.items.len, text.written(), out);
+        try in.insert(in.chars.items.len, text.written(), raw, out);
     }
 };
 fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: bool) anyerror!void {
@@ -125,7 +157,7 @@ fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: 
         }
         var pending = Io.Writer.Allocating.init(console.typing.a);
         defer pending.deinit();
-        try console.handle(event, &pending.writer);
+        try console.handle(event, session.cooked(), &pending.writer);
         if (pending.written().len != 0) try session.send(pending.written());
     }
 }
@@ -225,6 +257,20 @@ test "Acme win forwards an edited UTF-8 line once and ignores generated output" 
     var in = Input{ .a = std.testing.allocator };
     defer in.chars.deinit(in.a);
     in.start = 3;
-    while (try acme.Event.read(&events)) |event| try in.edit(event, event.original.text.bytes(), &out.writer);
+    while (try acme.Event.read(&events)) |event| try in.edit(event, event.original.text.bytes(), false, &out.writer);
     try std.testing.expectEqualStrings("aβ\n", out.written());
+}
+
+test "win raw input flushes pending runes without advancing over hidden text" {
+    var events = Io.Reader.fixed("KI3 4 0 1 a\nKI4 5 0 1 β\nKI4 5 0 1 c\nKD2 4 0 0 \n");
+    var out = Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var in = Input{ .a = std.testing.allocator, .start = 3 };
+    defer in.chars.deinit(in.a);
+    const first = (try acme.Event.read(&events)).?;
+    try in.edit(first, "a", false, &out.writer);
+    while (try acme.Event.read(&events)) |event| try in.edit(event, event.original.text.bytes(), true, &out.writer);
+    try std.testing.expectEqualStrings("aβc\x08\x08", out.written());
+    try std.testing.expectEqual(2, in.start);
+    try std.testing.expectEqual(0, in.chars.items.len);
 }

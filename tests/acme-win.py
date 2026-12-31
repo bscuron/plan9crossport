@@ -14,7 +14,7 @@ import time
 private_display = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))["private_display"]
 
 
-def exercise(prefix):
+def exercise(prefix, raw=False):
     prefix = prefix.resolve()
     tools = prefix / "bin"
     with private_display(prefix) as (screen, env, cwd):
@@ -54,6 +54,8 @@ def exercise(prefix):
             screen.x.XSync(screen.display, 0)
             script = ("echo run; while ! test -f trigger; do sleep .1; done; "
                       'echo delay; while read l; do echo "got-$l"; done')
+            if raw:
+                script = "stty -echo; echo 'nocook cook'; while read x; do echo got-$x; done"
             child = sp.Popen([tools / "win", "-n", "test", "/bin/sh", "-c", script],
                              start_new_session=True, **opts)
             for _ in range(100):
@@ -61,12 +63,30 @@ def exercise(prefix):
                                                  timeout=4, **opts):
                     break
                 time.sleep(.05)
-            expect(b"run\n")
+            expect(b"nocook cook\n" if raw else b"run\n")
             time.sleep(.3)
             shot = screen.snapshot("terminal")
             # The two editors divide vertical space differently.
             top = max(y for y in range(1, 590)
                       if shot.color(500, y) == "ffffea" and shot.color(500, y - 1) != "ffffea")
+            if raw:
+                initial = b"nocook cook\n"
+                screen.click(2, 22, top + 5)
+                screen.click(1, 18, 460)
+                screen.type("ab")
+                expect(initial)
+                screen.type("\n")
+                expect(initial + b"got-ab\n")
+                # A newline returns to cooked input. An explicit cook
+                # command restores it before a newline too.
+                screen.type("c")
+                expect(initial + b"got-ab\nc")
+                screen.click(2, 22, top + 5)
+                screen.click(2, 85, top + 5)
+                screen.click(1, 18, 460)
+                screen.type("d")
+                expect(initial + b"got-ab\ncd")
+                return
             screen.click(1, 18, 460)
             screen.type("ab")
             expect(b"run\nab")
@@ -91,4 +111,5 @@ def exercise(prefix):
 
 if __name__ == "__main__":
     exercise(Path(sys.argv[1]))
-    print("Acme win interrupted typing, B2 echo and Send passed")
+    exercise(Path(sys.argv[1]), raw=True)
+    print("Acme win interrupted typing, B2 echo, Send and raw input passed")
