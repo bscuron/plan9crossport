@@ -78,6 +78,7 @@ fn document(a: Alloc, options: Options, bytes: Str, name: Str, out: *Io.Writer) 
     }
     if (starts(bytes, "%PDF-")) return @import("pdf/render.zig").render(a, bytes, options.ppi orelse 100, options.exact, options.reverse, out);
     if (options.ppi != null) return error.ResolutionOnGraphics;
+    if (starts(bytes, "\x00\x00\x01\x00")) return @import("ico.zig").read(a, bytes, false, false, out);
     const opts: ppm.Options = .{ .chan = draw.RGB24 };
     var image = if (starts(bytes, "\x89PNG\r\n\x1a\n"))
         try @import("png.zig").read(a, bytes, opts)
