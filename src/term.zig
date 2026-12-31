@@ -281,6 +281,9 @@ const Text = struct {
                 t.escape = .esc;
                 continue;
             }
+            // Unix wctl coalesces a run of carriage returns before
+            // deciding whether the next rune replaces the line.
+            if (t.cr and !t.conpty and byte == '\r') continue;
             if (t.cr and byte != '\n') t.rewindLine();
             t.cr = false;
             if (byte == '\r') {
@@ -302,6 +305,12 @@ const Text = struct {
                 t.used -= r.width;
                 std.mem.copyForwards(u8, t.incomplete[0..t.used], t.incomplete[r.width..][0..t.used]);
             }
+        }
+        // A final CR ends a Unix console write as a newline. ConPTY
+        // may split a cursor movement across reads, so keep its state.
+        if (t.cr and !t.conpty) {
+            try t.output.append(t.a, '\n');
+            t.cr = false;
         }
         // Incoming bytes precede queued input. Keep an active edit in
         // the transcript fixed and move any input positions with qh.
@@ -1420,6 +1429,17 @@ test "9term Unix transcript keeps literal controls except title and hold" {
     defer a.free(encoded);
     try std.testing.expectEqualStrings("onetwo\x1b[C\x1b]0;other\x07", encoded);
     try std.testing.expectEqualStrings("work", t.title.items);
+}
+
+test "9term Unix carriage returns at and within write boundaries" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a, .conpty = false };
+    defer t.deinit();
+    try t.receive("first\r");
+    try t.receive("second\r\r\nthird\rX\r\r");
+    const encoded = try t.encode(0, t.len());
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings("first\nsecond\nX\n", encoded);
 }
 
 test "9term preserves ConPTY cursor-forward spaces across reads" {
