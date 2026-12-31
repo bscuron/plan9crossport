@@ -312,3 +312,9 @@ text alternative from the first two parts, while mixed, alternative
 and PDF messages print the type. The Mail and nedmail readers keep
 their own MIME display logic. The installed script uses a temporary
 file and sam. Zig renders the same views in memory.
+
+The installed distribution has no faces binary. The pinned faces/main.c
+redraws on resize. tests/faces.py uses a private Xvfb screen and three
+fabricated messages. It verifies reflow into two columns, shrinking
+below one cell, restoring three columns, and right-clicking the newly
+visible third sender.

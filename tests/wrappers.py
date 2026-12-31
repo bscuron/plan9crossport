@@ -179,3 +179,8 @@ with tempfile.TemporaryDirectory() as home:
              "rpile 25 {a + b above c}", "cpile {a above b}",
              "x + lpile {x above y above z} + y", "matrix {col {1 above 2} rcol {x above y} }"]
     compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in piles).encode())
+    scripts = ["x sub i sup 2", "x sup 2 sub i", "a sup {b sup 2}",
+               "x sub 0 sup prime = f(t) bar + g(t) under", "e sup { x sup 2 + y sup 2 }",
+               "f sub i sup 2", "x sub i sub j", "x sub i sup j sup k",
+               "x sup 2 over y", "sqrt { x sup 2 + y }"]
+    compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in scripts).encode())
