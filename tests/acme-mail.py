@@ -42,7 +42,17 @@ with fixture["private_display"](root) as (screen, env, cwd):
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        # Only a local recording stub can run. Never use a system mailer.
+        mode = sys.argv[2] if len(sys.argv) > 2 else "record"
+        check(mode in ("record", "reject", "unconfigured"), "unknown recorder mode")
+        recorder = cwd / "record marshal"
+        recorder.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\n'
+                            'cat > "$HOME/input"\n' + ("exit 1\n" if mode == "reject" else ""))
+        recorder.chmod(0o700)
+        if mode != "unconfigured":
+            env["PLAN9_MAIL_MARSHAL"] = str(recorder)
         mail = start("9", "Mail")
+        env.pop("PLAN9_MAIL_MARSHAL", None)
         wait_for(lambda: "Mail/mbox/" in read("index"), "missing mailbox")
         expected = "".join(f"{i}/\tNew User <joe@example.invalid>\tMon 02 Jan 2006 \n\tDemo {i}\n"
                            for i in (2, 1))
@@ -90,6 +100,30 @@ with fixture["private_display"](root) as (screen, env, cwd):
             screen.click(2, 16 + (read(number + "/tag").index("Del") + 1)*9, y-9)
             wait_for(lambda: name not in read("index"), "Del did not close " + name)
 
+        write("4/body", b"hello offline")
+        draft = read("4/body")
+        y = bottom("post")
+        screen.click(2, 16 + (read("4/tag").index("Post") + 2)*9, y-9)
+        if mode != "record":
+            why = "marshal failed" if mode == "reject" else "delivery is unavailable"
+            wait_for(lambda: "+Errors" in read("index"), "missing Post failure warning")
+            wait_for(lambda: why in read("5/body"), "wrong Post failure warning")
+            check(read("4/body") == draft and read("4/ctl").split()[4] == "1",
+                  "failed Post changed the draft")
+            check(read("2/body") == saved, "failed Post marked the original")
+            check((cwd / "input").exists() == (mode == "reject"), "wrong recorder invocation")
+            print("Mail Post retained the draft with helper mode", mode)
+            raise SystemExit(0)
+        wait_for(lambda: "Reply1-R " in read("4/tag"), "Post did not rename the draft")
+        check(read("4/tag").startswith("Mail/mbox/Mail/mbox/Reply1-R "), "posted name")
+        check(read("4/body") == draft and read("4/ctl").split()[4] == "0",
+              "successful Post must keep a clean draft")
+        check((cwd / "args").read_text().splitlines() ==
+              ["-8", "-R", "Mail/mbox/2/", "-A", "Mail/mbox/2/raw"], "marshal arguments")
+        check((cwd / "input").read_bytes() ==
+              b"To: joe@example.invalid\nSubject: Re: Demo 2\n\nhello offline\n\n", "marshal stdin")
+        saved = saved.replace("[saved]", "[saved]\t[replied]")
+        wait_for(lambda: read("2/body") == saved, "Post did not mark the original")
         close_window("4", "Mail/mbox/Reply1")
         y = bottom("mark")
         screen.click(2, 16 + (read("3/tag").index("Delmesg") + 2)*9, y-9)
@@ -142,7 +176,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
         check(read("2/body") == before, "Get discarded a conflicting mark")
         check((cwd / "inbox").read_bytes() == changed, "Get overwrote the replacement")
         check(mail.poll() is None, "mail reader exited")
-        print("Mail open, Save, reply draft, Delmesg, UnDelmesg, Get and Put passed")
+        print("Mail open, Save, offline Post, Delmesg, UnDelmesg, Get and Put passed")
     finally:
         for proc in reversed(processes):
             if proc.poll() is None:
