@@ -324,6 +324,7 @@ const Manager = struct {
     drag: ?Drag = null,
     select: ?usize = null,
     picked: ?HWND = null,
+    last_focus: [12]?HWND = @splat(null),
     history: @import("riohidden.zig").History(HWND) = .{},
     hidden: std.ArrayList(HWND) = .empty,
     wine: bool = false,
@@ -443,7 +444,12 @@ const Manager = struct {
             const c = &m.clients.items[i];
             if (!c.live() or (c.hwnd != null and c.window() == null)) {
                 if (c.hwnd == m.current) m.update(null);
-                if (c.hwnd) |h| m.history.remove(h);
+                if (c.hwnd) |h| {
+                    m.history.remove(h);
+                    for (&m.last_focus) |*saved| if (saved.* == h) {
+                        saved.* = null;
+                    };
+                }
                 c.detach(m.desktop);
                 _ = CloseHandle(c.process);
                 _ = m.clients.orderedRemove(i);
@@ -487,12 +493,18 @@ const Manager = struct {
     }
     fn switchTo(m: *Manager, desktop: u8) void {
         if (desktop >= m.count or desktop == m.desktop) return;
+        m.last_focus[m.desktop] = m.current;
         for (m.clients.items) |*c| {
             if (c.visible(m.desktop) == c.visible(desktop)) continue;
             c.show(c.visible(desktop));
         }
         m.desktop = desktop;
         m.update(null);
+        if (m.last_focus[desktop]) |h| {
+            if (m.client(h)) |c| {
+                if (c.visible(desktop) and c.window() == h) return m.focus(h);
+            }
+        }
         m.next();
     }
     fn tile(m: *Manager, host: HWND) void {
