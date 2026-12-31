@@ -13,7 +13,7 @@ const ditroff = @import("ditroff.zig");
 const word = ditroff.word;
 const trim = ditroff.trim;
 const number = ditroff.number;
-fn selected(pages: Str, n: usize) bool {
+pub fn selected(pages: Str, n: usize) bool {
     if (n == 0) return false;
     if (pages.len == 0) return true;
     var ranges = std.mem.tokenizeScalar(u8, pages, ',');

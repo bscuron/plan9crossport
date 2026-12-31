@@ -46,6 +46,8 @@ const Options = struct {
     kill: bool = false,
     queue_only: bool = false,
     reset: bool = false,
+    reverse: bool = false,
+    pages: Str = "",
     post: std.ArrayList([:0]const u8) = .empty,
     fn parse(opt: *Options, a: Alloc, args: Args) !usize {
         var i: usize = 0;
@@ -58,7 +60,8 @@ const Options = struct {
                 'k' => opt.kill = true,
                 'Q' => opt.queue_only = true,
                 'R' => opt.reset = true,
-                'D', 'H', 'r' => {},
+                'D', 'H' => {},
+                'r' => opt.reverse = true,
                 'L' => try opt.post.append(a, "-pl"),
                 'M', 'c', 'd', 'f', 'i', 'l', 'm', 'n', 'o', 'p', 't', 'u', 'x', 'y' => {
                     const val: Str = if (j + 1 < flags.len) flags[j + 1 ..] else blk: {
@@ -66,6 +69,7 @@ const Options = struct {
                         i += 1;
                         break :blk args[i - 1];
                     };
+                    if (c == 'o') opt.pages = val;
                     switch (c) {
                         'd' => opt.dest = val,
                         'p' => opt.process = val,
@@ -186,6 +190,13 @@ fn process(io: Io, a: Alloc, root: Str, opt: Options, dev: Device, data: Str) !S
         try args.appendSlice(a, &.{ "-P", "%%Patch from lp\n%%EndPatch from lp\n" });
         try tr2post.convertInput(io, a, root, args.items, data, &output.writer);
     } else return error.UnsupportedPrintProcessor;
+    const pages = if (eq(method, "post") or std.mem.startsWith(u8, data, "%!")) opt.pages else "";
+    const reverse = opt.reverse != has(dev.class, "reverse");
+    if (reverse or pages.len != 0) {
+        var result = Io.Writer.Allocating.init(a);
+        try @import("postreverse.zig").reverse(a, output.written(), .{ .pages = pages, .forward = !reverse }, &result.writer);
+        return result.written();
+    }
     return output.written();
 }
 fn deliver(io: Io, dev: Device, data: Str, out: *Io.Writer) !void {
