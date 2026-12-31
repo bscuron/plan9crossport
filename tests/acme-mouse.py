@@ -154,24 +154,27 @@ def background_paint(screen, cmd, cwd, env):
         screen.click(1, x, y)
         check(screen.snapshot("paint-dot").color(x, y) == "000000", "Paint did not draw")
         # Cmd follows the original eenter geometry with the 9x15 font.
-        def popup(name, text):
+        def popup(name, text, expected_crc):
             width = 12 + 9 * (4 + len(text))
             for _ in range(40):
                 shot = screen.snapshot(name)
-                if shot.row(x-6, y-21, width) == bytes.fromhex("8888cc") * width:
+                # Original paint on a 24-bit Xvfb with font unset.
+                # Compare only the popup, excluding the surrounding canvas.
+                rgb = b"".join(shot.row(x-6, row, width) for row in range(y-21, y+6))
+                if zlib.crc32(rgb) == expected_crc:
                     break
                 time.sleep(.05)
             else:
-                raise RuntimeError("Paint Cmd popup did not fit " + text)
+                raise RuntimeError(f"Paint Cmd differs from plan9port for {text!r} (CRC {zlib.crc32(rgb):08x})")
             check(shot.color(x-3,y-18) == "e2e2f2", "Missing Cmd background")
             check(shot.color(x+width-12,y-9) == "000000", "Missing Cmd caret")
             check(bytes.fromhex("000000") in shot.row(x+36,y-9,width-48), "Missing Cmd text")
 
         screen.type(">")
-        popup("paint-first", ">")
+        popup("paint-first", ">", 0xa789edb3)
         command = "> topng > paint_drawing.png"
         screen.type(command[1:])
-        popup("paint-cmd", command)
+        popup("paint-cmd", command, 0xe7b2f5ca)
         screen.type("\n")
         png = cwd / "paint_drawing.png"
         for _ in range(80):
@@ -218,6 +221,7 @@ def main():
             cmd = [wine, cmd[0] + ".exe"]
             rc = [wine, rc[0] + ".exe"]
             env = dict(os.environ, **env)
+            env.pop("font", None)
             for name in ("PLAN9", "PLAN9_DISPLAY", "NAMESPACE", "WAYLAND_DISPLAY"):
                 env.pop(name, None)
             env.update(WINEPREFIX=str(cwd/"wine"), WINEDEBUG="-all",
