@@ -65,6 +65,7 @@ extern "user32" fn GetAsyncKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
 extern "user32" fn SetCursor(?Handle) callconv(.winapi) ?Handle;
+extern "user32" fn GetPropW(HWND, Wide) callconv(.winapi) ?Handle;
 extern "user32" fn InvalidateRect(HWND, ?*const Rect, i32) callconv(.winapi) i32;
 const Paint = extern struct { dc: Handle, erase: i32, rect: Rect, restore: i32, update: i32, reserved: [32]u8 };
 extern "user32" fn BeginPaint(HWND, *Paint) callconv(.winapi) ?Handle;
@@ -175,6 +176,7 @@ const Client = struct {
     thread: u32,
     desktop: u8,
     hidden: bool = false,
+    hold: bool = false,
     hwnd: ?HWND = null,
     frames: [4]?HWND = @splat(null),
     saved: Saved = undefined,
@@ -431,6 +433,11 @@ const Manager = struct {
                 continue;
             }
             if (c.visible(m.desktop) and c.frames[0] != null) {
+                const hold = GetPropW(c.hwnd.?, wide("_9WM_HOLD_MODE")) != null;
+                if (c.hold != hold) {
+                    c.hold = hold;
+                    c.repaint();
+                }
                 c.syncFrame();
                 if (c.hwnd == foreground) m.update(c.hwnd);
             }
@@ -703,7 +710,9 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             var paint: Paint = undefined;
             const dc = BeginPaint(hwnd, &paint) orelse return 0;
             defer _ = EndPaint(hwnd, &paint);
-            const brush = CreateSolidBrush(if (c.hwnd == m.current) 0xaaaa55 else 0xeeee9e) orelse return 0;
+            const focused = c.hwnd == m.current;
+            const color: u32 = if (c.hold) (if (focused) @as(u32, 0x990000) else 0xbb5d00) else (if (focused) @as(u32, 0xaaaa55) else 0xeeee9e);
+            const brush = CreateSolidBrush(color) orelse return 0;
             defer _ = DeleteObject(brush);
             _ = FillRect(dc, &paint.rect, brush);
             return 0;

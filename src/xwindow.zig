@@ -20,6 +20,7 @@ root: u32,
 bitmap_msb: bool,
 root_width: u16,
 root_height: u16,
+hold_atom: u32,
 limit: usize,
 keys: [256][2]u32,
 width: u16,
@@ -159,6 +160,9 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
             if (j < 2) pair[j] = sym;
         }
     }
+    // Resolve the 9term property before selecting events, while a synchronous
+    // reply cannot consume pending mouse or keyboard input.
+    w.hold_atom = if (std.mem.eql(u8, title, "9term")) try (@import("xclient.zig").Query{ .w = w, .a = a }).intern("_9WM_HOLD_MODE") else 0;
     // Copy the root visual, select key, button, motion, expose and structure events.
     try w.request(1, 0, &.{ w.id, u32le(root), 0, @as(u32, width) | (@as(u32, height) << 16), 1 << 16, 0, 1 << 11, 0x2804d }, "");
     try w.request(55, 0, &.{ w.id + 1, w.id, 0 }, "");
@@ -216,6 +220,11 @@ pub fn foreground(w: *Window) !void {
     try w.request(8, 0, &.{w.id}, ""); // MapWindow
     try w.request(12, 0, &.{ w.id, 1 << 6, 0 }, ""); // ConfigureWindow, StackMode Above
     try w.request(42, 1, &.{ w.id, 0 }, ""); // SetInputFocus, RevertToPointerRoot
+    try w.output.interface.flush();
+}
+pub fn setHold(w: *Window, enabled: bool) !void {
+    if (w.hold_atom == 0) return;
+    try w.request(18, 0, &.{ w.id, w.hold_atom, 19, 32, 1, @intFromBool(enabled) }, "");
     try w.output.interface.flush();
 }
 pub fn label(w: *Window, title: Str) !void {

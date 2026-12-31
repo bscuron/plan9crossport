@@ -158,6 +158,14 @@ pub fn foreground(self: *W) !void {
     if (api.IsIconic(self.hwnd) != 0) _ = api.ShowWindow(self.hwnd, 9); // SW_RESTORE
     _ = api.SetForegroundWindow(self.hwnd);
 }
+extern "user32" fn SetPropW(HWND, Wide, Handle) callconv(.winapi) i32;
+extern "user32" fn RemovePropW(HWND, Wide) callconv(.winapi) ?Handle;
+const hold_property = std.unicode.utf8ToUtf16LeStringLiteral("_9WM_HOLD_MODE");
+pub fn setHold(self: *W, enabled: bool) !void {
+    if (enabled) {
+        if (SetPropW(self.hwnd, hold_property, @ptrFromInt(1)) == 0) return error.SetHold;
+    } else _ = RemovePropW(self.hwnd, hold_property);
+}
 pub fn label(self: *W, text: []const u8) !void {
     const title = try std.unicode.wtf8ToWtf16LeAllocZ(self.a, text);
     defer self.a.free(title);

@@ -18,6 +18,7 @@ const Client = struct {
     desktop: u8,
     border: u16,
     hidden: bool = false,
+    hold: bool = false,
     unmaps: usize = 0,
     fn visible(c: Client, desktop: u8) bool {
         return !c.hidden and c.desktop == desktop;
@@ -33,8 +34,22 @@ const Atoms = struct {
     current: u32,
     protocols: u32,
     delete: u32,
+    running: u32,
+    hold: u32,
     fn init(q: X.Query) !Atoms {
-        return .{ .exit = try q.intern("9WM_EXIT"), .restart = try q.intern("9WM_RESTART"), .active = try q.intern("_NET_ACTIVE_WINDOW"), .state = try q.intern("WM_STATE"), .change = try q.intern("WM_CHANGE_STATE"), .number = try q.intern("_NET_NUMBER_OF_DESKTOPS"), .current = try q.intern("_NET_CURRENT_DESKTOP"), .protocols = try q.intern("WM_PROTOCOLS"), .delete = try q.intern("WM_DELETE_WINDOW") };
+        return .{
+            .exit = try q.intern("9WM_EXIT"),
+            .restart = try q.intern("9WM_RESTART"),
+            .active = try q.intern("_NET_ACTIVE_WINDOW"),
+            .state = try q.intern("WM_STATE"),
+            .change = try q.intern("WM_CHANGE_STATE"),
+            .number = try q.intern("_NET_NUMBER_OF_DESKTOPS"),
+            .current = try q.intern("_NET_CURRENT_DESKTOP"),
+            .protocols = try q.intern("WM_PROTOCOLS"),
+            .delete = try q.intern("WM_DELETE_WINDOW"),
+            .running = try q.intern("_9WM_RUNNING"),
+            .hold = try q.intern("_9WM_HOLD_MODE"),
+        };
     }
 };
 const Result = enum { exit, restart };
@@ -192,8 +207,17 @@ const Manager = struct {
     fn property(m: *Manager, atom: u32, ty: u32, value: u32) !void {
         try m.w.request(18, 0, &.{ m.w.root, atom, ty, 32, 1, value }, "");
     }
+    fn holdMode(m: *Manager, id: u32) !bool {
+        const value = try m.q.property(id, m.atoms.hold);
+        return value.len == 4 and X.word(value, 0) != 0;
+    }
     fn select(m: *Manager, id: u32, active: bool) !void {
-        try m.w.request(2, 0, &.{ id, 8, if (active) @as(u32, 0x55aaaa) else 0x9eeeee }, "");
+        const index = m.find(id) orelse return;
+        const color: u32 = if (m.clients.items[index].hold)
+            (if (active) @as(u32, 0x000099) else 0x005dbb)
+        else
+            (if (active) @as(u32, 0x55aaaa) else 0x9eeeee);
+        try m.w.request(2, 0, &.{ id, 8, color }, "");
     }
     fn focus(m: *Manager, id: u32, raise: bool) !void {
         if (m.focused != id) {
@@ -263,8 +287,10 @@ const Manager = struct {
             try rect.configure(m.w, id);
             m.new_rect = null;
         };
+        // PropertyChangeMask tracks 9term entering or leaving hold mode.
+        try m.w.request(2, 0, &.{ id, 1 << 11, 1 << 22 }, "");
         for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
-        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border });
+        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hold = try m.holdMode(id) });
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
         try m.focus(id, !already);
     }
@@ -277,6 +303,7 @@ const Manager = struct {
         if (m.target == id) try m.cancel();
         const c = m.clients.orderedRemove(i);
         if (unmap) {
+            try m.w.request(2, 0, &.{ id, 1 << 11, 0 }, "");
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
             try m.w.request(12, 0, &.{ id, 16, c.border }, "");
             try m.w.request(19, 0, &.{ id, m.atoms.state }, "");
@@ -341,6 +368,13 @@ const Manager = struct {
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
             20 => try m.manage(id, false),
             23 => try m.configure(msg),
+            28 => if (id == m.atoms.hold) {
+                const window = X.word(msg, 4);
+                if (m.find(window)) |i| {
+                    m.clients.items[i].hold = try m.holdMode(window);
+                    try m.select(window, window == m.focused);
+                }
+            },
             33 => {
                 const window = X.word(msg, 4);
                 const value = X.word(msg, 12);
@@ -378,6 +412,7 @@ const Manager = struct {
         } else try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
         try w.request(61, 0, &.{ w.root, 0, 0 }, "");
         try Drag.init(w);
+        try w.request(22, 0, &.{ w.id, m.atoms.running, 0 }, "");
         try m.property(m.atoms.number, 6, m.count);
         try m.property(m.atoms.current, 6, 0);
         var ids = try m.q.children(w.root);

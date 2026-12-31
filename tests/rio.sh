@@ -58,6 +58,7 @@ listing 0 '100,60,300,170'
 cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/Xatom.h>
 #include <X11/extensions/XTest.h>
 #include <string.h>
 #include <unistd.h>
@@ -104,6 +105,7 @@ int main(int argc,char **argv) {
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d),parent,*wins,watch=0,target=0;
+    if(XGetSelectionOwner(d,XInternAtom(d,"_9WM_RUNNING",False))==None) return 15;
     if(argc>1 && !strcmp(argv[1],"-grey")){
         XImage *tile=XGetImage(d,root,0,0,8,8,AllPlanes,ZPixmap);
         if(!tile) return 2;
@@ -148,6 +150,15 @@ int main(int argc,char **argv) {
         Window top=wins[n-1];
         XFree(wins);
         if(top==target && focus==target){
+            Atom hold=XInternAtom(d,"_9WM_HOLD_MODE",False);
+            for(long value=1;value>=0;value--){
+                XChangeProperty(d,target,hold,XA_INTEGER,32,PropModeReplace,(unsigned char*)&value,1);
+                XSync(d,False);
+                usleep(100000);
+                XImage *pixel=XGetImage(d,root,98,95,1,1,AllPlanes,ZPixmap);
+                if(!pixel || XGetPixel(pixel,0,0)!=(value ? 0x000099 : 0x55aaaa)) return 16;
+                XDestroyImage(pixel);
+            }
             e.xbutton.type=ButtonPress;
             e.xbutton.button=5;
             e.xbutton.window=root;
