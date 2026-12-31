@@ -60,6 +60,36 @@ void main(int argc, char **argv){
                memcmp(actual,expected,sizeof expected))
                 sysfatal("ellipse mismatch %d %d %d",a,b,t);
         }
+        for(t=-1; t<=1; t++)
+        for(a=-45; a<=315; a+=45)
+        for(b=-245; b<=360; b+=55){
+            draw(canvas,r,display->black,nil,ZP);
+            memfillcolor(reference,DBlack);
+            if(t<0)
+                fillarc(canvas,c,19,13,display->white,ZP,a,b);
+            else
+                arc(canvas,c,19,13,t,display->white,ZP,a,b);
+            memarc(reference,c,19,13,t,memwhite,ZP,a,b,SoverD);
+            if(unloadmemimage(reference,r,expected,sizeof expected)!=sizeof expected ||
+               unloadimage(canvas,r,actual,sizeof actual)!=sizeof actual ||
+               memcmp(actual,expected,sizeof expected))
+            {
+                for(i=0;i<sizeof expected;i++) if(expected[i]!=actual[i])
+                    fprint(2,"(%d,%d): want %d got %d\n",i%41,i/41,expected[i],actual[i]);
+                sysfatal("arc mismatch %d %d %d",a,b,t);
+            }
+        }
+        for(t=-1; t<=1; t+=2){
+            Point v[] = {{-90,17},{37,3},{3,32},{9,-120},{40,29}};
+            draw(canvas,r,display->black,nil,ZP);
+            memfillcolor(reference,DBlack);
+            fillpoly(canvas,v,5,t,display->white,ZP);
+            memfillpoly(reference,v,5,t,memwhite,ZP,SoverD);
+            if(unloadmemimage(reference,r,expected,sizeof expected)!=sizeof expected ||
+               unloadimage(canvas,r,actual,sizeof actual)!=sizeof actual ||
+               memcmp(actual,expected,sizeof expected))
+                sysfatal("polygon mismatch %d",t);
+        }
         freeimage(canvas);
         freememimage(reference);
     }
@@ -70,7 +100,8 @@ void main(int argc, char **argv){
 }
 C
 cc -I"$PLAN9/include" "$tmp/client.c" -L"$PLAN9/lib" -lmemlayer -lmemdraw -ldraw -lmux -lthread -l9 -lm -lpthread -o "$tmp/client"
-test "$(DEVDRAW="$bin/devdraw" "$tmp/client")" = ffffffffff0000ffff0000ffffffffffff0000ffff0000ff
+pixels=$(DEVDRAW="$bin/devdraw" "$tmp/client")
+test "$pixels" = ffffffffff0000ffff0000ffffffffffff0000ffff0000ff
 
 # The pinned mnihongo filter renders using pelm/unicode.9x24.font.
 test "$(printf 'x font 3 Jp\nf3\nH120V230c漢\ncZ\n' | "$bin/mnihongo")" = 'x font 3 Jp
