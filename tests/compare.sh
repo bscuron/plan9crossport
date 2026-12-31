@@ -977,6 +977,11 @@ for cmd in ',s/x*/Q/g' ',s/.*$/Q/g' '0s/^/zero/' '$s/^/Q/' '#1,#2s/^/Q/' '#1,#2s
     printf '%s\n,p\nq\nq\n' "$cmd" > "$tmp/input"
     compare sam -d "$tmp/lines"
 done
+printf '%s\n' '1s0/(α)/[\0:&:\1:\&]/' ',p' u '1s0/missing/x/' ',p' q > "$tmp/input"
+compare sam -d "$tmp/lines"
+awk 'BEGIN { for(i=0;i<5000;i++) print "αβ gamma δ" }' > "$tmp/lines"
+printf '%s\n' ',s/(gamma)/[\1]/g' ',p' u ',p' q > "$tmp/input"
+compare sam -d "$tmp/lines"
 printf 'aa\nb\nabé\n' > "$tmp/lines"
 cp "$tmp/lines" "$tmp/input"
 compare ssam
