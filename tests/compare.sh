@@ -1162,6 +1162,13 @@ source()
 addsrcdir(".")
 print(findsrc("src/acid.zig")[0])
 source()
+if 1 then print("yes")
+if 0 then print("no"); else print("ok")
+i=0
+while i<3 do {print(i); i=i+1;}
+loop 1,4 do print("A")
+defn fact(n){if n<=1 then return 1; return n*fact(n-1);}
+print(fact(5))
 ACID
 HOME="$tmp" home="$tmp" "$ref/acid" <"$tmp/input" 2>"$tmp/referr" | sed -n '/^acid; /,$p' >"$tmp/ref"
 "$nine" acid <"$tmp/input" >"$tmp/got"
