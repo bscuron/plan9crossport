@@ -143,10 +143,10 @@ and Zig produced the same results in each case.
   of the body and click Paste. The body began with abcd. Selecting the
   same four tag letters and clicking Cut left the tag ending in ef.
   See KEY-20 in parity-keys.md for the tag chord checks.
-- **CMD-37** Open, Name, Next and Run are added commands in the port.
-  They remain reserved by the editor, so programs with these names need
-  an explicit path. This intentional extension was excluded from the
-  command equivalence checks.
+- **CMD-37** Open, Name, Next and Run launch external programs by
+  default. Set `PLAN9PORT_EXTENSIONS=1` to reserve them as editor
+  commands. See [the MOUSE-31 checks](parity-keys.md) for the local
+  program fixture and prompt behavior.
 
 ### Acme Edit
 
