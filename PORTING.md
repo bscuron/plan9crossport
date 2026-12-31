@@ -105,7 +105,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `face` | 5 | Pending |
 | `font` | 3651 | Pending |
 | `include` | 45 | Pending |
-| `lib` | 22 | Partial (words, units and fortunes installed, remaining resources pending) |
+| `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
 | `lp` | 32 | Pending |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
@@ -136,7 +136,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/auxstats` | 11 | Pending |
 | `src/cmd/awk` | 12 | Pending |
 | `src/cmd/basename.c` | 1 | Partial |
-| `src/cmd/bc.y` | 1 | Pending |
+| `src/cmd/bc.y` | 1 | Partial (array arguments, diagnostics, quoting, comments and input boundaries may differ) |
 | `src/cmd/bzip2` | 36 | Pending |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (skips lines over 8191 bytes, timezone limitations as for date, host diagnostics differ) |

@@ -206,6 +206,13 @@ printf "10k 3vp 1 3/p 1.5 2^p 2 _3^p 2 3%%p\\n" > "$tmp/input"
 compare dc
 printf "[la1+dsa*pla10>y]sy\\n0sa1\\nlyx\\n" > "$tmp/input"
 compare dc
+printf "x=2; x^3\\nfor(i=1;i<5;i++) print i\\n" > "$tmp/input"
+compare bc
+compare bc -c
+compare bc -s
+printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
+compare bc -l
+compare bc -cl
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
