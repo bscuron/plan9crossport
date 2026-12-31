@@ -192,7 +192,7 @@ const Engine = struct {
             },
             .field => {
                 const n = natural((try e.eval(node.x.?)).number);
-                if (n == 0) return e.splitRecord(try v.str(e.scratch));
+                if (n == 0) return e.splitRecord(try e.convert(v));
                 if (n > 10000000) return error.FieldTooLarge;
                 while (e.fields.items.len <= n) try e.fields.append(e.scratch, .{ .text = "" });
                 e.fields.items[n] = v;
@@ -209,7 +209,7 @@ const Engine = struct {
         var w = Io.Writer.Allocating.init(e.scratch);
         for (e.fields.items[1..], 0..) |v, i| {
             if (i != 0) try w.writer.writeAll(try e.setting("OFS"));
-            try w.writer.writeAll(try v.str(e.scratch));
+            try w.writer.writeAll(try e.convert(v));
         }
         e.fields.items[0] = Value.input(w.written());
         try e.set("NF", Value.count(e.fields.items.len - 1));
@@ -258,7 +258,7 @@ const Engine = struct {
     }
 
     fn string(e: *Engine, n: *Node) anyerror!Str {
-        return (try e.eval(n)).str(e.scratch);
+        return e.convert(try e.eval(n));
     }
     fn pattern(e: *Engine, n: *Node) anyerror!Str {
         return if (n.kind == .regex) n.text else e.string(n);
@@ -326,12 +326,12 @@ const Engine = struct {
         const x = try e.eval(n.x.?);
         if (eq(op, "&&")) return Value.boolean(x.truth() and (try e.eval(n.y.?)).truth());
         if (eq(op, "||")) return Value.boolean(x.truth() or (try e.eval(n.y.?)).truth());
-        if (eq(op, "in")) return Value.boolean((try e.array(n.y.?.text)).contains(try x.str(a)));
-        if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try x.str(a), try e.pattern(n.y.?))) != eq(op, "!~"));
+        if (eq(op, "in")) return Value.boolean((try e.array(n.y.?.text)).contains(try e.convert(x)));
+        if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try e.convert(x), try e.pattern(n.y.?))) != eq(op, "!~"));
         const y = try e.eval(n.y.?);
-        if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try x.str(a), try y.str(a) }));
+        if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try e.convert(x), try e.convert(y) }));
         if (oneOf(op, &.{ "==", "!=", "<", ">", "<=", ">=" })) {
-            const order = if (x.numeric and y.numeric) std.math.order(x.number, y.number) else std.mem.order(u8, try x.str(a), try y.str(a));
+            const order = if (x.numeric and y.numeric) std.math.order(x.number, y.number) else std.mem.order(u8, try e.convert(x), try e.convert(y));
             return Value.boolean(switch (op[0]) {
                 '=' => order == .eq,
                 '!' => order != .eq,
@@ -399,7 +399,7 @@ const Engine = struct {
         if (eq(name, "sin")) return Value.num(@sin(x.number));
         if (eq(name, "log")) return Value.num(@log(x.number));
         if (eq(name, "exp")) return Value.num(@exp(x.number));
-        const s = try x.str(a);
+        const s = try e.convert(x);
         if (eq(name, "close")) {
             e.streams.close(s);
             return Value.num(1);
@@ -437,7 +437,7 @@ const Engine = struct {
         const y = try e.eval(args[1]);
         if (eq(name, "atan2")) return Value.num(std.math.atan2(x.number, y.number));
         if (eq(name, "index")) {
-            const pos = std.mem.find(u8, s, try y.str(a)) orelse return Value.num(0);
+            const pos = std.mem.find(u8, s, try e.convert(y)) orelse return Value.num(0);
             return Value.count(1 + runeCount(s[0..pos]));
         }
         if (eq(name, "substr")) {
@@ -478,65 +478,138 @@ const Engine = struct {
         }
         return Value.count(count);
     }
+    fn convert(e: *Engine, v: Value) !Str {
+        if (v.text != null or v.number == @trunc(v.number)) return v.str(e.scratch);
+        const fmt = e.get("CONVFMT").text orelse "%.6g";
+        if (eq(fmt, "%.6g")) return v.str(e.scratch);
+        const f = try Format.parse(fmt);
+        var w = Io.Writer.Allocating.init(e.scratch);
+        try w.writer.writeAll(f.before);
+        if (f.verb != 0) try floatField(&w.writer, f, v.number);
+        try w.writer.writeAll(f.after);
+        return w.written();
+    }
+    fn fieldText(out: *Io.Writer, f: Format, prefix: Str, digits: Str, zeros: usize) !void {
+        const padding = f.width -| (prefix.len + digits.len + zeros);
+        if (!f.left and !f.zero) try out.splatByteAll(' ', padding);
+        try out.writeAll(prefix);
+        try out.splatByteAll('0', zeros + if (f.zero and !f.left) padding else 0);
+        try out.writeAll(digits);
+        if (f.left) try out.splatByteAll(' ', padding);
+    }
+    fn sign(f: Format, negative: bool) Str {
+        if (negative) return "-";
+        return switch (f.sign orelse 0) {
+            '+' => "+",
+            ' ' => " ",
+            else => "",
+        };
+    }
+    fn floatField(out: *Io.Writer, f: Format, num: f64) !void {
+        if (f.precision > 200) return error.InvalidFormat;
+        var buf: [600]u8 = undefined;
+        const digits = try f.render(&buf, @abs(num));
+        try fieldText(out, f, sign(f, std.math.signbit(num)), digits, 0);
+    }
+    fn formatNumber(e: *Engine, fmt: Str, i: *usize, args: []const *Node, j: *usize) anyerror!i32 {
+        if (i.* < fmt.len and fmt[i.*] == '*') {
+            if (j.* >= args.len) return error.MissingArgument;
+            i.* += 1;
+            const n = integer((try e.eval(args[j.*])).number);
+            j.* += 1;
+            return std.math.cast(i31, n) orelse error.InvalidFormat;
+        }
+        const start = i.*;
+        while (i.* < fmt.len and std.ascii.isDigit(fmt[i.*])) i.* += 1;
+        if (i.* == start) return 0;
+        return std.fmt.parseInt(i31, fmt[start..i.*], 10) catch return error.InvalidFormat;
+    }
     fn format(e: *Engine, args: []const *Node) !Str {
         if (args.len == 0) return error.MissingArgument;
-        const a = e.scratch;
         const fmt = try e.string(args[0]);
-        var w = Io.Writer.Allocating.init(a);
+        var w = Io.Writer.Allocating.init(e.scratch);
+        const out = &w.writer;
         var i: usize = 0;
         var j: usize = 1;
         while (i < fmt.len) {
-            if (fmt[i] != '%') {
-                try w.writer.writeByte(fmt[i]);
-                i += 1;
-                continue;
-            }
-            const start = i;
-            i += 1;
+            const next = std.mem.findScalarPos(u8, fmt, i, '%') orelse fmt.len;
+            try out.writeAll(fmt[i..next]);
+            if (next == fmt.len) break;
+            i = next + 1;
             if (i < fmt.len and fmt[i] == '%') {
-                try w.writer.writeByte('%');
+                try out.writeByte('%');
                 i += 1;
                 continue;
             }
-            while (i < fmt.len and std.mem.findScalar(u8, "+-0 #.123456789", fmt[i]) != null) i += 1;
+            var f = Format{};
+            while (i < fmt.len) : (i += 1) switch (fmt[i]) {
+                '+' => f.sign = '+',
+                ' ' => if (f.sign == null) {
+                    f.sign = ' ';
+                },
+                '0' => f.zero = true,
+                '-' => f.left = true,
+                '#' => f.alternate = true,
+                else => break,
+            };
+            const width = try e.formatNumber(fmt, &i, args, &j);
+            if (width < 0) f.left = true;
+            f.width = @abs(width);
+            var explicit = false;
+            if (i < fmt.len and fmt[i] == '.') {
+                i += 1;
+                const prec = try e.formatNumber(fmt, &i, args, &j);
+                if (prec >= 0) {
+                    explicit = true;
+                    f.precision = @intCast(prec);
+                }
+            }
+            var long = false;
+            while (i < fmt.len and std.mem.findScalar(u8, "hlL", fmt[i]) != null) : (i += 1) long = fmt[i] == 'l';
             if (i >= fmt.len or j >= args.len) return error.InvalidFormat;
-            const verb = fmt[i];
+            f.verb = fmt[i];
             i += 1;
             const v = try e.eval(args[j]);
             j += 1;
-            const spec = try std.mem.concat(a, u8, &.{ fmt[start .. i - 1], "f" });
-            var f = try Format.parse(spec);
-            const s: Str = switch (verb) {
-                's' => blk: {
-                    const value = try v.str(a);
-                    break :blk if (std.mem.findScalar(u8, spec, '.') != null) value[0..runeOffset(value, f.precision)] else value;
+            switch (f.verb) {
+                's' => {
+                    const value = try e.convert(v);
+                    try fieldText(out, f, "", if (explicit) value[0..@min(value.len, f.precision)] else value, 0);
                 },
-                'c' => blk: {
-                    var bytes: [4]u8 = undefined;
-                    const c: u21 = if (v.numeric) @intCast(@min(natural(v.number), 0x10ffff)) else if (utf.decode(v.text.?)) |r| r.value else 0;
-                    const n = try std.unicode.wtf8Encode(c, &bytes);
-                    break :blk try a.dupe(u8, bytes[0..n]);
+                'c' => {
+                    // The reference passes a single byte to C printf, even
+                    // for the first byte of a multibyte string.
+                    const byte: u8 = if (v.numeric) @truncate(@as(u64, @bitCast(integer(v.number)))) else if (v.text.?.len == 0) 0 else v.text.?[0];
+                    if (v.numeric and v.number == 0) try out.writeByte(0) else try fieldText(out, f, "", &.{byte}, 0);
                 },
-                'd', 'i' => try std.fmt.allocPrint(a, "{d}", .{integer(v.number)}),
-                'o' => try std.fmt.allocPrint(a, "{o}", .{@as(u64, @bitCast(integer(v.number)))}),
-                'x' => try std.fmt.allocPrint(a, "{x}", .{@as(u64, @bitCast(integer(v.number)))}),
-                'X' => try std.fmt.allocPrint(a, "{X}", .{@as(u64, @bitCast(integer(v.number)))}),
-                'f', 'g', 'G', 'e', 'E' => blk: {
-                    f.verb = verb;
-                    var buf: [600]u8 = undefined;
-                    const digits = try f.render(&buf, @abs(v.number));
-                    break :blk try std.mem.concat(a, u8, &.{ if (v.number < 0) "-" else "", digits });
+                'd', 'i', 'o', 'u', 'x', 'X' => {
+                    const signed = f.verb == 'd' or f.verb == 'i';
+                    const n = integer(v.number);
+                    const magnitude: u64 = if (signed) @abs(n) else if (long) @bitCast(n) else @as(u32, @truncate(@as(u64, @bitCast(n))));
+                    var buf: [32]u8 = undefined;
+                    const digits: Str = if (explicit and f.precision == 0 and magnitude == 0) "" else switch (f.verb) {
+                        'o' => try std.fmt.bufPrint(&buf, "{o}", .{magnitude}),
+                        'x' => try std.fmt.bufPrint(&buf, "{x}", .{magnitude}),
+                        'X' => try std.fmt.bufPrint(&buf, "{X}", .{magnitude}),
+                        else => try std.fmt.bufPrint(&buf, "{d}", .{magnitude}),
+                    };
+                    if (explicit) f.zero = false;
+                    const zeros = if (explicit) f.precision -| digits.len else 0;
+                    var prefix: Str = if (signed) sign(f, n < 0) else "";
+                    if (f.alternate) {
+                        if (f.verb == 'o' and zeros == 0 and (digits.len == 0 or digits[0] != '0')) prefix = "0";
+                        if (f.verb == 'x' and magnitude != 0) prefix = "0x";
+                        if (f.verb == 'X' and magnitude != 0) prefix = "0X";
+                    }
+                    try fieldText(out, f, prefix, digits, zeros);
                 },
+                'f', 'g', 'G', 'e', 'E' => try floatField(out, f, v.number),
                 else => return error.InvalidFormat,
-            };
-            const padding = f.width -| runeCount(s);
-            if (!f.left) try w.writer.splatByteAll(if (f.zero) '0' else ' ', padding);
-            try w.writer.writeAll(s);
-            if (f.left) try w.writer.splatByteAll(' ', padding);
+            }
         }
+        for (args[j..]) |n| _ = try e.eval(n);
         return w.written();
     }
-
     fn print(e: *Engine, out: *Io.Writer, args: []const *Node) !void {
         if (args.len == 0) try out.writeAll(e.record());
         for (args, 0..) |arg, i| {
