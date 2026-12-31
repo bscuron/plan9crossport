@@ -114,6 +114,48 @@ fn shove(init: std.process.Init, h: HWND, name: []const u8) !void {
     if (GetWindowRect(h, &box) == 0 or box.left != 50 or box.top != 65 or box.right != 370 or box.bottom != 235) return error.ShoveFailed;
     std.debug.print("xshove listing, absolute geometry and relative motion passed\n", .{});
 }
+// Queue mouse messages directly to the test manager. Never move the user's
+// real cursor or inject input into any application on the desktop.
+fn mouse(w: HWND, msg: u32, x: i32, y: i32) !void {
+    const xy = @as(isize, @intCast(y)) << 16 | x;
+    if (PostMessageW(w, msg, if (msg == 0x205) 0 else 2, xy) == 0) return error.PostFailed;
+}
+fn expectBox(client: HWND, want: Rect) !void {
+    var actual: Rect = undefined;
+    for (0..60) |_| {
+        if (GetWindowRect(client, &actual) == 0) return error.LostClient;
+        if (std.meta.eql(want, actual)) return;
+        Sleep(50);
+    }
+    std.debug.print("rio gesture expected {}, got {}\n", .{ want, actual });
+    return error.GestureFailed;
+}
+fn gestures(host: HWND, client: HWND) !void {
+    var r: Rect = undefined;
+    var area: Rect = undefined;
+    if (GetWindowRect(client, &r) == 0 or GetWindowRect(host, &area) == 0) return error.LostClient;
+    const x = r.left - area.left;
+    const y = r.top - area.top;
+    // Reshape requires a complete pick before the second press begins
+    // the sweep. Sweep in reverse to check the rectangle normalization.
+    if (PostMessageW(host, 0x111, 11, -1) == 0) return error.PostFailed;
+    try mouse(host, 0x204, x + 30, y + 30);
+    try mouse(host, 0x205, x + 30, y + 30);
+    try mouse(host, 0x204, x + 220, y + 150);
+    try mouse(host, 0x200, x + 10, y + 10);
+    try mouse(host, 0x205, x + 10, y + 10);
+    const shaped = Rect{ .left = r.left + 14, .top = r.top + 14, .right = r.left + 216, .bottom = r.top + 146 };
+    try expectBox(client, shaped);
+    // Move starts immediately on the target press, with no intervening
+    // release. The pointer must keep its offset within the window.
+    if (PostMessageW(host, 0x111, 10, -1) == 0) return error.PostFailed;
+    try mouse(host, 0x204, x + 60, y + 60);
+    try mouse(host, 0x200, x + 74, y + 83);
+    try mouse(host, 0x205, x + 74, y + 83);
+    try expectBox(client, .{ .left = shaped.left + 14, .top = shaped.top + 23, .right = shaped.right + 14, .bottom = shaped.bottom + 23 });
+    std.debug.print("Reshape selection and Move drag passed\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
@@ -151,6 +193,8 @@ pub fn main(init: std.process.Init) !void {
     Sleep(500);
     try tile(w, first, second);
     std.debug.print("tile passed\n", .{});
+    try gestures(w, first);
+    try tile(w, first, second);
     try focus(w, first, second);
     std.debug.print("focus passed\n", .{});
     try send(w, 5);

@@ -420,9 +420,13 @@ Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
 Press Escape in 9term to hold typed input. The active frame turns dark
 blue. Press Escape again to send complete lines and resume normal input.
-The `-term` option sets a different command line. **Move**, **Reshape**, **Hide** and **Delete** first
-ask you to pick a window with the right button. Delete requests a normal
-application close. The most recently hidden window appears first below Hide.
+The `-term` option sets a different command line.
+
+For **Move**, press the right button inside the window and keep it held
+while dragging to the new location. For **Reshape**, click and release
+the right button on the same window, then draw its new rectangle with a
+second right-button drag. **Hide** and **Delete** also use a right click to
+pick the target. Delete requests a normal application close. The most recently hidden window appears first below Hide.
 To move a window to another virtual desktop, hide it, switch desktops and
 choose its title from the right-button menu.
 The menu remembers your last selection. Drag a border with the right button
