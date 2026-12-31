@@ -124,7 +124,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Pending |
 | `src/cmd/9pserve.c` | 1 | Partial (Unix or TCP listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
-| `src/cmd/9term` | 22 | Partial (X11 9term, PTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection, middle-button send and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Complete Acme event handling, menus, completion, resizing and other displays pending) |
+| `src/cmd/9term` | 22 | Partial (X11 and Win32 9term, POSIX PTY and Windows ConPTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection, middle-button send and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Windows execution, Windows wintext snapshots, complete Acme event handling, menus, completion, terminal escapes and resizing pending) |
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
 | `src/cmd/acme` | 37 | Partial (9P window service and optional single-pane X11 and Win32 editing, main and alternate fonts, tab widths, Unicode addresses, selection, body, tag, event and control files. Get and Put check for unsaved or conflicting changes. Columns, command execution and full control language pending) |
@@ -235,7 +235,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sha1sum.c` | 1 | Partial |
 | `src/cmd/sleep.c` | 1 | Partial |
 | `src/cmd/smugfs` | 16 | Pending |
-| `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers and verbose logging. INCR, large transfers and native macOS clipboard sync pending) |
+| `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. Windows execution, INCR, large transfers and native macOS clipboard sync pending) |
 | `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
 | `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial |

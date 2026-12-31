@@ -9,7 +9,7 @@ const File = Io.File;
 const Env = std.process.Environ.Map;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
-pub const supported = os == .openbsd or os == .linux or os == .macos or os == .freebsd;
+pub const supported = os == .windows or os == .openbsd or os == .linux or os == .macos or os == .freebsd;
 pub const helper = "--9term-attach";
 pub const Size = extern struct { rows: u16, cols: u16, width: u16, height: u16 };
 fn ioctl(fd: posix.fd_t, request: u32, arg: usize) !void {
@@ -60,7 +60,7 @@ const Pair = struct {
     }
 };
 pub fn attach(io: Io, a: Alloc, args: []const [:0]const u8) !u8 {
-    if (!supported) return error.UnsupportedPlatform;
+    if (!supported or os == .windows) return error.UnsupportedPlatform;
     if (args.len == 0) return error.Usage;
     if (posix.errno(posix.system.setsid()) != .SUCCESS) return error.Session;
     try ioctl(0, if (os == .linux) posix.T.IOCSCTTY else 0x20007461, 0);
@@ -69,7 +69,8 @@ pub fn attach(io: Io, a: Alloc, args: []const [:0]const u8) !u8 {
     for (args, 0..) |arg, i| argv[i] = arg;
     return std.process.replace(io, .{ .argv = argv });
 }
-pub const Session = struct {
+pub const Session = if (os == .windows) @import("conpty.zig").Session else PosixSession;
+const PosixSession = struct {
     master: File,
     child: std.process.Child,
     io: Io,
@@ -115,3 +116,6 @@ pub const Session = struct {
         return t.lflag.ICANON and t.lflag.ECHO;
     }
 };
+test {
+    _ = @import("conpty.zig");
+}

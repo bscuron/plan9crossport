@@ -1,0 +1,177 @@
+// Native Windows pseudoconsole backend. Resolve ConPTY functions at runtime
+// so other commands in the same executable can run on older Windows releases.
+const std = @import("std");
+const win = std.os.windows;
+const Io = std.Io;
+const Env = std.process.Environ.Map;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const Handle = win.HANDLE;
+const Coord = extern struct { x: i16, y: i16 };
+const Startup = extern struct { base: win.STARTUPINFOW, attributes: *anyopaque };
+const Create = *const fn (Coord, Handle, Handle, u32, *Handle) callconv(.winapi) i32;
+const Close = *const fn (Handle) callconv(.winapi) void;
+const api = struct {
+    extern "kernel32" fn GetModuleHandleW([*:0]const u16) callconv(.winapi) ?win.HMODULE;
+    extern "kernel32" fn GetProcAddress(win.HMODULE, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn CreatePipe(*Handle, *Handle, ?*anyopaque, u32) callconv(.winapi) i32;
+    extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
+    extern "kernel32" fn InitializeProcThreadAttributeList(?*anyopaque, u32, u32, *usize) callconv(.winapi) i32;
+    extern "kernel32" fn DeleteProcThreadAttributeList(*anyopaque) callconv(.winapi) void;
+    extern "kernel32" fn UpdateProcThreadAttribute(*anyopaque, u32, usize, *anyopaque, usize, ?*anyopaque, ?*usize) callconv(.winapi) i32;
+    extern "kernel32" fn PeekNamedPipe(Handle, ?*anyopaque, u32, ?*u32, *u32, ?*u32) callconv(.winapi) i32;
+    extern "kernel32" fn ReadFile(Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
+};
+// Quote for the Windows C runtime. Backslash runs are doubled before a
+// literal quote or the closing delimiter, and preserved elsewhere.
+fn argument(out: *Io.Writer, s: Str) !void {
+    if (s.len > 0 and std.mem.findAny(u8, s, " \t\"") == null) return out.writeAll(s);
+    try out.writeByte('"');
+    var slashes: usize = 0;
+    for (s) |c| {
+        if (c == '\\') {
+            slashes += 1;
+            continue;
+        }
+        try out.splatByteAll('\\', if (c == '"') 2 * slashes + 1 else slashes);
+        try out.writeByte(c);
+        slashes = 0;
+    }
+    try out.splatByteAll('\\', 2 * slashes);
+    try out.writeByte('"');
+}
+fn commandLine(a: Alloc, cmd: []const [:0]const u8, env: *const Env) ![:0]u16 {
+    var bytes = Io.Writer.Allocating.init(a);
+    defer bytes.deinit();
+    if (cmd.len == 0) try argument(&bytes.writer, env.get("SHELL") orelse env.get("COMSPEC") orelse "cmd.exe") else for (cmd, 0..) |arg, i| {
+        if (i != 0) try bytes.writer.writeByte(' ');
+        try argument(&bytes.writer, arg);
+    }
+    return std.unicode.wtf8ToWtf16LeAllocZ(a, bytes.written());
+}
+pub const Session = struct {
+    input: Handle,
+    output: Handle,
+    child: Handle,
+    console: Handle,
+    close: Close,
+    io: Io,
+    pub fn start(io: Io, a: Alloc, env: *const Env, _: Str, program: Str, command: []const [:0]const u8, size: @import("pty.zig").Size) !Session {
+        const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernel32.dll")) orelse return error.NoKernel;
+        const create: Create = @ptrCast(api.GetProcAddress(module, "CreatePseudoConsole") orelse return error.ConPtyUnavailable);
+        const close: Close = @ptrCast(api.GetProcAddress(module, "ClosePseudoConsole") orelse return error.ConPtyUnavailable);
+        var input: Handle = undefined;
+        var reader: Handle = undefined;
+        if (api.CreatePipe(&reader, &input, null, 0) == 0) return error.InputPipe;
+        defer _ = api.CloseHandle(reader);
+        errdefer _ = api.CloseHandle(input);
+        var output: Handle = undefined;
+        var writer: Handle = undefined;
+        if (api.CreatePipe(&output, &writer, null, 0) == 0) return error.OutputPipe;
+        defer _ = api.CloseHandle(writer);
+        errdefer _ = api.CloseHandle(output);
+        var console: Handle = undefined;
+        if (create(.{ .x = @intCast(size.cols), .y = @intCast(size.rows) }, reader, writer, 0, &console) < 0) return error.CreatePseudoConsole;
+        errdefer close(console);
+        var n: usize = 0;
+        _ = api.InitializeProcThreadAttributeList(null, 1, 0, &n);
+        if (n == 0) return error.AttributeList;
+        const attributes = try a.alignedAlloc(u8, .of(usize), n);
+        defer a.free(attributes);
+        if (api.InitializeProcThreadAttributeList(attributes.ptr, 1, 0, &n) == 0) return error.AttributeList;
+        defer api.DeleteProcThreadAttributeList(attributes.ptr);
+        const pseudo_console = 0x00020016;
+        if (api.UpdateProcThreadAttribute(attributes.ptr, 0, pseudo_console, console, @sizeOf(Handle), null, null) == 0) return error.AttachConsole;
+        var startup = Startup{ .base = std.mem.zeroes(win.STARTUPINFOW), .attributes = attributes.ptr };
+        startup.base.cb = @sizeOf(Startup);
+        const line = try commandLine(a, command, env);
+        defer a.free(line);
+        var vars = try env.clone(a);
+        defer vars.deinit();
+        try vars.put("TERM", "dumb");
+        try vars.put("termprog", program);
+        try vars.put("TERM_PROGRAM", program);
+        const block = try vars.createWindowsBlock(a, .{});
+        defer block.deinit(a);
+        var process: win.PROCESS.INFORMATION = undefined;
+        if (!win.kernel32.CreateProcessW(null, line.ptr, null, null, .FALSE, .{ .extended_startupinfo_present = true, .create_unicode_environment = true }, block.slice.ptr, null, &startup.base, &process).toBool()) return error.CreateProcess;
+        _ = api.CloseHandle(process.hThread);
+        return .{ .io = io, .child = process.hProcess, .input = input, .output = output, .console = console, .close = close };
+    }
+    pub fn deinit(s: *Session) void {
+        _ = api.CloseHandle(s.input);
+        _ = api.CloseHandle(s.output);
+        s.close(s.console);
+        _ = api.CloseHandle(s.child);
+    }
+    fn write(s: *Session, bytes: Str) !void {
+        var remaining = bytes;
+        while (remaining.len != 0) {
+            var n: u32 = 0;
+            if (api.WriteFile(s.input, remaining.ptr, @intCast(@min(4096, remaining.len)), &n, null) == 0 or n == 0) return error.Closed;
+            remaining = remaining[n..];
+        }
+    }
+    pub fn send(s: *Session, bytes: Str) !void {
+        var iter = std.mem.splitScalar(u8, bytes, '\n');
+        try s.write(iter.first());
+        while (iter.next()) |part| {
+            try s.write("\r");
+            try s.write(part);
+        }
+    }
+    pub fn ready(s: *Session) bool {
+        var pending: u32 = 0;
+        return api.PeekNamedPipe(s.output, null, 0, null, &pending, null) == 0 or pending > 0 or api.WaitForSingleObject(s.child, 0) == 0;
+    }
+    pub fn read(s: *Session, buf: []u8) !usize {
+        while (true) {
+            var count: u32 = 0;
+            if (api.PeekNamedPipe(s.output, null, 0, null, &count, null) == 0) return 0;
+            if (count != 0) {
+                var n: u32 = 0;
+                if (api.ReadFile(s.output, buf.ptr, @intCast(@min(buf.len, count)), &n, null) == 0) return 0;
+                return n;
+            }
+            if (api.WaitForSingleObject(s.child, 0) == 0) return 0;
+            try Io.sleep(s.io, .fromMilliseconds(10), .awake);
+        }
+    }
+    pub fn cooked(_: *Session) bool {
+        return false;
+    }
+};
+test "Windows process arguments preserve spaces, quotes and trailing slashes" {
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    for ([_]Str{ "example.exe", "", "a b\\", "a\\\"b", "plain\\" }) |arg| {
+        if (out.end > 0) try out.writeByte(' ');
+        try argument(&out, arg);
+    }
+    try std.testing.expectEqualStrings("example.exe \"\" \"a b\\\\\" \"a\\\\\\\"b\" plain\\", out.buffered());
+}
+test "ConPTY child output and terminal environment on Windows" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    var child = try Session.start(t.io, t.allocator, &env, "", "9term", &.{ "cmd.exe", "/d", "/q", "/c", "echo", "%TERM_PROGRAM%" }, .{ .rows = 25, .cols = 80, .width = 720, .height = 440 });
+    defer child.deinit();
+    var result = Io.Writer.Allocating.init(t.allocator);
+    defer result.deinit();
+    const start = Io.Timestamp.now(t.io, .awake);
+    while (start.durationTo(Io.Timestamp.now(t.io, .awake)).toMilliseconds() < 10000) {
+        if (!child.ready()) {
+            try Io.sleep(t.io, .fromMilliseconds(10), .awake);
+            continue;
+        }
+        var buf: [4096]u8 = undefined;
+        const n = try child.read(&buf);
+        if (n == 0) break;
+        try result.writer.writeAll(buf[0..n]);
+        if (std.mem.find(u8, result.written(), "9term") != null) return;
+    }
+    return error.NoConsoleOutput;
+}

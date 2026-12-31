@@ -6,7 +6,8 @@ const Str = []const u8;
 const d = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Font = @import("font.zig").Font;
-const Window = @import("xwindow.zig");
+const Window = @import("window.zig").Window;
+const windows = @import("builtin").os.tag == .windows;
 const pty = @import("pty.zig");
 const utf = @import("utf.zig");
 const Runes = std.ArrayList(u21);
@@ -363,7 +364,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     defer win.close();
     var namebuf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&namebuf, "9term-text.{d}", .{std.Thread.getCurrentId()});
-    var service: ?@import("post9p.zig").Service = @import("post9p.zig").listen(io, a, env.get("USER") orelse "none", &env, name) catch null;
+    var service: ?@import("post9p.zig").Service = if (windows) null else @import("post9p.zig").listen(io, a, env.get("USER") orelse "none", &env, name) catch null;
     defer if (service) |*s| s.deinit(io);
     var clients: Io.Group = .init;
     defer clients.cancel(io);
@@ -383,25 +384,36 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             try win.present(screen);
             dirty = false;
         }
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = win.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = session.master.handle, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (service) |s| s.listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 },
-        };
-        const buffered = win.input.interface.bufferedLen() > 0;
-        _ = try std.posix.poll(&fds, if (buffered) 0 else -1);
-        if (fds[1].revents != 0) {
+        var keyboard = false;
+        var output = false;
+        var capture = false;
+        if (windows) {
+            output = session.ready();
+            keyboard = try win.waitEvent(if (output) 0 else 10);
+        } else {
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = win.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = session.master.handle, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = if (service) |s| s.listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const buffered = win.input.interface.bufferedLen() > 0;
+            _ = try std.posix.poll(&fds, if (buffered) 0 else -1);
+            keyboard = buffered or fds[0].revents != 0;
+            output = fds[1].revents != 0;
+            capture = fds[2].revents != 0;
+        }
+        if (output) {
             var buf: [8192]u8 = undefined;
             const n = try session.read(&buf);
             if (n == 0) return 0;
             try text.receive(buf[0..n]);
             dirty = true;
         }
-        if (fds[2].revents != 0) {
+        if (!windows and capture) {
             if (dirty) try grid.layout(&text);
             try snapshot(&clients, &service.?.listener, io, &text, &grid);
         }
-        if (buffered or fds[0].revents != 0) switch (try win.event()) {
+        if (keyboard) switch (try win.event()) {
             .ignored => {},
             .close => return 0,
             .expose => try win.present(screen),
