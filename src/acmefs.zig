@@ -45,7 +45,7 @@ const Node = struct {
             .root => "/",
             .dir => h.windows.items[n.id - 1].number,
             else => @tagName(n.kind),
-        }, .qid = n.qid(), .uid = h.user, .gid = h.user, .mode = if (n.directory()) 0x80000140 else if (n.kind == .index or n.kind == .rdsel) 0o400 else 0o600 };
+        }, .qid = n.qid(), .uid = h.user, .gid = h.user, .mode = if (n.directory()) 0x80000140 else if (n.kind == .index or n.kind == .rdsel) 0o400 else if (n.kind == .wrsel) 0o200 else 0o600 };
     }
 };
 const Stamp = @import("metadata.zig").Stamp;
@@ -80,10 +80,10 @@ const Window = struct {
     const Change = struct {
         at: usize,
         before: Str,
-        after: Str,
+        after: Buffer,
         fn free(c: Change, a: Alloc) void {
             a.free(c.before);
-            a.free(c.after);
+            a.free(c.after.allocatedSlice());
         }
     };
     fn resetHistory(w: *Window, a: Alloc) void {
@@ -93,13 +93,16 @@ const Window = struct {
         w.saved_revision = if (w.dirty) null else 0;
     }
     fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
+        return w.replaceFrom(h, where, data, 'K');
+    }
+    fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
         if (where.start == where.end and data.len == 0) return;
         const old = try h.a.dupe(u8, w.body.items[where.start..where.end]);
         errdefer h.a.free(old);
         const new = try h.a.dupe(u8, data);
         errdefer h.a.free(new);
         try w.changes.ensureUnusedCapacity(h.a, 1);
-        try w.editFrom(h, where, new, 'K');
+        try w.editFrom(h, where, new, source);
         if (w.saved_revision) |n| if (n > w.revision) {
             w.saved_revision = null;
         };
@@ -109,14 +112,14 @@ const Window = struct {
             w.revision -= 1;
             if (w.saved_revision) |n| w.saved_revision = if (n == 0) null else n - 1;
         }
-        w.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = new });
+        w.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = Buffer.fromOwnedSlice(new) });
         w.revision += 1;
     }
     fn history(w: *Window, h: *Host, redo: bool) !void {
         if (if (redo) w.revision >= w.changes.items.len else w.revision == 0) return;
         const c = w.changes.items[if (redo) w.revision else w.revision - 1];
-        const from = if (redo) c.before else c.after;
-        const to = if (redo) c.after else c.before;
+        const from = if (redo) c.before else c.after.items;
+        const to = if (redo) c.after.items else c.before;
         try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
         const pos = c.at + to.len;
         w.dot = .{ .start = pos, .end = pos };
@@ -338,7 +341,6 @@ const Window = struct {
             .addr => w.addr = try @import("sam.zig").resolveAddress(h.a, w.body.items, w.addr, bytes),
             .tag => try w.tag.appendSlice(h.a, bytes),
             .body => try w.edit(h, .{ .start = w.body.items.len, .end = w.body.items.len }, bytes),
-            .wrsel => try w.edit(h, w.dot, bytes),
             .data, .xdata => try w.edit(h, w.addr, bytes),
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
@@ -481,7 +483,47 @@ const Host = struct {
         try lib.serve(h.io, in, out, .{ .mutex = &h.mutex }, &s, Session.dispatch);
     }
 };
-const Fid = struct { node: Node = .{}, mode: ?u8 = null, dir: lib.DirReader = .{} };
+const Fid = struct {
+    node: Node = .{},
+    mode: ?u8 = null,
+    dir: lib.DirReader = .{},
+    snapshot: ?Str = null,
+    output: Range = zero,
+    generation: u64 = 0,
+    marked: bool = false,
+
+    fn openSelection(f: *Fid, h: *Host, w: *Window) !void {
+        if (f.node.kind == .rdsel) {
+            f.snapshot = try h.a.dupe(u8, w.body.items[w.dot.start..w.dot.end]);
+            return;
+        }
+        f.marked = w.dot.start != w.dot.end;
+        try w.replaceFrom(h, w.dot, "", 'F');
+        f.output = w.dot;
+        f.generation = w.generation;
+        h.changed = true;
+    }
+    fn writeSelection(f: *Fid, h: *Host, w: *Window, bytes: Str) !void {
+        // A cursor move doesn't redirect an open wrsel. An intervening
+        // edit invalidates the byte offset and must not be overwritten.
+        if (w.generation != f.generation) return error.SelectionChanged;
+        if (bytes.len == 0) return;
+        const at = Range{ .start = f.output.end, .end = f.output.end };
+        if (f.marked and w.revision != 0 and w.saved_revision != w.revision) {
+            // Keep a single undo record even across many protocol frames.
+            const replacement = &w.changes.items[w.revision - 1].after;
+            try replacement.ensureUnusedCapacity(h.a, bytes.len);
+            try w.editFrom(h, at, bytes, 'F');
+            replacement.appendSliceAssumeCapacity(bytes);
+        } else {
+            try w.replaceFrom(h, at, bytes, 'F');
+            f.marked = true;
+        }
+        f.generation = w.generation;
+        f.output.end += bytes.len;
+        h.changed = true;
+    }
+};
 const Listing = struct {
     h: *Host,
     node: Node,
@@ -506,6 +548,14 @@ const Session = struct {
     buf: [lib.max_frame]u8 = undefined,
     reply: Buffer = .empty,
     fn drop(s: *Session, f: Fid) void {
+        if (f.snapshot) |snapshot| s.h.a.free(snapshot);
+        if (f.node.kind == .wrsel and f.mode != null) {
+            const w = s.h.get(f.node.id) orelse return;
+            if (w.generation == f.generation) {
+                w.dot = f.output;
+                s.h.changed = true;
+            }
+        }
         if (f.node.kind == .event and f.mode != null) {
             const w = s.h.windows.items[f.node.id - 1];
             w.readers -= 1;
@@ -580,7 +630,7 @@ const Session = struct {
                 if (n.kind == .data) w.addr.end = w.addr.start;
                 return text[0..len];
             },
-            .rdsel => return slice(body[w.dot.start..w.dot.end], t.offset, buf.len),
+            .rdsel => return slice(f.snapshot.?, t.offset, buf.len),
             .event => {
                 while (w.events.items.len == 0 and !w.deleted) try h.ready.wait(h.io, &h.mutex);
                 const len = @min(w.events.items.len, buf.len);
@@ -624,6 +674,8 @@ const Session = struct {
             .Topen => {
                 const mode = t.mode & 3;
                 if (f.mode != null or ((n.directory() or n.kind == .index or n.kind == .rdsel) and mode != 0)) return failure("permission denied");
+                if (n.kind == .wrsel and mode != 1) return failure("permission denied");
+                if (n.kind == .rdsel or n.kind == .wrsel) try f.openSelection(h, h.get(n.id).?);
                 if (n.kind == .event) h.get(n.id).?.readers += 1;
                 f.mode = mode;
                 return .{ .kind = .Ropen, .qid = n.qid(), .iounit = s.limit - 24 };
@@ -635,7 +687,7 @@ const Session = struct {
             .Twrite => {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
                 const w = h.get(n.id) orelse return failure("window deleted");
-                w.write(h, n.kind, t.data) catch |err| return failure(@errorName(err));
+                (if (n.kind == .wrsel) f.writeSelection(h, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(@errorName(err));
                 return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
             },
             else => return failure("permission denied"),
@@ -2616,4 +2668,37 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try t.expect(loaded.fixed and loaded.dirty and loaded.crlf);
     try t.expectEqualStrings("updated", restored.get(2).?.body.items);
     try t.expectEqualStrings(file, try restored.get(2).?.path());
+}
+
+test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.edit(&h, zero, "xyλz");
+    w.dot = .{ .start = 1, .end = 4 };
+    var s = Session{ .h = &h };
+    defer s.reset();
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .rdsel, .id = w.id } });
+    try s.fids.put(h.a, 2, .{ .node = .{ .kind = .wrsel, .id = w.id } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 0 }, h.io);
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
+    try t.expectEqualStrings("xz", w.body.items);
+    _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "α" }, h.io);
+    w.dot = zero;
+    _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "β" }, h.io);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
+    try t.expectEqualStrings("xαβz", w.body.items);
+    try t.expectEqualStrings("αβ", w.body.items[w.dot.start..w.dot.end]);
+    const old = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 100 }, h.io);
+    try t.expectEqualStrings("yλ", old.data);
+    try w.history(&h, false);
+    try t.expectEqualStrings("xyλz", w.body.items);
+    try w.history(&h, true);
+    try t.expectEqualStrings("xαβz", w.body.items);
+    w.dot = .{ .start = 1, .end = 5 };
+    try s.fids.put(h.a, 2, .{ .node = .{ .kind = .wrsel, .id = w.id } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
+    try t.expectEqualStrings("xz", w.body.items);
 }

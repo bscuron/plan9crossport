@@ -37,6 +37,14 @@ for client in "$PLAN9/bin/9p" "$bin/9p"; do
     "$client" read acme/"$id"/ctl | grep -q 'lucm/'
     printf 'menu\nfont var\n' | "$client" write acme/"$id"/ctl
     "$client" read acme/"$id"/tag | grep -q ' Put .*| Look λ$'
+    printf 'start' | "$client" write acme/"$id"/body
+    printf '#1,#4' | "$client" write acme/"$id"/addr
+    printf 'dot=addr' | "$client" write acme/"$id"/ctl
+    printf 'αλ' | "$client" write acme/"$id"/wrsel
+    test "$("$client" read acme/"$id"/body)" = sαλt
+    test "$("$client" read acme/"$id"/rdsel)" = αλ
+    "$client" write acme/"$id"/wrsel </dev/null
+    test "$("$client" read acme/"$id"/body)" = st
     printf delete | "$client" write acme/"$id"/ctl
     if "$client" read acme/index | grep -q '/work '; then exit 1; fi
 done
