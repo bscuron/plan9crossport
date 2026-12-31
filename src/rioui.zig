@@ -46,6 +46,38 @@ extern "user32" fn DestroyCursor(Handle) callconv(.winapi) i32;
 const shapes = @import("riocursors.zig");
 pub const Pointer = enum { target, aim, box };
 threadlocal var pointers: [3]?Handle = @splat(null);
+// Wine can dispatch WM_SETCURSOR to the client under a grab. Publish
+// the shape on rio's own window for cooperating terminals. Cursor handles
+// remain local to each process.
+const grab_property = wide("_9WM_CURSOR");
+extern "user32" fn SetPropW(HWND, Wide, Handle) callconv(.winapi) i32;
+extern "user32" fn RemovePropW(HWND, Wide) callconv(.winapi) ?Handle;
+extern "user32" fn GetPropW(HWND, Wide) callconv(.winapi) ?Handle;
+extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
+extern "user32" fn WindowFromPoint(Point) callconv(.winapi) ?HWND;
+extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
+extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
+
+pub fn grabPointer(host: HWND, kind: ?Pointer) void {
+    if (kind) |shape| {
+        _ = SetPropW(host, grab_property, @ptrFromInt(@as(usize, @backingInt(shape)) + 1));
+        pointer(shape);
+    } else if (RemovePropW(host, grab_property) == null) return;
+    // Update the cursor even if the pointer stays still during the press.
+    var p: Point = undefined;
+    if (GetCursorPos(&p) == 0) return;
+    const under = WindowFromPoint(p) orelse return;
+    var name: [32]u16 = undefined;
+    const n = GetClassNameW(under, &name, name.len);
+    if (n > 0 and std.mem.eql(u16, name[0..@intCast(n)], wide("Plan9ZigFramebuffer")))
+        _ = PostMessageW(under, 0x20, @intFromPtr(under), 1);
+}
+pub fn clientPointer(host: HWND) bool {
+    const id = @intFromPtr(GetPropW(host, grab_property) orelse return false);
+    if (id == 0 or id > pointers.len) return false;
+    pointer(@fromBackingInt(@intCast(id - 1)));
+    return true;
+}
 pub fn pointer(kind: Pointer) void {
     const slot = &pointers[@backingInt(kind)];
     if (slot.* == null) {
@@ -339,7 +371,8 @@ fn outline(host: HWND) void {
     _ = ClientToScreen(host, &p);
     preview(host, p.x, p.y, r.right - r.left, r.bottom - r.top);
 }
-fn cancel(_: HWND) void {
+fn cancel(host: HWND) void {
+    grabPointer(host, null);
     clearOutline();
     state.mode = .idle;
     if (state.popup) |menu| {
@@ -362,7 +395,7 @@ pub fn sweep(host: HWND, command: usize) void {
     state.mode = .aim;
     state.command = command;
     _ = SetCapture(host);
-    pointer(.aim);
+    grabPointer(host, .aim);
 }
 pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
     const bits: usize = @bitCast(l);
@@ -434,7 +467,7 @@ fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
         state.start = p;
         state.end = p;
         state.mode = .drag;
-        pointer(.box);
+        grabPointer(host, .box);
         outline(host);
         return 0;
     }
