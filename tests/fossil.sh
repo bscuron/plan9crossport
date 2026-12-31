@@ -19,3 +19,8 @@ if dd if=/dev/zero bs=1024 count=1 2>/dev/null | "$nine" fossil/conf -w image 2>
 "$nine" fossil/conf image >out
 cmp conf out
 test "$("$nine" fossil/last image)" = vac:da39a3ee5e6b4b0d3255bfef95601890afd80709
+"$nine" fossil/flchk -f -v image >out
+grep -q 'lost=0(0.0%)' out
+grep -qx '/active/' out
+grep -qx '/archive/' out
+grep -qx '/snapshot/' out

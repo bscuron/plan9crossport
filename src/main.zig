@@ -110,6 +110,10 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"venti/printarenapart", .@"venti/rdarena", .@"venti/verifyarena" => return @import("ventiarena.zig").run(io, alloc, env.get("timezone"), cmd, args, out),
         .@"venti/devnull", .@"venti/ro" => return @import("ventisrv.zig").run(io, alloc, env, cmd == .@"venti/ro", args),
         .@"venti/readfile", .@"venti/writefile", .@"venti/read", .@"venti/write", .@"venti/sync", .@"venti/root", .@"venti/mkroot" => return @import("venticmd.zig").run(io, alloc, env, cmd, args, out),
+        .@"fossil/flchk" => {
+            try @import("fossilcheck.zig").run(io, alloc, env, args, out);
+            return 0;
+        },
         .@"fossil/conf", .@"fossil/flfmt", .@"fossil/last" => return @import("fossilcmd.zig").run(io, alloc, cmd, args, out),
         .vnfs => return @import("vnfs.zig").run(io, alloc, env, args, out),
         .disknfs => return @import("disknfs.zig").run(io, alloc, args, out),

@@ -315,7 +315,137 @@ test "Fossil fresh filesystem contains three directories and preserves configura
         try image.read(4, b[0..size]);
         const m = try vac.Meta.init(b[0..size]);
         for ([_]Str{ "active", "archive", "snapshot" }, 0..) |name, i| try t.expectEqualStrings(name, (try m.get(i)).name);
+        const reader = Reader{ .image = image };
+        var it = try Iterator.init(t.allocator, &reader, try reader.root(b[0..size]));
+        defer it.deinit();
+        for ([_]Str{ "snapshot", "archive", "active" }) |name| {
+            const item = (try it.next()).?;
+            try t.expectEqualStrings(name, item.dir.name);
+            try t.expect(item.children != null);
+        }
+        try t.expect(try it.next() == null);
         try disk.read(config_offset, b[0..config_magic.len]);
         try t.expectEqualStrings(config_magic, b[0..config_magic.len]);
     }
 }
+
+/// Traverses local copy-on-write trees and Venti links. A caller may supply
+/// a shared disk cache, but must serialize overlapping use of a Venti client.
+pub const Reader = struct {
+    image: Image,
+    client: ?*vt.Client = null,
+
+    pub fn block(r: *const Reader, link: vt.Score, kind: u8, tag: u32, buf: []u8) !void {
+        if (buf.len > r.image.header.block_size) return error.InvalidBlockSize;
+        if (local(link)) |addr| {
+            const l = try r.image.label(addr);
+            if (l.state == 0 or l.state == Label.bad or l.kind != kind or l.tag != tag) return error.BadLabel;
+            try r.image.read(addr, buf);
+        } else if (mem.eql(u8, &link, &vt.empty)) vt.extend(kind, buf, 0) else {
+            const c = r.client orelse return error.NoVentiAddress;
+            const raw = try c.read(link, kind, buf);
+            vt.extend(kind, buf, raw.len);
+        }
+    }
+
+    pub fn leaf(r: *const Reader, e: Entry, index: u64, scratch: []u8) !Str {
+        const f = e.file;
+        if (f.dsize > scratch.len or f.psize > scratch.len or f.dsize < 256 or f.psize < 256) return error.InvalidBlockSize;
+        const per = f.psize / 20;
+        var path: [7]usize = undefined;
+        const depth = f.kind & 7;
+        var remaining = index;
+        for (path[0..depth]) |*i| {
+            i.* = @intCast(remaining % per);
+            remaining /= per;
+        }
+        if (remaining != 0) return error.BadIndex;
+        var link = f.link;
+        var level = depth;
+        while (level != 0) : (level -= 1) {
+            try r.block(link, (f.kind & 8) + level, e.tag, scratch[0..f.psize]);
+            link = scratch[path[level - 1] * 20 ..][0..20].*;
+        }
+        const dest = scratch[0..f.dsize];
+        try r.block(link, f.kind & 8, e.tag, dest);
+        return dest;
+    }
+
+    pub fn readAt(r: *const Reader, e: Entry, pos: u64, buf: []u8, scratch: []u8) !usize {
+        if (e.file.dsize == 0) return error.InvalidBlockSize;
+        const len: usize = @intCast(@min(buf.len, e.file.size -| pos));
+        var n: usize = 0;
+        while (n < len) {
+            const at = pos + n;
+            const b = try r.leaf(e, at / e.file.dsize, scratch);
+            const start: usize = @intCast(at % e.file.dsize);
+            const take = @min(b.len - start, len - n);
+            @memcpy(buf[n..][0..take], b[start..][0..take]);
+            n += take;
+        }
+        return n;
+    }
+
+    pub fn root(r: *const Reader, scratch: []u8) !Pair {
+        const addr = r.image.super.active;
+        try r.block(reference(addr), vt.dir_type, 1, scratch);
+        const e = try Entry.unpack(scratch[0..40]);
+        if (e.file.kind < vt.dir_type or e.file.size < 120) return error.BadRoot;
+        const b = try r.leaf(e, 0, scratch);
+        const pair = Pair{ .data = try Entry.unpack(b[0..40]), .metadata = try Entry.unpack(b[40..80]) };
+        if (pair.data.file.kind < vt.dir_type or pair.metadata.file.kind >= vt.dir_type) return error.BadRoot;
+        return pair;
+    }
+};
+
+pub const Pair = struct { data: Entry, metadata: Entry };
+
+pub const Iterator = struct {
+    r: *const Reader,
+    pair: Pair,
+    a: Alloc,
+    scratch: []u8,
+    bytes: []u8,
+    pos: u64 = 0,
+    cur: ?vac.Meta = null,
+    index: usize = 0,
+
+    pub fn init(a: Alloc, r: *const Reader, pair: Pair) !Iterator {
+        const bs = r.image.header.block_size;
+        if (pair.metadata.file.dsize > bs or pair.data.file.dsize > bs or pair.data.file.dsize < 256 or pair.metadata.file.dsize < 256) return error.InvalidBlockSize;
+        const bytes = try a.alloc(u8, pair.metadata.file.dsize);
+        errdefer a.free(bytes);
+        return .{ .r = r, .pair = pair, .a = a, .scratch = try a.alloc(u8, bs), .bytes = bytes };
+    }
+    pub fn deinit(it: *Iterator) void {
+        it.a.free(it.bytes);
+        it.a.free(it.scratch);
+    }
+    fn entry(it: *Iterator, index: u32, gen: u32, isdir: bool) !Entry {
+        const bs = it.pair.data.file.dsize;
+        const per = bs / 40;
+        const pos = @as(u64, index / per) * bs + index % per * 40;
+        var raw: [40]u8 = undefined;
+        if (try it.r.readAt(it.pair.data, pos, &raw, it.scratch) != 40) return error.BadIndex;
+        const e = try Entry.unpack(&raw);
+        if (e.file.flags & vt.Entry.active == 0 or e.file.gen != gen or (e.file.kind >= 8) != isdir) return error.BadIndex;
+        return e;
+    }
+    pub const Item = struct { dir: vac.Dir, data: Entry, children: ?Pair };
+    /// Names in the returned item borrow the iterator's metadata buffer.
+    pub fn next(it: *Iterator) !?Item {
+        while (it.index == 0) {
+            const n = try it.r.readAt(it.pair.metadata, it.pos, it.bytes, it.scratch);
+            if (n == 0) return null;
+            it.pos += n;
+            it.cur = try vac.Meta.init(it.bytes[0..n]);
+            it.index = it.cur.?.count;
+        }
+        it.index -= 1;
+        const d = try it.cur.?.get(it.index);
+        if (!vac.validName(d.name)) return error.BadName;
+        const e = try it.entry(d.index, d.gen, d.isDir());
+        const pair: ?Pair = if (d.isDir()) .{ .data = e, .metadata = try it.entry(d.mindex, d.mgen, false) } else null;
+        return .{ .dir = d, .data = e, .children = pair };
+    }
+};

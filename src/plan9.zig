@@ -43,6 +43,7 @@ test {
     _ = ip;
     _ = ndb;
     _ = @import("vnfs.zig");
+    _ = @import("fossilcheck.zig");
     _ = fossil;
     _ = nfs3;
     _ = @import("disknfs.zig");
