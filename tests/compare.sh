@@ -499,7 +499,7 @@ compare bc -c
 printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
 compare bc -l
 compare bc -cl
-printf '1<2\nabc\n3+\n1+*4\n1.2.3\n1 && 2\nx=+1\n1\r\n12\n' > "$tmp/input"
+printf '1<2\nabc\n3+\n1+*4\n1.2.3\n1 && 2\nx=+1\n1\r\n12\n2++3\n' > "$tmp/input"
 compare bc
 compare bc -c
 printf '~a=3\n~a=4\n~a+1\n~a\nif(1) ~a=7\n~a\nif(0) quit\n8\n' > "$tmp/input"
