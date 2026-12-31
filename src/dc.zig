@@ -7,23 +7,39 @@ const Number = @import("decimal.zig").Number;
 const Value = union(enum) {
     number: Number,
     text: Str,
+    // Array registers participate in s/S/l/L just like scalar registers.
+    // In particular, bc passes a private copy to each function invocation.
+    array: std.AutoHashMapUnmanaged(u16, Value),
 
     fn dispose(v: *Value, gpa: Allocator) void {
         switch (v.*) {
             .text => |s| gpa.free(s),
             .number => |*n| n.deinit(),
+            .array => |*items| {
+                var it = items.valueIterator();
+                while (it.next()) |item| item.dispose(gpa);
+                items.deinit(gpa);
+            },
         }
     }
     fn clone(v: Value, a: Allocator) !Value {
         return switch (v) {
             .text => |s| .{ .text = try a.dupe(u8, s) },
             .number => |n| .{ .number = try n.clone(a) },
+            .array => |items| blk: {
+                var copy = Value{ .array = .empty };
+                errdefer copy.dispose(a);
+                try copy.array.ensureTotalCapacity(a, items.count());
+                var it = items.iterator();
+                while (it.next()) |item| copy.array.putAssumeCapacity(item.key_ptr.*, try item.value_ptr.clone(a));
+                break :blk copy;
+            },
         };
     }
     fn num(v: Value) !Number {
         return switch (v) {
             .number => |n| n,
-            .text => error.ExpectedNumber,
+            .text, .array => error.ExpectedNumber,
         };
     }
 };
@@ -38,7 +54,6 @@ pub const Machine = struct {
     out: *Io.Writer,
     stack: Stack = .empty,
     registers: [256]Stack = @splat(.empty),
-    arrays: std.AutoHashMapUnmanaged(u32, Value) = .empty,
     input_base: usize = 10,
     output_base: usize = 10,
     scale: usize = 0,
@@ -56,9 +71,6 @@ pub const Machine = struct {
             m.clear(r);
             r.deinit(m.gpa);
         }
-        var it = m.arrays.valueIterator();
-        while (it.next()) |v| v.dispose(m.gpa);
-        m.arrays.deinit(m.gpa);
     }
 
     fn push(m: *Machine, v: Value) !void {
@@ -90,6 +102,7 @@ pub const Machine = struct {
     fn print(m: *Machine, a: Allocator, v: Value) !void {
         switch (v) {
             .text => |s| try m.out.print("{s}\n", .{s}),
+            .array => return error.ExpectedNumber,
             .number => |n| try n.print(a, m.out, m.output_base, m.scale),
         }
     }
@@ -129,13 +142,13 @@ pub const Machine = struct {
         const r = &m.registers[key];
         switch (cmd) {
             's', 'S' => {
+                if (m.stack.items.len == 0) return m.out.writeAll(if (cmd == 's') "save:args\n" else "save: args\n");
                 if (cmd == 's') if (r.pop()) |v| {
                     var old = v;
                     old.dispose(m.gpa);
                 };
                 try r.ensureUnusedCapacity(m.gpa, 1);
-                const v = m.stack.pop() orelse return m.out.writeAll(if (cmd == 's') "save:args\n" else "save: args\n");
-                r.appendAssumeCapacity(v);
+                r.appendAssumeCapacity(m.stack.pop().?);
             },
             'l' => {
                 if (r.getLastOrNull()) |v| try m.push(v) else try m.integer(a, 0);
@@ -148,13 +161,23 @@ pub const Machine = struct {
                 const index = try m.popInt(a);
                 if (index < 0) return m.out.writeAll("neg index\n");
                 if (index >= 2048) return m.out.writeAll("index too big\n");
-                const address = @as(u32, key) * 2048 + @as(u32, @intCast(index));
-                if (cmd == ':') {
-                    if (m.stack.items.len == 0) return error.Empty;
-                    const entry = try m.arrays.getOrPut(m.gpa, address);
-                    if (entry.found_existing) entry.value_ptr.dispose(m.gpa);
-                    entry.value_ptr.* = m.stack.pop().?;
-                } else if (m.arrays.get(address)) |v| try m.push(v) else try m.integer(a, 0);
+                const slot: u16 = @intCast(index);
+                if (cmd == ';') {
+                    if (r.getLastOrNull()) |v| {
+                        if (v == .array) if (v.array.get(slot)) |item| return m.push(item);
+                    }
+                    return m.integer(a, 0);
+                }
+                if (try m.top() == .array) return error.ExpectedNumber;
+                if (r.items.len == 0) try r.append(m.gpa, .{ .array = .empty });
+                const v = &r.items[r.items.len - 1];
+                if (v.* != .array) {
+                    v.dispose(m.gpa);
+                    v.* = .{ .array = .empty };
+                }
+                const entry = try v.array.getOrPut(m.gpa, slot);
+                if (entry.found_existing) entry.value_ptr.dispose(m.gpa);
+                entry.value_ptr.* = m.stack.pop().?;
             },
             else => unreachable,
         }
@@ -220,6 +243,7 @@ pub const Machine = struct {
             'z' => try m.integer(a, m.stack.items.len),
             'X', 'Z' => {
                 const v = try m.pop(a);
+                if (v == .array) return error.ExpectedNumber;
                 if (v == .text) try m.integer(a, v.text.len) else try m.integer(a, if (cmd == 'X') v.number.scale else try v.number.length(a));
             },
             'k', 'o', 'i' => {
@@ -246,7 +270,7 @@ pub const Machine = struct {
             'P' => {
                 const v = try m.pop(a);
                 if (v == .text) try m.out.writeAll(v.text) else {
-                    var x = @abs(try v.number.int(a));
+                    var x = @abs(try (try v.num()).int(a));
                     while (x % 100 != 0) : (x /= 100) try m.out.writeByte(@intCast(x % 100));
                 }
             },
