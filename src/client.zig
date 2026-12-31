@@ -23,7 +23,7 @@ pub fn dialService(io: Io, address: Str, default: Str) !Io.net.Stream {
     const host = if (eq(first, "tcp")) fields.next() orelse return error.InvalidAddress else first;
     const service = fields.next() orelse default;
     if (fields.next() != null) return error.InvalidAddress;
-    const port: u16 = if (eq(service, "9fs")) 564 else if (eq(service, "exportfs")) 17007 else try std.fmt.parseInt(u16, service, 10);
+    const port: u16 = if (eq(service, "9fs")) 564 else if (eq(service, "exportfs")) 17007 else if (eq(service, "venti")) 17034 else try std.fmt.parseInt(u16, service, 10);
     const addr = Io.net.IpAddress.parse(host, port) catch {
         const dns = try Io.net.HostName.init(host);
         return dns.connect(io, port, .{ .mode = .stream });

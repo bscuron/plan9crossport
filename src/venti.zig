@@ -205,3 +205,170 @@ test "scores, disk type conversion and zero extension" {
     const old = Entry{ .kind = data_type, .psize = 0, .dsize = 0 };
     try t.expectEqual(4096, (try Entry.unpack(&try old.pack())).psize);
 }
+
+const Io = std.Io;
+pub const Version = enum { v02, v04 };
+
+pub fn negotiate(in: *Io.Reader, out: *Io.Writer) !Version {
+    try out.writeAll("venti-04:02-libventi\n");
+    try out.flush();
+    const line = try in.takeDelimiterInclusive('\n');
+    if (line.len > 1024 or !mem.startsWith(u8, line, "venti-")) return error.InvalidVersion;
+    const end = mem.indexOfScalar(u8, line[6..], '-') orelse return error.InvalidVersion;
+    var versions = mem.splitScalar(u8, line[6..][0..end], ':');
+    while (versions.next()) |v| {
+        if (mem.eql(u8, v, "04")) return .v04;
+        if (mem.eql(u8, v, "02")) return .v02;
+    }
+    return error.InvalidVersion;
+}
+
+pub fn putLength(out: *Io.Writer, version: Version, n: usize) !void {
+    if (version == .v02) try out.writeInt(u16, std.math.cast(u16, n) orelse return error.PacketTooLarge, .big) else try out.writeInt(u32, std.math.cast(u32, n) orelse return error.PacketTooLarge, .big);
+}
+pub fn getLength(in: *Io.Reader, version: Version) !u32 {
+    return if (version == .v02) try in.takeInt(u16, .big) else try in.takeInt(u32, .big);
+}
+
+/// One outstanding request per connection. Reads fill a caller-supplied
+/// buffer, and writes verify the score returned by the storage service.
+pub const Client = struct {
+    in: *Io.Reader,
+    out: *Io.Writer,
+    version: Version = .v04,
+    tag: u8 = 0,
+    reason: [1024]u8 = undefined,
+    reason_len: usize = 0,
+
+    pub fn connect(c: *Client) !void {
+        c.version = try negotiate(c.in, c.out);
+        const version: Str = if (c.version == .v04) "04" else "02";
+        try c.start(4, 18);
+        try c.out.writeAll("\x00\x02");
+        try c.out.writeAll(version);
+        try c.out.writeAll("\x00\x09anonymous\x00\x00\x00");
+        const n = try c.reply(4);
+        if (n < 4 or n > 1028) return error.InvalidHello;
+        const len = try c.in.takeInt(u16, .big);
+        if (len != n - 4) return error.InvalidHello;
+        try c.in.discardAll(len);
+        if (try c.in.takeInt(u16, .big) != 0) return error.UnsupportedEncoding;
+    }
+    fn start(c: *Client, kind: u8, n: usize) !void {
+        try putLength(c.out, c.version, n + 2);
+        try c.out.writeAll(&.{ kind, c.tag });
+    }
+    fn reply(c: *Client, kind: u8) !u32 {
+        try c.out.flush();
+        const n = try getLength(c.in, c.version);
+        if (n < 2) return error.InvalidReply;
+        const op = try c.in.takeByte();
+        if (try c.in.takeByte() != c.tag) return error.InvalidTag;
+        c.tag +%= 1;
+        if (op == 1) {
+            if (n < 4 or n > 1028 or try c.in.takeInt(u16, .big) != n - 4) return error.InvalidReply;
+            c.reason_len = n - 4;
+            try c.in.readSliceAll(c.reason[0..c.reason_len]);
+            return error.Remote;
+        }
+        if (op != kind + 1) return error.InvalidReply;
+        return n - 2;
+    }
+    fn simple(c: *Client, kind: u8) !void {
+        try c.start(kind, 0);
+        if (try c.reply(kind) != 0) return error.InvalidReply;
+    }
+    pub fn ping(c: *Client) !void {
+        try c.simple(2);
+    }
+    pub fn sync(c: *Client) !void {
+        try c.simple(16);
+    }
+    pub fn read(c: *Client, link: Score, kind: u8, buf: []u8) !Str {
+        if (kind > root_type) return error.InvalidType;
+        if (mem.eql(u8, &empty, &link)) return buf[0..0];
+        const count = std.math.cast(u32, buf.len) orelse return error.PacketTooLarge;
+        if (c.version == .v02 and count > 65535) return error.PacketTooLarge;
+        try c.start(12, if (count >= 65536) 26 else 24);
+        try c.out.writeAll(&link);
+        try c.out.writeAll(&.{ toDisk(kind), 0 });
+        if (count >= 65536) try c.out.writeInt(u32, count, .big) else try c.out.writeInt(u16, @intCast(count), .big);
+        const n = try c.reply(12);
+        if (n > buf.len) return error.InvalidReply;
+        try c.in.readSliceAll(buf[0..n]);
+        if (!mem.eql(u8, &score(buf[0..n]), &link)) return error.ScoreMismatch;
+        return buf[0..n];
+    }
+    pub fn write(c: *Client, kind: u8, buf: Str) !Score {
+        if (kind > root_type) return error.InvalidType;
+        if (buf.len == 0) return empty;
+        try c.start(14, 4 + buf.len);
+        try c.out.writeAll(&.{ toDisk(kind), 0, 0, 0 });
+        try c.out.writeAll(buf);
+        if (try c.reply(14) != 20) return error.InvalidReply;
+        var link: Score = undefined;
+        try c.in.readSliceAll(&link);
+        if (!mem.eql(u8, &score(buf), &link)) return error.ScoreMismatch;
+        return link;
+    }
+};
+
+pub const Session = struct {
+    stream: Io.net.Stream,
+    rb: [8192]u8,
+    wb: [8192]u8,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    client: Client,
+
+    /// Keep the Session at a stable address until close.
+    pub fn connect(s: *Session, io: Io, host: Str) !void {
+        s.stream = try @import("client.zig").dialService(io, host, "venti");
+        errdefer s.stream.close(io);
+        s.reader = s.stream.reader(io, &s.rb);
+        s.writer = s.stream.writer(io, &s.wb);
+        s.client = .{ .in = &s.reader.interface, .out = &s.writer.interface };
+        try s.client.connect();
+    }
+    pub fn close(s: *Session, io: Io) void {
+        s.stream.close(io);
+    }
+};
+
+test "version 02 packets, remote error and score validation" {
+    const t = std.testing;
+    const frames = "venti-02-fixture\n" ++
+        "\x00\x06\x05\x00\x00\x00\x00\x00" ++
+        "\x00\x02\x03\x01" ++
+        "\x00\x07\x01\x02\x00\x03bad" ++
+        "\x00\x05\x0d\x03abc" ++
+        "\x00\x05\x0d\x04xyz";
+    var in = Io.Reader.fixed(frames);
+    var bytes: [512]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var c = Client{ .in = &in, .out = &out };
+    try c.connect();
+    try c.ping();
+    var buf: [512]u8 = undefined;
+    const link = score("abc");
+    try t.expectError(error.Remote, c.read(link, 0, &buf));
+    try t.expectEqualStrings("bad", c.reason[0..c.reason_len]);
+    try t.expectEqualStrings("abc", try c.read(link, 0, &buf));
+    try t.expectError(error.ScoreMismatch, c.read(link, 0, &buf));
+    try t.expect(mem.startsWith(u8, out.buffered(), "venti-04:02-libventi\n\x00\x14\x04\x00\x00\x0202\x00\x09anonymous\x00\x00\x00\x00\x02\x02\x01"));
+}
+
+test "version 04 write and sync requests" {
+    const t = std.testing;
+    var replies: [32]u8 = undefined;
+    @memcpy(replies[0..6], "\x00\x00\x00\x16\x0f\x00");
+    @memcpy(replies[6..26], &score("data"));
+    @memcpy(replies[26..32], "\x00\x00\x00\x02\x11\x01");
+    var in = Io.Reader.fixed(&replies);
+    var bytes: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var c = Client{ .in = &in, .out = &out };
+    try t.expectEqual(score("data"), try c.write(data_type, "data"));
+    try c.sync();
+    try t.expectEqualStrings("\x00\x00\x00\x0a\x0e\x00\x0d\x00\x00\x00data\x00\x00\x00\x02\x10\x01", out.buffered());
+}
