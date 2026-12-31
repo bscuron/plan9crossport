@@ -3096,6 +3096,18 @@ const View = struct {
         try w.?.replace(h, where, suffix);
         try v.reveal(w.?);
     }
+    fn snarfTyping(v: *View, k: u32, text: Str, selection: Range) bool {
+        if (selection.start != selection.end) switch (k) {
+            6, 8, 9, 10, 21, 23, 27, 32...126, 0xa0...0xefff, 0xf014, 0x10000...0x10ffff => {
+                v.clip.write(v.host.a, text[selection.start..selection.end]) catch |err| {
+                    v.warning = @errorName(err);
+                    return false;
+                };
+            },
+            else => {},
+        };
+        return true;
+    }
     fn editEntry(v: *View, w: ?*Window, k: u32) !void {
         const dot = if (v.header) |index| &v.host.headers[index].dot else &w.?.tag_dot;
         const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.?.tag.items else v.entry.items;
@@ -3114,13 +3126,16 @@ const View = struct {
                 return;
             }
             if (selection.start != selection.end) {
+                if (!v.snarfTyping(k, text, selection)) return;
                 switch (k) {
                     3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
                         v.clip.write(v.host.a, text[selection.start..selection.end]) catch return;
                         if (k == 3 or k == 0xf100 + 'c') return;
                         return v.changeEntry(w, selection.start, selection.end, "");
                     },
-                    8, 127 => return v.changeEntry(w, selection.start, selection.end, ""),
+                    27, 127 => return v.changeEntry(w, selection.start, selection.end, ""),
+                    8 => return v.changeEntry(w, previous(text, selection.start), selection.end, ""),
+                    21, 23 => return v.changeEntry(w, eraseStart(text, selection.start, k), selection.end, ""),
                     0xf011, 0xf012 => {
                         v.cursor = if (k == 0xf011) selection.start else selection.end;
                         dot.* = zero;
@@ -3165,7 +3180,6 @@ const View = struct {
                 return;
             },
             21, 23 => {
-                if (selection.start != selection.end) return v.changeEntry(w, selection.start, selection.end, "");
                 return v.changeEntry(w, eraseStart(text, v.cursor, k), v.cursor, "");
             },
             0xf00e, 0x80 => {
@@ -3429,6 +3443,7 @@ const View = struct {
     fn bodyKey(v: *View, w: *Window, k: u32, extend: bool) !void {
         const text = w.doc.body.items;
         var where = w.dot;
+        if (!v.snarfTyping(k, text, where)) return;
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
@@ -3449,7 +3464,11 @@ const View = struct {
                     std.debug.print("acme: Paste: {s}\n", .{@errorName(err)});
                     return;
                 };
-                if (data.len != 0) try v.paste(w, where, data);
+                if (data.len != 0) {
+                    try v.paste(w, where, data);
+                    w.dot.start = where.start;
+                    v.selection_owner = w.id;
+                }
             },
             25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
             18 => return v.requestEntry(.run, ""),
@@ -3493,14 +3512,17 @@ const View = struct {
                 };
                 w.dot = .{ .start = pos, .end = pos };
             },
+            27 => {
+                if (where.start == where.end) return;
+                try w.replace(v.host, where, "");
+            },
             10 => try v.insertBreak(w, where, extend),
             8, 127, 21, 23, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
-                if (k == 8 or k == 127) {
-                    if (where.start == where.end) {
-                        if (k == 8) where.start = cursorLeft(text, where.start) else where.end = cursorRight(text, where.end);
-                    }
-                } else if (k == 21 or k == 23) {
-                    if (where.start == where.end) where.start = @max(@min(where.start, w.origin), eraseStart(text, where.start, k));
+                if (k == 127) {
+                    if (where.start == where.end) where.end = cursorRight(text, where.end);
+                } else if (k == 8 or k == 21 or k == 23) {
+                    const from = if (k == 8) cursorLeft(text, where.start) else eraseStart(text, where.start, k);
+                    where.start = @max(@min(where.start, w.origin), from);
                 } else try @import("utf.zig").write(&writer, @intCast(k));
                 try w.typedReplace(v.host, where, writer.buffered(), extend);
             },
@@ -4728,6 +4750,7 @@ test "Acme B2 submits local commands and never executes external 9P event replie
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try v.newWindow();
     try w.doc.body.appendSlice(a, "echo hello");
@@ -5086,6 +5109,7 @@ test "Acme dragging across the file tag selects a command without executing on r
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try h.create("λ");
     const x = View.gutter + try font.stringWidth(w.tag.items) + 1;
@@ -5713,7 +5737,7 @@ test "Acme file tags wrap commands and selections above an independently editabl
     try v.mouse(.{ .buttons = 0, .x = 475, .y = y, .time = 5 });
     try v.key(8);
     try v.paint();
-    try t.expectEqualStrings(View.file_text, w.tag.items);
+    try t.expectEqualStrings(View.file_text[0 .. View.file_text.len - 1], w.tag.items);
     try t.expectEqual(3 * v.top, v.bodyArea(0, w).min.y);
     try t.expect(!w.doc.dirty);
 }
@@ -6358,6 +6382,7 @@ test "Acme Escape selects recent typing until navigation or an external edit" {
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try v.newWindow();
     try w.replace(&h, zero, "pre");
@@ -6498,6 +6523,7 @@ test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try v.newWindow();
     w.readers = 1;
@@ -6583,4 +6609,34 @@ test "Putall skips absent, guide and event-client files and cannot acknowledge i
     try t.expectEqualStrings("disk", try tmp.dir.readFile(t.io, "client", &buf));
     try t.expectEqualStrings("external", try tmp.dir.readFile(t.io, "changed", &buf));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "missing", .{}));
+}
+
+
+test "Acme overtyping snarfs, Paste selects, Backspace and Escape cut" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    try w.replace(&h, zero, "aβword");
+    w.dot = .{ .start = 3, .end = 7 };
+    try v.key('z');
+    try t.expectEqualStrings("word", try v.clip.read(a));
+    try v.key(22);
+    try t.expectEqualStrings("aβzword", w.doc.body.items);
+    try t.expectEqualStrings("word", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(8);
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+    try t.expectEqualStrings("word", try v.clip.read(a));
+    try v.key('ψ');
+    try v.key(27);
+    try v.key(27);
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+    try t.expectEqualStrings("ψ", try v.clip.read(a));
 }
