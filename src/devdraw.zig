@@ -60,6 +60,7 @@ pub const Device = struct {
     pending: std.ArrayList(u8) = .empty,
     snarf: std.ArrayList(u8) = .empty,
     native_pasteboard: bool = false,
+    win_owner: ?std.os.windows.HWND = null,
     op: mem.Op = .SoverD,
     fonts: std.AutoHashMapUnmanaged(u32, Font) = .empty,
     const Char = struct { rect: Rect = draw.ZR, left: i8 = 0, width: u8 = 0 };
@@ -284,6 +285,8 @@ pub const Device = struct {
                     defer board.deinit();
                     try board.read(d.a, &d.snarf);
                 }
+                if (@import("builtin").os.tag == .windows and d.win_owner != null)
+                    try @import("winclip.zig").snarf(d.a, &d.snarf);
                 try putString(out, d.snarf.items);
             },
             18 => {
@@ -293,6 +296,8 @@ pub const Device = struct {
                     defer board.deinit();
                     try board.write(data);
                 }
+                if (@import("builtin").os.tag == .windows and d.win_owner != null)
+                    try @import("winclip.zig").write(d.a, d.win_owner.?, data);
                 d.snarf.clearRetainingCapacity();
                 try d.snarf.appendSlice(d.a, data);
             },
@@ -414,6 +419,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 const r = (try device.image(0)).r;
                 try window.open(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
                 if (@import("builtin").os.tag == .macos) device.native_pasteboard = window == .cocoa;
+                if (@import("builtin").os.tag == .windows) device.win_owner = window.hwnd;
                 active = true;
             }
             if (active and kind == 12) {
