@@ -46,6 +46,7 @@ are separate processes and require an installation of their own.
 | `dd [-if file] [-of file] [-bs size] [-count n] [-conv list] ...` | Copy, reblock and convert records |
 | `du [-asfntuq] [-b blocksize] [file ...]` | Report disk use, byte counts, timestamps or qid paths |
 | `ls [-dlmnpqrstuFQ] [file ...]` | List files with Plan 9 quoting, ordering and metadata |
+| `file [-m] [file ...]` | Identify file formats, text and MIME types |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
