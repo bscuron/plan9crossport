@@ -51,6 +51,16 @@ int main(int argc, char **argv){
                 key(d,w,'c');
                 key(d,w,0xff51);
                 key(d,w,'b');
+                XEvent e={0};
+                e.xbutton.type=ButtonPress;
+                e.xbutton.window=w;
+                e.xbutton.button=2;
+                e.xbutton.x=100;
+                e.xbutton.y=60;
+                XSendEvent(d,w,False,ButtonPressMask,&e);
+                e.xbutton.type=ButtonRelease;
+                e.xbutton.y=82;
+                XSendEvent(d,w,False,ButtonReleaseMask,&e);
                 key(d,w,0xff53);
                 key(d,w,0xff0d);
                 XSync(d,False);
@@ -138,12 +148,21 @@ with tempfile.TemporaryDirectory() as tmp:
         for _ in range(100):
             if os.path.exists(result+'.before'): break
             time.sleep(.02)
-        subprocess.run([sys.argv[2],"9term"],check=True,timeout=5)
+        clip=subprocess.Popen(["xclip","-quiet","-selection","clipboard","-in","-loops","1"],stdin=subprocess.PIPE)
+        try:
+            clip.stdin.write("λ".encode())
+            clip.stdin.close()
+            time.sleep(.2)
+            subprocess.run([sys.argv[2],"9term"],check=True,timeout=5)
+            assert clip.wait(timeout=5)==0
+        finally:
+            if clip.poll() is None: clip.kill()
+            clip.wait()
         assert p.wait(timeout=10)==0
     finally:
         if p.poll() is None: p.kill()
         p.wait()
-    assert open(result).read()=='dumb 9term abc\n'
+    assert open(result).read()=='dumb 9term abλc\n'
     before=list(map(int,open(result+'.before').read().split()))
     after=list(map(int,open(result+'.after').read().split()))
     assert len(after)==2 and all(x>y for x,y in zip(after,before)),(after,before)

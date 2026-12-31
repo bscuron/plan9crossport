@@ -6,6 +6,7 @@ const Str = []const u8;
 const d = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Font = @import("font.zig").Font;
+const Clipboard = @import("clipboard.zig");
 const Window = @import("window.zig").Window;
 const windows = @import("builtin").os.tag == .windows;
 const pty = @import("pty.zig");
@@ -214,11 +215,11 @@ const Text = struct {
         }
         if (t.output.items.len > 1024 * 1024) {
             const keep = 768 * 1024;
-            const cut = t.output.items.len - keep;
-            std.mem.copyForwards(u21, t.output.items[0..keep], t.output.items[cut..]);
+            const dropped = t.output.items.len - keep;
+            std.mem.copyForwards(u21, t.output.items[0..keep], t.output.items[dropped..]);
             t.output.items.len = keep;
-            t.anchor -|= cut;
-            t.end -|= cut;
+            t.anchor -|= dropped;
+            t.end -|= dropped;
         }
         t.anchor = @min(t.anchor, t.len());
         t.end = @min(t.end, t.len());
@@ -228,6 +229,47 @@ const Text = struct {
         std.mem.copyForwards(u21, chars[start..][0 .. chars.len - stop], chars[stop..]);
         t.input.items.len -= stop - start;
         t.cursor = start;
+    }
+    fn cut(t: *Text) void {
+        const begin = @min(t.anchor, t.end);
+        const stop = @max(t.anchor, t.end);
+        if (begin == stop) return;
+        const boundary = t.output.items.len;
+        if (stop > boundary) t.erase(begin -| boundary, stop - boundary);
+        if (begin < boundary) {
+            const limit = @min(stop, boundary);
+            std.mem.copyForwards(u21, t.output.items[begin..][0 .. boundary - limit], t.output.items[limit..]);
+            t.output.items.len -= limit - begin;
+        }
+        t.anchor = 0;
+        t.end = 0;
+    }
+    fn look(t: *Text, g: *Grid) !void {
+        const i = @min(t.anchor, t.end);
+        const j = @max(t.anchor, t.end);
+        if (i == j) return;
+        const all = try std.mem.concat(t.a, u21, &.{ t.output.items, t.input.items });
+        defer t.a.free(all);
+        const target = all[i..j];
+        const at = std.mem.indexOfPos(u21, all, j, target) orelse std.mem.indexOf(u21, all[0..j], target) orelse return;
+        t.anchor = at;
+        t.end = at + target.len;
+        t.cursor = t.end -| t.output.items.len;
+        try g.layout(t);
+        var row: usize = 0;
+        while (row + 1 < g.lines.items.len and g.lines.items[row + 1] <= at) row += 1;
+        if (row < g.first or row >= g.first + g.rows) t.scroll = (g.lines.items.len -| g.rows) -| (row -| g.rows / 3);
+    }
+    fn commitLines(t: *Text, session: anytype) !void {
+        const n = (std.mem.lastIndexOfScalar(u21, t.input.items, '\n') orelse return) + 1;
+        const bytes = try t.encode(t.output.items.len, t.output.items.len + n);
+        defer t.a.free(bytes);
+        try session.send(bytes);
+        const cursor = t.cursor;
+        t.erase(0, n);
+        t.cursor = cursor -| n;
+        t.anchor = 0;
+        t.end = 0;
     }
     fn deselect(t: *Text) void {
         if (t.anchor != t.end and @min(t.anchor, t.end) >= t.output.items.len) {
@@ -296,7 +338,7 @@ const Text = struct {
             },
             27 => {
                 t.hold = !t.hold;
-                if (!t.hold and std.mem.findScalar(u21, t.input.items, '\n') != null) try t.commit(session);
+                if (!t.hold) try t.commitLines(session);
                 return;
             },
             127, 3 => {
@@ -327,7 +369,7 @@ const Text = struct {
             },
             10 => {
                 try t.insert('\n');
-                if (!t.hold) try t.commit(session);
+                if (!t.hold) try t.commitLines(session);
             },
             9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
             else => {},
@@ -415,6 +457,113 @@ const Grid = struct {
         }
     }
 };
+const Action = enum { cut, paste, snarf, plumb, look, send, scroll, cook };
+const Menu = struct {
+    r: d.Rectangle,
+    selected: ?Action,
+    row: i32,
+    fn open(im: mem.Image, g: *Grid, p: d.Point) Menu {
+        const row = g.lh + 4;
+        const width = g.cw * 9 + 12;
+        const x = std.math.clamp(p.x - @divTrunc(width, 2), 0, @max(0, d.Dx(im.r) - width));
+        const y = std.math.clamp(p.y - @divTrunc(row, 2), 0, @max(0, d.Dy(im.r) - row * 8));
+        var menu = Menu{ .r = d.Rect(x, y, x + width, y + row * 8), .row = row, .selected = null };
+        menu.select(p);
+        return menu;
+    }
+    fn select(m: *Menu, p: d.Point) void {
+        m.selected = if (d.ptinrect(p, m.r)) @fromBackingInt(@intCast(@divTrunc(p.y - m.r.min.y, m.row))) else null;
+    }
+    fn draw(m: Menu, font: *Font, im: mem.Image, cook: bool, scroll: bool) !void {
+        Grid.box(im, d.insetrect(m.r, -1), 0x004c4c);
+        Grid.box(im, m.r, 0xeaffff);
+        const entries = [_]Str{ "cut", "paste", "snarf", "plumb", "look", "send", if (scroll) "noscroll" else "scroll", if (cook) "nocook" else "cook" };
+        for (entries, 0..) |label, i| {
+            const y = m.r.min.y + @as(i32, @intCast(i)) * m.row;
+            const selected = m.selected == @as(Action, @fromBackingInt(@intCast(i)));
+            if (selected) Grid.box(im, d.Rect(m.r.min.x, y, m.r.max.x, y + m.row), 0x006666);
+            var x = m.r.min.x + 5;
+            for (label) |ch| {
+                const glyph = try font.glyph(ch) orelse continue;
+                glyph.render(im, d.Pt(x, y + 2), m.r, if (selected) 0xffffffff else 0xff);
+                x += glyph.advance;
+            }
+        }
+    }
+};
+const Editor = struct {
+    clip: Clipboard = .{},
+    cook: bool = false,
+    scroll: bool = false,
+    io: Io,
+    env: *const Env,
+    fn capture(e: *Editor, t: *Text) !void {
+        if (t.anchor == t.end) return;
+        const bytes = try t.encode(@min(t.anchor, t.end), @max(t.anchor, t.end));
+        defer t.a.free(bytes);
+        try e.clip.write(t.a, bytes);
+    }
+    fn plumb(e: *Editor, t: *Text) !void {
+        var i = @min(t.anchor, t.end);
+        var j = @max(t.anchor, t.end);
+        if (i == j) {
+            while (i > 0 and t.rune(i - 1) > ' ') i -= 1;
+            while (j < t.len() and t.rune(j) > ' ') j += 1;
+        }
+        if (i == j) return;
+        const bytes = try t.encode(i, j);
+        defer t.a.free(bytes);
+        const arg = try t.a.dupeSentinel(u8, bytes, 0);
+        defer t.a.free(arg);
+        const path = try t.a.dupeSentinel(u8, t.directory(), 0);
+        defer t.a.free(path);
+        _ = try @import("plumb.zig").run(e.io, t.a, e.env.get("USER") orelse "none", e.env, &.{ "-s", "9term", "-w", path, "--", arg });
+    }
+    fn action(e: *Editor, act: Action, t: *Text, g: *Grid, session: anytype) !void {
+        switch (act) {
+            .cut, .snarf => {
+                try e.capture(t);
+                if (act == .cut) t.cut();
+            },
+            .look => try t.look(g),
+            .plumb => try e.plumb(t),
+            .cook => e.cook = !e.cook,
+            .scroll => {
+                e.scroll = !e.scroll;
+                if (e.scroll) t.scroll = 0;
+            },
+            .send, .paste => {
+                const send = act == .send;
+                if (send) try e.capture(t);
+                const data = try e.clip.read(t.a);
+                if (data.len == 0) return;
+                const newline = send and data[data.len - 1] != '\n' and data[data.len - 1] != 4;
+                if (!e.cook and !session.cooked()) {
+                    try session.send(data);
+                    if (newline) try session.send("\n");
+                } else {
+                    if (send) {
+                        t.cursor = t.input.items.len;
+                        t.anchor = 0;
+                        t.end = 0;
+                    } else t.cut();
+                    var runes: Runes = .empty;
+                    defer runes.deinit(t.a);
+                    var bytes = data;
+                    while (utf.decode(bytes)) |r| {
+                        try runes.append(t.a, r.value);
+                        bytes = bytes[r.width..];
+                    }
+                    if (newline) try runes.append(t.a, '\n');
+                    try t.input.insertSlice(t.a, t.cursor, runes.items);
+                    t.cursor += runes.items.len;
+                    if (!t.hold) try t.commitLines(session);
+                }
+                t.scroll = 0;
+            },
+        }
+    }
+};
 fn loadFont(io: Io, a: Alloc, env: *const Env, self: Str) !Font {
     if (env.get("font")) |path| if (path.len > 0) return Font.open(io, a, path);
     const bin = std.fs.path.dirname(self) orelse ".";
@@ -476,13 +625,15 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     defer env.deinit();
     var size = Size{ .w = 740, .h = 440 };
     var cooked = false;
+    var scroll = false;
     var i: usize = 0;
     while (i < args.len and args[i].len > 1 and args[i][0] == '-') {
         const flags = args[i][1..];
         i += 1;
         if (std.mem.eql(u8, flags, "-")) break;
         for (flags, 0..) |c, j| switch (c) {
-            'a', 's', 'w' => {},
+            'a', 'w' => {},
+            's' => scroll = true,
             'c' => cooked = true,
             'f', 'W' => {
                 const v: Str = if (j + 1 < flags.len) flags[j + 1 ..] else blk: {
@@ -512,6 +663,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var win: Window = undefined;
     try win.openResizable(io, a, &env, "9term", size.w, size.h);
     defer win.close();
+    var editor = Editor{ .io = io, .env = &env, .cook = cooked, .scroll = scroll };
+    editor.clip.attach(io, &env, &win);
+    defer editor.clip.deinit(a);
+    var menu: ?Menu = null;
     var namebuf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&namebuf, "9term-text.{d}", .{std.Thread.getCurrentId()});
     var service: ?post.Service = listenText(io, a, &env, name) catch null;
@@ -539,6 +694,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     while (true) {
         if (dirty) {
             try grid.render(&text, &font, screen);
+            if (menu) |popup| try popup.draw(&font, screen, editor.cook, editor.scroll);
             try win.present(screen);
             dirty = false;
         }
@@ -573,7 +729,12 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             var buf: [8192]u8 = undefined;
             const n = try session.read(&buf);
             if (n == 0) return 0;
+            const lines = grid.lines.items.len;
             try text.receive(buf[0..n]);
+            if (editor.scroll) text.scroll = 0 else if (text.scroll != 0) {
+                try grid.layout(&text);
+                text.scroll += grid.lines.items.len -| lines;
+            }
             if (text.relabel) {
                 try win.label(text.title.items);
                 text.relabel = false;
@@ -611,17 +772,45 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             .close => return 0,
             .expose => try win.present(screen),
             .key => |k| {
-                const editing = cooked or session.cooked();
+                const editing = editor.cook or session.cooked();
+                const shortcut: ?Action = switch (k) {
+                    0xf100 + 'c' => .snarf,
+                    0xf100 + 'v' => .paste,
+                    0xf100 + 'x' => .cut,
+                    else => null,
+                };
+                if (shortcut) |act| {
+                    editor.action(act, &text, &grid, &session) catch {};
+                    dirty = true;
+                    continue;
+                }
                 if (editing and (k == 6 or k == 0xf014)) {
                     text.complete(io, .cwd()) catch {};
-                } else try text.key(&session, k, editing, rows);
+                } else {
+                    if (editing and text.anchor != text.end and (k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
+                        editor.capture(&text) catch {};
+                        text.cut();
+                    }
+                    try text.key(&session, k, editing, rows);
+                }
                 dirty = true;
             },
             .mouse => |m| {
                 const pressed = m.buttons & ~buttons;
                 buttons = m.buttons;
-                if (buttons == 0) continue;
                 const pos = d.Pt(m.x, m.y);
+                if (menu) |*popup| {
+                    popup.select(pos);
+                    if (buttons != 2) {
+                        if (buttons == 0) if (popup.selected) |act| {
+                            editor.action(act, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
+                        };
+                        menu = null;
+                    }
+                    dirty = true;
+                    continue;
+                }
+                if (buttons == 0) continue;
                 if (pressed & 8 != 0) text.scroll +|= 3 else if (pressed & 16 != 0) text.scroll -|= 3 else if (m.x < left) {
                     const y: usize = @intCast(std.math.clamp(m.y, 0, size.h));
                     const n = rows * y / size.h;
@@ -637,12 +826,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                         click_time = m.time;
                     }
                     text.cursor = text.end -| text.output.items.len;
-                } else if (pressed & 2 != 0 and text.anchor != text.end) {
-                    const selected = try text.encode(@min(text.anchor, text.end), @max(text.anchor, text.end));
-                    defer a.free(selected);
-                    try session.send(selected);
-                    if (!std.mem.endsWith(u8, selected, "\n")) try session.send("\n");
-                }
+                } else if (pressed & 2 != 0) menu = Menu.open(screen, &grid, pos);
                 dirty = true;
             },
         };
@@ -732,4 +916,44 @@ test "9term OSC directories and hold, completion and nested double clicks" {
     const input = try text.encode(text.output.items.len, text.len());
     defer t.allocator.free(input);
     try t.expectEqualStrings("hello ", input);
+}
+test "terminal selection search, cut, paste, partial line submission and send" {
+    const t = std.testing;
+    const a = t.allocator;
+    var text = Text{ .a = a };
+    defer text.deinit();
+    var grid = Grid{ .a = a, .rows = 2, .cols = 24, .tab = 8, .cw = 8, .lh = 12 };
+    defer grid.lines.deinit(a);
+    var env = Env.init(a);
+    defer env.deinit();
+    var editor = Editor{ .io = t.io, .env = &env };
+    defer editor.clip.deinit(a);
+    var out = Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    const Fake = struct {
+        out: *Io.Writer,
+        fn send(f: @This(), s: Str) !void {
+            try f.out.writeAll(s);
+        }
+        fn cooked(_: @This()) bool {
+            return true;
+        }
+    };
+    const fake = Fake{ .out = &out.writer };
+    try text.receive("one two one");
+    text.anchor = 0;
+    text.end = 3;
+    try editor.action(.look, &text, &grid, fake);
+    try t.expectEqual(8, text.anchor);
+    try editor.action(.cut, &text, &grid, fake);
+    try t.expectEqual(8, text.output.items.len);
+    try editor.action(.paste, &text, &grid, fake);
+    try editor.clip.write(a, " two\nthree");
+    try editor.action(.paste, &text, &grid, fake);
+    try t.expectEqualStrings("one two\n", out.written());
+    try t.expectEqual(5, text.input.items.len);
+    text.anchor = 0;
+    text.end = 3;
+    try editor.action(.send, &text, &grid, fake);
+    try t.expectEqualStrings("one two\nthreeone\n", out.written());
 }
