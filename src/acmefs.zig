@@ -3454,6 +3454,9 @@ const View = struct {
         defer list.deinit(v.host.a);
         const order = v.host.order.items;
         for (order) |w| if (!w.deleted and w.column == v.selected) try list.append(v.host.a, w);
+        v.saved_pointer = null;
+        const members = v.stack(v.selected);
+        if (members.len > 1) v.measureStack(v.selected, members);
         std.mem.sort(*Window, list.items, {}, struct {
             fn less(_: void, a: *Window, b: *Window) bool {
                 return std.mem.lessThan(u8, a.tag.items[0..a.name_len], b.tag.items[0..b.name_len]);
@@ -3464,6 +3467,14 @@ const View = struct {
             if (entry_ptr.*.deleted or entry_ptr.*.column != v.selected) continue;
             entry_ptr.* = list.items[i];
             i += 1;
+        }
+        // colsort moves each pane with its old height. Only the bottom
+        // pane can retain a partial line after the reorder.
+        if (members.len > 1 and members.len == list.items.len) {
+            const last = list.items[list.items.len - 1];
+            for (list.items[0 .. list.items.len - 1]) |w| {
+                v.trimSlack(w, last);
+            }
         }
     }
     fn execRune(text: Str) bool {
@@ -5470,9 +5481,22 @@ const View = struct {
                     }
                 }
             }
+            // coladd chooses its drop point before growing a short
+            // landing pane. Retain the point as the pane moves upward.
+            const line = v.bodyFont(landing).height;
+            if (y < v.bodyTop(to)) {
+                const old_body = v.bodyArea(to, landing);
+                y = old_body.min.y + @divTrunc(@divTrunc(draw.Dy(old_body), line) * line, 2);
+            }
+            for (0..10) |_| {
+                const old = draw.Dy(v.bodyArea(to, landing));
+                if (@divTrunc(old, line) > 3) break;
+                v.growFile(to, landing, 1);
+                if (draw.Dy(v.bodyArea(to, landing)) <= old) break;
+            }
             const r = v.slot(to, landing);
             const body = v.bodyArea(to, landing);
-            var divider = if (y < v.bodyTop(to)) body.min.y + @divTrunc(draw.Dy(body), 2) else y;
+            var divider = @min(y, r.max.y - v.fileHeight(landing) - line - v.divider);
             if (drop == null) {
                 // coladd gives the new window unused lines below the text.
                 const lines = v.usedLines(landing, body);
@@ -5497,6 +5521,13 @@ const View = struct {
         v.activate(w.id);
         if (draw.Dy(v.bodyArea(to, w)) < v.bodyFont(w).height) v.growFile(to, w, 1);
     }
+    fn trimSlack(v: *View, donor: *Window, recipient: *Window) void {
+        const line = v.bodyFont(donor).height * 10;
+        const rows = @divTrunc(donor.weight - 10, line);
+        const fitted = if (rows > 0) rows * line + 10 else 0;
+        recipient.weight += donor.weight - fitted;
+        donor.weight = fitted;
+    }
     fn growFile(v: *View, i: usize, w: *Window, button: u32) void {
         w.zoom = .normal;
         const s = v.stack(i);
@@ -5517,11 +5548,15 @@ const View = struct {
         // nearest upper one, working outwards until the request is met.
         if (s.len <= 1) return;
         const height = v.bodyFont(w).height;
-        const lines = @divTrunc(draw.Dy(v.bodyArea(i, w)), height);
-        var want: i32 = @max(std.math.clamp(lines, 2, 5), @divTrunc(lines, 2));
+        const body = v.bodyArea(i, w);
+        const lines = @divTrunc(draw.Dy(body), height);
+        const occupied = if (lines >= 10) lines else v.usedLines(w, body);
+        var want: i32 = if (lines == 0) 2 else @max(1, @min(occupied, 5), @divTrunc(lines, 2));
+        const index = std.mem.findScalar(*Window, s.windows[0..s.len], w) orelse return;
         v.measureStack(i, s);
+        for (s.windows[0..s.len]) |member| if (member != w) v.trimSlack(member, w);
         for (1..s.len) |distance| {
-            for ([_]usize{ s.active + distance, s.active -% distance }) |j| {
+            for ([_]usize{ index + distance, index -% distance }) |j| {
                 if (want == 0) return;
                 if (j >= s.len) continue;
                 const donor = s.windows[j];
@@ -7736,7 +7771,11 @@ test "Acme square clicks grow, pack to tags and fill one column" {
         switch (index) {
             0 => {
                 try t.expect(draw.Dy(v.slot(0, middle)) > height);
-                try t.expectEqual(above, v.slot(0, first));
+                // Repacking the untouched upper pane drops only the
+                // fraction of a row left from equal initial shares.
+                const rows = @divTrunc(draw.Dy(above) - v.top, font.height);
+                try t.expectEqual(above.min.y, v.slot(0, first).min.y);
+                try t.expectEqual(rows * font.height, draw.Dy(v.bodyArea(0, first)));
             },
             1 => {
                 try t.expectEqual(v.font.height, draw.Dy(v.slot(0, first)));
@@ -7801,11 +7840,11 @@ test "Acme New, Zerox and opening a file split just one pane" {
     try t.expectEqual(460, v.slot(0, second).min.y);
     try v.addBuffer();
     const empty = try v.current();
-    const start = v.slot(0, empty).min.y;
+    try t.expectEqual(538, v.slot(0, empty).min.y);
     try v.addBuffer();
-    try t.expectEqual(start + font.height + 2, v.slot(0, try v.current()).min.y);
+    try t.expectEqual(528, v.slot(0, try v.current()).min.y);
     try t.expectEqual(0, draw.Dy(v.bodyArea(0, empty)));
-    try t.expectEqual(322, v.slot(0, first).min.y);
+    try t.expectEqual(310, v.slot(0, first).min.y);
 }
 
 test "Acme keeps all twenty file tags visible when the column has room" {
