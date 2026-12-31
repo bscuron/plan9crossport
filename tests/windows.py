@@ -181,6 +181,12 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["cat", filename], output=raw)
     run(nine, ["cleanname", "C:/foo/../bar"], output=b"C:/bar\n")
     run(nine, ["test", "1", "=", "2"], status=1)
+    run(nine, ["test", "-s", "."], status=1)
+    run(nine, ["test", "9223372036854775808", "-eq", "-1"])
+    run(prefix / "bin" / ("test" + ext), [filename, "-older", "0x10m"], status=1)
+    bad_age = run(nine, ["test", filename, "-older", "09m"], status=1)
+    if bad_age.stderr != b"test: bad time syntax, 09m\n":
+        raise RuntimeError(f"wrong test diagnostic: {bad_age.stderr!r}")
     run(nine, ["tee", "copied data"], raw, output=raw)
     if (cwd / "copied data").read_bytes() != raw:
         raise RuntimeError("tee changed binary data")

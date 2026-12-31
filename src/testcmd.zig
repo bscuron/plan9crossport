@@ -105,7 +105,11 @@ const Parser = struct {
     }
 
     fn stat(p: *Parser, name: Str) ?Io.File.Stat {
-        return Io.Dir.cwd().statFile(p.io, name, .{}) catch null;
+        return @import("metadata.zig").stat(p.io, Io.Dir.cwd(), name) catch null;
+    }
+
+    fn mtime(p: *Parser, name: Str) ?u64 {
+        return @bitCast((p.stat(name) orelse return null).mtime.toSeconds());
     }
 
     fn atom(p: *Parser, depth: usize) Error!bool {
@@ -143,9 +147,9 @@ const Parser = struct {
         if (eq(op, "=") or eq(op, "!=")) return eq(a, try p.take()) == eq(op, "=");
         if (eq(op, "-older") or eq(op, "-ot") or eq(op, "-nt")) {
             const b = try p.take();
-            const left = (p.stat(a) orelse return false).mtime.toSeconds();
-            if (eq(op, "-older")) return @as(u64, @bitCast(left)) +% try duration(b) < @as(u64, @bitCast(Io.Timestamp.now(p.io, .real).toSeconds()));
-            const right = (p.stat(b) orelse return false).mtime.toSeconds();
+            const left = p.mtime(a) orelse return false;
+            if (eq(op, "-older")) return left +% try duration(b) < @as(u64, @bitCast(Io.Timestamp.now(p.io, .real).toSeconds()));
+            const right = p.mtime(b) orelse return false;
             return if (eq(op, "-nt")) left > right else left < right;
         }
         const x = integer(a) orelse return syntax("unexpected operator/operand: ", op);
@@ -181,4 +185,21 @@ test "test base-zero ages and saturated long conversion" {
     try std.testing.expectEqual(@as(?i32, 0), integer("-9223372036854775809"));
     try std.testing.expectEqual(@as(?i32, null), integer("08"));
     try std.testing.expectEqual(@as(?i32, 16), integer("\x0b+0x10"));
+}
+
+test "test distinguishes directory lengths and symlinks from their targets" {
+    const t = std.testing;
+    try t.expectEqual(1, run(t.io, &.{ "-s", "." }));
+    if (@import("builtin").os.tag == .windows) return;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(t.io, ".", "dir", .{ .is_directory = true });
+    try tmp.dir.symLink(t.io, "missing", "broken", .{});
+    for ([_]Str{ "dir", "broken" }) |name| {
+        const path = try std.fs.path.joinZ(t.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
+        defer t.allocator.free(path);
+        try t.expectEqual(0, run(t.io, &.{ "-f", path }));
+        try t.expectEqual(0, run(t.io, &.{ "-s", path }));
+        try t.expectEqual(1, run(t.io, &.{ "-d", path }));
+    }
 }
