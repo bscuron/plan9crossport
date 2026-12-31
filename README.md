@@ -145,6 +145,8 @@ are separate processes and require an installation of their own.
 | `proof [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with Times fonts and vector graphics to a stream of compressed Plan 9 images |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
 | `hardcopy`, `printfont` and `psencoding` | Generate PostScript hardcopy programs or font specimens and select the default encoding |
+| `laserbar [options] code` | Generate Code 39 barcode PostScript |
+| `ibmfont`, `macfont` | Convert IBM and Macintosh Type 1 font blocks to ASCII PostScript |
 | `text2post [options] [files ...]` | Format UTF-8 text as PostScript, with Unicode font switching, tabs and page ranges |
 | `tr2post [options] [files ...]` | Convert UTF device troff output into PostScript |
 | `psdownload [options] [files ...]` and `psfonts` | Embed fonts named in PostScript document comments |
