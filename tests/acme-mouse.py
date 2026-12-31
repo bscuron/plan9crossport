@@ -163,7 +163,8 @@ def paint_popup(screen, process, marker=None):
     frame(screen.snapshot("paint-strokes"), 0x423d8fce)
     x, y = left+360, top+250
     screen.click(1, x, y)
-    check(screen.snapshot("paint-dot").color(x, y) == "000000", "Paint did not draw")
+    drawing = screen.snapshot("paint-dot")
+    check(drawing.color(x, y) == "000000", "Paint did not draw")
     # Cmd follows the original eenter geometry with the 9x15 font.
     def popup(name, text, expected_crc, frame_crc):
         width = 12 + 9 * (4 + len(text))
@@ -187,7 +188,7 @@ def paint_popup(screen, process, marker=None):
     command = "> topng > paint_drawing.png"
     screen.type(command[1:])
     popup("paint-cmd", command, 0xe7b2f5ca, 0x817d69f0)
-    return x, y
+    return left, top, drawing
 
 
 def background_paint(screen, cmd, cwd, env):
@@ -196,7 +197,7 @@ def background_paint(screen, cmd, cwd, env):
     try:
         shell.stdin.write(b"paint &\necho ready >front\nwait $apid\nexit\n")
         shell.stdin.flush()
-        x, y = paint_popup(screen, shell, marker)
+        left, top, drawing = paint_popup(screen, shell, marker)
         screen.type("\n")
         png = cwd / "paint_drawing.png"
         for _ in range(80):
@@ -211,8 +212,18 @@ def background_paint(screen, cmd, cwd, env):
             if data[pos+4:pos+8] == b"IDAT":
                 chunks.append(data[pos+8:pos+8+size])
             pos += size+12
-        check(zlib.decompress(b"".join(chunks)), "PNG has no pixel data")
-        check(screen.snapshot("paint-export").color(x,y) == "000000", "Popup damaged canvas")
+        # From the first stroke at (80,150) with radius 1 to the furthest
+        # edges at x=360 and y=310 with radius 7, both endpoints included.
+        width, height = 289, 169
+        check(int.from_bytes(data[16:20], "big") == width and
+              int.from_bytes(data[20:24], "big") == height, "Wrong PNG extent")
+        check(data[24:26] == bytes([8, 2]), "Expected 8-bit RGB")
+        expected = b"".join(b"\0" + drawing.row(left+79, top+149+i, width)
+                            for i in range(height))
+        check(zlib.decompress(b"".join(chunks)) == expected, "PNG differs from drawing")
+        restored = screen.snapshot("paint-export")
+        check(all(restored.row(left, y, 900) == drawing.row(left, y, 900)
+                  for y in range(top, top+600)), "Popup damaged canvas")
         # paint.c runs > with EOF and creates w output even with no canvas.
         # A bidirectional filter on a blank canvas must never start.
         screen.type("cw empty\n| echo bad > unexpected\n> cat > blank\nq\n")
