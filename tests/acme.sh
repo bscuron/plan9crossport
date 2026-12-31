@@ -30,6 +30,13 @@ for client in "$PLAN9/bin/9p" "$bin/9p"; do
     id=$("$client" read acme/new/ctl | awk '{print $1}')
     printf 'name /work\nclean\n' | "$client" write acme/"$id"/ctl
     "$client" read acme/index | grep -q '/work '
+    printf 'cleartag\nnomenu\nfont fix\n' | "$client" write acme/"$id"/ctl
+    printf ' Look λ' | "$client" write acme/"$id"/tag
+    printf 'name /work space\n' | "$client" write acme/"$id"/ctl
+    test "$("$client" read acme/"$id"/tag)" = '/work space Del Snarf | Look λ'
+    "$client" read acme/"$id"/ctl | grep -q 'lucm/'
+    printf 'menu\nfont var\n' | "$client" write acme/"$id"/ctl
+    "$client" read acme/"$id"/tag | grep -q ' Put .*| Look λ$'
     printf delete | "$client" write acme/"$id"/ctl
     if "$client" read acme/index | grep -q '/work '; then exit 1; fi
 done
