@@ -51,7 +51,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/9l` | 1 | Partial (autolib dependencies, framework flags and explicit linking, X11 paths and platform diagnostics pending) |
 | `bin/B` | 1 | Partial (sam pipe and plumber) |
 | `bin/E` | 1 | Partial (wait for changes to first file using inode, size and mtime) |
-| `bin/Getdir` | 1 | Pending |
+| `bin/Getdir` | 1 | Partial (literal directory tags, no shell evaluation) |
 | `bin/adict` | 1 | Pending |
 | `bin/awd` | 1 | Partial |
 | `bin/bundle` | 1 | Pending |
@@ -273,7 +273,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/lib9p` | 15 | Partial (concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
-| `src/libacme` | 2 | Partial (event streams and replies) |
+| `src/libacme` | 2 | Partial (window control, file reads and writes, event streams and replies) |
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
 | `src/libavl` | 2 | Partial |
