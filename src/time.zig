@@ -2,12 +2,60 @@ const std = @import("std");
 const Io = std.Io;
 const Args = []const [:0]const u8;
 
-fn report(w: *Io.Writer, times: [3]u64, args: Args, status: u8) !void {
+// Plan 9 wait messages carry text for signals and decimal exit codes.
+fn signalName(signal: std.posix.SIG) ?[]const u8 {
+    const known = .{
+        .{ "HUP", "hangup" },
+        .{ "INT", "interrupt" },
+        .{ "QUIT", "quit" },
+        .{ "ILL", "sys: illegal instruction" },
+        .{ "TRAP", "sys: breakpoint" },
+        .{ "ABRT", "sys: abort" },
+        .{ "EMT", "sys: emulate instruction executed" },
+        .{ "FPE", "sys: fp: trap" },
+        .{ "KILL", "sys: kill" },
+        .{ "BUS", "sys: bus error" },
+        .{ "SEGV", "sys: segmentation violation" },
+        .{ "ALRM", "alarm" },
+        .{ "TERM", "kill" },
+        .{ "URG", "sys: urgent condition on socket" },
+        .{ "STOP", "sys: stop" },
+        .{ "TSTP", "sys: tstp" },
+        .{ "CONT", "sys: cont" },
+        .{ "CHLD", "sys: child" },
+        .{ "TTIN", "sys: ttin" },
+        .{ "TTOU", "sys: ttou" },
+        .{ "IO", "sys: i/o possible on fd" },
+        .{ "XCPU", "sys: cpu time limit exceeded" },
+        .{ "XFSZ", "sys: file size limit exceeded" },
+        .{ "VTALRM", "sys: virtual time alarm" },
+        .{ "PROF", "sys: profiling timer alarm" },
+        .{ "WINCH", "sys: window size change" },
+        .{ "INFO", "sys: status request" },
+        .{ "USR1", "sys: usr1" },
+        .{ "USR2", "sys: usr2" },
+        .{ "PIPE", "sys: write on closed pipe" },
+    };
+    inline for (known) |entry| {
+        if (@hasField(std.posix.SIG, entry[0]) and signal == @field(std.posix.SIG, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+fn report(w: *Io.Writer, times: [3]u64, args: Args, term: std.process.Child.Term) !void {
     for (times, "usr") |ms, suffix| try w.print("{d}.{d:0>3}{c} ", .{ ms / 1000, ms % 1000, suffix });
     try w.writeByte('\t');
     for (args[0..@min(args.len, 5)]) |arg| try w.print(" {s}", .{arg});
     if (args.len >= 5) try w.writeAll(" ...");
-    if (status != 0) try w.print("  # status={d}", .{status});
+    switch (term) {
+        .exited => |code| if (code != 0) try w.print("  # status={d}", .{code}),
+        .signal => |sig| if (!windows) {
+            if (signalName(sig)) |name| {
+                try w.print("  # status= {s}", .{name});
+            } else try w.print("  # status= sys: signal {d}", .{@backingInt(sig)});
+        } else try w.writeAll("  # status=1"),
+        else => try w.writeAll("  # status=1"),
+    }
     try w.writeByte('\n');
 }
 
@@ -17,6 +65,12 @@ fn millis(t: anytype) u64 {
 
 const windows = @import("builtin").os.tag == .windows;
 const win = std.os.windows;
+extern "kernel32" fn SetConsoleCtrlHandler(?*const fn (u32) callconv(.winapi) i32, i32) callconv(.winapi) i32;
+
+fn consumeInterrupt(event: u32) callconv(.winapi) i32 {
+    return @intFromBool(event == 0);
+}
+
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) win.HANDLE;
 extern "kernel32" fn DuplicateHandle(win.HANDLE, win.HANDLE, win.HANDLE, *win.HANDLE, u32, i32, u32) callconv(.winapi) i32;
 extern "kernel32" fn CloseHandle(win.HANDLE) callconv(.winapi) i32;
@@ -50,6 +104,20 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
     defer if (retained) {
         _ = CloseHandle(process);
     };
+    // Install this only after spawn. Ctrl-C should still interrupt the
+    // timed command, while the parent waits and reports its status.
+    const posix_signals = !windows and std.posix.Sigaction != void;
+    var old: if (posix_signals) std.posix.Sigaction else void = undefined;
+    if (posix_signals) std.posix.sigaction(.INT, &.{
+        .handler = .{ .handler = @ptrFromInt(1) },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, &old);
+    defer if (posix_signals) std.posix.sigaction(.INT, &old, null);
+    const handling = windows and SetConsoleCtrlHandler(consumeInterrupt, 1) != 0;
+    defer if (handling) {
+        _ = SetConsoleCtrlHandler(consumeInterrupt, 0);
+    };
     const term = try child.wait(io);
     const elapsed = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
     var times = [_]u64{ 0, 0, @intCast(@max(0, elapsed)) };
@@ -70,25 +138,29 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
         },
         else => {},
     }
-    const code = switch (term) {
-        .exited => |status| status,
-        else => @as(u8, 1),
-    };
     var buf: [512]u8 = undefined;
     var err = Io.File.stderr().writerStreaming(io, &buf);
-    try report(&err.interface, times, args, code);
+    try report(&err.interface, times, args, term);
     try err.interface.flush();
-    return @intFromBool(code != 0);
+    return @intFromBool(!term.success());
 }
 
 test "time status and argument truncation" {
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try report(&out, .{ 10, 1000, 1003 }, &.{ "cmd", "a", "b", "c", "d", "e" }, 2);
+    try report(&out, .{ 10, 1000, 1003 }, &.{ "cmd", "a", "b", "c", "d", "e" }, .{ .exited = 2 });
     try std.testing.expectEqualStrings("0.010u 1.000s 1.003r \t cmd a b c d ...  # status=2\n", out.buffered());
 }
 
 test "Windows CPU counters include high word and truncate sub-millisecond ticks" {
     try std.testing.expectEqual(429497, cpuMillis(.{ .dwHighDateTime = 1, .dwLowDateTime = 2704 }));
     try std.testing.expectEqual(0, cpuMillis(.{ .dwHighDateTime = 0, .dwLowDateTime = 9999 }));
+}
+
+test "time formats a child terminated by SIGPIPE like Plan 9 wait" {
+    if (windows) return error.SkipZigTest;
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try report(&out, .{ 0, 0, 1 }, &.{"writer"}, .{ .signal = .PIPE });
+    try std.testing.expectEqualStrings("0.000u 0.000s 0.001r \t writer  # status= sys: write on closed pipe\n", out.buffered());
 }

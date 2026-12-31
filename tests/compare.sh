@@ -312,6 +312,9 @@ compare time
 "$nine" time /bin/echo timed > "$tmp/got" 2> "$tmp/err"
 test "$(cat "$tmp/got")" = timed
 grep -q "r .* /bin/echo timed" "$tmp/err"
+# Compare just the child status. CPU and elapsed times will differ.
+if "$nine" time /bin/sh -c 'kill -USR1 $$' 2>"$tmp/err"; then exit 1; fi
+grep -q ' # status= sys: usr1$' "$tmp/err"
 compare fsize . "$tmp/input"
 compare mtime "$tmp/input"
 "$nine" mkdir -pm700 "$tmp/d/sub"
