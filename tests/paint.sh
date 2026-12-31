@@ -109,12 +109,14 @@ int main(int argc, char **argv){
                 }
             }
             if(s && !strcmp(s,"paint")){
+                XResizeWindow(d,w,740,560);
+                XSync(d,False);
                 key(d,w,'f');
-                click(d,w,350,250);
+                click(d,w,370,270);
                 key(d,w,'u');
-                click(d,w,75,510);
+                click(d,w,81,550);
                 key(d,w,'0');
-                click(d,w,350,250);
+                click(d,w,370,270);
                 key(d,w,'w');
                 key(d,w,0xff0d);
                 key(d,w,'q');

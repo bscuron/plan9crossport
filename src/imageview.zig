@@ -67,7 +67,7 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Siz
     defer im.deinit();
     const dims = size orelse Size{ .w = @intCast(std.math.clamp(d.Dx(im.r) +| 14, 96, 960)), .h = @intCast(std.math.clamp(d.Dy(im.r) +| 14, 96, 740)) };
     var win: Window = undefined;
-    try win.open(io, a, env, title, dims.w, dims.h);
+    try win.openResizable(io, a, env, title, dims.w, dims.h);
     defer win.close();
     var canvas = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer canvas.deinit();
@@ -111,7 +111,13 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Siz
             continue;
         }
         switch (try win.event()) {
-            .ignored => continue,
+            .ignored => if (win.takeResize()) |s| {
+                const next = try Image.init(a, d.Rect(0, 0, s.w, s.h), d.XRGB32);
+                canvas.deinit();
+                canvas = next;
+                view.fit(canvas, im);
+                dirty = true;
+            },
             .close => return true,
             .expose => try win.present(canvas),
             .key => |key| switch (key) {

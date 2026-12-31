@@ -32,7 +32,6 @@ const Pt = d.Pt;
 const width = 700;
 const height = 520;
 const panel = height - 20;
-const brushes = width - 220;
 const colors = [_]u32{
     0x000000, 0xffffff, 0x68372b, 0x70a4b2, 0x6f3d86, 0x588d43, 0x352879, 0xb8c76f,
     0x6f4f25, 0x433900, 0x9a6759, 0x444444, 0x6c6c6c, 0x9ad284, 0x6c5eb5, 0x959595,
@@ -103,6 +102,21 @@ const Editor = struct {
     origin: Point = Pt(width / 2, panel / 2),
     last: Point = Pt(width / 2, panel / 2),
     buttons: u32 = 0,
+    size: Point = Pt(width, height),
+    fn panelY(e: *const Editor) i32 {
+        return @max(0, e.size.y - 20);
+    }
+    fn brushStart(e: *const Editor) i32 {
+        return @max(@divTrunc(e.size.x, 2), e.size.x - 220);
+    }
+    fn middle(e: *const Editor) Point {
+        return Pt(@divTrunc(e.size.x, 2), @divTrunc(e.panelY(), 2));
+    }
+    fn resize(e: *Editor, size: Point) void {
+        const old = e.middle();
+        e.size = size;
+        e.origin = d.addpt(e.origin, d.subpt(e.middle(), old));
+    }
     fn deinit(e: *Editor) void {
         if (e.canvas) |*im| im.deinit();
         for (e.history.items) |*item| if (item.*) |*im| im.deinit();
@@ -142,7 +156,7 @@ const Editor = struct {
         e.canvas = fresh;
     }
     fn center(e: *Editor) void {
-        e.origin = Pt(width / 2, panel / 2);
+        e.origin = e.middle();
         if (e.canvas) |im| {
             const mid = d.addpt(im.r.min, Pt(@divTrunc(d.Dx(im.r), 2), @divTrunc(d.Dy(im.r), 2)));
             e.origin = d.subpt(e.origin, d.mulpt(mid, e.zoom));
@@ -165,9 +179,10 @@ const Editor = struct {
             e.buttons = down;
         }
         if (down == 0) return false;
-        if (p.y >= panel and p.y < height and p.x >= 0 and p.x < width) {
-            if (p.x >= brushes) e.brush = @divTrunc(p.x - brushes, 20) else {
-                const i: usize = @intCast(@divTrunc(p.x, @as(i32, brushes / colors.len)));
+        if (p.y >= e.panelY() and p.y < e.size.y and p.x >= 0 and p.x < e.size.x) {
+            const split = e.brushStart();
+            if (p.x >= split) e.brush = @divTrunc((p.x - split) * 11, e.size.x - split) else {
+                const i: usize = @intCast(@divTrunc(p.x * @as(i32, colors.len), split));
                 if (down == 1) e.ink = i else if (down == 2) e.back = i;
             }
             return true;
@@ -200,23 +215,27 @@ const Editor = struct {
         return true;
     }
     fn present(e: *Editor, screen: Image) void {
-        for (0..height) |row| for (0..width) |col| {
+        const split: usize = @intCast(e.brushStart());
+        const top: usize = @intCast(e.panelY());
+        const w: usize = @intCast(e.size.x);
+        for (0..@intCast(e.size.y)) |row| for (0..w) |col| {
             const p = Pt(@intCast(col), @intCast(row));
             var value = colors[e.back];
-            if (row < panel) {
+            if (row < top) {
                 if (e.canvas) |im| {
                     const q = e.point(p);
                     if (d.ptinrect(q, im.r)) value = im.rgba(q) >> 8;
                 }
-            } else if (col < brushes) {
-                const index = col / (brushes / colors.len);
-                if (index != e.ink or row >= panel + 6) value = colors[index];
-            } else if (col >= width - 20 and (e.brush != 10 or row >= panel + 6)) value = colors[e.ink];
+            } else if (col < split) {
+                const index = col * colors.len / split;
+                if (index != e.ink or row >= top + 6) value = colors[index];
+            } else if ((col - split) * 11 / (w - split) == 10 and (e.brush != 10 or row >= top + 6)) value = colors[e.ink];
             screen.put(p, value);
         };
         for (0..10) |i| {
             const b: i32 = @intCast(i);
-            disc(screen, Pt(brushes + b * 20 + 10, if (e.brush == b) panel + 13 else panel + 10), b, colors[e.ink]);
+            const cx = split + (2 * i + 1) * (w - split) / 22;
+            disc(screen, Pt(@intCast(cx), e.panelY() + if (e.brush == b) @as(i32, 13) else 10), @min(b, @as(i32, @intCast((w - split) / 22))), colors[e.ink]);
         }
     }
     fn load(e: *Editor, io: Io, path: Str) !void {
@@ -252,7 +271,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
         try filename.appendSlice(a, args[0]);
     }
     var win: @import("window.zig").Window = undefined;
-    try win.open(io, a, env, "paint", width, height);
+    try win.openResizable(io, a, env, "paint", width, height);
     defer win.close();
     var screen = try Image.init(a, d.Rect(0, 0, width, height), d.XRGB32);
     defer screen.deinit();
@@ -267,7 +286,13 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
         }
         switch (try win.event()) {
             .close => return 0,
-            .ignored => {},
+            .ignored => if (win.takeResize()) |dims| {
+                const next = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
+                screen.deinit();
+                screen = next;
+                editor.resize(Pt(dims.w, dims.h));
+                dirty = true;
+            },
             .expose => try win.present(screen),
             .mouse => |m| if (cmd.items.len == 0) {
                 dirty = try editor.mouse(Pt(m.x, m.y), m.buttons);
@@ -351,4 +376,22 @@ test "flood fill respects barriers and zoom pins the cursor to canvas coordinate
     try t.expectEqual(0xffffff, e.canvas.?.pixel(Pt(3, 2)));
     e.setZoom(8);
     try t.expect(d.eqpt(Pt(-2, -2), e.point(p)));
+}
+
+test "odd and narrow window resizes preserve the canvas center and palette bounds" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    const anchor = e.point(e.middle());
+    for ([_]i32{ 1, 17, 247, 701 }) |w| {
+        e.resize(Pt(w, 60));
+        try t.expectEqual(anchor, e.point(e.middle()));
+        var canvas = try Image.init(t.allocator, d.Rect(0, 0, w, 60), d.XRGB32);
+        defer canvas.deinit();
+        for (0..@intCast(w)) |x| {
+            _ = try e.mouse(Pt(@intCast(x), 45), 1);
+            try t.expect(e.brush <= 10 and e.ink < colors.len);
+        }
+        e.present(canvas);
+    }
 }
