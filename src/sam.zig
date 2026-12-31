@@ -162,6 +162,7 @@ const Editor = struct {
     mark: Range = span(0, 0),
     limit: ?Range = null,
     acme_address: bool = false,
+    acme_edit: bool = false,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
     owner: ?*Menu = null,
@@ -511,7 +512,7 @@ const Editor = struct {
         if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
         switch (cmd) {
-            0 => if (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical) try e.out.writeAll(s),
+            0 => if (!e.acme_edit and (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical)) try e.out.writeAll(s),
             'p' => try e.out.writeAll(s),
             'X', 'Y' => try (e.owner orelse return error.Command).fileLoop(group, cmd, &p, !blank and p.s.len != 0),
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
@@ -526,6 +527,7 @@ const Editor = struct {
                     try e.execute(group, p.s[0..len], d, depth + 1);
                     p.s = p.s[len..];
                 }
+                if (e.acme_edit) e.substitution = d;
             },
             'k' => e.mark = d,
             'd' => try e.change(d, ""),
@@ -568,18 +570,29 @@ const Editor = struct {
                 }
             },
             '=' => {
-                if (e.quiet) return;
+                if (e.quiet and !e.acme_edit) return;
                 const chars = p.peek() == '#';
                 if (chars) _ = p.take();
                 try p.finish();
+                if (e.acme_edit and e.name.len > 0) try e.out.print("{s}:", .{e.name});
                 if (!chars) {
                     const first = std.mem.countScalar(u8, e.text[0..d.start], '\n') + 1;
                     const last = first + std.mem.countScalar(u8, s, '\n') - @as(usize, @intFromBool(std.mem.endsWith(u8, s, "\n")));
+                    if (e.acme_edit) {
+                        try e.out.print("{d}", .{first});
+                        if (last > first) try e.out.print(",{d}", .{last});
+                        return e.out.writeByte('\n');
+                    }
                     e.message("{d}", .{first});
                     if (last > first) e.message(",{d}", .{last});
                     e.message("; ", .{});
                 }
                 const start = runeCount(e.text[0..d.start]);
+                if (e.acme_edit) {
+                    try e.out.print("#{d}", .{start});
+                    if (s.len != 0) try e.out.print(",#{d}", .{start + runeCount(s)});
+                    return e.out.writeByte('\n');
+                }
                 e.message("#{d}", .{start});
                 if (s.len != 0) e.message(",#{d}", .{start + runeCount(s)});
                 e.message("\n", .{});
@@ -720,7 +733,7 @@ fn continuation(a: Alloc, line: Str) !Continuation {
     while (address.s.len != 0) {
         switch (address.take()) {
             ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
-            '/', '?' => |delim| _ = try address.field(a, delim, .pattern),
+            '/', '?', '"' => |delim| _ = try address.field(a, delim, .pattern),
             '!', '|', '<', '>', 'e', 'f', 'r', 'w', 'b', 'B', 'D' => return .done,
             else => break,
         }
@@ -1125,6 +1138,39 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
         else => return null,
     };
     return .{ .where = where, .command = p.s };
+}
+
+pub const AcmeFile = struct {
+    name: Str,
+    text: Str,
+    dot: Range,
+    dirty: bool,
+};
+
+/// Stage changes against existing Acme documents only. The editor owns
+/// file operations and processes. No Editor here has an IO or shell handle.
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str) !struct { output: Str, pattern: Str } {
+    var output = Io.Writer.Allocating.init(arena);
+    const env = std.process.Environ.Map.init(arena);
+    var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = previous };
+    if (files.len == 0) return error.NoFile;
+    const editors = try arena.alloc(Editor, files.len);
+    for (files, editors) |f, *e| {
+        if (f.dot.start > f.dot.end or f.dot.end > f.text.len) return error.Address;
+        e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true };
+        try menu.files.append(arena, e);
+    }
+    menu.current = &editors[0];
+    var reader = Io.Reader.fixed(script);
+    while (try readCommand(arena, &reader, 0)) |cmd| {
+        const current = menu.current.?;
+        try current.command(cmd);
+    }
+    for (files, editors) |*f, *e| {
+        f.text = e.text;
+        f.dot = e.dot;
+    }
+    return .{ .output = output.written(), .pattern = menu.last_pattern };
 }
 
 /// Execute a single sam command on the caller's text. The result borrows

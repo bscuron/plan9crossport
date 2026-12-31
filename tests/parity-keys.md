@@ -138,3 +138,36 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   15, 16 and 11 showed lines 0, 1, 2, 3 and 3 upstream and 0, 0, 0,
   1 and 1 in the port. Including the four-pixel gap in the text target
   now gives the upstream sequence.
+- **FS-22** With an event reader attached, type `xyz`, cut it with
+  a 1–2 chord and paste it with a 1–3 chord. Both editors now report
+  three `KI` records, then `MD` and `MI`. Returning a genuine button 2
+  `Undo` event gave `MD`. Returning `|echo done` over a four-rune
+  selection gave `ED0 4` then `FI0 5`. The port previously reported
+  all of those edits with keyboard origin.
+- **FS-23** With the same reader, `name renamed` reported `Fd0 26` and
+  `Fi0 7`. Writing ` More` to tag gave `Ei`, then `cleartag` gave
+  `Fd19 34`. `menu` and `nomenu` replaced only the changed text
+  through the bar, giving `Fd18 19` then `Fi18 28` and the inverse.
+  Opening event on a dirty file removed the file commands with
+  `Ed37 47` and `Ei37 38`. The port now matches these records. In
+  a separate trace upstream delayed rebuilding after `clean` until
+  the next click. The port redraws at once, so the timing and origin
+  of that particular cleanup and ordering relative to typing can differ.
+- **FS-06** Held a single read/write 9P fid on `1/addr` throughout
+  the comparison. After setting `#6,#9`, typing `xyz` before
+  `word abc` kept the address at 6,9 upstream. The port previously
+  changed it to 9,12. Both now select `d a` on `dot=addr`, advance to
+  7,7 on a data write of λ and keep 26,26 when appending three bytes at
+  EOF. A later shrink clamps a past-end address to 28,28.
+- **KEY-11, KEY-12, KEY-41** Confirmed the existing additions using a
+  CRLF file. At the start of the body, Ctrl-C, Delete and Enter inserted
+  bytes 03, 7f and 0a upstream. The port used the clipboard shortcut,
+  deleted the first letter and inserted CRLF. Kept the shortcuts,
+  forward deletion and CRLF preservation.
+- **KEY-38** In a directory containing `file01` through `file24` both
+  editors returned the same three rows of eight tab-separated names
+  in a single 800-pixel column using `lucm/unicode.9.font`. Earlier
+  probes with different fonts predictably gave different row counts.
+- **KEY-15** The trailing-space comparison is under CMD-20 in
+  [the file checks](parity-files.md), along with the file and command
+  findings for KEY-30 and KEY-33 through KEY-42.

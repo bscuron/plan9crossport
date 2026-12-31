@@ -130,6 +130,37 @@ def exercise(manager):
             sync()
             assert dimensions(second) == ([159, 233, 360, 230], True)
             assert s.snapshot("restore").color(157, 246) == "55aaaa"
+            s.move(850, 300)
+            s.button(3, True)
+            for y, top in [(300, True), (311, True), (315, False), (308, False), (305, True)]:
+                s.move(850, y)
+                im = s.snapshot(f"menu-{y}")
+                assert im.color(825, 300 if top else 316) == "448844", y
+            right = max(i for i in range(850, 1050) if im.color(i, 300) == "448844")
+            for delta, color in [(1, "448844"), (2, "e9ffe9")]:
+                s.move(right+delta, 300)
+                assert s.snapshot(f"right-{delta}").color(825, 300) == color
+            s.move(850, 300)
+            s.button(1, True)
+            s.button(1, False)
+            assert s.snapshot("chord").color(825, 300) == "448844"
+            s.move(1000, 500)
+            s.button(3, False)
+            s.move(521, 340)
+            s.button(1, True)
+            s.move(572, 340)
+            s.button(2, True)
+            time.sleep(.3)
+            s.button(2, False)
+            s.button(1, False)
+            sync()
+            assert dimensions(second) == ([159, 233, 360, 230], True)
+            s.click(5, 850, 300)
+            s.button(2, True)
+            shot = s.snapshot("desktops")
+            assert shot.color(840, 316) == "4d4d4d" and shot.color(840, 284) != "4d4d4d"
+            s.move(950, 300)
+            s.button(2, False)
         finally:
             for proc in reversed(procs):
                 if proc.poll() is None:
