@@ -102,7 +102,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/yesterday` | 1 | Pending |
 | `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
 | `dist` | 54 | Pending |
-| `face` | 5 | Pending |
+| `face` | 5 | Installed verbatim (machine aliases, dictionaries and unknown icon) |
 | `font` | 3651 | Installed verbatim (3,651 files including licenses, notices, maps, descriptors and subfonts) |
 | `include` | 45 | Pending |
 | `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
@@ -164,7 +164,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, line limits, some error cases and interactive shell behavior differ) |
 | `src/cmd/eqn` | 26 | Partial (inline and display expressions, fractions, scripts, radicals. Matrices, accents, limits, sizing and device tuning pending) |
-| `src/cmd/faces` | 7 | Pending |
+| `src/cmd/faces` | 7 | Partial (dblook lookup. Rendering and live UI pending) |
 | `src/cmd/factor.c` | 1 | Pending |
 | `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/file.c` | 1 | Partial (host device types and rare headers need further checks) |

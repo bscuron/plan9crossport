@@ -104,3 +104,13 @@ cmp "$tmp/expected" "$tmp/good"
     test "$status" = 1
     grep -q '^ok$' "$tmp/verdict"
 )
+(
+    export HOME="$tmp/home"
+    export PLAN9="$tmp/distribution"
+    mkdir -p "$HOME/lib/face/48x48x2" "$HOME/lib/face/48x48x8" "$PLAN9/face"
+    printf 'mail\\.example local\n' > "$HOME/lib/face/.machinelist"
+    printf 'local/alice a/alice.1\nlocal/unknown u/fallback.1\n' > "$HOME/lib/face/48x48x2/.dict"
+    printf 'local/alice a/alice.8\n' > "$HOME/lib/face/48x48x8/.dict"
+    test "$("$nine" dblook alice server.mail.example)" = "$HOME/lib/face/48x48x8/a/alice.8"
+    test "$("$nine" dblook bob mail.example)" = "$HOME/lib/face/48x48x2/u/fallback.1"
+)

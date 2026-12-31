@@ -155,6 +155,7 @@ pub const Command = enum {
     msgtok,
     addhash,
     bayes,
+    dblook,
     auxpm,
     troff2png,
     grep,
