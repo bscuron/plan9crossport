@@ -885,6 +885,8 @@ compare ssam '!echo note'
 compare ssam 's/a/X/
 p'
 printf 'other\n' > "$tmp/created"
+printf '"lines$"1p\nn\n"created$"1p\n"missing$"1p\n".*"1p\nX/^ -\\. / ,p\nq\n' > "$tmp/input"
+compare sam -d "$tmp/created" "$tmp/lines"
 printf 'X ,a/!/\nX ,p\nu\nX ,p\nu-1\nX ,p\nu\nq\n' > "$tmp/input"
 compare sam -d "$tmp/created" "$tmp/lines"
 printf 'f changed\nf\nu\nf\nu-1\nf\nu\nq\n' > "$tmp/input"

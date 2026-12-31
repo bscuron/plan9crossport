@@ -544,6 +544,13 @@ const Menu = struct {
         try m.files.insert(m.a, i, e);
         return e;
     }
+    fn matches(m: *Menu, e: *Editor, pattern: *const re.Regex) !bool {
+        // File expressions match the entire menu line, including its
+        // changed/current flags and the newline after the name.
+        const label = try std.fmt.allocPrint(m.scratch, "{c}-{c} {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), @as(u8, if (m.current == e) '.' else ' '), e.name });
+        defer m.scratch.free(label);
+        return try pattern.find(label, 0) != null;
+    }
     fn display(m: *Menu, e: *Editor) void {
         std.debug.print("{c}-{c} {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), @as(u8, if (e == m.current) '.' else ' '), e.name });
     }
@@ -568,6 +575,21 @@ const Menu = struct {
         const arg = std.mem.trim(u8, line[1..], " \t");
         switch (op) {
             'n' => for (m.files.items) |e| m.display(e),
+            '"' => {
+                var p = Parser{ .s = line[1..] };
+                const pat = try p.field(m.a, '"', .pattern);
+                var filter = try re.compile(m.scratch, pat, .{});
+                defer filter.deinit();
+                var found: ?*Editor = null;
+                for (m.files.items) |e| if (try m.matches(e, &filter)) {
+                    if (found != null) return error.ManyFiles;
+                    found = e;
+                };
+                const target = found orelse return error.FileSearch;
+                m.load(target);
+                m.current = target;
+                try target.command(p.s);
+            },
             'b', 'B' => {
                 const target = if (op == 'B') try m.add(arg) else m.find(arg) orelse {
                     std.debug.print("?not in menu: \"{s}\"\n", .{arg});
@@ -591,7 +613,7 @@ const Menu = struct {
                 defer if (filter) |*r| r.deinit();
                 p.skip();
                 for (m.files.items) |e| {
-                    if (filter) |*r| if ((try r.find(e.name, 0) != null) != (op == 'X')) continue;
+                    if (filter) |*r| if ((try m.matches(e, r)) != (op == 'X')) continue;
                     m.load(e);
                     try e.command(if (p.s.len == 0) "f" else p.s);
                 }
@@ -676,6 +698,8 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
                 error.Order => "addresses out of order",
                 error.Search => "search",
                 error.NoFile => "no current file",
+                error.ManyFiles => "non-unique match for \"\"",
+                error.FileSearch => "file search",
                 error.Changed => "changes to file",
                 error.NoName => "no file name",
                 else => "command",
