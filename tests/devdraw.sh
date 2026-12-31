@@ -24,6 +24,16 @@ void main(int argc, char **argv){
         sysfatal("unload: %r");
     for(i=0; i<sizeof buf; i++)
         print("%.2ux",buf[i]);
+    {
+        uchar glyphs[320*64];
+        Image *text = allocimage(display, Rect(0,0,320,64), GREY8, 0, DWhite);
+        string(text, ZP, display->black, ZP, font, "hello world");
+        if(unloadimage(text, text->r, glyphs, sizeof glyphs) != sizeof glyphs)
+            sysfatal("text: %r");
+        if(memchr(glyphs, 0, sizeof glyphs) == nil)
+            sysfatal("missing glyphs");
+        freeimage(text);
+    }
     freeimage(src);
     freeimage(im);
     closedisplay(display);

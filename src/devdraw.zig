@@ -58,7 +58,81 @@ pub const Device = struct {
     pending: std.ArrayList(u8) = .empty,
     snarf: std.ArrayList(u8) = .empty,
     op: mem.Op = .SoverD,
+    fonts: std.AutoHashMapUnmanaged(u32, Font) = .empty,
+    const Char = struct { rect: Rect = draw.ZR, left: i8 = 0, width: u8 = 0 };
+    const Font = struct {
+        ascent: u8,
+        chars: []Char,
+        fn get(f: Font, index: u16) !*Char {
+            if (index >= f.chars.len) return error.BadCharacter;
+            return &f.chars[index];
+        }
+    };
+    fn removeFont(d: *Device, id: u32) void {
+        if (d.fonts.fetchRemove(id)) |entry| d.a.free(entry.value.chars);
+    }
+    fn initFont(d: *Device, r: *Io.Reader) !void {
+        const id = try number(r);
+        _ = try d.image(id);
+        const n = try number(r);
+        if (id == 0 or n == 0 or n > 4096) return error.BadFont;
+        const ascent = try r.takeByte();
+        const chars = try d.a.alloc(Char, n);
+        errdefer d.a.free(chars);
+        @memset(chars, .{});
+        d.removeFont(id);
+        try d.fonts.put(d.a, id, .{ .ascent = ascent, .chars = chars });
+    }
+    fn loadChar(d: *Device, r: *Io.Reader) !void {
+        const id = try number(r);
+        const dst = try d.image(id);
+        const font = d.fonts.get(id) orelse return error.BadFont;
+        const src = try d.image(try number(r));
+        const ch = try font.get(try r.takeInt(u16, .little));
+        const area = try rectangle(r);
+        const sp = try point(r);
+        const left = try r.takeInt(i8, .little);
+        const width = try r.takeByte();
+        if (!draw.rectinrect(area, dst.r) or draw.Dx(area) < 0 or draw.Dy(area) < 0) return error.BadCharacter;
+        try mem.memimagedraw(dst.*, area, src.*, sp, null, draw.ZP, .S);
+        ch.* = .{ .rect = area, .left = left, .width = width };
+    }
+    fn text(d: *Device, r: *Io.Reader, background: bool) !void {
+        var dst = (try d.image(try number(r))).*;
+        const src = try d.image(try number(r));
+        const id = try number(r);
+        const font = d.fonts.get(id) orelse return error.BadFont;
+        const stencil = try d.image(id);
+        var p = try point(r);
+        p.y -= font.ascent;
+        dst.clipr = try clipRect(r);
+        var sp = try point(r);
+        const count = try r.takeInt(u16, .little);
+        const op = d.op;
+        d.op = .SoverD;
+        if (background) {
+            const bg = try d.image(try number(r));
+            const bp = try point(r);
+            const indexes = try r.peek(@as(usize, count) * 2);
+            var width: i32 = 0;
+            for (0..count) |i| width += (try font.get(std.mem.readInt(u16, indexes[2 * i ..][0..2], .little))).width;
+            const rect = draw.Rpt(p, draw.addpt(p, draw.Pt(width, draw.Dy(stencil.r))));
+            try mem.memimagedraw(dst, rect, bg.*, bp, null, draw.ZP, op);
+        }
+        for (0..count) |_| {
+            const ch = try font.get(try r.takeInt(u16, .little));
+            const offset = draw.Pt(ch.left, ch.rect.min.y);
+            const start = draw.addpt(p, offset);
+            const area = draw.Rpt(start, draw.addpt(start, draw.subpt(ch.rect.max, ch.rect.min)));
+            try mem.memimagedraw(dst, area, src.*, draw.addpt(sp, offset), stencil.*, ch.rect.min, op);
+            p.x += ch.width;
+            sp.x += ch.width;
+        }
+    }
     pub fn deinit(d: *Device) void {
+        var fonts = d.fonts.valueIterator();
+        while (fonts.next()) |font| d.a.free(font.chars);
+        d.fonts.deinit(d.a);
         var it = d.images.valueIterator();
         while (it.next()) |im| im.deinit();
         d.images.deinit(d.a);
@@ -115,6 +189,9 @@ pub const Device = struct {
         while (r.bufferedLen() != 0) {
             const cmd = try r.takeByte();
             switch (cmd) {
+                'i' => try d.initFont(&r),
+                'l' => try d.loadChar(&r),
+                's', 'x' => try d.text(&r, cmd == 'x'),
                 'J', 'v' => {},
                 'I' => try d.info(0),
                 'D' => _ = try r.takeByte(),
@@ -157,6 +234,7 @@ pub const Device = struct {
                     const id = try number(&r);
                     if (id != 0) {
                         var item = d.images.fetchRemove(id) orelse return error.UnknownImage;
+                        d.removeFont(id);
                         item.value.deinit();
                     }
                 },
