@@ -1907,6 +1907,7 @@ const View = struct {
     target: Image,
     warp: ?draw.Point = null,
     pointer: ?draw.Point = null,
+    compose: @import("compose.zig") = .{},
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
@@ -1922,6 +1923,7 @@ const View = struct {
     chord_op: u32 = 0,
     chord_change: ?struct { id: u32, generation: u64 } = null,
     buttons: u32 = 0,
+    primary_map: ?u32 = null,
     shift: bool = false,
     clip: @import("clipboard.zig") = .{},
 
@@ -3703,6 +3705,20 @@ const View = struct {
         const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
         w.origin = advance(w.doc.body.items, w.origin, n);
     }
+    fn keyboardInput(v: *View, k: u32) !void {
+        const keyboard = @import("keyboard.zig");
+        if (v.buttons & 7 != 0 and (k == keyboard.Kctl or k == keyboard.Kalt)) {
+            const button: u32 = if (k == keyboard.Kctl) 2 else 4;
+            if (v.buttons & 1 != 0 and (v.anchor != null or v.tagging)) return v.mouseChord(button);
+            // An opposite modifier cancels an in-progress execute or lookup.
+            const point = v.pointer orelse return;
+            const m = XWindow.Mouse{ .x = point.x, .y = point.y, .buttons = v.buttons | button, .time = 0 };
+            if (v.sweep != null) try v.sweepMouse(m);
+            if (v.header_sweep != null) try v.headerSweepMouse(m);
+            return;
+        }
+        for (v.compose.feed(k)) |r| try v.typeKey(r);
+    }
     // rowtype chooses a Text at key time. Pointer motion changes neither
     // the selection nor the keyboard insertion point within that Text.
     fn typeKey(v: *View, k: u32) !void {
@@ -4462,6 +4478,7 @@ const View = struct {
             v.warp = null;
             v.anchor = null;
             v.buttons = 0;
+            v.primary_map = null;
             v.chord = false;
             v.chord_op = 0;
             v.chord_change = null;
@@ -4469,7 +4486,12 @@ const View = struct {
         }
         v.pointer = draw.Pt(event.x, event.y);
         var m = event;
-        if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
+        // Map button 1 once on press. A modifier pressed during the
+        // gesture adds a chord instead of changing the drag into Execute.
+        if (m.buttons & 1 != 0) {
+            if (v.primary_map == null) v.primary_map = m.primary;
+            m.buttons = (m.buttons & ~@as(u32, 1)) | v.primary_map.?;
+        } else v.primary_map = null;
         const pressed = m.buttons & ~v.buttons;
         v.click_time = if (pressed == 1) m.time else null;
         if (pressed != 0) v.typed = null;
@@ -4597,6 +4619,7 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     try x.openResizable(io, a, env, "acme", h.size.w, h.size.h);
     if (@import("builtin").os.tag == .windows) x.notify_capture_loss = true;
     defer x.close();
+    try x.enableEditorKeys();
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, h.size.w, h.size.h), draw.XRGB32) };
     defer view.target.deinit();
     defer view.entry.deinit(a);
@@ -4634,7 +4657,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             switch (event) {
                 .key => |k| {
-                    try view.typeKey(k);
+                    try view.keyboardInput(k);
                     repaint = true;
                 },
                 .mouse => |m| {
@@ -7565,4 +7588,41 @@ test "Acme selects nested markup and guillemets in either direction" {
             try std.testing.expectEqualStrings(content, text[r.start..r.end]);
         }
     }
+}
+
+test "Acme modifier taps chord during a held selection and never start Execute" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    const keyboard = @import("keyboard.zig");
+    const y = v.bodyArea(0, w).min.y + 4;
+    try w.replace(&h, zero, "abc");
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 200, .y = y, .time = 2 });
+    try v.keyboardInput(keyboard.Kctl);
+    try t.expectEqualStrings("abc", try v.clip.read(a));
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.mouse(.{ .buttons = 1, .primary = 2, .x = 202, .y = y, .time = 3 });
+    try t.expect(v.sweep == null);
+    try v.mouse(.{ .buttons = 0, .x = 202, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1000 });
+    try v.keyboardInput(keyboard.Kalt);
+    try v.mouse(.{ .buttons = 0, .x = View.gutter, .y = y, .time = 1001 });
+    try t.expectEqualStrings("abc", w.doc.body.items);
+    try t.expect(!v.compose.active);
+    try v.mouse(.{ .buttons = 1, .primary = 2, .x = View.gutter, .y = y, .time = 2000 });
+    try v.mouse(.{ .buttons = 1, .x = 100, .y = y, .time = 2001 });
+    try t.expect(v.sweep != null);
+    try v.keyboardInput(keyboard.Kalt);
+    try t.expect(v.sweep == null);
+    try v.mouse(.{ .buttons = 0, .x = 100, .y = y, .time = 2002 });
+    try t.expectEqual(0, h.active_commands);
 }
