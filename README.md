@@ -439,7 +439,14 @@ Run `9 fossil/fossil -t` for a console on standard input and output.
 Use `fsys main config image` then `open -V`, or supply startup commands
 with `-c`. The console supports `stat`, `df`, `epoch`, `sync`, `check`,
 `vac`, edits, snapshots and `close`. Use `help` to list commands and
-`exit` to quit. Console arguments are split on whitespace.
+`exit` to quit. Console arguments are split on whitespace. To switch
+to another image, use `close` and `unconfig` before configuring it.
+
+Use `label address` to show a local data block’s type, state, opening
+and closing epochs and tag. Use `block address offset [count]` to print
+its bytes in hexadecimal. The count defaults to the remaining bytes
+in the block. Both commands accept decimal and `0x` arguments and
+support inspection only.
 
 Run `srv store` in the console after opening an image, or pass
 `-c 'srv store'` with the startup commands, to serve the open filesystem

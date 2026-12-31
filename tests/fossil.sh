@@ -43,6 +43,13 @@ grep -q 'inactive Entry' out
 edit() {
     "$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -V' "$@"
 }
+edit -c 'fsys main label 0x2' -c 'block 2 0xffe' -c 'block 2 4095 99' >out
+grep -qx 'label 0x2 8 1 1 4294967295 0x1' out
+grep -q 'block 0x2 4094 2 0000$' out
+grep -q 'block 0x2 4095 1 00$' out
+if edit -c 'block 2 4096' 2>/dev/null; then exit 1; fi
+if edit -c 'label 0xffffffff' 2>/dev/null; then exit 1; fi
+if edit -c 'block 2 0 1 ff' 2>/dev/null; then exit 1; fi
 edit -c 'create /active/test adm adm d775' -c 'create /active/test/file adm adm 664'
 edit -c 'fsys main wstat /active/test/file new - - 644 9000'
 if edit -c 'create /active/lost adm adm d755' -c 'remove /active/test' 2>/dev/null; then exit 1; fi
@@ -152,6 +159,12 @@ close
 open -rV
 remove /active/info
 stat /active/info
+unconfig
+close
+unconfig
+fsys other config image
+open -rV
+df
 quit
 CONSOLE
 test "$(grep -c 'stat /active/info info adm adm 644 32$' out)" -eq 2
@@ -159,6 +172,8 @@ grep -q 'main: .* used + .* free' out
 grep -q 'low 4 hi 4' out
 grep -q '^error: ReadOnly$' out
 grep -q 'main sync: wrote 0 blocks' out
+grep -q '^error: AlreadyOpen$' out
+grep -q 'other: .* used + .* free' out
 
 grep -q 'snaptime -a none -s 15 -t 1440' out
 # Keep the console open while another process uses the same service.
