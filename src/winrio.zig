@@ -56,6 +56,8 @@ extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
 extern "user32" fn BringWindowToTop(HWND) callconv(.winapi) i32;
 extern "user32" fn GetClientRect(HWND, *Rect) callconv(.winapi) i32;
 extern "user32" fn ClientToScreen(HWND, *Point) callconv(.winapi) i32;
+extern "user32" fn GetWindowTextW(HWND, [*]u16, i32) callconv(.winapi) i32;
+extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn MoveWindow(HWND, i32, i32, i32, i32, i32) callconv(.winapi) i32;
 extern "user32" fn CreatePopupMenu() callconv(.winapi) ?Handle;
 extern "user32" fn CreateMenu() callconv(.winapi) ?Handle;
@@ -223,6 +225,29 @@ const Manager = struct {
             i += 1;
         }
     }
+    fn raiseClients(m: *Manager) void {
+        // The host and its managed clients are independent top-level windows.
+        // Keep the rio background below visible clients when its menu is clicked.
+        for ([_]bool{ false, true }) |last| for (m.clients.items) |c| {
+            if (!c.visible(m.desktop) or (m.current == c.hwnd) != last) continue;
+            const h = c.window() orelse continue;
+            _ = SetWindowPos(h, null, 0, 0, 0, 0, 0x13);
+        };
+    }
+    fn restore(m: *Manager, wanted: ?HWND) void {
+        var i = m.clients.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = &m.clients.items[i];
+            if (!c.hidden or c.desktop != m.desktop) continue;
+            const h = c.window() orelse continue;
+            if (wanted != null and wanted != h) continue;
+            c.hidden = false;
+            _ = ShowWindow(h, 4);
+            m.focus(h);
+            return;
+        }
+    }
     fn command(m: *Manager, host: HWND, id: usize) void {
         m.refresh();
         switch (id) {
@@ -242,18 +267,16 @@ const Manager = struct {
                     break;
                 }
             },
-            6 => {
-                var i = m.clients.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const c = &m.clients.items[i];
-                    if (c.hidden and c.desktop == m.desktop) {
-                        const h = c.window() orelse continue;
-                        c.hidden = false;
-                        _ = ShowWindow(h, 4);
-                        m.focus(h);
-                        break;
-                    }
+            6 => m.restore(null),
+            10, 11 => {
+                if (m.current == null) m.next();
+                for (m.clients.items) |c| {
+                    if (!c.visible(m.desktop) or c.hwnd != m.current) continue;
+                    const h = c.window() orelse continue;
+                    m.focus(h);
+                    // Let Windows handle drag tracking, constraints and cancellation.
+                    _ = PostMessageW(h, 0x112, if (id == 10) 0xf010 else 0xf000, 0);
+                    break;
                 }
             },
             7 => m.exit = true,
@@ -268,6 +291,8 @@ const Manager = struct {
     fn menu(m: *Manager, host: HWND, desktops: bool) void {
         const popup = CreatePopupMenu() orelse return;
         defer _ = DestroyMenu(popup);
+        var hidden: std.ArrayList(HWND) = .empty;
+        defer hidden.deinit(m.a);
         if (desktops) {
             for (0..m.count) |i| {
                 var buf: [24]u8 = undefined;
@@ -276,19 +301,38 @@ const Manager = struct {
                 defer m.a.free(label);
                 _ = AppendMenuW(popup, if (i == m.desktop) 8 else 0, 101 + i, label);
             }
-        } else for (actions, 1..) |label, i| {
-            _ = AppendMenuW(popup, 0, i, label);
+        } else {
+            for (actions, 1..) |label, i| _ = AppendMenuW(popup, 0, i, label);
+            _ = AppendMenuW(popup, 0, 10, wide("Move"));
+            _ = AppendMenuW(popup, 0, 11, wide("Reshape"));
+            for (m.clients.items) |c| {
+                if (!c.hidden or c.desktop != m.desktop) continue;
+                const h = c.window() orelse continue;
+                if (hidden.items.len == 0) _ = AppendMenuW(popup, 0x800, 0, wide(""));
+                var buf: [256:0]u16 = undefined;
+                const n = GetWindowTextW(h, &buf, buf.len);
+                hidden.append(m.a, h) catch break;
+                _ = AppendMenuW(popup, 0, 200 + hidden.items.len, if (n <= 0) wide("Untitled") else &buf);
+            }
         }
         var pt: Point = undefined;
         if (GetCursorPos(&pt) == 0) return;
         const id = TrackPopupMenu(popup, 0x102, pt.x, pt.y, 0, host, null);
-        if (id > 0) m.command(host, @intCast(id));
+        if (id >= 201) {
+            const index: usize = @intCast(id - 201);
+            if (index < hidden.items.len) m.restore(hidden.items[index]);
+        } else if (id > 0) m.command(host, @intCast(id));
     }
 };
 threadlocal var active: ?*Manager = null;
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
     switch (msg) {
+        0x06 => {
+            if ((w & 0xffff) != 0) _ = PostMessageW(hwnd, 0x8001, 0, 0);
+            return DefWindowProcW(hwnd, msg, w, l);
+        },
+        0x8001 => m.raiseClients(),
         0x10 => m.exit = true,
         0x113 => m.refresh(),
         0x111 => if (w == 9) m.menu(hwnd, true) else m.command(hwnd, w & 0xffff),
@@ -331,6 +375,8 @@ pub fn run(io: std.Io, a: Alloc, term: ?Str, count: u8, action: ?usize) !u8 {
     defer active = null;
     const bar = CreateMenu() orelse return error.CreateMenu;
     for (actions[0..6], 1..) |label, i| _ = AppendMenuW(bar, 0, i, label);
+    _ = AppendMenuW(bar, 0, 10, wide("Move"));
+    _ = AppendMenuW(bar, 0, 11, wide("Reshape"));
     _ = AppendMenuW(bar, 0, 9, wide("Desktops"));
     _ = AppendMenuW(bar, 0, 7, wide("Exit"));
     const host = CreateWindowExW(0, class_name, title, 0x10cf0000, 40, 40, 960, 650, null, bar, instance, null) orelse {

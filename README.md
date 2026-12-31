@@ -310,9 +310,11 @@ New runs the supplied native command line, defaulting to the sibling
 `9.exe 9term`. Rio manages one top-level window on the primary thread of
 each directly launched program. Programs that open their windows in a
 separate process or thread are outside this session. Tile fits windows
-inside the rio area. Next cycles focus. Delete requests a normal close.
+inside the rio area. Next cycles focus. Move and Reshape invoke the native
+window controls. Delete requests a normal close.
 Hide and Restore affect the current desktop. Right-click the rio background
-for the command menu, middle-click for desktops or use F1 through F12.
+for commands and a list of hidden windows to restore by title. Middle-click
+for desktops or use F1 through F12.
 Exit shows hidden windows and leaves applications running. Restart returns
 to the first desktop and tiles it. X-specific appearance flags have no effect.
 
