@@ -4,6 +4,12 @@ const Orientation = coord.Orientation;
 const Place = coord.Place;
 const rad = coord.rad;
 
+// orient computes the inverse from the original degree arguments. A trip
+// through radians can move an endpoint to the other side of the date line.
+fn inverseDegrees(lat: f64, lon: f64, twist: f64) Orientation {
+    return Orientation.init(lat, 180 - twist, 180 - lon);
+}
+
 pub fn run(argv: []const [:0]const u8, out: *std.Io.Writer) !u8 {
     var args = argv;
     var track = false;
@@ -27,18 +33,19 @@ pub fn run(argv: []const [:0]const u8, out: *std.Io.Writer) !u8 {
         v.* = @import("../atof.zig").atof(s);
         if (!std.math.isFinite(v.*)) return 1;
     }
-    const a = Place.degrees(values[0], values[1]);
-    const b = Place.degrees(values[2], values[3]);
+    // dorot converts each angle independently, even beyond the poles.
+    const a: Place = .{ .lat = .degrees(values[0]), .lon = .degrees(values[1]) };
+    const b: Place = .{ .lat = .degrees(values[2]), .lon = .degrees(values[3]) };
     // Make the first point the pole, rotate the second onto the meridian,
     // then recover the pole of the great circle through both points.
     const lon = Orientation.init(values[0], values[1], 0).rotate(b).lon.angle / rad;
-    const pole = Orientation.init(values[0], values[1], lon).inverse().rotate(.degrees(0, direction));
+    const pole = inverseDegrees(values[0], values[1], lon).rotate(.degrees(0, direction));
     const pn = pole.lat.angle / rad;
     const pw = pole.lon.angle / rad;
     var orientation = Orientation.init(pn, pw, 0);
     var theta = (orientation.rotate(a).lon.angle / rad + orientation.rotate(b).lon.angle / rad) / 2;
     orientation = Orientation.init(pn, pw, theta);
-    if (@abs(orientation.rotate(a).lon.angle - orientation.rotate(b).lon.angle) > std.math.pi) {
+    if (@abs(orientation.rotate(a).lon.angle / rad - orientation.rotate(b).lon.angle / rad) > 180) {
         theta += if (theta < 0) @as(f64, 180) else -180;
         orientation = Orientation.init(pn, pw, theta);
     }
@@ -47,7 +54,7 @@ pub fn run(argv: []const [:0]const u8, out: *std.Io.Writer) !u8 {
     const distance = @abs(to - from);
     if (track) {
         const n: usize = @intFromFloat(1 + distance / 0.2);
-        const inverse = orientation.inverse();
+        const inverse = inverseDegrees(pn, pw, theta);
         for (0..n + 1) |i| {
             const x = from + @as(f64, @floatFromInt(i)) * (to - from) / @as(f64, @floatFromInt(n));
             const p = inverse.rotate(.degrees(0, x));
@@ -73,4 +80,14 @@ test "route orientation and short track" {
     out.end = 0;
     try std.testing.expectEqual(1, try run(&.{ "-t", "40", "74", "40.1", "74.1" }, &out));
     try std.testing.expectEqualStrings("40.000000 74.000000\n40.100000 74.100000\n\"\n", out.buffered());
+}
+
+test "route uses independent angles beyond the geographic poles" {
+    var buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(1, try run(&.{ "0", "0", "180", "0" }, &out));
+    try std.testing.expectEqualStrings("-o 0.0000 -90.0000 0.0000 -w -54.00 54.00 -108.00 108.00 \n", out.buffered());
+    out.end = 0;
+    try std.testing.expectEqual(1, try run(&.{ "0", "0", "180", "90" }, &out));
+    try std.testing.expectEqualStrings("-o 90.0000 0.0000 45.0000 -w -27.00 27.00 -54.00 54.00 \n", out.buffered());
 }

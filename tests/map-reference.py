@@ -56,6 +56,10 @@ with tempfile.TemporaryDirectory() as directory:
                         "-k -60 60 -180 180 -w 14.9 15.1 4.9 5.1",
                         "-k -45 45 -20 20 -w 14.9 15.1 4.9 5.1"]:
             check(f"{projection} -g -b {options}")
+    for flag in ["-w", "-l", "-k"]:
+        for longitudes in ["-210 210", "-360 360", "-180 540"]:
+            check(f"mercator -m {flag} -65 65 {longitudes} -g 30")
+    check("mercator -m -o 0 -w 45 90 -180 180 -l -80 -60 -90 90")
     # An incomplete pair in cwd should not shadow the MAPDIR pair.
     Path(directory, "patch").write_bytes(b"")
     check("mercator -g -b")
@@ -63,4 +67,8 @@ with tempfile.TemporaryDirectory() as directory:
     Path(directory, "patch.x").write_text("")
     check("mercator -g -b")
     check("mercator -g -b -m missing")
+    if os.name == "posix":
+        # An unreadable local index must not mask the readable MAPDIR pair.
+        Path(directory, "patch.x").chmod(0)
+        check("mercator -g -b -m patch")
 print("mapd indexed patch comparisons passed")

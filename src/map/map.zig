@@ -308,7 +308,9 @@ const Map = struct {
             if (b == &m.window) m.rwindow = .init(b.*, .window);
             if (b[2] > b[3] and b != &m.window) b[3] += 360;
             if (b == &m.window and (b[2] > 180 or b[3] < -180)) return error.InvalidWindow;
-            if (b[1] <= b[0] or b[3] <= b[2] or b[3] - b[2] > 360 or @abs(b[2]) > 540)
+            // Map windows can span multiple revolutions. Bound the arguments
+            // before fixed-step floating point loops lose forward progress.
+            if (b[1] <= b[0] or b[3] <= b[2] or @abs(b[2]) > 540 or b[3] - b[2] > 720)
                 return if (b == &m.window) error.InvalidWindow else error.InvalidLimits;
         }
         var pole = orientation[0];
@@ -318,10 +320,10 @@ const Map = struct {
         if ((m.projection.kind == .sp_mercator or m.projection.kind == .sp_albers) and @abs(orientation[0]) != 90) return error.Tilt;
         if (!oriented) orientation[2] = (m.limits[2] + m.limits[3]) / 2;
         m.orientation = .init(orientation[0], orientation[1], orientation[2]);
-        const center = m.orientation.pole.lat.angle / rad;
         const colat = 90 - m.window[0];
-        m.limits[0] = @max(m.limits[0], center - colat);
-        m.limits[1] = @min(m.limits[1], center + colat);
+        m.limits[0] = @max(m.limits[0], pole - colat);
+        m.limits[1] = @min(m.limits[1], pole + colat);
+        if (m.limits[0] >= m.limits[1]) return error.InvalidLimits;
         if (!m.custom_survey) m.survey = m.limits;
         const bounds = if (m.custom_survey) m.survey else m.window;
         m.dlat = @min(m.limits[1] - m.limits[0], bounds[1] - bounds[0]) / 16;
@@ -747,7 +749,7 @@ const Map = struct {
         // both files from MAPDIR to avoid mixing distinct data sets.
         const local_index = try std.mem.concat(m.a, u8, &.{ file.name, ".x" });
         const local = std.fs.path.isAbsolute(file.name) or
-            ((cwd.access(m.io, file.name, .{}) catch null) != null and (cwd.access(m.io, local_index, .{}) catch null) != null);
+            ((cwd.access(m.io, file.name, .{ .read = true }) catch null) != null and (cwd.access(m.io, local_index, .{ .read = true }) catch null) != null);
         const name = if (local) file.name else try std.fs.path.join(m.a, &.{ m.mapdir, file.name });
         const index = if (local) local_index else try std.fs.path.join(m.a, &.{ m.mapdir, local_index });
         try m.out.print("co {s}\npe {s}\n", .{ file.color, file.style });
@@ -955,7 +957,7 @@ pub fn wrapper(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv
             selected = true;
             for (first..last + 1) |n| {
                 const path = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "{d}", .{n}) });
-                Io.Dir.cwd().access(io, path, .{}) catch continue;
+                Io.Dir.cwd().access(io, path, .{ .read = true }) catch continue;
                 try extra.append(a, try a.dupeSentinel(u8, path, 0));
             }
             break;
@@ -967,7 +969,7 @@ pub fn wrapper(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv
     if (selected) {
         try args.append(a, "-m");
         const path = try std.fs.path.join(a, &.{ dir, "101" });
-        if (Io.Dir.cwd().access(io, path, .{})) |_| try args.append(a, "101") else |_| {}
+        if (Io.Dir.cwd().access(io, path, .{ .read = true })) |_| try args.append(a, "101") else |_| {}
         try args.appendSlice(a, extra.items);
     }
     var vars = try env.clone(a);
