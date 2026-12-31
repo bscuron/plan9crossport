@@ -60,7 +60,41 @@ const Parser = struct {
 };
 
 const Change = struct { range: Range, text: Str };
+const Shell = struct {
+    env: *const std.process.Environ.Map,
+    last: Str = "",
+    graphical: bool = false,
+    fn run(shell: *Shell, e: *Editor, op: u8, command: Str, d: Range) !void {
+        const io = e.io orelse return error.Command;
+        if (command.len != 0) shell.last = try e.a.dupe(u8, command);
+        if (shell.last.len == 0 or std.mem.findScalar(u8, shell.last, 0) != null) return error.Command;
+        var arena = std.heap.ArenaAllocator.init(e.scratch);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var env = try shell.env.clone(a);
+        try env.put("samfile", e.name);
+        try env.put("%", e.name);
+        const bin = try std.process.executableDirPathAlloc(io, a);
+        const runner = try std.fs.path.join(a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
+        const result = try @import("editorpipe.zig").capture(io, a, .{
+            .runner = runner,
+            .env = &env,
+            .dir = try std.process.currentPathAlloc(io, a),
+            .command = shell.last,
+            .input = if (op == '|' or op == '>') e.text[d.start..d.end] else null,
+            .label = "sam",
+        });
+        if (result.diagnostics.len != 0) {
+            if (shell.graphical) try e.out.writeAll(result.diagnostics) else std.debug.print("{s}", .{result.diagnostics});
+        }
+        if (op == '|' or op == '<') {
+            if (result.success) try e.change(d, try e.a.dupe(u8, result.out));
+        } else try e.out.writeAll(result.out);
+        if (shell.graphical) try e.out.writeAll("!\n") else if (!e.quiet) std.debug.print("!\n", .{});
+    }
+};
 const Editor = struct {
+    shell: ?*Shell = null,
     a: Alloc,
     out: *Io.Writer,
     text: Str,
@@ -269,6 +303,7 @@ const Editor = struct {
         e.dot = d;
         switch (cmd) {
             0, 'p' => try e.out.writeAll(s),
+            '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
                 if (depth > 0 and cmd != 'r') return error.Command;
                 try e.fileCommand(cmd, p.s, addr orelse if (cmd == 'w') span(0, e.text.len) else d);
@@ -383,6 +418,16 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     const line = try readLine(a, r) orelse return null;
     const trimmed = std.mem.trimEnd(u8, line, " \t");
     if (trimmed.len == 0) return line;
+    // A shell command ending in a, c or i is not a multi-line edit.
+    var address = Parser{ .s = trimmed };
+    while (address.s.len != 0) {
+        switch (address.take()) {
+            ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
+            '/', '?' => |delim| _ = try address.field(a, delim, .pattern),
+            '!', '|', '<', '>' => return line,
+            else => break,
+        }
+    }
     const op = trimmed[trimmed.len - 1];
     if (op == '{') {
         var script = Io.Writer.Allocating.init(a);
@@ -411,6 +456,7 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     return command.written();
 }
 const Menu = struct {
+    shell: Shell,
     a: Alloc,
     io: Io,
     out: *Io.Writer,
@@ -424,7 +470,7 @@ const Menu = struct {
     fn add(m: *Menu, path: Str) !*Editor {
         if (m.find(path)) |e| return e;
         const e = try m.a.create(Editor);
-        e.* = .{ .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .saved = "", .dot = span(0, 0) };
+        e.* = .{ .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .saved = "", .dot = span(0, 0) };
         var i: usize = 0;
         while (i < m.files.items.len and std.mem.lessThan(u8, m.files.items[i].name, path)) i += 1;
         try m.files.insert(m.a, i, e);
@@ -489,7 +535,7 @@ fn usage() u8 {
     std.debug.print("usage: ssam [-n] [-e script] [-f sfile] [ file ... ]\n", .{});
     return 1;
 }
-pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
+pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer, stream: bool) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -532,7 +578,7 @@ pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
     var buf: [8192]u8 = undefined;
     var reader = Io.File.stdin().readerStreaming(io, &buf);
     if (stream and args.len == 0) _ = try reader.interface.streamRemaining(&input.writer);
-    var menu = Menu{ .a = a, .io = io, .scratch = gpa, .out = out };
+    var menu = Menu{ .shell = .{ .env = env }, .a = a, .io = io, .scratch = gpa, .out = out };
     if (stream) {
         for (args) |file| try input.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited));
     } else {
@@ -541,7 +587,7 @@ pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
         menu.current = menu.files.items[0];
         menu.load(menu.current.?);
     }
-    var e = Editor{ .io = io, .saved = input.written(), .a = a, .out = out, .text = input.written(), .dot = span(0, input.written().len), .scratch = gpa };
+    var e = Editor{ .shell = &menu.shell, .io = io, .saved = input.written(), .a = a, .out = out, .text = input.written(), .dot = span(0, input.written().len), .scratch = gpa };
     var source = Io.Reader.fixed(script.written());
     const commands = if (stream) &source else &reader.interface;
     var warned = false;
@@ -805,7 +851,7 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
     try x.open(io, gpa, env, "sam", 800, 600);
     defer x.close();
     var log = Io.Writer.Allocating.init(a);
-    var menu = Menu{ .a = a, .io = io, .scratch = gpa, .out = &log.writer };
+    var menu = Menu{ .shell = .{ .env = env, .graphical = true }, .a = a, .io = io, .scratch = gpa, .out = &log.writer };
     for (args) |path| {
         if (std.mem.startsWith(u8, path, "-")) return error.Usage;
         _ = try menu.add(path);
@@ -838,4 +884,12 @@ test "sam reverse context searches preserve overlaps and line anchors" {
     try t.expectEqual(span(8, 11), try resolveAddress(t.allocator, text, span(0, 0), "#6-?aba?"));
     try t.expectEqual(span(8, 11), try resolveAddress(t.allocator, text, span(6, 6), ".+/aba/"));
     try t.expectError(error.Search, resolveAddressWithin(t.allocator, text, span(0, 0), "/aba$/", span(0, 3)));
+}
+
+test "in-memory edits have no process runner" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]Str{ "!echo test", ",|cat", ",>cat", ",<echo test" }) |script| {
+        try std.testing.expectError(error.Command, editBuffer(arena.allocator(), std.testing.allocator, "abc", span(0, 3), script));
+    }
 }

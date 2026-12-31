@@ -861,8 +861,16 @@ compare ssam 'x g/a/s/(a)/<\1>/g'
 compare ssam -n 'x/./p'
 compare ssam -e 'x/^/a/-/' "$tmp/lines"
 compare ssam -n '#1,#3p'
+compare ssam '|cat'
+compare ssam '<echo extra'
+compare ssam '>cat'
+compare ssam '!echo note'
 compare ssam 's/a/X/
 p'
+printf ',>cat\n1<echo a\n,p\nu\n,p\n!echo $samfile\n!\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
+printf ',|cat\n,p\nu\nq\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
 printf '1,2=\n,x/a/c/X/\n,p\nu\n,p\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines"
 printf '1c\nhello\n.\n,x/a/{\ni/</\na/>/\n}\n,p\n' > "$tmp/input"
