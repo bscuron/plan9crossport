@@ -107,6 +107,9 @@ const PosixSession = struct {
         attr.lflag.ICANON = true;
         attr.lflag.ECHO = !std.mem.eql(u8, program, "win");
         attr.oflag.ONLCR = false;
+        if (os != .macos and @hasField(@TypeOf(attr.oflag), "ONOCR")) attr.oflag.ONOCR = true;
+        attr.cc[@backingInt(posix.V.ERASE)] = 8;
+        attr.cc[@backingInt(posix.V.INTR)] = 127;
         try posix.tcsetattr(pair.slave.handle, .NOW, attr);
         var vars = try env.clone(a);
         defer vars.deinit();
@@ -139,6 +142,10 @@ const PosixSession = struct {
             error.EndOfStream, error.InputOutput => 0,
             else => err,
         };
+    }
+    pub fn interruptChar(session: *Session) u8 {
+        const t = posix.tcgetattr(session.master.handle) catch return 0x7f;
+        return t.cc[@backingInt(posix.V.INTR)];
     }
     pub fn cooked(session: *Session) bool {
         const t = posix.tcgetattr(session.master.handle) catch return false;

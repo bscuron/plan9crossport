@@ -156,10 +156,12 @@ def control(screen, letter):
     screen.x.XSync(screen.display, 0)
 
 
-def raw_input(prefix):
+def raw_input(prefix, custom_interrupt=False):
     with private_display(prefix) as (screen, env, cwd):
+        tty, count = ("raw echo intr '^X'", 3) if custom_interrupt else ("raw -echo", 7)
+        script = f"stty {tty} && exec /bin/dd bs=1 count={count} of=typed 2>/dev/null"
         proc = sp.Popen([prefix / "bin/9term", "-W", "740x440", "/bin/sh", "-c",
-                         record_listener + "stty raw -echo && exec /bin/dd bs=1 count=7 of=typed 2>/dev/null"],
+                         record_listener + script],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         typed = cwd / "typed"
 
@@ -176,6 +178,21 @@ def raw_input(prefix):
             window = C.c_ulong(int(listing.split()[0], 16))
             screen.x.XSetInputFocus(screen.display, window, 1, 0)
             screen.x.XSync(screen.display, 0)
+            if custom_interrupt:
+                # Raw tty settings suppress signals so the child can
+                # verify the byte sent by DEL. Echo enables local editing.
+                key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(0xffff))
+                for down in (1, 0):
+                    screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+                screen.x.XSync(screen.display, 0)
+                expect(b"\x18")
+                control(screen, "c")
+                time.sleep(.2)
+                check(typed.read_bytes() == b"\x18", "Ctrl-C must wait for Enter")
+                screen.type("\n")
+                wait_for_exit(proc, cwd)
+                expect(b"\x18\x03\n")
+                return
             # Individual characters reach the PTY immediately. Cursor keys
             # and Ctrl-A/E stay local even while the child has disabled echo.
             screen.type("a")
@@ -467,5 +484,6 @@ if __name__ == "__main__":
         transcript(root)
         plumbing(root)
         raw_input(root)
+        raw_input(root, custom_interrupt=True)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
             exercise(root, size, step)

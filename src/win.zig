@@ -8,6 +8,7 @@ const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
+const rubout = if (@import("builtin").os.tag == .windows) 3 else 127;
 const Input = struct {
     a: Alloc,
     chars: std.ArrayList(u21) = .empty,
@@ -31,6 +32,13 @@ const Input = struct {
         }
         const index = e.q0 - in.start;
         if (index > in.chars.items.len) return;
+        if (e.origin == 'K' and std.mem.findAny(u8, text, "\x03\x7f") != null) {
+            // Ctrl-C leaves the typed text in the body but cancels the
+            // pending line. A standalone DEL is handled before editing.
+            in.start += in.chars.items.len + (if (raw) 0 else e.q1 -| e.q0);
+            in.chars.clearRetainingCapacity();
+            return out.writeByte(rubout);
+        }
         try in.insert(index, text, raw, out);
         // In raw mode the caller removed this insertion from Acme.
         if (raw) in.start -|= e.q1 -| e.q0;
@@ -40,10 +48,6 @@ const Input = struct {
         var pos: usize = index;
         while (utf.decode(bytes)) |r| {
             bytes = bytes[r.width..];
-            if (r.value == 127) {
-                in.chars.clearRetainingCapacity();
-                return out.writeByte(3);
-            }
             try in.chars.insert(in.a, pos, r.value);
             pos += 1;
         }
@@ -130,11 +134,13 @@ const Console = struct {
             try c.window.read("xdata", &text.writer);
         } else try text.writer.writeAll(target.text.bytes());
         if (e.op == 'I') {
-            if (raw and e.q0 >= in.start and e.q0 <= in.start + in.chars.items.len) {
+            const interrupt = std.mem.eql(u8, text.written(), "\x7f");
+            if (interrupt or (raw and e.q0 >= in.start and e.q0 <= in.start + in.chars.items.len)) {
                 var buf: [48]u8 = undefined;
                 try c.window.write("addr", try std.fmt.bufPrint(&buf, "#{d},#{d}", .{ e.q0, e.q1 }));
                 try c.window.write("data", "");
             }
+            if (interrupt) return out.writeByte(rubout);
             try in.edit(event, text.written(), raw, out);
             if (std.mem.endsWith(u8, text.written(), "\n")) c.cook = true;
             return;

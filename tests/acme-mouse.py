@@ -128,6 +128,12 @@ def exercise(screen, editor, cwd):
     print("Acme scrollbar, search, B2 execution, deferred resize and Delcol passed")
 
 
+def paint_frame(image, left, top, expected):
+    rgb = b"".join(image.row(left, row, 900) for row in range(top, top+600))
+    actual = zlib.crc32(rgb)
+    check(actual == expected, f"Paint differs from original ({actual:08x}, expected {expected:08x})")
+
+
 def paint_popup(screen, process, marker=None):
     for _ in range(50):
         time.sleep(.15)
@@ -147,12 +153,7 @@ def paint_popup(screen, process, marker=None):
     # The brown swatch begins 85 pixels into the 680-pixel palette.
     left, top = offset // 3 - 85, y - 580
 
-    def frame(image, expected):
-        rgb = b"".join(image.row(left, row, 900) for row in range(top, top+600))
-        actual = zlib.crc32(rgb)
-        check(actual == expected, f"Paint differs from original ({actual:08x}, expected {expected:08x})")
-
-    frame(image, 0xb123bc01)
+    paint_frame(image, left, top, 0xb123bc01)
     for key, x0, y0, x1, y1 in [("",80,150,260,210), ("7",350,180,130,310)]:
         if key:
             screen.type(key)
@@ -160,7 +161,7 @@ def paint_popup(screen, process, marker=None):
         screen.button(1, True)
         screen.move(left+x1, top+y1)
         screen.button(1, False)
-    frame(screen.snapshot("paint-strokes"), 0x423d8fce)
+    paint_frame(screen.snapshot("paint-strokes"), left, top, 0x423d8fce)
     x, y = left+360, top+250
     screen.click(1, x, y)
     drawing = screen.snapshot("paint-dot")
@@ -178,7 +179,7 @@ def paint_popup(screen, process, marker=None):
             time.sleep(.05)
         else:
             raise RuntimeError(f"Paint Cmd differs from plan9port for {text!r} (CRC {zlib.crc32(rgb):08x})")
-        frame(shot, frame_crc)
+        paint_frame(shot, left, top, frame_crc)
         check(shot.color(x-3,y-18) == "e2e2f2", "Missing Cmd background")
         check(shot.color(x+width-12,y-9) == "000000", "Missing Cmd caret")
         check(bytes.fromhex("000000") in shot.row(x+36,y-9,width-48), "Missing Cmd text")
@@ -189,6 +190,25 @@ def paint_popup(screen, process, marker=None):
     screen.type(command[1:])
     popup("paint-cmd", command, 0xe7b2f5ca, 0x817d69f0)
     return left, top, drawing
+
+
+def cross_palette(screen, left, top):
+    # Drag a stroke beneath the fill tool, then pan up to expose the tip.
+    def drag(button, x, y, end):
+        screen.move(left+x, top+y)
+        screen.button(button, True)
+        screen.move(left+x, top+end)
+        screen.button(button, False)
+    drag(1, 890, 530, 590)
+    drag(3, 500, 500, 440)
+    shot = screen.snapshot("paint-cross")
+    check(shot.color(left+890, top+530) == "000000", "Paint stroke stopped at palette")
+    paint_frame(shot, left, top, 0x6557d698)
+    # A pan ending in the palette must move the same dot back down.
+    drag(3, 500, 530, 590)
+    shot = screen.snapshot("paint-pan")
+    check(shot.color(left+360, top+250) == "000000", "Paint pan stopped at palette")
+    paint_frame(shot, left, top, 0x80a5227e)
 
 
 def background_paint(screen, cmd, cwd, env):
@@ -224,6 +244,7 @@ def background_paint(screen, cmd, cwd, env):
         restored = screen.snapshot("paint-export")
         check(all(restored.row(left, y, 900) == drawing.row(left, y, 900)
                   for y in range(top, top+600)), "Popup damaged canvas")
+        cross_palette(screen, left, top)
         # paint.c runs > with EOF and creates w output even with no canvas.
         # A bidirectional filter on a blank canvas must never start.
         screen.type("cw empty\n| echo bad > unexpected\n> cat > blank\nq\n")
@@ -257,7 +278,10 @@ def main():
         if args.reference_paint:
             paint = sp.Popen([bin_dir / "paint"], cwd=cwd, env=env)
             try:
-                paint_popup(screen, paint)
+                left, top, _ = paint_popup(screen, paint)
+                screen.escape()
+                screen.escape()
+                cross_palette(screen, left, top)
                 print("Original Paint canvas, strokes and Cmd match the recorded reference")
             finally:
                 paint.terminate()

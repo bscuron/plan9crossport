@@ -77,7 +77,8 @@ const Editor = struct {
     zoom: i32 = 1,
     origin: Point = Pt(width / 2, height / 2),
     last: Point = Pt(width / 2, height / 2),
-    buttons: u32 = 0,
+    drag: u32 = 0,
+    waiting_release: bool = false,
     size: Point = Pt(width, height),
     fn panelY(e: *const Editor) i32 {
         return @max(0, e.size.y - 20);
@@ -173,13 +174,20 @@ const Editor = struct {
     }
     fn mouse(e: *Editor, p: Point, buttons: u32) !bool {
         const down = buttons & 7;
-        const start = down != e.buttons;
-        defer {
-            e.last = p;
-            e.buttons = down;
+        defer e.last = p;
+        // paint.c reads the rest of a stroke or pan before testing the
+        // palette again. The button transition ends that inner loop.
+        if (e.waiting_release) {
+            e.waiting_release = down != 0;
+            return false;
+        }
+        const start = e.drag == 0;
+        if (!start and down != e.drag) {
+            e.drag = 0;
+            return false;
         }
         if (down == 0) return false;
-        if (p.y >= e.panelY() and p.y < e.size.y and p.x >= 0 and p.x < e.size.x) {
+        if (start and p.y >= e.panelY() and p.y < e.size.y and p.x >= 0 and p.x < e.size.x) {
             const split = e.brushStart();
             if (p.x >= split) e.brush = @divTrunc((p.x - split) * 11, e.size.x - split) else {
                 const i: usize = @intCast(@divTrunc(p.x * @as(i32, colors.len), split));
@@ -188,6 +196,7 @@ const Editor = struct {
             return true;
         }
         if (down == 4) {
+            e.drag = down;
             if (!start) e.origin = d.addpt(e.origin, d.subpt(p, e.last));
             return !start;
         }
@@ -195,15 +204,16 @@ const Editor = struct {
         const target = e.point(p);
         const color = if (down == 1) e.ink else e.back;
         if (e.brush == 10) {
-            if (!start) return false;
             if (e.canvas == null or !d.ptinrect(target, e.canvas.?.r)) {
                 e.back = color;
                 return true;
             }
+            e.waiting_release = true;
             try e.save(e.canvas.?.r, true);
             const im = e.canvas.?;
             try flood(e.a, im, target, mem.encode(im.chan, (colors[color] << 8) | 255));
         } else {
+            e.drag = down;
             const from = if (start) target else e.point(e.last);
             if (!start and d.eqpt(target, from)) return false;
             var r = d.insetrect(d.canonrect(d.Rpt(from, target)), -e.brush);
@@ -526,6 +536,11 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                 dirty = try editor.mouse(Pt(m.x, m.y), m.buttons);
             },
             .key => |key| {
+                if (editor.drag != 0 or editor.waiting_release) {
+                    editor.drag = 0;
+                    editor.waiting_release = false;
+                    continue;
+                }
                 switch (key) {
                     '0'...'9' => editor.brush = @intCast(key - '0'),
                     'f' => editor.brush = 10,
@@ -646,4 +661,29 @@ test "Paint restores a long drag in sixteen-patch batches" {
     try e.undo();
     try t.expectEqual(0xffffff, im.pixel(Pt(1, 0)));
     try t.expectEqual(0, e.history.items.len);
+}
+
+test "Paint drags keep drawing and panning beneath the palette until release" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    const p = Pt(890, e.panelY() - 20);
+    const q = Pt(890, e.panelY() + 5);
+    _ = try e.mouse(p, 1);
+    _ = try e.mouse(q, 1);
+    _ = try e.mouse(q, 0);
+    try t.expectEqual(1, e.brush);
+    try t.expectEqual(0, e.canvas.?.pixel(e.point(q)));
+    const before = e.origin;
+    _ = try e.mouse(Pt(p.x, q.y - 7), 4);
+    _ = try e.mouse(q, 4);
+    _ = try e.mouse(q, 0);
+    try t.expectEqual(before.y + 7, e.origin.y);
+    _ = try e.mouse(q, 1);
+    _ = try e.mouse(q, 0);
+    try t.expectEqual(10, e.brush);
+    _ = try e.mouse(Pt(p.x, p.y + 7), 1);
+    _ = try e.mouse(Pt(700, q.y), 1);
+    _ = try e.mouse(q, 0);
+    try t.expectEqual(10, e.brush);
 }
