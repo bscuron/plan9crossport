@@ -273,6 +273,7 @@ const Formatter = struct {
     spacing: i64 = 120,
     length: i64 = 4680,
     title_length: i64 = 4680,
+    justify_from_end: bool = false,
     indent: i64 = 0,
     prior_indent: i64 = 0,
     underline: i64 = 0,
@@ -609,6 +610,7 @@ const Formatter = struct {
         }
         var left = f.temp orelse f.indent;
         const extra = @max(0, f.length - left - f.position);
+        f.justify_from_end = justify and !f.justify_from_end;
         if (f.center > 0 or f.adjust == .center) left += @divTrunc(extra, 2) else if (f.adjust == .right) left += extra else if (justify and f.adjust == .both) {
             var count: i64 = 0;
             for (f.line.items) |g| if (g.word) {
@@ -616,8 +618,11 @@ const Formatter = struct {
             };
             if (count > 0) {
                 var rem = @rem(extra, count);
+                var remaining = count;
                 for (f.line.items) |*g| if (g.word) {
-                    const bonus = rem > 0;
+                    // Plan 9 alternates the end receiving the leftover units.
+                    const bonus = if (f.justify_from_end) rem >= remaining else rem > 0;
+                    remaining -= 1;
                     g.gap += @divTrunc(extra, count) + @as(i64, @intFromBool(bonus));
                     if (bonus) rem -= 1;
                 };

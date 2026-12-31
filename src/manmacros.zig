@@ -81,6 +81,7 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
     if (!terminal and cmd.len == 1) return try std.fmt.allocPrint(a, "\\f{c}{s}\\fP", .{ if (cmd[0] == 'I') @as(u8, '2') else '5', all });
     if (!terminal) {
         var output = Io.Writer.Allocating.init(a);
+        var last: u8 = 0;
         for (0..6) |index| {
             if (rest.len == 0) break;
             const face: u8 = switch (cmd[index % 2]) {
@@ -88,11 +89,12 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
                 'R' => '1',
                 else => '5',
             };
+            last = face;
             const part = macroArg(&rest);
             try output.writer.print("\\f{c}{s}", .{ face, part });
             if (rest.len != 0 and (cmd[0] == 'I' or cmd[1] == 'I')) try output.writer.writeAll("\\^");
         }
-        try output.writer.writeAll("\\f1");
+        if (last != '1') try output.writer.writeAll("\\f1");
         return output.written();
     }
     return all;
@@ -143,7 +145,7 @@ pub const Page = struct {
         var page = Page{};
         var output = Io.Writer.Allocating.init(a);
         const w = &output.writer;
-        try w.writeAll(if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".ps 9\n.vs 11p\n.in 3.6m\n.nr PD 1\n");
+        try w.writeAll(if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.in 3.6m\n.nr PD 1\n");
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;
@@ -155,13 +157,13 @@ pub const Page = struct {
         var level: usize = 0;
         var definition_heading: ?bool = null;
         var section = false;
-        var font_next = false;
+        var font_next: u8 = 0;
         while (lines.next()) |source| {
             var line = source;
             if (line.len == 0 and lines.index == null) break;
             if (starts(line, ".\\\"") or starts(line, ".lf ")) continue;
             const font_line = font_next;
-            font_next = false;
+            font_next = 0;
             if (starts(line, ".de ") or starts(line, ".am ")) definition_heading = heading;
             if (eq(line, "..")) {
                 if (definition_heading) |old| heading = old;
@@ -174,8 +176,8 @@ pub const Page = struct {
             if (!starts(line, ".")) {
                 if (heading and line.len == 0) continue;
                 if (!section and definition_heading == null and line.len != 0) page.preamble = true;
-                if (font_line and line.len > 0 and line[0] == '\t') try w.writeAll(".br\n");
-                try w.print("{s}\n", .{line});
+                if (font_line != 0 and line.len > 0 and line[0] == '\t') try w.writeAll(".br\n");
+                if (font_line != 0 and !terminal) try w.print("\\f{c}{s}\\f1\n", .{ font_line, line }) else try w.print("{s}\n", .{line});
                 heading = false;
                 continue;
             }
@@ -352,7 +354,7 @@ pub const Page = struct {
             // first delimiter. Keep literal tabs through argument parsing.
             const raw_args = line[@min(line.len, cmd.len + 2)..];
             if (try inlineText(a, cmd, raw_args, terminal)) |str| {
-                font_next = str.len == 0 and cmd.len == 1;
+                if (str.len == 0 and cmd.len == 1) font_next = if (cmd[0] == 'I') '2' else '5';
                 if (terminal and str.len != 0) try w.writeAll(".nh\n");
                 if (str.len != 0) {
                     if (starts(cmd, "B") or starts(cmd, "L") or (cmd.len == 2 and !eq(cmd, "MR") and !eq(cmd, "HR"))) try w.writeAll("\\%");
