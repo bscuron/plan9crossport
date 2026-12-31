@@ -178,6 +178,19 @@ with tempfile.TemporaryDirectory() as root:
             if ctl()==[b"/mnt/font/Fixed/15/font",b"45"]: break
             time.sleep(.02)
         assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
+        # A client can use dot=addr and show to focus a distant selection
+        # in a different file. The next GUI key replaces only that text.
+        target=subprocess.check_output([sys.argv[1],"9p","read","acme/new/ctl"]).split()[0].decode()
+        path="acme/"+target+"/"
+        lines=b"test\n"*200
+        for leaf,data in (("body",lines),("addr",b"200"),("ctl",b"dot=addr\nshow\n")):
+            subprocess.run([sys.argv[1],"9p","write",path+leaf],input=data,check=True)
+        subprocess.run([sys.argv[2],"acme","142"],check=True)
+        for _ in range(100):
+            body=subprocess.check_output([sys.argv[1],"9p","read",path+"body"])
+            if body==lines[:-5]+b"a": break
+            time.sleep(.02)
+        assert body==lines[:-5]+b"a",body[-40:]
     finally:
         p.terminate()
         p.wait()

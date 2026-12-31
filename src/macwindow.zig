@@ -36,6 +36,11 @@ pub const Window = union(enum) {
             inline else => |*window| window.close(),
         }
     }
+    pub fn foreground(w: *Window) !void {
+        switch (w.*) {
+            inline else => |*window| try window.foreground(),
+        }
+    }
     pub fn label(w: *Window, text: []const u8) !void {
         switch (w.*) {
             inline else => |*window| try window.label(text),

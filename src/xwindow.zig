@@ -212,6 +212,12 @@ pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
     if (shape != null) try w.request(95, 0, &.{cursor_id}, "");
     try w.output.interface.flush();
 }
+pub fn foreground(w: *Window) !void {
+    try w.request(8, 0, &.{w.id}, ""); // MapWindow
+    try w.request(12, 0, &.{ w.id, 1 << 6, 0 }, ""); // ConfigureWindow, StackMode Above
+    try w.request(42, 1, &.{ w.id, 0 }, ""); // SetInputFocus, RevertToPointerRoot
+    try w.output.interface.flush();
+}
 pub fn label(w: *Window, title: Str) !void {
     const text = title[0..@min(title.len, 1024)];
     try w.request(18, 0, &.{ w.id, 39, 31, 8, @intCast(text.len) }, text);
@@ -272,7 +278,9 @@ pub fn event(w: *Window) !Event {
     const op = msg[0] & 127;
     const state = u16le(msg[28..]);
     switch (op) {
-        0 => return error.XRequestFailed,
+        // A window manager may defer mapping. In that case the focus
+        // request can report BadMatch while the view is still hidden.
+        0 => if (msg[1] != 8 or msg[10] != 42) return error.XRequestFailed,
         2 => {
             const pair = w.keys[msg[1]];
             const caps = state & 2 != 0 and pair[0] >= 'a' and pair[0] <= 'z';

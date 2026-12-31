@@ -241,7 +241,21 @@ const Window = struct {
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
-            if (eq(line, "get")) try w.getFile(h) else if (eq(line, "put")) try w.putFile(h) else if (eq(line, "clean")) w.dirty = false else if (eq(line, "dirty")) w.dirty = true else if (eq(line, "dot=addr")) w.dot = w.addr else if (eq(line, "addr=dot")) w.addr = w.dot else if (eq(line, "delete") or eq(line, "del")) {
+            if (eq(line, "show")) {
+                h.show_window = w.id;
+                continue;
+            }
+            if (eq(line, "get")) {
+                try w.getFile(h);
+            } else if (eq(line, "put")) {
+                try w.putFile(h);
+            } else if (eq(line, "clean") or eq(line, "dirty")) {
+                w.dirty = eq(line, "dirty");
+            } else if (eq(line, "dot=addr")) {
+                w.dot = w.addr;
+            } else if (eq(line, "addr=dot")) {
+                w.addr = w.dot;
+            } else if (eq(line, "delete") or eq(line, "del")) {
                 if (eq(line, "del") and w.dirty) return error.Dirty;
                 w.deleted = true;
                 w.resetHistory(h.a);
@@ -249,7 +263,7 @@ const Window = struct {
                 w.tag.clearAndFree(h.a);
                 w.events.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
-            } else if (std.mem.startsWith(u8, line, "name ")) try w.rename(h.a, line[5..]) else if (!eq(line, "show") and !eq(line, "nomark") and !eq(line, "mark")) return error.BadControl;
+            } else if (std.mem.startsWith(u8, line, "name ")) try w.rename(h.a, line[5..]) else if (!eq(line, "nomark") and !eq(line, "mark")) return error.BadControl;
         }
     }
     fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
@@ -318,6 +332,7 @@ const Host = struct {
     fonts: [2]Str = .{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" },
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
+    show_window: ?u32 = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
     columns: ?usize = null,
@@ -1403,7 +1418,20 @@ const View = struct {
             },
             else => return,
         }
-        if (w.dot.start < w.origin) w.origin = w.dot.start;
+        try v.reveal(w);
+    }
+    fn showRequested(v: *View) !bool {
+        const id = v.host.show_window orelse return false;
+        v.host.show_window = null;
+        const w = v.host.get(id) orelse return false;
+        v.activate(id);
+        v.last_click = null;
+        v.drag = null;
+        try v.reveal(w);
+        return true;
+    }
+    fn reveal(v: *View, w: *Window) !void {
+        if (w.dot.start < w.origin) w.origin = backLines(w.body.items, w.dot.start, 1);
         var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
         defer frame.deinit();
         if (w.dot.start > advance(w.body.items, w.origin, frame.count()) or !draw.ptinrect(frame.pointOfChar(frame.p0), frame.r)) {
@@ -1604,6 +1632,10 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         {
             try h.mutex.lock(io);
             defer h.mutex.unlock(io);
+            if (try view.showRequested()) {
+                try x.foreground();
+                repaint = true;
+            }
             switch (event) {
                 .key => |k| {
                     try view.key(k);
@@ -2136,4 +2168,34 @@ test "Acme source references distinguish Windows volumes and select sam addresse
     try v.openReference("source.zig:/δ/", cwd, false);
     try t.expectEqualStrings("δ", target.body.items[target.dot.start..target.dot.end]);
     try t.expect(target.dirty);
+}
+
+test "Acme 9P show activates a hidden file and reveals its selected address" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 250, 95), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const first = try v.newWindow();
+    const other = try h.create("sheet");
+    for (0..100) |_| try other.body.appendSlice(a, "αβγ\n");
+    try other.write(&h, .addr, "99");
+    try other.write(&h, .ctl, "dot=addr\nshow\n");
+    try t.expectEqual(first.id, v.focus);
+    try t.expect(try v.showRequested());
+    try t.expectEqual(other.id, v.focus);
+    try t.expectEqual(other, v.stack(0).windows[0]);
+    try t.expectEqualStrings("αβγ\n", other.body.items[other.dot.start..other.dot.end]);
+    try t.expect(other.origin != 0);
+    var frame = try v.bodyFrame(other, v.bodyArea(0, other));
+    defer frame.deinit();
+    try t.expect(frame.p0 != frame.p1);
+    try t.expectEqual(other.dot.start, advance(other.body.items, other.origin, frame.p0));
+    try t.expect(!try v.showRequested());
+    try other.write(&h, .ctl, "show\ndelete\n");
+    try t.expect(!try v.showRequested());
+    try t.expectEqual(first, try v.current());
 }
