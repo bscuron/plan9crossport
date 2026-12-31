@@ -33,6 +33,14 @@ def run(exe, prefix, source):
 with tempfile.TemporaryDirectory() as cwd:
     documents = [f"before\n.G1\n{case}\n.G2\nafter\n" for case in cases]
     documents.extend([".G1\nprint 2\n", ".G1\n2 2", ".G1\n1 1\n.G2"])
+    Path(cwd, "values").write_text("print 1\nprint 1/0\nprint 8\n")
+    Path(cwd, "nested").write_text('copy "values"\nprint 3\n')
+    Path(cwd, "good").write_text("1 2\n2 4\n3 6\n")
+    Path(cwd, "badlog").write_text("coord log y\n1 0\n2 3\n")
+    Path(cwd, "missing").write_text('copy "absent"\nprint 2\n')
+    for filename in ("absent", "missing", "values", "nested", "badlog", "good"):
+        documents.append(f'before\n.G1\nprint 1\ncopy "{filename}"\nprint 4\n.G2\nafter\n')
+    documents.append('before\n.G1\ncopy "good"\nprint 3/0\n.G2\nafter\n')
     for source in documents:
         expected = run(reference, [], source)
         for exe, prefix in ((tools / "grap", []), (tools / "9", ["grap"])):

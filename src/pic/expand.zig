@@ -119,15 +119,22 @@ pub fn lineDirective(line: Str, n: *usize, file: *Str, out: ?*std.Io.Writer) !bo
     }
     return true;
 }
+const mapping = @import("trace.zig");
 pub const Definitions = struct {
+    trace: ?*mapping.Trace = null,
     grap: bool = false,
     map: std.StringHashMapUnmanaged(Str) = .empty,
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
+        const origin: ?mapping.Origin = if (self.source) |src| .{ .file = src.file, .first = src.line, .input = input } else null;
+        return self.expandAt(io, a, input, depth, 0, origin);
+    }
+    fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin) anyerror!Str {
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
         var result: std.ArrayList(u8) = .empty;
         while (l.rest.len > 0) {
+            if (self.trace) |trace| if (trace.failure != null) break;
             const before = l.rest;
             // A raw roff line (or grap's pic escape) belongs to the
             // downstream processor. Macro names and copy are literal here.
@@ -170,13 +177,24 @@ pub const Definitions = struct {
                     } else break;
                 }
                 if (file == null and template == null) return error.MissingCopySource;
+                const copy_end = input.len - l.rest.len;
                 _ = l.accept(";");
-                var data = if (file) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) else l.rest;
+                const resume_at = input.len - l.rest.len;
+                const start = base + result.items.len;
+                var data = if (file) |path| std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| {
+                    if (err == error.Canceled or err == error.OutOfMemory) return err;
+                    const trace = self.trace orelse return err;
+                    try trace.record(a, start, origin orelse return err, copy_end, null);
+                    trace.failure = .{ .path = path, .err = err };
+                    break;
+                } else l.rest;
                 const parent = self.source;
                 defer self.source = parent;
+                var child = origin;
                 if (file) |path| {
                     if (parent) |loc| {
-                        try loc.out.print(".lf 1 {s}\n", .{path});
+                        child = .{ .file = path, .first = 1, .input = data, .resume_at = origin.?.resume_at orelse resume_at };
+                        if (self.trace) |trace| try trace.record(a, start, child.?, 0, 1) else try loc.out.print(".lf 1 {s}\n", .{path});
                         self.source = .{ .out = loc.out, .file = path, .line = 1 };
                     }
                 }
@@ -190,7 +208,7 @@ pub const Definitions = struct {
                         if (n == 0) continue;
                         if (until) |stop| if (std.mem.eql(u8, args[0], stop)) break;
                         const sub = try substitute(a, text, args[0..n]);
-                        try result.appendSlice(a, try self.expand(io, a, sub, depth + 1));
+                        try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child));
                         if (!std.mem.endsWith(u8, sub, "\n")) try result.append(a, '\n');
                         if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
                     }
@@ -199,20 +217,22 @@ pub const Definitions = struct {
                     l.rest = data;
                 } else if (data.len != 0) {
                     // Whole-file expansion keeps multiline definitions together.
-                    try result.appendSlice(a, try self.expand(io, a, data, depth + 1));
+                    try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child));
                     if (!std.mem.endsWith(u8, data, "\n")) try result.append(a, '\n');
                 }
                 if (file != null) {
                     if (parent) |loc| {
                         const line = loc.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n');
-                        try loc.out.print(".lf {d} {s}\n", .{ line, loc.file });
+                        if (self.trace) |trace| {
+                            if (trace.failure == null) try trace.record(a, base + result.items.len, origin.?, resume_at, line);
+                        } else try loc.out.print(".lf {d} {s}\n", .{ line, loc.file });
                     }
                 }
             } else if (self.map.get(word)) |text| {
                 var args: [32]Str = undefined;
                 const n = try arguments(&l, &args);
                 const sub = try substitute(a, text, args[0..n]);
-                try result.appendSlice(a, try self.expand(io, a, sub, depth + 1));
+                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, origin));
             } else try result.appendSlice(a, word);
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
         }

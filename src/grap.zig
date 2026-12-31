@@ -768,6 +768,7 @@ const Graph = struct {
 const Context = struct {
     program: Str = "grap",
     fault: Fault = .{},
+    trace: @import("pic/trace.zig").Trace = .{},
     end_missing: bool = false,
     io: Io,
     alloc: Alloc,
@@ -784,12 +785,16 @@ const Context = struct {
         }
         const template = Graph{ .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
+        c.trace = .{};
+        c.defs.trace = &c.trace;
+        defer c.defs.trace = null;
         const data = try c.defs.expand(c.io, a, source, 0);
         c.fault = .{ .source = data };
         var input = Lexer{ .rest = data };
         while (input.peek().len != 0) {
             if (input.accept(";")) continue;
             if (input.accept("graph")) {
+                try c.trace.emit(c.out, data.len - input.rest.len);
                 if (graph.code) {
                     try graph.render(c.out, body.written());
                     body.clearRetainingCapacity();
@@ -806,6 +811,12 @@ const Context = struct {
                 continue;
             }
             try graph.parse(&input, 0);
+        }
+        try c.trace.emit(c.out, data.len);
+        if (c.trace.failure) |failure| {
+            c.fault.offset = data.len;
+            c.fault.message = try std.fmt.allocPrint(a, "can't open file {s}???: {s}\n", .{ failure.path, @import("metadata.zig").errorText(failure.err) });
+            return error.CopyFailed;
         }
         if (!c.end_missing) try graph.render(c.out, body.written());
     }
@@ -825,13 +836,27 @@ const Context = struct {
             if (drawing) |source| {
                 if (!std.mem.startsWith(u8, line, ".G2") or end == before.len) continue;
                 c.picture(source[0 .. source.len - before.len]) catch |err| switch (err) {
-                    error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
+                    error.CopyFailed, error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
+                        try c.trace.emit(c.out, c.fault.offset);
                         try c.out.flush();
-                        const resume_at = c.fault.report(c.program, name, first, source);
-                        if (err == error.InvalidLogarithm) return error.GraphFailed;
+                        var report_file = name;
+                        var report_first = first;
+                        var report_source = source;
+                        var resume_outer: ?usize = null;
+                        if (c.trace.locate(&c.fault.offset)) |origin| {
+                            if (origin.resume_at) |pos| {
+                                report_file = origin.file;
+                                report_first = origin.first;
+                                report_source = origin.input;
+                                resume_outer = pos;
+                            }
+                            c.fault.source = report_source;
+                        }
+                        const resume_at = c.fault.report(c.program, report_file, report_first, report_source);
+                        if (err == error.InvalidLogarithm or err == error.CopyFailed) return error.GraphFailed;
                         try c.out.print(".PE\n.lf {d}\n", .{resume_at.line});
                         n = resume_at.line - 1;
-                        rest = resume_at.rest;
+                        rest = if (resume_outer) |pos| source[@min(pos, source.len)..] else resume_at.rest;
                         drawing = null;
                         continue;
                     },
