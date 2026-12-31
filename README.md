@@ -336,6 +336,10 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   to select text. Right-click a word to look it up. Hold the left button
   and click the middle or right button to cut or paste. Ctrl-A/C/X/V
   select all, copy, cut and paste. Ctrl-Z/Y undo and redo.
+- **Look and Edit.** Ctrl-F searches forward for literal text and wraps.
+  Middle-click `Look` to find the next occurrence of the current selection.
+  Ctrl-E or `Edit` accepts a single in-memory sam command, such as
+  `,s/old/new/g`. Enter applies it as one undoable change. Escape cancels.
 - **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
   `Font` to switch the current file between them.
 

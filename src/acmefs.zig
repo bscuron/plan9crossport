@@ -661,8 +661,8 @@ const View = struct {
     entry: Buffer = .empty,
     cursor: usize = 0,
 
-    const Prompt = enum { none, open, put, name };
-    const row_text = "Newcol Putall Next Exit Open";
+    const Prompt = enum { none, open, put, name, look, edit };
+    const row_text = "Newcol Putall Next Exit Open Look Edit";
     const col_text = "New Cut Paste Snarf Undo Redo Delcol";
     const file_text = " Del Put Get Font | Snarf Name ";
     const gutter = 16;
@@ -832,6 +832,8 @@ const View = struct {
         f.maxtab = v.host.tabs[0];
         if (band == .row and v.prompt != .none) {
             const label = switch (v.prompt) {
+                .edit => "Edit ",
+                .look => "Look ",
                 .open => "Open ",
                 .put => "Put ",
                 .name => "Name ",
@@ -902,7 +904,15 @@ const View = struct {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
         if (eq(cmd, "Open")) return v.key(15);
-        if (eq(cmd, "Name")) return v.requestPath(.name, w.tag.items[0..w.name_len]);
+        if (eq(cmd, "Edit")) return v.key(5);
+        if (eq(cmd, "Look")) {
+            if (w.dot.start == w.dot.end) return v.key(6);
+            search(w, w.body.items[w.dot.start..w.dot.end], w.dot.end) catch |err| {
+                v.warning = @errorName(err);
+            };
+            return;
+        }
+        if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "Putall")) {
             for (v.host.windows.items) |other| if (!other.deleted and other.dirty) {
@@ -1038,7 +1048,7 @@ const View = struct {
         const limit = if (end != line.len and end > 0 and line[end - 1] == '\r') end - 1 else end;
         return next + advance(line[0..limit], 0, column);
     }
-    fn requestPath(v: *View, prompt: Prompt, name: Str) !void {
+    fn requestEntry(v: *View, prompt: Prompt, name: Str) !void {
         v.entry.clearRetainingCapacity();
         try v.entry.appendSlice(v.host.a, name);
         v.cursor = name.len;
@@ -1126,21 +1136,51 @@ const View = struct {
         defer h.a.free(path);
         v.openPath(path) catch |err| {
             if (w.isdir or err != error.FileNotFound) return err;
-            // Button 3 searches forward and wraps if the word is not a file.
-            const match = if (std.mem.find(u8, text[hi..], needle)) |at| hi + at else std.mem.find(u8, text[0..hi], needle) orelse return;
-            w.dot = .{ .start = match, .end = match + needle.len };
-            w.origin = if (std.mem.findScalarLast(u8, text[0..match], '\n')) |at| at + 1 else 0;
+            try search(w, needle, hi);
         };
     }
-    fn submitPath(v: *View, w: *Window) !void {
+    fn search(w: *Window, needle: Str, start: usize) !void {
+        if (needle.len == 0) return error.EmptySearch;
+        const text = w.body.items;
+        const match = if (std.mem.find(u8, text[start..], needle)) |at| start + at else std.mem.find(u8, text, needle) orelse return error.NotFound;
+        w.dot = .{ .start = match, .end = match + needle.len };
+        w.origin = backLines(text, match, 1);
+    }
+    fn editCommand(v: *View, w: *Window, script: Str) !void {
         const h = v.host;
+        var arena = std.heap.ArenaAllocator.init(h.a);
+        defer arena.deinit();
+        const old = w.body.items;
+        const result = try @import("sam.zig").editBuffer(arena.allocator(), h.a, old, w.dot, script);
+        if (!eq(old, result.text)) {
+            // Log the changed span as one undo record even when sam matched
+            // multiple ranges. Do not split a UTF-8 rune at either end.
+            var lo = std.mem.indexOfDiff(u8, old, result.text) orelse unreachable;
+            while (lo > 0 and lo < old.len and old[lo] & 0xc0 == 0x80) lo -= 1;
+            var tail: usize = 0;
+            while (tail < @min(old.len, result.text.len) - lo and old[old.len - 1 - tail] == result.text[result.text.len - 1 - tail]) tail += 1;
+            while (tail > 0 and old[old.len - tail] & 0xc0 == 0x80) tail -= 1;
+            try w.replace(h, .{ .start = lo, .end = old.len - tail }, result.text[lo .. result.text.len - tail]);
+        }
+        w.dot = result.dot;
+        w.origin = backLines(w.body.items, w.dot.start, 1);
+        if (result.output.len != 0) {
+            const output = try h.create("+Errors");
+            output.column = w.column;
+            try output.body.appendSlice(h.a, result.output);
+        }
+    }
+    fn submitEntry(v: *View, w: *Window) !void {
+        const h = v.host;
+        if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
+        if (v.prompt == .edit) return v.editCommand(w, v.entry.items);
         if (v.entry.items.len == 0) return error.BadName;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
         const path = try std.fs.path.resolve(h.a, &.{ cwd, v.entry.items });
         defer h.a.free(path);
         switch (v.prompt) {
-            .none => unreachable,
+            .none, .look, .edit => unreachable,
             .open => try v.openPath(path),
             .name => try w.rename(h.a, path),
             .put => {
@@ -1151,7 +1191,7 @@ const View = struct {
             },
         }
     }
-    fn editPath(v: *View, w: *Window, k: u32) !void {
+    fn editEntry(v: *View, w: *Window, k: u32) !void {
         const text = v.entry.items;
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
@@ -1161,7 +1201,7 @@ const View = struct {
                 return;
             },
             10, 13 => {
-                v.submitPath(w) catch |err| {
+                v.submitEntry(w) catch |err| {
                     v.warning = @errorName(err);
                     std.debug.print("acme: {s}: {s}\n", .{ @tagName(v.prompt), v.warning });
                 };
@@ -1267,7 +1307,7 @@ const View = struct {
         v.last_click = null;
         const w = try v.current();
         v.warning = "";
-        if (v.prompt != .none) return v.editPath(w, k);
+        if (v.prompt != .none) return v.editEntry(w, k);
         const text = w.body.items;
         var where = w.dot;
         var buf: [4]u8 = undefined;
@@ -1290,9 +1330,11 @@ const View = struct {
                 if (data.len != 0) try v.paste(w, where, data);
             },
             25, 26, 0xf100 + 'z' => try w.history(v.host, k == 25),
-            15, 0xf100 + 'o' => return v.requestPath(.open, ""),
+            5 => return v.requestEntry(.edit, ""),
+            6, 0xf100 + 'f' => return v.requestEntry(.look, ""),
+            15, 0xf100 + 'o' => return v.requestEntry(.open, ""),
             19, 0xf100 + 's' => {
-                if (w.name_len == 0) return v.requestPath(.put, "");
+                if (w.name_len == 0) return v.requestEntry(.put, "");
                 w.putFile(v.host) catch |err| {
                     v.warning = @errorName(err);
                     std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
@@ -1998,4 +2040,41 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     defer frame.deinit();
     try t.expect(draw.ptinrect(frame.pointOfChar(frame.p0), frame.r));
     try t.expectEqual(w.body.items.len, advance(w.body.items, w.origin, frame.p0));
+}
+
+test "Acme Look wraps and Edit applies sam substitutions as one undoable change" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.body.appendSlice(a, "αλΩ\nλΩ\n");
+    try v.key(6);
+    try v.key('λ');
+    try v.key(10);
+    try t.expectEqual(2, w.dot.start);
+    try v.execute(w, "Look");
+    try t.expectEqual(7, w.dot.start);
+    try v.execute(w, "Look");
+    try t.expectEqual(2, w.dot.start);
+    try v.execute(w, "Edit");
+    try v.clip.write(a, ",s/λ/μ/g");
+    try v.key(22);
+    try v.key(10);
+    try t.expectEqualStrings("αμΩ\nμΩ\n", w.body.items);
+    try t.expectEqual(1, w.revision);
+    try t.expectEqual(2, w.changes.items[0].at);
+    try v.key(26);
+    try t.expectEqualStrings("αλΩ\nλΩ\n", w.body.items);
+    try t.expect(!w.dirty);
+    try t.expectError(error.Substitution, v.editCommand(w, ",s/absent/q/"));
+    try t.expectEqualStrings("αλΩ\nλΩ\n", w.body.items);
+    try v.editCommand(w, "2p");
+    try t.expectEqualStrings("λΩ\n", h.windows.items[1].body.items);
 }

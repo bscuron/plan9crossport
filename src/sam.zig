@@ -570,6 +570,16 @@ test "sam nested changes use the original coordinates" {
     try std.testing.expectEqualStrings("ax\ny\nax\n", e.text);
 }
 
+/// Execute a single sam command on the caller's text. The result borrows
+/// either the input or the supplied arena. No file or process I/O is attached.
+pub fn editBuffer(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str) !struct { text: Str, dot: Range, output: Str } {
+    if (dot.start > dot.end or dot.end > text.len) return error.Address;
+    var output = Io.Writer.Allocating.init(arena);
+    var e = Editor{ .a = arena, .scratch = scratch, .text = text, .dot = dot, .out = &output.writer };
+    try e.command(script);
+    return .{ .text = e.text, .dot = e.dot, .output = output.written() };
+}
+
 /// Resolve an Acme or sam address against an existing UTF-8 buffer.
 /// The input selection and returned range are byte offsets.
 pub fn resolveAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
