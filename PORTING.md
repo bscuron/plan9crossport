@@ -150,7 +150,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/core.c` | 1 | Partial (ELF core summaries, Linux NT_PRPSINFO, COREDIR and newest-first listings. Other formats and non-core diagnostics pending) |
 | `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions for file-based zones and native Windows daylight rules. Windows labels use initials or a signed hour fallback. Native hardware validation pending) |
 | `src/cmd/db` | 15 | Pending |
-| `src/cmd/dc.c` | 1 | Partial (stacked scalar and array registers, signed input and output bases, byte-block output and rc batch escapes. Diagnostic mode, small negative radix fractions at odd scales, some macro and formatting edge cases pending) |
+| `src/cmd/dc.c` | 1 | Partial (stacked scalar and array registers, signed input and output bases, byte-block output, continuous file and stdin input, continued prompt lines and rc batch escapes. Diagnostic mode, small negative radix fractions at odd scales, some macro and formatting edge cases pending) |
 | `src/cmd/dd.c` | 1 | Partial (record and conversion modes, input and output diagnostics compared. Simulated failed-block recovery tested with noerror and sync. Physical device testing pending) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
