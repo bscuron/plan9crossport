@@ -282,8 +282,12 @@ pub fn parse(a: std.mem.Allocator, bytes: Str) !Calculator {
 }
 
 pub fn eval(c: Calculator, x: f64, out: []f64) !void {
+    try c.evalMulti(&.{x}, out);
+}
+
+pub fn evalMulti(c: Calculator, inputs: []const f64, out: []f64) !void {
     var s = Stack{};
-    try s.push(.{ .real = x });
+    for (inputs) |x| try s.push(.{ .real = x });
     try s.run(c.code);
     if (s.len != out.len) return invalid;
     for (out, s.values[0..s.len]) |*v, item| v.* = try item.number();

@@ -1,4 +1,4 @@
-// Axial and radial PDF shadings. Sample the gradient in user coordinates
+// Function-based, axial and radial PDF shadings. Sample the gradient in user coordinates
 // so nonuniform transforms turn a radial gradient into an ellipse.
 const std = @import("std");
 const pdf = @import("document.zig");
@@ -24,7 +24,8 @@ const Gradient = struct {
     r: f64,
     dr: f64,
     extend: [2]bool = .{ false, false },
-    domain: [2]f64 = .{ 0, 1 },
+    domain: [4]f64 = .{ 0, 1, 0, 1 },
+    inverse: ?[6]f64 = null,
     bounds: ?[4]f64 = null,
 
     fn accept(g: *const Gradient, t: f64) ?f64 {
@@ -34,7 +35,6 @@ const Gradient = struct {
         return std.math.clamp(t, 0, 1);
     }
     fn parameter(g: *const Gradient, px: f64, py: f64) ?f64 {
-        if (g.bounds) |b| if (px < b[0] or py < b[1] or px > b[2] or py > b[3]) return null;
         const x = px - g.x;
         const y = py - g.y;
         const dot = x * g.dx + y * g.dy;
@@ -52,13 +52,25 @@ const Gradient = struct {
         const v = (b - root) / a;
         return g.accept(@max(u, v)) orelse g.accept(@min(u, v));
     }
-    fn shade(g: *const Gradient, t: f64) !u32 {
-        const input = g.domain[0] + t * (g.domain[1] - g.domain[0]);
+    fn shade(g: *const Gradient, px: f64, py: f64) !?u32 {
+        if (g.bounds) |b| if (px < b[0] or py < b[1] or px > b[2] or py > b[3]) return null;
+        var args: [2]f64 = undefined;
+        if (g.inverse) |m| {
+            args[0] = m[0] * px + m[2] * py + m[4];
+            args[1] = m[1] * px + m[3] * py + m[5];
+            for (args, 0..) |coordinate, i| {
+                if (coordinate < g.domain[i * 2] or coordinate > g.domain[i * 2 + 1]) return null;
+            }
+        } else {
+            const t = g.parameter(px, py) orelse return null;
+            args[0] = g.domain[0] + t * (g.domain[1] - g.domain[0]);
+        }
+        const input = args[0..g.functions[0].inputs];
         var c: Color = @splat(0);
         if (g.separate) {
-            for (0..g.space.samples) |i| c[i] = (try g.functions[i].eval(input))[0];
-        } else c = try g.functions[0].eval(input);
-        return g.space.convert(c);
+            for (0..g.space.samples) |i| c[i] = (try g.functions[i].evalMulti(input))[0];
+        } else c = try g.functions[0].evalMulti(input);
+        return try g.space.convert(c);
     }
     fn row(g: *const Gradient, p: anytype, det: f64, span: clip.Span) !void {
         const m = p.state.ctm;
@@ -67,8 +79,8 @@ const Gradient = struct {
         var x = span.left;
         while (x < span.right) : (x += 1) {
             const u = (@as(f64, @floatFromInt(x)) + 0.5) * scale - m.e;
-            const t = g.parameter((u * m.d - v * m.c) / det, (v * m.a - u * m.b) / det) orelse continue;
-            p.raster.image.put(draw.Pt(x, span.y), try g.shade(t));
+            const color = try g.shade((u * m.d - v * m.c) / det, (v * m.a - u * m.b) / det) orelse continue;
+            p.raster.image.put(draw.Pt(x, span.y), color);
         }
     }
 };
@@ -79,12 +91,13 @@ pub fn paint(p: anytype, key: Str) !void {
     const dict = doc.resolve(get(table, key));
     const kind = get(dict, "/ShadingType");
     const radial = eq(kind, "3");
-    if (!radial and !eq(kind, "2")) return error.UnsupportedShading;
+    const inputs: usize = if (eq(kind, "1")) 2 else 1;
+    if (inputs == 1 and !radial and !eq(kind, "2")) return error.UnsupportedShading;
     const space = try @import("colorspace.zig").resolve(p, get(dict, "/ColorSpace"));
     if (space.palette != null) return error.UnsupportedColorSpace;
     const n = space.samples;
-    var coords: [6]f64 = undefined;
-    try numbers(doc.resolve(get(dict, "/Coords")), coords[0..if (radial) @as(usize, 6) else 4]);
+    var coords: [6]f64 = @splat(0);
+    if (inputs == 1) try numbers(doc.resolve(get(dict, "/Coords")), coords[0..if (radial) @as(usize, 6) else 4]);
     var g = Gradient{
         .radial = radial,
         .space = space,
@@ -102,7 +115,19 @@ pub fn paint(p: anytype, key: Str) !void {
         try numbers(box, &g.bounds.?);
     }
     const domain = doc.resolve(get(dict, "/Domain"));
-    if (domain.len != 0) try numbers(domain, &g.domain);
+    if (domain.len != 0) try numbers(domain, g.domain[0 .. 2 * inputs]);
+    if (inputs == 2) {
+        var matrix: [6]f64 = .{ 1, 0, 0, 1, 0, 0 };
+        const values = doc.resolve(get(dict, "/Matrix"));
+        if (values.len != 0) try numbers(values, &matrix);
+        const a, const b, const c, const d, const e, const f = matrix;
+        const determinant = a * d - b * c;
+        if (@abs(determinant) < 1e-12) return;
+        g.inverse = .{
+            d / determinant,               -b / determinant,              -c / determinant, a / determinant,
+            (c * f - d * e) / determinant, (b * e - a * f) / determinant,
+        };
+    }
     const extend = doc.resolve(get(dict, "/Extend"));
     if (extend.len != 0) {
         var l = pdf.Lexer.array(extend);
@@ -118,9 +143,9 @@ pub fn paint(p: anytype, key: Str) !void {
     if (pdf.starts(function, "[")) {
         g.separate = true;
         var l = pdf.Lexer.array(function);
-        for (g.functions[0..n]) |*f| f.* = try Function.parse(p, l.value() orelse return error.InvalidShading, 1, 0);
+        for (g.functions[0..n]) |*f| f.* = try Function.parseMulti(p, l.value() orelse return error.InvalidShading, inputs, 1, 0);
         if (l.next() != null) return error.InvalidShading;
-    } else g.functions[0] = try Function.parse(p, source, n, 0);
+    } else g.functions[0] = try Function.parseMulti(p, source, inputs, n, 0);
     const m = p.state.ctm;
     const det = m.a * m.d - m.b * m.c;
     if (!std.math.isFinite(det)) return error.InvalidMatrix;

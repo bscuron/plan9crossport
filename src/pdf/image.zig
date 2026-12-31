@@ -55,6 +55,7 @@ const Color = struct {
     fn value(c: *const Color, row: Str, x: usize) !?u32 {
         const max = (@as(u32, 1) << @as(u5, @intCast(c.bits))) - 1;
         var transparent = c.key != null;
+        var inks: [4]f64 = @splat(0);
         var v: [4]u8 = undefined;
         for (v[0..c.samples], 0..) |*component, i| {
             const raw = read(row, x * c.samples + i, c.bits);
@@ -62,9 +63,9 @@ const Color = struct {
             const lo = c.decode[2 * i];
             const hi = c.decode[2 * i + 1];
             const decoded = lo + real(raw) * (hi - lo) / real(max);
-            if (c.tint) |ink| {
-                if (transparent) return null;
-                return try ink.convert(.{ decoded, 0, 0, 0 });
+            if (c.tint != null) {
+                inks[i] = decoded;
+                continue;
             }
             if (c.palette) |pal| {
                 if (transparent) return null;
@@ -73,6 +74,7 @@ const Color = struct {
             component.* = @intFromFloat(@round(std.math.clamp(decoded, 0, 1) * 255));
         }
         if (transparent) return null;
+        if (c.tint) |ink| return try ink.convert(inks);
         return grey(v[0..c.samples]);
     }
 };
@@ -129,7 +131,7 @@ const Samples = struct {
         var image: ?@import("../memdraw.zig").Image = null;
         errdefer if (image) |*im| im.deinit();
         const data = if (result.jpeg) blk: {
-            if (bits != 8 or samples == 4) return error.UnsupportedColorSpace;
+            if (bits != 8 or (samples != 1 and samples != 3)) return error.UnsupportedColorSpace;
             image = try @import("../jpeg.zig").next(p.a, &source, .{ .chan = if (samples == 1) draw.GREY8 else draw.RGB24, .force_rgb = true }, .{});
             if (draw.Dx(image.?.r) != width or draw.Dy(image.?.r) != height) return error.InvalidImageSize;
             // Native RGB24 stores blue first. PDF's color sample order is RGB.
@@ -180,11 +182,13 @@ const Opacity = struct {
         if (soft != null and matte.len != 0) {
             var it = pdf.Lexer.array(matte);
             var v: [4]u8 = undefined;
-            for (v[0..color.samples]) |*component| {
+            var inks: [4]f64 = @splat(0);
+            for (v[0..color.samples], 0..) |*component, i| {
                 const x = try pdf.num(it.next() orelse return error.InvalidMatte);
+                inks[i] = x;
                 component.* = @intFromFloat(@round(std.math.clamp(x, 0, 1) * 255));
             }
-            result.matte = if (color.tint) |ink| try ink.convert(.{ real(v[0]) / 255, 0, 0, 0 }) else grey(v[0..color.samples]);
+            result.matte = if (color.tint) |ink| try ink.convert(inks) else grey(v[0..color.samples]);
         }
         return result;
     }
