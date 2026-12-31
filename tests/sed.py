@@ -47,3 +47,21 @@ with tempfile.TemporaryDirectory() as tmp:
         for command in ("a\\\nx\n", "r missing\n"):
             check(command * count)
             check("a\\\nfirst\n" + command * count)
+
+    # The pending queue resets on n and N. Count mixed commands together,
+    # including on later input lines, and preserve output before an error.
+    (Path(tmp) / "extra").write_bytes(b"tail\x00\n")
+    mixed = "r extra\na\\\nλ\n" * 9 + "r missing\n"
+    for op in ("n", "N", "d", "q"):
+        check(mixed + op + "\n" + mixed)
+    for overflow in ("a\\\nmore", "r extra"):
+        check("2{\n" + mixed + overflow + "\n}")
+
+    # A separate 10,000-rune pool holds command text and replacements,
+    # including a terminator per string. Match the exact failing line.
+    for count in (4998, 4999):
+        pattern.write_text("a\\\n" + "β" * 5000 + "\n")
+        for op in ("a\\\n", "i\\\n", "c\\\n", "r ", "s/a/"):
+            arg = op + "λ" * count + ("/" if op == "s/a/" else "")
+            check("-f", pattern, "-e", arg, data=b"")
+        check("-f", pattern, "-e", "s/a/" + "\\n" * 2499 + "x" * (count - 4998) + "/", data=b"")

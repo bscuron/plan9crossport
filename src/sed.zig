@@ -68,6 +68,7 @@ const Program = struct {
     files: std.StringHashMapUnmanaged(Io.File) = .empty,
     labels: std.StringHashMapUnmanaged(usize) = .empty,
     blocks: std.ArrayList(usize) = .empty,
+    text_left: usize = 10000,
     rest: Str = "",
     line: Str = "",
 
@@ -153,6 +154,19 @@ const Program = struct {
         return name;
     }
 
+    // fcomp shares addspace across all -e and -f scripts. Each compiled
+    // string includes a terminating rune, and an escaped substitution
+    // character takes two slots (escape marker and literal).
+    fn text(p: *Program, delim: Str, replacement: bool) !Str {
+        const source = p.rest;
+        const value = try p.string(delim, replacement);
+        const stored = if (replacement) source[0..source.len - p.rest.len -| delim.len] else value;
+        const need = (std.unicode.utf8CountCodepoints(stored) catch stored.len) + 1;
+        if (need > p.text_left) return if (replacement) error.Syntax else error.TooMuchText;
+        p.text_left -= need;
+        return value;
+    }
+
     fn outputFile(p: *Program, cmd: *Command) !void {
         if (!p.take(' ')) return error.Syntax;
         const name = try p.string("\n", false);
@@ -228,17 +242,17 @@ const Program = struct {
                 'c', 'a', 'i' => {
                     _ = p.take('\\');
                     if (!p.take('\n')) return error.Syntax;
-                    cmd.value = try p.string("\n", false);
+                    cmd.value = try p.text("\n", false);
                 },
                 'r' => {
                     if (!p.take(' ')) return error.Syntax;
-                    cmd.value = try p.string("\n", false);
+                    cmd.value = try p.text("\n", false);
                 },
                 'w' => try p.outputFile(&cmd),
                 's' => {
                     const delim = try p.delimiter();
                     cmd.re = try p.expression(delim);
-                    cmd.value = try p.string(delim, true);
+                    cmd.value = try p.text(delim, true);
                     cmd.global = p.take('g') or p.global;
                     if (p.take('p')) cmd.print = 'p';
                     if (p.take('P')) cmd.print = 'P';
