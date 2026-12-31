@@ -949,6 +949,7 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
 }
 
 test "queued 9term snapshots accept independently of the window pump" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
     const t = std.testing;
     const io = t.io;
     const a = t.allocator;
