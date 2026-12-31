@@ -39,6 +39,7 @@ pub fn serve(io: Io, fs: anytype, text: Str, options: Options, out: *Io.Writer) 
         const port = msg.from.getPort();
         const local: net.IpAddress = if (address == .ip6) .{ .ip6 = .loopback(port) } else .{ .ip4 = .loopback(port) };
         if (!msg.from.eql(&local)) continue;
+        if (@hasDecl(@TypeOf(fs.*), "allow")) if (!fs.allow(address == .ip6)) continue;
         if (first == null) first = port;
         const reject = options.reject or (options.local >= 2 and first.? != port);
         const result = nfs.dispatch(fs, msg.data, &output, reject) catch |err| {

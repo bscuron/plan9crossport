@@ -431,9 +431,10 @@ lines in its configuration file. The image can be an absolute path or
 a Venti score. Timestamps accept Unix seconds or `yyyy/mmdd/hhmm`.
 The output of `vbackup` is valid input. Simple `allow` and `deny` rules
 match the loopback address in order. Mounted images open on first use.
-The server tracks opaque file handles in memory until it exits. Restart
-to reload the configuration. Live updates and nested filesystem overlays
-are pending.
+Read `/+refreshconfig` to reload the configuration. Invalid changes leave
+the running configuration intact. Handles for unchanged snapshots survive
+a reload. Read `/+refreshdisk` to invalidate open disk caches and reload
+filesystem metadata. Nested filesystem overlays are pending.
 
 `plan9.venti` packs and unpacks Venti roots and directory entries, including
 large block sizes and legacy empty files. The module also formats block

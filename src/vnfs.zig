@@ -87,6 +87,7 @@ const Mount = struct {
 const Node = struct {
     name: Str,
     parent: ?*Node = null,
+    control: enum { none, log, config, disk } = .none,
     stamp: i64 = 1,
     source: ?Str = null,
     mounted: ?*Mount = null,
@@ -131,6 +132,9 @@ const Tree = struct {
     a: Alloc,
     io: Io,
     zone: ?Str = null,
+    config_path: ?Str = null,
+    config_data: ?[]u8 = null,
+    last_id: u64 = 0,
     host: ?Str = null,
     debug: bool = false,
     session: ?*vt.Session = null,
@@ -151,6 +155,7 @@ const Tree = struct {
             t.a.destroy(node);
         }
         t.nodes.deinit(t.a);
+        if (t.config_data) |data| t.a.free(data);
         t.handles.deinit(t.a);
         t.tokens.deinit(t.a);
         t.rules.deinit(t.a);
@@ -181,7 +186,13 @@ const Tree = struct {
 
     fn config(t: *Tree, data: Str) !void {
         const base = try t.new(null, "");
-        _ = try t.identify(.{ .node = base });
+        if (t.last_id == 0) _ = try t.identify(.{ .node = base });
+        inline for (.{ "+log", "+refreshconfig", "+refreshdisk" }, .{ .log, .config, .disk }) |name, tag| {
+            const n = try t.new(base, name);
+            n.control = tag;
+            n.stamp = Io.Timestamp.now(t.io, .real).toSeconds();
+            try base.children.put(t.a, name, n);
+        }
         var lines = std.mem.tokenizeScalar(u8, data, '\n');
         while (lines.next()) |line| {
             var fields = std.mem.tokenizeAny(u8, std.mem.sliceTo(line, '#'), " \t\r");
@@ -199,6 +210,7 @@ const Tree = struct {
                     const entry = try node.children.getOrPut(t.a, part);
                     if (!entry.found_existing) entry.value_ptr.* = try t.new(node, part);
                     node = entry.value_ptr.*;
+                    if (node.control != .none) return error.BadConfig;
                     node.stamp = @max(node.stamp, stamp);
                 }
                 node.source = source;
@@ -207,6 +219,59 @@ const Tree = struct {
                 try t.rules.append(t.a, try Rule.parse(eq(op, "allow"), path));
             } else return error.BadConfig;
             if (fields.next() != null) return error.BadConfig;
+        }
+    }
+
+    fn load(t: *Tree) !void {
+        t.config_data = try Io.Dir.cwd().readFileAlloc(t.io, t.config_path orelse return error.BadConfig, t.a, .limited(16 * 1024 * 1024));
+        try t.config(t.config_data.?);
+    }
+
+    // Rebuild the namespace first. Transfer handles only when their path
+    // and backing snapshot still agree. Never recycle a file number.
+    fn reload(t: *Tree) !void {
+        var next = Tree{
+            .a = t.a,
+            .io = t.io,
+            .zone = t.zone,
+            .host = t.host,
+            .debug = t.debug,
+            .block_size = t.block_size,
+            .cache_count = t.cache_count,
+            .config_path = t.config_path,
+            .last_id = t.last_id,
+        };
+        errdefer next.deinit();
+        try next.load();
+        var paths: std.AutoHashMapUnmanaged(*Node, *Node) = .empty;
+        defer paths.deinit(t.a);
+        // Nodes are appended parent first.
+        for (t.nodes.items) |old| {
+            const n = if (old.parent) |p| (paths.get(p) orelse continue).children.get(old.name) orelse continue else next.nodes.items[0];
+            try paths.put(t.a, old, n);
+        }
+        var iter = t.handles.valueIterator();
+        while (iter.next()) |prior| {
+            const old = prior.fid.node;
+            const n = paths.get(old) orelse continue;
+            if (old.parent != null and !eq(old.source orelse "", n.source orelse "")) continue;
+            if (prior.fid.inner != null and (!eq(old.source orelse "", n.source orelse "") or old.stamp != n.stamp)) continue;
+            var h = prior.*;
+            h.fid.node = n;
+            try next.handles.put(t.a, h.fid, h);
+            try next.tokens.put(t.a, h.bytes, h.fid);
+        }
+        t.deinit();
+        t.* = next;
+    }
+
+    fn refresh(t: *Tree, n: *Node) !void {
+        switch (n.control) {
+            .config => try t.reload(),
+            .disk => for (t.nodes.items) |node| {
+                if (node.mounted) |m| try m.fs.sync();
+            },
+            else => unreachable,
         }
     }
 
@@ -220,7 +285,8 @@ const Tree = struct {
         var key: Token = undefined;
         t.io.random(&key);
         while (t.tokens.contains(key)) t.io.random(&key);
-        const h = Handle{ .bytes = key, .number = @as(u64, t.handles.count()) + 1, .fid = f };
+        t.last_id = try std.math.add(u64, t.last_id, 1);
+        const h = Handle{ .bytes = key, .number = t.last_id, .fid = f };
         try t.tokens.put(t.a, key, f);
         errdefer _ = t.tokens.remove(key);
         try t.handles.put(t.a, f, h);
@@ -237,7 +303,9 @@ const Tree = struct {
     pub fn blockSize(_: *Tree) u32 {
         return 1;
     }
-    pub fn getattr(t: *Tree, h: Handle) !disk.Attributes {
+    pub fn getattr(t: *Tree, prior: Handle) !disk.Attributes {
+        // READ may just have replaced the tree through +refreshconfig.
+        const h = try t.decodeHandle(&prior.bytes);
         const n = h.fid.node;
         if (h.fid.inner) |id| {
             const fs = try n.volume(t);
@@ -245,6 +313,7 @@ const Tree = struct {
             attr.blocks *|= fs.blockSize();
             return attr;
         }
+        if (n.control != .none) return .{ .mode = 0o100444, .uid = 0, .gid = 0, .size = 512, .links = 1, .blocks = 0, .atime = n.stamp, .mtime = n.stamp, .ctime = n.stamp };
         return .{ .mode = 0o40555, .uid = 0, .gid = 0, .size = 1024, .links = 10, .blocks = 0, .atime = n.stamp, .mtime = n.stamp, .ctime = n.stamp };
     }
 
@@ -284,6 +353,16 @@ const Tree = struct {
         return null;
     }
     pub fn readFile(t: *Tree, user: disk.User, h: Handle, offset: u64, buf: []u8) !usize {
+        const node = h.fid.node;
+        if (node.control != .none) {
+            if (offset != 0 or buf.len == 0 or node.control == .log) return 0;
+            var msg: [128]u8 = undefined;
+            const op: Str = if (node.control == .config) "readconfig" else "refreshdisk";
+            const result: Str = if (t.refresh(node)) |_| "ok\n" else |err| std.fmt.bufPrint(&msg, "{s}: {s}\n", .{ op, @errorName(err) }) catch "error\n";
+            const len = @min(result.len, buf.len);
+            @memcpy(buf[0..len], result[0..len]);
+            return len;
+        }
         const id = h.fid.inner orelse return error.NotFile;
         return (try h.fid.node.volume(t)).readFile(user, id, offset, buf);
     }
@@ -333,9 +412,8 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args, ou
         };
     }
     if (args.len != 1) return error.Usage;
-    const data = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(16 * 1024 * 1024));
-    defer a.free(data);
-    try t.config(data);
+    t.config_path = args[0];
+    try t.load();
     try server.serve(io, &t, address, options, out);
     return 0;
 }
@@ -387,4 +465,51 @@ test "vnfs lazy disk mounts read indirect file contents and return stable handle
     var buf: [32]u8 = undefined;
     const n = try tree.readFile(user, h, 12288, &buf);
     try t.expectEqualStrings("end", buf[0..n]);
+}
+
+test "vnfs refresh preserves matching handles, drops removed snapshots and rejects incomplete configs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var image = @import("ext2.zig").testImage();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "disk", .data = &image });
+    const cwd = try std.process.currentPathAlloc(t.io, t.allocator);
+    defer t.allocator.free(cwd);
+    const path = try std.fs.path.join(t.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer t.allocator.free(path);
+    const config = try std.fs.path.join(t.allocator, &.{ path, "config" });
+    defer t.allocator.free(config);
+    const first = try std.fmt.allocPrint(t.allocator, "mount /image {s}/disk 1\nmount /old /dev/null 1\n", .{path});
+    defer t.allocator.free(first);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config", .data = first });
+    var tree = Tree{ .io = t.io, .a = t.allocator, .config_path = config };
+    defer tree.deinit();
+    try tree.load();
+    const user = disk.User{ .uid = 42, .gid = 42, .groups = &.{12} };
+    const root = tree.root();
+    const img = try tree.lookup(user, root, "image");
+    const old = try tree.lookup(user, root, "old");
+    const file = try tree.lookup(user, img, "abc");
+    const disk_ctl = try tree.lookup(user, root, "+refreshdisk");
+    const config_ctl = try tree.lookup(user, root, "+refreshconfig");
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("end", buf[0..try tree.readFile(user, file, 12288, &buf)]);
+    @memcpy(image[8192..8195], "new");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "disk", .data = &image });
+    try t.expectEqualStrings("ok\n", buf[0..try tree.readFile(user, disk_ctl, 0, &buf)]);
+    try t.expectEqualStrings("new", buf[0..try tree.readFile(user, file, 12288, &buf)]);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config", .data = "mount /broken" });
+    try t.expect(std.mem.startsWith(u8, buf[0..try tree.readFile(user, config_ctl, 0, &buf)], "readconfig:"));
+    try t.expectEqual(old.bytes, (try tree.decodeHandle(&old.bytes)).bytes);
+    const second = try std.fmt.allocPrint(t.allocator, "mount /image {s}/disk 1\nmount /new /dev/null 1\n", .{path});
+    defer t.allocator.free(second);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config", .data = second });
+    try t.expectEqualStrings("ok\n", buf[0..try tree.readFile(user, config_ctl, 0, &buf)]);
+    try t.expectEqual(512, (try tree.getattr(config_ctl)).size);
+    try t.expectEqual(root.bytes, tree.root().bytes);
+    try t.expectError(error.BadHandle, tree.decodeHandle(&old.bytes));
+    const live = try tree.decodeHandle(&file.bytes);
+    try t.expectEqual(file.number, live.number);
+    try t.expectEqualStrings("new", buf[0..try tree.readFile(user, live, 12288, &buf)]);
+    _ = try tree.lookup(user, tree.root(), "new");
 }
