@@ -245,3 +245,9 @@ an explicit alias. Mail leaves shared stores open and releases the
 aliases it creates on exit. A collision with mbox chooses mbox-0.
 The dynamic open case uses the Zig root ctl. The original source opens
 the per-box ctl first, which cannot exist yet for a new local store.
+
+On the same synthetic tree, selecting both message rows in the installed
+Mail window and pressing button 3 opened Mail/stored/2/ and Mail/stored/1/.
+The multi mode in tests/acme-mail.py verifies both windows from one look,
+using multibyte subjects long enough to require reading the event's rune
+range from the body.
