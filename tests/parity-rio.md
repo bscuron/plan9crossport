@@ -77,3 +77,13 @@ hidden-window restoration passed on both managers.
 * RIO-11 did not reproduce. Pressing button 2 during a button 1
   right-edge pull and releasing it first canceled the resize in both
   builds, leaving the original 360×230 client unchanged.
+
+* RIO-12 and 13. The hints probe launches disposable clients with
+  `-term`. In the reference, New started each command before a sweep.
+  The App client mapped at its requested position without a sweep.
+  The Term client stayed unmapped until a 415×275 sweep gave it a
+  407×267 body. A terminal sweep only 70 pixels wide was canceled.
+  Previously Zig launched no program before the gesture and accepted
+  the undersized rectangle. Both managers now pass these cases.
+  Like upstream, rio associates New with the next window carrying
+  WM_CLASS. An unrelated mapping can race a slow launch.

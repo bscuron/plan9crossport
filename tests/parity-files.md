@@ -167,6 +167,15 @@ evaluator now handles these without attaching a shell or file handles.
 * CMD-49. Nonempty Edit arguments from a local sweep already submit
   immediately through selectedCommand. The one-word Edit prompt remains.
 
-Nested process and file operations, out-of-order changes and combined
+Nested process and file operations and combined
 undo across files remain open. Top-level process commands require local
 input or a matching delegated gesture.
+
+CMD-47, 48 and 50. With the same three-line file in a fresh display,
+`1w export` replaced the contents of an existing temporary file with
+the first line. The editor now rechecks the export's identity before
+overwriting. The original rejected `1k` and `'p` with specific messages.
+These marks are still available in standalone sam. A group containing
+`3c/END/` followed by `1c/HI/` warned about the sequence, produced
+`HItwo\nonEND` and selected HI. Unordered edits now apply in reverse
+with rune addresses constrained to the current document at each step.
