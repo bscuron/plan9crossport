@@ -62,3 +62,13 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   `qQ@`. After toggling Num Lock, keypad 1, plus and 2 appended `1+2`.
   The port originally returned no Russian or keypad characters and a
   plain `q` for AltGr-Q. Both layouts now match the reference editor.
+- **MOUSE-13, KEY-23, KEY-24** In both editors, button 3 on `buf` in
+  `buf->len,` selected the next `buf`. With local files present, clicking
+  `foo.c,` opened `foo.c` and `other:12:5: warning` selected line 12
+  including the newline. The column number was not part of the address.
+- **KEY-25, KEY-27** Files with lines named `line1 text` through
+  `line24 text` gave matching selections for `other:/line[35]/` and
+  `other:?line[56]/`, namely `line3` and `line6`. Plan9port closes
+  a backward pattern with a slash. The port also accepts sam's paired
+  question marks. With the caret between `abc3` and `abc2`, Shift and
+  button 3 on the earlier expression `:/abc[23]/` selected `abc3`.
