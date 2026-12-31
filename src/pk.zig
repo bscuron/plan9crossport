@@ -16,7 +16,7 @@ pub const Glyph = struct {
     voff: i32,
     tfm: i32,
     pixels: Str,
-    pub fn paint(g: Glyph, im: mem.Image, x: i32, y: i32) void {
+    pub fn paint(g: Glyph, im: mem.Image, x: i32, y: i32, color: u8) void {
         const left = @as(i64, x) - g.hoff;
         const top = @as(i64, y) - g.voff;
         for (0..g.height) |row| {
@@ -25,7 +25,7 @@ pub const Glyph = struct {
             const dst = im.data[@as(usize, @intCast(j)) * im.stride ..];
             for (g.pixels[row * g.width ..][0..g.width], 0..) |ink, col| {
                 const i = left + @as(i64, @intCast(col));
-                if (ink != 0 and i >= 0 and i < im.r.max.x) dst[@intCast(i)] = 0;
+                if (ink != 0 and i >= 0 and i < im.r.max.x) dst[@intCast(i)] = color;
             }
         }
     }
