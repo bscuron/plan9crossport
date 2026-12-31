@@ -1,4 +1,5 @@
 // Public Zig APIs shared by Plan 9 programs.
+pub const libsec = @import("libsec.zig");
 pub const cursor = @import("cursor.zig");
 pub const keyboard = @import("keyboard.zig");
 pub const ar = @import("ar.zig");
@@ -88,5 +89,6 @@ test {
     _ = memlayer;
     _ = string;
     _ = regexp;
+    _ = libsec;
     _ = complete;
 }
