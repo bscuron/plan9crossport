@@ -85,8 +85,8 @@ const Axis = struct {
                 if (high * 5 <= axis.high) axis.high /= 5 else if (high * 2 <= axis.high) axis.high /= 2;
             }
         }
-        var scratch: [256]f32 = undefined;
-        if ((try axis.marks(&scratch)).len >= 2) return true;
+        var iterator = axis.marks();
+        if (try iterator.next() != null and try iterator.next() != null) return true;
         axis.low_given = true;
         axis.high_given = true;
         axis.step_given = true;
@@ -166,37 +166,49 @@ const Axis = struct {
         return if (x >= axis.bottom and x <= axis.top) x else null;
     }
 
-    fn marks(axis: Axis, buf: []f32) ![]f32 {
-        var n: usize = 0;
-        if (axis.log and !axis.step_given) {
-            var x = axis.step;
-            while (x < axis.high) : (x *= 10) {
-                for ([_]f32{ 1, 2, 5 }) |factor| {
-                    if (factor > 1 and axis.high / axis.low > 100) break;
-                    const value = x * factor;
-                    if (value > 1.001 * @as(f64, axis.low) and value < 0.999 * @as(f64, axis.high)) {
-                        if (n == buf.len) return error.BadArgument;
-                        buf[n] = value;
-                        n += 1;
+    const Marks = struct {
+        axis: Axis,
+        x: f32,
+        end: f32,
+        factor: usize = 0,
+
+        fn next(it: *Marks) !?f32 {
+            const axis = it.axis;
+            if (axis.log and !axis.step_given) {
+                const factors = [_]f32{ 1, 2, 5 };
+                while (it.x < it.end) {
+                    const value = it.x * factors[it.factor];
+                    it.factor += 1;
+                    if (it.factor == factors.len or axis.high / axis.low > 100) {
+                        it.factor = 0;
+                        it.x *= 10;
                     }
+                    if (value > 1.001 * @as(f64, axis.low) and value < 0.999 * @as(f64, axis.high)) return value;
                 }
+                return null;
             }
-        } else {
-            const q = @abs(axis.step);
-            var x = quantize(@min(axis.low, axis.high) + q / 6, q, true);
-            const end = quantize(@max(axis.low, axis.high) - q / 6, q, false) + q / 2;
-            while (x <= end) : (x += q) {
-                if (n == buf.len) return error.BadArgument;
-                buf[n] = x;
-                n += 1;
-            }
+            if (it.x > it.end) return null;
+            const value = it.x;
+            it.x += @abs(axis.step);
+            // A step smaller than the representable spacing would loop forever.
+            if (!(it.x > value)) return error.BadArgument;
+            return value;
         }
-        return buf[0..n];
+    };
+
+    fn marks(axis: Axis) Marks {
+        if (axis.log and !axis.step_given) return .{ .axis = axis, .x = axis.step, .end = axis.high };
+        const q = @abs(axis.step);
+        return .{
+            .axis = axis,
+            .x = quantize(@min(axis.low, axis.high) + q / 6, q, true),
+            .end = quantize(@max(axis.low, axis.high) - q / 6, q, false) + q / 2,
+        };
     }
 
     fn grid(axis: Axis, other: Axis, horizontal: bool, style: u8, out: *Writer) !void {
-        var buf: [4096]f32 = undefined;
-        for (try axis.marks(&buf)) |value| {
+        var iterator = axis.marks();
+        while (try iterator.next()) |value| {
             const pos = try axis.pixel(value);
             for (0..if (style == 1) @as(usize, 2) else 1) |i| {
                 const from = if (i == 0) other.bottom else other.top - 50;
@@ -237,7 +249,8 @@ const Plot = struct {
     transpose: bool = false,
     equal: bool = false,
     disconnect: bool = false,
-    palette: Str = "k",
+    first: u8 = 'k',
+    palette: [256]u8 = @splat('k'),
 
     fn options(p: *Plot, argv: Args) !void {
         var args = argv;
@@ -252,7 +265,8 @@ const Plot = struct {
                     args = args[1..];
                     if (c == 'l') p.title = arg else if (c == 'c') p.symbol = arg else {
                         if (arg.len == 0 or std.mem.findNone(u8, arg, "bcgkmrwy") != null) return error.BadArgument;
-                        p.palette = arg;
+                        p.first = arg[0];
+                        for (arg, 0..) |color, i| p.palette[color] = arg[(i + 1) % arg.len];
                     }
                 },
                 'd', 'm' => {
@@ -261,7 +275,7 @@ const Plot = struct {
                 },
                 'o' => {
                     const n = argNumber(&args) orelse continue;
-                    if (n > 65536) return error.BadArgument;
+                    if (n >= 2147483648) return error.BadArgument;
                     if (n >= 1) p.overlay = @intFromFloat(n);
                 },
                 'a' => {
@@ -337,10 +351,11 @@ const Plot = struct {
     }
 
     fn curves(p: *const Plot, points: []const Point, out: *Writer) !void {
+        var color = p.first;
         for (0..p.overlay) |curve| {
             const mode: usize = if (p.mode == -1) curve % (modes.len - 1) + 1 else @intCast(p.mode);
             if (mode != 0) try out.print("pe {s}\n", .{modes[mode]});
-            const color = p.palette[curve % p.palette.len];
+            defer color = p.palette[color];
             for (colors) |name| if (name[0] == color) try out.print("co {s}\n", .{name});
             var connect = false;
             var i = curve;
@@ -445,4 +460,21 @@ test "graph scales input and emits a connected curve" {
     var out = Writer.fixed(&buf);
     try draw(std.testing.allocator, &.{ "-g", "0" }, &input, &out);
     try std.testing.expectEqualStrings("o\nra 0 0 4096 4096\ne\nm 200 140\nt \"   \"\npe solid\nco kblack\nm 200 200\nv 2100 1150\nv 4000 4000\npe solid\ncl\n", out.buffered());
+}
+
+test "graph streams dense marks and rejects an unrepresentable increment" {
+    var it = (Axis{ .low = 0, .high = 8192, .step = 1, .step_given = true }).marks();
+    var n: usize = 0;
+    while (try it.next()) |_| n += 1;
+    try std.testing.expectEqual(8191, n);
+    it = (Axis{ .low = 1e10, .high = 2e10, .step = 1, .step_given = true }).marks();
+    try std.testing.expectError(error.BadArgument, it.next());
+}
+
+test "graph overlays follow palette links, including duplicate colors" {
+    var p: Plot = .{};
+    try p.options(&.{ "-o", "65537", "-p", "rbrg" });
+    try std.testing.expectEqual(65537, p.overlay);
+    try std.testing.expectEqual('g', p.palette[p.first]);
+    try std.testing.expectEqual('r', p.palette['g']);
 }
