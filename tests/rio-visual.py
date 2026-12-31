@@ -488,6 +488,7 @@ def exercise(screen, rio, env, wine, font):
     screen.drag(3, 950, 100, 0, 32)
     moving = screen.drag(3, 310, 370, -20, -40, "06-menu-moving")
     check_outline(moving, 40, 160, 570, 410)
+    check_frame(moving, 655, 215, 503, 410, True)
     check_frame(screen.snapshot("06-menu-moved"), 40, 160, 570, 410, True)
     middle = screen.drag(2, 370, 568, 0, -80, "06-middle-resizing")
     check_outline(middle, 40, 160, 570, 328)

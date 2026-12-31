@@ -490,7 +490,9 @@ const Manager = struct {
                     c.repaint();
                 }
                 c.syncFrame();
-                if (c.hwnd == foreground) m.update(c.hwnd);
+                // The original keeps the old frame active while selecting
+                // and dragging. Commit the focus change on release.
+                if (c.hwnd == foreground and m.drag == null and m.select == null and !ui.sweeping()) m.update(c.hwnd);
             }
             i += 1;
         }

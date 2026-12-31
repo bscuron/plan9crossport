@@ -238,17 +238,18 @@ fn buttons(flags: usize) u32 {
 fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
     switch (id) {
-        0x20 => if ((l & 0xffff) == 1) { // WM_SETCURSOR, HTCLIENT
+        0x21, 0x20 => { // WM_MOUSEACTIVATE, WM_SETCURSOR
             if (self.rio_menu_left != null) {
                 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
                 if (api.FindWindowW(wide("Plan9Rio"), wide("rio"))) |manager| {
-                    if (@import("rioui.zig").clientPointer(manager)) return 1;
+                    if (@import("rioui.zig").clientPointer(manager)) return if (id == 0x21) 3 else 1;
                 }
             }
+            if (id == 0x21 or (l & 0xffff) != 1) return api.DefWindowProcW(hwnd, id, w, l);
             // Never leave the previous application's busy cursor in place.
             _ = api.SetCursor(self.custom_cursor orelse api.LoadCursorW(null, @ptrFromInt(32512)));
             return 1;
-        } else return api.DefWindowProcW(hwnd, id, w, l),
+        },
         5 => { // WM_SIZE, excluding minimized zero-sized windows
             const coords: usize = @bitCast(l);
             if (w != 1) self.onSize(@truncate(coords), @truncate(coords >> 16));

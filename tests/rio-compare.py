@@ -59,13 +59,12 @@ def main():
     pointer_differences = []
     gestures = []
     pointers = [("aim", "New"), ("box", "Drawing"), ("target", "Select window")]
-    if not args.x11_port:
-        pointers.extend([("menu-target", "Move over client"), ("menu-press", "Move press"),
-                         ("nested-aim", "New over client"), ("08-nested-sweep", "Sweep over client"),
-                         ("05-moving", "Border Move"), ("06-resizing", "Edge resize"),
-                         ("06-menu-moving", "Menu Move"), ("06-middle-resizing", "Button 2 resize")])
-        pointers.extend(("border-" + side, "Border " + side.upper())
-                        for side in ("n", "ne", "e", "se", "s", "sw", "w", "nw"))
+    pointers.extend([("menu-target", "Move over client"), ("menu-press", "Move press"),
+                     ("nested-aim", "New over client"), ("08-nested-sweep", "Sweep over client"),
+                     ("05-moving", "Border Move"), ("06-resizing", "Edge resize"),
+                     ("06-menu-moving", "Menu Move"), ("06-middle-resizing", "Button 2 resize")])
+    pointers.extend(("border-" + side, "Border " + side.upper())
+                    for side in ("n", "ne", "e", "se", "s", "sw", "w", "nw"))
     for key, name in pointers:
         filename = f"cursor-{key}.txt"
         reference = args.x11 / filename
