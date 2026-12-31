@@ -982,8 +982,10 @@ It opens New from the background because X11 9term handles button three
 itself. The Windows test also opens New in terminal text. Before comparing
 Hide and restore, the reference test sets the third terminal’s X11 icon
 label to `9term` to match Windows and keep the temporary path and hostname
-out of the menu. Both tests capture the actual menu pixels. Hardware pointers
-are excluded from these images. The Win32 smoke test checks the cursor
+out of the menu. Both tests capture the actual menu pixels. XFixes captures the
+New, drawing and window selection cursors separately. The comparison
+checks visible pixels relative to each hotspot, ignoring transparent
+padding around the Win32 cursor. The Win32 smoke test checks the cursor
 handle separately.
 
 Run `RIO_DRAG_CYCLES=20 sh tests/rio.sh` for 80 extra X11 frame drags.

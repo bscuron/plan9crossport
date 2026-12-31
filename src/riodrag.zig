@@ -47,8 +47,22 @@ pub fn rect(d: Drag, p: Point) Rect {
     return r;
 }
 pub fn init(w: *Window) !void {
-    try w.request(45, 0, &.{ w.id + 3, 6 }, "cursor");
-    try w.request(94, 0, &.{ w.id + 4, w.id + 3, w.id + 3, 34 | (35 << 16), 0, 0xffff0000, 0xffffffff }, "");
+    const shapes = @import("riocursors.zig");
+    const src = w.id + 15;
+    const mask = w.id + 16;
+    const gc = w.id + 17;
+    for ([_]u32{ src, mask }) |id| try w.request(53, 1, &.{ id, w.root, 16 | (16 << 16) }, "");
+    try w.request(55, 0, &.{ gc, src, 0 }, "");
+    for ([_]shapes.Shape{ shapes.target, shapes.aim, shapes.box }, 0..) |shape, index| {
+        for ([_]u32{ src, mask }, [_][32]u8{ shape.fore, shape.mask }) |id, image| {
+            var bits: [64]u8 = @splat(0);
+            for (image, 0..) |byte, k| bits[(k / 2) * 4 + k % 2] = if (w.bitmap_msb) @bitReverse(byte) else byte;
+            try w.request(72, 2, &.{ id, gc, 16 | (16 << 16), 0, 1 << 8 }, &bits);
+        }
+        try w.request(93, 0, &.{ w.id + 12 + @as(u32, @intCast(index)), src, mask, 0, 0xffff0000, 0xffffffff, 7 | (7 << 16) }, "");
+    }
+    try w.request(60, 0, &.{gc}, "");
+    for ([_]u32{ src, mask }) |id| try w.request(54, 0, &.{id}, "");
     // Override-redirect strips keep the red outline opaque over any client.
     for (0..4) |i| {
         const id = w.id + 8 + @as(u32, @intCast(i));

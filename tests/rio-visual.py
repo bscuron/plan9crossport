@@ -141,6 +141,13 @@ class Screen:
                         channel = (pixel >> shift) & 255
                         data.append(min(255, channel * 255 // alpha) if alpha else 0)
                     data.append(alpha)
+            # Win32 pads 16px cursors to the system cursor size. Compare
+            # visible pixels relative to the hotspot, ignoring empty margins.
+            if name in ("aim", "box", "target"):
+                visible = [f"{x-cur.xhot} {y-cur.yhot} {cur.pixels[y*w+x]:08x}\n"
+                           for y in range(h) for x in range(w) if cur.pixels[y*w+x] >> 24]
+                check(visible, f"Empty {name} cursor")
+                (self.output / ("cursor-" + name + ".txt")).write_text("".join(visible))
             header = struct.pack(">2I5B", w, h, 8, 6, 0, 0, 0)
             png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header)
             png += png_chunk(b"IDAT", zlib.compress(data)) + png_chunk(b"IEND", b"")
@@ -178,6 +185,8 @@ class Screen:
 
     def drag(self, button, x, y, dx, dy, preview=None):
         self.move(x, y)
+        if preview == "02-sweep-first":
+            self.pointer("aim")
         if preview:
             start = self.pointer_state()
             check(start[:2] == (x, y), f"{preview}: expected pointer at {(x, y)}, got {start}")
@@ -189,6 +198,8 @@ class Screen:
             end = self.pointer_state()
             check(end[:2] == (x + dx, y + dy) and end[3] & (128 << button),
                   f"{preview}: drag from {start} missed endpoint or lost button {button}, got {end}")
+            if preview == "02-sweep-first":
+                self.pointer("box")
             shot = self.snapshot(preview)
             # XSync on the input connection cannot flush the manager's drawing.
             # Keep the button down for at most another half second if the
@@ -379,6 +390,7 @@ def exercise(screen, rio, env, wine, font):
     # The previous selection opens under the pointer. Each menu row
     # is 16 pixels high. Drag from New to Reshape, then pick the first terminal.
     screen.drag(3, 950, 100, 0, 16)
+    screen.pointer("target")
     screen.click(3, 320, 310)
     shaping = screen.drag(3, 115, 145, 430, 515, "07-reshaping")
     check_outline(shaping, 115, 145, 430, 515)

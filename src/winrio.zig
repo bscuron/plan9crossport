@@ -560,7 +560,7 @@ const Manager = struct {
             captureForeground(host);
             _ = SetCapture(host);
             if (m.wine) _ = SetTimer(host, 2, 16, null);
-            cursor(32515);
+            ui.pointer(.target);
             return;
         }
         switch (id) {
@@ -583,7 +583,7 @@ const Manager = struct {
                     captureForeground(host);
                     _ = SetCapture(host);
                     if (m.wine) _ = SetTimer(host, 2, 16, null);
-                    cursor(32515);
+                    ui.pointer(.target);
                 }
             },
             6 => m.restore(null),
@@ -649,7 +649,7 @@ const Manager = struct {
     fn motion(m: *Manager, host: HWND, msg: u32, p: Point) bool {
         if (m.select) |id| {
             if (msg == 0x200) {
-                cursor(32515);
+                ui.pointer(.target);
                 return true;
             }
             if (m.picked) |f| {
@@ -848,6 +848,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
     try ui.loadMenuFont(io, a, font);
     defer ui.releaseMenuFont();
+    defer ui.releasePointers();
     var cls = Class{ .instance = instance, .cursor = LoadCursorW(null, @ptrFromInt(32512)) };
     if (RegisterClassW(&cls) == 0) return error.RegisterClass;
     cls.name = frame_class;

@@ -144,7 +144,7 @@ const Manager = struct {
                     m.pending = item.action;
                     m.target = 0;
                     // Subsequent presses over clients must come to the manager.
-                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 4, 0 }, "");
+                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + @as(u32, if (item.action == .new) 13 else 12), 0 }, "");
                 },
             }
             return;
@@ -172,6 +172,7 @@ const Manager = struct {
         if (m.pending) |action| {
             if (button != 3) return m.cancel();
             if (action == .new or (action == .reshape and m.target != 0)) {
+                try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                 m.drag = .{ .from = p, .button = button };
                 return;
             }
@@ -179,10 +180,12 @@ const Manager = struct {
             const id = m.clients.items[i].id;
             switch (action) {
                 .move => {
+                    try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                     m.drag = Drag.begin(button, p, try m.q.dimensions(id));
                     m.target = id;
                 },
                 .reshape => {
+                    try m.w.request(30, 0, &.{ m.w.id + 13, 0, 0x200c }, "");
                     m.target = id;
                 },
                 .delete => {
@@ -210,7 +213,7 @@ const Manager = struct {
                 // Replace the synchronous passive client grab with an
                 // asynchronous root grab for the whole gesture. Motion must
                 // continue when the pointer crosses another client or strip.
-                try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 4, 0 }, "");
+                try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 14, 0 }, "");
                 try m.w.request(35, 0, &.{0}, "");
             } else {
                 if (button == 1) try m.activate(i);

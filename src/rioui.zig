@@ -41,6 +41,39 @@ extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
 extern "user32" fn SendMessageW(HWND, u32, usize, isize) callconv(.winapi) isize;
+extern "user32" fn CreateCursor(?win.HINSTANCE, i32, i32, i32, i32, *const anyopaque, *const anyopaque) callconv(.winapi) ?Handle;
+extern "user32" fn DestroyCursor(Handle) callconv(.winapi) i32;
+const shapes = @import("riocursors.zig");
+pub const Pointer = enum { target, aim, box };
+threadlocal var pointers: [3]?Handle = @splat(null);
+pub fn pointer(kind: Pointer) void {
+    const slot = &pointers[@backingInt(kind)];
+    if (slot.* == null) {
+        const shape = switch (kind) {
+            .target => shapes.target,
+            .aim => shapes.aim,
+            .box => shapes.box,
+        };
+        // Windows uses MSB-first rows. Pad the original 16px artwork
+        // with transparency to the same size as our 9term cursors.
+        var mask: [128]u8 = @splat(255);
+        var invert: [128]u8 = @splat(0);
+        for (shape.mask, shape.fore, 0..) |cover, black, i| {
+            const j = (i / 2) * 4 + i % 2;
+            mask[j] = ~@bitReverse(cover);
+            invert[j] = @bitReverse(cover & ~black);
+        }
+        slot.* = CreateCursor(null, 7, 7, 32, 32, &mask, &invert);
+    }
+    _ = SetCursor(slot.* orelse LoadCursorW(null, @ptrFromInt(32515)));
+}
+pub fn releasePointers() void {
+    _ = SetCursor(LoadCursorW(null, @ptrFromInt(32512)));
+    for (&pointers) |*slot| {
+        if (slot.*) |h| _ = DestroyCursor(h);
+        slot.* = null;
+    }
+}
 extern "user32" fn LoadCursorW(?win.HINSTANCE, *const anyopaque) callconv(.winapi) ?Handle;
 extern "user32" fn SetCursor(?Handle) callconv(.winapi) ?Handle;
 extern "gdi32" fn GetStockObject(i32) callconv(.winapi) Handle;
@@ -299,7 +332,7 @@ pub fn sweep(host: HWND, command: usize) void {
     state.mode = .aim;
     state.command = command;
     _ = SetCapture(host);
-    _ = SetCursor(LoadCursorW(null, @ptrFromInt(32515)));
+    pointer(.aim);
 }
 pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
     const bits: usize = @bitCast(l);
@@ -348,7 +381,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         return 0;
     }
     if (msg == 0x20) {
-        _ = SetCursor(LoadCursorW(null, @ptrFromInt(32515)));
+        pointer(if (state.mode == .drag) .box else .aim);
         return 1;
     }
     return sweepMessage(host, msg, p);
@@ -370,6 +403,7 @@ fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
         state.start = p;
         state.end = p;
         state.mode = .drag;
+        pointer(.box);
         outline(host);
         return 0;
     }
