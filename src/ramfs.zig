@@ -5,7 +5,8 @@ const Msg = p.Message;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
 const Io = std.Io;
-const max_frame = 8192 + 24;
+const lib9p = @import("lib9p.zig");
+const max_frame = lib9p.max_frame;
 const max_size = 512 * 1024 * 1024;
 const dir = 0x80000000;
 const append = 0x40000000;
@@ -55,7 +56,7 @@ const Node = struct {
     }
 };
 
-const Fid = struct { id: u32, user: Str, index: usize, mode: ?u8 = null };
+const Fid = struct { id: u32, user: Str, index: usize, path: u64, mode: ?u8 = null };
 pub const ImageReader = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque, u64, []u8) anyerror!void,
@@ -93,6 +94,7 @@ pub const Image = struct {
 };
 
 const Server = struct {
+    shared: ?*Host = null,
     image: ?*const Image = null,
     a: Alloc,
     nodes: []?Node,
@@ -123,7 +125,7 @@ const Server = struct {
     fn bind(s: *Server, id: u32, index: usize, user: Str) !void {
         const copy = try s.a.dupe(u8, user);
         errdefer s.a.free(copy);
-        try s.fids.append(s.a, .{ .id = id, .index = index, .user = copy });
+        try s.fids.append(s.a, .{ .id = id, .index = index, .user = copy, .path = s.nodes[index].?.stat.qid.path });
     }
     fn child(s: *Server, parent: usize, name: Str) ?usize {
         for (s.nodes, 0..) |node, i| if (node) |n| {
@@ -134,10 +136,13 @@ const Server = struct {
         };
         return null;
     }
+    fn valid(s: *Server, f: *const Fid) bool {
+        return if (s.nodes[f.index]) |n| n.stat.qid.path == f.path else false;
+    }
     fn close(s: *Server, i: usize, remove: bool, now: u32) ?Str {
         const f = s.fids.swapRemove(i);
         defer s.a.free(f.user);
-        if (f.index >= s.nodes.len) return if (remove) missing else null;
+        if (!s.valid(&f)) return if (remove) missing else null;
         const n = &s.nodes[f.index].?;
         if (f.mode != null) n.opens -= 1;
         if (!remove and (f.mode orelse 0) & 64 == 0) return null;
@@ -149,10 +154,6 @@ const Server = struct {
         parent.stat.mtime = now;
         n.deinit(s.a);
         s.nodes[f.index] = null;
-        // A recycled slot must never turn an old fid into a different file.
-        for (s.fids.items) |*other| {
-            if (other.index == f.index) other.index = s.nodes.len;
-        }
         return null;
     }
     fn walk(s: *Server, t: *const Msg, r: *Msg, f: *Fid, now: u32) !?Str {
@@ -172,7 +173,10 @@ const Server = struct {
             r.nwalk += 1;
         }
         if (r.nwalk != t.nwalk) return if (r.nwalk == 0) missing else null;
-        if (t.newfid == t.fid) f.index = index else try s.bind(t.newfid, index, f.user);
+        if (t.newfid == t.fid) {
+            f.index = index;
+            f.path = s.nodes[index].?.stat.qid.path;
+        } else try s.bind(t.newfid, index, f.user);
         return null;
     }
     fn create(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node, now: u32) !?Str {
@@ -186,11 +190,15 @@ const Server = struct {
         } else return "no free ram resources";
         const mask: u32 = if (t.perm & dir != 0) 0o777 else 0o666;
         const mode = t.perm & (n.stat.mode | ~mask);
-        r.qid = .{ .path = s.next_path, .kind = if (mode & dir != 0) 0x80 else 0 };
-        s.next_path += 1;
+        const next_path = if (s.shared) |host| &host.owner.next_path else &s.next_path;
+        // Slot 1 originally holds the built-in file with qid.path 1.
+        if (idx == 1 and next_path.* == 1) next_path.* = 2;
+        r.qid = .{ .path = next_path.*, .kind = if (mode & dir != 0) 0x80 else 0 };
+        next_path.* += 1;
         s.nodes[idx] = try Node.init(s.a, f.index, .{ .mode = mode, .name = t.name, .qid = r.qid, .uid = f.user, .gid = n.stat.gid, .muid = n.stat.muid, .mtime = now, .atime = now });
         n.stat.mtime = now;
         f.index = idx;
+        f.path = r.qid.path;
         f.mode = t.mode;
         s.nodes[idx].?.opens = 1;
         r.iounit = s.limit - 24;
@@ -311,7 +319,7 @@ const Server = struct {
         const index = s.lookup(t.fid) orelse return if (s.image != null) "unassigned fid" else badfid;
         if (t.kind == .Tclunk or t.kind == .Tremove) return s.close(index, t.kind == .Tremove, now);
         const f = &s.fids.items[index];
-        if (f.index >= s.nodes.len) return missing;
+        if (!s.valid(f)) return missing;
         const n = &s.nodes[f.index].?;
         if (s.image) |image| switch (t.kind) {
             .Tcreate, .Twrite, .Twstat => return denied,
@@ -369,20 +377,59 @@ fn seconds(io: Io) u32 {
     return @intCast(Io.Timestamp.now(io, .real).toSeconds());
 }
 
-pub fn run(io: Io, a: Alloc, user: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+const Host = struct {
+    owner: *Server,
+    io: Io,
+    debug: bool,
+    mutex: Io.Mutex = .init,
+
+    fn connect(h: *Host) Server {
+        return .{ .a = h.owner.a, .nodes = h.owner.nodes, .shared = h };
+    }
+    fn disconnect(h: *Host, s: *Server) void {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        const now = seconds(h.io);
+        while (s.fids.items.len > 0) _ = s.close(s.fids.items.len - 1, false, now);
+        s.fids.deinit(s.a);
+    }
+    fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
+        var s = h.connect();
+        defer h.disconnect(&s);
+        try serveLoop(h.io, &s, in, out, h.debug);
+    }
+};
+
+pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var stdio = false;
     var debug = false;
-    for (args) |arg| {
-        if (!std.mem.startsWith(u8, arg, "-")) return error.Usage;
-        for (arg[1..]) |flag| switch (flag) {
+    var name: Str = "ramfs";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len < 2 or arg[0] != '-') return error.Usage;
+        for (arg[1..], 2..) |flag, end| switch (flag) {
             'i' => stdio = true,
             'D' => debug = true,
+            's' => {},
+            'S' => {
+                name = if (end < arg.len) arg[end..] else blk: {
+                    i += 1;
+                    if (i == args.len) return error.Usage;
+                    break :blk args[i];
+                };
+                break;
+            },
             else => return error.Usage,
         };
     }
     if (!stdio) {
-        std.debug.print("ramfs: only standard I/O service (-i) is implemented\n", .{});
-        return 1;
+        var owner = try Server.init(a, user, seconds(io));
+        defer owner.deinit();
+        owner.next_path = 2;
+        var host = Host{ .owner = &owner, .io = io, .debug = debug };
+        try @import("post9p.zig").serve(io, a, user, env, name, &host, Host.session);
+        return 0;
     }
     var buf: [max_frame]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
@@ -397,26 +444,12 @@ pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug
 }
 
 fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
-    var input: [max_frame]u8 = undefined;
-    var output: [max_frame]u8 = undefined;
-    while (true) {
-        input[0] = in.takeByte() catch |err| if (err == error.EndOfStream) return else return err;
-        try in.readSliceAll(input[1..4]);
-        const size = std.mem.readInt(u32, input[0..4], .little);
-        if (size < 7 or size > s.limit) return error.InvalidLength;
-        try in.readSliceAll(input[4..size]);
-        const t = Msg.decode(input[0..size]) catch continue;
-        var r = try s.respond(&t, seconds(io));
-        if (debug) std.debug.print("{s} {d}: {s} -> {s}\n", .{ if (s.image) |image| image.name else "ramfs", t.tag, @tagName(t.kind), @tagName(r.kind) });
-        const frame = r.encode(output[0..s.limit]) catch {
-            r = .{ .kind = .Rerror, .tag = t.tag, .ename = "too large" };
-            try out.writeAll(try r.encode(&output));
-            try out.flush();
-            continue;
-        };
-        try out.writeAll(frame);
-        try out.flush();
-    }
+    const name = if (s.image) |image| image.name else "ramfs";
+    try lib9p.serve(io, in, out, .{ .debug_name = if (debug) name else null, .mutex = if (s.shared) |host| &host.mutex else null }, s, dispatch);
+}
+
+fn dispatch(s: *Server, t: *const Msg, io: Io) !Msg {
+    return s.respond(t, seconds(io));
 }
 
 test "ramfs sparse writes, stat update, rename, removal and fid lifetime" {
@@ -443,4 +476,27 @@ test "ramfs sparse writes, stat update, rename, removal and fid lifetime" {
     try strings(missing, (try s.respond(&.{ .kind = .Tstat, .fid = 2 }, 6)).ename);
     try expect(.Rclunk, (try s.respond(&.{ .kind = .Tclunk, .fid = 2 }, 7)).kind);
     try strings(badfid, (try s.respond(&.{ .kind = .Tstat, .fid = 2 }, 8)).ename);
+}
+
+test "separate clients share nodes, release remove-on-close and reject stale fids" {
+    const expect = std.testing.expectEqual;
+    var owner = try Server.init(std.testing.allocator, "u", 1);
+    defer owner.deinit();
+    var host = Host{ .owner = &owner, .io = std.testing.io, .debug = false };
+    var first = host.connect();
+    defer host.disconnect(&first);
+    try expect(.Rattach, (try first.respond(&.{ .kind = .Tattach, .fid = 1, .uname = "u" }, 1)).kind);
+    {
+        var second = host.connect();
+        defer host.disconnect(&second);
+        try expect(.Rattach, (try second.respond(&.{ .kind = .Tattach, .fid = 1, .uname = "u" }, 1)).kind);
+        try expect(.Rcreate, (try second.respond(&.{ .kind = .Tcreate, .fid = 1, .name = "tmp", .mode = 64, .perm = 0o666 }, 1)).kind);
+        var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+        walk.names[0] = "tmp";
+        try expect(.Rwalk, (try first.respond(&walk, 1)).kind);
+    }
+    try std.testing.expect(first.child(0, "tmp") == null);
+    try expect(.Rcreate, (try first.respond(&.{ .kind = .Tcreate, .fid = 1, .name = "tmp", .mode = 2, .perm = 0o666 }, 2)).kind);
+    try expect(.Rerror, (try first.respond(&.{ .kind = .Tstat, .fid = 2 }, 2)).kind);
+    try expect(.Rstat, (try first.respond(&.{ .kind = .Tstat, .fid = 1 }, 2)).kind);
 }
