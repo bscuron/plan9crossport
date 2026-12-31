@@ -40,7 +40,7 @@ const Command = struct {
     re: ?*regexp.EditorMatcher = null,
     global: bool = false,
     print: u8 = 0,
-    file: ?Io.File = null,
+    file: ?*Io.File.Writer = null,
     write_stdout: bool = false,
     map: std.AutoHashMapUnmanaged(u21, u21) = .empty,
 
@@ -70,7 +70,7 @@ const Program = struct {
     global: bool = false,
     code: std.ArrayList(Command) = .empty,
     regexes: std.ArrayList(*regexp.EditorMatcher) = .empty,
-    files: std.StringHashMapUnmanaged(Io.File) = .empty,
+    files: std.StringHashMapUnmanaged(*Io.File.Writer) = .empty,
     labels: std.StringHashMapUnmanaged(usize) = .empty,
     blocks: std.ArrayList(usize) = .empty,
     text_left: usize = 10000,
@@ -80,7 +80,7 @@ const Program = struct {
     fn deinit(p: *Program) void {
         for (p.regexes.items) |re| re.deinit();
         var it = p.files.valueIterator();
-        while (it.next()) |file| file.close(p.io);
+        while (it.next()) |writer| writer.*.file.close(p.io);
     }
 
     fn take(p: *Program, c: u8) bool {
@@ -192,13 +192,19 @@ const Program = struct {
             }
             return error.CannotCreate;
         }
-        const file = Io.Dir.cwd().createFile(p.io, name, .{}) catch {
+        // open_file seeks once, then reuses a buffered writer for every
+        // command with this name. A failed script must preserve old bytes.
+        const file = Io.Dir.cwd().createFile(p.io, name, .{ .truncate = false }) catch {
             std.debug.print("sed: Cannot create {s}\n", .{name});
             return error.CannotCreate;
         };
         errdefer file.close(p.io);
-        try p.files.put(p.a, name, file);
-        cmd.file = file;
+        const writer = try p.a.create(Io.File.Writer);
+        writer.* = file.writerStreaming(p.io, try p.a.alloc(u8, 8192));
+        const size = try file.length(p.io);
+        if (size != 0) try writer.seekTo(size);
+        try p.files.put(p.a, name, writer);
+        cmd.file = writer;
     }
 
     // rline ends at an unescaped newline. Only command-line scripts
@@ -576,8 +582,9 @@ const Editor = struct {
                         if (c.print != 0) try e.line(if (c.print == 'P') std.mem.sliceTo(e.pattern.items, '\n') else e.pattern.items);
                         if (c.write_stdout) try e.line(e.pattern.items);
                         if (c.file) |f| {
-                            try f.writeStreamingAll(e.p.io, e.pattern.items);
-                            try f.writeStreamingAll(e.p.io, "\n");
+                            try f.interface.writeAll(e.pattern.items);
+                            try f.interface.writeByte('\n');
+                            if (e.p.flush) try f.interface.flush();
                         }
                     },
                     'y' => {
@@ -642,7 +649,10 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
     }
     p.resolve() catch |err| return p.diagnose(err);
     var e = Editor{ .p = &p, .input = .{ .io = io, .files = args, .stdin = args.len == 0 }, .w = out };
-    e.execute() catch |err| switch (err) {
+    const executed = e.execute();
+    var writers = p.files.valueIterator();
+    while (writers.next()) |writer| try writer.*.interface.flush();
+    executed catch |err| switch (err) {
         error.CannotOpenInput, error.TooManyAdds, error.InvalidBackreference => return 1,
         else => return err,
     };
