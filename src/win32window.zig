@@ -41,6 +41,7 @@ const Bitmap = extern struct {
 };
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("Plan9ZigFramebuffer");
 const api = struct {
+    extern "kernel32" fn GetStartupInfoW(*win.STARTUPINFOW) callconv(.winapi) void;
     extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?win.HINSTANCE;
     extern "kernel32" fn GetFileType(Handle) callconv(.winapi) u32;
     extern "kernel32" fn PeekNamedPipe(Handle, ?*anyopaque, u32, ?*u32, *u32, ?*u32) callconv(.winapi) i32;
@@ -109,12 +110,12 @@ fn onSize(self: *W, width: u16, height: u16) void {
 threadlocal var active: ?*W = null;
 
 pub fn open(self: *W, _: Io, a: Alloc, _: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
-    return self.create(a, title, width, height, false);
+    return self.create(a, title, width, height, false, false);
 }
-pub fn openResizable(self: *W, _: Io, a: Alloc, _: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
-    return self.create(a, title, width, height, true);
+pub fn openResizable(self: *W, _: Io, a: Alloc, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
+    return self.create(a, title, width, height, true, std.mem.eql(u8, title, "9term") and std.mem.eql(u8, env.get("PLAN9_RIO") orelse "", "1"));
 }
-fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resizable: bool) !void {
+fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resizable: bool, rio: bool) !void {
     if (active != null) return error.WindowAlreadyOpen;
     const name = try std.unicode.wtf8ToWtf16LeAllocZ(a, title);
     defer a.free(name);
@@ -122,13 +123,26 @@ fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resiza
     const class = Class{ .instance = instance, .cursor = api.LoadCursorW(null, @ptrFromInt(32512)) };
     if (api.RegisterClassW(&class) == 0 and @backingInt(win.GetLastError()) != 1410) return error.RegisterClassFailed;
     // Add a sizing border and maximize button only for clients that reflow.
-    const style: u32 = if (resizable) 0x10cf0000 else 0x10ca0000;
+    var style: u32 = if (resizable) 0x10cf0000 else 0x10ca0000;
     var r = Rect{ .left = 0, .top = 0, .right = width, .bottom = height };
     if (api.AdjustWindowRect(&r, style, 0) == 0) return error.InvalidRectangle;
+    var x: i32 = std.math.minInt(i32);
+    var y: i32 = std.math.minInt(i32);
+    if (rio) {
+        var startup: win.STARTUPINFOW = undefined;
+        api.GetStartupInfoW(&startup);
+        const geometry = win.STARTF_USEPOSITION | win.STARTF_USESIZE;
+        if (startup.dwFlags & geometry == geometry and startup.dwXSize > 0 and startup.dwYSize > 0 and startup.dwXSize <= 65535 and startup.dwYSize <= 65535) {
+            style = 0x90000000; // WS_POPUP | WS_VISIBLE, rio supplies all four borders.
+            x = @bitCast(startup.dwX);
+            y = @bitCast(startup.dwY);
+            r = .{ .left = 0, .top = 0, .right = @intCast(startup.dwXSize), .bottom = @intCast(startup.dwYSize) };
+        }
+    }
     self.* = .{ .a = a, .width = width, .height = height, .resizable = resizable };
     active = self;
     errdefer active = null;
-    self.hwnd = api.CreateWindowExW(0, class_name, name, style, std.math.minInt(i32), std.math.minInt(i32), r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;
+    self.hwnd = api.CreateWindowExW(0, class_name, name, style, x, y, r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;
 }
 fn replaceCursor(self: *W, next: ?Handle) void {
     if (self.custom_cursor) |old| {

@@ -347,6 +347,15 @@ const Manager = struct {
         var startup = std.mem.zeroes(win.STARTUPINFOW);
         startup.cb = @sizeOf(win.STARTUPINFOW);
         startup.dwFlags = win.STARTF_FORCEOFFFEEDBACK;
+        if (rect) |requested| {
+            // Give the new terminal its final client area before its first paint.
+            const b = requested.fit(m.host.?);
+            startup.dwFlags |= win.STARTF_USEPOSITION | win.STARTF_USESIZE;
+            startup.dwX = @bitCast(b.x + border);
+            startup.dwY = @bitCast(b.y + border);
+            startup.dwXSize = @intCast(b.w - 2 * border);
+            startup.dwYSize = @intCast(b.h - 2 * border);
+        }
         var p: win.PROCESS.INFORMATION = undefined;
         if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_no_window = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return error.CreateProcess;
         defer _ = CloseHandle(p.hThread);
@@ -398,7 +407,7 @@ const Manager = struct {
         const host = m.host orelse return 0;
         if (h == host or h == GetShellWindow() or IsWindowVisible(h) == 0 or GetParent(h) != null or GetWindow(h, 4) != null) return 1;
         const style = GetWindowLongW(h, -16);
-        if (style & 0x48000000 != 0 or style & 0xc00000 != 0xc00000 or GetWindowLongW(h, -20) & 0x08000088 != 0) return 1;
+        if (style & 0x48000000 != 0 or GetWindowLongW(h, -20) & 0x08000088 != 0) return 1;
         if (IsIconic(h) != 0 or IsZoomed(h) != 0 or IsHungAppWindow(h) != 0) return 1;
         if (m.dwm) |query| {
             var cloaked: u32 = 0;
@@ -408,6 +417,8 @@ const Manager = struct {
         const len = GetClassNameW(h, &name, name.len);
         if (len <= 0) return 1;
         inline for (.{ "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "ConsoleWindowClass", "Windows.UI.Core.CoreWindow", "#32768", "#32770", "tooltips_class32", "Plan9Rio", "Plan9RioFrame" }) |cls| if (std.mem.eql(u16, name[0..@intCast(len)], wide(cls))) return 1;
+        const caption = style & 0xc00000 == 0xc00000;
+        if (!caption and !std.mem.eql(u16, name[0..@intCast(len)], wide("Plan9ZigFramebuffer"))) return 1;
         var pid: u32 = 0;
         const thread = GetWindowThreadProcessId(h, &pid);
         if (pid == 0 or thread == 0 or pid == GetCurrentProcessId()) return 1;
@@ -420,6 +431,7 @@ const Manager = struct {
                 return 1;
             }
         }
+        if (!caption) return 1; // Only accept borderless clients launched by this manager.
         const process = OpenProcess(0x100000, 0, pid) orelse return 1;
         var c = Client{ .process = process, .pid = pid, .thread = thread, .hwnd = h, .desktop = m.desktop };
         m.clients.ensureUnusedCapacity(m.a, 1) catch {
