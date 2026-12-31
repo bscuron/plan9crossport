@@ -50,6 +50,7 @@ pub const Command = enum {
     plot,
     lpsend,
     lpdsend,
+    lpdaemon,
     lp,
     tr2post,
     psdownload,
