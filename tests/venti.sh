@@ -17,7 +17,7 @@ cleanup() {
     done
     rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac \
-        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock
+        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -103,6 +103,14 @@ fs_pid=
 kill "$dst_pid"
 wait "$dst_pid" 2>/dev/null || :
 dst_pid=
+dd if=/dev/zero of=mirror bs=1048576 count=3 2>/dev/null
+"$nine" venti/fmtarenas -a 1M dst mirror
+"$nine" venti/mirrorarenas dst mirror 0-
+cmp dst mirror
+"$nine" venti/rdarena -q mirror dst0 >arena
+"$nine" venti/wrarena -v arena >out
+grep -qx "$(cut -d: -f2 archive.vac)" out
+"$nine" venti/wrarena -h /dev/null mirror
 "$nine" venti/verifyarena dst
 "$nine" venti/checkarenas -a dst
 "$nine" venti/clumpstats dst.conf >out

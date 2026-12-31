@@ -58,6 +58,7 @@ test {
     _ = diskfs;
     _ = disk;
     _ = vac;
+    _ = @import("ventimove.zig");
     _ = ventiArena;
     _ = venti;
     _ = flate;
