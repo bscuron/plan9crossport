@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const windows = @import("builtin").os.tag == .windows;
 const meta = @import("metadata.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -12,6 +13,7 @@ const Entry = struct {
     index: usize,
     stamp: u32,
     version: u32,
+    readonly: bool = false,
     user: Str = "none",
     group: Str = "none",
 
@@ -29,8 +31,8 @@ const Entry = struct {
             else => '-',
         };
         if (e.info.kind == .sym_link) mode[1] = 'L';
-        const bits: u32 = if (@import("builtin").os.tag == .windows)
-            (if (e.info.kind == .directory) @as(u32, 0o777) else 0o666)
+        const bits: u32 = if (windows)
+            windowsMode(e.name, e.info.kind == .directory, e.readonly)
         else
             e.info.permissions.toMode();
         for ("rwxrwxrwx", 0..) |c, i| {
@@ -56,6 +58,95 @@ pub fn account(alloc: std.mem.Allocator, db: Str, id: u32) !Str {
     return std.fmt.allocPrint(alloc, "{d}", .{id});
 }
 
+// Keep names for this invocation only. The reentrant libc calls include
+// platform directory services and do not expose static libc buffers.
+const Names = struct {
+    files: Str = "",
+    by_id: std.AutoHashMapUnmanaged(u32, Str) = .empty,
+
+    const native = @import("builtin").link_libc and std.c.passwd != void and std.c.group != void;
+
+    fn resolve(names: *Names, alloc: std.mem.Allocator, id: u32, comptime group: bool) !Str {
+        if (names.by_id.get(id)) |name| return name;
+        const name = if (native) try systemName(alloc, id, group) else try account(alloc, names.files, id);
+        try names.by_id.put(alloc, id, name);
+        return name;
+    }
+
+    fn systemName(alloc: std.mem.Allocator, id: u32, comptime group: bool) !Str {
+        const Record = if (group) std.c.group else std.c.passwd;
+        const lookup = if (group) std.c.getgrgid_r else std.c.getpwuid_r;
+        var record: Record = undefined;
+        var result: ?*Record = null;
+        var buffer: [16384]u8 = undefined;
+        if (lookup(id, &record, &buffer, buffer.len, &result) == 0 and result != null) {
+            if (record.name) |name| return alloc.dupe(u8, std.mem.span(name));
+        }
+        return std.fmt.allocPrint(alloc, "{d}", .{@as(i32, @bitCast(id))});
+    }
+};
+
+// Zig's Windows stat reports default_file for permissions. Query the native
+// attributes and the two ownership fields only for long-format output.
+const WindowsNames = struct {
+    by_sid: std.StringHashMapUnmanaged(Str) = .empty,
+
+    const Sid = *const anyopaque;
+    extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
+    extern "kernel32" fn LocalFree(*anyopaque) callconv(.winapi) ?*anyopaque;
+    extern "advapi32" fn GetNamedSecurityInfoW([*:0]const u16, u32, u32, *?Sid, *?Sid, ?*anyopaque, ?*anyopaque, *?*anyopaque) callconv(.winapi) u32;
+    extern "advapi32" fn GetLengthSid(Sid) callconv(.winapi) u32;
+    extern "advapi32" fn LookupAccountSidW(?[*:0]const u16, Sid, [*]u16, *u32, [*]u16, *u32, *u32) callconv(.winapi) i32;
+
+    fn resolve(names: *WindowsNames, alloc: std.mem.Allocator, sid: Sid) !Str {
+        const key = @as([*]const u8, @ptrCast(sid))[0..GetLengthSid(sid)];
+        if (names.by_sid.get(key)) |name| return name;
+        var user: [512]u16 = undefined;
+        var domain: [512]u16 = undefined;
+        var n: u32 = user.len;
+        var m: u32 = domain.len;
+        var kind: u32 = undefined;
+        if (LookupAccountSidW(null, sid, &user, &n, &domain, &m, &kind) == 0) return "none";
+        const name = try std.unicode.wtf16LeToWtf8Alloc(alloc, std.mem.sliceTo(user[0..n], 0));
+        try names.by_sid.put(alloc, try alloc.dupe(u8, key), name);
+        return name;
+    }
+
+    fn fill(names: *WindowsNames, alloc: std.mem.Allocator, entry: *Entry) !void {
+        const win = std.os.windows;
+        var wide: [win.PATH_MAX_WIDE + 1]u16 = undefined;
+        const n = win.wtf8ToWtf16Le(wide[0..win.PATH_MAX_WIDE], entry.path) catch return;
+        wide[n] = 0;
+        const path = wide[0..n :0].ptr;
+        const raw = GetFileAttributesW(path);
+        if (raw != std.math.maxInt(u32)) {
+            const attrs: win.FILE.ATTRIBUTE = @bitCast(raw);
+            entry.readonly = attrs.READONLY;
+        }
+        const file_object = 1;
+        const owner_and_group = 1 | 2;
+        var owner: ?Sid = null;
+        var group: ?Sid = null;
+        var descriptor: ?*anyopaque = null;
+        if (GetNamedSecurityInfoW(path, file_object, owner_and_group, &owner, &group, null, null, &descriptor) != 0) return;
+        defer if (descriptor) |d| {
+            _ = LocalFree(d);
+        };
+        if (owner) |sid| entry.user = try names.resolve(alloc, sid);
+        if (group) |sid| entry.group = try names.resolve(alloc, sid);
+    }
+};
+
+fn windowsMode(name: Str, directory: bool, read_only: bool) u32 {
+    var bits: u32 = if (read_only) 0o444 else 0o666;
+    if (directory) return bits | 0o111;
+    const ext = std.fs.path.extension(name);
+    for ([_]Str{ ".exe", ".com", ".bat", ".cmd" }) |executable| {
+        if (std.ascii.eqlIgnoreCase(ext, executable)) bits |= 0o111;
+    }
+    return bits;
+}
+
 const Listing = struct {
     alloc: std.mem.Allocator,
     out: *Io.Writer,
@@ -63,8 +154,9 @@ const Listing = struct {
     entries: std.ArrayList(Entry) = .empty,
     now: i64 = 0,
     zone: Str = "",
-    passwd: Str = "",
-    groups: Str = "",
+    passwd: Names = .{},
+    groups: Names = .{},
+    windows_names: WindowsNames = .{},
     sizes: usize = 0,
     versions: usize = 0,
     users: usize = 0,
@@ -72,12 +164,13 @@ const Listing = struct {
 
     fn add(l: *Listing, path: Str, prefix: ?Str, name: Str, info: Io.File.Stat) !void {
         var entry: Entry = .{ .path = path, .prefix = prefix, .name = name, .info = info, .index = l.entries.items.len, .stamp = meta.seconds(info, l.flags['u']), .version = meta.seconds(info, false) +% @as(u32, @truncate(@as(u64, @bitCast(info.ctime.toSeconds())))) };
+        if (windows and l.flags['l']) try l.windows_names.fill(l.alloc, &entry);
         if (l.flags['l'] or l.flags['q']) {
             if (meta.owner(path)) |owner| {
                 if (owner.generation != 0) entry.version = owner.generation;
                 if (l.flags['l']) {
-                    entry.user = try account(l.alloc, l.passwd, owner.uid);
-                    entry.group = try account(l.alloc, l.groups, owner.gid);
+                    entry.user = try l.passwd.resolve(l.alloc, owner.uid, false);
+                    entry.group = try l.groups.resolve(l.alloc, owner.gid, true);
                 }
             }
         }
@@ -141,11 +234,12 @@ const Listing = struct {
 
     fn list(l: *Listing, io: Io, raw: Str, explicit: bool) !void {
         var path = raw;
-        while (path.len > 1 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
+        const root: usize = if (windows and path.len >= 3 and path[1] == ':') 3 else 1;
+        while (path.len > root and std.fs.path.isSep(path[path.len - 1])) path = path[0 .. path.len - 1];
         const cwd = Io.Dir.cwd();
         const stat = try meta.stat(io, cwd, path);
         if (stat.kind != .directory or l.flags['d']) {
-            if (std.mem.cutScalarLast(u8, path, '/')) |parts| return l.add(path, parts[0], parts[1], stat);
+            if (std.mem.findLastAny(u8, path, if (windows) "/\\" else "/")) |i| return l.add(path, path[0..i], path[i + 1 ..], stat);
             return l.add(path, null, path, stat);
         }
         try l.flush();
@@ -155,7 +249,7 @@ const Listing = struct {
         while (try it.next(io)) |entry| {
             const info = meta.stat(io, dir, entry.name) catch continue;
             const name = try l.alloc.dupe(u8, entry.name);
-            const full = if (!explicit) name else try std.fmt.allocPrint(l.alloc, "{s}/{s}", .{ if (std.mem.eql(u8, path, "/")) "" else path, name });
+            const full = if (!explicit) name else try std.fmt.allocPrint(l.alloc, "{s}/{s}", .{ if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) path[0 .. path.len - 1] else path, name });
             try l.add(full, if (explicit) path else null, name, info);
         }
         try l.flush();
@@ -183,9 +277,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tz: ?Str, argv: Args, out: *Io.Writ
         l.now = Io.Timestamp.now(io, .real).toSeconds();
         const cwd = Io.Dir.cwd();
         l.zone = cwd.readFileAlloc(io, tz orelse "/etc/localtime", l.alloc, .limited(65536)) catch "";
-        if (@import("builtin").os.tag != .windows) {
-            l.passwd = cwd.readFileAlloc(io, "/etc/passwd", l.alloc, .limited(1 << 24)) catch "";
-            l.groups = cwd.readFileAlloc(io, "/etc/group", l.alloc, .limited(1 << 24)) catch "";
+        if (!windows and !Names.native) {
+            l.passwd.files = cwd.readFileAlloc(io, "/etc/passwd", l.alloc, .limited(1 << 24)) catch "";
+            l.groups.files = cwd.readFileAlloc(io, "/etc/group", l.alloc, .limited(1 << 24)) catch "";
         }
     }
     var status: u8 = 0;
@@ -197,4 +291,12 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tz: ?Str, argv: Args, out: *Io.Writ
     };
     try l.flush();
     return status;
+}
+
+test "Windows listing maps file attributes and executable suffixes" {
+    try std.testing.expectEqual(0o444, windowsMode("notes.txt", false, true));
+    try std.testing.expectEqual(0o555, windowsMode("VIEW.ExE", false, true));
+    try std.testing.expectEqual(0o666, windowsMode("view.exe.txt", false, false));
+    try std.testing.expectEqual(0o777, windowsMode("build.cmd", false, false));
+    try std.testing.expectEqual(0o777, windowsMode("folder", true, false));
 }

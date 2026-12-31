@@ -193,7 +193,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/listen1.c` | 1 | Pending |
 | `src/cmd/look.c` | 1 | Partial |
 | `src/cmd/lp` | 8 | Partial (local FIFO queue, query, cancellation, direct output, noproc, PostScript, text and tr2post processing. lpsend and lpdsend support TCP submission and queue operations using unprivileged source ports. lpdaemon accepts local generic queue requests up to 256 MiB per connection. LOCK uses an exclusive owner file, psdev drains the FIFO synchronously. Background monitoring, process-group signaling and advanced filters pending) |
-| `src/cmd/ls.c` | 1 | Partial (Windows owner and permission mappings incomplete, Unix names from local account files only) |
+| `src/cmd/ls.c` | 1 | Partial (Windows owner and group lookup, read-only attributes, executable suffixes and backslash paths. Unix owner and group lookup through libc where linked, account files otherwise. Full Windows ACL mapping pending) |
 | `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. map feature wrapper, MAPPROG override and track symbols. mapdemo timed course and offscreen frames. Optional world shoreline data absent upstream, grids shown without it. Some clipping and syntax cases pending) |
 | `src/cmd/md5sum.c` | 1 | Partial |
 | `src/cmd/mk` | 33 | Partial (serial file and pattern rules, parallel jobs, archives, regex rules and some flags pending) |
