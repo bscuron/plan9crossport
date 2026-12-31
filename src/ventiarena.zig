@@ -1,0 +1,280 @@
+// Venti arena partitions and v4/v5 arena records.
+const std = @import("std");
+const Io = std.Io;
+const mem = std.mem;
+const Alloc = mem.Allocator;
+const Str = []const u8;
+const Disk = @import("diskfs.zig").Disk;
+const vt = @import("venti.zig");
+pub const blank = 256 * 1024;
+pub const part_magic = 0xa9e4a5e7;
+pub const head_magic = 0xd15c4ead;
+pub const tail_magic = 0xf2a14ead;
+pub const old_clump_magic = 0xd15cb10c;
+
+fn u32at(p: Str, i: usize) u32 {
+    return mem.readInt(u32, p[i..][0..4], .big);
+}
+fn u64at(p: Str, i: usize) u64 {
+    return mem.readInt(u64, p[i..][0..8], .big);
+}
+fn validSize(n: u32) bool {
+    return n >= 512 and n <= 65536 and std.math.isPowerOfTwo(n);
+}
+pub const Name = [64]u8;
+fn text(name: *const Name) Str {
+    return mem.sliceTo(name, 0);
+}
+
+pub const Head = struct {
+    version: u32,
+    name: Name,
+    blocksize: u32,
+    size: u64,
+    magic: u32,
+
+    pub fn unpack(b: Str) !Head {
+        if (b.len < 88 or u32at(b, 0) != head_magic) return error.BadArenaHeader;
+        const v = u32at(b, 4);
+        if (v != 4 and v != 5) return error.BadVersion;
+        const bs = u32at(b, 72);
+        const n = u64at(b, 76);
+        if (!validSize(bs) or n < 2 * bs or n % bs != 0) return error.BadArenaSize;
+        return .{ .version = v, .name = b[8..72].*, .blocksize = bs, .size = n, .magic = if (v == 4) old_clump_magic else u32at(b, 84) };
+    }
+};
+pub const Stats = struct {
+    clumps: u32,
+    compressed: u32,
+    used: u64,
+    uncompressed: u64,
+    sealed: bool,
+};
+
+pub const Trailer = struct {
+    disk: Stats,
+    current: Stats,
+    created: u32,
+    modified: u32,
+    score: vt.Score,
+
+    pub fn unpack(head: Head, b: Str) !Trailer {
+        if (b.len != head.blocksize or b.len < 512 or u32at(b, 0) != tail_magic) return error.BadArenaTrailer;
+        if (u32at(b, 4) != head.version or !mem.eql(u8, mem.sliceTo(b[8..72], 0), text(&head.name))) return error.MismatchedArena;
+        if (head.version == 5 and u32at(b, 88) != head.magic) return error.BadClumpMagic;
+        const i: usize = if (head.version == 5) 92 else 88;
+        const disk = Stats{ .clumps = u32at(b, 72), .compressed = u32at(b, 76), .used = u64at(b, i), .uncompressed = u64at(b, i + 8), .sealed = b[i + 16] != 0 };
+        var live = if (b[i + 17] == 1) Stats{ .clumps = u32at(b, i + 18), .compressed = u32at(b, i + 22), .used = u64at(b, i + 26), .uncompressed = u64at(b, i + 34), .sealed = b[i + 42] != 0 } else disk;
+        if (disk.sealed) live.sealed = true;
+        if (live.used > head.size - 2 * head.blocksize or live.clumps > live.used / 38) return error.BadArenaStats;
+        return .{ .disk = disk, .current = live, .created = u32at(b, 80), .modified = u32at(b, 84), .score = b[b.len - 20 ..][0..20].* };
+    }
+};
+
+pub const Arena = struct {
+    head: Head,
+    tail: Trailer,
+    disk: Disk,
+
+    pub fn open(d: Disk, a: Alloc) !Arena {
+        var b: [88]u8 = undefined;
+        try d.read(0, &b);
+        const head = try Head.unpack(&b);
+        if (head.size != d.size) return error.BadArenaSize;
+        const buf = try a.alloc(u8, head.blocksize);
+        defer a.free(buf);
+        try d.read(head.size - head.blocksize, buf);
+        return .{ .head = head, .tail = try Trailer.unpack(head, buf), .disk = d };
+    }
+};
+
+pub const Partition = struct {
+    blocksize: u32,
+    start: u32,
+    arenas: []Arena,
+
+    pub fn deinit(p: Partition, a: Alloc) void {
+        a.free(p.arenas);
+    }
+    pub fn open(a: Alloc, disk: Disk) !Partition {
+        var b: [16]u8 = undefined;
+        try disk.read(blank, &b);
+        if (u32at(&b, 0) != part_magic or u32at(&b, 4) != 3) return error.BadPartition;
+        const bs = u32at(&b, 8);
+        const start = u32at(&b, 12);
+        if (!validSize(bs)) return error.BadBlockSize;
+        const table = mem.alignForward(u32, blank + 512, bs);
+        if (start <= table or start % bs != 0 or start > disk.size or start - table > 16 * 1024 * 1024) return error.BadArenaMap;
+        const buf = try a.alloc(u8, start - table);
+        defer a.free(buf);
+        try disk.read(table, buf);
+        var fields = mem.tokenizeAny(u8, mem.sliceTo(buf, 0), " \t\r\n");
+        const n = try std.fmt.parseInt(u32, fields.next() orelse return error.BadArenaMap, 10);
+        if (n > 31 * 1024) return error.BadArenaMap;
+        const arenas = try a.alloc(Arena, n);
+        errdefer a.free(arenas);
+        var prev: u64 = start;
+        for (arenas) |*arena| {
+            const name = fields.next() orelse return error.BadArenaMap;
+            const lo = try std.fmt.parseInt(u64, fields.next() orelse return error.BadArenaMap, 0);
+            const hi = try std.fmt.parseInt(u64, fields.next() orelse return error.BadArenaMap, 0);
+            if (lo < prev or hi <= lo or lo % bs != 0) return error.BadArenaMap;
+            arena.* = try Arena.open(try disk.part(lo, hi - lo), a);
+            if (!mem.eql(u8, name, text(&arena.head.name)) or arena.head.blocksize != bs) return error.BadArenaMap;
+            prev = hi;
+        }
+        return .{ .blocksize = bs, .start = start, .arenas = arenas };
+    }
+};
+
+pub const Check = struct {
+    head: Head,
+    tail: Trailer,
+    verified: bool,
+};
+
+/// Compute the arena checksum with its own 20-byte slot set to zero.
+pub fn verify(io: Io, a: Alloc, in: *Io.Reader, chunk: u32, delay: u32) !Check {
+    if (chunk == 0 or chunk > 16 * 1024 * 1024) return error.BadBlockSize;
+    var header: [88]u8 = undefined;
+    try in.readSliceAll(&header);
+    const head = try Head.unpack(&header);
+    var hash = std.crypto.hash.Sha1.init(.{});
+    hash.update(&header);
+    const buf = try a.alloc(u8, @max(chunk, head.blocksize));
+    defer a.free(buf);
+    var remaining = head.size - header.len - head.blocksize;
+    while (remaining > 0) {
+        const n = @min(chunk, remaining);
+        try in.readSliceAll(buf[0..n]);
+        hash.update(buf[0..n]);
+        remaining -= n;
+        if (delay != 0) try Io.sleep(io, .fromMilliseconds(delay), .awake);
+    }
+    const b = buf[0..head.blocksize];
+    try in.readSliceAll(b);
+    const tail = try Trailer.unpack(head, b);
+    @memset(b[b.len - 20 ..], 0);
+    hash.update(b);
+    var calc: vt.Score = undefined;
+    hash.final(&calc);
+    const valid = mem.eql(u8, &calc, &tail.score);
+    if (!valid and !mem.allEqual(u8, &tail.score, 0)) return error.ScoreMismatch;
+    return .{ .head = head, .tail = tail, .verified = valid };
+}
+
+fn number(w: *Io.Writer, n: u64) !void {
+    var buf: [20]u8 = undefined;
+    const s = try std.fmt.bufPrint(&buf, "{d}", .{n});
+    for (s, 0..) |ch, i| {
+        if (i != 0 and (s.len - i) % 3 == 0) try w.writeByte(',');
+        try w.writeByte(ch);
+    }
+}
+fn describe(io: Io, tz: ?Str, p: Partition, w: *Io.Writer) !void {
+    try w.print("# arena part version=3 blocksize={d} arenabase={d}\n", .{ p.blocksize, p.start });
+    for (p.arenas) |arena| {
+        const d = arena.tail.disk;
+        try w.print("arena {s} {d} clumps=", .{ text(&arena.head.name), arena.disk.offset });
+        try number(w, d.clumps);
+        try w.writeAll(" cclumps=");
+        try number(w, d.compressed);
+        try w.writeAll(" used=");
+        try number(w, d.used);
+        try w.writeAll(" uncsize=");
+        try number(w, d.uncompressed);
+        if (d.sealed) try w.writeAll(" sealed");
+        try w.writeAll("\n\tctime=");
+        try @import("calendar.zig").writeDate(io, tz, arena.tail.created, w);
+        try w.writeAll("\tmtime=");
+        try @import("calendar.zig").writeDate(io, tz, arena.tail.modified, w);
+    }
+}
+
+pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var args = argv;
+    var verbose = false;
+    var quiet = false;
+    var chunk: u32 = 65536;
+    var delay: u32 = 0;
+    const checking = cmd == .@"venti/verifyarena";
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        for (arg[1..], 2..) |flag, end| switch (flag) {
+            'v' => verbose = true,
+            'q' => quiet = true,
+            'b', 's' => {
+                if (!checking) return error.Usage;
+                const val = try @import("services.zig").value(arg[end..], &args);
+                if (flag == 's') delay = try std.fmt.parseInt(u32, val, 10) else {
+                    const k = mem.endsWith(u8, val, "k") or mem.endsWith(u8, val, "K");
+                    chunk = try std.fmt.parseInt(u32, val[0 .. val.len - @intFromBool(k)], 0);
+                    if (k) chunk *|= 1024;
+                }
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    var rb: [8192]u8 = undefined;
+    if (args.len == 0) {
+        if (!checking) return error.Usage;
+        var input = Io.File.stdin().readerStreaming(io, &rb);
+        const result = try verify(io, a, &input.interface, chunk, delay);
+        if (verbose) std.debug.print("{s}: {s}\n", .{ text(&result.head.name), if (result.verified) "verified score" else "unsealed" });
+        return 0;
+    }
+    const disk = try Disk.open(io, .cwd(), args[0]);
+    defer disk.close();
+    const part = try Partition.open(a, disk);
+    defer part.deinit(a);
+    if (cmd == .@"venti/printarenapart") {
+        if (args.len != 1) return error.Usage;
+        try describe(io, tz, part, out);
+        return 0;
+    }
+    if (!checking and args.len != 2) return error.Usage;
+    var matches: usize = 0;
+    for (part.arenas) |arena| {
+        const name = text(&arena.head.name);
+        if (args.len > 1) {
+            for (args[1..]) |want| {
+                if (mem.eql(u8, want, name)) break;
+            } else continue;
+        }
+        matches += 1;
+        var reader = disk.source.file.reader(io, &rb);
+        try reader.seekTo(arena.disk.offset);
+        if (checking) {
+            const result = try verify(io, a, &reader.interface, chunk, delay);
+            if (verbose) std.debug.print("{s}: {s}\n", .{ name, if (result.verified) "verified score" else "unsealed" });
+        } else {
+            if (!quiet) std.debug.print("copying {s} to standard output\n", .{name});
+            if (verbose) std.debug.print("blocksize={d} size={d}\n", .{ arena.head.blocksize, arena.head.size });
+            try reader.interface.streamExact64(out, arena.head.size);
+        }
+    }
+    if (matches < args.len - 1) return error.ArenaNotFound;
+    return 0;
+}
+
+test "arena trailer distinguishes unsealed, verified and corrupt input" {
+    const t = std.testing;
+    var bytes: [1536]u8 = @splat(0);
+    mem.writeInt(u32, bytes[0..4], head_magic, .big);
+    mem.writeInt(u32, bytes[4..8], 4, .big);
+    @memcpy(bytes[8..12], "name");
+    mem.writeInt(u32, bytes[72..76], 512, .big);
+    mem.writeInt(u64, bytes[76..84], bytes.len, .big);
+    mem.writeInt(u32, bytes[1024..1028], tail_magic, .big);
+    @memcpy(bytes[1028..1036], bytes[4..12]);
+    var in = Io.Reader.fixed(&bytes);
+    try t.expect(!(try verify(t.io, t.allocator, &in, 512, 0)).verified);
+    @memcpy(bytes[bytes.len - 20 ..], &vt.score(&bytes));
+    in = .fixed(&bytes);
+    try t.expect((try verify(t.io, t.allocator, &in, 211, 0)).verified);
+    bytes[550] = 7;
+    in = .fixed(&bytes);
+    try t.expectError(error.ScoreMismatch, verify(t.io, t.allocator, &in, 512, 0));
+}
