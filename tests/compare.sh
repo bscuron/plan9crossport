@@ -886,3 +886,5 @@ compare awk 'function fill(x){split("red:blue",x,":")} BEGIN{fill(a);print a[2]}
     compare awk 'BEGIN{print ENVIRON["AWK_TEST"]+1}'
     compare awk -safe 'BEGIN{print ENVIRON["AWK_TEST"]}'
 )
+
+compare adict -z

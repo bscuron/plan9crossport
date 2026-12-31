@@ -76,6 +76,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .plumber => return @import("plumber.zig").run(io, alloc, user, env, args),
         .acmeevent => return @import("acme.zig").run(io, out),
         .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
+        .adict => return @import("adict.zig").run(io, alloc, user, env, args),
         .ndbquery, .ndbipquery => return @import("ndb.zig").run(io, alloc, env.get("PLAN9"), args, out, cmd == .ndbipquery),
         .ndbmkhash => return @import("ndb.zig").mkhash(io, alloc, args),
         .ndbmkdb => return @import("ndb.zig").mkdb(io, alloc, out),

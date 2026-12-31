@@ -209,3 +209,53 @@ test "directory window omits hidden and object files and strips executable marks
     try filterListing(arena.allocator(), ".git/\na.o\no.out\nrun*\nsrc/\n", &result.writer);
     try std.testing.expectEqualStrings("run  src/\n", result.written());
 }
+
+/// The event file may return several records together or fragment a record
+/// across reads. Keep its fid separate from ctl and transient files.
+pub const Events = struct {
+    window: *Window,
+    offset: u64 = 0,
+    data: [16384]u8 = undefined,
+    len: usize = 0,
+    pub fn open(window: *Window) !Events {
+        const c = &window.session.client;
+        c.fid = 4;
+        defer c.fid = 3;
+        try window.openFile("event", 2);
+        return .{ .window = window };
+    }
+    pub fn close(ev: *Events) void {
+        const c = &ev.window.session.client;
+        c.fid = 4;
+        defer c.fid = 3;
+        ev.window.clunk();
+    }
+    pub fn next(ev: *Events) !?Event {
+        const c = &ev.window.session.client;
+        c.fid = 4;
+        defer c.fid = 3;
+        while (true) {
+            var input = Io.Reader.fixed(ev.data[0..ev.len]);
+            if (Event.read(&input) catch |err| switch (err) {
+                error.TooLong => return err,
+                else => if (input.bufferedLen() == 0) null else return err,
+            }) |event| {
+                ev.len = input.bufferedLen();
+                std.mem.copyForwards(u8, ev.data[0..ev.len], input.buffered());
+                return event;
+            }
+            const part = try c.read(ev.offset);
+            if (part.len == 0) return if (ev.len == 0) null else error.TruncatedEvent;
+            if (part.len > ev.data.len - ev.len) return error.TooLong;
+            @memcpy(ev.data[ev.len..][0..part.len], part);
+            ev.len += part.len;
+            ev.offset += part.len;
+        }
+    }
+    pub fn write(ev: *Events, bytes: Str) !void {
+        const c = &ev.window.session.client;
+        c.fid = 4;
+        defer c.fid = 3;
+        try c.write(0, bytes);
+    }
+};
