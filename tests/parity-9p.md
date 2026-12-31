@@ -62,7 +62,7 @@ Button 3 on 2/ opens the message and button 2 on Reply opens a clean
 draft with an Include line. The port lacked Mail and added Get to
 9P window labels ending in a slash. tests/acme-mail.py checks the
 captured tags and bodies with a local upas/fs fixture. No delivery is
-attempted. Live delivery, plumbing and multipart UI remain open.
+attempted. See the later multipart and plumbing checks. Live delivery is untested.
 
 For the mailbox operations I used installed Mail with ramfs supplying two
 fabricated messages and recorded the writes to mbox/ctl. Startup wrote
@@ -156,3 +156,44 @@ checks that a short read leaves the rest of a message for the next read.
 I repeated the PNG check above with the installed Mail client using the
 Zig plumber. Its shared connection now delivers the identical viewer
 request while the other mail ports have outstanding reads.
+
+The same test now edits the temporary plumber's rules file. Both plumbers
+permit one writer, publish complete rule groups at blank lines, commit a
+final unterminated group on close, and retain variables and ports across
+truncation. A pending image read survives replacement and receives data
+routed by a new rule. `zig test src/plumber.zig -j1` additionally checks
+that a malformed update leaves the previous rules usable.
+
+On OpenBSD the installed plumber and Zig port both returned local file
+descriptors for rules, image and send. The test reads the published rules,
+reuses the transferred fid number and closes the 9P socket before sending
+the synthetic data to the private reader. These descriptor checks require
+Unix socket descriptor passing. Ordinary 9P still works without it.
+
+For launch actions, the test uses an explicit private rules file and a
+temporary recorder. Both the installed and Zig plumbers pass quoted text,
+message data and regexp captures as separate arguments. A `plumb client`
+action queues the synthetic request for the first subscriber to its port.
+No external viewer or mail transport runs in this test.
+
+Both plumbers rewrite `left,right` with `click=8` to `right`. The
+capture becomes a word attribute, the old attribute is preserved and the
+click marker disappears. An additional installed-client probe with
+`ééé,right` and `click=5` found no match for ASCII words. The unit tests
+preserve the reference's offset rounding at UTF-8 boundaries and check
+that chained expressions must cover the same span.
+
+`python3 tests/plumber-background.py "$PLAN9"` verified that the installed
+plumber returns to its caller with a listening service. The same test
+passes for the Zig command and, with an extra argument `nine`, for
+`9 plumber`. A recorder in the disposable directory confirms the child
+processed a local request after the launcher returned. Cleanup is limited
+to the test's own processes. This POSIX fixture requires Python 3.11+.
+
+I checked three plumb send outcomes before any port had a subscriber.
+Both clients report a missing destination for an unmatched message and a
+missing start action for a declared idle port. An explicitly named port
+absent from the table is silently acknowledged. The test compares exit
+status and stderr. I also checked `plumber -fd` on both implementations.
+The Zig trace shows the 9P tags in its direct connection. The installed
+plumber logs remapped 9pserve tags and additional Fcall details.

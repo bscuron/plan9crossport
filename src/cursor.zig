@@ -5,6 +5,19 @@ const std = @import("std");
 pub const Cursor = struct { offset: Point, clr: [32]u8, set: [32]u8 };
 pub const Cursor2 = struct { offset: Point, clr: [128]u8, set: [128]u8 };
 
+// devdraw's bigarrow has the same visible mask as rio's root cursor
+// but its hotspot is one pixel inside the image on each axis.
+pub const bigarrow: Cursor2 = blk: {
+    const arrow = @import("riocursors.zig").arrow;
+    var c = Cursor2{ .offset = .{ .x = -1, .y = -1 }, .clr = @splat(0), .set = @splat(0) };
+    for (arrow.mask, arrow.fore, 0..) |mask, black, i| {
+        const j = i / 2 * 4 + i % 2;
+        c.clr[j] = @bitReverse(mask & ~black);
+        c.set[j] = @bitReverse(black);
+    }
+    break :blk c;
+};
+
 fn expand(mask: [32]u8) [128]u8 {
     var result: [128]u8 = undefined;
     for (mask, 0..) |byte, i| {

@@ -131,17 +131,57 @@ def main(prefix):
         wait("click-del", lambda im: tags(im) == [34])
         assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1]
 
+    # MOUSE-28. With click-to-type the tag keeps keyboard focus while
+    # the pointer is in the body. Its new row must push the pointer down.
+    with acme(prefix, ["-W", "800x600", "-c1", "-b"], ["one"]) as (screen, wait, _):
+        screen.move(600, 40)
+        window = C.c_ulong(screen.pointer_state()[2])
+        screen.x.XSetInputFocus(screen.display, window, 1, 0)
+        screen.x.XSync(screen.display, 0)
+        screen.click(1, 600, 40)
+        screen.move(120, 55)
+        screen.type("\nabc")
+        wait("expand-tag", lambda im: im.color(640, 64) == "8888cc"
+             and screen.pointer_state()[:2] == (120, 67))
+        screen.click(4, 130, 55)
+        wait("shrink-tag", lambda im: im.color(640, 49) == "8888cc"
+             and screen.pointer_state()[:2] == (130, 46))
+
+    # Writes to tag and cleartag update text inside the current frame.
+    # A collapse/expand gesture lays out the new lines.
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"]) as (screen, wait, ninep):
+        screen.move(120, 55)
+        ninep("1/tag", b"\nabc\nxyz")
+        assert ninep("1/tag").endswith(b"\nabc\nxyz")
+        wait("append-tag", lambda im: im.color(640, 49) == "8888cc"
+             and screen.pointer_state()[:2] == (120, 55))
+        screen.click(4, 130, 40)
+        screen.click(5, 130, 40)
+        wait("show-tag", lambda im: im.color(640, 79) == "8888cc")
+        screen.move(141, 69)
+        ninep("1/ctl", b"cleartag\n")
+        assert ninep("1/tag").endswith(b"|")
+        wait("clear-tag", lambda im: im.color(640, 79) == "8888cc"
+             and screen.pointer_state()[:2] == (141, 69))
+
     # devdraw reads Xft.dpi only in the absence of explicit geometry.
     if shutil.which("xrdb"):
         for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),
                                           (266, 17, 12, ["-W", "800x600"])):
-            with acme(prefix, ["-c1", *options], ["one"], dpi=dpi, header=header) as (_, wait, _):
+            with acme(prefix, ["-c1", *options], ["one"], "s\n", dpi=dpi, header=header) as (_, wait, _):
                 border = {17: 2, 18: 3, 34: 4}[header]
                 wait("dpi", lambda im: im.color(border-1, 2*header+10) == "8888cc"
                      and im.color(border, 2*header+10) == "eaffff"
                      and im.color(1, header-1) == "000000"
                      and im.color(box-1, header) == "8888cc"
                      and im.color(box, header) == "eaffff")
+                # The leading s should not show through the caret.
+                scale = 2 if header == 34 else 1
+                x = {17: 16, 18: 23, 34: 32}[header]
+                y = 2 * header + 15 * scale + 1
+                wait("dpi-caret", lambda im: all(
+                    im.color(col, y + dy) == ("000000" if dy < 3*scale or x <= col < x+scale else "ffffea")
+                    for dy in range(8) for col in range(x-scale, x+2*scale)))
     # The private screen is 1280 by 800. The 3:2 limit reduces the
     # default width from 960 to 900. Explicit sizes take precedence.
     for opts, w, h in (([], 900, 600), (["-W", "622x453"], 622, 453)):
@@ -218,7 +258,8 @@ def main(prefix):
         wait("newcol", lambda im: im.color(480, 21) == im.color(672, 21) == "8888cc"
              and im.color(673, 38) == "8888cc")
 
-    with acme(prefix, ["-W", "800x600", "-c1"], ["one"]) as (screen, wait, _):
+    body = "Zerox\ntwo\nNew\n" + "a\n"*50
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"], body) as (screen, wait, _):
         wait("separators", lambda im: all(im.color(710, y) == "000000" for y in (15, 16, 32, 33))
              and im.color(710, 49) == im.color(5, 49) == "8888cc")
         screen.click(2, 28, 55)
@@ -227,6 +268,10 @@ def main(prefix):
         wait("zerox-again", lambda im: tags(im) == [34, 322, 460])
         screen.click(3, 24, 72)
         wait("opened", lambda im: tags(im) == [34, 172, 322, 460])
+        screen.click(2, 24, 86)
+        wait("new", lambda im: tags(im) == [34, 172, 322, 460, 538])
+        screen.click(2, 24, 86)
+        wait("new-again", lambda im: tags(im) == [34, 172, 310, 448, 511, 528])
 
     with acme(prefix, ["-W", "800x600", "-c2"], ["one"]) as (screen, wait, _):
         screen.click(2, 28, 55)
@@ -243,8 +288,12 @@ def main(prefix):
             wait(f"resize-{width}", lambda im: tags(im, height) == [34, y1, y2]
                  and im.color(col-1, 18) == "000000" and im.color(col, 18) == "8888cc")
 
-    with acme(prefix, ["-W", "800x600", "-c1"], [f"file{i}" for i in range(20)]) as (_, wait, _):
-        wait("crowded", lambda im: len(tags(im)) == 20)
+    names = [f"z{i:02d}" for i in range(20, 0, -1)]
+    with acme(prefix, ["-W", "800x600", "-c1"], names, "Sort\n" + "a\n"*60) as (screen, wait, ninep):
+        positions("crowded", {0: [34, *range(232, 522, 17), 569]}, (15, 587), list(range(1, 21)))
+        screen.click(2, 20, 55)
+        wait("sorted", lambda im: tags(im) == [34, 67, *range(115, 405, 17)])
+        assert [int(line.split()[0]) for line in ninep("index").splitlines()] == list(range(20, 0, -1))
     body = "    first one      two      \nA\r\nA\n" + "λλλλ\n"*33 + "aaaa\n"*36
     with acme(prefix, ["-W", "800x600", "-c1"], ["body"], body) as (screen, wait, _):
         wait("thumb", lambda im: im.color(5, 338) == "ffffea" and im.color(5, 339) == "99994c")

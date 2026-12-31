@@ -212,8 +212,8 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   and pointer movement.
 - **MOUSE-08, MOUSE-09, MOUSE-11, FS-12, FS-13** See CMD-01, CMD-06,
   CMD-07, CMD-10, CMD-11 and CMD-18 in [the command checks](parity-files.md)
-  and FS-10 here. Ordinary command output streams immediately. Filter
-  replacement remains buffered to protect text when a command fails.
+  and FS-10 here. Ordinary command output streams immediately. Direct
+  filter output streams into the selection with one undo step.
 - **MOUSE-19, MOUSE-20, MOUSE-29** See the held scroll buttons and
   button 2 drag in [the mouse checks](parity-mouse.md) and the box
   cursor comparison under VIS-15 in [the layout checks](parity-layout.md).
@@ -291,3 +291,54 @@ now verifies both cases alongside SIGHUP on both installations. It
 reloads each session and checks the original file was never modified.
 The ordinary Exit command and Windows close request still use the dirty
 window checks while the UI is available.
+
+### MOUSE-28 tag resizing
+
+Verified with `-b -W 800x600 -c1` on both editors. Click at (600,40) in
+the file tag, move to (120,55) in the body and type a newline and abc.
+The pointer now moves to (120,67), below the expanded tag. A wheel-up
+at (130,55) collapses the tag and moves to (130,46). The old port left
+the pointer at y=55 in both cases. A separate 9P probe found that
+appending two lines to tag or using ctl cleartag preserves the old
+frame height upstream. The port now keeps the old frame until relayout
+and changes its height on an up/down wheel cycle. [The joint layout
+suite](acme-layout.py) checks these cases.
+
+### VIS-11, VIS-12 and VIS-13 command feedback
+
+At 800×600 running sleep moved the rightmost row text pixel from x=211
+to 251 on both builds. The command name disappeared when sleep exited.
+Running false or clicking Edit left this row unchanged. Neither a
+Running label nor a prompt appeared in the default mode. See MOUSE-31
+for optional prompts.
+
+Using /bin/sh for acmeshell on both builds, sweep the commands
+`echo hello`, `false`, `echo problem >&2; exit 3` and `|false` on
+successive lines. In the reference, the hello output marked +Errors
+dirty and left an empty selection. Each failure cleared the dirty flag
+and selected just its exit message. The old port left an empty selection
+and a dirty +Errors after every command. The 9P index, body and rdsel
+now agree after every step, including stderr before the status line.
+
+### VIS-11, VIS-18 and VIS-24 caret pixels
+
+On the private X11 display the port showed three extra black pixels
+from the initial s of sleep at x=17, y=6–8. The reference copies an
+opaque caret image. After changing the frame renderer, all black pixels
+in the top row matched during startup, sleep, completion, false and Edit.
+At 266 dpi the reference caret used a two-pixel stem and six-pixel
+caps. Zig previously used a one-pixel stem and three-pixel caps at all
+resolutions. The layout test checks a leading s at 192 and 266 dpi,
+including explicit geometry where devdraw ignores the Xft resource.
+
+### VIS-04, VIS-16, VIS-17 and VIS-21 crowded columns
+
+Opened 4, 5, 6, 8 and 20 long files in reverse name order at
+800×600 with one column, then executed Sort from the first file.
+Five files initially started at y=34,322,460,523,540 in the old port
+and y=34,322,445,493,556 in the reference. A short landing pane needs
+to grow before the next split. The initial and sorted positions and
+the pointer now match for all five counts. The layout suite checks all
+20 tag positions and the 9P index order. With two Zerox operations
+followed by opening another file and executing New twice, the final
+six tags now start at y=34,172,310,448,511,528 in both editors.
