@@ -20,7 +20,8 @@ export NAMESPACE="$tmp" timezone=/dev/null
 mkdir -p src/sub
 printf 'same contents across two backups\n' >src/LongFilename
 printf 'initial version\n' >src/sub/old
-"$nine" dump9660 -9cj -n 1735819200 -s src cd
+"$nine" dump9660 -9cj -v TESTVOL -n 1735819200 -s src cd
+printf 'system area' | dd of=cd conv=notrunc 2>/dev/null
 cp cd copy
 if "$nine" dump9660 -m 1024 -n 1735819200 -s src cd 2>/dev/null; then exit 1; fi
 cmp cd copy
@@ -32,6 +33,8 @@ mv src/sub/old src/sub/new
 "$nine" dump9660 -n 1735819200 -s src cd
 printf 'third version\n' >src/sub/new
 "$nine" dump9660 -n 1735905600 -s src cd
+test "$(dd if=cd bs=1 count=11 2>/dev/null)" = 'system area'
+test "$(dd if=cd bs=1 skip=32808 count=7 2>/dev/null)" = TESTVOL
 # Repeated and renamed payloads should each occupy a single extent.
 test "$(LC_ALL=C grep -ao 'initial version' cd | wc -l)" -eq 1
 test "$(LC_ALL=C grep -ao 'same contents' cd | wc -l)" -eq 1

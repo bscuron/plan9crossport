@@ -4,6 +4,7 @@ const proto = @import("proto.zig");
 const date = @import("calendar.zig").isoDate;
 const Entry = proto.Entry;
 const Archive = @import("isodump.zig").Archive;
+const Disk = @import("diskfs.zig").Disk;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -410,12 +411,12 @@ const Tree = struct {
         }
     }
 
-    fn descriptor(tree: *Tree, out: *Io.Writer, volume: Str, count: u32) !void {
+    fn descriptor(tree: *Tree, out: *Io.Writer, volume: ?Str, count: u32, old: ?Disk) !void {
         var h: Sector = @splat(0);
         h[0] = if (tree.joliet) 2 else 1;
         @memcpy(h[1..7], "CD001\x01");
         tree.text(h[8..40], tree.system);
-        tree.text(h[40..72], volume);
+        tree.text(h[40..72], volume orelse "9CD");
         both(u32, h[80..], count);
         if (tree.joliet) @memcpy(h[88..91], "%/E");
         both(u16, h[120..], 1);
@@ -436,11 +437,18 @@ const Tree = struct {
         @memset(h[847..863], '0');
         @memset(h[864..880], '0');
         h[881] = 1;
+        if (old) |d| {
+            // Retain system and volume identifiers, publisher, and creation
+            // time. The modification time and directory locations change.
+            const base: u64 = if (tree.joliet) 17 * 2048 else 16 * 2048;
+            try d.read(base + 8, h[8..if (volume == null) @as(usize, 72) else 40]);
+            try d.read(base + 190, h[190..830]);
+        }
         try out.writeAll(&h);
     }
 };
 
-fn build(io: Io, alloc: Allocator, top: *Entry, path: Str, volume: Str, options: Options) !void {
+fn build(io: Io, alloc: Allocator, top: *Entry, path: Str, volume: ?Str, options: Options) !void {
     const joliet = options.joliet;
     const rock = options.rock;
     var names = Names{ .a = alloc };
@@ -515,15 +523,15 @@ fn build(io: Io, alloc: Allocator, top: *Entry, path: Str, volume: Str, options:
     var buf: [8192]u8 = undefined;
     var writer = dest.file.writerStreaming(io, &buf);
     const out = &writer.interface;
-    try out.splatByteAll(0, 16 * 2048);
-    try views[0].descriptor(out, volume, next);
+    if (old) |d| try Archive.copy(d, out, 0, 16) else try out.splatByteAll(0, 16 * 2048);
+    try views[0].descriptor(out, volume, next, old);
     if (options.boot != null) {
         var boot: Sector = @splat(0);
         @memcpy(boot[1..30], "CD001\x01EL TORITO SPECIFICATION");
         std.mem.writeInt(u32, boot[71..75], catalog, .little);
         try out.writeAll(&boot);
     }
-    if (joliet) try views[1].descriptor(out, volume, next);
+    if (joliet) try views[1].descriptor(out, volume, next, old);
     try out.writeAll("\xffCD001\x01");
     try out.splatByteAll(0, 2048 - 7);
     if (options.boot) |path_in_image| try bootCatalog(out, &views[0].root, path_in_image);
@@ -560,7 +568,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, mk: bo
     var limit: u64 = 0;
     var root: Str = "./";
     var prototype: ?Str = null;
-    var label: Str = "9CD";
+    var label: ?Str = null;
     while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];

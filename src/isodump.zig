@@ -69,6 +69,7 @@ pub const Archive = struct {
             var pvd: Sector = undefined;
             try old.read(16 * 2048, &pvd);
             if (!std.mem.eql(u8, pvd[0..7], "\x01CD001\x01")) return error.NotDumpImage;
+            if (std.mem.readInt(u16, pvd[128..130], .little) != 2048) return error.BadBlockSize;
             const system = pvd[8..40];
             options.plan9 = std.mem.indexOf(u8, system, "PLAN 9") != null;
             options.rock = std.mem.indexOf(u8, system, "RRIP") != null;
@@ -192,16 +193,21 @@ pub const Archive = struct {
         return null;
     }
 
-    pub fn header(ar: *Archive, out: *Io.Writer, joliet: bool, bytes: usize) !void {
-        var page: Sector = undefined;
-        if (ar.old) |disk| {
-            var i = ar.first;
-            while (i < ar.marker) : (i += 1) {
-                try disk.read(@as(u64, i) * 2048, &page);
-                try out.writeAll(&page);
-            }
+    pub fn copy(disk: Disk, out: *Io.Writer, start: u32, end: u32) !void {
+        var buffer: [64 * 1024]u8 = undefined;
+        var pos = @as(u64, start) * 2048;
+        const stop = @as(u64, end) * 2048;
+        while (pos < stop) {
+            const n = @min(buffer.len, stop - pos);
+            try disk.read(pos, buffer[0..n]);
+            try out.writeAll(buffer[0..n]);
+            pos += n;
         }
-        @memset(&page, 0);
+    }
+
+    pub fn header(ar: *Archive, out: *Io.Writer, joliet: bool, bytes: usize) !void {
+        if (ar.old) |disk| try copy(disk, out, ar.first, ar.marker);
+        var page: Sector = @splat(0);
         var w = Io.Writer.fixed(&page);
         try w.print(magic ++ "{s} {d} {d} {d} {d}", .{ ar.name, ar.now, ar.next, ar.map_lba, bytes - ar.previous });
         for (ar.roots[0..if (joliet) @as(usize, 2) else 1]) |x| try w.print(" {d} {d}", .{ x.lba, x.len });
