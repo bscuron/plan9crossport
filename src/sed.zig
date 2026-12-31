@@ -68,6 +68,7 @@ const Program = struct {
     labels: std.StringHashMapUnmanaged(usize) = .empty,
     blocks: std.ArrayList(usize) = .empty,
     rest: Str = "",
+    line: Str = "",
 
     fn deinit(p: *Program) void {
         for (p.regexes.items) |re| re.deinit();
@@ -92,26 +93,36 @@ const Program = struct {
         return c;
     }
 
-    fn string(p: *Program, delim: u8, escapes: bool) !Str {
+    fn delimiter(p: *Program) !Str {
+        const rune = utf.decode(p.rest) orelse return error.NoPreviousExpression;
+        const delim = p.rest[0..rune.width];
+        p.rest = p.rest[rune.width..];
+        return delim;
+    }
+
+    fn string(p: *Program, delim: Str, escapes: bool) !Str {
         var buf: Bytes = .empty;
-        if (delim == '\n') p.space();
+        if (delim[0] == '\n') p.space();
         while (p.rest.len > 0) {
+            if (std.mem.startsWith(u8, p.rest, delim)) {
+                p.rest = p.rest[delim.len..];
+                return buf.items;
+            }
             var c = try p.next();
-            if (c == delim) return buf.items;
             if (c == '\n') return error.Syntax;
             if (c == '\\') {
                 c = try p.next();
-                if (delim != '\n' and c == 'n') c = '\n' else if (escapes) try buf.append(p.a, '\\');
-                if (delim == '\n' and c == '\n') p.space();
+                if (delim[0] != '\n' and c == 'n') c = '\n' else if (escapes) try buf.append(p.a, '\\');
+                if (delim[0] == '\n' and c == '\n') p.space();
             }
             try buf.append(p.a, c);
         }
-        if (delim != '\n') return error.Syntax;
+        if (delim[0] != '\n') return error.Syntax;
         return buf.items;
     }
 
-    fn expression(p: *Program, delim: u8) !*regexp.Regex {
-        const pattern = try p.string(delim, true);
+    fn expression(p: *Program, delim: Str) !*regexp.Regex {
+        const pattern = p.string(delim, true) catch |err| return if (err == error.Syntax) error.TooMuchText else err;
         if (pattern.len == 0) return p.regexes.getLastOrNull() orelse error.NoPreviousExpression;
         const re = try p.a.create(regexp.Regex);
         re.* = try regexp.compile(p.gpa, pattern, .{});
@@ -122,7 +133,7 @@ const Program = struct {
 
     fn address(p: *Program) !Address {
         if (p.take('$')) return .last;
-        if (p.take('/')) return .{ .expression = try p.expression('/') };
+        if (p.take('/')) return .{ .expression = try p.expression("/") };
         if (p.rest.len == 0 or !std.ascii.isDigit(p.rest[0])) return .none;
         var n: usize = 0;
         while (p.rest.len > 0 and std.ascii.isDigit(p.rest[0])) n = n *| 10 +| ((try p.next()) - '0');
@@ -130,17 +141,18 @@ const Program = struct {
         return .{ .line = n };
     }
 
-    fn label(p: *Program) Str {
+    fn label(p: *Program, definition: bool) !Str {
         p.space();
-        const n = std.mem.findAny(u8, p.rest, "; \t#\n") orelse p.rest.len;
+        const n = std.mem.findAny(u8, p.rest, if (definition) "; \t#\n" else "\n") orelse p.rest.len;
         const name = p.rest[0..n];
+        if ((std.unicode.utf8CountCodepoints(name) catch name.len) > 7) return error.LabelTooLong;
         p.rest = p.rest[n..];
         return name;
     }
 
     fn outputFile(p: *Program) !Io.File {
         if (!p.take(' ')) return error.Syntax;
-        const name = try p.string('\n', false);
+        const name = try p.string("\n", false);
         if (p.files.get(name)) |file| return file;
         const file = try Io.Dir.cwd().createFile(p.io, name, .{});
         errdefer file.close(p.io);
@@ -157,37 +169,43 @@ const Program = struct {
                 p.rest = if (std.mem.findScalar(u8, p.rest, '\n')) |n| p.rest[n + 1 ..] else "";
                 continue;
             }
+            const prefix = source[0 .. source.len - p.rest.len];
+            const start = if (std.mem.findScalarLast(u8, prefix, '\n')) |n| n + 1 else 0;
+            p.line = source[start .. start + (std.mem.findScalar(u8, source[start..], '\n') orelse source.len - start)];
             var cmd = Command{ .op = 0, .from = try p.address() };
             if (cmd.from != .none and (p.take(',') or p.take(';'))) cmd.to = try p.address();
             p.space();
             cmd.negate = p.take('!');
             cmd.op = try p.next();
+            if (cmd.from != .none and (cmd.op == ':' or cmd.op == '}')) return error.NoAddresses;
+            if (cmd.to != .none and std.mem.findScalar(u8, "=airq", cmd.op) != null) return error.OneAddress;
             switch (cmd.op) {
                 '{' => try p.blocks.append(p.a, p.code.items.len),
                 '}' => {
-                    const open = p.blocks.pop() orelse return error.Syntax;
+                    const open = p.blocks.pop() orelse return error.ExtraClosingBrace;
                     p.code.items[open].target = p.code.items.len;
                     continue;
                 },
                 ':' => {
-                    const name = p.label();
+                    const name = try p.label(true);
                     if (p.labels.contains(name)) return error.DuplicateLabel;
+                    if (p.labels.count() >= 48) return error.TooManyLabels;
                     try p.labels.put(p.a, name, p.code.items.len);
                     continue;
                 },
-                'b', 't' => cmd.value = p.label(),
+                'b', 't' => cmd.value = try p.label(false),
                 'c', 'a', 'i' => {
                     _ = p.take('\\');
                     if (!p.take('\n')) return error.Syntax;
-                    cmd.value = try p.string('\n', false);
+                    cmd.value = try p.string("\n", false);
                 },
                 'r' => {
                     if (!p.take(' ')) return error.Syntax;
-                    cmd.value = try p.string('\n', false);
+                    cmd.value = try p.string("\n", false);
                 },
                 'w' => cmd.file = try p.outputFile(),
                 's' => {
-                    const delim = try p.next();
+                    const delim = try p.delimiter();
                     cmd.re = try p.expression(delim);
                     cmd.value = try p.string(delim, true);
                     cmd.global = p.take('g') or p.global;
@@ -196,7 +214,7 @@ const Program = struct {
                     if (p.take('w')) cmd.file = try p.outputFile();
                 },
                 'y' => {
-                    const delim = try p.next();
+                    const delim = try p.delimiter();
                     var left = try p.string(delim, false);
                     var right = try p.string(delim, false);
                     while (utf.decode(left)) |r| {
@@ -208,16 +226,48 @@ const Program = struct {
                     if (right.len != 0) return error.Syntax;
                 },
                 '=', 'd', 'D', 'g', 'G', 'h', 'H', 'l', 'n', 'N', 'p', 'P', 'q', 'x' => {},
-                else => return error.Syntax,
+                else => return error.UnrecognizedCommand,
             }
+            if (cmd.op != '{' and cmd.op != 'a' and cmd.op != 'i' and cmd.op != 'c' and cmd.op != 'r' and cmd.file == null and p.rest.len != 0 and p.rest[0] != ';' and p.rest[0] != '\n') return error.Syntax;
+            if (p.code.items.len >= 511) return error.TooManyCommands;
             try p.code.append(p.a, cmd);
         }
     }
 
+    fn diagnose(p: *Program, err: anyerror) !u8 {
+        const msg: Str = switch (err) {
+            error.InvalidAddress => "line number 0 is illegal",
+            error.ExtraOpeningBrace => "Too many {'s",
+            error.ExtraClosingBrace => "Too many }'s",
+            error.NoPreviousExpression => "First RE may not be null.",
+            error.OutOfMemory => return err,
+            else => "",
+        };
+        if (msg.len > 0) std.debug.print("sed: {s}\n", .{msg}) else {
+            const what: Str = switch (err) {
+                error.DuplicateLabel => "Duplicate labels",
+                error.TooManyLabels => "Too many labels",
+                error.LabelTooLong => "Label too long",
+                error.UndefinedLabel => "Undefined label",
+                error.NoAddresses => "No addresses allowed",
+                error.OneAddress => "Only one address allowed",
+                error.UnrecognizedCommand => "Unrecognized command",
+                error.TooMuchText => "Too much text",
+                error.TooManyCommands => "Too many commands, last",
+                else => "Command garbled",
+            };
+            std.debug.print("sed: {s}: {s}\n", .{ what, p.line });
+        }
+        return 1;
+    }
+
     fn resolve(p: *Program) !void {
-        if (p.blocks.items.len != 0) return error.Syntax;
+        if (p.blocks.items.len != 0) return error.ExtraOpeningBrace;
         for (p.code.items) |*c| {
-            if (c.op == 'b' or c.op == 't') c.target = if (c.value.len == 0) p.code.items.len else p.labels.get(c.value) orelse return error.UndefinedLabel;
+            if (c.op == 'b' or c.op == 't') c.target = if (c.value.len == 0) p.code.items.len else p.labels.get(c.value) orelse {
+                p.line = c.value;
+                return error.UndefinedLabel;
+            };
         }
     }
 };
@@ -471,7 +521,11 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
                     args = args[1..];
                     break :blk v;
                 };
-                try p.parse(if (flag == 'f') try Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) else value);
+                const src = if (flag == 'f') Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) catch {
+                    std.debug.print("sed: Cannot open pattern-file: {s}\n\n", .{value});
+                    return 1;
+                } else value;
+                p.parse(src) catch |err| return p.diagnose(err);
                 script = true;
                 break;
             },
@@ -480,10 +534,10 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
     }
     if (!script) {
         if (args.len == 0) return error.Usage;
-        try p.parse(args[0]);
+        p.parse(args[0]) catch |err| return p.diagnose(err);
         args = args[1..];
     }
-    try p.resolve();
+    p.resolve() catch |err| return p.diagnose(err);
     var e = Editor{ .p = &p, .input = .{ .io = io, .files = args, .stdin = args.len == 0 }, .w = out };
     try e.execute();
     return 0;
@@ -496,7 +550,7 @@ test "sed ranges, branches, backreferences and transliteration" {
     var p = Program{ .io = std.testing.io, .a = arena.allocator(), .gpa = a };
     defer p.deinit();
     try p.parse("1,3{ s/(a+)(b)/\\2-\\1/g; t done; d; }; :done; y/b/B/");
-    try p.resolve();
+    p.resolve() catch |err| return p.diagnose(err);
     try std.testing.expectEqual(4, p.code.items[2].target);
     var buf: [128]u8 = undefined;
     var w = Io.Writer.fixed(&buf);

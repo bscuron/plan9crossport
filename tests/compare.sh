@@ -901,3 +901,17 @@ compare awk -v file="$tmp/created" 'BEGIN{print "first">file;print "second">file
 compare awk 'BEGIN{print "a" | "cat";print "b" | "cat";close("cat");print system("exit 3")}'
 compare awk 'BEGIN{"echo hello" | getline line;close("echo hello");print line}'
 rm -f "$tmp/created"
+printf 'ab✓b\nabc\n' > "$tmp/input"
+compare sed 's✓b✓β✓g'
+compare sed 'y🐈ab🐈XY🐈'
+compare sed 'b foo;p'
+compare sed ':abcdefgh'
+compare sed '1,2q'
+compare sed '1:bad'
+compare sed ':one;:one'
+compare sed 'p z'
+compare sed 's/foo/b'
+compare sed 's//x/'
+compare sed '0p'
+compare sed '{'
+compare sed '}'
