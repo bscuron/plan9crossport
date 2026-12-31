@@ -1652,6 +1652,8 @@ const View = struct {
     selection_owner: ?u32 = null,
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
+    chord_op: u32 = 0,
+    chord_change: ?struct { id: u32, generation: u64 } = null,
     buttons: u32 = 0,
     shift: bool = false,
     clip: @import("clipboard.zig") = .{},
@@ -3876,6 +3878,47 @@ const View = struct {
         defer f.deinit();
         v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
     }
+    fn mouseChord(v: *View, button: u32) !void {
+        const w = v.activeWindow();
+        v.chord = true;
+        v.last_click = null;
+        if (v.chord_op == button) return;
+        if (!v.tagging and v.chord_op != 0) {
+            // Only undo the immediately preceding operation in this chord.
+            // A concurrent file-server write must never become its target.
+            const owner = w orelse return;
+            if (v.chord_change) |change| {
+                if (change.id != owner.id or change.generation != owner.doc.generation) return;
+                try owner.history(v.host, false);
+                try v.reveal(owner);
+            }
+            v.chord_op = 0;
+            v.chord_change = null;
+            return;
+        }
+        v.chord_op = button;
+        if (v.tagging) {
+            const dot = if (v.header) |index| &v.host.headers[index].dot else &(w orelse return).tag_dot;
+            if (button == 2) {
+                if (dot.start != dot.end) try v.editEntry(w, 24);
+            } else {
+                const start = dot.start;
+                try v.editEntry(w, 22);
+                dot.start = @min(start, dot.end);
+            }
+            return;
+        }
+        const owner = w orelse return;
+        const before = owner.doc.generation;
+        const start = owner.dot.start;
+        try v.key(if (button == 2) 24 else 22);
+        if (before == owner.doc.generation) return;
+        v.chord_change = .{ .id = owner.id, .generation = owner.doc.generation };
+        if (button == 4) {
+            owner.dot.start = start;
+            v.selection_owner = owner.id;
+        }
+    }
     fn mouse(v: *View, event: XWindow.Mouse) !void {
         // Losing Win32 capture must not commit a drag or run a partial
         // command, and a held scrollbar must stop even without a release.
@@ -3888,6 +3931,8 @@ const View = struct {
             v.anchor = null;
             v.buttons = 0;
             v.chord = false;
+            v.chord_op = 0;
+            v.chord_change = null;
             return;
         }
         v.pointer = draw.Pt(event.x, event.y);
@@ -3913,6 +3958,12 @@ const View = struct {
         if (v.drag != null) return v.dragTag(m);
         if (v.header_sweep != null) return v.headerSweepMouse(m);
         if (v.sweep != null) return v.sweepMouse(m);
+        if (m.buttons == 0) {
+            v.chord_op = 0;
+            v.chord_change = null;
+        } else if (m.buttons & 1 != 0 and pressed & 6 != 0 and (v.anchor != null or v.tagging)) {
+            return v.mouseChord(if (pressed & 2 != 0) 2 else 4);
+        } else if (v.chord_op != 0) return;
         if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
         if (pressed != 0) {
             v.prompt = .none;
@@ -3934,10 +3985,6 @@ const View = struct {
         }
         if (m.buttons & 1 == 0) v.anchor = null;
         if (m.buttons == 0) v.chord = false;
-        if (m.buttons & 1 != 0 and pressed & 6 != 0 and v.anchor != null) {
-            v.chord = true;
-            return v.key(if (pressed & 2 != 0) @as(u32, 24) else 22);
-        }
         if (v.chord) return;
         if (pressed & ~@as(u32, 1) != 0) v.last_click = null;
         if (m.y < v.headerHeight(0) and v.anchor == null) {
@@ -4498,6 +4545,14 @@ test "Acme double-click selection and button chords use the active buffer and de
     const insert = View.gutter + try font.stringWidth("x ") + 1;
     for ([_]u32{ 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(100 + 10 * i) });
     try t.expectEqualStrings(text, w.doc.body.items);
+    try t.expectEqualStrings("λabc", text[w.dot.start..w.dot.end]);
+    const rev = w.doc.revision;
+    for ([_]u32{ 1, 5, 1, 5, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(1100 + 10 * i) });
+    try t.expectEqualStrings(text, w.doc.body.items);
+    try t.expectEqual(rev, w.doc.revision);
+    try t.expectEqual(rev + 1, w.doc.changes.items.len);
+    for ([_]u32{ 1, 5, 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = 18, .y = 3, .time = @intCast(2100 + 10 * i) });
+    try t.expectEqualStrings("λabc" ++ View.row_text, h.headers[0].contents(0));
 }
 
 test "Acme starts with two columns and a directory at right, then New opens one file at left" {
@@ -6431,7 +6486,7 @@ test "Acme keyboard follows the pointer across text objects unless -b is set" {
     try t.expectEqualStrings("bc", second.doc.body.items);
     try v.mouse(.{ .buttons = 0, .x = 200, .y = 5, .time = 5 });
     try v.typeKey('r');
-    try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "r"));
+    try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "r"));
 }
 
 test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
@@ -6469,7 +6524,6 @@ test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
     for (0..1025) |_| try w.history(&h, false);
     try t.expectEqualStrings("", w.doc.body.items);
 }
-
 
 test "Put confirms only the last observed disk version, accepts touches and recreates a removed file" {
     const t = std.testing;
