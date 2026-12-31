@@ -202,6 +202,13 @@ cmp "$tmp/ref.data" "$tmp/got.data"
 "$nine" 9660srv -s -f "$tmp/got" < "$tmp/isoreq" > "$tmp/isorep"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 rm "$tmp/ref" "$tmp/got"
+(cd "$tmp/cdsrc" && "$tarbin" cf "$tmp/created" hello.txt)
+"$nine" tarfs -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
+test "$(tail -c 10 "$tmp/isorep")" = 'image test'
+printf '0707070000000000011006440000070000110000010000000000000000100001200000000015hello.txt\000cd image test' > "$tmp/created"
+"$nine" cpiofs -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
+test "$(tail -c 10 "$tmp/isorep")" = 'image test'
+rm "$tmp/created"
 mv "$tmp/cdsrc/hello.txt" "$tmp/cdsrc/Boot.bin"
 "$ref/dump9660" -Mcb Boot.bin -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref" 2>"$tmp/referr"
 "$nine" mk9660 -cb Boot.bin -s "$tmp/cdsrc" "$tmp/got" 2>"$tmp/err"

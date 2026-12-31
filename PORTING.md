@@ -244,7 +244,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sum.c` | 1 | Partial |
 | `src/cmd/svgpic` | 18 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru, complex arc geometry and advanced syntax pending) |
 | `src/cmd/tail.c` | 1 | Partial (follow and truncation tested on OpenBSD) |
-| `src/cmd/tapefs` | 13 | Pending |
+| `src/cmd/tapefs` | 13 | Partial (tarfs, cpiofs, tapfs and tpfs on stdio or foreground sockets. Native mounts, zipfs and Unix disk formats pending) |
 | `src/cmd/tar.c` | 1 | Partial (gzip, compress and bzip2 filters, no link extraction, extraction always relative and rejects parent traversal, large archives pending) |
 | `src/cmd/tbl` | 24 | Partial (basic formats, numeric alignment, boxes. Spans, text blocks and advanced options pending) |
 | `src/cmd/tcs` | 45 | Partial (all named character sets recognized, JIS detection, TUNE combinations, malformed inputs and diagnostics differ) |
