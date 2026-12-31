@@ -209,6 +209,9 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
+| `fossil/flfmt [-y] [-b blocksize] [-l label] image` | Format a pre-sized regular file as a new Fossil filesystem |
+| `fossil/last image` | Print the last archived VAC score |
 | `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
 | `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
 | `vbackup [-DiVnv] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
@@ -239,6 +242,13 @@ See [the source inventory](PORTING.md) for the full remaining scope.
 The archive servers are available under `bin/fs/` and `mkfs` and `mkext`
 under `bin/disk/`. The launcher also recognizes these paths, for example
 `9 disk/mkfs -a -s ./tree proto` and `9 fs/tarfs -i archive.tar`.
+
+`plan9.fossil` reads and writes headers, superblocks, block labels and
+local directory entries. `fossil/flfmt` overwrites filesystem data, preserving
+the first 128 KiB including the configuration. It requires `-y` to replace
+a recognized Fossil filesystem. Use a disposable image when testing.
+`fossil/conf -w` reads from stdin or a named file. It replaces the 1 KiB
+configuration sector in place without creating a backup.
 
 `plan9.sunrpc` supplies bounded XDR encoders and decoders, Sun RPC v2
 calls and replies, AUTH_SYS records and port mapper entries. Decoded
@@ -457,6 +467,7 @@ captures in UTF-8 replacements.
 
 ## Verification
 
+Run `sh tests/fossil.sh` to check configuration and formatting on a temporary image.
 Run `sh tests/venti.sh` on Unix to exercise local arena creation, serving,
 copying a VAC archive between stores and reopening read-only. It uses
 temporary regular files and Unix sockets and requires no external service.

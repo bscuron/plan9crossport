@@ -57,7 +57,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/bundle` | 1 | Partial (shell quoting added for special names, newline names rejected) |
 | `bin/disk` | 1 | Installed disk/mkfs and disk/mkext command aliases |
 | `bin/doctype` | 1 | Partial (also accepts standard input) |
-| `bin/fossil` | 1 | Pending |
+| `bin/fossil` | 1 | Partial (nested command installation) |
 | `bin/fs` | 1 | Installed fs/ command aliases for all eight tape and disk servers |
 | `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
 | `bin/ipso` | 1 | Pending |
@@ -170,7 +170,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/file.c` | 1 | Partial (host device types and rare headers need further checks) |
 | `src/cmd/fontsrv` | 9 | Pending |
 | `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
-| `src/cmd/fossil` | 49 | Pending |
+| `src/cmd/fossil` | 49 | Partial (conf, last and flfmt fresh filesystems on regular images, disk records and block labels) |
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
 | `src/cmd/getflags.c` | 1 | Partial |
