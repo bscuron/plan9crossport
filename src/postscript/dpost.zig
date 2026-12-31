@@ -45,7 +45,7 @@ pub const Metrics = struct {
                 m.face = family.face;
                 var lines = std.mem.tokenizeScalar(u8, @embedFile("../troff/font/devutf/" ++ family.name), '\n');
                 while (lines.next()) |line| {
-                    var tokens = std.mem.tokenizeAny(u8, line, " \t");
+                    var tokens = std.mem.tokenizeAny(u8, line, " \t\r");
                     const key = tokens.next() orelse continue;
                     const width = std.fmt.parseInt(i32, tokens.next() orelse continue, 10) catch continue;
                     if (eq(key, "spacewidth")) m.widths[' '] = width;
