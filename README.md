@@ -315,7 +315,7 @@ are separate processes and require an installation of their own.
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
 | `9pserve [-nuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
-| `Netfiles [-9D]` | Listen on the plumber’s `netfileedit` port for `/n/service/path`, open files and directories in Acme, follow relative paths, and Get or Put files on named 9P services. Put creates a missing file in an existing directory |
+| `Netfiles [-9D]` | Listen on the plumber’s `netfileedit` port for `/n/service/path`, open files and directories in Acme, follow relative paths, and Get or Put files on named 9P services. Put uses the current tag name and creates missing files in existing directories |
 | `netfileget [-d] system path`, `netfileput system path`, `netfilestat system path` | Read, list, create, replace or classify paths on a named 9P service |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |

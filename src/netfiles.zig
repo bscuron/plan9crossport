@@ -44,6 +44,14 @@ const Target = struct {
     }
 };
 
+fn tagPath(tag: Str, current: Str) !Str {
+    const bar = std.mem.find(u8, tag, " |") orelse return error.BadName;
+    const end = std.mem.findLast(u8, tag[0 .. bar + 1], " Del ") orelse return error.BadName;
+    const name = tag[0..end];
+    if (!eq(name, current) and std.mem.find(u8, tag[bar + 2 ..], " Del ") != null) return error.BadName;
+    return name;
+}
+
 fn select(w: *acme.Window, addr: Str) !void {
     if (addr.len != 0) {
         try w.write("addr", addr);
@@ -106,7 +114,8 @@ const App = struct {
         errdefer events.close();
         try app.workers.concurrent(app.io, worker, .{ app, w, name, events });
     }
-    fn worker(app: *App, w: *acme.Window, name: Str, initial: acme.Events) Io.Cancelable!void {
+    fn worker(app: *App, w: *acme.Window, initial_name: Str, initial: acme.Events) Io.Cancelable!void {
+        var name = initial_name;
         defer {
             app.mutex.lockUncancelable(app.io);
             _ = app.windows.remove(std.mem.trimEnd(u8, name, "/"));
@@ -124,7 +133,7 @@ const App = struct {
             if (event.original.origin != 'M') continue;
             var arena = std.heap.ArenaAllocator.init(app.a);
             defer arena.deinit();
-            const handled = app.handle(arena.allocator(), w, name, event) catch |err| blk: {
+            const handled = app.handle(arena.allocator(), w, &name, event) catch |err| blk: {
                 if (err == error.Canceled) return error.Canceled;
                 std.debug.print("Netfiles: {s}: {s}\n", .{ name, @errorName(err) });
                 break :blk event.original.op != 'L' and event.original.op != 'l';
@@ -137,22 +146,47 @@ const App = struct {
             }
         }
     }
-    fn handle(app: *App, a: Alloc, w: *acme.Window, name: Str, event: acme.Event) !bool {
+    // The window owns its name and the registry borrows it as a key. Change
+    // both together, retaining the old allocation if registration fails.
+    fn retarget(app: *App, w: *acme.Window, name: *Str, next: Str) !void {
+        if (eq(name.*, next)) return;
+        const replacement = try app.a.dupe(u8, next);
+        errdefer app.a.free(replacement);
+        try app.mutex.lock(app.io);
+        defer app.mutex.unlock(app.io);
+        const key = std.mem.trimEnd(u8, replacement, "/");
+        if (app.windows.get(key)) |id| if (id != w.id) return error.AlreadyOpen;
+        try app.windows.ensureUnusedCapacity(app.a, 1);
+        _ = app.windows.remove(std.mem.trimEnd(u8, name.*, "/"));
+        app.windows.putAssumeCapacity(key, w.id);
+        app.a.free(name.*);
+        name.* = replacement;
+    }
+
+    fn handle(app: *App, a: Alloc, w: *acme.Window, name: *Str, event: acme.Event) !bool {
         const text = event.expanded.text.bytes();
         switch (event.original.op) {
-            'l', 'L' => try app.show(a, try Target.parse(a, name, text, null), false),
+            'l', 'L' => try app.show(a, try Target.parse(a, name.*, text, null), false),
             'x', 'X' => {
                 if (eq(text, "Del")) try w.ctl("del\n") else if (eq(text, "Delete")) try w.ctl("delete\n") else if (eq(text, "Get") or eq(text, "Put")) {
                     var tag = Io.Writer.Allocating.init(a);
                     try w.read("tag", &tag.writer);
-                    if (!std.mem.startsWith(u8, tag.written(), name) or !std.mem.startsWith(u8, tag.written()[name.len..], " Del ")) return error.BadName;
-                    const target = try Target.parse(a, "", name, null);
+                    const path = try tagPath(tag.written(), name.*);
+                    const target = try Target.parse(a, "", path, null);
+                    if (target.addr.len != 0) return error.BadName;
+                    const canonical = if (std.mem.endsWith(u8, path, "/")) try std.mem.concat(a, u8, &.{ target.name, "/" }) else target.name;
+                    try app.retarget(w, name, canonical);
                     if (eq(text, "Get")) {
                         const file = try app.fetch(a, target);
+                        if (!eq(file.name, name.*)) {
+                            try app.retarget(w, name, file.name);
+                            try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{file.name}));
+                        }
                         try w.write("addr", ",");
                         try w.write("data", file.body);
                         try select(w, "#0");
                     } else {
+                        if (std.mem.endsWith(u8, name.*, "/")) return error.IsDir;
                         var body = Io.Writer.Allocating.init(a);
                         try w.read("body", &body.writer);
                         try client.putBuffer(app.io, app.user, try app.address(a, target), target.path, body.written());
@@ -232,4 +266,10 @@ test "Netfiles resolves directory and file clicks inside the named service" {
     try std.testing.expectEqualStrings("/n/local/file", (try Target.parse(a, "/n/local/file", ":#1", null)).name);
     for ([_]Str{ "/n/", "/n/../file", "/n/local/../other", "/tmp/f", "/n/a\\b/hello", "/n/test/\ndelete" }) |bad|
         try std.testing.expectError(error.BadName, Target.parse(a, "", bad, null));
+}
+
+test "Netfiles reads a renamed tag without truncating a Del in the path" {
+    try std.testing.expectEqualStrings("/n/local/a Del b", try tagPath("/n/local/a Del b Del Put Get Font | Snarf", "/n/local/a"));
+    try std.testing.expectEqualStrings("/n/local/a", try tagPath("/n/local/a Del | Look", "old"));
+    try std.testing.expectError(error.BadName, tagPath("no commands", "old"));
 }
