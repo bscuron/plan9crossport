@@ -103,7 +103,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
 | `dist` | 54 | Pending |
 | `face` | 5 | Pending |
-| `font` | 3651 | Pending |
+| `font` | 3651 | Partial (Times R, I, B, BI 23pt subfonts embedded for rasterization) |
 | `include` | 45 | Pending |
 | `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
 | `lp` | 32 | Installed templates and sample devices (historical daemon log excluded from installation) |
