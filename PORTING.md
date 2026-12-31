@@ -109,7 +109,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `lp` | 32 | Pending |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
-| `man` | 337 | Pending |
+| `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Pending |
 | `news` | 1 | Pending |
 | `plumb` | 3 | Pending |
