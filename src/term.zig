@@ -16,7 +16,9 @@ const Size = @import("imageview.zig").Size;
 const Env = std.process.Environ.Map;
 const Args = []const [:0]const u8;
 const left = 17;
-const pad = 4;
+fn rioMode(env: *const Env) bool {
+    return std.mem.eql(u8, env.get("PLAN9_RIO") orelse "", "1");
+}
 const Text = struct {
     a: Alloc,
     output: Runes = .empty,
@@ -383,6 +385,7 @@ const Grid = struct {
     tab: usize,
     cw: i32,
     lh: i32,
+    rio: bool = false,
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
     fn layout(g: *Grid, t: *Text) !void {
@@ -401,8 +404,11 @@ const Grid = struct {
         t.scroll = @min(t.scroll, max);
         g.first = max - t.scroll;
     }
+    fn inset(g: *const Grid) i32 {
+        return if (g.rio) 1 else 4;
+    }
     fn hit(g: *Grid, t: *Text, p: d.Point) usize {
-        const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - pad), g.lh)));
+        const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - g.inset()), g.lh)));
         if (y >= g.lines.items.len) return t.len();
         var i = g.lines.items[y];
         const end = if (y + 1 < g.lines.items.len) g.lines.items[y + 1] else t.len();
@@ -428,18 +434,70 @@ const Grid = struct {
             while (x < r.max.x) : (x += 1) im.put(d.Pt(x, y), color);
         }
     }
-    fn render(g: *Grid, t: *Text, font: *Font, im: mem.Image) !void {
-        try g.layout(t);
-        im.fill(0xffffeaff);
+    // Plan 9 positions the white thumb by rune offsets, so a screen of
+    // short lines occupies less of the track than a screen of long ones.
+    fn scrollbar(g: *const Grid, t: *Text, im: mem.Image) void {
         const h: usize = @intCast(im.r.max.y);
         const lines = g.lines.items;
-        box(im, d.Rect(2, 0, 12, im.r.max.y), 0x99994c);
-        box(im, d.Rect(2, @intCast(g.first * h / lines.len), 12, @intCast(@min(h, (g.first + g.rows) * h / lines.len + 1))), 0xffffff);
+        if (!g.rio) {
+            box(im, d.Rect(2, 0, 12, im.r.max.y), 0x99994c);
+            box(im, d.Rect(2, @intCast(g.first * h / lines.len), 12, @intCast(@min(h, (g.first + g.rows) * h / lines.len + 1))), 0xffffff);
+            return;
+        }
+        if (h <= 2) return;
+        const track = h - 2;
+        const total = t.len();
+        const start = lines[g.first];
+        const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else total;
+        var y0 = if (total == 0) 0 else track * start / total;
+        var y1 = if (total == 0) track else track - track * (total - end) / total;
+        if (y1 < y0 + 2) {
+            y1 = @min(y0 + 2, track);
+            y0 = y1 -| 2;
+        }
+        box(im, d.Rect(1, 1, 13, im.r.max.y - 1), 0x999999);
+        box(im, d.Rect(1, @intCast(1 + y0), 12, @intCast(1 + y1)), 0xffffff);
+    }
+    fn scrollAt(g: *const Grid, t: *Text, y: i32, height: i32, buttons: u32) void {
+        const span: usize = @intCast(@max(1, height - 4));
+        const dy: usize = @intCast(std.math.clamp(y - 2, 0, @max(0, height - 4)));
+        const n = dy / @as(usize, @intCast(g.lh));
+        if (buttons & 1 != 0) {
+            t.scroll +|= n;
+        } else if (buttons & 4 != 0) {
+            t.scroll -|= n;
+        } else if (buttons & 2 != 0) {
+            const target = t.len() * dy / span;
+            const lines = g.lines.items;
+            var lo: usize = 0;
+            var hi = lines.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (lines[mid] < target) lo = mid + 1 else hi = mid;
+            }
+            t.scroll = (lines.len -| g.rows) -| lo;
+        }
+    }
+    fn caret(g: *const Grid, im: mem.Image, x: i32, y: i32, hold: bool) void {
+        const ink: u32 = if (hold) 0x0000ff else 0;
+        if (!g.rio) return box(im, d.Rect(x - 1, y, x + 1, y + g.lh), ink);
+        const right = x + g.cw;
+        const bottom = y + g.lh;
+        box(im, d.Rect(x, y, right, y + 1), ink);
+        box(im, d.Rect(x, bottom - 1, right, bottom), ink);
+        box(im, d.Rect(x, y, x + 1, bottom), ink);
+        box(im, d.Rect(right - 1, y, right, bottom), ink);
+    }
+    fn render(g: *Grid, t: *Text, font: *Font, im: mem.Image) !void {
+        try g.layout(t);
+        im.fill(if (g.rio) 0xffffffff else 0xffffeaff);
+        const lines = g.lines.items;
+        g.scrollbar(t, im);
         const top = @min(t.anchor, t.end);
         const bottom = @max(t.anchor, t.end);
         const cursor = t.output.items.len + t.cursor;
         for (g.first..@min(lines.len, g.first + g.rows)) |row| {
-            const y = pad + @as(i32, @intCast(row - g.first)) * g.lh;
+            const y = g.inset() + @as(i32, @intCast(row - g.first)) * g.lh;
             const end = if (row + 1 < lines.len) lines[row + 1] else t.len();
             var col: usize = 0;
             var x: i32 = left;
@@ -448,12 +506,12 @@ const Grid = struct {
                 const step = if (c == '\t') g.tab - col % g.tab else 1;
                 col += step;
                 const w = g.cw * @as(i32, @intCast(step));
-                if (i >= top and i < bottom) box(im, d.Rect(x, y, x + w, y + g.lh), 0xeeee9e);
-                if (i == cursor and top == bottom) box(im, d.Rect(x - 1, y, x + 1, y + g.lh), if (t.hold) 0x0000ff else 0);
+                if (i >= top and i < bottom) box(im, d.Rect(x, y, if (g.rio and c == '\n') im.r.max.x - 1 else x + w, y + g.lh), if (g.rio) 0xcccccc else 0xeeee9e);
+                if (i == cursor and top == bottom) g.caret(im, x, y, t.hold);
                 if (c != '\n' and c != '\t') if (try font.glyph(c)) |glyph| glyph.render(im, d.Pt(x, y), im.r, if (t.hold) 0x0000ffff else 0x000000ff);
                 x += w;
             }
-            if (row + 1 == lines.len and end == cursor and top == bottom) box(im, d.Rect(x - 1, y, x + 1, y + g.lh), if (t.hold) 0x0000ff else 0);
+            if (row + 1 == lines.len and end == cursor and top == bottom) g.caret(im, x, y, t.hold);
         }
     }
 };
@@ -567,9 +625,14 @@ const Editor = struct {
 fn loadFont(io: Io, a: Alloc, env: *const Env, self: Str) !Font {
     if (env.get("font")) |path| if (path.len > 0) return Font.open(io, a, path);
     const bin = std.fs.path.dirname(self) orelse ".";
-    const font = if (env.get("PLAN9")) |root| try std.fs.path.join(a, &.{ root, "font/pelm/unicode.9.font" }) else try std.fs.path.join(a, &.{ bin, "../font/pelm/unicode.9.font" });
-    defer a.free(font);
-    return Font.open(io, a, font);
+    const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
+    if (!rioMode(env)) return Font.openAt(io, a, root, "#9/font/pelm/unicode.9.font");
+    // libdraw's *default* embeds lucm/latin1.9 at 15 pixels with ascent
+    // 13. Keep those metrics and the installed Unicode fallback ranges.
+    var font = try Font.openAt(io, a, root, "#9/font/lucm/unicode.9.font");
+    font.height = 15;
+    font.ascent = 13;
+    return font;
 }
 fn sendSnapshot(io: Io, a: Alloc, stream: Io.net.Stream, data: []u8) Io.Cancelable!void {
     defer a.free(data);
@@ -649,12 +712,14 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     }
     var font = try loadFont(io, a, &env, self);
     defer font.deinit();
+    const rio = rioMode(&env);
+    const pad: i32 = if (rio) 1 else 4;
     const cw = @max(1, try font.runeWidth('0'));
     if (size.w < left + pad + cw or size.h < font.height + 2 * pad) return error.SmallWindow;
     const cols: u16 = @intCast(@divTrunc(@as(i32, size.w) - left - pad, cw));
     var rows: u16 = @intCast(@divTrunc(@as(i32, size.h) - 2 * pad, font.height));
     const tab = std.fmt.parseInt(u16, env.get("tabstop") orelse env.get("TABSTOP") orelse "4", 10) catch 4;
-    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height };
+    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height, .rio = rio };
     defer grid.lines.deinit(a);
     var text = Text{ .a = a };
     defer text.deinit();
@@ -827,7 +892,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     dirty = true;
                 }
                 if (chord) continue;
-                if (pressed & 8 != 0) text.scroll +|= 3 else if (pressed & 16 != 0) text.scroll -|= 3 else if (m.x < left) {
+                if (pressed & 8 != 0) text.scroll +|= 3 else if (pressed & 16 != 0) text.scroll -|= 3 else if (m.x < left and grid.rio) {
+                    grid.scrollAt(&text, m.y, size.h, buttons);
+                } else if (m.x < left) {
                     const y: usize = @intCast(std.math.clamp(m.y, 0, size.h));
                     const n = rows * y / size.h;
                     if (buttons & 1 != 0) text.scroll +|= n else if (buttons & 4 != 0) text.scroll -|= n else if (buttons & 2 != 0) text.scroll = grid.lines.items.len * (size.h - y) / size.h;
@@ -972,4 +1039,40 @@ test "terminal selection search, cut, paste, partial line submission and send" {
     text.end = 3;
     try editor.action(.send, &text, &grid, fake);
     try t.expectEqualStrings("one two\nthreeone\n", out.written());
+}
+
+test "rio terminal uses Lucida bitmap, white page, box cursor and rune scroll bar" {
+    const t = std.testing;
+    const a = t.allocator;
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("PLAN9_RIO", "1");
+    try env.put("PLAN9", "src");
+    var font = try loadFont(t.io, a, &env, "9term");
+    defer font.deinit();
+    try t.expectEqual(15, font.height);
+    try t.expectEqual(13, font.ascent);
+    const cw = try font.runeWidth('0');
+    var grid = Grid{ .a = a, .rows = 2, .cols = 18, .tab = 4, .cw = cw, .lh = font.height, .rio = rioMode(&env) };
+    defer grid.lines.deinit(a);
+    var text = Text{ .a = a };
+    defer text.deinit();
+    var im = try mem.Image.init(a, d.Rect(0, 0, 210, 32), d.XRGB32);
+    defer im.deinit();
+    try grid.render(&text, &font, im);
+    try t.expectEqual(0xffffff, im.pixel(d.Pt(4, 4)));
+    try t.expectEqual(0x999999, im.pixel(d.Pt(12, 4)));
+    try t.expectEqual(0, im.pixel(d.Pt(left, 1)));
+    try t.expectEqual(0xffffff, im.pixel(d.Pt(left + 1, 2)));
+    try t.expectEqual(0, im.pixel(d.Pt(left + cw - 1, 15)));
+    try text.receive("long first line\nx\ny\nz");
+    try grid.render(&text, &font, im);
+    try t.expectEqual(0x999999, im.pixel(d.Pt(5, 20)));
+    try t.expectEqual(0xffffff, im.pixel(d.Pt(5, 30)));
+    grid.scrollAt(&text, 2, 32, 2);
+    text.anchor = 0;
+    text.end = 1;
+    try grid.render(&text, &font, im);
+    try t.expectEqual(0, grid.first);
+    try t.expectEqual(0xcccccc, im.pixel(d.Pt(left, 1)));
 }

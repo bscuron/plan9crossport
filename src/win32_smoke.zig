@@ -89,3 +89,42 @@ test "client area selects and resets a Plan 9 cursor" {
     try w.setCursor(null);
     try t.expect(GetCursor() != custom);
 }
+
+extern "user32" fn FindWindowExW(?win.HWND, ?win.HWND, [*:0]const u16, ?[*:0]const u16) callconv(.winapi) ?win.HWND;
+extern "user32" fn GetWindowThreadProcessId(win.HWND, *u32) callconv(.winapi) u32;
+extern "user32" fn IsWindowVisible(win.HWND) callconv(.winapi) i32;
+extern "kernel32" fn GetProcessId(win.HANDLE) callconv(.winapi) u32;
+extern "kernel32" fn WaitForSingleObject(win.HANDLE, u32) callconv(.winapi) u32;
+extern "kernel32" fn TerminateProcess(win.HANDLE, u32) callconv(.winapi) i32;
+
+test "installed acme opens a visible window without a namespace or explicit display" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    // The suite runs from the install bin directory. Standalone zig test
+    // remains usable when the installation is elsewhere.
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+    var editor = try std.process.spawn(io, .{ .argv = &.{".\\acme.exe"} });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const pid = GetProcessId(editor.id.?);
+    for (0..200) |_| {
+        if (WaitForSingleObject(editor.id.?, 50) == 0) return error.AcmeExitedBeforeOpening;
+        var prev: ?win.HWND = null;
+        while (FindWindowExW(null, prev, wide("Plan9ZigFramebuffer"), wide("acme"))) |h| {
+            prev = h;
+            var owner: u32 = 0;
+            _ = GetWindowThreadProcessId(h, &owner);
+            if (owner != pid or IsWindowVisible(h) == 0) continue;
+            // Allow late namespace errors to surface before closing.
+            try t.expectEqual(258, WaitForSingleObject(editor.id.?, 500));
+            try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+            try t.expectEqual(0, WaitForSingleObject(editor.id.?, 5000));
+            try t.expect((try editor.wait(io)).success());
+            return;
+        }
+    }
+    return error.AcmeWindowNotFound;
+}

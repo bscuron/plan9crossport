@@ -163,3 +163,12 @@ Hello world
 Hello world
 ROFF
 compare troff
+cat >"$tmp/in" <<'ROFF'
+.tl |left|center|right|
+.tl |left side|Page %|right side|
+.nf
+A\X'html <B>'here\X'html </B>'
+\X'html <H4>'NAME     \X'html </H4>'
+ROFF
+compare troff
+compare nroff
