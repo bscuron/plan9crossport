@@ -65,10 +65,34 @@ const Input = struct {
     }
 };
 
+// DWARF sections point into the immutable image. Keep the line tables
+// in the session arena and free each rendered path after the command.
+const Lines = struct {
+    allocator: Alloc,
+    dwarf: std.debug.Dwarf = .{},
+    tried: bool = false,
+    ready: bool = false,
+
+    fn lookup(d: *Lines, image: Image, at: u64) ?std.debug.SourceLocation {
+        if (!d.tried) {
+            d.tried = true;
+            if (!image.elf) return null;
+            _ = (@import("mach.zig").sections(image.data, &d.dwarf, null) catch return null) orelse return null;
+            if (d.dwarf.section(.debug_info) == null or d.dwarf.section(.debug_abbrev) == null or d.dwarf.section(.debug_line) == null) return null;
+            d.dwarf.open(d.allocator, image.order) catch return null;
+            d.ready = true;
+        }
+        if (!d.ready) return null;
+        const unit = d.dwarf.findCompileUnit(image.order, at) catch return null;
+        return d.dwarf.getLineNumberInfo(d.allocator, d.allocator, image.order, unit, at) catch null;
+    }
+};
+
 const Session = struct {
     out: *Io.Writer,
     image: Image = .{},
     data_map: Image = .{},
+    lines: ?Lines = null,
     dot: u64 = 0,
     ditto: u64 = 0,
     inc: i64 = 0,
@@ -254,6 +278,14 @@ const Session = struct {
                         try s.emit("() ");
                     }
                 }
+                if (s.lines) |*d| {
+                    if (d.lookup(s.image, s.dot)) |loc| {
+                        defer d.allocator.free(loc.file_name);
+                        try s.emit(loc.file_name);
+                        try s.emit(":");
+                        try s.value(loc.line, 10, 0, false);
+                    }
+                }
                 try s.emit("\n");
             },
             'f', 'F' => {
@@ -362,11 +394,15 @@ const Session = struct {
                         const name = p.rest;
                         while (std.ascii.isAlphanumeric(p.peek()) or p.peek() == '_') _ = p.take();
                         const kind = name[0 .. name.len - p.rest.len];
-                        const base = try s.expression(p, 0) orelse return error.MapBase;
-                        const end_at = try s.expression(p, 0) orelse return error.MapEnd;
-                        const off = try s.expression(p, 0) orelse return error.MapOffset;
                         const image = if (cmd == '?') s.image else s.data_map;
-                        try image.relocate(kind, base, end_at, off);
+                        const seg = image.segment(kind) orelse return error.Map;
+                        // db updates each field as it reads it. An omitted
+                        // trailing argument leaves earlier changes visible.
+                        seg.base = try s.expression(p, 0) orelse return error.MapBase;
+                        const end_at = try s.expression(p, 0) orelse return error.MapEnd;
+                        if (end_at < seg.base) return error.MapEnd;
+                        seg.size = end_at - seg.base;
+                        seg.offset = try s.expression(p, 0) orelse return error.MapOffset;
                         return false;
                     }
                     s.inc = if (op == 'l') 2 else 4;
@@ -466,7 +502,7 @@ pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
             return 1;
         } else filename = arg;
     }
-    var s = Session{ .out = out };
+    var s = Session{ .out = out, .lines = .{ .allocator = arena.allocator() } };
     const name = filename orelse "a.out";
     if (Io.Dir.cwd().readFileAlloc(io, name, arena.allocator(), .unlimited)) |data| {
         s.image = Image.init(arena.allocator(), name, data) catch |err| switch (err) {
