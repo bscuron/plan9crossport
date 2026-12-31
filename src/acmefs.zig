@@ -330,9 +330,9 @@ const Window = struct {
         if (request.len == 0 or std.mem.indexOfAny(u8, request, "\x00\r\n") != null) return error.BadFont;
         const fix = std.mem.startsWith(u8, request, "fix ");
         const variable = std.mem.startsWith(u8, request, "var ");
-        const font_path = if (fix or variable) request[4..] else request;
-        if (eq(font_path, "fix") or eq(font_path, "var") or eq(font_path, h.fonts[0]) or eq(font_path, h.fonts[1])) {
-            w.fixed = eq(font_path, "fix") or eq(font_path, h.fonts[1]);
+        const font_path = if (fix or variable) request[4..] else if (eq(request, "fix") or eq(request, "var")) h.defaultFont(eq(request, "fix")) else request;
+        if (eq(font_path, h.fonts[0]) or eq(font_path, h.fonts[1])) {
+            w.fixed = eq(font_path, h.fonts[1]);
             w.clearFont(h.a);
             return;
         }
@@ -349,6 +349,30 @@ const Window = struct {
         w.clearFont(h.a);
         w.custom = custom;
         w.fixed = !variable;
+    }
+    fn fontCommand(w: *Window, h: *Host, args: Str) !void {
+        // Explicit "fix file" and "var file" forms also change the
+        // defaults for later commands and windows. Existing faces stay put.
+        var flag: ?bool = null;
+        var file: ?Str = null;
+        var fields = std.mem.tokenizeAny(u8, args, " \t\r\n");
+        while (fields.next()) |item| {
+            if (eq(item, "fix") or eq(item, "var")) flag = eq(item, "fix") else file = item;
+        }
+        const fix = flag orelse eq(w.fontName(h), h.defaultFont(false));
+        const request = file orelse if (fix) @as(Str, "fix") else "var";
+        const saved = if (flag != null and file != null) try h.a.dupe(u8, request) else null;
+        w.setFont(h, request) catch |err| {
+            if (saved) |name| h.a.free(name);
+            var buf: [256]u8 = undefined;
+            try h.warn("can't open font file {s}: {s}\n", .{ request, Host.reason(@errorName(err), &buf) });
+            return;
+        };
+        if (saved) |name| {
+            const i = @intFromBool(fix);
+            if (h.body_defaults[i]) |old| h.a.free(old);
+            h.body_defaults[i] = name;
+        }
     }
     fn clearDump(w: *Window, a: Alloc) void {
         if (w.dump_command) |text| a.free(text);
@@ -448,8 +472,8 @@ const Window = struct {
         w.doc.stamp = null;
         w.doc.generation +%= 1;
     }
-    // Match winsettag1. Rebuild only when the file menu state changes
-    // so that hand edits to the generated area survive unrelated redraws.
+    // Match winsettag1. Invalidate the generated words when a keyboard
+    // edit touches them. Keep the user's command suffix after the bar.
     fn syncMenu(w: *Window, a: Alloc) !void {
         const menu_enabled = w.file_menu and !w.isdir and !std.mem.endsWith(u8, w.tag.items[0..w.name_len], "+Errors");
         const undo = menu_enabled and w.doc.revision > 0;
@@ -459,11 +483,13 @@ const Window = struct {
             (@as(u4, @intFromBool(put)) << 2) | (@as(u4, @intFromBool(w.isdir)) << 3);
         if (w.menu_state == state) return;
         var buf: [64]u8 = undefined;
-        const menu = try std.fmt.bufPrint(&buf, " Del Snarf{s}{s}{s}{s} |", .{
+        const missing_bar = std.mem.findScalar(u8, w.tag.items[w.name_len..], '|') == null;
+        const menu = try std.fmt.bufPrint(&buf, " Del Snarf{s}{s}{s}{s} |{s}", .{
             if (undo) @as(Str, " Undo") else "",
             if (redo) @as(Str, " Redo") else "",
             if (put) @as(Str, " Put") else "",
             if (w.isdir) @as(Str, " Get") else "",
+            if (missing_bar and w.doc.revision == 0) @as(Str, " Look ") else "",
         });
         const old = w.bar();
         try w.tag.replaceRange(a, w.name_len, old - w.name_len, menu);
@@ -938,11 +964,43 @@ const Window = struct {
             .ctl => try w.control(h, bytes),
             .addr => w.addr = try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.addr, bytes, w.search_limit),
             .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
-            .body => try w.edit(h, .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len }, bytes, 'E'),
+            .body => {
+                const end = w.doc.body.items.len;
+                const ins = try Insertion.init(h.a, w.doc.body.items, end, bytes);
+                defer ins.deinit(h.a);
+                try w.edit(h, .{ .start = ins.at, .end = end }, ins.text, 'E');
+            },
             .data, .xdata => try w.edit(h, w.addr, bytes, 'F'),
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
         }
+    }
+};
+
+// textbsinsert works in runes. Leading backspaces can reach into
+// earlier writes. Tags and addressed data writes are literal.
+const Insertion = struct {
+    at: usize,
+    text: Str,
+    storage: ?[]u8 = null,
+
+    fn init(a: Alloc, body: Str, pos: usize, bytes: Str) !Insertion {
+        if (std.mem.findScalar(u8, bytes, 8) == null) return .{ .at = pos, .text = bytes };
+        const buf = try a.alloc(u8, bytes.len);
+        var at = pos;
+        var n: usize = 0;
+        for (bytes) |ch| {
+            if (ch == 8) {
+                if (n != 0) n = previous(buf[0..n], n) else at = previous(body, at);
+            } else {
+                buf[n] = ch;
+                n += 1;
+            }
+        }
+        return .{ .at = at, .text = buf[0..n], .storage = buf };
+    }
+    fn deinit(ins: Insertion, a: Alloc) void {
+        if (ins.storage) |buf| a.free(buf);
     }
 };
 
@@ -975,6 +1033,7 @@ const Host = struct {
     a: Alloc,
     user: Str,
     fonts: [2]Str = .{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" },
+    body_defaults: [2]?Str = .{ null, null },
     root: Str = "src",
     tabstop: u16 = 4,
     tabs: [2]i32 = .{ 28, 36 },
@@ -1034,6 +1093,10 @@ const Host = struct {
         if (text.len > 4 * 1024 * 1024 - b.items.len) return error.TooLarge;
         try b.appendSlice(h.a, text);
     }
+    fn defaultFont(h: *Host, fixed: bool) Str {
+        const index = @intFromBool(fixed);
+        return h.body_defaults[index] orelse h.fonts[index];
+    }
     fn measureTab(h: *Host, face: *Font) !i32 {
         return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
     }
@@ -1058,6 +1121,7 @@ const Host = struct {
         while (next) |job| : (next = job.next) job.control.stop(h.io);
         h.mutex.unlock(h.io);
         h.commands.cancel(h.io);
+        for (h.body_defaults) |path| if (path) |name| h.a.free(name);
         h.clearCollection();
         h.clearLog();
         for (&h.headers) |*header| if (header.text) |*t| t.deinit(h.a);
@@ -1087,6 +1151,9 @@ const Host = struct {
         w.* = .{ .id = id, .number = number, .doc = doc };
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
+        if (h.body_defaults[0] != null) w.setFont(h, "var") catch |err| {
+            if (err == error.OutOfMemory) return err;
+        };
         const end = w.tag.items.len;
         w.tag_dot = .{ .start = end, .end = end };
         try h.order.ensureUnusedCapacity(h.a, 1);
@@ -1109,10 +1176,10 @@ const Host = struct {
         w.tag_dot = source.tag_dot;
         w.file_menu = source.file_menu;
         w.menu_state = source.menu_state;
-        if (source.custom) |custom| try w.setFont(h, custom.name);
+        if (source.custom) |custom| try w.setFont(h, custom.name) else w.clearFont(h.a);
         w.fixed = source.fixed;
         w.indent = source.indent;
-        w.tabstop = source.tabstop;
+        // A Zerox inherits the face, but starts with the global tab width.
         w.column = source.column;
         w.dot = source.dot;
         w.origin = source.origin;
@@ -1272,11 +1339,13 @@ const Host = struct {
             }
         };
         const pos = w.doc.body.items.len;
-        try w.editFrom(h, .{ .start = pos, .end = pos }, bytes, 'F');
+        const ins = try Insertion.init(h.a, w.doc.body.items, pos, bytes);
+        defer ins.deinit(h.a);
+        try w.editFrom(h, .{ .start = ins.at, .end = pos }, ins.text, 'F');
         w.resetHistory(h.a);
         w.doc.dirty = false;
         w.doc.saved_revision = w.doc.revision;
-        w.origin = pos;
+        w.origin = ins.at;
         h.changed = true;
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
@@ -1316,10 +1385,23 @@ const Fid = struct {
         f.generation = w.doc.generation;
         h.changed = true;
     }
-    fn writeSelection(f: *Fid, h: *Host, w: *Window, bytes: Str) !void {
+    fn writeSelection(f: *Fid, h: *Host, w: *Window, input: Str) !void {
         // A cursor move doesn't redirect an open wrsel. An intervening
         // edit invalidates the byte offset and must not be overwritten.
         if (w.doc.generation != f.generation) return error.SelectionChanged;
+        const ins = try Insertion.init(h.a, w.doc.body.items, f.output.end, input);
+        defer ins.deinit(h.a);
+        const bytes = ins.text;
+        if (ins.at < f.output.end) {
+            w.join_next = f.marked;
+            defer w.join_next = false;
+            try w.replaceFrom(h, .{ .start = ins.at, .end = f.output.end }, bytes, 'F');
+            f.output = .{ .start = @min(f.output.start, ins.at), .end = ins.at + bytes.len };
+            f.generation = w.doc.generation;
+            f.marked = true;
+            h.changed = true;
+            return;
+        }
         if (bytes.len == 0) return;
         const at = Range{ .start = f.output.end, .end = f.output.end };
         if (f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
@@ -1499,7 +1581,12 @@ const Session = struct {
             }
         }
         if (f.node.kind == .addr and f.mode != null) s.h.windows.items[f.node.id - 1].addr_open -= 1;
-        if ((f.node.kind == .data or f.node.kind == .xdata) and f.mode != null) s.h.windows.items[f.node.id - 1].data_open -= 1;
+        if ((f.node.kind == .data or f.node.kind == .xdata) and f.mode != null) {
+            const w = s.h.windows.items[f.node.id - 1];
+            w.data_open -= 1;
+            w.nomark = false;
+            w.join_next = false;
+        }
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
             s.h.log_readers -= 1;
@@ -1517,6 +1604,11 @@ const Session = struct {
             const w = s.h.windows.items[f.node.id - 1];
             w.readers -= 1;
             if (w.readers == 0) {
+                if (!w.deleted and !w.isdir) {
+                    w.file_menu = true;
+                    w.menu_state = null;
+                    s.h.changed = true;
+                }
                 w.events.clearRetainingCapacity();
                 w.delegated.clearRetainingCapacity();
                 w.clearDump(s.h.a);
@@ -1734,7 +1826,15 @@ const Session = struct {
                     w.addr_open += 1;
                 }
                 if (n.kind == .data or n.kind == .xdata) h.get(n.id).?.data_open += 1;
-                if (n.kind == .event) h.get(n.id).?.readers += 1;
+                if (n.kind == .event) {
+                    const w = h.get(n.id).?;
+                    if (w.readers == 0 and !w.isdir) {
+                        w.file_menu = false;
+                        w.menu_state = null;
+                        h.changed = true;
+                    }
+                    w.readers += 1;
+                }
                 f.mode = mode;
                 return .{ .kind = .Ropen, .qid = n.qid(), .iounit = s.limit - 24 };
             },
@@ -2323,7 +2423,7 @@ const View = struct {
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
-        try out.print("{s}\n{s}\n{s}\n", .{ cwd, h.fonts[0], h.fonts[1] });
+        try out.print("{s}\n{s}\n{s}\n", .{ cwd, h.defaultFont(false), h.defaultFont(true) });
         const width = draw.Dx(v.target.r);
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
@@ -2350,7 +2450,7 @@ const View = struct {
                 const body = w.doc.body.items;
                 try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ kind, i, if (stored) ordinal else if (external) 0 else source orelse w.id, if (external) 0 else runes(body[0..w.dot.start]), if (external) 0 else runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
                 if (stored) try out.print("{d:>11} ", .{runes(body)});
-                if (w.fixed or w.custom != null) try out.writeAll(w.fontName(h));
+                if (!eq(w.fontName(h), h.defaultFont(false))) try out.writeAll(w.fontName(h));
                 try out.writeByte('\n');
                 try w.ctl(h, out, false);
                 for (w.tag.items) |c| try out.writeByte(if (c == '\n') 0xff else c);
@@ -2942,9 +3042,7 @@ const View = struct {
         if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
         if (eq(cmd, "Look")) return v.lookCommand(w, arg);
         if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
-        if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
-            v.warning = @errorName(err);
-        };
+        if (eq(cmd, "Font")) return w.fontCommand(v.host, arg);
         if (builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
     }
@@ -3039,7 +3137,7 @@ const View = struct {
         if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
             try v.host.fileWarning(false, w.tag.items[0..w.name_len], err);
         };
-        if (eq(cmd, "Font")) return w.setFont(v.host, if (w.fixed) "var" else "fix");
+        if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
             const column = w.column;
             w.control(v.host, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
@@ -3389,11 +3487,20 @@ const View = struct {
         return v.actionWithArg(w, op, where, external, null);
     }
     fn executeArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value) !void {
+        return v.commandArgument(w, needle, src, .window);
+    }
+    fn commandArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value, context: Command.Context) !void {
         const argtext = src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
         var line = Io.Writer.Allocating.init(v.host.a);
         defer line.deinit();
         try line.writer.print("{s} ", .{needle});
+        if (eq(commandWord(needle), "Local")) {
+            try @import("flags.zig").quote(&line.writer, argtext);
+            const script = std.mem.trimStart(u8, line.written()["Local".len..], " \t");
+            if (script.len != 0) try Command.launch(v.host, w, script, null, null, if (src.location.len == 0) null else src.location, .local);
+            return;
+        }
         if (builtin(commandWord(needle))) {
             try line.writer.writeAll(argtext);
             return v.selectedCommand(w, line.written());
@@ -3401,7 +3508,7 @@ const View = struct {
         try @import("flags.zig").quote(&line.writer, argtext);
         try v.requestEntry(.run, line.written());
         defer v.prompt = .none;
-        Command.startArg(v.host, w, v.entry.items, null, null, if (src.location.len == 0) null else src.location) catch |err| {
+        Command.launch(v.host, w, v.entry.items, null, null, if (src.location.len == 0) null else src.location, context) catch |err| {
             v.warning = @errorName(err);
         };
     }
@@ -3797,8 +3904,17 @@ const View = struct {
             header.origin = 0;
             header.dot = zero;
         } else if (v.tagging) {
-            try w.?.changeTag(h, lo, hi, insert, 'K');
-            w.?.tag_dot = zero;
+            const file = w.?;
+            const menu_edit = lo < file.bar() and (hi > file.name_len or lo > file.name_len);
+            try file.changeTag(h, lo, hi, insert, 'K');
+            if (menu_edit) file.menu_state = null;
+            const caret = lo + insert.len;
+            const suffix = !menu_edit and lo >= file.bar();
+            file.tag_dot = .{ .start = caret, .end = caret };
+            try file.syncMenu(h.a);
+            v.cursor = if (suffix) file.tag_dot.end else caret;
+            v.clampTag(file.tag.items);
+            return;
         } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
         v.cursor = lo + insert.len;
     }
@@ -4745,6 +4861,57 @@ const View = struct {
         while (hi < text.len and word(text[hi])) hi += 1;
         return .{ .start = lo, .end = hi };
     }
+    // A row or column tag is not the file that happens to be visible
+    // beneath it. Only selection commands use the last selected text.
+    fn headerCommand(v: *View, index: usize, needle: Str, argument: ?Argument) !void {
+        if (index != 0) v.selected = index - 1;
+        const command = commandWord(needle);
+        const selected = if (v.selection_owner) |id| v.host.get(id) else null;
+        if (eq(command, "Delcol")) {
+            if (index != 0) try v.deleteColumn(index - 1);
+            return;
+        }
+        if (eq(command, "Sort")) {
+            if (index != 0) try v.sortColumn();
+            return;
+        }
+        if (eq(command, "Cut") or eq(command, "Snarf") or eq(command, "Paste")) {
+            if (v.selection_header) |i| {
+                if (i > v.ncol) return;
+                v.focusHeader(i);
+            } else if (selected) |w| {
+                v.activate(w.id);
+                if (v.selection_tag) {
+                    v.tagging = true;
+                    v.cursor = w.tag_dot.end;
+                    v.tag_anchor = w.tag_dot.start;
+                }
+            } else return;
+            const keycode: u32 = if (eq(command, "Snarf")) 3 else if (eq(command, "Cut")) 24 else 22;
+            return v.key(keycode);
+        }
+        if (eq(command, "Zerox")) {
+            if (v.selection_header == null) if (selected) |w| try v.execute(w, command);
+            return;
+        }
+        // These commands require an executing window in exec.c.
+        for ([_]Str{ "Del", "Delete", "Get", "Put", "Font", "ID", "Incl", "Look", "Send", "Tab", "Undo", "Redo" }) |name| if (eq(command, name)) return;
+        const owner = if (eq(command, "New") or eq(command, "Local")) null else if (eq(command, "Edit")) selected else v.host.get(v.focus);
+        if (argument) |arg| {
+            const src = try arg.resolve(v.host);
+            defer v.host.a.free(src.location);
+            return v.commandArgument(owner, needle, src, .header);
+        }
+        if (!builtin(command)) {
+            if (owner != null) try v.requestEntry(.run, needle);
+            defer v.prompt = .none;
+            Command.launch(v.host, owner, needle, null, null, null, .header) catch |err| {
+                v.warning = @errorName(err);
+            };
+            return;
+        }
+        return v.selectedCommand(owner, needle);
+    }
     fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
         const s = v.header_sweep.?;
         const w = v.host.get(s.id);
@@ -4788,21 +4955,7 @@ const View = struct {
             const range = executionRange(text, state.dot, .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) });
             const needle = std.mem.trim(u8, text[range.start..range.end], " \t\r\n");
             if (needle.len == 0) return;
-            if (s.index != 0) v.selected = s.index - 1;
-            // Row and column tags have no owning window. In an empty
-            // column the layout owner may belong to another column.
-            const command = commandWord(needle);
-            if (eq(command, "Del") or eq(command, "Delete")) return;
-            if (eq(command, "Delcol")) {
-                if (s.index != 0) try v.deleteColumn(s.index - 1);
-                return;
-            }
-            if (s.argument) |arg| {
-                const src = try arg.resolve(v.host);
-                defer v.host.a.free(src.location);
-                return v.executeArgument(w, needle, src);
-            }
-            return v.selectedCommand(w, needle);
+            return v.headerCommand(s.index, needle, s.argument);
         }
         if (s.argument != null) return;
         if (m.buttons & 1 != 0) {
@@ -6149,6 +6302,37 @@ test "Acme dragging across the file tag selects a command without executing on r
     try t.expectEqualStrings("λ" ++ View.file_text ++ "ψ", w.tag.items);
 }
 
+test "Acme column commands operate on selected text across columns without running file-only actions" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const left = try v.newWindow();
+    try left.doc.body.appendSlice(a, "echo\n");
+    left.dot = .{ .start = 0, .end = 4 };
+    v.selection_owner = left.id;
+    try v.split();
+    const right = try v.current();
+    try right.doc.body.appendSlice(a, "right");
+    right.dot = .{ .start = 0, .end = 5 };
+    try v.headerCommand(2, "Tab 7", null);
+    try v.headerCommand(2, "Delete", null);
+    try t.expect(right.tabstop == null and !right.deleted);
+    try v.headerCommand(2, "Cut", null);
+    try t.expectEqualStrings("\n", left.doc.body.items);
+    try t.expectEqualStrings("right", right.doc.body.items);
+    try v.headerCommand(2, "Paste", null);
+    try t.expectEqualStrings("echo\n", left.doc.body.items);
+    try v.headerCommand(2, "Zerox", null);
+    const copy = try v.current();
+    try t.expect(copy.doc == left.doc and copy.column == left.column);
+}
+
 test "Acme row and column tag editing preserves body and runs on B2 release" {
     const t = std.testing;
     const a = t.allocator;
@@ -6327,7 +6511,7 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     const copy = try h.zerox(w);
     try v.selectedCommand(w, "Tab 3");
     try t.expectEqual(21, w.tabWidth(&h));
-    try t.expectEqual(56, copy.tabWidth(&h));
+    try t.expectEqual(h.tabs[0], copy.tabWidth(&h));
     try v.selectedCommand(w, "Indent OFF");
     try t.expect(copy.indent == null and w.indent == null and !h.autoindent);
     w.dot = .{ .start = 2, .end = 4 };
@@ -6925,7 +7109,7 @@ test "Acme edits the full path and generated file menu directly with independent
     try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 2 });
     try v.key('x');
-    try t.expect(std.mem.startsWith(u8, w.tag.items, "my λ file Dxel"));
+    try t.expectEqualStrings("my λ file Del Snarf | Look ", w.tag.items);
     try t.expect(!w.doc.dirty);
     try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 3 });
     try v.mouse(.{ .buttons = 0, .x = View.gutter, .y = y, .time = 4 });
@@ -8179,6 +8363,32 @@ test "Acme file and command warnings identify the file in +Errors and leave the 
     try t.expectEqualStrings("", v.warning);
 }
 
+test "Acme Font changes the selected face and future body defaults while Zerox resets Tab" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const old = try h.create("old");
+    const w = try h.create("current");
+    try v.selectedCommand(w, "Tab 7");
+    try v.selectedCommand(w, "Font var /mnt/font/Fixed/15/font");
+    const next = try h.create("new");
+    const peer = try h.zerox(w);
+    try t.expectEqualStrings(h.fonts[0], old.fontName(&h));
+    try t.expectEqualStrings("/mnt/font/Fixed/15/font", next.fontName(&h));
+    try t.expectEqualStrings(w.fontName(&h), peer.fontName(&h));
+    try t.expectEqual(7, w.tabstop.?);
+    try t.expect(peer.tabstop == null and next.tabstop == null);
+    try v.execute(w, "Font");
+    try t.expectEqualStrings(h.fonts[1], w.fontName(&h));
+    try v.execute(w, "Font");
+    try t.expectEqualStrings(peer.fontName(&h), w.fontName(&h));
+    try v.selectedCommand(w, "Font missing.font");
+    try t.expectEqualStrings(peer.fontName(&h), w.fontName(&h));
+    try t.expect(std.mem.startsWith(u8, h.get(h.error_window.?).?.doc.body.items, "can't open font file missing.font: "));
+}
+
 test "Acme Local uses the file directory, drops window variables and stdout, and retains stderr" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
@@ -8289,4 +8499,63 @@ test "Acme reveals distant searches a quarter of the frame from the top" {
     w.origin = 0;
     try v.reveal(w);
     try t.expectEqual(target - "other line\n".len * (3 * rows / 4), w.origin);
+}
+
+test "Acme event menu follows the last reader, data clunk ends nomark and backspaces erase runes" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.write(&h, .body, "aλ");
+    try w.write(&h, .body, "\x08βx\x08");
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]u32{ 1, 2, 3 }) |fid| {
+        try s.fids.put(h.a, fid, .{ .node = .{ .kind = if (fid == 3) .data else .event, .id = w.id } });
+        _ = try s.dispatch(&.{ .kind = .Topen, .fid = fid, .mode = 2 }, h.io);
+    }
+    for ([_]u32{ 1, 2 }) |fid| {
+        try w.syncMenu(h.a);
+        try t.expect(std.mem.find(u8, w.tag.items, "Undo") == null);
+        _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = fid }, h.io);
+    }
+    try w.syncMenu(h.a);
+    try t.expect(std.mem.find(u8, w.tag.items, "Undo Put") != null);
+    try w.control(&h, "nomark");
+    try w.write(&h, .addr, "#0");
+    try w.write(&h, .data, "z");
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 3 }, h.io);
+    try w.write(&h, .body, "end");
+    try w.history(&h, false);
+    try t.expectEqualStrings("zaβ", w.doc.body.items);
+}
+
+test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try h.create("file");
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    try v.key(23);
+    try v.key(23);
+    try t.expectEqualStrings("file Del Snarf | Look ", w.tag.items);
+    try w.replace(&h, zero, "z");
+    try w.syncMenu(a);
+    v.cursor = w.tag.items.len;
+    try v.key(23);
+    try v.key(23);
+    try t.expectEqualStrings("file Del Snarf Undo Put |", w.tag.items);
+    try w.write(&h, .tag, " custom");
+    try w.control(&h, "nomenu");
+    v.cursor = w.name_len + 4;
+    try v.key(8);
+    try t.expectEqualStrings("file Del Snarf | custom", w.tag.items);
 }
