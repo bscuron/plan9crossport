@@ -50,6 +50,7 @@ pub const Command = enum {
     hist,
     yesterday,
     idiff,
+    listen1,
     dial,
     db,
     acid,
