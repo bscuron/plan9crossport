@@ -48,6 +48,8 @@ const Deroff = struct {
     ignore: bool = false,
     seen: std.StringHashMapUnmanaged(void) = .empty,
     stop: bool = false,
+    failed: bool = false,
+    partial: ?[]const u8 = null,
     macro: bool = false,
     table: bool = false,
     left: u8 = 0,
@@ -60,14 +62,23 @@ const Deroff = struct {
         while (rest.len > 0) {
             const item = std.mem.trimStart(u8, rest, " \t");
             try d.out.writeAll(rest[0 .. rest.len - item.len]);
-            if (item.len == 0) break;
+            if (item.len == 0) {
+                last = 0;
+                break;
+            }
             const n = std.mem.findAny(u8, item, " \t") orelse item.len;
             const token = item[@intFromBool(item[0] == '"')..n];
+            // A separate final punctuation argument is emitted but does
+            // not replace the last argument used by the ms punctuation rule.
+            if (found and item.len == 1 and punct(item[0])) {
+                try d.out.writeByte(item[0]);
+                break;
+            }
             last = item[n - 1];
             if (token.len > min and std.ascii.isAlphabetic(token[0]) and std.ascii.isAlphabetic(token[1])) {
                 for (token) |c| if (c != '"') try d.out.writeByte(c);
                 found = true;
-            } else if (found and item.len == 1 and punct(last)) try d.out.writeByte(last);
+            }
             rest = item[n..];
         }
         try d.out.writeByte('\n');
@@ -163,17 +174,70 @@ const Deroff = struct {
         if (depth > 64) return error.TooManyIncludes;
         var input = std.mem.splitScalar(u8, text, '\n');
         var block: Str = "";
+        var list_depth: usize = 0;
+        var centered: usize = 0;
         var skip = false;
         var eqn_punct: u8 = 0;
         var eqn_text = false;
+        var display_equation = false;
         const ms = d.mode != 0;
-        while (input.next()) |line| {
+        while (input.next()) |raw| {
             if (d.stop) return;
+            // Input files and included fragments share one character stream.
+            // The final partial line is never emitted without a newline.
+            if (input.index == null and raw.len == 0) break;
+            const joined = if (d.partial) |prefix| blk: {
+                const full = try std.mem.concat(d.a, u8, &.{ prefix, raw });
+                d.a.free(prefix);
+                d.partial = null;
+                break :blk full;
+            } else null;
+            defer if (joined) |bytes| d.a.free(bytes);
+            const line = joined orelse raw;
+            if (input.index == null) {
+                d.partial = try d.a.dupe(u8, line);
+                break;
+            }
             const command = line.len > 0 and (line[0] == '.' or line[0] == '\'');
             const request = if (command) std.mem.trimStart(u8, line[1..], " \t") else "";
             const name = request[0..@min(2, request.len)];
             const rest = request[name.len..];
+            if (centered != 0) {
+                if (!std.mem.startsWith(u8, line, ".")) {
+                    centered -= 1;
+                } else if ((eq(name, "ce") and std.mem.startsWith(u8, std.mem.trimStart(u8, rest, " "), "0")) or
+                    (name.len > 0 and name[0] == 'P') or (name.len > 1 and name[1] == 'P')) centered = 0;
+                continue;
+            }
             if (block.len != 0) {
+                if (eq(block, "]")) {
+                    if (std.mem.startsWith(u8, line, ".]")) {
+                        if (punct(line[line.len - 1])) try d.out.print(" {c}", .{line[line.len - 1]});
+                        block = "";
+                    }
+                    continue;
+                }
+                if (eq(block, "DE") and eq(name, "EQ")) {
+                    block = "EN";
+                    display_equation = true;
+                    eqn_punct = 0;
+                    eqn_text = true;
+                    continue;
+                }
+                if (eq(block, "LE")) {
+                    if (name.len == 2 and name[1] == 'L') list_depth += 1;
+                    if (eq(name, "LE") and list_depth > 0) {
+                        list_depth -= 1;
+                        continue;
+                    }
+                }
+                if (eq(block, "fi") and (any(name, &.{ "P", "H" }) or
+                    (d.mode == 's' and name.len == 2 and name[1] == 'P') or
+                    (d.mode != 's' and eq(name, "HU"))))
+                {
+                    block = "";
+                    continue;
+                }
                 if (eq(block, "table")) {
                     if (std.mem.findScalar(u8, line, '.') != null) {
                         d.table = true;
@@ -183,8 +247,9 @@ const Deroff = struct {
                     if (eq(block, "EN") and ms and eqn_text) {
                         try d.out.writeAll("x ");
                         if (eqn_punct != 0) try d.out.print("{c}\n", .{eqn_punct});
-                    } else if (ms and any(block, &.{ "DE", "NE", "KE", "PE", "fi", "LE" })) try d.out.writeAll(" .\n");
-                    block = "";
+                    } else if (ms and any(block, &.{ "DE", "NE", "KE", "PE", "fi", "LE" })) try d.out.writeAll(if (display_equation) "\n" else " .\n");
+                    block = if (display_equation and eq(block, "EN")) "DE" else "";
+                    if (block.len == 0) display_equation = false;
                 } else if (eq(block, "EN")) {
                     if (std.mem.startsWith(u8, line, "delim")) {
                         const pair = std.mem.trimStart(u8, line[5..], " ");
@@ -209,6 +274,18 @@ const Deroff = struct {
             }
             if (!command) {
                 try d.emit(line, false, 0);
+                continue;
+            }
+            if (ms and std.mem.startsWith(u8, name, "[")) {
+                block = "]";
+                continue;
+            }
+            if (eq(name, "..")) {
+                if (ms) continue;
+                const suffix = std.mem.trimStart(u8, rest, ".");
+                if (d.word and suffix.len == 0) {
+                    try d.emit(input.next() orelse break, true, 2);
+                } else if (suffix.len != 0) try d.emit(suffix[@intFromBool(d.word)..], true, 2);
                 continue;
             }
             if (eq(name, ".")) d.macro = false;
@@ -237,7 +314,7 @@ const Deroff = struct {
                 block = if (ms) "TE" else "table";
             } else if (eq(name, "TE")) {
                 d.table = false;
-            } else if (any(name, &.{ "am", "de", "ig" })) {
+            } else if (!d.macro and any(name, &.{ "am", "de", "ig" })) {
                 if (ms) block = "." else d.macro = true;
             } else if (eq(name, "PS")) {
                 if (std.mem.findScalar(u8, rest, '<') == null) block = "PE";
@@ -248,6 +325,12 @@ const Deroff = struct {
                 skip = true;
             } else if (ms and (any(name, &.{ "NR", "ND", "AU", "AI" }) or (d.mode != 's' and any(name, &.{ "H ", "HU" })))) {
                 continue;
+            } else if (ms and eq(name, "ce")) {
+                centered = 1;
+                for (rest, 0..) |c, i| if (std.ascii.isDigit(c)) {
+                    centered = @import("filesystem.zig").number(rest[i..], 10);
+                    break;
+                };
             } else if (ms and eq(name, "nf")) {
                 block = "fi";
             } else if (ms and eq(name, "DS")) {
@@ -267,7 +350,12 @@ const Deroff = struct {
 
     fn file(d: *Deroff, path: Str, depth: usize) !void {
         const data = Io.Dir.cwd().readFileAlloc(d.io, path, d.a, .unlimited) catch {
-            if (d.mode != 0) return error.Open;
+            if (d.mode != 0) {
+                std.debug.print("deroff: Cannot open file {s} - quitting\n", .{path});
+                d.failed = true;
+                d.stop = true;
+                return;
+            }
             std.debug.print("Deroff: Cannot open file {s} - continuing\n", .{path});
             return;
         };
@@ -276,9 +364,15 @@ const Deroff = struct {
     }
 };
 
+fn usage() u8 {
+    std.debug.print("usage: deroff [-nw_pi] [-m (m s l)] [file ...] \n", .{});
+    return 1;
+}
+
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var d = Deroff{ .io = io, .a = alloc, .out = out };
     defer {
+        if (d.partial) |partial| alloc.free(partial);
         var it = d.seen.keyIterator();
         while (it.next()) |name| alloc.free(name.*);
         d.seen.deinit(alloc);
@@ -297,14 +391,14 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             'i' => d.ignore = true,
             'm' => {
                 if (next < arg.len) d.mode = arg[next] else {
-                    if (args.len == 0 or args[0].len == 0) return error.Usage;
+                    if (args.len == 0 or args[0].len == 0) return usage();
                     d.mode = args[0][0];
                     args = args[1..];
                 }
-                if (std.mem.findScalar(u8, "msl", d.mode) == null) return error.Usage;
+                if (std.mem.findScalar(u8, "msl", d.mode) == null) return usage();
                 break;
             },
-            else => return error.Usage,
+            else => return usage(),
         };
     }
     if (args.len == 0) {
@@ -318,7 +412,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         if (d.stop) break;
         try d.file(path, 0);
     }
-    return 0;
+    return @intFromBool(d.failed);
 }
 
 test "deroff word filtering, underscores and escape removal" {

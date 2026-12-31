@@ -12,6 +12,54 @@ const Options = struct {
     encoding: html.Encoding = .latin1,
 };
 
+const List = struct {
+    style: Str,
+    count: i64,
+
+    fn typeOf(item: html.Item, default: Str) Str {
+        const value = item.attribute("type") orelse return default;
+        if (value.len == 1 and std.mem.findScalar(u8, "aAiI1", value[0]) != null) return value;
+        for ([_]Str{ "circle", "square", "disc" }) |kind| if (std.ascii.eqlIgnoreCase(value, kind)) return kind;
+        return default;
+    }
+
+    fn counter(item: html.Item, attr: Str, default: i64) i64 {
+        return std.fmt.parseInt(i64, item.attribute(attr) orelse return default, 10) catch default;
+    }
+
+    fn marker(list: *List, a: Allocator, item: html.Item) !Str {
+        list.style = typeOf(item, list.style);
+        const n = counter(item, "value", list.count);
+        list.count = n +| 1;
+        switch (list.style[0]) {
+            '1' => return std.fmt.allocPrint(a, "{d}.", .{n}),
+            'i', 'I' => {
+                const roman = [_]Str{ "I.", "II.", "III.", "IV.", "V.", "VI.", "VII.", "VIII.", "IX.", "X.", "XI.", "XII.", "XIII.", "XIV.", "XV." };
+                const value = roman[@intCast(std.math.clamp(n, 1, roman.len) - 1)];
+                return if (list.style[0] == 'I') value else try std.ascii.allocLowerString(a, value);
+            },
+            'a', 'A' => {
+                // libhtml listmark tests the sum as its condition instead
+                // of adding the index to the character after the test.
+                const lower = list.style[0] == 'a';
+                if (n <= 26) return if (lower or n > 1) "a." else "A.";
+                return if (lower or @mod(n - 1, 26) != 0) "aa." else "Aa.";
+            },
+            's' => return "∎",
+            'c' => return "∘",
+            else => return "•",
+        }
+    }
+};
+
+fn validInput(item: html.Item) bool {
+    const kind = item.attribute("type") orelse return true;
+    if (std.ascii.eqlIgnoreCase(kind, "checkbox")) return item.attribute("name") != null;
+    if (std.ascii.eqlIgnoreCase(kind, "radio")) return item.attribute("name") != null and item.attribute("value") != null;
+    if (std.ascii.eqlIgnoreCase(kind, "image")) return item.attribute("src") != null;
+    return true;
+}
+
 const Render = struct {
     a: Allocator,
     out: *Io.Writer,
@@ -21,7 +69,7 @@ const Render = struct {
     pre: bool = false,
     form: bool = false,
     anchor: ?Str = null,
-    lists: std.ArrayList(usize) = .empty,
+    lists: std.ArrayList(List) = .empty,
 
     fn newline(r: *Render, n: usize) void {
         r.breaks = @max(n, r.breaks);
@@ -80,6 +128,7 @@ const Render = struct {
         if (std.ascii.findIgnoreCase(data, "<meta") != null and std.ascii.findIgnoreCase(data, "charset=") != null) r.opts.encoding = .utf8;
         var scanner = html.Scanner{ .rest = data };
         var hidden: ?Str = null;
+        var tables: usize = 0;
         while (scanner.next()) |item| {
             const end = item.kind == .end;
             if (hidden) |name| {
@@ -92,46 +141,67 @@ const Render = struct {
                 if (std.mem.trim(u8, decoded, " \t\r\n").len != 0) try r.link();
                 continue;
             }
-            if (item.is("script") or item.is("style") or item.is("title")) {
+            if (item.is("script") or item.is("style") or item.is("title") or (tables > 0 and item.is("caption"))) {
                 if (!end and !item.self_closing) hidden = item.text;
             } else if (item.is("a")) {
                 if (end) r.anchor = null else if (r.opts.links) {
                     r.anchor = item.attribute("href");
                 }
-            } else if (item.is("img") and !end and r.opts.links) {
-                if (item.attribute("src")) |src| try r.textRun(try std.fmt.allocPrint(r.a, "[image {s}]", .{try r.url(src)}));
+            } else if (item.is("img") and !end) {
+                const alignment = item.attribute("align") orelse "";
+                const floating = std.ascii.eqlIgnoreCase(alignment, "left") or std.ascii.eqlIgnoreCase(alignment, "right");
+                const src = item.attribute("src") orelse continue;
+                // Floating content runs through a nested render call, with
+                // its own line width but sharing the outer text buffer.
+                if (floating and r.opts.links and r.breaks == 0) r.column = 0;
+                if (r.opts.links) try r.textRun(try std.fmt.allocPrint(r.a, "[image {s}]", .{try r.url(src)}));
                 try r.link();
+                if (floating) r.newline(1);
             } else if (item.is("form")) {
                 r.form = !end;
                 r.newline(2);
             } else if (item.is("input") or item.is("select") or item.is("textarea")) {
-                if (!end and r.form and r.opts.links and !std.ascii.eqlIgnoreCase(item.attribute("type") orelse "", "hidden")) try r.word("[formfield]");
+                if (!end and r.form) {
+                    if (!item.is("input") and !item.self_closing) hidden = item.text;
+                    if (r.opts.links and (!item.is("input") or validInput(item))) {
+                        try r.word("[formfield]");
+                        try r.link();
+                    }
+                }
             } else if (item.is("hr")) {
                 r.newline(1);
                 try r.word("=======");
                 r.newline(2);
-            } else if (item.is("ol") or item.is("ul")) {
-                if (end) _ = r.lists.pop() else try r.lists.append(r.a, if (item.is("ol")) 1 else 0);
+            } else if (item.is("ol") or item.is("ul") or item.is("dir") or item.is("menu")) {
+                if (end) _ = r.lists.pop() else try r.lists.append(r.a, .{
+                    .style = List.typeOf(item, if (item.is("ol")) "1" else "disc"),
+                    .count = List.counter(item, "start", 1),
+                });
                 r.newline(2);
             } else if (item.is("li")) {
                 r.newline(1);
-                if (!end) {
-                    if (r.lists.items.len != 0 and r.lists.getLast() != 0) {
-                        const n = &r.lists.items[r.lists.items.len - 1];
-                        try r.word(try std.fmt.allocPrint(r.a, "{d}.", .{n.*}));
-                        n.* += 1;
-                    } else try r.word("•");
+                if (!end and r.lists.items.len != 0) {
+                    const list = &r.lists.items[r.lists.items.len - 1];
+                    try r.word(try list.marker(r.a, item));
                 }
             } else if (item.is("pre")) {
                 r.pre = !end;
                 r.newline(2);
             } else if (item.is("p") or item.is("blockquote") or item.is("dl") or item.is("address") or (item.text.len == 2 and std.ascii.toLower(item.text[0]) == 'h' and item.text[1] >= '1' and item.text[1] <= '6')) {
                 r.newline(2);
-            } else if (item.is("table")) r.newline(if (end) 2 else 1) else if (item.is("br") or item.is("div") or item.is("tr") or item.is("td") or item.is("th") or item.is("dt") or item.is("dd")) r.newline(1);
+            } else if (item.is("table")) {
+                if (end) tables -|= 1 else tables += 1;
+                r.newline(if (end) 2 else 1);
+            } else if (item.is("br") or item.is("div") or item.is("tr") or item.is("td") or item.is("th") or item.is("dt") or item.is("dd")) r.newline(1);
         }
         if (r.column > 0) try r.out.writeByte('\n');
     }
 };
+
+fn usage() u8 {
+    std.debug.print("usage: htmlfmt [-c charset] [-u URL] [-a] [-l length] [file ...]\n", .{});
+    return 1;
+}
 
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var opts = Options{};
@@ -144,7 +214,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             'a' => opts.links = true,
             'w', 'l', 'u', 'c' => {
                 const value = if (next < arg.len) arg[next..] else blk: {
-                    if (args.len == 0) return error.Usage;
+                    if (args.len == 0) return usage();
                     const val = args[0];
                     args = args[1..];
                     break :blk val;
@@ -154,17 +224,17 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
                     opts.base = value;
                 } else if (flag == 'c') opts.encoding = .utf8 else {
                     opts.width = @import("filesystem.zig").number(value, 10);
-                    if (opts.width == 0) return error.Usage;
+                    if (opts.width == 0) return usage();
                 }
                 break;
             },
-            else => return error.Usage,
+            else => return usage(),
         };
     }
     var buf: [8192]u8 = undefined;
     for (0..@max(1, args.len)) |i| {
         const f = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch |err| {
-            std.debug.print("htmlfmt: processing {s}: {s}\n", .{ args[i], @errorName(err) });
+            std.debug.print("htmlfmt: processing {s}: {s}\n", .{ args[i], @import("metadata.zig").errorText(err) });
             return 1;
         };
         defer if (args.len != 0) f.close(io);

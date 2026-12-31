@@ -153,7 +153,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dc.c` | 1 | Partial (stacked scalar and array registers, signed input and output bases, signed base-100 fractional conversion, paired decimal line wrapping, byte-block output, tokens spanning nested macro calls, files and stdin, continued prompt lines and rc batch escapes. Diagnostic mode and some macro and formatting edge cases pending) |
 | `src/cmd/dd.c` | 1 | Partial (record and conversion modes, input and output diagnostics compared. Simulated failed-block recovery tested with noerror and sync. Physical device testing pending) |
 | `src/cmd/delatex.lx` | 1 | Partial |
-| `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
+| `src/cmd/deroff.c` | 1 | Partial (nested macros, centered text, refer blocks, display equations, nested lists and partial lines across files. Combined manual corpus matches all six comparison modes. Nested includes and malformed requests need further coverage) |
 | `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching, strings, ellipses, arcs, lines and polygons. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Local X11, native macOS and Windows text clipboards. Window stacking and origin changes. Win32 cursor selection and reset tested under Wine. X11 cursor pixels and hotspot tested with XFixes. AppKit cursor cross-built. Public screens, refresh callbacks, resizing and native macOS and Windows testing pending) |
 | `src/cmd/dial.c` | 1 | Partial (TCP and Unix full-duplex transfer, -e and common service names. UDP and address diagnostics pending) |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
@@ -181,7 +181,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/hget.c` | 1 | Partial (HTTP only. Alternate network mounts, authentication, cookies, TLS, FTP and retry logic pending) |
 | `src/cmd/hist.c` | 1 | Partial (file versions, dated searches and diffs. Forced scans end at gaps beyond ten days) |
 | `src/cmd/hoc` | 7 | Partial (block statement boundaries, streamed long lines, lib9 decimal conversion, read lookahead, procedure and intrinsic syntax checks, diagnostic line numbers and input recovery. Deep recursion and floating point rounding may differ) |
-| `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
+| `src/cmd/htmlfmt` | 5 | Partial (form fields, table captions, floating images, nested lists, legacy alphabetic and Roman markers and diagnostics compared with plan9port. Complex tables and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |
 | `src/cmd/idiff.c` | 1 | Partial. Interactive merge and rc escapes. EOF cancels the merge. |
 | `src/cmd/import.c` | 1 | Partial (SSH import and export, -R remote helper, foreground only, diagnostics to stderr) |
