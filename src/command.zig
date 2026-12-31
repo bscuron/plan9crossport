@@ -30,6 +30,7 @@ pub const Command = enum {
     rc,
     p,
     @"9p",
+    @"9import",
     @"9pserve",
     pic,
     svgpic,
