@@ -11,6 +11,7 @@ pub fn oneOf(x: Str, choices: []const Str) bool {
 }
 
 pub const Node = struct {
+    line: usize = 1,
     kind: enum { number, string, regex, name, field, array, getline, call, unary, postfix, binary, conditional, block, stmt, branch, loop, each, iterate },
     text: Str = "",
     x: ?*Node = null,
@@ -89,12 +90,26 @@ pub fn decode(a: Allocator, s: Str) !Str {
     return result.items;
 }
 
+pub const Violation = struct {
+    operation: Str = "",
+    remaining: usize = 0,
+};
+
 const Parser = struct {
     a: Allocator,
     rest: Str,
     token: Token = undefined,
     depth: usize = 0,
     printing: usize = 0,
+    violation: ?*Violation = null,
+    line: usize = 1,
+
+    fn restricted(p: *Parser, operation: Str) !void {
+        if (p.violation) |v| {
+            v.* = .{ .operation = operation, .remaining = p.rest.len };
+            return error.UnsafeCommand;
+        }
+    }
 
     fn lex(p: *Parser) !Token {
         const original = p.rest.len;
@@ -134,7 +149,9 @@ const Parser = struct {
     }
 
     fn advance(p: *Parser) !void {
+        const before = p.rest;
         p.token = try p.lex();
+        p.line += std.mem.countScalar(u8, before[0 .. before.len - p.rest.len], '\n');
     }
     fn is(p: *Parser, s: Str) bool {
         return (p.token.kind == .symbol or p.token.kind == .name) and eq(p.token.text, s);
@@ -153,6 +170,7 @@ const Parser = struct {
     fn node(p: *Parser, value: Node) !*Node {
         const result = try p.a.create(Node);
         result.* = value;
+        result.line = p.line - @as(usize, @intFromBool(p.is("\n")));
         return result;
     }
 
@@ -197,6 +215,7 @@ const Parser = struct {
                     return p.node(.{ .kind = .getline, .x = target, .y = source });
                 }
                 if (try p.take("[")) return p.node(.{ .kind = .array, .text = t.text, .args = try p.list("]") });
+                if (eq(t.text, "system") and p.is("(")) try p.restricted("system");
                 if (try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")") });
                 if (eq(t.text, "length")) return p.node(.{ .kind = .call, .text = t.text });
                 return p.node(.{ .kind = .name, .text = t.text });
@@ -225,6 +244,7 @@ const Parser = struct {
             if (p.depth == p.printing and (p.is(">") or p.is("|"))) break;
             if (min <= 5 and try p.take("|")) {
                 if (!p.is("getline")) return error.Syntax;
+                try p.restricted("cmd | getline");
                 const read = try p.primary();
                 if (read.y != null) return error.Syntax;
                 read.y = x;
@@ -311,6 +331,7 @@ const Parser = struct {
             const stmt = try p.node(.{ .kind = .stmt, .text = keyword, .args = args });
             if (print and (p.is(">") or p.is(">>") or p.is("|"))) {
                 const op = p.token.text;
+                try p.restricted(if (eq(op, "|")) "print |" else if (eq(op, ">>")) "print >>" else "print >");
                 try p.advance();
                 stmt.x = try p.node(.{ .kind = .string, .text = op });
                 stmt.y = try p.expr(1);
@@ -322,7 +343,11 @@ const Parser = struct {
 };
 
 pub fn parse(a: Allocator, source: Str) !Program {
-    var p = Parser{ .a = a, .rest = source };
+    return parseChecked(a, source, null);
+}
+
+pub fn parseChecked(a: Allocator, source: Str, violation: ?*Violation) !Program {
+    var p = Parser{ .a = a, .rest = source, .violation = violation };
     var result = Program{};
     try p.advance();
     while (true) {
@@ -362,4 +387,13 @@ test "print redirects at statement depth while parenthesized comparisons stay ex
     try std.testing.expectEqualStrings(">", list[1].args[0].text);
     try std.testing.expectEqualStrings("|", list[2].x.?.text);
     try std.testing.expectEqual(.getline, list[3].kind);
+}
+
+test "safe validation rejects unreachable operations before execution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var v: Violation = .{};
+    for ([_]Str{ "BEGIN { if(0) print 1 > f }", "function unused() { c | getline x }", "END { system(cmd) }" }) |source|
+        try std.testing.expectError(error.UnsafeCommand, parseChecked(arena.allocator(), source, &v));
+    _ = try parseChecked(arena.allocator(), "BEGIN{print (3>1)}", &v);
 }

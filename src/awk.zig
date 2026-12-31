@@ -210,6 +210,23 @@ const Engine = struct {
         }
         return w.written();
     }
+    fn runtimeError(e: *Engine, node: *Node, comptime fmt: Str, args: anytype) error{RuntimeError} {
+        std.debug.print("awk: " ++ fmt ++ "\n", args);
+        const record_number = natural(e.get("FNR").number);
+        if (record_number != 0) {
+            const file = e.get("FILENAME").text orelse "";
+            std.debug.print(" input record {s}:{d}\n", .{ if (eq(file, "-")) "" else file, record_number });
+        }
+        std.debug.print(" source line {d}\n", .{node.line});
+        return error.RuntimeError;
+    }
+
+    fn fieldNumber(e: *Engine, node: *Node) anyerror!usize {
+        const value = integer((try e.eval(node.x.?)).number);
+        if (value < 0) return e.runtimeError(node, "trying to access field {d}", .{value});
+        return @intCast(value);
+    }
+
     fn assign(e: *Engine, node: *Node, v: Value) anyerror!void {
         switch (node.kind) {
             .name => {
@@ -222,7 +239,7 @@ const Engine = struct {
                 } else try e.set(node.text, v);
             },
             .field => {
-                const n = natural((try e.eval(node.x.?)).number);
+                const n = try e.fieldNumber(node);
                 if (n == 0) return e.splitRecord(try e.convert(v));
                 if (n > 10000000) return error.FieldTooLarge;
                 while (e.fields.items.len <= n) try e.fields.append(e.scratch, .{ .text = "" });
@@ -308,7 +325,7 @@ const Engine = struct {
                 if (!t.contains(k)) try Variables.set(e.gpa, t, k, .{ .text = "" });
                 return e.copy(t.get(k).?);
             },
-            .field => return e.field(natural((try e.eval(n.x.?)).number)),
+            .field => return e.field(try e.fieldNumber(n)),
             .getline => {
                 const row = if (n.y) |source| blk: {
                     const pipe = eq(n.text, "|");
@@ -368,8 +385,8 @@ const Engine = struct {
             '+' => x.number + y.number,
             '-' => x.number - y.number,
             '*' => if (eq(op, "**")) std.math.pow(f64, x.number, y.number) else x.number * y.number,
-            '/' => if (y.number == 0) return error.DivisionByZero else x.number / y.number,
-            '%' => if (y.number == 0) return error.DivisionByZero else @rem(x.number, y.number),
+            '/' => if (y.number == 0) return e.runtimeError(n, "division by zero", .{}) else x.number / y.number,
+            '%' => if (y.number == 0) return e.runtimeError(n, "division by zero in mod", .{}) else @rem(x.number, y.number),
             '^' => std.math.pow(f64, x.number, y.number),
             else => return error.InvalidOperator,
         });
@@ -869,7 +886,21 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
         try code.writer.writeAll(args[0]);
         args = args[1..];
     }
-    e.program = try syntax.parse(a, code.written());
+    var violation: syntax.Violation = .{};
+    const source = code.written();
+    e.program = syntax.parseChecked(a, source, if (e.safe) &violation else null) catch |err| {
+        if (err != error.UnsafeCommand) return err;
+        const offset = source.len - violation.remaining;
+        const before = source[0..offset];
+        const after = source[offset..];
+        const line = std.mem.countScalar(u8, before, '\n') + 1;
+        const first = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
+        const end = std.mem.findScalar(u8, after, '\n') orelse after.len;
+        const context = source[first .. offset + end];
+        const mark = std.mem.findLastAny(u8, context, " \t") orelse 0;
+        std.debug.print("awk: {s} is unsafe at line {d}\n context is\n\t{s} >>> {s} <<< \n", .{ violation.operation, line, context[0..mark], context[mark..] });
+        return 2;
+    };
     if (!e.safe) {
         const environ = try e.array("ENVIRON");
         for (env.keys(), env.values()) |key, val| try Variables.set(gpa, environ, key, Value.input(val));
@@ -878,13 +909,17 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
     const arguments = try e.array("ARGV");
     try Variables.set(gpa, arguments, "0", Value.string("awk"));
     for (args, 1..) |s, i| try Variables.set(gpa, arguments, try std.fmt.allocPrint(a, "{d}", .{i}), Value.input(s));
+    return process(&e, &arena) catch |err| if (err == error.RuntimeError) 2 else err;
+}
+
+fn process(e: *Engine, arena: *std.heap.ArenaAllocator) !u8 {
     var needs_input = false;
     for (e.program.rules.items) |rule| if (rule.phase != .begin) {
         needs_input = true;
     };
     if (try e.phase(.begin) != .stop and needs_input) {
         while (try e.nextRecord()) |bytes| {
-            defer gpa.free(bytes);
+            defer e.gpa.free(bytes);
             _ = arena.reset(.retain_capacity);
             try e.splitRecord(try e.scratch.dupe(u8, bytes));
             const flow = try e.phase(.record);

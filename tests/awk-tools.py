@@ -74,3 +74,29 @@ with TemporaryDirectory() as path:
         (tmp / page).write_bytes((plan9 / page).read_bytes())
         pages.append(page)
     compare("dist/checkman.awk", pages)
+
+    # The reference includes argv[0] in diagnostics. Compare everything
+    # following that path, including source location, exit status and output.
+    for script in [
+        'BEGIN { print "before"; if (0) print 1 > "output" }',
+        'BEGIN { print 1 >> "output" }',
+        'BEGIN { print 1 | "cat" }',
+        'BEGIN { "cat" | getline x }',
+        'BEGIN{print 3/0}',
+        'BEGIN{\nx=1\nprint x/0\n}',
+        '{print 1%0}',
+        '{print $-2}',
+    ]:
+        def check_error(command):
+            result = subprocess.run(
+                [*command, "-safe", script], cwd=tmp, env=env,
+                input=b"1\n", capture_output=True, timeout=10,
+            )
+            assert result.returncode == 2 and result.stdout == b"", (command, script, result)
+            assert not (tmp / "output").exists()
+            return result.stderr.split(b"awk: ", 1)[-1]
+
+        expected = check_error([plan9 / "bin/awk"])
+        for command in ([nine, "awk"], [nine.with_name("awk")]):
+            actual = check_error(command)
+            assert expected == actual, (script, expected, actual)
