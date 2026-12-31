@@ -12,6 +12,7 @@ pub const Command = enum {
     cat,
     cmp,
     comm,
+    look,
     wc,
     md5sum,
     sha1sum,

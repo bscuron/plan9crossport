@@ -1,0 +1,202 @@
+const std = @import("std");
+const Io = std.Io;
+const utf = @import("utf.zig");
+const Key = []const u21;
+const Options = struct {
+    exact: bool = false,
+    numeric: bool = false,
+    fold: bool = false,
+    directory: bool = false,
+    interactive: bool = false,
+    tab: u21 = '\t',
+
+    fn canonical(o: Options, raw: Key, buf: []u21) Key {
+        const latin = "aaaaaaaceeeeiiiidnooooo\x00ouuuuy\x00\x00" ++ "aaaaaaaceeeeiiiidnooooo\x00ouuuuy\x00y";
+        var n: usize = 0;
+        for (raw) |r| {
+            if (r == 0 or r == o.tab) break;
+            var c = r;
+            if (r >= 0xc0 and r <= 0xff and latin[r - 0xc0] != 0) c = latin[r - 0xc0];
+            if (o.directory and !(c == ' ' or c == '\t' or (c < 128 and std.ascii.isAlphanumeric(@intCast(c))))) continue;
+            if (o.fold and c >= 'A' and c <= 'Z') c += 'a' - 'A';
+            buf[n] = c;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    fn compare(o: Options, key: Key, word: Key) std.math.Order {
+        if (o.numeric) return Decimal.parse(key).order(Decimal.parse(word));
+        if (!o.exact and std.mem.startsWith(u21, word, key)) return .eq;
+        return std.mem.order(u21, key, word);
+    }
+};
+
+// Compare decimal strings without losing precision or parsing exponents.
+const Decimal = struct {
+    negative: bool,
+    whole: Key,
+    fraction: Key,
+
+    fn parse(text: Key) Decimal {
+        var rest = std.mem.trimStart(u21, text, &.{ ' ', '\t', '\n', 11, 12, '\r' });
+        const neg = rest.len != 0 and rest[0] == '-';
+        if (neg) rest = rest[1..];
+        var i: usize = 0;
+        while (i < rest.len and rest[i] >= '0' and rest[i] <= '9') i += 1;
+        const whole = std.mem.trimStart(u21, rest[0..i], &.{'0'});
+        if (i < rest.len and rest[i] == '.') i += 1;
+        const start = i;
+        while (i < rest.len and rest[i] >= '0' and rest[i] <= '9') i += 1;
+        const frac = std.mem.trimEnd(u21, rest[start..i], &.{'0'});
+        return .{ .negative = neg and whole.len + frac.len != 0, .whole = whole, .fraction = frac };
+    }
+
+    fn order(a: Decimal, b: Decimal) std.math.Order {
+        if (a.negative != b.negative) return if (a.negative) .lt else .gt;
+        var result = std.math.order(a.whole.len, b.whole.len);
+        if (result == .eq) result = std.mem.order(u21, a.whole, b.whole);
+        if (result == .eq) result = std.mem.order(u21, a.fraction, b.fraction);
+        return if (a.negative) result.invert() else result;
+    }
+};
+
+fn readWord(input: *Io.Reader, buf: []u21) !?Key {
+    for (buf, 0..) |*r, i| {
+        const c = (try utf.read(input)) orelse return null;
+        if (c.value == '\n') return std.mem.sliceTo(buf[0..i], 0);
+        r.* = c.value;
+    }
+    std.debug.print("Look: word too long.  Bailing out.\n", .{});
+    return null;
+}
+
+const Dictionary = struct {
+    file: ?*Io.File.Reader = null,
+    reader: *Io.Reader,
+    size: u64,
+
+    fn seek(d: Dictionary, offset: u64) !void {
+        if (d.file) |f| try f.seekTo(offset) else d.reader.seek = @intCast(offset);
+    }
+
+    fn lookup(d: Dictionary, o: Options, raw: Key, out: *Io.Writer) !bool {
+        var entry_buf: [4000]u21 = undefined;
+        var word_buf: [4000]u21 = undefined;
+        var key_buf: [4000]u21 = undefined;
+        const key = o.canonical(raw, &key_buf);
+        var lo: u64 = 0;
+        var hi = d.size;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            try d.seek(mid);
+            const skipped = d.reader.discardDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            const next = mid + skipped;
+            if (next >= hi) break;
+            const entry = try readWord(d.reader, &entry_buf) orelse break;
+            if (o.compare(key, o.canonical(entry, &word_buf)) == .gt) lo = next else hi = next;
+        }
+        try d.seek(lo);
+        var found = false;
+        while (try readWord(d.reader, &entry_buf)) |entry| {
+            const word = o.canonical(entry, &word_buf);
+            switch (o.compare(key, word)) {
+                .lt => break,
+                .gt => if (found) break else continue,
+                .eq => {},
+            }
+            // look.c checks subsequent exact matches against the original key.
+            if (!o.exact or std.mem.eql(u21, word, if (found) raw else key)) {
+                for (entry) |r| try utf.write(out, r);
+                try out.writeByte('\n');
+            }
+            found = true;
+        }
+        return found;
+    }
+};
+
+pub fn run(io: Io, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var args = argv;
+    var o = Options{};
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        for (arg[1..], 2..) |flag, next| switch (flag) {
+            'f' => o.fold = true,
+            'd' => o.directory = true,
+            'x' => o.exact = true,
+            'n' => o.numeric = true,
+            'i' => o.interactive = true,
+            't' => {
+                const delim = if (next < arg.len) arg[next..] else blk: {
+                    if (args.len == 0) return error.Usage;
+                    const argval = args[0];
+                    args = args[1..];
+                    break :blk argval;
+                };
+                o.tab = if (utf.decode(delim)) |c| c.value else 0;
+                break;
+            },
+            else => {
+                std.debug.print("look: bad option {c}\nusage: look -[dfinx] [-t c] [string] [file]\n", .{flag});
+                return 1;
+            },
+        };
+    }
+    if (args.len == 0) o.interactive = true;
+    var raw: [4000]u21 = undefined;
+    var n: usize = 0;
+    if (!o.interactive) {
+        var bytes: []const u8 = args[0];
+        while (utf.decode(bytes)) |c| {
+            if (n == raw.len) return 1;
+            raw[n] = c.value;
+            n += 1;
+            bytes = bytes[c.width..];
+        }
+        args = args[1..];
+    }
+    var buf: [8192]u8 = undefined;
+    var file_reader: Io.File.Reader = undefined;
+    var words = Io.Reader.fixed(@embedFile("words"));
+    var d = Dictionary{ .reader = &words, .size = words.end };
+    defer if (d.file) |f| f.file.close(io);
+    if (args.len > 0) {
+        const file = Io.Dir.cwd().openFile(io, args[0], .{}) catch {
+            std.debug.print("look: can't open {s}\n", .{args[0]});
+            return 1;
+        };
+        file_reader = file.reader(io, &buf);
+        d.file = &file_reader;
+        d.reader = &file_reader.interface;
+        d.size = try file_reader.getSize();
+    } else {
+        o.fold = true;
+        o.directory = true;
+    }
+    if (!o.interactive) return @intFromBool(!try d.lookup(o, raw[0..n], out));
+    var stdin_buf: [8192]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &stdin_buf);
+    while (try readWord(&input.interface, raw[0..50])) |query| {
+        _ = try d.lookup(o, query, out);
+        try out.flush();
+    }
+    return 0;
+}
+
+test "look folds dictionary keys, handles numeric signs, and finds repeated prefixes" {
+    var reader = Io.Reader.fixed("Àaa\na-b\nabacus\nb\n");
+    const d = Dictionary{ .reader = &reader, .size = reader.end };
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try std.testing.expect(try d.lookup(.{ .directory = true, .fold = true }, &.{ 'A', 'B' }, &out));
+    try std.testing.expectEqualStrings("a-b\nabacus\n", out.buffered());
+    const o = Options{ .numeric = true };
+    try std.testing.expectEqual(.lt, o.compare(&.{ '-', '2' }, &.{ '-', '1' }));
+    try std.testing.expectEqual(.eq, o.compare(&.{ '0', '2', '.', '0' }, &.{'2'}));
+}
