@@ -268,7 +268,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     var shortcuts = try t.environ.createMap(t.allocator);
     defer shortcuts.deinit();
     try shortcuts.put("PLAN9PORT_EXTENSIONS", "1");
-    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-b", dir } });
+    var editor = try std.process.spawn(io, .{ .environ_map = &shortcuts, .argv = &.{ ".\\acme.exe", "-b", "-c1", dir } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -280,6 +280,12 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expect(PostMessageW(h, 0x102, '!', 0) != 0);
     // A close request with unsaved changes must leave the editor open.
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    // The warning opens and focuses +Errors. Wait until the new pane is
+    // mapped, then click the original body before sending Ctrl-S.
+    _ = try acmeBodyY(h, editor.id.?, .lower);
+    const original = try acmeBodyY(h, editor.id.?, .top) | 120;
+    try t.expect(PostMessageW(h, 0x201, 1, original) != 0);
+    try t.expect(PostMessageW(h, 0x202, 0, original) != 0);
     try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old!", "first Put after close warning");
     for ([_]u16{ 2, 'x', 26, 25, 26, 5, ' ' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);

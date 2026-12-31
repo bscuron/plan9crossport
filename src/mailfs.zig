@@ -93,7 +93,7 @@ const Snapshot = struct {
     }
 };
 
-fn notice(out: *Io.Writer, mount: Str, m: *const mailbox.Message, deleted: bool) !void {
+fn notice(out: *Io.Writer, mount: Str, name: Str, m: *const mailbox.Message, deleted: bool) !void {
     const plumb = @import("plumb.zig");
     var envelope = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
     _ = envelope.next();
@@ -112,7 +112,7 @@ fn notice(out: *Io.Writer, mount: Str, m: *const mailbox.Message, deleted: bool)
         .{ .name = "digest", .value = &hex },
     };
     var path: [std.fs.max_path_bytes + 48]u8 = undefined;
-    const event = plumb.Message{ .src = "mailfs", .dst = "seemail", .wdir = "/mail/fs", .attrs = .fromOwnedSlice(&attrs), .data = try std.fmt.bufPrint(&path, "{s}/mbox/{d}", .{ std.mem.trimEnd(u8, mount, "/"), m.remote_id.? }) };
+    const event = plumb.Message{ .src = "mailfs", .dst = "seemail", .wdir = "/mail/fs", .attrs = .fromOwnedSlice(&attrs), .data = try std.fmt.bufPrint(&path, "{s}/{s}/{d}", .{ std.mem.trimEnd(u8, mount, "/"), name, m.remote_id.? }) };
     try event.pack(out);
 }
 
@@ -129,6 +129,10 @@ const Store = struct {
     changed: Io.Condition = .init,
     stopping: std.atomic.Value(bool) = .init(false),
 
+    name: Str,
+    refs: usize = 1,
+    worker: ?Io.Future(Io.Cancelable!void) = null,
+
     fn publish(s: *Store, view: *Snapshot) void {
         if (s.current) |old| old.release(s.a);
         s.current = view;
@@ -144,9 +148,9 @@ const Store = struct {
         view.messages = try mailbox.mbox(a, view.bytes);
         var tree = Tree{ .a = a, .user = s.user };
         _ = try tree.add(0, ".", null);
-        const box = try tree.add(0, "mbox", null);
-        for ([_]usize{ 0, box }) |parent| {
-            const ctl = try tree.add(parent, "ctl", "");
+        const box = try tree.add(0, s.name, null);
+        {
+            const ctl = try tree.add(box, "ctl", "");
             tree.entries.items[ctl].stat.mode = 0o600;
             tree.entries.items[ctl].writer = .{ .context = s, .write = control };
         }
@@ -230,18 +234,24 @@ const Store = struct {
                 const id = m.remote_id.?;
                 if (if (deleted) ids.contains(id) else id < prior.next) continue;
                 bytes.clearRetainingCapacity();
-                try notice(&bytes.writer, s.mount, m, deleted);
+                try notice(&bytes.writer, s.mount, s.name, m, deleted);
                 try connection.client.write(offset, bytes.written());
                 offset += bytes.written().len;
             }
         }
     }
     fn refresh(s: *Store) !void {
-        const before = try Io.Dir.cwd().statFile(s.io, s.path, .{});
-        const bytes = try Io.Dir.cwd().readFileAlloc(s.io, s.path, s.a, .unlimited);
+        const before = try Io.Dir.cwd().statFile(s.io, s.path, .{ .follow_symlinks = false });
+        if (before.kind != .file or before.nlink != 1) return error.InvalidMailbox;
+        const file = try Io.Dir.cwd().openFile(s.io, s.path, .{ .follow_symlinks = false });
+        defer file.close(s.io);
+        if (!unchanged(before, try file.stat(s.io))) return error.MailboxChanged;
+        var reader = file.reader(s.io, &.{});
+        const bytes = try reader.interface.allocRemaining(s.a, .unlimited);
         defer s.a.free(bytes);
-        const after = try Io.Dir.cwd().statFile(s.io, s.path, .{});
+        const after = try Io.Dir.cwd().statFile(s.io, s.path, .{ .follow_symlinks = false });
         if (!unchanged(before, after)) return error.MailboxChanged;
+        if (bytes.len != 0 and !std.mem.startsWith(u8, bytes, "From ")) return error.InvalidMailbox;
         errdefer s.stamp = null;
         s.stamp = after;
         if (s.current) |old| if (std.mem.eql(u8, old.bytes, bytes)) return;
@@ -295,6 +305,7 @@ const Store = struct {
         const s: *Store = @ptrCast(@alignCast(ctx));
         try s.mutex.lock(s.io);
         defer s.mutex.unlock(s.io);
+        if (s.stopping.load(.acquire)) return error.MailboxClosed;
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
         const a = arena.allocator();
@@ -315,7 +326,7 @@ const Store = struct {
             };
             return error.MessageUnavailable;
         }
-        if (!std.mem.eql(u8, op, "delete") or !std.mem.eql(u8, target, "mbox")) return error.BadControl;
+        if (!std.mem.eql(u8, op, "delete") or !std.mem.eql(u8, target, s.name)) return error.BadControl;
         var removed: std.ArrayList(usize) = .empty;
         while (args.next()) |arg| {
             const id = try number(arg);
@@ -338,17 +349,157 @@ const Store = struct {
     fn number(raw: Str) !usize {
         return std.fmt.parseInt(usize, std.mem.trimEnd(u8, raw, "/"), 10) catch error.BadControl;
     }
-    fn session(s: *Store, in: *Io.Reader, out: *Io.Writer) !void {
-        try s.mutex.lock(s.io);
-        const view = s.current.?;
-        view.refs += 1;
+    fn close(s: *Store) void {
+        s.mutex.lockUncancelable(s.io);
+        s.stopping.store(true, .release);
         s.mutex.unlock(s.io);
-        defer {
-            s.mutex.lockUncancelable(s.io);
-            view.release(s.a);
-            s.mutex.unlock(s.io);
+        if (s.worker) |*task| task.cancel(s.io) catch {};
+        s.release();
+    }
+
+    fn release(s: *Store) void {
+        s.refs -= 1;
+        if (s.refs != 0) return;
+        if (s.current) |view| view.release(s.a);
+        s.a.free(s.name);
+        s.a.free(s.path);
+        s.a.destroy(s);
+    }
+};
+
+// The service holds one reference to each named store. Each 9P session
+// also retains the stores and immutable trees visible at attach, so close
+// cannot invalidate readers or retarget a stale control handle.
+const Registry = struct {
+    io: Io,
+    a: Alloc,
+    user: Str,
+    dir: Str,
+    mount: Str,
+    debug: bool,
+    plumber: ?Str = null,
+    mutex: Io.Mutex = .init,
+    stores: std.ArrayList(*Store) = .empty,
+
+    fn deinit(r: *Registry) void {
+        for (r.stores.items) |s| s.close();
+        r.stores.deinit(r.a);
+    }
+
+    fn add(r: *Registry, path: Str, name: Str) !void {
+        for (r.stores.items) |s| {
+            if (std.mem.eql(u8, s.name, name)) return error.MailboxNameInUse;
+            if (std.mem.eql(u8, s.path, path)) return error.MailboxInUse;
         }
-        try view.image.session(in, out);
+        try r.stores.ensureUnusedCapacity(r.a, 1);
+        const store = try r.a.create(Store);
+        {
+            errdefer r.a.destroy(store);
+            const owned = try r.a.dupe(u8, path);
+            errdefer r.a.free(owned);
+            store.* = .{ .mount = r.mount, .io = r.io, .a = r.a, .path = owned, .user = r.user, .debug = r.debug, .name = try r.a.dupe(u8, name) };
+        }
+        errdefer store.close();
+        try store.refresh();
+        if (r.plumber) |address| {
+            const initial = store.current.?;
+            initial.refs += 1;
+            store.worker = r.io.concurrent(Store.watch, .{ store, initial, address }) catch |err| {
+                initial.release(r.a);
+                return err;
+            };
+        }
+        r.stores.appendAssumeCapacity(store);
+    }
+
+    const Lease = struct { store: *Store, view: *Snapshot };
+    const Connection = struct { registry: *Registry, leases: []const Lease };
+
+    fn valid(name: Str) bool {
+        return @import("post9p.zig").validName(name) and name[0] != '.' and std.mem.findAny(u8, name, ":!\r\n") == null;
+    }
+
+    fn control(ctx: *anyopaque, command: Str) anyerror!void {
+        const conn: *Connection = @ptrCast(@alignCast(ctx));
+        const r = conn.registry;
+        var args = std.mem.tokenizeAny(u8, command, " \t\r\n");
+        const op = args.next() orelse return error.BadControl;
+        const target = args.next() orelse return error.BadControl;
+        try r.mutex.lock(r.io);
+        defer r.mutex.unlock(r.io);
+        if (std.mem.eql(u8, op, "open")) {
+            const base = std.fs.path.basename(target);
+            const name = args.next() orelse base;
+            if (!valid(base) or !valid(name) or eq(name, "ctl") or args.next() != null) return error.BadMailboxName;
+            const file = try std.fs.path.join(r.a, &.{ r.dir, base });
+            defer r.a.free(file);
+            if (!std.mem.eql(u8, target, base) and !std.mem.eql(u8, target, file)) return error.BadMailboxName;
+            return r.add(file, name);
+        }
+        for (r.stores.items, 0..) |s, i| {
+            if (!std.mem.eql(u8, s.name, target)) continue;
+            for (conn.leases) |lease| {
+                if (lease.store != s) continue;
+                if (std.mem.eql(u8, op, "close")) {
+                    _ = r.stores.orderedRemove(i);
+                    s.close();
+                    return;
+                }
+                if (std.mem.eql(u8, op, "delete")) return Store.control(s, command);
+                return error.BadControl;
+            }
+            return error.MailboxChanged;
+        }
+        if (!std.mem.eql(u8, op, "close")) return error.BadControl;
+    }
+
+    fn session(r: *Registry, in: *Io.Reader, out: *Io.Writer) !void {
+        var arena = std.heap.ArenaAllocator.init(r.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tree = Tree{ .a = a, .user = r.user };
+        _ = try tree.add(0, ".", null);
+        const ctl = try tree.add(0, "ctl", "");
+        var leases: std.ArrayList(Lease) = .empty;
+        defer {
+            r.mutex.lockUncancelable(r.io);
+            defer r.mutex.unlock(r.io);
+            for (leases.items) |lease| {
+                lease.store.mutex.lockUncancelable(r.io);
+                lease.view.release(r.a);
+                lease.store.mutex.unlock(r.io);
+                lease.store.release();
+            }
+        }
+        {
+            try r.mutex.lock(r.io);
+            defer r.mutex.unlock(r.io);
+            try leases.ensureTotalCapacity(a, r.stores.items.len);
+            for (r.stores.items) |s| {
+                try s.mutex.lock(r.io);
+                defer s.mutex.unlock(r.io);
+                const view = s.current.?;
+                view.refs += 1;
+                s.refs += 1;
+                leases.appendAssumeCapacity(.{ .store = s, .view = view });
+            }
+        }
+        var conn = Connection{ .registry = r, .leases = leases.items };
+        tree.entries.items[ctl].stat.mode = 0o600;
+        tree.entries.items[ctl].writer = .{ .context = &conn, .write = control };
+        for (leases.items) |lease| {
+            const offset = tree.entries.items.len - 1;
+            const entries = lease.view.image.entries[1..];
+            try tree.entries.ensureUnusedCapacity(a, entries.len);
+            for (entries) |entry| {
+                var e = entry;
+                if (e.parent != 0) e.parent += offset;
+                e.stat.qid.path += offset;
+                tree.entries.appendAssumeCapacity(e);
+            }
+        }
+        const image = ram.Image{ .allocator = r.a, .name = "upas/fs", .debug = r.debug, .disk = .memory(r.io, ""), .entries = tree.entries.items };
+        try image.session(in, out);
     }
 };
 
@@ -379,39 +530,23 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
             else => return error.Usage,
         };
     }
-    var t = Tree{ .a = a, .user = user };
-    _ = try t.add(0, ".", null);
-    if (path != null or !nodflt) {
-        const file = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
-        var store = Store{ .mount = mount, .io = io, .a = gpa, .path = file, .user = user, .debug = debug };
-        try store.refresh();
-        defer store.current.?.release(gpa);
-        if (service) |name| {
-            var worker: ?Io.Future(Io.Cancelable!void) = null;
-            defer if (worker) |*task| {
-                store.stopping.store(true, .release);
-                task.cancel(io) catch {};
-            };
-            if (plumbing) {
-                const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
-                const address = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns});
-                const initial = store.current.?;
-                initial.refs += 1;
-                worker = io.concurrent(Store.watch, .{ &store, initial, address }) catch |err| {
-                    initial.release(gpa);
-                    return err;
-                };
-            }
-            try @import("post9p.zig").serve(io, gpa, user, env, name, &store, Store.session);
-        } else {
-            var buf: [8192 + 24]u8 = undefined;
-            var input = Io.File.stdin().readerStreaming(io, &buf);
-            try store.session(&input.interface, out);
-        }
-        return 0;
+    const path_arg = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
+    var cwd: [Io.Dir.max_path_bytes]u8 = undefined;
+    const file = try std.fs.path.resolve(a, &.{ cwd[0..try std.process.currentPath(io, &cwd)], path_arg });
+    var registry = Registry{ .io = io, .a = gpa, .user = user, .debug = debug, .mount = mount, .dir = std.fs.path.dirname(file) orelse return error.InvalidMailbox };
+    defer registry.deinit();
+    if (service != null and plumbing) {
+        const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+        registry.plumber = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns});
     }
-    const image = ram.Image{ .allocator = gpa, .name = "upas/fs", .debug = debug, .disk = .memory(io, ""), .entries = t.entries.items };
-    try image.serve(user, env, service, out);
+    if (path != null or !nodflt) try registry.add(file, "mbox");
+    if (service) |name| {
+        try @import("post9p.zig").serve(io, gpa, user, env, name, &registry, Registry.session);
+    } else {
+        var buf: [8192 + 24]u8 = undefined;
+        var input = Io.File.stdin().readerStreaming(io, &buf);
+        try registry.session(&input.interface, out);
+    }
     return 0;
 }
 
@@ -423,7 +558,7 @@ test "mailfs notifies subscribers using the configured mount name and envelope s
     var message = try mailbox.Message.parse(a, "From fixture Mon Jan 02 01:02:03 UTC 2006\nSubject: Test\n\ntext\n", 0);
     message.remote_id = 17;
     var output = Io.Writer.Allocating.init(a);
-    try notice(&output.writer, "Mail/", &message, false);
+    try notice(&output.writer, "Mail/", "mbox", &message, false);
     var pending: Str = output.written();
     const frame = try @import("plumb.zig").Message.unpack(a, &pending);
     try t.expectEqualStrings("Mail/mbox/17", frame.data);

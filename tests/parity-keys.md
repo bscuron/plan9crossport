@@ -151,9 +151,14 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   through the bar, giving `Fd18 19` then `Fi18 28` and the inverse.
   Opening event on a dirty file removed the file commands with
   `Ed37 47` and `Ei37 38`. The port now matches these records. In
-  a separate trace upstream delayed rebuilding after `clean` until
-  the next click. The port redraws at once, so the timing and origin
-  of that particular cleanup and ordering relative to typing can differ.
+  a separate trace, typing xyz with menu enabled gave Kd and Ki
+  before the three KI events. Then clean emitted nothing until the
+  next click, which gave Md and Mi. Replacing the keyboard input with
+  a body write, ending the typing with a newline, or reading body
+  before clean instead produced Fd and Fi immediately on clean.
+  Both editors now match these four private X11 traces. The port
+  previously emitted KI before the menu and removed Undo Put at once
+  using the previous edit's origin.
 - **FS-06** Held a single read/write 9P fid on `1/addr` throughout
   the comparison. After setting `#6,#9`, typing `xyz` before
   `word abc` kept the address at 6,9 upstream. The port previously

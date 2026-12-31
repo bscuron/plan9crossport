@@ -226,3 +226,22 @@ draft and mailbox stayed open until the second Del. The Zig client now
 tracks child windows and requests Acme's checked del for each of them.
 The plumb case in tests/acme-mail.py checks this with an unsent synthetic
 draft and verifies shutdown of the local plumber subscriptions.
+
+The pinned upas/fs fs.c root ctl accepts open path [name], close name
+and delete name id... . The installed tree has no upas/fs executable
+for differential testing. tests/acme-mailfs.sh exercises those operations
+against synthetic mboxes, including -n with no default mailbox. Runtime
+opens are limited to existing regular, single-link mboxes beside the
+configured file (under HOME/mail for -n). New 9P connections see changes
+to the mailbox list. A connection keeps its original directory snapshot,
+and control handles cannot target a replacement store after close. Remote
+mail stores, quoted paths and creating new mailboxes via open remain out
+of scope for this test.
+
+With a private 9P tree and two synthetic messages, installed Mail stored
+opened Mail/stored/ and listed message 2 before 1. The named mode of
+tests/acme-mail.py checks an existing store and new sibling paths with
+an explicit alias. Mail leaves shared stores open and releases the
+aliases it creates on exit. A collision with mbox chooses mbox-0.
+The dynamic open case uses the Zig root ctl. The original source opens
+the per-box ctl first, which cannot exist yet for a new local store.
