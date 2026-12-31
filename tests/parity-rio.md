@@ -100,3 +100,20 @@ hidden-window restoration passed on both managers.
   Shift-Control and button 2 displayed a 647×20 version popup in the
   reference and a 35×36 desktop menu in the port. The probes now agree.
   X11 ImageText8 labels are still limited to 255 bytes.
+
+* RIO-30 and 33. `tests/rio.sh` checks separate New commands on both
+  Xvfb screens, shared desktop changes, and restart requested through
+  the second screen. New no longer needs an artificial sweep for
+  xmessage. The reference exposed a one-pixel shift on restart in the
+  port. A client with a one-pixel native border at (100,60) had content
+  at (101,61) before management, (100,60) while managed, (100,60)
+  after restart and (101,61) after exit. Both now match these positions.
+  The Zig manager still restarts its event loop in-process.
+* RIO-34 to 37. Run `python3 tests/rio-tools.py PREFIX` to repeat the
+  restart, xshove and winwatch checks. The reference on a 1280×800
+  display opened winwatch at 900×600 in eaffff. It added a newly
+  launched xmessage during continuous motion, while Zig had waited
+  for a full second of inactivity and opened at 240×320 in dfffff.
+  xshove geometry used base-zero conversion in the reference, including
+  octal 0200 and hexadecimal 0x80 for width 128. Zig had parsed 0200
+  as decimal and rejected 0x80. Both pass the updated checks.
