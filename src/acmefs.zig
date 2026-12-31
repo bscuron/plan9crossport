@@ -4903,7 +4903,7 @@ const View = struct {
     // Acme completes the last path component at the caret. Resolve relative
     // paths in the window's directory, including when editing its file tag.
     fn completePath(v: *View, w: ?*Window, text: Str, where: Range, entry: bool) !void {
-        if (where.end < text.len and text[where.end] > ' ') return;
+        if (where.end < text.len and text[where.end] > ' ') return v.applyCompletion(w, where, entry, "");
         const h = v.host;
         var start = where.start;
         while (start > 0 and text[start - 1] > ' ') start -= 1;
@@ -4914,7 +4914,15 @@ const View = struct {
         const directory = if (component == 0) "." else token[0..component];
         const dir = if (entry and v.header != null) try h.a.dupe(u8, directory) else try v.editPath(w.?, h.a, directory);
         defer h.a.free(dir);
-        var result = try @import("complete.zig").complete(h.a, h.io, .cwd(), dir, prefix) orelse return;
+        var result = (@import("complete.zig").complete(h.a, h.io, .cwd(), dir, prefix) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            var buf: [256]u8 = undefined;
+            try v.applyCompletion(w, where, entry, "");
+            return h.warn("error attempting completion: {s}\n", .{Host.reason(@errorName(err), &buf)});
+        }) orelse {
+            try v.applyCompletion(w, where, entry, "");
+            return h.output(0, "error attempting completion: empty directory\n");
+        };
         defer result.deinit();
         if (!result.advance) {
             var message = Io.Writer.Allocating.init(h.a);
@@ -4922,12 +4930,19 @@ const View = struct {
             const sep: Str = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
             try message.writer.print("{s}{s}{s}*{s}\n", .{ dir, sep, prefix, if (result.nmatch == 0) ": no matches in:" else "" });
             for (result.filename) |item| try message.writer.print(" {s}\n", .{item});
-            return h.output(if (w) |owner| owner.id else 0, message.written());
+            try v.applyCompletion(w, where, entry, "");
+            return h.output(0, message.written());
         }
-        const suffix = result.string orelse return;
+        const suffix = result.string orelse "";
         if (!std.unicode.utf8ValidateSlice(suffix) or std.mem.findAny(u8, suffix, "\r\n") != null) return error.InvalidFilename;
+        return v.applyCompletion(w, where, entry, suffix);
+    }
+    // texttype cuts an active selection before calling textcomplete.
+    // Apply both operations as one change so a single Undo restores it.
+    fn applyCompletion(v: *View, w: ?*Window, where: Range, entry: bool, suffix: Str) !void {
+        if (where.start == where.end and suffix.len == 0) return;
         if (entry) return v.changeEntry(w, where.start, where.end, suffix);
-        try w.?.replace(h, where, suffix);
+        try w.?.replace(v.host, where, suffix);
         try v.reveal(w.?);
     }
     fn snarfTyping(v: *View, k: u32, text: Str, selection: Range) bool {
@@ -9154,6 +9169,7 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     const w = try h.create(name);
     try w.replace(&h, zero, "open wo");
     try v.key(6);
@@ -9173,6 +9189,18 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     for (" work/do") |ch| try v.key(ch);
     try v.key(0xf014);
     try t.expect(std.mem.endsWith(u8, w.tag.items, " work/dog "));
+    v.tagging = false;
+    try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, "work/cabad");
+    w.dot = .{ .start = 7, .end = 10 };
+    try v.key(6);
+    try t.expectEqualStrings("work/ca", w.doc.body.items);
+    try t.expectEqualStrings("bad", try v.clip.read(a));
+    try t.expectEqualStrings("+Errors", try h.get(h.error_window.?).?.path());
+    try v.key(26);
+    try t.expectEqualStrings("work/cabad", w.doc.body.items);
+    try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, "absent/name");
+    try v.key(0xf014);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "error attempting completion: No such file or directory\n"));
 }
 
 test "Acme Escape selects recent typing until navigation or an external edit" {
