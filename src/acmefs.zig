@@ -71,6 +71,8 @@ const Window = struct {
     tag: Buffer = .empty,
     events: Buffer = .empty,
     addr: Range = zero,
+    search_limit: ?Range = null,
+    addr_open: usize = 0,
     dot: Range = zero,
     dirty: bool = false,
     isdir: bool = false,
@@ -204,6 +206,7 @@ const Window = struct {
         w.crlf = false;
         w.stamp = null;
         w.addr = zero;
+        w.search_limit = null;
         w.dot = zero;
         w.origin = 0;
     }
@@ -224,6 +227,7 @@ const Window = struct {
         w.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
         w.stamp = before;
         w.addr = zero;
+        w.search_limit = null;
         w.dot = zero;
         w.origin = 0;
     }
@@ -302,6 +306,8 @@ const Window = struct {
                 if (eq(face, "fix") or eq(face, h.fonts[1])) w.fixed = true else if (eq(face, "var") or eq(face, h.fonts[0])) w.fixed = false else return error.BadFont;
             } else if (eq(line, "dot=addr")) {
                 w.dot = w.addr;
+            } else if (eq(line, "limit=addr")) {
+                w.search_limit = w.addr;
             } else if (eq(line, "addr=dot")) {
                 w.addr = w.dot;
             } else if (eq(line, "delete") or eq(line, "del")) {
@@ -348,6 +354,10 @@ const Window = struct {
         for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
             if (pos.* >= where.start) pos.* = where.start + text.len + (pos.* -| where.end);
         }
+        if (w.search_limit) |*limit| {
+            if (limit.start > where.start) limit.start = where.start + (if (limit.start >= where.end) text.len + (limit.start - where.end) else 0);
+            if (limit.end >= where.start) limit.end = where.start + text.len + (limit.end -| where.end);
+        }
         if (w.origin > where.start) w.origin = where.start;
         w.dirty = true;
     }
@@ -372,7 +382,7 @@ const Window = struct {
         h.changed = true;
         switch (kind) {
             .ctl => try w.control(h, bytes),
-            .addr => w.addr = try @import("sam.zig").resolveAddress(h.a, w.body.items, w.addr, bytes),
+            .addr => w.addr = try @import("sam.zig").resolveAddressWithin(h.a, w.body.items, w.addr, bytes, w.search_limit),
             .tag => try w.tag.appendSlice(h.a, bytes),
             .body => try w.edit(h, .{ .start = w.body.items.len, .end = w.body.items.len }, bytes),
             .data, .xdata => try w.edit(h, w.addr, bytes),
@@ -636,6 +646,7 @@ const Session = struct {
         }
     }
     fn drop(s: *Session, f: Fid) void {
+        if (f.node.kind == .addr and f.mode != null) s.h.windows.items[f.node.id - 1].addr_open -= 1;
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
             s.h.log_readers -= 1;
@@ -794,6 +805,11 @@ const Session = struct {
                     h.log_readers += 1;
                 }
                 if (n.kind == .rdsel or n.kind == .wrsel) try f.openSelection(h, h.get(n.id).?);
+                if (n.kind == .addr) {
+                    const w = h.get(n.id).?;
+                    if (w.addr_open == 0) w.search_limit = null;
+                    w.addr_open += 1;
+                }
                 if (n.kind == .event) h.get(n.id).?.readers += 1;
                 f.mode = mode;
                 return .{ .kind = .Ropen, .qid = n.qid(), .iounit = s.limit - 24 };
@@ -2899,4 +2915,32 @@ test "Acme ctl locks belong to an open fid and release on clunk or disconnect" {
     try t.expectEqual(&other, w.ctl_owner.?);
     other.reset();
     try t.expect(w.ctl_owner == null);
+}
+
+test "Acme limit=addr scopes forward and backward searches to the open address" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.write(&h, .body, "λaλaλ");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .addr, .id = w.id } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 2 }, h.io);
+    try w.write(&h, .addr, "#1,#4");
+    try w.control(&h, "limit=addr");
+    try w.write(&h, .addr, "0");
+    try w.write(&h, .addr, "/λ/");
+    try t.expectEqual(Range{ .start = 3, .end = 5 }, w.addr);
+    try t.expectError(error.Search, w.write(&h, .addr, "/λ/"));
+    try w.write(&h, .addr, "$");
+    try w.write(&h, .addr, "?λ?");
+    try t.expectEqual(Range{ .start = 3, .end = 5 }, w.addr);
+    try w.write(&h, .data, "b");
+    try t.expectError(error.Search, w.write(&h, .addr, "/λ/"));
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .addr, .id = w.id } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 2 }, h.io);
+    try w.write(&h, .addr, "/λ/");
+    try t.expectEqual(Range{ .start = 5, .end = 7 }, w.addr);
 }
