@@ -72,14 +72,7 @@ fn readLines(in: *Io.Reader, out: *Io.Writer, limit: ?*u32) !bool {
 // lib9 atoi parses a signed long with strtol(..., 0), then narrows to
 // int. A nonpositive count never enters either of uniq's skip loops.
 fn lineCount(text: []const u8) u32 {
-    var digits = std.mem.trimStart(u8, text, &std.ascii.whitespace);
-    const negative = std.mem.startsWith(u8, digits, "-");
-    if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
-    if (digits.len == 0 or !std.ascii.isDigit(digits[0])) return 0;
-    const n = @import("filesystem.zig").number64(digits, 0);
-    const limit: u64 = @as(u64, std.math.maxInt(i64)) + @as(u64, @intFromBool(negative));
-    const magnitude: u32 = @truncate(@min(n, limit));
-    const count: i32 = @bitCast(if (negative) 0 -% magnitude else magnitude);
+    const count = @import("strtol.zig").atoi(text);
     return @intCast(@max(0, count));
 }
 
