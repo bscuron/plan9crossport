@@ -43,6 +43,26 @@ pub fn write(out: *Io.Writer, value: u21) !void {
     const n = runetochar(&buf, value);
     try out.writeAll(buf[0..n]);
 }
+
+// lib9's %s stops on NUL and runs each complete rune through
+// chartorune and runetochar. Invalid bytes become Runeerror, but a
+// truncated final rune (including an invalid lead) is omitted.
+pub fn writeFmtString(out: *Io.Writer, bytes: []const u8) !void {
+    const s = std.mem.sliceTo(bytes, 0);
+    if (std.unicode.utf8ValidateSlice(s)) return out.writeAll(s);
+    var input = Io.Reader.fixed(s);
+    while (try read(&input)) |r| try write(out, r.value);
+}
+
+test "lib9 string output stops at NUL and incomplete final runes" {
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try writeFmtString(&out, "a\x00b");
+    try writeFmtString(&out, "é\x80x\xffb");
+    try writeFmtString(&out, "\xe2\x82");
+    try std.testing.expectEqualStrings("aé�x", out.buffered());
+}
+
 test "invalid leads consume one byte and incomplete stream tails stop" {
     var input = Io.Reader.fixed("\x80a\xed\xa0\x80\xe2\x82");
     try std.testing.expectEqual(bad, (try read(&input)).?);
