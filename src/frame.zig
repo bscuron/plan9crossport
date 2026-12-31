@@ -11,7 +11,15 @@ pub const Scroll = struct {
     call: *const fn (*Frame, i32, ?*anyopaque) anyerror!void,
     context: ?*anyopaque = null,
 };
+pub const Sweep = struct {
+    start: usize,
+    end: usize,
+    color: u32,
+};
 pub const Palette = struct {
+    // A temporary execute or look sweep overlays the primary selection.
+    sweep: ?Sweep = null,
+    tick_margin: bool = false,
     back: u32 = 0xffffffff,
     high: u32 = 0xccccffff,
     text: u32 = 0x000000ff,
@@ -201,14 +209,17 @@ pub const Frame = struct {
     pub fn redraw(f: *Frame, dst: Image, colors: Palette, tick: bool) !void {
         paint(dst, f.r, colors.back);
         f.paintSelection(dst, f.pointOfChar(f.p0), f.pointOfChar(f.p1), colors.high);
+        if (colors.sweep) |s| f.paintSelection(dst, f.pointOfChar(s.start), f.pointOfChar(s.end), s.color);
         for (f.cells.items, 0..) |c, i| {
             if (c.rune == '\n' or c.rune == '\t' or (f.join_crlf and c.rune == '\r' and c.width == 0)) continue;
-            if (try f.font.glyph(c.rune)) |g| g.render(dst, c.point, f.r, if (f.p0 <= i and i < f.p1) colors.htext else colors.text);
+            const swept = if (colors.sweep) |s| s.start <= i and i < s.end else false;
+            const ink = if (swept) 0xffffffff else if (f.p0 <= i and i < f.p1) colors.htext else colors.text;
+            if (try f.font.glyph(c.rune)) |g| g.render(dst, c.point, f.r, ink);
         }
         if (tick and f.p0 == f.p1) {
             const p = f.pointOfChar(f.p0);
             if (!draw.ptinrect(p, f.r)) return;
-            const x = @max(f.r.min.x, p.x - 1);
+            const x = if (colors.tick_margin) p.x - 1 else @max(f.r.min.x, p.x - 1);
             const right = @min(x + 3, f.r.max.x);
             const y = p.y + f.font.height;
             paint(dst, draw.Rect(x, p.y, right, @min(y, p.y + 3)), colors.text);
