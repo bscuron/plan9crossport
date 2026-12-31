@@ -105,21 +105,9 @@ pub const Object = struct {
     value: Str,
     stream: ?Str = null,
     pub fn contents(o: Object, a: Alloc) !Str {
-        const data = o.stream orelse return error.MissingStream;
-        var filter = get(o.value, "/Filter");
-        if (filter.len == 0) return data;
-        if (starts(filter, "[")) {
-            var l = Lexer.array(filter);
-            filter = l.next() orelse return data;
-            if (l.next() != null) return error.UnsupportedFilter;
-        }
-        if (!eq(filter, "/FlateDecode") and !eq(filter, "/Fl")) return error.UnsupportedFilter;
-        var input = Io.Reader.fixed(data);
-        const flate = std.compress.flate;
-        const window = try a.alloc(u8, flate.max_window_len);
-        defer a.free(window);
-        var decoder = flate.Decompress.init(&input, .zlib, window);
-        return decoder.reader.allocRemaining(a, .limited(128 * 1024 * 1024));
+        const result = try @import("filters.zig").decode(a, o);
+        if (result.jpeg) return error.UnsupportedFilter;
+        return result.data;
     }
 };
 pub const Page = struct {
