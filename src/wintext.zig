@@ -21,11 +21,83 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, env: *const std.process.Envi
     }
     const tmux: Str = env.get("TMUX") orelse "";
     if (tmux.len > 0) {
-        var child = try std.process.spawn(io, .{ .argv = &.{ "tmux", "capture-pane", "-p" }, .environ_map = env });
-        defer child.kill(io);
-        _ = try child.wait(io);
+        const result = try std.process.run(a, io, .{ .argv = &.{ "tmux", "capture-pane", "-p" }, .environ_map = env });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        try out.writeAll(result.stdout);
+        if (result.stderr.len != 0) try Io.File.stderr().writeStreamingAll(io, result.stderr);
         return 0;
     }
     try out.writeAll("no running window found\n");
     return 1;
+}
+
+fn prompted(line: Str) ?Str {
+    const space = std.mem.indexOfAny(u8, line, " \t") orelse return null;
+    if (space == 0 or std.mem.indexOfScalar(u8, "%;$#", line[space - 1]) == null) return null;
+    const cmd = std.mem.trimStart(u8, line[space..], " \t");
+    if (cmd.len == 0 or cmd[0] == '"') return null;
+    return cmd;
+}
+
+fn history(a: std.mem.Allocator, gpa: std.mem.Allocator, text: Str, args: []const [:0]const u8, out: *Io.Writer) !?Str {
+    var pattern = Io.Writer.Allocating.init(a);
+    try pattern.writer.writeByte('^');
+    for (args, 0..) |arg, i| {
+        if (i != 0) try pattern.writer.writeByte(' ');
+        try pattern.writer.writeAll(arg);
+    }
+    var regex = try @import("regexp.zig").compile(gpa, pattern.written(), .{});
+    defer regex.deinit();
+    var found: std.ArrayList(Str) = .empty;
+    var latest: std.StringHashMapUnmanaged(usize) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var last: ?Str = null;
+    while (lines.next()) |line| {
+        const cmd = prompted(line) orelse continue;
+        if (args.len > 0) {
+            if (try regex.find(cmd, 0) == null) continue;
+            try latest.put(a, cmd, found.items.len);
+            try found.append(a, cmd);
+        }
+        last = cmd;
+    }
+    if (args.len == 0) {
+        if (last) |cmd| try out.print("\t{s}\n", .{cmd});
+    } else for (found.items, 0..) |cmd, i| {
+        if (latest.get(cmd).? == i) try out.print("\t{s}\n", .{cmd});
+    }
+    return last;
+}
+pub fn quote(io: Io, gpa: std.mem.Allocator, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer, execute: bool) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text = Io.Writer.Allocating.init(a);
+    _ = try run(io, a, user, env, &text.writer);
+    var discard = Io.Writer.Discarding.init(&.{});
+    const cmd = try history(a, gpa, text.written(), args, if (execute) &discard.writer else out) orelse {
+        if (execute) std.debug.print("no such command found\n", .{});
+        return 1;
+    };
+    if (!execute) return 0;
+    var words = std.mem.tokenizeAny(u8, cmd, " \t");
+    var command = Io.Writer.Allocating.init(a);
+    while (words.next()) |word| {
+        if (command.written().len != 0) try command.writer.writeByte(' ');
+        try command.writer.writeAll(word);
+    }
+    const line = try a.dupeSentinel(u8, command.written(), 0);
+    std.debug.print("\t {s}\n", .{line});
+    return @import("rc.zig").run(io, gpa, env, &.{ "-c", line }, out);
+}
+
+test "quote lists distinct matching commands by their last occurrence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const last = try history(a, std.testing.allocator, "% echo one\nuser$ echo two\n# echo one\n; \"ignore\n% ls\n", &.{"e.*"}, &out.writer);
+    try std.testing.expectEqualStrings("echo one", last.?);
+    try std.testing.expectEqualStrings("\techo two\n\techo one\n", out.written());
 }
