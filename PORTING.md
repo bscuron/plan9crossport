@@ -74,7 +74,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/ps` | 1 | Partial (host ps or tasklist. Windows fields differ, native testing pending) |
 | `bin/psfonts` | 1 | Partial (psdownload wrapper, tested with the font map and resident list) |
 | `bin/psu` | 1 | Partial (host ps or tasklist. Windows fields differ, native testing pending) |
-| `bin/psv` | 1 | Partial (shares native offscreen page rendering for tr2post documents. Interactive viewer pending) |
+| `bin/psv` | 1 | Partial (shares offscreen and interactive page rendering for tr2post documents. General PostScript pending) |
 | `bin/quote1` | 1 | Partial (prompt filtering and history from wintext) |
 | `bin/quote2` | 1 | Partial (shares rc limitations) |
 | `bin/samsave` | 1 | Partial (force and terminal confirmation) |
@@ -209,8 +209,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
-| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO and troff streams, reversal, resolution, native tr2post text and drawings, text2post text runs, tabs and offsets, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode and DCTDecode in grayscale, X11, AppKit and Win32 pan, zoom and page navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and menus pending) |
-| `src/cmd/paint` | 3 | Partial (X11, AppKit and Win32 brush strokes, flood fill, expanding canvas, palette, zoom, pan, undo and file I/O. Command entry uses the window title. Pipeline commands, resizing and other displays pending) |
+| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO and troff streams, reversal, resolution, native tr2post text and drawings, text2post text runs, tabs and offsets, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode and DCTDecode in grayscale, X11, AppKit and Win32 pan, zoom, live resizing and page navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and menus pending) |
+| `src/cmd/paint` | 3 | Partial (X11, AppKit and Win32 brush strokes, flood fill, expanding canvas, palette, zoom, pan, live resizing, undo and file I/O. Command entry uses the window title. Pipeline commands and other displays pending) |
 | `src/cmd/pbd.c` | 1 | Partial. Current directory basename. |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
 | `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout or in an X11, AppKit or Win32 window. Pause, server mode, non-ASCII glyphs and pixel parity pending) |
