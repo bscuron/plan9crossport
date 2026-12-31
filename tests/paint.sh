@@ -312,9 +312,16 @@ with tempfile.TemporaryDirectory() as tmp:
             time.sleep(.02)
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(tmp+'/plot')
-            s.sendall(instructions)
+            # A live producer can wait for the first pause frame without
+            # finishing the program or closing its namespace connection.
+            import select
+            s.sendall(instructions.split(b'co blue')[0])
+            assert select.select([p.stdout],[],[],4)[0], "plot buffered the first frame until EOF"
+            first=os.read(p.stdout.fileno(),4096)
+            assert first.startswith(b'compressed\n')
+            s.sendall(b'co blue'+instructions.split(b'co blue')[1])
         data,_=p.communicate(timeout=4)
-        assert p.returncode==0 and data==expected and not os.path.exists(tmp+'/plot')
+        assert p.returncode==0 and first+data==expected and not os.path.exists(tmp+'/plot')
     finally:
         if p.poll() is None: p.kill()
         p.wait()
