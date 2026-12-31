@@ -75,11 +75,15 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["rio", "-version"])
     for order in ("<", ">"):
         (cwd / "box.o").write_bytes(dwarf_fixture(order))
-        run(nine, ["acidtypes", "box.o"], output=(
+        definitions = run(nine, ["acidtypes", "box.o"], output=(
             b"\n//\n// symbols for box.o\n//\n\nsizeofstruct_Box = 4;\naggr struct_Box {\n"
             b"\t'D' 0 x;\n};\n\ndefn struct_Box(addr) { indent_struct_Box(addr, \"\"); }\n"
             b"defn indent_struct_Box(addr, indent) {\n\tcomplex struct_Box addr;\n"
             b'\tprint(indent, "x\t", addr.x, "\\n");\n};\n\n'))
+        (cwd / "box.acid").write_bytes(definitions.stdout)
+        run(nine, ["acid", "-l", "box.acid"], b"print(sizeofstruct_Box)\nwhatis struct_Box\n",
+            output=(b"acid; 0x00000004\nacid; complex struct_Box {\n\t'D' 0 x;\n};\n"
+                    b'defn struct_Box(addr) {\n\tindent_struct_Box(addr,"");\n}\nacid; \n'))
         (cwd / "stabs.o").write_bytes(stabs_fixture(order))
         result = run(nine, ["acidtypes", "stabs.o"], output=None)
         if b"'D' 32 y;" not in result.stdout or not result.stdout.endswith(b"complex Pt pt;\n"):
