@@ -191,6 +191,28 @@ const Window = struct {
         w.join_next = false;
         return w.replaceFrom(h, where, data, 'K');
     }
+    // Coalesce the current keyboard run in history, while publishing
+    // each insertion or erase separately to 9P event readers and Zerox.
+    fn typedReplace(w: *Window, h: *Host, where: Range, data: Str, extend: bool) !void {
+        const d = w.doc;
+        if (extend and d.revision != 0 and d.revision == d.changes.items.len and d.saved_revision != d.revision) {
+            const c = &d.changes.items[d.revision - 1];
+            if (!c.rename and c.at <= where.start and c.at + c.after.items.len == where.end) {
+                const retained = where.start - c.at;
+                try c.after.ensureTotalCapacity(h.a, retained + data.len);
+                try w.editFrom(h, where, data, 'K');
+                c.after.shrinkRetainingCapacity(retained);
+                c.after.appendSliceAssumeCapacity(data);
+                if (c.after.items.len == 0 and c.before.len == 0) {
+                    d.changes.pop().?.free(h.a);
+                    d.revision -= 1;
+                    d.dirty = d.saved_revision != d.revision;
+                }
+                return;
+            }
+        }
+        try w.replace(h, where, data);
+    }
     fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
         if (where.start == where.end and data.len == 0) return;
         const old = try h.a.dupe(u8, w.doc.body.items[where.start..where.end]);
@@ -221,16 +243,6 @@ const Window = struct {
         while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(h.a);
         const continued = w.join_next and w.doc.revision > 0 and w.doc.saved_revision != w.doc.revision;
         w.join_next = false;
-        if (w.doc.revision >= 1024 and !continued) {
-            // Trim only on an undo boundary. A long nomark batch must
-            // remain reversible even if it spans the history limit.
-            var discard: usize = 1;
-            while (discard < w.doc.revision and w.doc.changes.items[discard].continued) discard += 1;
-            for (w.doc.changes.items[0..discard]) |c| c.free(h.a);
-            w.doc.changes.replaceRangeAssumeCapacity(0, discard, &.{});
-            w.doc.revision -= discard;
-            if (w.doc.saved_revision) |n| w.doc.saved_revision = if (n < discard) null else n - discard;
-        }
         w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name });
         w.doc.revision += 1;
     }
@@ -248,8 +260,7 @@ const Window = struct {
                 w.doc.warned = false;
             } else {
                 try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
-                const pos = c.at + to.len;
-                w.dot = .{ .start = pos, .end = pos };
+                w.dot = .{ .start = c.at, .end = c.at + to.len };
             }
             if (c.file_crlf) |crlf| {
                 w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1].file_crlf = w.doc.crlf;
@@ -738,6 +749,7 @@ const Host = struct {
     error_window: ?u32 = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
+    click_focus: bool = false,
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
@@ -1451,6 +1463,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         if (eq(arg, "--")) break;
         for (arg[1..], 2..) |flag, next| switch (flag) {
             'a' => h.autoindent = true,
+            'b' => h.click_focus = true,
             'r' => h.reverse_scroll = true,
             'c', 'W', 'f', 'F', 'l' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
@@ -1574,6 +1587,7 @@ const View = struct {
     header_heights: [9]i32 = @splat(0),
     target: Image,
     warp: ?draw.Point = null,
+    pointer: ?draw.Point = null,
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
@@ -3119,16 +3133,16 @@ const View = struct {
     fn cursorRight(text: Str, pos: usize) usize {
         return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else advance(text, pos, 1);
     }
-    fn insertBreak(v: *View, w: *Window, where: Range) !void {
+    fn insertBreak(v: *View, w: *Window, where: Range, extend: bool) !void {
         const linebreak: Str = if (w.doc.crlf) "\r\n" else "\n";
-        if (!(w.indent orelse v.host.autoindent)) return w.replace(v.host, where, linebreak);
+        if (!(w.indent orelse v.host.autoindent)) return w.typedReplace(v.host, where, linebreak, extend);
         const before = w.doc.body.items[0..where.start];
         const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
         var end = start;
         while (end < before.len and (before[end] == ' ' or before[end] == '\t')) end += 1;
         const data = try std.mem.concat(v.host.a, u8, &.{ linebreak, before[start..end] });
         defer v.host.a.free(data);
-        try w.replace(v.host, where, data);
+        try w.typedReplace(v.host, where, data, extend);
     }
     fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
         if (!w.doc.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
@@ -3246,6 +3260,49 @@ const View = struct {
         const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
         w.origin = advance(w.doc.body.items, w.origin, n);
     }
+    // rowtype chooses a Text at key time. Pointer motion changes neither
+    // the selection nor the keyboard insertion point within that Text.
+    fn typeKey(v: *View, k: u32) !void {
+        if (v.prompt != .none or v.host.click_focus) return v.key(k);
+        const point = v.pointer orelse return v.key(k);
+        if (!draw.ptinrect(point, v.target.r)) return;
+        if (point.y < v.headerHeight(0)) {
+            if (point.x < gutter) return;
+            v.focusHeader(0);
+        } else {
+            if (v.ncol == 0) return;
+            const i = v.hitColumn(point.x);
+            const pane_rect = v.pane(i);
+            if (point.x >= pane_rect.max.x) return;
+            if (point.y < v.bodyTop(i)) {
+                if (point.x < pane_rect.min.x + gutter) return;
+                v.focusHeader(1 + v.columnAt(i));
+            } else {
+                const w = v.paneWindow(i, point.y) orelse return;
+                const r = v.slot(i, w);
+                if (!draw.ptinrect(point, r)) return;
+                const tag_hit = point.y < r.min.y + v.fileHeight(w);
+                if (tag_hit and point.x < r.min.x + gutter) return;
+                if (v.focus != w.id) v.activate(w.id);
+                if (tag_hit and (!v.tagging or v.header != null)) {
+                    v.cursor = w.tag_dot.end;
+                    v.tag_anchor = w.tag_dot.start;
+                }
+                v.tagging = tag_hit;
+                v.header = null;
+            }
+        }
+        return v.key(k);
+    }
+    fn focusHeader(v: *View, index: usize) void {
+        if (v.tagging and v.header == index) return;
+        v.typed = null;
+        v.tagging = true;
+        v.header = index;
+        const dot = v.host.headers[index].dot;
+        v.cursor = dot.end;
+        v.tag_anchor = dot.start;
+    }
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         v.sweep = null;
@@ -3280,9 +3337,9 @@ const View = struct {
                 start = t.span.start;
             }
         }
-        if (v.tagging) try v.editEntry(w, k) else try v.bodyKey(w, k);
+        if (v.tagging) try v.editEntry(w, k) else try v.bodyKey(w, k, start < dot.start);
         switch (k) {
-            6, 8, 9, 10, 21, 23, 32...126, 127, 0xa0...0xefff, 0xf014, 0x10000...0x10ffff => {
+            8, 9, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
                     v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len };
             },
@@ -3292,7 +3349,7 @@ const View = struct {
     fn typingText(v: *View, w: *Window) Str {
         return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.tag.items else w.doc.body.items;
     }
-    fn bodyKey(v: *View, w: *Window, k: u32) !void {
+    fn bodyKey(v: *View, w: *Window, k: u32, extend: bool) !void {
         const text = w.doc.body.items;
         var where = w.dot;
         var buf: [4]u8 = undefined;
@@ -3360,7 +3417,7 @@ const View = struct {
                 };
                 w.dot = .{ .start = pos, .end = pos };
             },
-            10 => try v.insertBreak(w, where),
+            10 => try v.insertBreak(w, where, extend),
             8, 127, 21, 23, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (k == 8 or k == 127) {
                     if (where.start == where.end) {
@@ -3369,7 +3426,7 @@ const View = struct {
                 } else if (k == 21 or k == 23) {
                     if (where.start == where.end) where.start = @max(@min(where.start, w.origin), eraseStart(text, where.start, k));
                 } else try @import("utf.zig").write(&writer, @intCast(k));
-                try w.replace(v.host, where, writer.buffered());
+                try w.typedReplace(v.host, where, writer.buffered(), extend);
             },
             else => return,
         }
@@ -3753,6 +3810,7 @@ const View = struct {
             v.chord = false;
             return;
         }
+        v.pointer = draw.Pt(event.x, event.y);
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
@@ -3916,7 +3974,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             switch (event) {
                 .key => |k| {
-                    try view.key(k);
+                    try view.typeKey(k);
                     repaint = true;
                 },
                 .mouse => |m| {
@@ -3964,6 +4022,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         if (repaint) try x.present(view.target);
         if (view.warp) |pt| {
             view.warp = null;
+            view.pointer = pt;
             x.warp(pt);
         }
         repaint = false;
@@ -4275,7 +4334,7 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try v.key(8);
     try t.expectEqualStrings("a  β", w.doc.body.items);
     try v.key(26);
-    try v.key(0xf011);
+    try t.expectEqualStrings("\r\n", w.doc.body.items[w.dot.start..w.dot.end]);
     try t.expectEqual(1, w.dot.start);
     var f = try v.bodyFrame(w, v.bodyArea(0, w));
     defer f.deinit();
@@ -6223,4 +6282,77 @@ test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire onl
         try t.expectEqualStrings(if (cancel) "" else "NoCommandEnvironment", v.warning);
         try t.expectEqual(0, h.windows.items.len);
     }
+}
+
+test "Acme keyboard follows the pointer across text objects unless -b is set" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    v.ncol = 2;
+    const first = try v.newWindow();
+    v.selected = 1;
+    const second = try v.newWindow();
+    const y = 3 * v.top + 4;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 0 });
+    try v.typeKey('a');
+    try t.expectEqualStrings("a", first.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y - v.top, .time = 1 });
+    try v.typeKey('t');
+    try t.expect(std.mem.endsWith(u8, second.tag.items, "t"));
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y, .time = 2 });
+    try v.typeKey('b');
+    try t.expectEqualStrings("b", second.doc.body.items);
+    h.click_focus = true;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 3 });
+    try v.typeKey('c');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    h.click_focus = false;
+    try v.mouse(.{ .buttons = 0, .x = 5, .y = y - v.top, .time = 4 });
+    try v.typeKey('x');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = 5, .time = 5 });
+    try v.typeKey('r');
+    try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "r"));
+}
+
+test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    w.readers = 1;
+    for ("abcd\nxy") |ch| try v.key(ch);
+    try v.key(8);
+    try v.key('β');
+    try t.expectEqual(2, w.doc.revision);
+    try t.expect(std.mem.find(u8, w.events.items, "KD6 7") != null);
+    try v.key(26);
+    try t.expectEqualStrings("abcd\n", w.doc.body.items);
+    try v.key(25);
+    try t.expectEqualStrings("xβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('k');
+    try v.key(26);
+    try t.expectEqualStrings("xβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    try v.key(26);
+    try t.expect(!w.doc.dirty);
+    try v.key('x');
+    try v.key(8);
+    try t.expect(!w.doc.dirty);
+    w.readers = 0;
+    for (0..1025) |_| try w.replace(&h, zero, "x");
+    for (0..1025) |_| try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
 }
