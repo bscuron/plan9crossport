@@ -167,7 +167,7 @@ evaluator now handles these without attaching a shell or file handles.
 * CMD-49. Nonempty Edit arguments from a local sweep already submit
   immediately through selectedCommand. The one-word Edit prompt remains.
 
-Nested process and file operations and combined
+Compound process and file operations and combined
 undo across files remain open. Top-level process commands require local
 input or a matching delegated gesture.
 
@@ -179,3 +179,13 @@ These marks are still available in standalone sam. A group containing
 `3c/END/` followed by `1c/HI/` warned about the sequence, produced
 `HItwo\nonEND` and selected HI. Unordered edits now apply in reverse
 with rune addresses constrained to the current document at each step.
+
+CMD-42 (partial). In plan9port, applying `,x/one/|tr a-z A-Z` to
+the three-line fixture uppercases both matches. In a fresh window,
+`,g/two/ 2w export` saves the second line and `,x/one/r export`
+replaces each match with its contents including the newline. A separate
+`,g/two/e export` loads the entire file. tests/acme-edit.py drives the
+first three operations by button 2 on the port. The drag selects
+each command in the document and excludes those command lines from
+the edit. One nested operation can run against multiple ordered ranges.
+Mixing separate file or shell commands within a group remains open.

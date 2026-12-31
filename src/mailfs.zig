@@ -1,4 +1,4 @@
-// Read-only snapshot of an mbox exposed through the upas/fs 9P hierarchy.
+// Local mbox storage exposed through the upas/fs 9P hierarchy.
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
@@ -74,6 +74,191 @@ const Tree = struct {
         for (m.parts.items, 1..) |*part, i| try t.message(dir, i, part);
     }
 };
+// Open readers retain an immutable tree. A successful mailbox update
+// publishes a replacement only after the new disk contents are durable.
+const Snapshot = struct {
+    arena: std.heap.ArenaAllocator,
+    refs: usize = 1,
+    bytes: Str,
+    messages: []mailbox.Message,
+    next: usize,
+    image: ram.Image,
+
+    fn release(view: *Snapshot, a: Alloc) void {
+        view.refs -= 1;
+        if (view.refs == 0) {
+            view.arena.deinit();
+            a.destroy(view);
+        }
+    }
+};
+
+const Store = struct {
+    io: Io,
+    a: Alloc,
+    path: Str,
+    user: Str,
+    debug: bool,
+    mutex: Io.Mutex = .init,
+    current: ?*Snapshot = null,
+
+    fn publish(s: *Store, view: *Snapshot) void {
+        if (s.current) |old| old.release(s.a);
+        s.current = view;
+    }
+    fn build(s: *Store, bytes: Str, removed: []const usize) !*Snapshot {
+        const view = try s.a.create(Snapshot);
+        errdefer s.a.destroy(view);
+        view.* = .{ .arena = .init(s.a), .image = undefined, .messages = undefined, .bytes = undefined, .next = if (s.current) |old| old.next else 1 };
+        errdefer view.arena.deinit();
+        const a = view.arena.allocator();
+        view.bytes = try a.dupe(u8, bytes);
+        view.messages = try mailbox.mbox(a, view.bytes);
+        var tree = Tree{ .a = a, .user = s.user };
+        _ = try tree.add(0, ".", null);
+        const box = try tree.add(0, "mbox", null);
+        for ([_]usize{ 0, box }) |parent| {
+            const ctl = try tree.add(parent, "ctl", "");
+            tree.entries.items[ctl].stat.mode = 0o600;
+            tree.entries.items[ctl].writer = .{ .context = s, .write = control };
+        }
+        // Preserve message numbers across deletions and refresh, including
+        // repeated identical deliveries. Never recycle a removed number.
+        var scratch = std.heap.ArenaAllocator.init(s.a);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        var previous: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+        if (s.current) |old| {
+            var it = std.mem.reverseIterator(old.messages);
+            while (it.next()) |m| {
+                if (std.mem.findScalar(usize, removed, m.remote_id.?) != null) continue;
+                const found = try previous.getOrPut(tmp, m.raw);
+                if (!found.found_existing) found.value_ptr.* = .empty;
+                try found.value_ptr.append(tmp, m.remote_id.?);
+            }
+        }
+        for (view.messages) |*m| {
+            if (previous.getPtr(m.raw)) |ids| m.remote_id = ids.pop();
+            if (m.remote_id == null) {
+                m.remote_id = view.next;
+                view.next += 1;
+            }
+            try tree.message(box, m.remote_id.?, m);
+        }
+        view.image = .{ .allocator = s.a, .name = "upas/fs", .debug = s.debug, .disk = .memory(s.io, ""), .entries = tree.entries.items };
+        return view;
+    }
+    fn refresh(s: *Store) !void {
+        const bytes = try Io.Dir.cwd().readFileAlloc(s.io, s.path, s.a, .unlimited);
+        defer s.a.free(bytes);
+        if (s.current) |old| if (std.mem.eql(u8, old.bytes, bytes)) return;
+        s.publish(try s.build(bytes, &.{}));
+    }
+    fn write(s: *Store, path: Str, expected: ?Str, content: Str) !void {
+        const io = s.io;
+        const cwd = Io.Dir.cwd();
+        const info: ?Io.File.Stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => if (expected == null) null else return error.MailboxChanged,
+            else => return err,
+        };
+        if (info) |stat| if (stat.kind != .file or stat.nlink != 1) return error.InvalidMailbox;
+        const lock = if (info != null) try cwd.openFile(io, path, .{
+            .mode = .read_write,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .follow_symlinks = false,
+        }) else null;
+        defer if (lock) |f| f.close(io);
+        const permissions: Io.File.Permissions = if (info) |stat| stat.permissions else if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600);
+        var tmp = try cwd.createFileAtomic(io, path, .{ .replace = info != null, .permissions = permissions });
+        defer tmp.deinit(io);
+        if (lock) |file| {
+            const before = info.?;
+            if (expected) |data| if (before.size != data.len) return error.MailboxChanged;
+            var buf: [8192]u8 = undefined;
+            var pos: u64 = 0;
+            while (pos < before.size) {
+                const chunk = buf[0..@min(buf.len, before.size - pos)];
+                if (try file.readPositionalAll(io, chunk, pos) != chunk.len) return error.MailboxChanged;
+                if (expected) |data| {
+                    if (!std.mem.eql(u8, data[@intCast(pos)..][0..chunk.len], chunk)) return error.MailboxChanged;
+                } else {
+                    if (pos == 0 and !std.mem.startsWith(u8, chunk, "From ")) return error.InvalidMailbox;
+                    try tmp.file.writeStreamingAll(io, chunk);
+                    if (pos + chunk.len == before.size and chunk[chunk.len - 1] != '\n') try tmp.file.writeStreamingAll(io, "\n");
+                }
+                pos += chunk.len;
+            }
+        }
+        try tmp.file.writeStreamingAll(io, content);
+        try tmp.file.sync(io);
+        if (info) |before| {
+            const now = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+            if (before.inode != now.inode or before.size != now.size or !std.meta.eql(before.mtime, now.mtime) or !std.meta.eql(before.ctime, now.ctime)) return error.MailboxChanged;
+            try tmp.replace(io);
+        } else try tmp.link(io);
+    }
+    fn control(ctx: *anyopaque, command: Str) anyerror!void {
+        const s: *Store = @ptrCast(@alignCast(ctx));
+        try s.mutex.lock(s.io);
+        defer s.mutex.unlock(s.io);
+        var arena = std.heap.ArenaAllocator.init(s.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var args = std.mem.tokenizeAny(u8, command, " \t\r\n");
+        const op = args.next() orelse return error.BadControl;
+        if (std.mem.eql(u8, op, "refresh") and args.next() == null) return s.refresh();
+        const target = args.next() orelse return error.BadControl;
+        const current = s.current.?;
+        if (std.mem.eql(u8, op, "save")) {
+            if (!@import("post9p.zig").validName(target) or target[0] == '.' or std.mem.findScalar(u8, target, ':') != null or
+                std.ascii.eqlIgnoreCase(target, std.fs.path.basename(s.path))) return error.BadMailboxName;
+            const id = try number(args.next() orelse return error.BadControl);
+            if (args.next() != null) return error.BadControl;
+            const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(s.path) orelse ".", target });
+            for (current.messages) |m| if (m.remote_id == id) {
+                if (m.unixheader.len == 0) return error.InvalidMailbox;
+                return s.write(path, null, m.raw);
+            };
+            return error.MessageUnavailable;
+        }
+        if (!std.mem.eql(u8, op, "delete") or !std.mem.eql(u8, target, "mbox")) return error.BadControl;
+        var removed: std.ArrayList(usize) = .empty;
+        while (args.next()) |arg| {
+            const id = try number(arg);
+            if (std.mem.findScalar(usize, removed.items, id) == null) try removed.append(a, id);
+        }
+        if (removed.items.len == 0) return;
+        var remaining = Io.Writer.Allocating.init(a);
+        var count: usize = 0;
+        for (current.messages) |m| {
+            if (std.mem.findScalar(usize, removed.items, m.remote_id.?) != null) {
+                count += 1;
+            } else try remaining.writer.writeAll(m.raw);
+        }
+        if (count != removed.items.len) return error.MessageUnavailable;
+        const view = try s.build(remaining.written(), removed.items);
+        errdefer view.release(s.a);
+        try s.write(s.path, current.bytes, view.bytes);
+        s.publish(view);
+    }
+    fn number(raw: Str) !usize {
+        return std.fmt.parseInt(usize, std.mem.trimEnd(u8, raw, "/"), 10) catch error.BadControl;
+    }
+    fn session(s: *Store, in: *Io.Reader, out: *Io.Writer) !void {
+        try s.mutex.lock(s.io);
+        const view = s.current.?;
+        view.refs += 1;
+        s.mutex.unlock(s.io);
+        defer {
+            s.mutex.lockUncancelable(s.io);
+            view.release(s.a);
+            s.mutex.unlock(s.io);
+        }
+        try view.image.session(in, out);
+    }
+};
+
 pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -103,9 +288,17 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     _ = try t.add(0, ".", null);
     if (path != null or !nodflt) {
         const file = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
-        const messages = try mailbox.mbox(a, try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited));
-        const dir = try t.add(0, "mbox", null);
-        for (messages, 1..) |*m, n| try t.message(dir, n, m);
+        var store = Store{ .io = io, .a = gpa, .path = file, .user = user, .debug = debug };
+        try store.refresh();
+        defer store.current.?.release(gpa);
+        if (service) |name| {
+            try @import("post9p.zig").serve(io, gpa, user, env, name, &store, Store.session);
+        } else {
+            var buf: [8192 + 24]u8 = undefined;
+            var input = Io.File.stdin().readerStreaming(io, &buf);
+            try store.session(&input.interface, out);
+        }
+        return 0;
     }
     const image = ram.Image{ .allocator = gpa, .name = "upas/fs", .debug = debug, .disk = .memory(io, ""), .entries = t.entries.items };
     try image.serve(user, env, service, out);

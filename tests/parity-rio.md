@@ -117,3 +117,16 @@ hidden-window restoration passed on both managers.
   xshove geometry used base-zero conversion in the reference, including
   octal 0200 and hexadecimal 0x80 for width 128. Zig had parsed 0200
   as decimal and rejected 0x80. Both pass the updated checks.
+* RIO-W3 and RIO-W4. On a private Wine desktop, post Delete and a
+  button 3 selection over a disposable child, holding Shift at release.
+  The old manager sent a normal close (exit 0) and plain Q then exited
+  rio. The updated controller checks exit 1, a surviving independent
+  client and a surviving manager. The forced path verifies membership
+  in rio's Windows job. Adopted applications still get WM_CLOSE.
+  The extra unmodified desktop keys have been removed.
+* RIO-W5. Kept the optional Windows live resize mode and Escape cancel.
+  Default behavior uses a red outline and commits on release.
+* RIO-W6. Windows now follows the X11 row threshold and button chord
+  rules described under RIO-10, 26 and 27. Hidden entries use up to
+  255 UTF-16 units, stop at a colon and fall back to class then no label.
+  Native icon labels and X11 WM_ICON_NAME are not interchangeable.
