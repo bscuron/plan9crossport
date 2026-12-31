@@ -193,3 +193,47 @@ test "text2post tab, overstrike, escaping and form feed reach the preview" {
     }
     try t.expectEqual(0, reader.bufferedLen());
 }
+
+test "tr2post offsets, magnification and aspect precede landscape rotation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = "x T utf\np1\nH720\nV720\nDl 720 0 .\np2\nH720\nV1440\nDl 720 0 .\n";
+    var post = Io.Writer.Allocating.init(a);
+    try @import("tr2post.zig").convertInput(t.io, a, ".", &.{ "-x1", "-y1", "-m2", "-a2", "-pl" }, data, &post.writer);
+    var images = Io.Writer.Allocating.init(a);
+    try document(a, .{ .ppi = 20 }, post.written(), "landscape", &images.writer);
+    var reader = Io.Reader.fixed(images.written());
+    for ([_]u32{ 0, 255 }) |ink| {
+        var image = try mem.readmemimage(a, &reader);
+        defer image.deinit();
+        try t.expectEqual(draw.Rect(0, 0, 170, 220), image.r);
+        try t.expectEqual(ink, image.pixel(draw.Pt(100, 139)));
+        try t.expectEqual(255, image.pixel(draw.Pt(100, 99)));
+        try t.expectEqual(255, image.pixel(draw.Pt(20, 20)));
+    }
+}
+
+test "text2post magnifies glyphs after translating physical margins" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var post = Io.Writer.Allocating.init(a);
+    _ = try @import("text2post.zig").convert(t.io, a, ".", null, &.{ "-fCourier", "-x1", "-y1", "-m2" }, "A\n", &post.writer);
+    var images = Io.Writer.Allocating.init(a);
+    try document(a, .{ .ppi = 72 }, post.written(), "offset", &images.writer);
+    var reader = Io.Reader.fixed(images.written());
+    var im = try mem.readmemimage(a, &reader);
+    defer im.deinit();
+    var count: usize = 0;
+    for (im.data, 0..) |gray, index| {
+        if (gray == 255) continue;
+        count += 1;
+        const x = index % im.stride;
+        const y = index / im.stride;
+        try t.expect(x >= 76 and x < 98 and y >= 78 and y <= 102);
+    }
+    try t.expect(count > 20);
+}
