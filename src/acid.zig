@@ -224,6 +224,72 @@ const Session = struct {
     a: Alloc,
     w: *W,
     variables: std.StringHashMapUnmanaged(Value) = .empty,
+    io: ?Io = null,
+
+    fn initSource(s: *Session, machine: Str) !void {
+        const cpu = try std.fmt.allocPrint(s.a, "/sys/src/libc/{s}/", .{machine});
+        const paths = try s.a.dupe(Value, &.{ .string("./"), .string("/sys/src/libc/port/"), .string("/sys/src/libc/9sys/"), .string(cpu) });
+        try s.variables.put(s.a, "srcpath", .list(paths));
+        try s.variables.put(s.a, "srcfiles", .list(&.{}));
+        try s.variables.put(s.a, "srctext", .list(&.{}));
+    }
+    fn sourceList(s: *Session, key: Str) ![]const Value {
+        const value = s.variables.get(key) orelse return error.UndefinedVariable;
+        return value.elements();
+    }
+    fn readLines(s: *Session, path: Str) !Value {
+        const data = Io.Dir.cwd().readFileAlloc(s.io orelse return error.NoFileIO, path, s.a, .unlimited) catch return .list(&.{});
+        var lines: std.ArrayList(Value) = .empty;
+        var split = std.mem.splitScalar(u8, data, '\n');
+        while (split.next()) |line| {
+            if (line.len == 0 and split.peek() == null) break;
+            try lines.append(s.a, .string(line));
+        }
+        return .list(lines.items);
+    }
+    fn source(s: *Session, name: Str, args: []const Value) !Value {
+        if (eq(name, "source")) {
+            if (args.len != 0) return error.ArgumentCount;
+            for ([_]Str{ "srcpath", "srcfiles" }, 0..) |key, i| {
+                for (try s.sourceList(key)) |v| {
+                    if (i != 0) try s.w.writeByte('\t');
+                    try v.show(s.w, false);
+                    try s.w.writeByte('\n');
+                }
+            }
+            return .{};
+        }
+        if (args.len != 1 or args[0].data != .string) return error.ExpectedFilename;
+        const file = args[0].data.string;
+        if (eq(name, "file")) return s.readLines(file);
+        const paths = try s.sourceList("srcpath");
+        if (eq(name, "addsrcdir")) {
+            const dir = try std.mem.concat(s.a, u8, &.{ file, "/" });
+            for (paths) |v| if (v.data == .string and eq(v.data.string, dir)) {
+                try s.w.writeAll("already in srcpath\n");
+                return .{};
+            };
+            try s.variables.put(s.a, "srcpath", .list(try std.mem.concat(s.a, Value, &.{ &.{.string(dir)}, paths })));
+            return .{};
+        }
+        var result: Value = .list(&.{});
+        if (std.fs.path.isAbsolute(file) or std.mem.startsWith(u8, file, "/")) {
+            result = try s.readLines(file);
+        } else {
+            for (paths) |v| {
+                if (v.data != .string) return error.ExpectedFilename;
+                result = try s.readLines(try std.mem.concat(s.a, u8, &.{ v.data.string, file }));
+                if (result.truth()) break;
+            }
+        }
+        if (result.truth()) {
+            const files = try s.sourceList("srcfiles");
+            const texts = try s.sourceList("srctext");
+            try s.variables.put(s.a, "srcfiles", .list(try std.mem.concat(s.a, Value, &.{ files, args })));
+            try s.variables.put(s.a, "srctext", .list(try std.mem.concat(s.a, Value, &.{ texts, &.{result} })));
+        }
+        return result;
+    }
     fn statement(s: *Session, line: Str) !void {
         var p: Parser = .{ .s = s, .rest = line };
         while (p.peek().len != 0) {
@@ -257,7 +323,7 @@ const Session = struct {
             const result = try p.expr(1, 0, true);
             if (p.peek().len != 0 and !p.eat(";")) return error.ExpectedSemicolon;
             const fn_call = result.data == .none or s.functions.contains(first);
-            if (!p.silent and !fn_call) {
+            if (!p.silent and !fn_call and !eq(first, "findsrc") and !eq(first, "file") and !(result.data == .list and result.data.list.len == 0)) {
                 try result.show(s.w, false);
                 try s.w.writeByte('\n');
             }
@@ -293,6 +359,7 @@ const Parser = struct {
         return xs.items;
     }
     fn call(p: *Parser, name: Str, args: []const Value) !Value {
+        if (eq(name, "source") or eq(name, "addsrcdir") or eq(name, "findsrc") or eq(name, "file")) return p.s.source(name, args);
         if (eq(name, "print")) {
             for (args) |arg| try arg.show(p.s.w, false);
             if (p.s.depth == 0) try p.s.w.writeByte('\n');
@@ -389,7 +456,7 @@ const Parser = struct {
                 if (pos >= l.len) return error.Bounds;
                 return .list(try std.mem.concat(p.s.a, Value, &.{ l[0..pos], l[pos + 1 ..] }));
             }
-            if (l.len == 0) return error.EmptyList;
+            if (l.len == 0) return .list(&.{});
             return if (eq(word, "head")) l[0] else .list(l[1..]);
         }
         if (!identifier(word[0])) return error.Syntax;
@@ -464,11 +531,18 @@ pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, w: *W) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var session = Session{ .a = a, .w = w };
+    var session = Session{ .a = a, .w = w, .io = io };
+    try session.initSource("386");
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (eq(arg, "-q") or eq(arg, "-r")) continue;
+        if (eq(arg, "-m")) {
+            i += 1;
+            if (i >= args.len) return usage();
+            try session.initSource(args[i]);
+            continue;
+        }
         if (eq(arg, "-l")) {
             i += 1;
             if (i >= args.len) return usage();

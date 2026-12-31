@@ -89,6 +89,9 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         raise RuntimeError(f"Incorrect anonymous type number {result.stdout!r}")
     run(nine, ["acid"], b"x=2\ndefn sq(n){return n*n;}\nprint(sq(x+3))\n",
         output=b"acid; acid; acid; 0x00000019\nacid; \n")
+    (cwd / "source.txt").write_bytes(b"first line\nsecond line\n")
+    run(nine, ["acid"], b'addsrcdir(".")\nprint(findsrc("source.txt")[1])\nprint(srcfiles)\n',
+        output=b'acid; already in srcpath\nacid; second line\nacid; {"source.txt"}\nacid; \n')
     ascii_cmd = prefix / "bin" / ("ascii" + ext)
     run(ascii_cmd, ["-n", "é"], output=b"c3\na9\n\n")
     run(nine, ["ascii", "-dt", *map(str, range(256))], output=bytes(range(256)) + b"\n")

@@ -1119,3 +1119,13 @@ to anonymous types. The reader uses embedded, uncompressed DWARF in 32-bit
 and 64-bit ELF files of either byte order. It supports common DWARF 2–5
 C type records and legacy ELF STABS (including continued descriptors,nfile-local type numbers and function scopes). Split debug files, dynamic member locations and
 disambiguating conflicting definitions across compilation units remain open.
+
+### Acid expression prompt
+
+`9 acid` evaluates expressions, lists, variables and function definitions.
+Use `print(sq(5))` after entering `defn sq(n) {return n*n;}` to display
+the return value. The `-l file` option reads definitions from a local file.
+`source()` shows the search path and loaded files, `addsrcdir("src")`
+prepends a directory and `print(findsrc("acid.zig")[0])` prints its first line.
+`-m` chooses the architecture directory in that path. Debugging a running
+target, the complete module set and full control flow remain unimplemented.

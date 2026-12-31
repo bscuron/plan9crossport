@@ -1154,6 +1154,10 @@ append {1,2},3
 defn sq(n) {return n*n;}
 print(sq(5))
 print(match(3,{5,3,2}))
+source()
+addsrcdir(".")
+print(findsrc("src/acid.zig")[0])
+source()
 ACID
 HOME="$tmp" home="$tmp" "$ref/acid" <"$tmp/input" 2>"$tmp/referr" | sed -n '/^acid; /,$p' >"$tmp/ref"
 "$nine" acid <"$tmp/input" >"$tmp/got"
