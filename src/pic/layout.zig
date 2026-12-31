@@ -204,6 +204,8 @@ fn dist(d: P) f64 {
     return @sqrt(d.x * d.x + d.y * d.y);
 }
 pub const Layout = struct {
+    io: ?std.Io = null,
+    grap: bool = false,
     a: Alloc,
     vars: *Variables,
     objects: std.ArrayList(Object) = .empty,
@@ -324,6 +326,15 @@ pub const Layout = struct {
             if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if (min == 1 and l.accept("=")) {
                 v = try self.value(l, 1);
                 try self.vars.map.put(self.a, w, v);
+            } else if (eq(w, "rand") and l.accept("(")) {
+                try l.expect(")");
+                const io = self.io orelse return error.MissingRandomSource;
+                var bits: u32 = undefined;
+                io.random(std.mem.asBytes(&bits));
+                bits &= 0x7fffffff;
+                // grap normalizes by RAND_MAX. pic retains the original
+                // 15-bit divisor and casts the host rand() result to float.
+                v = if (self.grap) @as(f64, @floatFromInt(bits)) / 2147483647.0 else @as(f32, @floatFromInt(bits)) / 32767.0;
             } else if (l.accept("(")) {
                 const x = try self.value(l, 1);
                 const y = if (l.accept(",")) try self.value(l, 1) else 0;
@@ -602,8 +613,8 @@ pub const Layout = struct {
             const stop = try self.value(l, 1);
             var op: u8 = '+';
             var by: f64 = 1;
-            if (l.accept("by")) {
-                if (precedence(l.peek()) != 0) op = l.take()[0];
+            if (l.accept("by") or (self.grap and l.accept("step"))) {
+                if (precedence(l.peek()) != 0) op = l.take()[0] else if (self.grap) op = ' ';
                 by = try self.value(l, 1);
             }
             try l.expect("do");
@@ -615,11 +626,13 @@ pub const Layout = struct {
                 try self.vars.map.put(self.a, index, n);
                 var inner = Lexer{ .rest = body };
                 try ctx.parse(&inner, level + 1);
+                // The loop body may assign the control variable.
+                const current = self.vars.get(index);
                 const next = switch (op) {
-                    '-' => n - by,
-                    '*' => n * by,
-                    '/' => n / by,
-                    else => n + by,
+                    '-' => current - by,
+                    '*' => current * by,
+                    '/' => current / by,
+                    else => current + by,
                 };
                 if (next <= n) return error.BadIncrement;
                 n = next;
@@ -829,4 +842,15 @@ test "conditional expressions, assignment and exponentiation follow pic preceden
     try std.testing.expectEqual(Kind.box, layout.objects.items[0].kind);
     try std.testing.expectEqual(Kind.circle, layout.objects.items[1].kind);
     try std.testing.expectEqualStrings("512 -4 1", layout.objects.items[2].labels[0].value);
+}
+
+test "grap and pic accept rand without arguments and use their own normalization" {
+    var vars = Variables{};
+    var layout = Layout{ .a = std.testing.allocator, .vars = &vars, .io = std.testing.io };
+    for ([_]bool{ false, true }) |grap| {
+        layout.grap = grap;
+        var l = Lexer{ .rest = "rand()" };
+        const x = try layout.value(&l, 1);
+        try std.testing.expect(l.rest.len == 0 and x >= 0 and x <= @as(f64, if (grap) 1 else 65539));
+    }
 }

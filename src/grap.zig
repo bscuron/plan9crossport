@@ -38,6 +38,12 @@ fn side(s: Str) u8 {
     if (eq(s, "right")) return 8;
     return 0;
 }
+fn keyword(s: Str) Str {
+    for ([_]struct { Str, Str }{
+        .{ "tick", "ticks" }, .{ "gridline", "grid" }, .{ "gridlines", "grid" }, .{ "grids", "grid" }, .{ "coords", "coord" }, .{ "labels", "label" },
+    }) |pair| if (eq(s, pair[0])) return pair[1];
+    return s;
+}
 fn style(s: Str) ?Str {
     if (eq(s, "solid")) return "";
     if (eq(s, "dashed") or eq(s, "dash")) return "dashed";
@@ -191,19 +197,27 @@ const Graph = struct {
         } else try graph.body.print("line {s} from L{s} to {s}; L{s}: Here\n", .{ desc, c.name, xy, c.name });
         if (c.marker) |mark| try graph.body.print("{s} at {s}\n", .{ mark, xy });
     }
+    fn column(values: *Lexer) !?f64 {
+        _ = values.accept(",");
+        if (values.peek().len == 0) return null;
+        const negative = values.accept("-");
+        if (!negative) _ = values.accept("+");
+        const v = try std.fmt.parseFloat(f64, values.take());
+        return if (negative) -v else v;
+    }
     fn row(graph: *Graph, s: Str) !void {
         const c = try graph.named(graph.current);
-        var values = std.mem.tokenizeAny(u8, s, " ,\t");
-        const first = try std.fmt.parseFloat(f64, values.next() orelse return);
-        const second = values.next();
+        var values = Lexer{ .rest = s };
+        const first = try column(&values) orelse return;
+        const second = try column(&values);
         if (second == null) graph.index += 1;
         const x = if (second == null) f(graph.index) else first;
-        var y = if (second) |v| try std.fmt.parseFloat(f64, v) else first;
+        var y = second orelse first;
         while (true) {
             if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidNumber;
             const xy = try graph.point(c, x, y);
             if (c.series) |desc| try graph.next(c, xy, desc) else try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ c.marker orelse "\"\\(bu\"", xy });
-            y = try std.fmt.parseFloat(f64, values.next() orelse break);
+            y = try column(&values) orelse break;
         }
     }
     fn tick(c: *Coordinate, out: *Writer, sides: u8, inward: u8, grid: bool, desc: Str, t: Tick, inside: bool, labels: u8) !void {
@@ -305,6 +319,7 @@ const Graph = struct {
         try out.print("{s}\n] {s}\n", .{ text, graph.placement });
     }
     fn beginsValue(graph: *Graph, word: Str) bool {
+        for ([_]Str{ "rand", "min", "max", "sin", "cos", "atan2", "int", "sqrt", "exp", "log" }) |function| if (eq(word, function)) return true;
         return number(word) or eq(word, "(") or graph.expr.vars.map.contains(word);
     }
     fn description(graph: *Graph, l: *Lexer) !Str {
@@ -458,8 +473,8 @@ const Graph = struct {
                 line_style = try graph.description(l);
                 continue;
             }
-            if (eq(word, "off") or (grid and eq(word, "ticks"))) {
-                if (grid) _ = l.accept("ticks");
+            if (eq(word, "off") or (grid and eq(keyword(word), "ticks"))) {
+                if (grid and !eq(word, "off")) _ = l.take();
                 try l.expect("off");
                 if (grid) suppress = sides else off = 15;
                 continue;
@@ -481,7 +496,7 @@ const Graph = struct {
                 try l.expect("to");
                 _ = try graph.optionalName(l);
                 const end = try graph.val(l);
-                const has_by = l.accept("by");
+                const has_by = l.accept("by") or l.accept("step");
                 const op = if (has_by) operator(l, '+') else '+';
                 const step = if (has_by) try graph.val(l) else 1;
                 const format = try graph.stringValue(l);
@@ -558,7 +573,7 @@ const Graph = struct {
     }
     fn statement(graph: *Graph, s: Str) !void {
         var l = Lexer{ .rest = s };
-        const op = l.take();
+        const op = keyword(l.take());
         if (op.len == 0) return;
         if (l.accept("=")) {
             const v = try graph.val(&l);
@@ -687,7 +702,7 @@ const Context = struct {
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
             if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
         }
-        const template = Graph{ .previous_quantum = &c.quantum, .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars } };
+        const template = Graph{ .previous_quantum = &c.quantum, .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
         const data = try c.defs.expand(c.io, a, source, 0);
         var input = Lexer{ .rest = data };
