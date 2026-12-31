@@ -52,3 +52,15 @@ with tempfile.TemporaryDirectory() as directory:
     check("read", "rows", "missing")
     for path in (".", "rows/subfile", "missing", "-"):
         check("read", path)
+
+    for mode in ("-1", "-2", "-3", "-1122", "-13", "-23", "-123", "--"):
+        check("comm", mode, "numbers", "-", data=b"1\n2\n2\n4\n4\x00x\n8\n9\nlast")
+    for path in (".", "rows/subfile", "missing", "empty"):
+        check("comm", path, "numbers")
+        check("comm", "numbers", path)
+    for size in (2046, 2047, 2048, 4096, 8192):
+        check("comm", "-", "numbers", data=b"1\n" + b"2" * size + b"3\n4\n")
+    for data in (b"a\n\xc3\xa9\n\xf0\x9f\x8c\x8d\n", b"a\xffb\n\x80a\n\xe2\x82\n",
+                 b"\xc0\xc1\n\xed\xa0\x80\n\xff\n", b"tail\x80\ntail\xff\n"):
+        check("comm", "-", "empty", data=data)
+        check("uniq", "-c", data=data)

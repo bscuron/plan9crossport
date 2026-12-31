@@ -98,7 +98,8 @@ const Options = struct {
             'u' => if (count != 1) return,
             else => {},
         }
-        try out.print("{s}\n", .{line});
+        try @import("utf.zig").writeFmtString(out, line);
+        try out.writeByte('\n');
     }
 };
 

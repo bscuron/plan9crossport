@@ -36,11 +36,7 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
         }
         files[i] = Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
             if (!silent) {
-                const msg: Str = switch (err) {
-                    error.FileNotFound => "No such file or directory",
-                    error.AccessDenied => "Permission denied",
-                    else => @errorName(err),
-                };
+                const msg = @import("metadata.zig").errorText(err);
                 std.debug.print("{s}{s}: {s}\n", .{ if (cmd == .comm) "comm: cannot open " else "", path, msg });
             }
             return 1;
@@ -117,12 +113,10 @@ fn compare(a: *Io.Reader, b: *Io.Reader, paths: Args, flags: [3]bool, out: *Io.W
 
 // comm.c replaces every 2048th byte with a terminator and discards
 // unterminated records at EOF. Embedded NUL ends the visible text.
-fn record(reader: *Io.Reader, buf: *[2048]u8) !?Str {
+fn record(reader: *Io.Reader, buf: *[2048]u8) ?Str {
     for (buf, 0..) |*c, i| {
-        c.* = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => return null,
-            else => return err,
-        };
+        // Bgetc reports Beof on read errors as well as at end of input.
+        c.* = reader.takeByte() catch return null;
         if (c.* == '\n' or i == buf.len - 1) return std.mem.sliceTo(buf[0..i], 0);
     }
     unreachable;
@@ -140,8 +134,8 @@ fn order(x: Str, y: Str) std.math.Order {
 
 fn merge(a: *Io.Reader, b: *Io.Reader, hide: [3]bool, out: *Io.Writer) !u8 {
     var buf: [2][2048]u8 = undefined;
-    var x = try record(a, &buf[0]);
-    var y = try record(b, &buf[1]);
+    var x = record(a, &buf[0]);
+    var y = record(b, &buf[1]);
     while (x != null or y != null) {
         const col: usize = if (x == null) 1 else if (y == null) 0 else switch (order(x.?, y.?)) {
             .lt => 0,
@@ -150,11 +144,11 @@ fn merge(a: *Io.Reader, b: *Io.Reader, hide: [3]bool, out: *Io.Writer) !u8 {
         };
         if (!hide[col]) {
             for (hide[0..col]) |skip| if (!skip) try out.writeByte('\t');
-            try out.writeAll(if (col == 1) y.? else x.?);
+            try @import("utf.zig").writeFmtString(out, if (col == 1) y.? else x.?);
             try out.writeByte('\n');
         }
-        if (col != 1) x = try record(a, &buf[0]);
-        if (col != 0) y = try record(b, &buf[1]);
+        if (col != 1) x = record(a, &buf[0]);
+        if (col != 0) y = record(b, &buf[1]);
     }
     return 0;
 }
