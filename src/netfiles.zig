@@ -1,0 +1,230 @@
+// Acme client for /n/<service>/ paths posted in the user's 9P namespace.
+const std = @import("std");
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const client = @import("client.zig");
+const acme = @import("acme.zig");
+const Message = @import("plumb.zig").Message;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const Target = struct {
+    name: Str,
+    service: Str,
+    path: Str,
+    addr: Str,
+
+    fn parse(a: Alloc, base: Str, text: Str, address: ?Str) !Target {
+        if (text.len == 0 or text.len >= 1024 or std.mem.findAny(u8, text, "\x00\r\n") != null) return error.BadName;
+        const parts = std.mem.cutScalar(u8, text, ':') orelse .{ text, "" };
+        const prefix = if (std.mem.startsWith(u8, text, "/")) "" else if (parts[0].len == 0) base else base[0 .. (std.mem.findScalarLast(u8, base, '/') orelse return error.BadName) + 1];
+        const raw = try std.mem.concat(a, u8, &.{ prefix, parts[0] });
+        if (!std.mem.startsWith(u8, raw, "/n/")) return error.BadName;
+        var it = std.mem.tokenizeScalar(u8, raw[3..], '/');
+        const service = it.next() orelse return error.BadName;
+        if (eq(service, ".") or eq(service, "..") or std.mem.findAny(u8, service, "\\!") != null) return error.BadName;
+        var clean: std.ArrayList(u8) = .empty;
+        try clean.appendSlice(a, "/n/");
+        try clean.appendSlice(a, service);
+        const root = clean.items.len;
+        while (it.next()) |part| {
+            if (eq(part, ".")) continue;
+            if (eq(part, "..")) {
+                if (clean.items.len == root) return error.BadName;
+                clean.shrinkRetainingCapacity(std.mem.findScalarLast(u8, clean.items, '/').?);
+            } else {
+                try clean.append(a, '/');
+                try clean.appendSlice(a, part);
+            }
+        }
+        return .{ .name = clean.items, .service = service, .path = if (clean.items.len == root) "/" else clean.items[root..], .addr = address orelse parts[1] };
+    }
+};
+
+fn select(w: *acme.Window, addr: Str) !void {
+    if (addr.len != 0) {
+        try w.write("addr", addr);
+        try w.ctl("dot=addr\n");
+    }
+    try w.ctl("show\n");
+}
+
+const App = struct {
+    io: Io,
+    a: Alloc,
+    user: Str,
+    ns: Str,
+    acme_addr: Str,
+    debug: bool,
+    workers: Io.Group = .init,
+    mutex: Io.Mutex = .init,
+    windows: std.StringHashMapUnmanaged(u32) = .empty,
+
+    fn address(app: *App, a: Alloc, target: Target) !Str {
+        return std.fmt.allocPrint(a, "unix!{s}/{s}", .{ app.ns, target.service });
+    }
+    fn fetch(app: *App, a: Alloc, target: Target) !struct { name: Str, body: Str } {
+        var output = Io.Writer.Allocating.init(a);
+        const dir = try client.fetchBuffer(app.io, a, app.user, try app.address(a, target), target.path, &output.writer);
+        return .{ .name = if (dir) try std.mem.concat(a, u8, &.{ target.name, "/" }) else target.name, .body = output.written() };
+    }
+    fn show(app: *App, a: Alloc, target: Target) anyerror!void {
+        if (app.debug) std.debug.print("Netfiles: {s}\n", .{target.name});
+        try app.mutex.lock(app.io);
+        defer app.mutex.unlock(app.io);
+        if (app.windows.get(target.name)) |id| {
+            var existing: acme.Window = undefined;
+            try existing.connect(app.io, app.acme_addr, app.user, id);
+            defer existing.close(app.io);
+            return select(&existing, target.addr);
+        }
+        const file = try app.fetch(a, target);
+        const w = try app.a.create(acme.Window);
+        errdefer app.a.destroy(w);
+        try w.connect(app.io, app.acme_addr, app.user, null);
+        errdefer w.close(app.io);
+        errdefer w.ctl("delete\n") catch {};
+        try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{file.name}));
+        try w.write("tag", "Look ");
+        if (file.body.len != 0) try w.write("body", file.body);
+        try w.ctl("clean\n");
+        try select(w, if (target.addr.len == 0) "#0" else target.addr);
+        const name = try app.a.dupe(u8, file.name);
+        errdefer app.a.free(name);
+        const key = name[0..target.name.len];
+        try app.windows.put(app.a, key, w.id);
+        errdefer _ = app.windows.remove(key);
+        var events = try acme.Events.open(w);
+        errdefer events.close();
+        try app.workers.concurrent(app.io, worker, .{ app, w, name, events });
+    }
+    fn worker(app: *App, w: *acme.Window, name: Str, initial: acme.Events) Io.Cancelable!void {
+        defer {
+            app.mutex.lockUncancelable(app.io);
+            _ = app.windows.remove(std.mem.trimEnd(u8, name, "/"));
+            app.mutex.unlock(app.io);
+            app.a.free(name);
+            w.close(app.io);
+            app.a.destroy(w);
+        }
+        var events = initial;
+        defer events.close();
+        while (events.next() catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            return;
+        }) |event| {
+            if (event.original.origin != 'M') continue;
+            var arena = std.heap.ArenaAllocator.init(app.a);
+            defer arena.deinit();
+            const handled = app.handle(arena.allocator(), w, name, event) catch |err| blk: {
+                if (err == error.Canceled) return error.Canceled;
+                std.debug.print("Netfiles: {s}: {s}\n", .{ name, @errorName(err) });
+                break :blk event.original.op != 'L' and event.original.op != 'l';
+            };
+            if (!handled) {
+                var buf: [80]u8 = undefined;
+                var out = Io.Writer.fixed(&buf);
+                event.reply(&out) catch continue;
+                events.write(out.buffered()) catch break;
+            }
+        }
+    }
+    fn handle(app: *App, a: Alloc, w: *acme.Window, name: Str, event: acme.Event) !bool {
+        const text = event.expanded.text.bytes();
+        switch (event.original.op) {
+            'l', 'L' => try app.show(a, try Target.parse(a, name, text, null)),
+            'x', 'X' => {
+                if (eq(text, "Del")) try w.ctl("del\n") else if (eq(text, "Delete")) try w.ctl("delete\n") else if (eq(text, "Get") or eq(text, "Put")) {
+                    var tag = Io.Writer.Allocating.init(a);
+                    try w.read("tag", &tag.writer);
+                    if (!std.mem.startsWith(u8, tag.written(), name) or !std.mem.startsWith(u8, tag.written()[name.len..], " Del ")) return error.BadName;
+                    const target = try Target.parse(a, "", name, null);
+                    if (eq(text, "Get")) {
+                        const file = try app.fetch(a, target);
+                        try w.write("addr", ",");
+                        try w.write("data", file.body);
+                        try select(w, "#0");
+                    } else {
+                        var body = Io.Writer.Allocating.init(a);
+                        try w.read("body", &body.writer);
+                        try client.putBuffer(app.io, app.user, try app.address(a, target), target.path, body.written());
+                    }
+                    try w.ctl("clean\n");
+                } else return false;
+            },
+            else => {},
+        }
+        return true;
+    }
+};
+
+fn usage() u8 {
+    std.debug.print("usage: Netfiles [-9D]\n", .{});
+    return 1;
+}
+
+pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
+    var debug = false;
+    var trace = false;
+    for (args) |arg| {
+        if (arg.len < 2 or arg[0] != '-') return usage();
+        for (arg[1..]) |flag| switch (flag) {
+            'D' => debug = true,
+            '9' => trace = true,
+            else => return usage(),
+        };
+    }
+    var setup = std.heap.ArenaAllocator.init(gpa);
+    defer setup.deinit();
+    const a = setup.allocator();
+    const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+    var app = App{ .io = io, .a = gpa, .user = user, .ns = ns, .acme_addr = try std.fmt.allocPrint(a, "unix!{s}/acme", .{ns}), .debug = debug };
+    defer app.windows.deinit(gpa);
+    defer app.workers.cancel(io);
+    var session: client.Session = undefined;
+    try session.connect(io, try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns}), user, "", trace);
+    defer session.close(io);
+    const c = &session.client;
+    try c.walk("netfileedit");
+    try c.open(0);
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(gpa);
+    var off: u64 = 0;
+    while (true) {
+        const part = try c.read(off);
+        if (part.len == 0) return if (pending.items.len == 0) 0 else error.Incomplete;
+        off += part.len;
+        try pending.appendSlice(gpa, part);
+        var data: Str = pending.items;
+        while (data.len != 0) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const msg = Message.unpack(alloc, &data) catch |err| if (err == error.Incomplete) break else return err;
+            const target = Target.parse(alloc, "", msg.data, msg.lookup("addr")) catch continue;
+            app.show(alloc, target) catch |err| {
+                if (err == error.Canceled) return err;
+                std.debug.print("Netfiles: {s}: {s}\n", .{ target.name, @errorName(err) });
+            };
+        }
+        if (data.len > 1024 * 1024) return error.MessageTooLong;
+        std.mem.copyForwards(u8, pending.items[0..data.len], data);
+        pending.shrinkRetainingCapacity(data.len);
+    }
+}
+
+test "Netfiles resolves directory and file clicks inside the named service" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const target = try Target.parse(a, "/n/local/dir/", "../résumé:7", null);
+    try std.testing.expectEqualStrings("local", target.service);
+    try std.testing.expectEqualStrings("/résumé", target.path);
+    try std.testing.expectEqualStrings("7", target.addr);
+    try std.testing.expectEqualStrings("/n/local/file", (try Target.parse(a, "/n/local/file", ":#1", null)).name);
+    for ([_]Str{ "/n/", "/n/../file", "/n/local/../other", "/tmp/f", "/n/a\\b/hello", "/n/test/\ndelete" }) |bad|
+        try std.testing.expectError(error.BadName, Target.parse(a, "", bad, null));
+}
