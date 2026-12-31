@@ -1,0 +1,111 @@
+"""Check 9term editing, selection and wheel scrolling on private Xvfb displays."""
+import ctypes as C
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import time
+
+fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
+private_display = fixture["private_display"]
+check = fixture["check"]
+
+
+def control(screen, letter):
+    for symbol, down in ((0xffe3, 1), (ord(letter), 1), (ord(letter), 0), (0xffe3, 0)):
+        key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+        screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+    screen.x.XSync(screen.display, 0)
+
+
+def edit(screen, cwd):
+    # Double click just after the opening guillemet, then nudge the mouse
+    # before releasing. The outer delimiters must not be highlighted.
+    screen.move(44, 7)
+    for down in (1, 0, 1):
+        screen.xt.XTestFakeButtonEvent(screen.display, 1, down, C.c_ulong(40))
+    screen.x.XSync(screen.display, 0)
+    screen.move(45, 8)
+    screen.button(1, False)
+    selection = screen.snapshot("selection")
+    selected = [x for x in range(17, 190) if selection.color(x, 1) == "cccccc"]
+    check(selected == list(range(44, 107)), f"Unexpected selection {selected}")
+    screen.click(1, 18, 22)
+    screen.type("ab")
+    control(screen, "a")
+    screen.type("x")
+    control(screen, "e")
+    screen.type("z\n")
+    screen.escape()
+    screen.type("foo\nbar")
+    control(screen, "a")
+    control(screen, "u")
+    control(screen, "e")
+    screen.type("!\n")
+    check(not (cwd / "typed").exists(), "Input escaped hold mode")
+    screen.escape()
+    for _ in range(50):
+        if (cwd / "typed").exists() and (cwd / "typed").read_bytes() == b"xabz\nfoobar!\n":
+            return
+        time.sleep(.05)
+    raise RuntimeError("Incorrect cooked input after Ctrl-A, Ctrl-E and Ctrl-U")
+
+
+def exercise(prefix, setting, expected):
+    with private_display(prefix) as (screen, env, cwd):
+        if setting:
+            env["mousescrollsize"] = setting
+        (cwd / "lines").write_text("".join(f"line {i:04d}\n" for i in range(150)))
+        script = ""
+        if not setting:
+            script = ('echo "p «a «b» c» xx"; read a; read b; '
+                      'printf "%s\\n" "$a" "$b" >typed; ')
+        script += "/bin/cat lines; read done"
+        proc = sp.Popen([prefix / "bin/9term", "-cws", "-W", "740x440", "/bin/sh", "-c", script],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            for _ in range(60):
+                listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+                if listing:
+                    break
+                time.sleep(.1)
+            check(listing, "9term failed to open")
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+            time.sleep(.5)
+            if not setting:
+                edit(screen, cwd)
+                time.sleep(.4)
+            # The 15-pixel rio font fits 29 rows. Track two numbered rows
+            # through a wheel step, then verify the opposite step undoes it.
+            screen.move(160, 170)
+            before = screen.snapshot("before")
+            screen.click(4, 160, 170)
+            after = screen.snapshot("after")
+            screen.click(5, 160, 170)
+            back = screen.snapshot("back")
+
+            def sample(image, row):
+                return b"".join(image.row(17, 1 + row * 15 + dy, 100) for dy in range(30))
+
+            start = sample(before, 0)
+            check(start != sample(after, 0), "Wheel failed to scroll")
+            check(start == sample(after, expected), f"Expected {expected} rows with {setting or 'default'}")
+            check(start == sample(back, 0), "Wheel failed to return to starting row")
+            screen.type("done\n")
+            proc.wait(timeout=5)
+            print(f"{prefix} wheel {setting or 'default'} passed")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    prefixes = [Path(os.environ.get("NINE", "zig-out/bin/9")).resolve().parent.parent]
+    if os.environ.get("PLAN9"):
+        prefixes.append(Path(os.environ["PLAN9"]).resolve())
+    for root in prefixes:
+        for size, step in ((None, 1), ("4", 4), ("50%", 14)):
+            exercise(root, size, step)
