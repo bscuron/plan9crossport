@@ -29,67 +29,13 @@ const Cursor = struct {
     }
 };
 fn decode(src: Str, min: u8, out: []u8) !void {
-    if (min < 2 or min > 8) return error.BadCodeSize;
-    const reset = @as(u16, 1) << @intCast(min);
-    var prefix: [4096]u16 = undefined;
-    var suffix: [4096]u8 = undefined;
-    var scratch: [4096]u8 = undefined;
-    var next = reset + 2;
-    var width: u5 = @intCast(min + 1);
-    var bits: u32 = 0;
-    var count: u5 = 0;
-    var pos: usize = 0;
+    var decoder = try @import("lzw.zig").Decoder.init(src, min, .little, 0);
     var written: usize = 0;
-    var previous: ?u16 = null;
-    var first: u8 = 0;
     while (written < out.len) {
-        while (count < width) {
-            if (pos >= src.len) return error.Truncated;
-            bits |= @as(u32, src[pos]) << count;
-            count += 8;
-            pos += 1;
-        }
-        const code: u16 = @intCast(bits & ((@as(u32, 1) << width) - 1));
-        bits >>= width;
-        count -= width;
-        if (code == reset) {
-            next = reset + 2;
-            width = @intCast(min + 1);
-            previous = null;
-            continue;
-        }
-        if (code == reset + 1 or code > next) return error.BadCode;
-        var cursor = code;
-        var n: usize = 0;
-        if (code == next) {
-            cursor = previous orelse return error.BadCode;
-            scratch[n] = first;
-            n += 1;
-        }
-        while (cursor >= reset) {
-            if (cursor >= next or cursor < reset + 2 or n >= scratch.len) return error.BadCode;
-            scratch[n] = suffix[cursor];
-            n += 1;
-            cursor = prefix[cursor];
-        }
-        first = @intCast(cursor);
-        if (out.len - written < n + 1) return error.BadLength;
-        out[written] = first;
-        written += 1;
-        while (n != 0) {
-            n -= 1;
-            out[written] = scratch[n];
-            written += 1;
-        }
-        if (previous) |prev| {
-            if (next < 4096) {
-                prefix[next] = prev;
-                suffix[next] = first;
-                next += 1;
-                if (width < 12 and next == @as(u32, 1) << width) width += 1;
-            }
-        }
-        previous = code;
+        const run = (try decoder.next()) orelse return error.BadCode;
+        if (run.len > out.len - written) return error.BadLength;
+        @memcpy(out[written..][0..run.len], run);
+        written += run.len;
     }
 }
 const Pixels = struct {
