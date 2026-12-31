@@ -195,6 +195,8 @@ are separate processes and require an installation of their own.
 | `devdraw` | Serve the window system protocol on standard I/O using offscreen images |
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `quote1`, `quote2` | Find previous commands in the current window and rerun the latest match with rc |
+| `idiff` | Interactively merge two files with diff and rc |
+| `pbd` | Print the current directory basename |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |

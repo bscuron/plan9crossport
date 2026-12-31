@@ -32,6 +32,8 @@ pub const Command = enum {
     acmeevent,
     acme,
     adict,
+    pbd,
+    idiff,
     wintext,
     devdraw,
     auxclog,

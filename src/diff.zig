@@ -298,3 +298,93 @@ test "diff prunes common ends and emits middle insertions and deletions" {
     for (edits) |c| try p.display(c, 0);
     try std.testing.expectEqualStrings("2d1\n< x\n3a3\n> y\n", w.buffered());
 }
+
+// Line.text is clipped for diff's comparison. Keep the original bytes for
+// copying selected ranges, including any unterminated final line.
+fn offset(source: Str, rows: []const Line, i: usize) usize {
+    return if (i == rows.len) source.len else @intFromPtr(rows[i].text.ptr) - @intFromPtr(source.ptr);
+}
+
+fn usage() u8 {
+    std.debug.print("usage: idiff [-bw] file1 file2\n", .{});
+    return 1;
+}
+
+pub fn interactive(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var args = argv;
+    var blank: u8 = 0;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const flags = args[0][1..];
+        args = args[1..];
+        if (std.mem.eql(u8, flags, "-")) break;
+        for (flags) |c| switch (c) {
+            'w' => blank = 'w',
+            'b' => if (blank == 0) {
+                blank = 'b';
+            },
+            else => return usage(),
+        };
+    }
+    if (args.len != 2) return usage();
+    var files: [2]Str = undefined;
+    for (args, 0..) |path, i| {
+        const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+            std.debug.print("idiff: stat {s}: {s}\n", .{ path, if (err == error.FileNotFound) "No such file or directory" else @errorName(err) });
+            return 1;
+        };
+        if (info.kind == .directory) {
+            std.debug.print("idiff: {s} is a directory\n", .{path});
+            return 1;
+        }
+        files[i] = try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+    }
+    var ibuf: [4096]u8 = undefined;
+    var ebuf: [4096]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &ibuf);
+    var errout: Io.File.Writer = .initStreaming(.stderr(), io, &ebuf);
+    var result: Io.Writer.Allocating = .init(a);
+    const old = try lines(a, files[0], blank);
+    const new = try lines(a, files[1], blank);
+    var pair = Pair{ .old = old, .new = new, .x = args[0], .y = args[1], .out = &errout.interface };
+    var cursor: usize = 0;
+    var remaining: u8 = 0;
+    for (try changes(a, old, new)) |edit| {
+        pair.out = &errout.interface;
+        if (remaining == 0) try pair.display(edit, 'n');
+        var choice = remaining;
+        while (choice == 0) {
+            try pair.out.writeAll("? ");
+            try pair.out.flush();
+            const answer = try input.interface.takeDelimiter('\n') orelse return 1;
+            switch (if (answer.len > 0) answer[0] else @as(u8, 0)) {
+                '<', '>', '=' => choice = answer[0],
+                'q' => if (answer.len > 1 and std.mem.findScalar(u8, "<>=", answer[1]) != null) {
+                    remaining = answer[1];
+                    choice = remaining;
+                } else try pair.out.writeAll("must be q<, q>, or q=\n"),
+                '!' => {
+                    _ = try @import("rc.zig").run(io, a, env, &.{ "-c", try a.dupeSentinel(u8, answer[1..], 0) }, out);
+                    try out.flush();
+                },
+                else => try pair.out.writeAll("expect: <, >, =, q<, q>, q=, !cmd\n"),
+            }
+        }
+        pair.out = &result.writer;
+        const start = offset(files[0], old, edit.old.start);
+        const end = offset(files[0], old, edit.old.end);
+        try pair.out.writeAll(files[0][cursor..start]);
+        switch (choice) {
+            '<' => try pair.out.writeAll(files[0][start..end]),
+            '>' => try pair.out.writeAll(files[1][offset(files[1], new, edit.new.start)..offset(files[1], new, edit.new.end)]),
+            '=' => try pair.display(edit, 'n'),
+            else => unreachable,
+        }
+        cursor = end;
+    }
+    try out.writeAll(result.written());
+    try out.writeAll(files[0][cursor..]);
+    return 0;
+}

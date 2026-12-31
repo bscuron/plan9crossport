@@ -923,3 +923,11 @@ printf 'a\na\nb\n.\n1,2i\ne\n.\n,n\nQ\n' > "$tmp/input"
 compare ed
 printf 'e %s\nf\nr %s\nQ\n' "$tmp/not-there" "$tmp/not-either" > "$tmp/input"
 compare ed
+
+compare pbd
+printf 'one\ntwo\nthree\nfour\nfive\n' > "$tmp/lines"
+printf 'zero\none\nTWO\nthree\nfive\n' > "$tmp/created"
+for answer in 'q>' 'q<' 'q='; do
+    printf '%s\n' "$answer" > "$tmp/input"
+    PATH="$ref:$PATH" compare idiff "$tmp/lines" "$tmp/created"
+done

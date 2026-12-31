@@ -183,7 +183,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
 | `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |
-| `src/cmd/idiff.c` | 1 | Pending |
+| `src/cmd/idiff.c` | 1 | Partial. Interactive merge and rc escapes. EOF cancels the merge. |
 | `src/cmd/import.c` | 1 | Partial (SSH import and export, -R remote helper, foreground only, diagnostics to stderr) |
 | `src/cmd/index` | 20 | Partial (make.index in memory. Standalone stages and intermediate files pending) |
 | `src/cmd/ip` | 50 | Pending |
@@ -211,7 +211,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
 | `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP and troff streams, reversal, resolution, native tr2post text and drawings, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode in grayscale. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and interactive viewing pending) |
 | `src/cmd/paint` | 3 | Pending |
-| `src/cmd/pbd.c` | 1 | Pending |
+| `src/cmd/pbd.c` | 1 | Partial. Current directory basename. |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
 | `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout. Windows, pause, server mode, non-ASCII glyphs and pixel parity pending) |
 | `src/cmd/plumb` | 7 | Partial (sender and foreground plumber, dynamic rules, process launch and flush pending) |
