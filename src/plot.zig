@@ -13,6 +13,7 @@ const Env = std.process.Environ.Map;
 const Display = struct {
     win: Window,
     screen: mem.Image,
+    front: ?mem.Image = null,
     view: viewer.View = .{},
     fn open(display: *Display, io: Io, a: std.mem.Allocator, env: *const Env, c: *Canvas) !void {
         const r = c.image.r;
@@ -20,23 +21,41 @@ const Display = struct {
         errdefer display.win.close();
         display.screen = try mem.Image.init(a, r, @import("draw.zig").XRGB32);
         display.view = .{};
+        display.front = null;
     }
     fn close(display: *Display) void {
         display.win.close();
         display.screen.deinit();
+        if (display.front) |*im| im.deinit();
     }
     fn show(display: *Display, c: *Canvas, wait: bool) !void {
         try display.showTimed(c, wait, null);
     }
     const Timer = struct { io: Io, start: Io.Timestamp, delay: i32 };
     fn showTimed(display: *Display, c: *Canvas, wait: bool, timer: ?Timer) !void {
+        if (display.front) |im| @memcpy(im.data, c.image.data);
+        try display.events(c.image, wait, timer, true);
+    }
+    // Only the reader task blocks. Keep all native window operations on
+    // the UI thread, and redraw the published frame in double-buffer mode.
+    fn pending(display: *Display, io: Io, c: *Canvas, done: *Io.Event) !void {
+        const image = display.front orelse c.image;
+        while (!done.isSet()) {
+            if (try display.win.waitEvent(0)) try display.events(image, false, null, false);
+            done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(12) } }) catch |err| switch (err) {
+                error.Timeout => {},
+                else => return err,
+            };
+        }
+    }
+    fn events(display: *Display, image: mem.Image, wait: bool, timer: ?Timer, redraw: bool) !void {
         const d = @import("draw.zig");
-        var dirty = true;
+        var dirty = redraw;
         const win = &display.win;
         const v = &display.view;
         while (true) {
             if (dirty) {
-                v.draw(display.screen, c.image);
+                v.draw(display.screen, image);
                 try win.present(display.screen);
                 dirty = false;
             }
@@ -48,10 +67,10 @@ const Display = struct {
                 .close => return error.ClosedPlot,
                 .expose => try win.present(display.screen),
                 .ignored => if (win.takeResize()) |size| {
-                    const next = try mem.Image.init(c.image.a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
+                    const next = try mem.Image.init(image.a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
                     display.screen.deinit();
                     display.screen = next;
-                    v.fit(display.screen, c.image);
+                    v.fit(display.screen, image);
                     dirty = true;
                 },
                 .key => |k| {
@@ -61,7 +80,7 @@ const Display = struct {
                         '+', '=' => v.factor = @min(512, v.factor * 2),
                         '-' => v.factor = @max(1, @divTrunc(v.factor, 2)),
                         '1' => v.* = .{},
-                        'f', 27 => v.fit(display.screen, c.image),
+                        'f', 27 => v.fit(display.screen, image),
                         else => continue,
                     }
                     dirty = true;
@@ -324,12 +343,44 @@ const Interpreter = struct {
         var reader = f.readerStreaming(self.io, &buffer);
         try self.stream(&reader.interface, scale, depth);
     }
+    fn readRecord(io: Io, reader: *Io.Reader, dst: *Io.Writer, done: *Io.Event) !void {
+        defer done.set(io);
+        _ = try reader.streamDelimiterEnding(dst, '\n');
+    }
+    fn read(self: *Interpreter, reader: *Io.Reader, dst: *Io.Writer) !void {
+        if (self.display) |display| {
+            // A complete buffered record needs no task or window wait.
+            if (std.mem.findScalar(u8, reader.buffered(), '\n') == null) {
+                if (!self.buffered) try display.show(self.c, false);
+                var done: Io.Event = .unset;
+                var task = try self.io.concurrent(readRecord, .{ self.io, reader, dst, &done });
+                errdefer task.cancel(self.io) catch {};
+                try display.pending(self.io, self.c, &done);
+                return task.await(self.io);
+            }
+        }
+        _ = try reader.streamDelimiterEnding(dst, '\n');
+    }
+    fn acceptTask(io: Io, listener: *Io.net.Server, done: *Io.Event) !Io.net.Stream {
+        defer done.set(io);
+        return listener.accept(io);
+    }
+    fn accept(self: *Interpreter, listener: *Io.net.Server) !Io.net.Stream {
+        const display = self.display orelse return listener.accept(self.io);
+        var done: Io.Event = .unset;
+        var task = try self.io.concurrent(acceptTask, .{ self.io, listener, &done });
+        display.pending(self.io, self.c, &done) catch |err| {
+            if (task.cancel(self.io)) |conn| conn.close(self.io) else |_| {}
+            return err;
+        };
+        return task.await(self.io);
+    }
     fn stream(self: *Interpreter, reader: *Io.Reader, scale: f64, depth: usize) anyerror!void {
         var record = Io.Writer.Allocating.init(self.c.image.a);
         defer record.deinit();
         var in = Input{ .data = "" };
         while (true) {
-            _ = try reader.streamDelimiterEnding(&record.writer, '\n');
+            try self.read(reader, &record.writer);
             in.more = reader.bufferedLen() != 0;
             if (in.more) {
                 reader.toss(1);
@@ -345,9 +396,6 @@ const Interpreter = struct {
             };
             if (!in.more) break;
             record.clearRetainingCapacity();
-            if (!self.buffered and reader.bufferedLen() == 0) {
-                if (self.display) |display| try display.show(self.c, false);
-            }
         }
     }
     fn process(self: *Interpreter, data: Str, scale: f64, depth: usize) anyerror!void {
@@ -504,6 +552,10 @@ fn interpret(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: [
         interpreter.display = &display;
     }
     defer if (interpreter.display) |v| v.close();
+    if (interpreter.display) |v| {
+        if (buffered) v.front = try mem.Image.init(gpa, c.image.r, c.image.chan);
+        try v.show(&c, false);
+    }
     var files = false;
     i = 0;
     while (i < args.len) : (i += 1) {
@@ -529,7 +581,7 @@ fn interpret(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: [
         if (server) {
             var srv = try @import("post9p.zig").listen(io, gpa, user, env, "plot");
             defer srv.deinit(io);
-            const stream = try srv.listener.accept(io);
+            const stream = try interpreter.accept(&srv.listener);
             defer stream.close(io);
             var input = stream.reader(io, &buf);
             try interpreter.stream(&input.interface, 1, 0);
