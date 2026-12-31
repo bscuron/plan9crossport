@@ -879,3 +879,10 @@ compare ndbmkhash
 )
 printf '192.0.2.1 host.example host\n192.0.2.2 host.example nj/astro/C7\nname host2.example\n' > "$tmp/input"
 compare ndbmkdb
+compare awk 'function add(t,k){t[k]++} function twice(t,k){add(t,k);add(t,k)} BEGIN{a[1]=3;twice(a,1);print a[1]}'
+compare awk 'function fill(x){split("red:blue",x,":")} BEGIN{fill(a);print a[2]}'
+(
+    export AWK_TEST=19
+    compare awk 'BEGIN{print ENVIRON["AWK_TEST"]+1}'
+    compare awk -safe 'BEGIN{print ENVIRON["AWK_TEST"]}'
+)
