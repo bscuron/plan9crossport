@@ -23,7 +23,7 @@ const Face = struct {
     blocks: []const u21 = &.{},
     fn load(f: *Face) !void {
         const d = f.disk orelse return;
-        const source = try font.Font.open(d.io, d.a, d.path);
+        const source = try font.Font.openLocal(d.io, d.a, d.path);
         f.* = try init(d.a, f.name, source);
     }
     fn less(_: void, l: Face, r: Face) bool {
@@ -323,7 +323,7 @@ fn catalogue(io: Io, a: Alloc, root: Str, system: bool) ![]Face {
         .{ "Times-Bold", "times/latin1.bold.10.font" }, .{ "Times-Roman", "times/latin1.7.font" },
     }) |spec| {
         const path = try std.fs.path.join(a, &.{ root, "font", spec[1] });
-        const source = font.Font.open(io, a, path) catch continue;
+        const source = font.Font.openLocal(io, a, path) catch continue;
         try faces.append(a, try Face.init(a, spec[0], source));
     }
     if (system) {
@@ -386,4 +386,38 @@ test "font catalogue scales bitmap and grayscale blocks with packed metrics" {
         try t.expect(sf.table[11] > 0);
         try t.expect(std.mem.max(u8, sf.bits.data) > 0);
     };
+}
+
+/// Use the same generated blocks for /mnt/font consumers without spawning
+/// another process or requiring a mounted namespace.
+pub const Generator = struct {
+    face: *Face,
+    size: u8,
+    aa: bool,
+    pub fn open(io: Io, a: Alloc, root: Str, path: Str) !*Generator {
+        const faces = try catalogue(io, a, root, true);
+        var dest = Path{};
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| dest = try dest.walk(faces, part);
+        if (dest.kind != .descriptor) return error.BadFont;
+        const g = try a.create(Generator);
+        g.* = .{ .face = &faces[dest.face], .size = dest.size, .aa = dest.aa };
+        return g;
+    }
+    pub fn ascent(g: Generator) i32 {
+        return scale(g.face.source.ascent, g.size, g.face.source.height);
+    }
+    pub fn block(g: Generator, a: Alloc, lo: u21) anyerror!font.Subfont {
+        var w = Io.Writer.Allocating.init(a);
+        try g.face.subfont(a, &w.writer, g.size, g.aa, lo);
+        return font.Subfont.load(a, w.written());
+    }
+};
+test "resolve installed and dynamic font paths without an external mount" {
+    const t = std.testing;
+    for ([_]Str{ "*default*", "#9/font/fixed/unicode.9x15.font", "/lib/font/bit/fixed/unicode.9x15.font", "/mnt/font/Fixed/15/font", "/mnt/font/Fixed/30a/font" }) |name| {
+        var f = try font.Font.openAt(t.io, t.allocator, "src", name);
+        defer f.deinit();
+        try t.expectEqual(if (f.height == 30) @as(i32, 54) else 27, try f.stringWidth("Aλé"));
+    }
 }

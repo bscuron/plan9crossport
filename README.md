@@ -328,6 +328,11 @@ lasts until EOF. Without `-i`, the server runs in the foreground, posting
 independent file handles. Use a trusted, private namespace because the
 service accepts unauthenticated attach. Mounting and `-p` remain pending.
 
+`plan9.font.Font.openAt(io, allocator, root, path)` resolves `#9/font/`,
+`/lib/font/bit/` and `/mnt/font/` names against the given Plan 9 installation.
+For example, `/mnt/font/Fixed/19a/font` generates grayscale subfonts lazily
+without running a separate file server. Use `fontsrv -p .` to list faces.
+
 `plan9.httpd` exposes Zig HTTP server and request streams with helpers
 for parsing queries, matching content types, formatting dates, escaping
 URLs and HTML, and sending redirects or method errors.
