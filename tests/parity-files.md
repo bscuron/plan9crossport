@@ -22,6 +22,7 @@ All writes and deletes used temporary files.
 | CMD-10 | Select init in initial and run a filter that writes first, sleeps, writes second and exits 4. The reference replaced the selection before exit and kept both lines after failure. The port still buffers replacement text and leaves the selection intact on failure pending a decision on discarding text. Ordinary command output streams immediately. |
 | CMD-06 | Start sleep 2 in the private editor, then issue Kill sleep. The reference reported sleep: exit signal: kill in folder/+Errors. Kill no_such_command reported Kill: no process no_such_command in bare +Errors. Row insertion follows acme.c waitthread. The Zig test checks the row before and after killing only its own spawned command. |
 | CMD-03 | Select echo replay, open the event reader and press B2 on the selection. The reference returned MX2 2 followed by the expansion MX0 11. Writing MX2 2 back ran echo replay and appended replay to folder/+Errors. Replaying Send with init selected appended init and a newline. |
+| CMD-12 | Append two lines, echo first and echo second, to a scratch body. Replay one MX range covering both lines. Both outputs appeared in order in folder/+Errors. The port regression test sweeps the same two lines locally. |
 
 The port permits external commands, Send and command arguments on a
 reply to a complete local B2 gesture read from that window. It accepts
