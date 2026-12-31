@@ -1781,6 +1781,7 @@ const Command = struct {
     bin: Str = "",
     dir: Str = "",
     output_dir: Str = "",
+    local: bool = false,
     label: Str = "",
     tag_name: Str = "",
     next: ?*Command = null,
@@ -1800,6 +1801,10 @@ const Command = struct {
         return startArg(h, owner, script, address, list, null);
     }
     fn startArg(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str) !void {
+        return launch(h, owner, script, address, list, chord_address, .window);
+    }
+    const Context = enum { window, local, header };
+    fn launch(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context) !void {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -1807,7 +1812,7 @@ const Command = struct {
         if (script.len == 0 or std.mem.findScalar(u8, script, 0) != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
         const job = try std.heap.page_allocator.create(Command);
-        job.* = .{ .host = h, .id = if (owner) |w| w.id else 0 };
+        job.* = .{ .host = h, .local = context == .local, .id = if (owner) |w| w.id else 0 };
         errdefer job.free();
         const a = job.arena.allocator();
         job.env = try parent.clone(a);
@@ -1817,11 +1822,13 @@ const Command = struct {
         job.dir = cwd;
         if (owner) |w| {
             const name = w.tag.items[0..w.name_len];
-            try job.env.put("winid", w.number);
-            try job.env.put("samfile", name);
-            try job.env.put("%", name);
-            job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
-            if (w.isdir or std.fs.path.dirname(name) != null) job.output_dir = job.dir;
+            if (!job.local) try job.env.put("winid", w.number);
+            if (context == .window) {
+                try job.env.put("samfile", name);
+                try job.env.put("%", name);
+            }
+            if (context != .header) job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+            if (context == .window and (w.isdir or std.fs.path.dirname(name) != null)) job.output_dir = job.dir;
             job.generation = w.doc.generation;
         }
         const mode = script[0];
@@ -1829,8 +1836,8 @@ const Command = struct {
         const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
         if (command.len == 0) return error.InvalidCommand;
         job.where = where;
-        if (mode == '|' or mode == '>') job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
-        job.replace = owner != null and (mode == '|' or mode == '<');
+        if (!job.local and (mode == '|' or mode == '>')) job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
+        job.replace = !job.local and owner != null and (mode == '|' or mode == '<');
         const first = script[0 .. std.mem.findAny(u8, script, " \t\r\n") orelse script.len];
         job.label = try a.dupe(u8, std.fs.path.basename(first));
         job.text = try a.dupe(u8, command);
@@ -1908,6 +1915,7 @@ const Command = struct {
             .shell = if (shell.len == 0) null else shell,
             .label = job.label,
             .acme_status = true,
+            .discard_stdout = job.local,
             .control = &job.control,
         });
     }
@@ -2789,7 +2797,7 @@ const View = struct {
         };
     }
     fn builtin(text: Str) bool {
-        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo Load", ' ');
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo Load Local", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
@@ -2799,6 +2807,10 @@ const View = struct {
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
         if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), arg);
+        if (eq(cmd, "Local")) {
+            if (arg.len != 0) try Command.launch(v.host, owner, arg, null, null, null, .local);
+            return;
+        }
         if (eq(cmd, "Kill")) return Command.kill(v.host, arg);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "New")) {
@@ -2875,7 +2887,7 @@ const View = struct {
         }
         if (eq(cmd, "Run")) return v.requestEntry(.run, arg);
         if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
-        if (eq(cmd, "Look")) return v.submitLocal(w, .look, arg);
+        if (eq(cmd, "Look")) return v.lookCommand(w, arg);
         if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
         if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
             v.warning = @errorName(err);
@@ -2920,13 +2932,7 @@ const View = struct {
         if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), "");
         if (eq(cmd, "Run")) return v.key(18);
         if (eq(cmd, "Edit")) return v.requestEntry(.edit, "");
-        if (eq(cmd, "Look")) {
-            if (w.dot.start == w.dot.end) return v.requestEntry(.look, "");
-            search(w, w.doc.body.items[w.dot.start..w.dot.end], w.dot.end) catch |err| {
-                v.warning = @errorName(err);
-            };
-            return;
-        }
+        if (eq(cmd, "Look")) return v.lookCommand(w, w.doc.body.items[w.dot.start..w.dot.end]);
         if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "Putall")) {
@@ -3481,6 +3487,13 @@ const View = struct {
         const point = f.pointOfChar(f.p0);
         if (!draw.ptinrect(point, body)) return;
         v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, f.font.height - 4)));
+    }
+    fn lookCommand(v: *View, w: *Window, needle: Str) !void {
+        if (needle.len == 0) return;
+        const old = w.origin;
+        search(w, needle, w.dot.end) catch return;
+        w.origin = old;
+        try v.reveal(w);
     }
     fn search(w: *Window, needle: Str, start: usize) !void {
         if (needle.len == 0) return error.EmptySearch;
@@ -5598,6 +5611,11 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     defer v.clip.deinit(a);
     const w = try v.newWindow();
     try w.doc.body.appendSlice(a, "αλΩ\nλΩ\n");
+    try v.execute(w, "Look");
+    try t.expectEqual(.none, v.prompt);
+    try v.selectedCommand(w, "Look λ");
+    try t.expectEqual(2, w.dot.start);
+    w.dot = zero;
     try v.key(12);
     try v.key('λ');
     try v.key(10);
@@ -8079,6 +8097,27 @@ test "Acme file and command warnings identify the file in +Errors and leave the 
     defer a.free(expected);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, expected));
     try t.expectEqualStrings("", v.warning);
+}
+
+test "Acme Local uses the file directory, drops window variables and stdout, and retains stderr" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    try env.put("winid", "inherited");
+    try env.put("samfile", "inherited");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try v.newWindow();
+    try w.rename(a, "src/file");
+    try v.selectedCommand(w, "Local test -f acmefs.zig && echo ${winid-none} ${samfile-none} >&2; echo hidden");
+    try h.commands.await(t.io);
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("+Errors", try messages.path());
+    try t.expectEqualStrings("none none\n", messages.doc.body.items);
 }
 
 test "Acme initial load accepts ten columns and discards malformed partial rows" {
