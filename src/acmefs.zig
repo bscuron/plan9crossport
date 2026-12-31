@@ -1620,7 +1620,7 @@ const Command = struct {
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
         const where = address orelse if (owner) |w| w.dot else zero;
-        if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
+        if (script.len == 0 or std.mem.findScalar(u8, script, 0) != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
         const job = try std.heap.page_allocator.create(Command);
         job.* = .{ .host = h, .id = if (owner) |w| w.id else 0 };
@@ -2565,10 +2565,10 @@ const View = struct {
         return false;
     }
     fn selectedCommand(v: *View, owner: ?*Window, selected: Str) !void {
-        const text = std.mem.trim(u8, selected, " \t");
-        const end = std.mem.findAny(u8, text, " \t") orelse text.len;
+        const text = std.mem.trim(u8, selected, " \t\r\n");
+        const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
         const cmd = text[0..end];
-        const arg = std.mem.trimStart(u8, text[end..], " \t");
+        const arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
         if (eq(cmd, "Kill")) return Command.kill(v.host, arg);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "New")) {
@@ -2991,7 +2991,7 @@ const View = struct {
                     };
                     defer v.host.a.free(src.location);
                     try v.executeArgument(w, needle, src);
-                } else if (std.mem.findAny(u8, needle, "\r\n\x00") == null) try v.selectedCommand(w, needle);
+                } else if (std.mem.findScalar(u8, needle, 0) == null) try v.selectedCommand(w, needle);
                 continue;
             }
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
@@ -3116,7 +3116,7 @@ const View = struct {
                 return v.execute(w, needle);
             }
             const selected = std.mem.trim(u8, needle, " \t\r\n");
-            if (selected.len == 0 or std.mem.findAny(u8, selected, "\r\n\x00") != null) return;
+            if (selected.len == 0 or std.mem.findScalar(u8, selected, 0) != null) return;
             return v.selectedCommand(w, selected);
         }
         // A click inside a selected tag expression leaves the pointer
@@ -7416,6 +7416,13 @@ test "Acme honors acmeshell, merges stderr with stdout, and reports command exit
     try Command.startArg(&h, owner, "echo \"$acmeaddr\"", null, null, "other:#1,#2");
     try h.commands.await(t.io);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "other:#1,#2\n"));
+
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    try owner.doc.body.appendSlice(a, "echo first\necho second\n");
+    try v.action(owner, 'X', .{ .start = 0, .end = owner.doc.body.items.len }, false);
+    try h.commands.await(t.io);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "first\nsecond\n"));
 }
 test "Acme file and header tags accept tabs, line breaks and multiline paste" {
     const t = std.testing;
