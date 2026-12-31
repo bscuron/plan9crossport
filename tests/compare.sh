@@ -612,6 +612,10 @@ compare astro -dlo
 compare astro -dl -c 2 -C .25
 printf '2024 4 8 18h 00m\n40N 74W 0m\n' > "$tmp/input"
 compare astro -djpl -c 0x2 -C .25d
+printf '2024 4 8 0 0\n40.0000 74.0000 100' > "$tmp/input"
+compare astro -djpl
+printf '2024 4 8 0 0\n40\r74 80 10\n' > "$tmp/input"
+compare astro -djpl
 printf 'intro\n.PS\nA: box "start"; arrow; circle fill\n.PE\n.PS\narc; spline right 1 then up 1\n.PE\n' > "$tmp/input"
 compare pic
 compare svgpic

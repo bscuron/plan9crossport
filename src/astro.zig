@@ -20,13 +20,13 @@ fn numeric(s: Str) f64 {
     return if (@abs(n) <= 1e9) n else 0;
 }
 fn fields(comptime count: usize, s: Str) [count]f64 {
-    var tokens = std.mem.tokenizeAny(u8, s, " \r\n\t");
+    var tokens = std.mem.tokenizeAny(u8, std.mem.sliceTo(s, '\n'), " \t");
     var result: [count]f64 = undefined;
     for (&result) |*v| v.* = numeric(tokens.next() orelse "");
     return result;
 }
 fn read(comptime count: usize, in: *Io.Reader) [count]f64 {
-    return fields(count, in.takeSentinel('\n') catch "");
+    return fields(count, (in.takeDelimiter('\n') catch null) orelse "");
 }
 fn angle(out: *Io.Writer, value: f64, hours: bool) !void {
     var v = if (hours) model.fmod(value * 12 / model.pi, 24) else model.fmod(value / model.radian, 360);
@@ -194,6 +194,15 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
         day += period;
     }
     return 0;
+}
+
+test "astro accepts an unterminated location and keeps input lines separate" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("2024 4 8 18 0\n40 74 0");
+    try t.expectEqual([5]f64{ 2024, 4, 8, 18, 0 }, read(5, &in));
+    try t.expectEqual([3]f64{ 40, 74, 0 }, read(3, &in));
+    try t.expectEqual([3]f64{ 40, 74, 0 }, fields(3, "40 74\n12 34 56"));
+    try t.expectEqual([2]f64{ 2, 40 }, fields(2, "2\r3 40"));
 }
 
 test "astro accepts numeric prefixes for calendar fields, locations and intervals" {
