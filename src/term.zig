@@ -72,7 +72,7 @@ const Text = struct {
         return title;
     }
     fn word(c: u21) bool {
-        return c >= 128 or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+        return c > 0xa0 or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
     }
     fn doubleClick(t: *Text, at: usize) void {
         t.anchor = at;
@@ -348,12 +348,24 @@ const Text = struct {
                 t.scroll -|= @max(1, rows * (if (k == 0x80) @as(usize, 1) else 2) / 3);
                 return;
             },
-            0xf011 => {
-                t.cursor -|= 1;
-                return;
-            },
-            0xf012 => {
-                t.cursor = @min(t.input.items.len, t.cursor + 1);
+            1, 5, 0xf011, 0xf012 => {
+                // 9term's wkeyctl moves from q0 (q1 for Right), without
+                // cutting the selection or crossing the input boundary.
+                const input = t.input.items;
+                if (t.anchor != t.end) {
+                    const edge = if (k == 0xf012) @max(t.anchor, t.end) else @min(t.anchor, t.end);
+                    t.cursor = @min(edge -| t.output.items.len, input.len);
+                }
+                switch (k) {
+                    1 => t.cursor = if (std.mem.lastIndexOfScalar(u21, input[0..t.cursor], '\n')) |at| at + 1 else 0,
+                    5 => t.cursor = std.mem.indexOfScalarPos(u21, input, t.cursor, '\n') orelse input.len,
+                    0xf011 => t.cursor -|= 1,
+                    0xf012 => t.cursor = @min(input.len, t.cursor + 1),
+                    else => unreachable,
+                }
+                t.anchor = 0;
+                t.end = 0;
+                t.scroll = 0;
                 return;
             },
             27 => {
@@ -381,6 +393,8 @@ const Text = struct {
             8 => if (t.cursor > 0) t.erase(t.cursor - 1, t.cursor),
             21, 23 => {
                 var start = t.cursor;
+                // wbswidth eats exactly one newline at the start of a held line.
+                if (start > 0 and t.input.items[start - 1] == '\n') return t.erase(start - 1, start);
                 if (k == 23) while (start > 0 and t.input.items[start - 1] != '\n' and !word(t.input.items[start - 1])) {
                     start -= 1;
                 };
@@ -1124,4 +1138,34 @@ test "rio terminal uses Lucida bitmap, white page, I-beam caret and rune scroll 
     try grid.render(&text, &font, im);
     try t.expectEqual(0, grid.first);
     try t.expectEqual(0xcccccc, im.pixel(d.Pt(left, 1)));
+}
+
+test "9term cooked line navigation and erasure respect held line boundaries" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a };
+    defer t.deinit();
+    var writer = Io.Writer.Allocating.init(a);
+    defer writer.deinit();
+    const fake = struct {
+        out: *Io.Writer,
+        fn send(f: @This(), s: Str) !void {
+            try f.out.writeAll(s);
+        }
+    }{ .out = &writer.writer };
+    try t.receive("% ");
+    for ([_]u32{ 27, 'a', 'b', 10, 'π', 'z', 1, 'x', 5, '!', 1, 21, 1, '>', 5, 10, 23 }) |k| try t.key(fake, k, true, 20);
+    try std.testing.expectEqualSlices(u21, &.{ 'a', 'b', 'x', 'π', 'z', '!' }, t.input.items[1..]);
+    try std.testing.expectEqual(0, writer.written().len);
+    t.anchor = t.output.items.len + 4;
+    t.end = t.output.items.len + 2;
+    try t.key(fake, 0xf012, true, 20);
+    try std.testing.expectEqual(5, t.cursor);
+    try std.testing.expectEqual(t.anchor, t.end);
+    try t.key(fake, 5, true, 20);
+    try t.key(fake, 10, true, 20);
+    try t.key(fake, 27, true, 20);
+    try std.testing.expectEqualStrings(">abxπz!\n", writer.written());
+    try t.key(fake, 1, false, 20);
+    try t.key(fake, 5, false, 20);
+    try std.testing.expectEqualStrings(">abxπz!\n\x01\x05", writer.written());
 }
