@@ -98,6 +98,9 @@ const PosixSession = struct {
         const child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &vars, .stdin = slave, .stdout = slave, .stderr = slave });
         return .{ .master = pair.master, .child = child, .io = io };
     }
+    pub fn resize(session: *Session, size: Size) !void {
+        try ioctl(session.master.handle, if (os == .linux) posix.T.IOCSWINSZ else 0x80087467, @intFromPtr(&size));
+    }
     pub fn deinit(session: *Session) void {
         session.master.close(session.io);
         session.child.kill(session.io);

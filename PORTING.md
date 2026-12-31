@@ -124,7 +124,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Partial (foreground Linux FUSE 7.23, stdio replay, lookup, read, write, directories, create, remove. Kernel mounts, setattr and rename unverified) |
 | `src/cmd/9pserve.c` | 1 | Partial (Unix or TCP listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
-| `src/cmd/9term` | 22 | Partial (X11, AppKit and Win32 9term, POSIX PTY and Windows ConPTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection, middle-button send and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Windows execution, Windows wintext snapshots, complete Acme event handling, menus, completion, terminal escapes and resizing pending) |
+| `src/cmd/9term` | 22 | Partial (X11, AppKit and Win32 9term, POSIX PTY and Windows ConPTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection, X11 resizing, middle-button send and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Windows execution, Windows wintext snapshots, complete Acme event handling, menus, completion, terminal escapes and native Windows and macOS resizing pending) |
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
 | `src/cmd/acme` | 37 | Partial (9P window service and optional single-pane X11, AppKit and Win32 editing, main and alternate fonts, tab widths, Unicode addresses, selection, body, tag, event and control files. Get and Put check for unsaved or conflicting changes. Columns, command execution and full control language pending) |
@@ -224,7 +224,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
-| `src/cmd/rio` | 29 | Partial (xshove window listing and geometry updates on local X11 screens. winwatch labels, filtering, ASCII case-insensitive sorting and activation. rio root window management, focus, borders, activation, iconification, virtual desktop switching, exit and restart. X font menus support New, Reshape, Move, Delete, Hide and restore. Border drags support moving and resizing with outline feedback. Multi-screen management, winwatch live resize and Unicode label sorting pending) |
+| `src/cmd/rio` | 29 | Partial (xshove window listing and geometry updates on local X11 screens. winwatch labels, filtering, ASCII case-insensitive sorting and activation. rio root window management, focus, borders, activation, iconification, virtual desktop switching, exit and restart. X font menus support New, Reshape, Move, Delete, Hide and restore. Border drags support moving and resizing with outline feedback. winwatch adjusts its grid to resized windows. Multi-screen management and Unicode label sorting pending) |
 | `src/cmd/rm.c` | 1 | Partial |
 | `src/cmd/sam` | 26 | Partial (sam graphical and -d interactive edits across named buffers, groups, file reads and writes, addressed loops, substitution and undo. Pipes and terminal protocol pending) |
 | `src/cmd/samterm` | 14 | Partial (in-process graphical command and editing panes, mouse selection, typing and scrolling. Separate wire protocol and menus pending) |

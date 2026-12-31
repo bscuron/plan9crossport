@@ -139,7 +139,12 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
                         pressed = null;
                     }
                 },
-                .ignored => {},
+                .ignored => if (w.takeResize()) |dims| {
+                    const frame = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
+                    im.deinit();
+                    im = frame;
+                    break;
+                },
             }
         }
     }

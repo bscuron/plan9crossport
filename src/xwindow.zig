@@ -22,7 +22,18 @@ limit: usize,
 keys: [256][2]u32,
 width: u16,
 height: u16,
+pending_size: ?Size,
+pub const Size = struct { w: u16, h: u16 };
 
+/// A client can opt into resize by consuming the pending geometry before
+/// allocating the next framebuffer. Fixed-size viewers retain their old stride.
+pub fn takeResize(w: *Window) ?Size {
+    const size = w.pending_size orelse return null;
+    w.pending_size = null;
+    w.width = size.w;
+    w.height = size.h;
+    return size;
+}
 fn u16le(s: Str) u16 {
     return std.mem.readInt(u16, s[0..2], .little);
 }
@@ -75,6 +86,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     w.output = w.stream.writer(io, &w.wb);
     w.width = width;
     w.height = height;
+    w.pending_size = null;
     const r = &w.input.interface;
     const out = &w.output.interface;
     {
@@ -244,6 +256,13 @@ pub fn event(w: *Window) !Event {
         },
         12 => if (u16le(msg[16..]) == 0) return .expose,
         17 => return .close,
+        22 => {
+            const width = u16le(msg[20..]);
+            const height = u16le(msg[22..]);
+            if (width > 0 and height > 0 and width <= 8192 and height <= 8192 and @as(usize, width) * 4 + 24 <= w.limit) {
+                w.pending_size = if (width != w.width or height != w.height) .{ .w = width, .h = height } else null;
+            }
+        },
         else => {},
     }
     return .ignored;
