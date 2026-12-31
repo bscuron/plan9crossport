@@ -112,7 +112,7 @@ const Axis = struct {
         try out.print("(({s})-({f}))*{f}", .{ p, g(a.min), g(width / (a.max - a.min)) });
     }
 };
-const Tick = struct { v: f64, label: ?Str = null };
+const Tick = struct { v: f64, label: ?Str = null, shift: pic.P = .{} };
 const Coordinate = struct {
     name: Str,
     x: Axis = .{},
@@ -131,7 +131,6 @@ const Graph = struct {
     code: bool = false,
     auto: u8 = 5,
     inside: u8 = 0,
-    tick_length: f64 = 0.1,
     index: usize = 0,
     frame: [4]?Str = @splat(null),
     name: Str = "Graph",
@@ -207,10 +206,12 @@ const Graph = struct {
             const end: Str = if (inside) "start" else "end";
             const width = f(label.len) / 7.5 + @as(f64, if (inside) 0 else 0.1);
             switch (i) {
-                0, 1 => try out.print("\tbox invis \"{s}\" ht {s} wid 0 with .{s} at last line.{s}\n", .{ label, if (i == 0) ".25" else ".2", if (i == 0) "n" else "s", end }),
-                2 => try out.print("\t\"{s} \" wid {d:.2} rjust at last line.{s}\n", .{ label, width, end }),
-                else => try out.print("\t\" {s}\" wid {d:.2} ljust at last line.{s}\n", .{ label, width, end }),
+                0, 1 => try out.print("\tbox invis \"{s}\" ht {s} wid 0 with .{s} at last line.{s}", .{ label, if (i == 0) ".25" else ".2", if (i == 0) "n" else "s", end }),
+                2 => try out.print("\t\"{s} \" wid {d:.2} rjust at last line.{s}", .{ label, width, end }),
+                else => try out.print("\t\" {s}\" wid {d:.2} ljust at last line.{s}", .{ label, width, end }),
             }
+            if (t.shift.x != 0 or t.shift.y != 0) try out.print(" + ({f},{f})", .{ g(t.shift.x), g(t.shift.y) });
+            try out.writeByte('\n');
         }
     }
     fn automatic(graph: *Graph, c: *Coordinate, out: *Writer, a: Axis, mask: u8) !void {
@@ -281,24 +282,104 @@ const Graph = struct {
         if (number(l.peek())) return std.fmt.allocPrint(graph.alloc, "{s} {f}", .{ s, g(try graph.val(l)) });
         return s;
     }
+    const Text = struct { content: Str, count: usize, width: usize };
+    fn textList(graph: *Graph, l: *Lexer) !Text {
+        var out = Writer.Allocating.init(graph.alloc);
+        var count: usize = 0;
+        var width: usize = 0;
+        var size_op: u8 = 0;
+        var size: i32 = 0;
+        var justification: u8 = 0;
+        const styles = [_]Str{ "rjust", "ljust", "above", "below" };
+        const base = if (graph.expr.vars.map.get("pointsize")) |v| try textSize(v) else null;
+        while (string(l.peek()) or eq(l.peek(), "sprintf")) {
+            const raw = if (l.accept("sprintf")) try graph.sprintf(l) else unquote(l.take());
+            count += 1;
+            width = @max(width, raw.len);
+            var current: u8 = 0;
+            while (true) {
+                if (l.accept("size")) {
+                    size_op = operator(l, ' ');
+                    size = try textSize(try graph.val(l));
+                    continue;
+                }
+                for (styles, 0..) |name, i| {
+                    if (l.accept(name)) {
+                        current |= @as(u8, 1) << @intCast(i);
+                        break;
+                    }
+                } else break;
+            }
+            if (current != 0) justification = current;
+            const w = &out.writer;
+            try w.writeAll(" \"");
+            if ((size_op == '+' or size_op == '-') and base == null) {
+                try w.print("\\s{c}{d}{s}\\s{c}{d}", .{ size_op, size, raw, if (size_op == '+') @as(u8, '-') else '+', size });
+            } else if (size_op == ' ' or (base != null and size_op != '*' and size_op != '/')) {
+                const n = switch (size_op) {
+                    '+' => base.? + size,
+                    '-' => base.? - size,
+                    ' ' => size,
+                    else => base.?,
+                };
+                try w.print("\\s{d}{s}\\s0", .{ n, raw });
+            } else try w.writeAll(raw);
+            try w.writeByte('"');
+            for (styles, 0..) |name, i| if ((justification >> @intCast(i)) & 1 != 0) try w.print(" {s}", .{name});
+        }
+        if (count == 0) return error.MissingLabel;
+        return .{ .content = out.written(), .count = count, .width = width };
+    }
+    fn textSize(v: f64) !i32 {
+        if (!std.math.isFinite(v) or @abs(v) > 1e9) return error.InvalidSize;
+        return @intFromFloat(v);
+    }
+    fn operator(l: *Lexer, fallback: u8) u8 {
+        const op = l.peek();
+        return if (op.len == 1 and std.mem.findScalar(u8, "+-*/", op[0]) != null) l.take()[0] else fallback;
+    }
+    fn unquote(s: Str) Str {
+        return s[1 .. s.len - 1];
+    }
+    fn sprintf(graph: *Graph, l: *Lexer) !Str {
+        try l.expect("(");
+        const token = l.take();
+        if (!string(token)) return error.InvalidFormat;
+        const fmt = unquote(token);
+        if (l.accept(")")) return fmt;
+        var out = Writer.Allocating.init(graph.alloc);
+        var i: usize = 0;
+        while (i < fmt.len) {
+            if (fmt[i] != '%' or (i + 1 < fmt.len and fmt[i + 1] == '%')) {
+                try out.writer.writeByte(fmt[i]);
+                i += if (fmt[i] == '%') @as(usize, 2) else 1;
+                continue;
+            }
+            const start = i;
+            i += 1;
+            while (i < fmt.len and std.mem.findScalar(u8, "-+ #0123456789.", fmt[i]) != null) i += 1;
+            if (i == fmt.len) return error.InvalidFormat;
+            i += 1;
+            try l.expect(",");
+            try out.writer.writeAll(try graph.formatted(fmt[start..i], try graph.val(l)));
+        }
+        try l.expect(")");
+        return out.written();
+    }
     fn axisLabel(graph: *Graph, l: *Lexer) !void {
         const bit = side(l.peek());
         if (bit != 0) _ = l.take();
-        var width: usize = 0;
-        var n: usize = 0;
+        const text = try graph.textList(l);
         var shift = pic.P{};
-        var text = Writer.Allocating.init(graph.alloc);
+        var width: ?f64 = null;
         while (l.peek().len != 0) {
-            const s = l.take();
-            if (string(s)) {
-                width = @max(width, s.len - 2);
-                n += 1;
-                try text.writer.print(" {s}", .{s});
-            } else if (eq(s, "left")) shift.x -= try graph.val(l) else if (eq(s, "right")) shift.x += try graph.val(l) else if (eq(s, "up")) shift.y += try graph.val(l) else if (eq(s, "down")) shift.y -= try graph.val(l);
+            if (l.accept("width") or l.accept("wid")) {
+                width = try graph.val(l) + 0.00001;
+            } else try graph.adjust(l, &shift);
         }
         try graph.body.writeAll("\ttextht = 0.166667\n");
-        if (bit >= 4) try graph.body.print("\ttextwid = {f}\n", .{g(f(width) / 15)});
-        try graph.body.print("Label:\tbox invis wid 0 ht {d}*textht{s}", .{ n, text.written() });
+        if (bit >= 4 or width != null) try graph.body.print("\ttextwid = {f}\n", .{g(width orelse f(text.width) / 15)});
+        try graph.body.print("Label:\tbox invis wid 0 ht {d}*textht{s}", .{ text.count, text.content });
         try graph.body.writeAll(switch (bit) {
             4 => " wid textwid with .e at Frame.w - (0.2,0)",
             8 => " wid textwid with .w at Frame.e + (0.2,0)",
@@ -308,16 +389,23 @@ const Graph = struct {
         if (shift.x != 0 or shift.y != 0) try graph.body.print(" + ({f},{f})", .{ g(shift.x), g(shift.y) });
         try graph.body.writeByte('\n');
     }
+    fn adjust(graph: *Graph, l: *Lexer, shift: *pic.P) !void {
+        const d = l.take();
+        const amount = try graph.val(l);
+        if (eq(d, "left")) shift.x -= amount else if (eq(d, "right")) shift.x += amount else if (eq(d, "up")) shift.y += amount else if (eq(d, "down")) shift.y -= amount else return error.InvalidShift;
+    }
     fn formatted(graph: *Graph, format: Str, v: f64) !Str {
         var buffer = Writer.Allocating.init(graph.alloc);
-        const fmt = try Format.parse(format[1 .. format.len - 1]);
+        const fmt = try Format.parse(format);
         try fmt.print(&buffer.writer, v, false);
         return std.mem.trimEnd(u8, buffer.written(), "\n");
     }
     fn ticks(graph: *Graph, l: *Lexer, grid: bool) !void {
         var sides: u8 = 0;
         var inward = grid;
+        var shift = pic.P{};
         var suppress = false;
+        var tick_length: f64 = 0.1;
         var line_style: Str = "";
         var chosen: ?*Coordinate = null;
         var list: std.ArrayList(Tick) = .empty;
@@ -327,7 +415,17 @@ const Graph = struct {
                 sides |= if (l.take()[0] == 'x') @as(u8, 1) else 4;
                 continue;
             }
+            if (!grid and (eq(word, "up") or eq(word, "down"))) {
+                try graph.adjust(l, &shift);
+                continue;
+            }
             if (side(word) != 0) {
+                var ahead = l.*;
+                _ = ahead.take();
+                if (!grid and side(word) >= 4 and number(ahead.peek())) {
+                    try graph.adjust(l, &shift);
+                    continue;
+                }
                 sides |= side(l.take());
                 continue;
             }
@@ -347,7 +445,7 @@ const Graph = struct {
             }
             if (eq(word, "in") or eq(word, "out")) {
                 inward = eq(l.take(), "in");
-                if (number(l.peek())) graph.tick_length = try graph.val(l);
+                if (number(l.peek())) tick_length = try graph.val(l);
                 continue;
             }
             if (l.accept("from")) {
@@ -357,15 +455,15 @@ const Graph = struct {
                 _ = try graph.optionalName(l);
                 const end = try graph.val(l);
                 const has_by = l.accept("by");
-                const op = if (has_by and l.peek().len == 1 and std.mem.findScalar(u8, "+-*/", l.peek()[0]) != null) l.take()[0] else '+';
+                const op = if (has_by) operator(l, '+') else '+';
                 const step = if (has_by) try graph.val(l) else 1;
                 const format = if (string(l.peek())) l.take() else "";
                 const descending = op == '-' or op == '/';
                 const limit = if (op == '*') 1.001 * end else end + 0.001 * step;
                 while (if (descending) x >= end else x <= limit) {
                     if (list.items.len >= 200) return error.TooManyTicks;
-                    const label = if (format.len != 0) try graph.formatted(format, x) else try std.fmt.allocPrint(graph.alloc, "{s}{f}", .{ if (x < 0) "\\" else "", g(x) });
-                    try list.append(graph.alloc, .{ .v = x, .label = label });
+                    const label = if (format.len != 0) try graph.formatted(unquote(format), x) else try std.fmt.allocPrint(graph.alloc, "{s}{f}", .{ if (x < 0) "\\" else "", g(x) });
+                    try list.append(graph.alloc, .{ .v = x, .label = label, .shift = shift });
                     const next_x = switch (op) {
                         '*' => x * step,
                         '/' => x / step,
@@ -383,7 +481,7 @@ const Graph = struct {
                     const v = try graph.val(l);
                     if (list.items.len >= 200) return error.TooManyTicks;
                     const tag = if (string(l.peek())) l.take() else "";
-                    try list.append(graph.alloc, .{ .v = v, .label = if (tag.len == 0) null else try graph.formatted(tag, v) });
+                    try list.append(graph.alloc, .{ .v = v, .shift = shift, .label = if (tag.len == 0) null else try graph.formatted(unquote(tag), v) });
                     if (!l.accept(",")) break;
                 }
                 continue;
@@ -398,7 +496,7 @@ const Graph = struct {
             return;
         }
         const c = chosen.?;
-        if (grid) try graph.body.print("Grid_{s}:\n", .{c.name}) else try graph.body.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(graph.tick_length) });
+        if (grid) try graph.body.print("Grid_{s}:\n", .{c.name}) else try graph.body.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(tick_length) });
         const explicit = for (list.items) |t| {
             if (t.label != null) break true;
         } else false;
@@ -516,20 +614,20 @@ const Graph = struct {
             const xy = try graph.pair(&l);
             if (l.accept("rad") or l.accept("radius")) radius = try graph.val(&l);
             if (radius > 0) try graph.body.print("circle rad {f} at {s}\n", .{ g(radius), xy }) else try graph.body.print("\"\\s-3\\(ob\\s0\" at {s}\n", .{xy});
-        } else if (eq(op, "pic")) try graph.body.print("{s}\n", .{trim(l.rest)}) else if (eq(op, "plot") or string(op)) {
-            if (string(op)) l.rest = s;
-            if (string(l.peek())) {
-                const text = l.take();
+        } else if (eq(op, "pic")) try graph.body.print("{s}\n", .{trim(l.rest)}) else if (eq(op, "plot") or string(op) or eq(op, "sprintf")) {
+            if (!eq(op, "plot")) l.rest = s;
+            if (string(l.peek()) or eq(l.peek(), "sprintf")) {
+                const text = try graph.textList(&l);
                 try l.expect("at");
                 const xy = try graph.pair(&l);
-                try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ text, xy });
+                try graph.body.print("box invis wid 0 ht {d}*textht{s} at {s}\n", .{ text.count, text.content, xy });
             } else {
                 const v = try graph.val(&l);
                 const format = if (string(l.peek())) l.take() else "";
                 try l.expect("at");
                 const xy = try graph.pair(&l);
                 if (format.len > 0) {
-                    return graph.body.print("\"{s}\" at {s}\n", .{ try graph.formatted(format, v), xy });
+                    return graph.body.print("\"{s}\" at {s}\n", .{ try graph.formatted(unquote(format), v), xy });
                 }
                 try graph.body.print("\"{s}{f}\" at {s}\n", .{ if (v < 0) "\\" else "", g(v), xy });
             }
@@ -680,4 +778,22 @@ test "grap formats descending tick iterators and omits unlabelled mixed-list tic
     try std.testing.expectEqual(5, std.mem.count(u8, result, "line dashed up frameht"));
     try std.testing.expect(std.mem.find(u8, result, "\"X=15.00 \"") != null);
     try std.testing.expect(std.mem.find(u8, result, "\"10 \"") == null);
+}
+
+test "grap label style inheritance, formatted values and tick shifts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    var c = Context{ .io = std.testing.io, .alloc = a, .out = &out.writer, .lib = null };
+    try c.picture(
+        \\coord x 0,100 y 0,100
+        \\label top "a" above size + 2 "b" down 0.4
+        \\plot sprintf("x=%.1f, y=%g",1.2,3) at 5,10
+        \\ticks top left 0.4 up 0.1 from 0 to 2
+    );
+    const result = out.written();
+    try std.testing.expect(std.mem.find(u8, result, "\"\\s+2a\\s-2\" above \"\\s+2b\\s-2\" above") != null);
+    try std.testing.expect(std.mem.find(u8, result, "\"x=1.2, y=3\" at xy_gg(5,10)") != null);
+    try std.testing.expectEqual(3, std.mem.count(u8, result, " + (-0.4,0.1)"));
 }
