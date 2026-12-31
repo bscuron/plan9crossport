@@ -185,3 +185,14 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   The reference's `-D` enables libthread tracing to /tmp/acme.tlog.
   The Zig port logs service and worker lifetimes to a new
   `acme.tlog` in the private namespace, leaving stderr intact.
+- **FS-37, FS-38** Read the root directory with a private 9P client
+  and then walk to 1 and stat it. The reference listed 1 with mode
+  0700, while the stat named it `.` with mode 0500. The port used 1
+  and 0500 in both places. Both records now match the reference.
+  When the environment supplied a synthetic USER, upstream still
+  expected the local Unix account on attach. The port previously
+  accepted every name. It now accepts the configured username and
+  the native local account for interoperation, and rejects unrelated
+  names before allocating a fid. This is a protocol check, not client
+  authentication. The namespace permissions still control access.
+  The tests cover the native and Zig 9P clients and a private namespace.
