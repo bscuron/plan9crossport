@@ -108,3 +108,65 @@ The Acme service now handles descriptor transfer on supported Unix
 platforms. Windows clients still use ordinary 9P requests. The transport
 test in src/openfd.zig checks the separate control byte and that the
 received descriptor is usable. tests/acme.sh runs the service test.
+
+## Additional command comparisons
+
+These checks used separate 800×600, single-column editors on private Xvfb
+displays with lucm/unicode.9.font and scratch files. The installed original
+and Zig produced the same results in each case.
+
+- **CMD-01, CMD-02** A one-word B2 click on mark ran a temporary script
+  from PATH in the file's directory. B2 within a selected `mark arg`
+  passed arg to that script. Both actions wrote the expected marker without
+  another keypress. The same command path is exercised by tests/acme-mouse.py.
+- **CMD-11, FS-10** With the event file open, a click on the first part
+  of `a/b@c-d+e.f_g|<>:tail` expanded to rune range 0–16, stopping at
+  the colon. A click to the right expanded to 17–21. With `écho!tail`
+  on the next line, the first expansion covered 22–26. Clicking inside
+  selected `Tab 3` gave MX33 33 with flags 3 followed by MX32 37 with
+  flags 0 and text Tab 3. See also the FS-10 reply test in parity-keys.md.
+- **CMD-13, CMD-32** Append dirty text and click Delete in the body.
+  In another session click the ordinary Del tag on the only clean file.
+  The index became empty in both cases without a replacement window.
+- **CMD-17** With dirty text in the only file, B2 Delcol warned that
+  the file was modified. Holding an event reader open and clicking Delcol
+  again reported a running external command. After releasing the reader
+  and marking the file clean, Delcol removed the column and its windows.
+- **CMD-23** A directory with 29 entries yielded identical tab-separated
+  bytes in both editors, arranged down six columns across five rows.
+- **CMD-27, CMD-28, CMD-29** The typing run, undo and redo selections
+  are covered by KEY-06 and KEY-17 in parity-keys.md. The same document's
+  KEY-09 and KEY-16 checks cover paste selection.
+- **CMD-30** Append abcdef to the tag, sweep abcd with button 1, click
+  Snarf in the column header, move the insertion point to the beginning
+  of the body and click Paste. The body began with abcd. Selecting the
+  same four tag letters and clicking Cut left the tag ending in ef.
+  See KEY-20 in parity-keys.md for the tag chord checks.
+- **CMD-37** Open, Name, Next and Run are added commands in the port.
+  They remain reserved by the editor, so programs with these names need
+  an explicit path. This intentional extension was excluded from the
+  command equivalence checks.
+
+### Acme Edit
+
+On a private display with the file containing `one\ntwo\none\n`,
+execute these tag selections via Mx and compare body, rdsel and +Errors.
+The Zig editor previously ignored the selected Edit event. The in-memory
+evaluator now handles these without attaching a shell or file handles.
+
+* CMD-43/44. `Edit 2` selects the second line without output. `Edit 1,2=`
+  and `Edit 2=#` print the filename followed by `:1,2` and `:#4,#8`.
+* CMD-46. `Edit ,x/one/p` and `Edit ,x//p` each print oneone.
+* CMD-41. `Edit "file"2p` prints two and `Edit X/file/ ,s/o/O/g` changes
+  all three lines. Tests also exercise two documents in one operation.
+* CMD-40. A group with address comma, 1c/hi/ and 3c/end/ on separate
+  lines between braces selects the full resulting text on both editors.
+* CMD-45. In a fresh fixture, 1c with hello, world and a period on
+  separate lines replaces line one with two lines in the reference.
+  A unit test covers this with a quoted file address.
+* CMD-49. Nonempty Edit arguments from a local sweep already submit
+  immediately through selectedCommand. The one-word Edit prompt remains.
+
+Nested process and file operations, out-of-order changes and combined
+undo across files remain open. Top-level process commands require local
+input or a matching delegated gesture.
