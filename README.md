@@ -264,7 +264,11 @@ Use `-i` in place of the `srv` command to serve standard I/O. In a
 configuration read by `-f`, `*` stands for the image path. Omit `-V` to
 read remote blocks from the configured Venti server. The default attach
 selects `main/active`. Use `9 9p -A main ls store/` to list the entire
-volume. This implementation supports one static volume without user
+volume. Instead of `srv`, use `-c 'fsys main check'` to check the image
+or `-c 'fsys main vac /active'` to export that tree to Venti and print a
+VAC score. Export leaves the source image unchanged, reuses existing
+Venti data scores and stores local file data as needed.
+This implementation supports one static volume without user
 authentication. Keep its socket in a private namespace.
 
 `plan9.sunrpc` supplies bounded XDR encoders and decoders, Sun RPC v2

@@ -23,6 +23,8 @@ const Settings = struct {
     offline: bool = false,
     opened: bool = false,
     cache: usize = 1000,
+    export_path: ?Str = null,
+    check: bool = false,
 
     fn command(o: *Settings, line: Str, current: ?Str) !void {
         var words = std.mem.tokenizeAny(u8, line, " \t\r");
@@ -35,11 +37,18 @@ const Settings = struct {
             o.service = name;
             return;
         }
-        if (!eq(first, "fsys")) return error.UnsupportedCommand;
-        const volume = words.next() orelse return error.BadConfig;
-        if (o.path != null and !eq(o.volume, volume)) return error.MultipleFileSystems;
-        o.volume = volume;
-        const cmd = words.next() orelse return;
+        const cmd = if (eq(first, "fsys")) blk: {
+            const volume = words.next() orelse return error.BadConfig;
+            if (o.path != null and !eq(o.volume, volume)) return error.MultipleFileSystems;
+            o.volume = volume;
+            break :blk words.next() orelse return;
+        } else first;
+        if (eq(cmd, "vac") or eq(cmd, "check")) {
+            if (!o.opened) return error.MissingPath;
+            if (eq(cmd, "vac")) o.export_path = words.next() orelse return error.MissingPath else o.check = true;
+            if (words.next() != null) return error.BadConfig;
+            return;
+        }
         if (eq(cmd, "config")) {
             if (o.opened) return error.AlreadyOpen;
             const path = words.next() orelse return error.MissingPath;
@@ -136,7 +145,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             else => return error.Usage,
         };
     }
-    if (args.len != 0 or !o.opened or (o.service != null) == o.stdio) return error.Usage;
+    const report = o.check or o.export_path != null;
+    if (args.len != 0 or !o.opened or (o.stdio and (report or o.service != null)) or (!o.stdio and !report and o.service == null)) return error.Usage;
     const d = try disk.Disk.open(io, .cwd(), o.path.?);
     defer d.close();
     var im = try fs.Image.open(d);
@@ -149,6 +159,15 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     if (online) try session.connect(io, o.host.?);
     defer if (online) session.close(io);
     var cat = Catalog{ .io = io, .a = a, .arena = alloc, .reader = .{ .image = im, .client = if (online) &session.client else null }, .scratch = try alloc.alloc(u8, h.block_size) };
+    if (o.check) try @import("fossilcheck.zig").check(a, cat.reader, false, out);
+    if (o.export_path) |path| {
+        const score = try fs.exportVac(a, &cat.reader, path);
+        try out.print("vac:{x}\n", .{&score});
+    }
+    if (report) {
+        try out.flush();
+        if (o.service == null) return 0;
+    }
     const root = try cat.reader.root(cat.scratch);
     try cat.items.append(alloc, .{ .parent = 0, .offset = 0, .stat = .{ .name = "/", .mode = 0x80000000 | 0o555, .uid = "adm", .gid = "adm", .qid = .{ .path = 1, .kind = 0x80 } } });
     try cat.visit(0, root, 0, 0);
