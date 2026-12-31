@@ -177,3 +177,159 @@ pub fn unvac(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8
     if (stats) std.debug.print("{d} bytes read, {d} bytes skipped\n", .{ x.total, x.skipped });
     return status;
 }
+
+const metadata = @import("metadata.zig");
+const Create = struct {
+    a: Alloc,
+    io: Io,
+    user: Str,
+    passwd: Str,
+    groups: Str,
+    qid: u64 = 0,
+    verbose: bool = false,
+    nfile: u64 = 0,
+    ndir: u64 = 0,
+    bytes: u64 = 0,
+
+    fn children(x: *Create, b: *vac.Builder, path: Str, depth: u16) anyerror!void {
+        if (depth >= 256) return error.DirectoryTooDeep;
+        const dir = try Io.Dir.cwd().openDir(x.io, path, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(x.io);
+        var it = dir.iterate();
+        while (try it.next(x.io)) |child| {
+            const full = try std.fs.path.join(x.a, &.{ path, child.name });
+            defer x.a.free(full);
+            try x.add(b, full, depth + 1);
+        }
+    }
+
+    fn file(x: *Create, b: *vac.Builder, path: Str, kind: Io.File.Kind) !vt.Entry {
+        const cwd = Io.Dir.cwd();
+        if (kind == .sym_link) {
+            var target: [std.fs.max_path_bytes]u8 = undefined;
+            const n = try cwd.readLink(x.io, path, &target);
+            var reader = Io.Reader.fixed(target[0..n]);
+            return b.store(0, &reader);
+        }
+        if (kind != .file) {
+            var reader = Io.Reader.fixed("");
+            return b.store(0, &reader);
+        }
+        const f = try cwd.openFile(x.io, path, .{ .follow_symlinks = false });
+        defer f.close(x.io);
+        var reader = f.readerStreaming(x.io, &.{});
+        return b.store(0, &reader.interface);
+    }
+
+    fn add(x: *Create, b: *vac.Builder, path: Str, depth: u16) !void {
+        const info = try metadata.stat(x.io, .cwd(), path);
+        const directory = info.kind == .directory;
+        const base = std.fs.path.basename(path);
+        if (directory and (base.len == 0 or eq(base, ".") or eq(base, ".."))) return x.children(b, path, depth);
+        if (!vac.validName(base)) return error.BadName;
+        if (x.verbose) std.debug.print("{s}{s}\n", .{ path, if (directory) "/" else "" });
+        const stamp = metadata.seconds(info, false);
+        x.qid += 1;
+        const mode: u32 = if (@import("builtin").os.tag == .windows) (if (directory) @as(u32, 0o777) else 0o666) else info.permissions.toMode() & 0o777;
+        var d = vac.Dir{ .name = base, .index = 0, .qid = x.qid, .mode = mode, .uid = x.user, .gid = x.user, .mtime = stamp, .ctime = stamp, .atime = metadata.seconds(info, true) };
+        var scratch = std.heap.ArenaAllocator.init(x.a);
+        defer scratch.deinit();
+        if (metadata.owner(path)) |owner| {
+            d.uid = try @import("ls.zig").account(scratch.allocator(), x.passwd, owner.uid);
+            d.gid = try @import("ls.zig").account(scratch.allocator(), x.groups, owner.gid);
+        }
+        if (directory) {
+            d.mode |= vac.directory;
+            x.ndir += 1;
+            var child = vac.Builder{ .a = x.a, .client = b.client, .blocksize = b.blocksize };
+            defer child.deinit();
+            try x.children(&child, path, depth);
+            const pair = try child.finish();
+            try b.add(d, pair.data, pair.meta);
+        } else {
+            switch (info.kind) {
+                .file => {},
+                .sym_link => d.mode |= vac.symlink,
+                .named_pipe, .unix_domain_socket => d.mode |= 1 << 22,
+                else => d.mode |= 1 << 21,
+            }
+            const e = try x.file(b, path, info.kind);
+            try b.add(d, e, null);
+            x.nfile += 1;
+            x.bytes +|= e.size;
+        }
+    }
+};
+
+fn blockSize(raw: Str) !u32 {
+    const k = std.mem.endsWith(u8, raw, "k") or std.mem.endsWith(u8, raw, "K");
+    const n = try std.fmt.parseInt(u32, raw[0 .. raw.len - @intFromBool(k)], 10);
+    const bytes = if (k) n *| 1024 else n;
+    if (bytes > 65535) return error.InvalidBlockSize;
+    return @max(512, bytes);
+}
+
+pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var host = env.get("venti");
+    var scorefile: ?Str = null;
+    var input: ?Str = null;
+    var size: u32 = 8192;
+    var verbose = false;
+    var debug = false;
+    var stats = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..], 2..) |flag, end| switch (flag) {
+            'v' => verbose = true,
+            'V' => debug = true,
+            's' => stats = true,
+            'h', 'i', 'f', 'b' => {
+                const v = try value(arg[end..], &args);
+                switch (flag) {
+                    'h' => host = v,
+                    'i' => input = v,
+                    'f' => scorefile = v,
+                    else => size = try blockSize(v),
+                }
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    if (args.len == 0 and input == null) return error.Usage;
+    var session: vt.Session = undefined;
+    try session.connect(io, host orelse return error.NoVentiAddress);
+    defer session.close(io);
+    session.client.debug = debug;
+    var root = vac.Builder{ .a = a, .client = &session.client, .blocksize = size };
+    defer root.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var x = Create{ .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
+    if (input) |name| {
+        if (!vac.validName(name)) return error.BadName;
+        var reader = Io.File.stdin().readerStreaming(io, &.{});
+        const e = try root.store(0, &reader.interface);
+        const stamp: u32 = @intCast(Io.Timestamp.now(io, .real).toSeconds());
+        x.qid += 1;
+        try root.add(.{ .name = name, .index = 0, .qid = x.qid, .mode = 0o666, .uid = user, .gid = user, .mtime = stamp, .ctime = stamp, .atime = stamp }, e, null);
+        x.nfile += 1;
+        x.bytes += e.size;
+    }
+    for (args) |path| try x.add(&root, path, 0);
+    const link = try root.publish(x.qid + 1, @splat(0));
+    var buf: [45]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buf, "vac:{x}\n", .{&link});
+    if (scorefile) |path| {
+        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        defer dest.deinit(io);
+        try dest.file.writeStreamingAll(io, line);
+        try dest.replace(io);
+    } else try out.writeAll(line);
+    if (stats) std.debug.print("{d} files, 0 files skipped, {d} directories\n{d} data bytes written, 0 data bytes skipped\n", .{ x.nfile, x.ndir, x.bytes });
+    return 0;
+}

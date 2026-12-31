@@ -236,3 +236,138 @@ test "VAC directory records, optional fields, invalid offsets and truncation" {
         try t.expectError(error.BadMetadata, m.get(0));
     }
 }
+
+/// Build a directory entry stream and its metadata index. The legacy
+/// MetaMagic comparison sorts the longer of two equal prefixes first.
+pub const Builder = struct {
+    a: Alloc,
+    client: *vt.Client,
+    blocksize: u32,
+    data: std.ArrayList(u8) = .empty,
+    meta: std.ArrayList(u8) = .empty,
+    count: u32 = 0,
+
+    pub fn deinit(b: *Builder) void {
+        b.data.deinit(b.a);
+        b.meta.deinit(b.a);
+    }
+
+    fn newBlock(b: *Builder) !void {
+        if (b.blocksize < 512 or b.blocksize > 65535) return error.InvalidBlockSize;
+        const start = b.meta.items.len;
+        try b.meta.resize(b.a, start + b.blocksize);
+        const p = b.meta.items[start..];
+        @memset(p, 0);
+        const n: u16 = @intCast(b.blocksize / 100);
+        mem.writeInt(u32, p[0..4], meta_magic, .big);
+        mem.writeInt(u16, p[4..6], 12 + n * 4, .big);
+        mem.writeInt(u16, p[8..10], n, .big);
+    }
+
+    fn insert(b: *Builder, d: Dir, encoded: Str) !void {
+        if (b.meta.items.len == 0) try b.newBlock();
+        while (true) {
+            const p = b.meta.items[b.meta.items.len - b.blocksize ..];
+            const m = try Meta.init(p);
+            const end = m.buf.len + encoded.len;
+            if (end > p.len or 12 + m.count * 4 == m.start) {
+                if (m.count == 0) return error.EntryTooLarge;
+                try b.newBlock();
+                continue;
+            }
+            var i: usize = 0;
+            while (i < m.count) : (i += 1) {
+                const name = (try m.get(i)).name;
+                const n = @min(name.len, d.name.len);
+                const order = mem.order(u8, d.name[0..n], name[0..n]);
+                if (order == .eq and name.len == d.name.len) return error.DuplicateName;
+                if (order == .lt or (order == .eq and d.name.len > name.len)) break;
+            }
+            const pos = 12 + i * 4;
+            const last = 12 + m.count * 4;
+            mem.copyBackwards(u8, p[pos + 4 .. last + 4], p[pos..last]);
+            mem.writeInt(u16, p[pos..][0..2], @intCast(m.buf.len), .big);
+            mem.writeInt(u16, p[pos + 2 ..][0..2], @intCast(encoded.len), .big);
+            mem.writeInt(u16, p[10..12], @intCast(m.count + 1), .big);
+            mem.writeInt(u16, p[4..6], @intCast(end), .big);
+            @memcpy(p[m.buf.len..end], encoded);
+            return;
+        }
+    }
+
+    fn append(b: *Builder, e: vt.Entry) !void {
+        const epb = b.blocksize / 40;
+        const offset = @as(usize, b.count / epb) * b.blocksize + b.count % epb * 40;
+        const old = b.data.items.len;
+        try b.data.resize(b.a, offset + 40);
+        @memset(b.data.items[old..offset], 0);
+        @memcpy(b.data.items[offset..][0..40], &try e.pack());
+        b.count = try std.math.add(u32, b.count, 1);
+    }
+
+    pub fn add(b: *Builder, dir: Dir, entry: vt.Entry, meta: ?vt.Entry) !void {
+        if (!validName(dir.name) or dir.isDir() != (meta != null)) return error.BadDirectory;
+        var d = dir;
+        d.index = b.count;
+        d.gen = entry.gen;
+        try b.append(entry);
+        if (meta) |m| {
+            d.mindex = b.count;
+            d.mgen = m.gen;
+            try b.append(m);
+        }
+        var encoded: Io.Writer.Allocating = .init(b.a);
+        defer encoded.deinit();
+        try d.pack(&encoded.writer, if (d.mgen != 0) 9 else 8);
+        try b.insert(d, encoded.written());
+    }
+
+    pub fn store(b: *Builder, base: u8, in: *Io.Reader) !vt.Entry {
+        const psize = @min(b.blocksize / 20 * 20, 60000);
+        return vt.writeFile(b.a, b.client, in, base, psize, b.blocksize);
+    }
+
+    pub fn finish(b: *Builder) !Pair {
+        var entries = Io.Reader.fixed(b.data.items);
+        var metadata = Io.Reader.fixed(b.meta.items);
+        return .{ .data = try b.store(vt.dir_type, &entries), .meta = try b.store(vt.data_type, &metadata) };
+    }
+
+    pub fn publish(b: *Builder, maxqid: u64, prev: vt.Score) !vt.Score {
+        const pair = try b.finish();
+        var parent = Builder{ .a = b.a, .client = b.client, .blocksize = b.blocksize };
+        defer parent.deinit();
+        const d = Dir{ .name = "/", .index = 0, .mindex = 1, .uid = "vac", .gid = "vac", .mode = directory | 0o777, .qidmax = maxqid };
+        var buf: [256]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try d.pack(&out, 8);
+        try parent.insert(d, out.buffered());
+        var metadata = Io.Reader.fixed(parent.meta.items);
+        const meta = try b.store(vt.data_type, &metadata);
+        var block: [120]u8 = undefined;
+        @memcpy(block[0..40], &try pair.data.pack());
+        @memcpy(block[40..80], &try pair.meta.pack());
+        @memcpy(block[80..120], &try meta.pack());
+        const link = try b.client.write(vt.dir_type, vt.truncate(vt.dir_type, &block));
+        const root = vt.Root{ .name = "", .kind = "vac", .link = link, .blocksize = b.blocksize, .prev = prev };
+        const result = try b.client.write(vt.root_type, &try root.pack());
+        try b.client.sync();
+        return result;
+    }
+};
+
+test "VAC metadata orders prefixes, pages indexes and pads directory blocks" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("");
+    var writer = Io.Writer.fixed(&.{});
+    var c = vt.Client{ .in = &reader, .out = &writer };
+    var b = Builder{ .a = t.allocator, .client = &c, .blocksize = 512 };
+    defer b.deinit();
+    const e = vt.Entry{ .psize = 500, .dsize = 512, .kind = 0 };
+    for ([_]Str{ "a", "aa", "b", "cd", "e", "f", "g", "h", "i", "j", "k", "l", "m" }) |name| try b.add(.{ .name = name, .index = 0, .mode = 0o644 }, e, null);
+    const m = try Meta.init(b.meta.items[0..512]);
+    try t.expectEqualStrings("aa", (try m.get(0)).name);
+    try t.expectEqualStrings("a", (try m.get(1)).name);
+    try t.expectEqual(3 * 512, b.meta.items.len);
+    try t.expectEqualDeep(e, try vt.Entry.unpack(b.data.items[512..552]));
+}
