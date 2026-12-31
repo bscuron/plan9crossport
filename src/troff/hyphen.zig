@@ -4,8 +4,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const Patterns = @This();
+const data = @import("hydata.zig");
 const Bucket = std.ArrayList(Str);
 buckets: []Bucket = &.{},
+tex: bool = true,
+threshold: i64 = 160,
 exceptions: std.StringHashMapUnmanaged(Str) = .empty,
 
 fn key(a: u8, b: u8) usize {
@@ -50,16 +53,30 @@ pub fn add(p: *Patterns, a: Allocator, input: Str) !void {
 // out[i] marks a possible break before word[i].
 pub fn breaks(p: *Patterns, a: Allocator, word: Str, out: []bool) !void {
     if (word.len < 5 or word.len > 498) return;
+    if (p.exception(word, out)) return;
+    if (p.tex) {
+        try p.texBreaks(a, word, out);
+        if (std.mem.findScalar(bool, out, true) != null) return;
+    }
+    const end = p.suffix(word, out) orelse return;
+    p.digrams(word, end, out);
+}
+
+fn exception(p: *Patterns, word: Str, out: []bool) bool {
     const plural = if (word[word.len - 1] == 's') p.exceptions.get(word[0 .. word.len - 1]) else null;
-    if (p.exceptions.get(word) orelse plural) |exception| {
+    if (p.exceptions.get(word) orelse plural) |entry| {
         var i: usize = 0;
-        for (exception) |c| {
+        for (entry) |c| {
             if (c != '-') i += 1 else if (i < word.len) {
                 out[i] = true;
             }
         }
-        return;
+        return true;
     }
+    return false;
+}
+
+fn texBreaks(p: *Patterns, a: Allocator, word: Str, out: []bool) !void {
     if (p.buckets.len == 0) try p.load(a);
     var spaced: [500]u8 = undefined;
     const s = spaced[0 .. word.len + 2];
@@ -96,4 +113,71 @@ test "patterns and explicit exceptions" {
     flags = @splat(false);
     try p.breaks(a, "wonderful", &flags);
     try std.testing.expect(flags[4] and !flags[6]);
+}
+
+fn lastVowel(s: Str) ?usize {
+    return std.mem.findLastAny(u8, s, "aeiouy");
+}
+
+// Remove suffixes from right to left. A high bit marks a division,
+// 0x40 removes a suffix without a break, 0x20 stops further stripping.
+fn suffix(p: *Patterns, word: Str, out: []bool) ?usize {
+    var end = word.len;
+    while (end > 0) {
+        var records = data.suffixes[word[end - 1] - 'a'];
+        const before = end;
+        next: while (records[0] != 0) {
+            const flags = records[0];
+            const n: usize = flags & 15;
+            const rec = records[0..n];
+            records = records[n..];
+            if (n > end) continue;
+            const base = end - n;
+            for (rec[1..], 0..) |ch, i| {
+                if (word[base + i] != ch & 0x7f) continue :next;
+            }
+            var i = n;
+            while (i != 0) {
+                i -= 1;
+                const code = if (i == n - 1) flags else rec[i + 1];
+                if (code & 0x80 == 0) continue;
+                end = base + i;
+                if (flags & 0x40 != 0) continue;
+                if (lastVowel(word[0..end]) == null) return end;
+                out[end] = true;
+            }
+            if (flags & 0x20 != 0 or end == 0) return end;
+            if (p.exception(word[0..end], out[0..end])) return null;
+            break;
+        }
+        if (end == before) break;
+    }
+    return end;
+}
+
+fn scorePair(table: Str, first: u8, second: u8) i64 {
+    const row: usize = first - 'a';
+    const col: usize = second - 'a';
+    const byte = table[row * 13 + col / 2];
+    return if (col & 1 == 0) byte >> 4 else byte & 15;
+}
+
+// Evaluate adjacent letter pairs around each potential break between vowels.
+fn digrams(p: *Patterns, word: Str, end: usize, out: []bool) void {
+    var right = lastVowel(word[0..end]) orelse return;
+    while (lastVowel(word[0..right])) |left| {
+        var best: i64 = 0;
+        var cut: usize = 0;
+        for (left..right) |i| {
+            if (i + 2 >= word.len) break;
+            const first = if (i == 0) scorePair(&data.bxh, 'a', word[0]) else scorePair(if (i == 1) &data.bxxh else &data.xxh, word[i - 1], word[i]);
+            const score = first * scorePair(&data.xhx, word[i], word[i + 1]) * scorePair(&data.hxx, word[i + 1], word[i + 2]);
+            if (score > best) {
+                best = score;
+                cut = i + 1;
+            }
+        }
+        if (cut > 0 and best > p.threshold) out[cut] = true;
+        right = left;
+    }
 }

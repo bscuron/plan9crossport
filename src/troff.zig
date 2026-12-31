@@ -763,6 +763,14 @@ const Formatter = struct {
             return f.file(path, depth + 1);
         }
         const arg = takeWord(&line_text);
+        if (eq(cmd, "ha")) {
+            f.patterns.tex = arg.len == 0 or f.value(arg, 'u') != 0;
+            return;
+        }
+        if (eq(cmd, "ht")) {
+            f.patterns.threshold = if (arg.len == 0) 160 else f.value(arg, 'u');
+            return;
+        }
         if (eq(cmd, "hw")) return f.patterns.add(f.d.a, trim(line_input[3..]));
         if (eq(cmd, "hy") or eq(cmd, "nh")) {
             f.hy = if (eq(cmd, "nh")) 0 else if (arg.len == 0) 1 else @intCast(std.math.clamp(f.value(arg, 'u'), 0, 255));
