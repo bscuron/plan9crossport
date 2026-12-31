@@ -78,6 +78,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .plumber => return @import("plumber.zig").run(io, alloc, user, env, args),
         .acmeevent => return @import("acme.zig").run(io, out),
         .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
+        .acme => return @import("acmefs.zig").run(io, alloc, user, env, args),
         .devdraw => return @import("devdraw.zig").run(io, alloc, args, out),
         .auxclog => return @import("console.zig").clog(io, env.get("timezone"), args),
         .readcons => return @import("console.zig").readcons(io, alloc, args, out),

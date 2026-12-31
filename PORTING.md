@@ -127,7 +127,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9term` | 22 | Pending |
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
-| `src/cmd/acme` | 37 | Pending |
+| `src/cmd/acme` | 37 | Partial (offscreen 9P window service, Unicode addresses, selection, body, tag, event and control files. GUI, command execution, file saves and full control language pending) |
 | `src/cmd/acmeevent.c` | 1 | Partial |
 | `src/cmd/ascii.c` | 1 | Partial (diagnostic prefix differs, native validation pending) |
 | `src/cmd/astro` | 32 | Partial (positions, events, occultations, local time. Equal-time event order, extreme dates and malformed input may differ. Upstream satellite list is empty) |

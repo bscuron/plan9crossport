@@ -569,3 +569,17 @@ test "sam nested changes use the original coordinates" {
     try e.command("u");
     try std.testing.expectEqualStrings("ax\ny\nax\n", e.text);
 }
+
+/// Resolve an Acme or sam address against an existing UTF-8 buffer.
+/// The input selection and returned range are byte offsets.
+pub fn resolveAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var unused = Io.Writer.fixed(&.{});
+    var e = Editor{ .a = arena.allocator(), .scratch = gpa, .text = text, .dot = dot, .out = &unused };
+    var p = Parser{ .s = std.mem.trim(u8, expression, " \t\r\n") };
+    const result = try e.address(&p, dot) orelse return error.Address;
+    p.skip();
+    if (p.s.len != 0) return error.Address;
+    return result;
+}
