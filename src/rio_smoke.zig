@@ -179,8 +179,22 @@ pub fn main(init: std.process.Init) !void {
         if (IsWindow(second) == 0) break;
         Sleep(50);
     } else return error.DeleteFailed;
-    try send(w, 5);
-    try visible(first, second, 0);
+    std.debug.print("delete passed\n", .{});
+    // A destroyed HWND can be reused. Only inspect the surviving client,
+    // and never hide a different application that received activation.
+    for (0..100) |i| {
+        if (IsWindow(first) == 0) return error.IndependentClientLost;
+        if (IsWindowVisible(first) == 0) break;
+        if (i % 10 == 0) {
+            if (GetForegroundWindow() == first) {
+                if (PostMessageW(w, 0x111, 5, @bitCast(@intFromPtr(first))) == 0) return error.PostFailed;
+            } else try send(w, 3);
+        }
+        Sleep(50);
+    } else {
+        std.debug.print("surviving window has focus {}\n", .{GetForegroundWindow() == first});
+        return error.HideAfterDeleteFailed;
+    }
     try send(w, 7);
     for (0..100) |_| {
         if (IsWindow(w) == 0) break;
