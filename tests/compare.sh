@@ -99,6 +99,12 @@ compare bunzip2 -c "$tmp/created"
 "$ref/bunzip2" -c "$tmp/created" > "$tmp/got"
 cmp src/main.zig "$tmp/got"
 rm "$tmp/created"
+"$nine" zip -f "$tmp/created" README.md src/main.zig
+"$ref/unzip" -cf "$tmp/created" src/main.zig > "$tmp/got"
+cmp src/main.zig "$tmp/got"
+"$nine" zip README.md | "$ref/unzip" -sc > "$tmp/got"
+cmp README.md "$tmp/got"
+rm "$tmp/created"
 compare compress
 compare compress -cC -b12 src/main.zig
 "$ref/compress" -c src/main.zig > "$tmp/created.Z"

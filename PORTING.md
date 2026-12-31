@@ -177,7 +177,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/grap` | 15 | Pending |
 | `src/cmd/graph` | 5 | Pending |
 | `src/cmd/grep` | 6 | Pending |
-| `src/cmd/gzip` | 7 | Partial (gzip and gunzip, debug output differs, zip and unzip pending) |
+| `src/cmd/gzip` | 7 | Partial (gzip and gunzip, debug output differs, zip implemented, unzip pending) |
 | `src/cmd/hget.c` | 1 | Pending |
 | `src/cmd/hist.c` | 1 | Pending |
 | `src/cmd/hoc` | 7 | Pending |
