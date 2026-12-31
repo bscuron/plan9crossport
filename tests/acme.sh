@@ -28,7 +28,7 @@ for client in "$PLAN9/bin/9p" "$bin/9p"; do
     winid=2 "$bin/Getdir"
     test "$("$client" read acme/2/body)" = visible
     id=$("$client" read acme/new/ctl | awk '{print $1}')
-    printf 'name /work\nclean\n' | "$client" write acme/"$id"/ctl
+    printf 'lock\nname /work\nclean\nunlock\n' | "$client" write acme/"$id"/ctl
     "$client" read acme/index | grep -q '/work '
     printf 'cleartag\nnomenu\nfont fix\n' | "$client" write acme/"$id"/ctl
     printf ' Look λ' | "$client" write acme/"$id"/tag
