@@ -543,3 +543,9 @@ compare htmlfmt
 compare htmlfmt -a
 compare htmlfmt -l 15
 compare htmlfmt -u https://host/dir/page
+printf 'data\000with\nbytes' > "$tmp/input"
+: > "$tmp/created"
+compare plumb -p "$tmp/created" -i
+test ! -s "$tmp/created"
+compare plumb -p "$tmp/absent" text
+compare plumb -i file

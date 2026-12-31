@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     b.installDirectory(.{ .source_dir = b.path("src/data"), .install_dir = .prefix, .install_subdir = "lib" });
     b.installDirectory(.{ .source_dir = b.path("man"), .install_dir = .prefix, .install_subdir = "man", .exclude_extensions = &.{ "mkfile", "mkindex", "secindex" } });
+    b.installDirectory(.{ .source_dir = b.path("plumb"), .install_dir = .prefix, .install_subdir = "plumb" });
     const suffix = mod.resolved_target.?.result.exeFileExt();
     for (std.meta.fieldNames(@import("src/command.zig").Command)) |name| {
         const file = b.addInstallFileWithDir(exe.getEmittedBin(), .bin, b.fmt("{s}{s}", .{ name, suffix }));
