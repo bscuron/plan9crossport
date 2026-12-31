@@ -237,7 +237,29 @@ const Renderer = struct {
 
     page: Str = "",
     section: Str = "",
-    debug: bool = false,
+    debug: usize = 0,
+    filename: Str = "<stdin>",
+    program: ?Str = null,
+    position: usize = 0,
+    font_names: [11]Str = @splat(""),
+    font_id: usize = 1,
+
+    fn fail(r: *Renderer, comptime fmt: Str, args: anytype) error{ConversionFailed} {
+        if (r.program) |program| std.debug.print("{s}: " ++ fmt ++ "\n", .{program} ++ args);
+        return error.ConversionFailed;
+    }
+
+    fn number(r: *Renderer, text: *Str, name: Str, min: i32, max: i32) !i32 {
+        var n: usize = 0;
+        var v: i32 = 0;
+        while (n < text.len and std.ascii.isDigit(text.*[n])) : (n += 1) v = v *| 10 +| (text.*[n] - '0');
+        text.* = text.*[n..];
+        r.position += n;
+        if (r.debug > 2) std.debug.print("set {s} = {d}\n", .{ name, v });
+        if (v < min or v >= max) return r.fail("value of {s} is {d}; min {d} max {d} at {s}:#{d}", .{ name, v, min, max, r.filename, r.position });
+        return v;
+    }
+
     fn flushQuote(r: *Renderer) !void {
         if (r.pending_quote == 0) return;
         try r.w.print("&#{d};", .{r.pending_quote});
@@ -360,19 +382,26 @@ const Renderer = struct {
         r.col += 1;
     }
     fn device(r: *Renderer, line: Str) !void {
-        if (r.debug) std.debug.print("x command '{s}'\n", .{line});
+        if (r.debug != 0) std.debug.print("x command '{s}'\n", .{line});
         var words = std.mem.tokenizeAny(u8, line, " \t");
         const cmd = words.next() orelse return;
-        if (eq(cmd, "font")) {
-            const id = try std.fmt.parseInt(usize, words.next() orelse return, 10);
-            if (id >= r.fonts.len) return error.InvalidFont;
+        if (cmd[0] == 'f') {
+            const raw = words.next() orelse return;
             const family = words.next() orelse return;
+            if (words.next() != null) return;
+            const parsed = std.fmt.parseInt(i32, raw, 10) catch 0;
+            if (parsed < 0 or parsed >= r.fonts.len) return r.fail("font {d} out of range at {s}:#{d}", .{ parsed, r.filename, r.position });
+            const id: usize = @intCast(parsed);
+            if (r.debug != 0) std.debug.print("mount font {s} on {d}\n", .{ family, id });
+            r.font_names[id] = family;
             r.fonts[id] = if (eq(family, "I") or eq(family, "LuxiSans-Oblique")) .italic else if (eq(family, "CW") or eq(family, "LuxiMono")) .mono else .normal;
-        } else if (eq(cmd, "res")) {
-            if (!eq(words.next() orelse "", "720")) return error.UnsupportedResolution;
-        } else if (eq(cmd, "T")) {
-            if (!eq(words.next() orelse "", "utf")) return error.UnsupportedDevice;
-        } else if (eq(cmd, "X") and eq(words.next() orelse "", "html")) {
+        } else if (cmd[0] == 'r') {
+            const resolution = words.next() orelse "<unspecified>";
+            if (!eq(resolution, "720")) return r.fail("typesetter has unexpected resolution {s}", .{resolution});
+        } else if (cmd[0] == 'T') {
+            const device_name = words.next() orelse "<unspecified>";
+            if (!eq(device_name, "utf") or words.next() != null) return r.fail("output for unknown typesetter type {s}", .{device_name});
+        } else if (cmd[0] == 'X' and eq(words.next() orelse "", "html")) {
             const op = words.next() orelse return;
             if (eq(op, "manhead")) {
                 r.page = words.next() orelse "";
@@ -414,28 +443,43 @@ const Renderer = struct {
                     r.target = try std.fmt.allocPrint(r.a, "../man{c}/{s}.html", .{ section[1], try std.ascii.allocLowerString(r.a, page) });
                     r.desired |= anchor;
                 } else if (eq(kind, "end")) r.desired &= ~anchor;
-            }
-        }
+            } else if (r.debug != 0) std.debug.print("unknown in-line html {s}... at {s}:{d}\n", .{ op, r.filename, r.position });
+        } else if (r.debug != 0 and std.mem.findScalar(u8, "ist", cmd[0]) == null) std.debug.print("unknown or badly formatted x command {s}\n", .{cmd});
     }
     fn process(r: *Renderer, input: Str) !void {
+        r.position = 0;
         var lines = std.mem.splitScalar(u8, input, '\n');
         while (lines.next()) |line| {
             var text = line;
+            var consumed_newline = false;
             while (text.len > 0) {
+                r.position += 1;
                 const op = text[0];
                 text = text[1..];
                 switch (op) {
                     'x' => {
+                        r.position += std.unicode.utf8CountCodepoints(text) catch text.len;
+                        r.position += 1;
+                        consumed_newline = true;
                         try r.device(text);
                         break;
                     },
-                    'D', '#' => break,
+                    'D', '#' => {
+                        r.position += text.len;
+                        break;
+                    },
                     ' ' => {},
                     'w' => {
                         try r.spaces(r.style());
                         r.pending_space = r.style();
                     },
                     'n' => {
+                        _ = try r.number(&text, "n1", -10000, 10000);
+                        if (text.len != 0) {
+                            text = text[1..];
+                            r.position += 1;
+                        }
+                        _ = try r.number(&text, "n2", -10000, 10000);
                         try r.spaces(255);
                         try r.apply(r.style());
                         r.start = true;
@@ -445,29 +489,37 @@ const Renderer = struct {
                         break;
                     },
                     'C' => {
-                        try r.glyph(text, true);
-                        break;
+                        const len = std.mem.findAny(u8, text, " \t") orelse text.len;
+                        try r.glyph(text[0..len], true);
+                        r.position += len;
+                        text = text[len..];
                     },
                     'c', '0'...'9' => {
                         if (op != 'c') {
-                            if (text.len == 0 or !std.ascii.isDigit(text[0])) return error.InvalidMotion;
+                            r.position += 1;
+                            if (text.len == 0 or !std.ascii.isDigit(text[0])) return r.fail("illegal character motion at {s}:#{d}", .{ r.filename, r.position });
                             r.x += (op - '0') * 10 + (text[0] - '0');
                             text = text[1..];
                         }
-                        const c = utf.decode(text) orelse return error.TruncatedCharacter;
+                        r.position += 1;
+                        const c = utf.decode(text) orelse return r.fail("truncated character at {s}:#{d}", .{ r.filename, r.position });
                         try r.glyph(text[0..c.width], false);
                         text = text[c.width..];
                     },
                     'H', 'V', 'h', 'v', 's', 'p', 'f' => {
-                        var n: usize = if (text.len > 0 and text[0] == '-') 1 else 0;
-                        while (n < text.len and std.ascii.isDigit(text[n])) n += 1;
-                        const v = try std.fmt.parseInt(i32, text[0..n], 10);
-                        text = text[n..];
+                        const v = try switch (op) {
+                            'H' => r.number(&text, "hpos", 0, 20000),
+                            'h' => r.number(&text, "hpos", -20000, 20000),
+                            'V' => r.number(&text, "vpos", 0, 10000),
+                            'v' => r.number(&text, "vpos", -10000, 10000),
+                            'f' => r.number(&text, "font", 0, r.fonts.len),
+                            's' => r.number(&text, "ps", 1, 1000),
+                            else => r.number(&text, "ps", -10000, 10000),
+                        };
                         switch (op) {
                             'H' => r.x = v,
                             'h' => {
                                 if (!r.start and v > 144) {
-                                    if (v > 20000) return error.InvalidMotion;
                                     try r.spaces(255);
                                     try r.apply(r.style());
                                     try r.flushQuote();
@@ -476,15 +528,21 @@ const Renderer = struct {
                                 r.x += v;
                             },
                             'f' => {
-                                if (v < 0 or v >= r.fonts.len) return error.InvalidFont;
-                                r.face = r.fonts[@intCast(v)];
+                                const next: usize = @intCast(v);
+                                if (r.debug != 0) std.debug.print("font change from {d} ({s}) to {d} ({s})\n", .{ r.font_id, r.font_names[r.font_id], next, r.font_names[next] });
+                                r.font_id = next;
+                                r.face = r.fonts[next];
                             },
                             else => {},
                         }
                     },
-                    else => return error.UnknownDirective,
+                    else => {
+                        if (r.program != null) std.debug.print("dhtml: unknown directive {c}(0x{x:0>2}) at {s}:#{d}\n", .{ op, op, r.filename, r.position });
+                        return;
+                    },
                 }
             }
+            if (!consumed_newline) r.position += 1;
         }
         try r.spaces(255);
         try r.apply(0);
@@ -516,7 +574,11 @@ const Renderer = struct {
     }
 };
 
-pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+fn usage() u8 {
+    std.debug.print("usage: troff2html [-d] [-t title] [file ...]\n", .{});
+    return 1;
+}
+pub fn run(io: Io, alloc: Allocator, program: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -527,25 +589,35 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
     while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
-        switch (arg[1]) {
-            'd' => r.debug = true,
-            't' => if (arg.len > 2) {
-                title = arg[2..];
-            } else if (args.len > 0) {
-                title = args[0];
-                args = args[1..];
-            } else return error.Usage,
-            else => return error.Usage,
-        }
+        if (eq(arg, "--")) break;
+        for (arg[1..], 2..) |flag, i| switch (flag) {
+            'd' => r.debug += 1,
+            't' => {
+                if (i < arg.len) title = arg[i..] else if (args.len > 0) {
+                    title = args[0];
+                    args = args[1..];
+                } else return usage();
+                break;
+            },
+            else => return usage(),
+        };
     }
+    r.program = program;
     const paths: []const [:0]const u8 = if (args.len == 0) &.{"-"} else args;
     for (paths) |path| {
-        const input = if (eq(path, "-")) blk: {
+        r.filename = if (args.len == 0) "<stdin>" else path;
+        const input = if (args.len == 0) blk: {
             var buf: [8192]u8 = undefined;
             var reader = Io.File.stdin().readerStreaming(io, &buf);
             break :blk try reader.interface.allocRemaining(a, .unlimited);
-        } else try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
-        try r.process(input);
+        } else Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| {
+            std.debug.print("{s}: can't open {s}: {s}\n", .{ program, path, @import("metadata.zig").errorText(err) });
+            return 1;
+        };
+        r.process(input) catch |err| switch (err) {
+            error.ConversionFailed => return 1,
+            else => return err,
+        };
     }
     try finish(&r, out, title, body.written());
     return 0;
