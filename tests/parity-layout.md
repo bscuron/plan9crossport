@@ -48,3 +48,19 @@ including the reference's unscaled behavior with -W. The test requires
 xrdb for this section. Native macOS Retina metrics remain unverified
 because the reference runs on Linux here. The X11 parser handles the
 Xft.dpi and Xft*dpi keys directly, without general Xrm pattern matching.
+
+VIS-13 reproduced with a two-column Acme, one file and three writes
+to acme/cons (8 bytes, 50 lines of 7 bytes each, then 5 bytes).
+The reference's right-column +Errors thumb started at y=50, 503 and
+496, the old Zig thumb at y=50, 62 and 592. The reference's index
+showed a modified scratch window with "Del Snarf | Look" after the
+name. A separate test writing acme/1/errors before and after inserting
+"manual " into the resulting directory +Errors showed that subsequent
+writes still used the same window. These checks now match. Warnings
+select the newly inserted text, while console writes follow the end.
+
+VIS-14 did not reproduce on the current branch. In a 201-line file
+with "needle" every 100 lines, three successive right clicks on the
+word put the pointer at (20,196), (20,196) and (20,61) and the thumb
+at y=298, 571 and 50 on both builds. Added this regression check and
+the VIS-13 console sequence to `acme-layout.py`.

@@ -155,6 +155,8 @@ const Window = struct {
     fixed: bool = false,
     custom: ?*CustomFont = null,
     frame_width: ?i32 = null,
+    frame_end: usize = 0,
+    reveal_output: bool = false,
     indent: ?bool = null,
     tabstop: ?u16 = null,
     id: u32,
@@ -1306,21 +1308,28 @@ const Host = struct {
         defer h.a.free(message);
         try h.output(0, message);
     }
+    const OutputKind = enum { warning, console, errors };
     fn output(h: *Host, source: u32, bytes: Str) !void {
+        return h.writeOutput(source, bytes, .warning);
+    }
+    fn writeOutput(h: *Host, source: u32, bytes: Str, kind: OutputKind) !void {
         const owner = h.get(source);
         const dir = if (owner) |w| blk: {
             const name = w.tag.items[0..w.name_len];
             break :blk if (w.isdir) name else std.fs.path.dirname(name) orelse "";
         } else "";
-        try h.outputIn(source, dir, bytes);
+        try h.appendOutput(source, dir, bytes, kind);
     }
     fn outputIn(h: *Host, source: u32, dir: Str, bytes: Str) !void {
+        return h.appendOutput(source, dir, bytes, .console);
+    }
+    fn appendOutput(h: *Host, source: u32, dir: Str, bytes: Str, kind: OutputKind) !void {
         if (bytes.len == 0) return;
         const name = try std.fs.path.join(h.a, &.{ if (eq(dir, ".")) "" else dir, "+Errors" });
         defer h.a.free(name);
         const w = blk: {
             for (h.windows.items) |out| {
-                if (!out.deleted and !out.doc.dirty and eq(out.tag.items[0..out.name_len], name)) break :blk out;
+                if (!out.deleted and eq(out.tag.items[0..out.name_len], name)) break :blk out;
             }
             const out = try h.create(name);
             out.column = h.visible_columns -| 1;
@@ -1341,11 +1350,24 @@ const Host = struct {
         const pos = w.doc.body.items.len;
         const ins = try Insertion.init(h.a, w.doc.body.items, pos, bytes);
         defer ins.deinit(h.a);
-        try w.editFrom(h, .{ .start = ins.at, .end = pos }, ins.text, 'F');
-        w.resetHistory(h.a);
-        w.doc.dirty = false;
-        w.doc.saved_revision = w.doc.revision;
-        w.origin = ins.at;
+        const where = Range{ .start = ins.at, .end = pos };
+        if (kind == .warning) {
+            // flushwarnings selects the new warning. Direct writes to
+            // cons and errors instead place an empty selection at EOF.
+            try w.editFrom(h, where, ins.text, 'F');
+            w.resetHistory(h.a);
+            w.doc.dirty = false;
+            w.doc.saved_revision = w.doc.revision;
+            w.dot = .{ .start = ins.at, .end = w.doc.body.items.len };
+            w.reveal_output = true;
+        } else {
+            const follow = kind == .console or w.reveal_output or (w.origin <= pos and pos <= w.frame_end);
+            try w.edit(h, where, ins.text, 'F');
+            if (follow) {
+                w.dot = .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len };
+                w.reveal_output = true;
+            }
+        }
         h.changed = true;
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
@@ -1748,7 +1770,7 @@ const Session = struct {
         if (n.kind == .editout and n.id == 0) {
             try h.collect(text);
         } else if (n.kind == .cons or n.kind == .errors) {
-            try h.output(n.id, text);
+            try h.writeOutput(n.id, text, if (n.kind == .cons) .console else .errors);
         } else {
             const w = h.get(n.id) orelse return error.Deleted;
             if (n.kind == .editout) {
@@ -3267,11 +3289,16 @@ const View = struct {
                 w.frame_width = draw.Dx(body);
                 if (w.isdir) try w.columnate(v.host, v.bodyFont(w), draw.Dx(body));
                 if (draw.Dy(body) == 0) continue;
+                if (w.reveal_output) {
+                    try v.revealIn(w, i);
+                    w.reveal_output = false;
+                }
                 r.min.y = body.min.y;
                 v.fill(r, 0xffffea);
                 var f = try v.bodyFrame(w, body);
                 defer f.deinit();
                 const end = advance(w.doc.body.items, w.origin, f.count());
+                w.frame_end = end;
                 const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false) else null;
                 try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff, .tick_margin = true, .sweep = sweeping }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
@@ -4447,7 +4474,10 @@ const View = struct {
         const i = @min(v.selected, v.visible() - 1);
         if (w.id == v.focus and draw.Dy(v.bodyArea(i, w)) < v.bodyFont(w).height)
             v.growFile(i, w, 1);
-        var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
+        try v.revealIn(w, i);
+    }
+    fn revealIn(v: *View, w: *Window, i: usize) !void {
+        var frame = try v.bodyFrame(w, v.bodyArea(i, w));
         defer frame.deinit();
         const end = advance(w.doc.body.items, w.origin, frame.count());
         if (w.dot.start < w.origin or w.dot.start > end or
@@ -5936,8 +5966,8 @@ test "Acme B2 submits local commands and never executes unsolicited external 9P 
     try t.expect(!output.doc.dirty);
     try output.replace(&h, zero, "manual ");
     try h.output(w.id, "third\n");
-    try t.expect(h.error_window.? != output.id);
-    try t.expectEqualStrings("manual hello\nagain\n", output.doc.body.items);
+    try t.expectEqual(output.id, h.error_window.?);
+    try t.expectEqualStrings("manual hello\nagain\nthird\n", output.doc.body.items);
 }
 
 test "Acme selection pipes log one undo step and avoid overwriting concurrent edits" {
