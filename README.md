@@ -391,8 +391,9 @@ Ctrl-C and Delete insert their bytes as in plan9port.
   backwards. Acme places the pointer on the match so you can right-click
   again without moving the mouse. Click another button during the drag
   to cancel the lookup.
-  Hold the left button and click the middle or right button to cut or
-  paste. While holding the left button in the body, repeating the same
+  To cut, drag across the text with the left button and click the middle
+  button before releasing the left one. To paste, hold the left button
+  at the insertion point and click the right button. While holding the left button in the body, repeating the same
   chord has no effect. Switching from cut to paste or back undoes the
   preceding chord. Ctrl-A and Ctrl-E go to the beginning and end of the line.
   Ctrl-W erases a word and Ctrl-U erases to the start of the line.
@@ -501,7 +502,8 @@ The `-term` option sets a different command line.
 For **Move**, press the right button inside the window and keep it held
 while dragging to the new location. For **Reshape**, click and release
 the right button on the same window, then draw its new rectangle with a
-second right-button drag. **Hide** and **Delete** also use a right click to
+second right-button drag. The sweep can start over a different window.
+Pressing another button cancels it. **Hide** and **Delete** also use a right click to
 pick the target. Delete requests a normal application close. The most recently hidden window appears first below Hide.
 To move a window to another virtual desktop, hide it, switch desktops and
 choose its title from the right-button menu.
@@ -510,6 +512,9 @@ to move the window, or with the left or middle button to resize it.
 A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
 On Windows, start `rio -live` to resize the application as you drag a border.
 Press another mouse button during a Windows border drag to cancel it.
+While Windows rio is running, Alt+Tab raises and focuses the bottom visible
+managed window on the current desktop. Shift+Alt+Tab lowers the top window
+without transferring focus. Exiting rio restores the Windows shortcut.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel. Scrolling stops at the first and last desktop.
 When you return, rio restores focus to the last active window if it is still

@@ -38,6 +38,7 @@ extern "user32" fn FillRect(HDC, *const Rect, Handle) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn DrawTextW(HDC, Wide, i32, *Rect, u32) callconv(.winapi) i32;
 extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
+extern "user32" fn GetCapture() callconv(.winapi) ?HWND;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
 extern "user32" fn SendMessageW(HWND, u32, usize, isize) callconv(.winapi) isize;
@@ -83,6 +84,15 @@ pub fn grabPointer(host: HWND, kind: ?Pointer) void {
     const n = GetClassNameW(under, &name, name.len);
     if (n > 0 and std.mem.eql(u16, name[0..@intCast(n)], wide("Plan9ZigFramebuffer")))
         _ = PostMessageW(under, 0x20, @intFromPtr(under), 1);
+}
+pub const grab_message = 0x8002;
+pub fn mousePoint(x: i32, y: i32) isize {
+    const bits: u32 = @as(u16, @truncate(@as(u32, @bitCast(x)))) | (@as(u32, @bitCast(y)) << 16);
+    return @bitCast(@as(usize, bits));
+}
+pub fn forwardButton(host: HWND, id: u32, buttons: usize, x: i32, y: i32) bool {
+    if (!clientPointer(host)) return false;
+    return PostMessageW(host, grab_message, id | ((buttons & 0xffff) << 16), mousePoint(x, y)) != 0;
 }
 pub fn clientPointer(host: HWND) bool {
     const id = @intFromPtr(GetPropW(host, grab_property) orelse return false);
@@ -382,8 +392,9 @@ pub fn preview(_: HWND, x: i32, y: i32, width: i32, height: i32) void {
     if (width <= 0 or height <= 0) return clearOutline();
     const instance = GetModuleHandleW(null) orelse return;
     if (edges[0] == null) _ = RegisterClassW(&.{ .instance = instance, .name = edge_class, .proc = edgeProc });
-    const dx = @min(width, 4);
-    const dy = @min(height, 4);
+    const thickness: i32 = if (nostalgia) 3 else 4;
+    const dx = @min(width, thickness);
+    const dy = @min(height, thickness);
     const boxes = [_][4]i32{
         .{ x, y, width, dy },  .{ x, y + height - dy, width, dy },
         .{ x, y, dx, height }, .{ x + width - dx, y, dx, height },
@@ -431,7 +442,7 @@ fn pack(rect: Rect) isize {
 pub fn sweep(host: HWND, command: usize) void {
     state.mode = .aim;
     state.command = command;
-    _ = SetCapture(host);
+    if (GetCapture() != host) _ = SetCapture(host);
     grabPointer(host, .aim);
 }
 pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
@@ -495,6 +506,7 @@ pub fn sweeping() bool {
 // though rio still owns capture. Reuse the native sweep state machine.
 pub fn updateSweep(host: HWND, pressed: bool, x: i32, y: i32) void {
     if (!sweeping()) return;
+    pointer(if (state.mode == .drag) .box else .aim);
     const p = Point{ .x = x, .y = y };
     if (state.mode == .aim and !pressed) return;
     if (state.mode == .drag and pressed and std.meta.eql(state.end, p)) return;
@@ -517,7 +529,9 @@ fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
             const rect = state.rectangle();
             state.mode = .idle;
             cancel(host);
-            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= 48 and rect.bottom - rect.top >= 32) _ = SendMessageW(host, 0x111, state.command, pack(rect));
+            // sweepdrag rejects a client area smaller than four pixels.
+            const minimum: i32 = if (nostalgia) 10 else 12;
+            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= minimum and rect.bottom - rect.top >= minimum) _ = SendMessageW(host, 0x111, state.command, pack(rect));
         } else outline(host);
         return 0;
     }

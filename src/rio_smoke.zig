@@ -166,6 +166,20 @@ fn twoMonitors(init: std.process.Init, host: HWND, first: HWND, second: HWND) !v
     Sleep(350);
     std.debug.print("secondary xshove listing and independent monitor tiling passed\n", .{});
 }
+// Only runs in the disposable desktop suite. Drive the actual input
+// queue so a WM_COMMAND shortcut cannot stand in for a global grab.
+extern "user32" fn keybd_event(u8, u8, u32, usize) callconv(.winapi) void;
+fn altTab(shift: bool) void {
+    keybd_event(0x12, 0x38, 0, 0);
+    if (shift) keybd_event(0x10, 0x2a, 0, 0);
+    Sleep(50);
+    keybd_event(9, 0x0f, 0, 0);
+    keybd_event(9, 0x0f, 2, 0);
+    Sleep(50);
+    if (shift) keybd_event(0x10, 0x2a, 2, 0);
+    keybd_event(0x12, 0x38, 2, 0);
+    Sleep(150);
+}
 fn gestures(host: HWND, client: HWND) !void {
     var r: Rect = undefined;
     var area: Rect = undefined;
@@ -261,6 +275,16 @@ pub fn main(init: std.process.Init) !void {
     try send(w, 3);
     try expectFocus(second, "Next");
     std.debug.print("focus passed\n", .{});
+    altTab(false);
+    try expectFocus(first, "Alt+Tab");
+    altTab(true);
+    try expectFocus(first, "Shift+Alt+Tab keeps focus");
+    // Lowering the focused client makes it the next window to raise.
+    altTab(false);
+    try expectFocus(first, "Alt+Tab after lowering");
+    altTab(false);
+    try expectFocus(second, "Alt+Tab after raising");
+    std.debug.print("Alt+Tab raise and Shift+Alt+Tab lower passed\n", .{});
     try send(w, 5);
     try visible(first, second, 1);
     try send(w, 6);

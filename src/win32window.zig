@@ -303,6 +303,17 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
                 _ = api.ScreenToClient(hwnd, &pt);
                 b |= if (signed(w >> 16) > 0) @as(u32, 8) else 16;
             } else if (id != 0x200) {
+                // Wine can route a grab transition to the terminal under
+                // the pointer. Do not take capture away from rio or type
+                // the selection click into the terminal.
+                if (self.rio_pointers and !self.capturing) {
+                    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+                    if (api.FindWindowW(wide("Plan9Rio"), wide("rio"))) |manager| {
+                        var at = pt;
+                        if (api.ClientToScreen(hwnd, &at) != 0 and api.ScreenToClient(manager, &at) != 0 and
+                            @import("rioui.zig").forwardButton(manager, id, w, at.x, at.y)) return 0;
+                    }
+                }
                 // ReleaseCapture synchronously notifies the old owner.
                 self.capturing = b != 0;
                 if (self.capturing) _ = api.SetCapture(hwnd) else _ = api.ReleaseCapture();

@@ -63,6 +63,38 @@ extern "user32" fn SetWindowLongW(HWND, i32, u32) callconv(.winapi) u32;
 extern "user32" fn MapWindowPoints(?HWND, ?HWND, *Point, u32) callconv(.winapi) i32;
 extern "user32" fn GetCapture() callconv(.winapi) ?HWND;
 extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
+extern "user32" fn SetWindowsHookExW(i32, *const fn (i32, usize, isize) callconv(.winapi) isize, win.HINSTANCE, u32) callconv(.winapi) ?Handle;
+extern "user32" fn UnhookWindowsHookEx(Handle) callconv(.winapi) i32;
+extern "user32" fn CallNextHookEx(?Handle, i32, usize, isize) callconv(.winapi) isize;
+const shuffle_message = 0x8001;
+threadlocal var tab_held = false;
+
+// WH_KEYBOARD_LL runs on the installing thread. Only handle Alt+Tab.
+// Keep enumeration and focus changes out of the input callback.
+fn tabHook(code: i32, message: usize, data: isize) callconv(.winapi) isize {
+    if (code == 0) {
+        const event: *const extern struct { key: u32, scan: u32, flags: u32 } = @ptrFromInt(@as(usize, @bitCast(data)));
+        if (event.key == 9) {
+            if (event.flags & 0x80 != 0) {
+                if (tab_held) {
+                    tab_held = false;
+                    return 1;
+                }
+            } else if ((event.flags & 0x20 != 0 or GetAsyncKeyState(0x12) < 0) and GetAsyncKeyState(0x11) >= 0 and
+                GetAsyncKeyState(0x5b) >= 0 and GetAsyncKeyState(0x5c) >= 0)
+            {
+                if (active) |m| if (m.host) |h| {
+                    if (PostMessageW(h, shuffle_message, @intFromBool(GetAsyncKeyState(0x10) < 0), 0) != 0) {
+                        tab_held = true;
+                        return 1;
+                    }
+                };
+            }
+        }
+    }
+    return CallNextHookEx(null, code, message, data);
+}
+
 extern "user32" fn GetAsyncKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
@@ -258,6 +290,7 @@ const Client = struct {
     thread: u32,
     desktop: u8,
     activation: u64 = 0,
+    stack_order: i64 = 0,
     hidden: bool = false,
     hold: bool = false,
     hwnd: ?HWND = null,
@@ -485,6 +518,7 @@ const Manager = struct {
             if (m.client(winh)) |c| {
                 m.activation += 1;
                 c.activation = m.activation;
+                c.stack_order = @intCast(m.activation);
             }
         }
         for (m.clients.items) |c| if (c.hwnd == last or c.hwnd == h) {
@@ -662,6 +696,36 @@ const Manager = struct {
         }
         if (previous) |h| m.focus(h) else m.update(null);
     }
+    fn shuffle(m: *Manager, lower: bool) void {
+        // Win32 can activate a window without raising it. Keep rio's
+        // logical stack separate from the focus history used by Hide.
+        var top: ?*Client = null;
+        var last: ?*Client = null;
+        for (m.clients.items) |*c| {
+            if (!c.visible(m.desktop) or c.frames[0] == null) continue;
+            const h = c.window() orelse continue;
+            if (IsWindowVisible(h) == 0 or IsIconic(h) != 0) continue;
+            if (top == null or c.stack_order >= top.?.stack_order) top = c;
+            if (last == null or c.stack_order < last.?.stack_order) last = c;
+        }
+        if (top == last) return;
+        const first = top.?;
+        const target = last.?;
+        const h = target.hwnd.?;
+        if (lower) {
+            first.stack_order = target.stack_order - 1;
+            _ = SetWindowPos(first.hwnd.?, h, 0, 0, 0, 0, 0x13);
+        } else {
+            if (m.current == h) {
+                m.activation += 1;
+                target.stack_order = @intCast(m.activation);
+            }
+            m.focus(h);
+            _ = SetWindowPos(h, null, 0, 0, 0, 0, 0x13);
+        }
+        first.syncFrame();
+        target.syncFrame();
+    }
     fn next(m: *Manager) void {
         const list = m.clients.items;
         var at: usize = 0;
@@ -736,7 +800,7 @@ const Manager = struct {
             const c = m.client(f) orelse return;
             if (c.frames[0] != f or !c.visible(m.desktop)) return;
             const box = sweepBox(host, l) orelse return;
-            c.place(box.interactive(host));
+            c.place(box);
             m.focus(c.window() orelse return);
             return;
         }
@@ -834,6 +898,7 @@ const Manager = struct {
         }
         const pressed = GetAsyncKeyState(2) < 0;
         if (m.select != null) {
+            ui.pointer(.target);
             if (pressed == (m.picked != null)) return;
             _ = m.motion(host, if (pressed) 0x204 else 0x205, p, GetAsyncKeyState(0x10) < 0);
         } else {
@@ -877,17 +942,21 @@ const Manager = struct {
             }
             if (m.picked) |f| {
                 if (msg == 0x204) return true; // already observed by the timer
-                m.cancel();
-                if (msg != 0x205) return true;
                 // selectwin(release=1) requires the same client under both
-                // endpoints. Releasing on another window aborts selection.
-                const c = m.atPoint(p) orelse return true;
-                if (c.frames[0] != f) return true;
+                // endpoints. Keep capture continuously from pick to sweep.
+                const picked = if (msg == 0x205) m.atPoint(p) else null;
+                if (picked == null or picked.?.frames[0] != f) {
+                    m.cancel();
+                    return true;
+                }
                 if (id == 11) {
-                    m.picked = f;
+                    m.select = null;
                     ui.sweep(host, 11);
-                    _ = SetTimer(host, 2, 16, null);
-                } else if (c.window()) |h| {
+                    return true;
+                }
+                m.cancel();
+                const c = m.client(f) orelse return true;
+                if (c.window()) |h| {
                     if (id == 4) {
                         // Only a process in this manager's job can be forced
                         // to exit. An adopted application may own other
@@ -981,6 +1050,14 @@ threadlocal var active: ?*Manager = null;
 fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
     const c = m.client(hwnd) orelse return DefWindowProcW(hwnd, msg, w, l);
+    if (m.host) |host| {
+        if (msg == 0x20 and ui.clientPointer(host)) return 1;
+        if (msg >= 0x200 and msg <= 0x209 and (m.select != null or m.drag != null or ui.sweeping())) {
+            var p = point(l);
+            _ = MapWindowPoints(hwnd, host, &p, 1);
+            return procedure(host, msg, w, ui.mousePoint(p.x, p.y));
+        }
+    }
     switch (msg) {
         0x20, 0x200 => {
             // Track the pointer across each strip, including transitions
@@ -1008,10 +1085,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         0x201, 0x204, 0x207 => {
             var p = point(l);
             _ = MapWindowPoints(hwnd, null, &p, 1);
-            const host = m.host orelse return 0;
-            if (m.select != null or m.drag != null) {
-                _ = m.motion(host, msg, p, w & 4 != 0);
-            } else if (!ui.sweeping()) m.begin(c, p, msg);
+            m.begin(c, p, msg);
             return 0;
         },
         0x21 => return 3,
@@ -1032,8 +1106,15 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             return 1;
         }
     }
+    if (msg == ui.grab_message) {
+        // A delayed client event must never open a new menu.
+        const button: u32 = @intCast(w & 0xffff);
+        if (button >= 0x201 and button <= 0x209 and (m.select != null or m.drag != null or ui.sweeping()))
+            return procedure(hwnd, button, w >> 16, l);
+        return 0;
+    }
     if (m.track(hwnd, msg, w, l)) return 0;
-    if (msg == 0x204 or msg == 0x207) captureForeground(hwnd);
+    if ((msg == 0x204 or msg == 0x207) and !ui.sweeping()) captureForeground(hwnd);
     if (msg == 0x204) {
         m.hidden.clearRetainingCapacity();
         // A client may exit while the button is held. Freeze the menu IDs.
@@ -1057,6 +1138,7 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             lowerDesktop(hwnd);
         },
         0x1a, 0x7e => placeDesktop(hwnd),
+        shuffle_message => if (!m.busy) m.shuffle(w != 0),
         0x111 => m.command(hwnd, w & 0xffff, l),
         0x20a => {
             const delta: i16 = @bitCast(@as(u16, @truncate(w >> 16)));
@@ -1171,6 +1253,12 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     }
     _ = ShowWindow(input_window.?, 4);
     manager.host = host;
+    tab_held = false;
+    const keys = SetWindowsHookExW(13, tabHook, instance, 0);
+    if (keys == null) std.debug.print("rio: could not grab Alt+Tab\n", .{});
+    defer if (keys) |hook| {
+        _ = UnhookWindowsHookEx(hook);
+    };
     placeDesktop(host);
     if (SetTimer(host, 1, 100, null) == 0) return error.Timer;
     while (!manager.exit) {
