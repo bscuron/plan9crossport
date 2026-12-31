@@ -37,7 +37,7 @@ fn repeat(w: *Io.Writer, c: u8, n: i64) !void {
     for (0..@as(usize, @intCast(std.math.clamp(n, 0, 100000)))) |_| try w.writeByte(c);
 }
 const Style = struct { face: usize = 1, size: i64 = 10 };
-const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, optional: bool = false };
+const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, optional: bool = false, control: bool = false, end_word: bool = false };
 const Font = struct {
     name: Str = "",
     widths: std.StringHashMapUnmanaged(i64) = .empty,
@@ -201,11 +201,17 @@ const Device = struct {
                 motion = 0;
                 continue;
             }
+            x += motion;
+            if (g.word) try w.writeByte('w');
+            if (g.control) {
+                try w.print("\nH{d}\ns{d}\nf{d}\nV{d}\nx X {s}\n", .{ x, g.style.size, g.style.face, d.y, g.code });
+                d.current = g.style;
+                motion = 0;
+                continue;
+            }
             if (d.raster) |r| {
-                x += motion;
                 try r.glyph(g.code, face_names[g.style.face - 1], g.style.size, x, d.y);
             }
-            if (g.word) try w.writeByte('w');
             if (g.style.face != d.current.face) try w.print("f{d}\n", .{g.style.face});
             if (g.style.size != d.current.size) try w.print("s{d}\n", .{g.style.size});
             d.current = g.style;
@@ -216,6 +222,7 @@ const Device = struct {
                 if (motion != 0) try w.print("h{d}", .{motion});
                 try w.print("{c}{s}\n", .{ if (g.special) @as(u8, 'C') else 'c', g.code });
             }
+            if (g.end_word) try w.writeByte('w');
             motion = g.width;
         }
         if (typeset) try w.print("n{d} 0\n", .{spacing}) else {
@@ -265,6 +272,7 @@ const Formatter = struct {
     adjust: Adjust = .both,
     spacing: i64 = 120,
     length: i64 = 4680,
+    title_length: i64 = 4680,
     indent: i64 = 0,
     prior_indent: i64 = 0,
     underline: i64 = 0,
@@ -305,6 +313,7 @@ const Formatter = struct {
             f.hy = 0;
             f.spacing = 1;
             f.length = 65;
+            f.title_length = 65;
         }
         for (&f.tabs, 1..) |*tab, i| tab.* = @as(i64, @intCast(i)) * (if (f.terminal()) @as(i64, 8) else 360);
         try f.d.begin();
@@ -771,6 +780,18 @@ const Formatter = struct {
                         f.size(s[0..n]);
                         s = s[n..];
                     },
+                    'X' => {
+                        if (s.len < 2) continue;
+                        const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse continue;
+                        const code = s[1 .. stop + 1];
+                        if (f.d.mode == .device) {
+                            try f.word.append(f.d.a, .{ .style = f.style, .code = code, .width = 0, .control = true, .gap = f.inner_gap });
+                            f.inner_gap = 0;
+                        } else if (f.d.mode == .ascii) {
+                            try f.add(try std.mem.concat(f.d.a, u8, &.{ "\\X", code, " " }), false);
+                        }
+                        s = s[stop + 2 ..];
+                    },
                     'C' => {
                         if (s.len < 2) continue;
                         const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse continue;
@@ -875,6 +896,52 @@ const Formatter = struct {
         f.params = params[0..count];
         try f.process(body, depth + 1);
     }
+    fn title(f: *Formatter, input: Str) !void {
+        if (input.len == 0) return;
+        var fields = std.mem.splitScalar(u8, input[1..], input[0]);
+        var glyphs: std.ArrayList(Glyph) = .empty;
+        defer glyphs.deinit(f.d.a);
+        const number = try std.fmt.allocPrint(f.d.a, "{d}", .{f.d.page});
+        var pos: i64 = 0;
+        for (0..3) |index| {
+            const part = fields.next() orelse break;
+            if (part.len == 0) continue;
+            var s = try std.mem.replaceOwned(u8, f.d.a, part, "%", number);
+            var width: i64 = 0;
+            var gap: i64 = 0;
+            const begin = glyphs.items.len;
+            while (s.len > 0) {
+                if (s.len > 1 and s[0] == '\\') {
+                    if (s[1] == '^' or s[1] == '|') {
+                        if (!f.terminal()) gap += @divTrunc(f.style.size * 10, if (s[1] == '^') @as(i64, 12) else 6);
+                        s = s[2..];
+                        continue;
+                    }
+                    if (s[1] == '&') {
+                        s = s[2..];
+                        continue;
+                    }
+                }
+                const n = utf.decode(s).?.width;
+                const code = s[0..n];
+                const advance = try f.d.width(f.style, code, false);
+                try glyphs.append(f.d.a, .{ .style = f.style, .code = code, .width = advance, .gap = gap, .word = index > 0 and s[0] == ' ' });
+                width += gap + advance;
+                gap = 0;
+                s = s[n..];
+            }
+            if (glyphs.items.len == begin) continue;
+            const start: i64 = switch (index) {
+                0 => 0,
+                1 => @divTrunc(f.title_length - width - gap, 2),
+                else => f.title_length - width - gap,
+            };
+            glyphs.items[begin].gap += start - pos;
+            glyphs.items[glyphs.items.len - 1].end_word = true;
+            pos = start + width;
+        }
+        try f.output(glyphs.items, 0, f.spacing);
+    }
     fn request(f: *Formatter, line_input: Str, depth: u8) anyerror!void {
         var line_text = line_input[1..];
         const cmd = if (starts(line_text, "ti") and line_text.len > 2 and std.ascii.isDigit(line_text[2])) blk: {
@@ -902,7 +969,12 @@ const Formatter = struct {
             const path = if (eq(cmd, "so")) line_text else try std.fs.path.join(f.d.a, &.{ f.root, "tmac", line_text });
             return f.file(path, depth + 1);
         }
+        if (eq(cmd, "tl")) return f.title(line_text);
         const arg = takeWord(&line_text);
+        if (eq(cmd, "lt")) {
+            f.title_length = std.math.clamp(f.relative(arg, 'm', f.title_length), 1, 1000000);
+            return;
+        }
         if (eq(cmd, "ns") or eq(cmd, "rs")) {
             f.no_space = eq(cmd, "ns");
             return;
