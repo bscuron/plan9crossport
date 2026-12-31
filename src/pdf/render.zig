@@ -49,10 +49,12 @@ const Matrix = struct {
         return .{ .a = try num(args[0]), .b = try num(args[1]), .c = try num(args[2]), .d = try num(args[3]), .e = try num(args[4]), .f = try num(args[5]) };
     }
 };
+const Ttf = @import("../ttf.zig");
 const Font = struct {
+    embedded: ?*const Ttf = null,
     face: Str = "R",
     widths: [256]f64 = @splat(0.5),
-    fn load(doc: *const pdf.Document, resources: Str, key: Str) !Font {
+    fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font {
         const fonts = doc.resolve(get(resources, "/Font"));
         const font = doc.resolve(get(fonts, key));
         const raw = get(font, "/BaseFont");
@@ -64,12 +66,48 @@ const Font = struct {
         var metrics: dpost.Metrics = .{};
         metrics.load(if (raw.len == 0) "Times-Roman" else base);
         for (metrics.widths, 0..) |width, i| f.widths[i] = real(width) / 100;
+        const desc = doc.resolve(get(font, "/FontDescriptor"));
+        const file = pdf.ref(get(desc, "/FontFile2")) orelse pdf.ref(get(desc, "/FontFile3"));
+        if (file) |id| {
+            if (doc.objects.get(id)) |obj| {
+                if (get(obj.value, "/Subtype").len == 0 or eq(get(obj.value, "/Subtype"), "/OpenType")) {
+                    const bytes = try obj.contents(a);
+                    const parsed = try a.create(Ttf);
+                    if (Ttf.parse(a, bytes, 0)) |ttf| {
+                        parsed.* = ttf;
+                        f.embedded = parsed;
+                        for (&f.widths, 0..) |*width, i| {
+                            if (ttf.mapping.get(@intCast(i))) |glyph| width.* = try ttf.glyphAdvance(glyph);
+                        }
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {}, // Fall back to Times for unsupported subsets.
+                    }
+                }
+            }
+        }
         const first = std.fmt.parseInt(usize, get(font, "/FirstChar"), 10) catch 0;
         var widths = Lexer.array(doc.resolve(get(font, "/Widths")));
         if (first < 256) for (f.widths[first..]) |*width| {
             width.* = (try num(widths.next() orelse break)) / 1000;
         };
         return f;
+    }
+};
+const Outline = struct {
+    matrix: Matrix,
+    a: Alloc,
+    path: @import("paths.zig").Path = .{},
+    fn deinit(o: *Outline) void {
+        o.path.pts.deinit(o.a);
+        o.path.ends.deinit(o.a);
+    }
+    pub fn move(o: *Outline, x: f64, y: f64) !void {
+        if (o.path.pts.items.len != 0) try o.path.ends.append(o.a, o.path.pts.items.len);
+        try o.line(x, y);
+    }
+    pub fn line(o: *Outline, x: f64, y: f64) !void {
+        try o.path.pts.append(o.a, o.matrix.point(x, y));
     }
 };
 const State = struct {
@@ -106,7 +144,7 @@ const Page = struct {
         const entry = try p.fonts.getOrPut(p.a, key);
         if (!entry.found_existing) {
             const f = try p.a.create(Font);
-            f.* = try Font.load(p.doc, p.resources, key);
+            f.* = try Font.load(p.a, p.doc, p.resources, key);
             entry.value_ptr.* = f;
         }
         p.state.font = entry.value_ptr.*;
@@ -127,9 +165,12 @@ const Page = struct {
                 return;
             }
         }
+        try p.saveSpan(.{ .y = y, .left = x, .right = x + 1 });
+    }
+    pub fn saveSpan(p: *Page, span: Span) !void {
         if (p.clip_budget.* == 0) return error.ClipTooComplex;
         p.clip_budget.* -= 1;
-        try spans.append(p.a, .{ .y = y, .left = x, .right = x + 1 });
+        try p.text_clip.?.append(p.a, span);
     }
     fn spanOrder(_: void, a: Span, b: Span) bool {
         return a.y < b.y or (a.y == b.y and a.left < b.left);
@@ -161,7 +202,14 @@ const Page = struct {
             const code = if (c == 173) '-' else if (c >= 127) '?' else c;
             p.raster.ink = if (s.mode == 1 or s.mode == 5) s.stroke else s.fill;
             const glyph = m.concat(.{ .a = s.size * s.stretch, .d = s.size, .f = s.rise });
-            try @import("text.zig").bitmap(p, code, glyph);
+            const text = @import("text.zig");
+            const gid = if (s.font.embedded) |font| font.mapping.get(c) else null;
+            if (gid) |id| {
+                var sink = Outline{ .matrix = glyph, .a = p.raster.image.a };
+                defer sink.deinit();
+                try s.font.embedded.?.trace(sink.a, id, size * real(p.raster.dpi) / 72, &sink);
+                try sink.path.glyph(p, sink.a);
+            } else try text.bitmap(p, code, glyph);
         }
         const step = s.size * s.font.widths[c] + s.spacing + (if (c == ' ') s.word_spacing else 0);
         p.tm.translate(s.stretch * step, 0);
@@ -613,4 +661,58 @@ test "PDF text matrices rotate and reflect the glyph masks and their advances" {
         }
     }
     try t.expect(ink > 100);
+}
+
+// Minimal synthetic SFNT. Glyph A is a 500 by 750 rectangle with a 750
+// unit advance. It makes stroke and clipping boundaries exact on every OS.
+fn testFont() [320]u8 {
+    var f: [320]u8 = @splat(0);
+    const tables = [_]struct { *const [4]u8, u32, u32 }{
+        .{ "head", 124, 54 }, .{ "hhea", 180, 36 }, .{ "maxp", 216, 6 },  .{ "hmtx", 224, 8 },
+        .{ "loca", 232, 6 },  .{ "glyf", 240, 34 }, .{ "cmap", 276, 40 },
+    };
+    std.mem.writeInt(u32, f[0..4], 0x10000, .big);
+    std.mem.writeInt(u16, f[4..6], tables.len, .big);
+    for (tables, 0..) |t, i| {
+        const dir = f[12 + i * 16 ..];
+        @memcpy(dir[0..4], t[0]);
+        std.mem.writeInt(u32, dir[8..12], t[1], .big);
+        std.mem.writeInt(u32, dir[12..16], t[2], .big);
+    }
+    std.mem.writeInt(u16, f[142..144], 1000, .big);
+    std.mem.writeInt(u16, f[184..186], 750, .big);
+    std.mem.writeInt(i16, f[186..188], -250, .big);
+    std.mem.writeInt(u16, f[214..216], 2, .big);
+    std.mem.writeInt(u16, f[220..222], 2, .big);
+    std.mem.writeInt(u16, f[228..230], 750, .big);
+    std.mem.writeInt(u16, f[236..238], 17, .big);
+    for ([_]i16{ 1, 0, 0, 500, 750, 3, 0, 0x101, 0x101, 0, 500, 0, -500, 0, 0, 750, 0 }, 0..) |word, i|
+        std.mem.writeInt(i16, f[240 + i * 2 ..][0..2], word, .big);
+    for ([_]u32{ 1, 0x3000a, 12, 0xc0000, 28, 0, 1, 'A', 'A', 1 }, 0..) |word, i|
+        std.mem.writeInt(u32, f[276 + i * 4 ..][0..4], word, .big);
+    return f;
+}
+
+test "PDF embedded TrueType glyph outlines support fill, stroke, advance and clip" {
+    const t = std.testing;
+    const font = testFont();
+    const input = try std.fmt.allocPrint(t.allocator, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 64 24]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Font<</F 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "BT /F 16 Tf 2 4 Td (AA) Tj 1 Tr 2 w (A) Tj 7 Tr (A) Tj ET .5 g 0 0 64 24 re f\nendstream\nendobj\n" ++
+        "5 0 obj<</Type/Font/Subtype/TrueType/FontDescriptor<</FontFile2 6 0 R>>>>endobj\n6 0 obj<</Length {d}>>stream\n{s}\nendstream\nendobj\n", .{ font.len, &font });
+    defer t.allocator.free(input);
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for (0..24) |y| for (0..64) |x| {
+        const body = y >= 8 and y < 20;
+        const fill = body and ((x >= 2 and x < 10) or (x >= 14 and x < 22));
+        const stroke = (x >= 25 and x < 35 and y >= 7 and y < 21) and !(x >= 27 and x < 33 and y >= 9 and y < 19);
+        const clipped = body and x >= 38 and x < 46;
+        const expected: u32 = if (fill or stroke) 0 else if (clipped) 128 else 255;
+        try t.expectEqual(expected, im.pixel(draw.Pt(@intCast(x), @intCast(y))));
+    };
 }

@@ -44,7 +44,7 @@ pub fn open(io: Io, a: Alloc, path: Str, index: usize) !Ttf {
     const file = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
     return parse(a, file, index);
 }
-fn parse(a: Alloc, file: Str, index: usize) !Ttf {
+pub fn parse(a: Alloc, file: Str, index: usize) !Ttf {
     var base: usize = 0;
     if (std.mem.startsWith(u8, file, "ttcf")) {
         if (index >= try read(u32, file, 8)) return error.BadTrueType;
@@ -271,9 +271,10 @@ const Edge = struct { a: Point, b: Point };
 const Path = struct {
     a: Alloc,
     edges: std.ArrayList(Edge) = .empty,
+    keep_horizontal: bool = false,
     fn line(p: *Path, a: Point, b: Point) !void {
         if (p.edges.items.len > 131072) return error.BadTrueType;
-        if (a.y != b.y) try p.edges.append(p.a, .{ .a = a, .b = b });
+        if (a.y != b.y or (p.keep_horizontal and a.x != b.x)) try p.edges.append(p.a, .{ .a = a, .b = b });
     }
     fn quadratic(p: *Path, a: Point, b: Point, c: Point, depth: u8) anyerror!void {
         const ab = a.mid(b);
@@ -343,6 +344,45 @@ const Path = struct {
         }
     }
 };
+/// Emit closed contours in em units, with the baseline at y=0 and
+/// positive y up. The requested em size sets the curve tolerance only.
+pub fn trace(t: *const Ttf, a: Alloc, id: u16, pixels: f64, sink: anytype) !void {
+    if (id >= t.n or !std.math.isFinite(pixels)) return error.BadTrueType;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const em = std.math.clamp(pixels, 32, 4096);
+    const scale = em / number(t.units);
+    var shape = Shape{ .a = scratch };
+    if (t.cff) |c| {
+        const outline = try c.outline(scratch, id, scale);
+        for (outline.points.items) |pt| try shape.points.append(scratch, .{ .x = pt.x, .y = pt.y });
+        try shape.ends.appendSlice(scratch, outline.ends.items);
+    } else try shape.outline(t, id, 0);
+    for (shape.points.items) |*pt| {
+        pt.x *= scale;
+        pt.y *= scale;
+    }
+    var path = Path{ .a = scratch, .keep_horizontal = true };
+    var from: usize = 0;
+    for (shape.ends.items) |end| {
+        if (end <= from or end > shape.points.items.len) return error.BadTrueType;
+        const start = path.edges.items.len;
+        try path.contour(shape.points.items[from..end]);
+        const edges = path.edges.items[start..];
+        if (edges.len > 0) {
+            try sink.move(edges[0].a.x / em, edges[0].a.y / em);
+            for (edges) |e| try sink.line(e.b.x / em, e.b.y / em);
+        }
+        from = end;
+    }
+}
+
+pub fn glyphAdvance(t: *const Ttf, id: u16) !f64 {
+    if (id >= t.n) return error.BadTrueType;
+    return number(try read(u16, t.hmtx, @as(usize, @min(id, t.metrics - 1)) * 4)) / number(t.units);
+}
+
 // The reference X11 driver rounds the nominal font metrics using a 1.35
 // factor but renders glyph masks at 96 DPI. The two baselines can differ.
 pub fn metricsAt(t: *const Ttf, points: i32) struct { height: i32, ascent: i32 } {
