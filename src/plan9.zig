@@ -5,6 +5,7 @@ pub const avl = @import("avl.zig");
 pub const complete = @import("complete.zig");
 pub const utf = @import("utf.zig");
 pub const ninep = @import("ninep.zig");
+pub const getns = @import("namespace.zig").getns;
 pub const Client = @import("client.zig").Client;
 pub const serveRamfs = @import("ramfs.zig").serve;
 

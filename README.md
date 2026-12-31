@@ -101,6 +101,7 @@ are separate processes and require an installation of their own.
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
 | `unutf` | Print one hexadecimal value per rune on standard input |
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
+| `namespace` | Print the service directory, creating a private display namespace when needed |
 | `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
@@ -127,8 +128,8 @@ zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls /
 zig-out/bin/9p -n -a 'unix!/path/to/socket' read file
 ```
 
-Without `-a`, set `NAMESPACE` and pass `service/path`. Automatic namespace
-creation from DISPLAY is pending. The client currently uses unauthenticated
+Without `-a`, pass `service/path`. Set `NAMESPACE` explicitly on Windows. On
+Unix, an unset `NAMESPACE` defaults to a private directory based on `DISPLAY`.nThe client currently uses unauthenticated
 attach only. Use it with trusted services. Authenticated mounts, descriptor
 passing, `con`, and long listings remain pending. The codec supports the
 base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.

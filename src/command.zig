@@ -9,6 +9,7 @@ pub const Command = enum {
     lookman,
     getflags,
     ramfs,
+    namespace,
     rc,
     p,
     @"9p",
