@@ -15,6 +15,9 @@ wb: [8192]u8,
 input: Io.net.Stream.Reader,
 output: Io.net.Stream.Writer,
 id: u32,
+root: u32,
+root_width: u16,
+root_height: u16,
 limit: usize,
 keys: [256][2]u32,
 width: u16,
@@ -48,12 +51,15 @@ fn authorization(io: Io, a: Alloc, env: *const Env, display: Str) !Str {
     return "";
 }
 pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16) !void {
-    return w.create(io, gpa, env, title, width, height, true);
+    return w.create(io, gpa, env, title, width, height, true, 0);
 }
 pub fn openHidden(w: *Window, io: Io, gpa: Alloc, env: *const Env) !void {
-    return w.create(io, gpa, env, "", 1, 1, false);
+    return w.create(io, gpa, env, "", 1, 1, false, 0);
 }
-fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, visible: bool) !void {
+pub fn openScreen(w: *Window, io: Io, gpa: Alloc, env: *const Env, screen: u8) !void {
+    return w.create(io, gpa, env, "", 1, 1, false, screen);
+}
+fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, visible: bool, screen: u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -93,7 +99,20 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     const formats = 32 + vendor + pad(vendor);
     const root_at = formats + @as(usize, setup[21]) * 8;
     if (root_at + 40 > setup.len) return error.InvalidDisplay;
-    const root = setup[root_at..];
+    if (screen >= setup[20]) return error.NoScreen;
+    var root = setup[root_at..];
+    for (0..screen) |_| {
+        var len: usize = 40;
+        for (0..root[39]) |_| {
+            if (len + 8 > root.len) return error.InvalidDisplay;
+            len += 8 + @as(usize, u16le(root[len + 2 ..])) * 24;
+        }
+        if (len + 40 > root.len) return error.InvalidDisplay;
+        root = root[len..];
+    }
+    w.root = u32le(root);
+    w.root_width = u16le(root[20..]);
+    w.root_height = u16le(root[22..]);
     if (root[38] != 24) return error.UnsupportedDepth;
     var i = formats;
     while (i < root_at) : (i += 8) {
