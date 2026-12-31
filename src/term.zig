@@ -47,6 +47,8 @@ const Text = struct {
     hold: bool = false,
     intr: u8 = 3,
     local_echo: bool = false,
+    raw_mode: bool = false,
+    raw_queue: std.ArrayList(u8) = .empty,
     echo: pty.Echo = .{},
     conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
@@ -65,6 +67,7 @@ const Text = struct {
     incomplete: [4]u8 = undefined,
     used: usize = 0,
     fn deinit(t: *Text) void {
+        t.raw_queue.deinit(t.a);
         t.echo.bytes.deinit(t.a);
         t.input.deinit(t.a);
         t.osc.deinit(t.a);
@@ -351,9 +354,26 @@ const Text = struct {
         t.show = at;
         try g.layout(t);
     }
+    fn rawInput(t: *Text, session: anytype, data: Str, newline: bool) !void {
+        if (t.hold) {
+            try t.raw_queue.appendSlice(t.a, data);
+            if (newline) try t.raw_queue.append(t.a, '\n');
+            return;
+        }
+        // WCread consumes editable text first, then raw input that never
+        // enters the transcript. Send can queue raw bytes during hold.
+        if (t.input.items.len != 0) try t.submit(session, t.input.items.len);
+        if (t.raw_queue.items.len != 0) {
+            try session.send(t.raw_queue.items);
+            t.raw_queue.clearRetainingCapacity();
+        }
+        if (data.len != 0) try session.send(data);
+        if (newline) try session.send("\n");
+    }
     fn commitLines(t: *Text, session: anytype) !void {
-        const n = (std.mem.lastIndexOfAny(u21, t.input.items, &.{ 4, '\n' }) orelse return) + 1;
-        try t.submit(session, n);
+        const last = std.mem.lastIndexOfAny(u21, t.input.items, &.{ 4, '\n' });
+        if (t.raw_mode and (last != null or t.raw_queue.items.len != 0)) return t.rawInput(session, "", false);
+        if (last) |at| try t.submit(session, at + 1);
     }
     fn submit(t: *Text, session: anytype, n: usize) !void {
         const bytes = try t.encode(t.output.items.len, t.output.items.len + n);
@@ -404,7 +424,6 @@ const Text = struct {
     }
     fn key(t: *Text, session: anytype, k: u32, local: bool, rows: usize) !void {
         if (!local) {
-            if (!windows and t.input.items.len != 0) try t.submit(session, t.input.items.len);
             const seq: ?Str = if (!windows) null else switch (k) {
                 0xf011 => "\x1b[D",
                 0xf012 => "\x1b[C",
@@ -417,6 +436,7 @@ const Text = struct {
             var buf: [4]u8 = undefined;
             if (k > utf.max) return;
             const n = try std.unicode.utf8Encode(@intCast(k), &buf);
+            if (!windows) return t.rawInput(session, buf[0..n], false);
             return session.send(buf[0..n]);
         }
         switch (k) {
@@ -915,8 +935,12 @@ const Editor = struct {
                 const newline = send and data[data.len - 1] != '\n' and data[data.len - 1] != 4;
                 if (!send) t.cut();
                 if (!e.cook and !session.cooked() and (send or (!t.hold and t.cursor == t.len()))) {
-                    try session.send(data);
-                    if (newline) try session.send("\n");
+                    if (send) {
+                        t.cursor = t.len();
+                        t.anchor = 0;
+                        t.end = 0;
+                    }
+                    try t.rawInput(session, data, newline);
                 } else {
                     if (send) {
                         t.cursor = t.len();
@@ -1198,7 +1222,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             .close => return 0,
             .expose => try win.present(screen),
             .key => |k| {
-                const editing = text.localKey(k, editor.cook or session.cooked());
+                const cooked_key = editor.cook or session.cooked();
+                text.raw_mode = !windows and !cooked_key;
+                if (text.raw_mode and k == 127) text.hold = false;
+                const editing = text.localKey(k, cooked_key);
                 if (!windows and editing and (k == 3 or k == 127)) text.intr = session.interruptChar();
                 const shortcut: ?Action = switch (k) {
                     0xf100 + 'c' => .snarf,
