@@ -112,6 +112,15 @@ int main(int argc, char **argv){
                 XSync(d,False);
                 return 0;
             }
+            if(s && argc==2 && !strcmp(s,"ico")){
+                menu(d,w,3,0);
+                menu(d,w,3,0);
+                menu(d,w,3,1);
+                menu(d,w,3,0);
+                menu(d,w,3,2);
+                XSync(d,False);
+                return 0;
+            }
             if(s && argc==2 && !strcmp(s,argv[1])){
                 XWindowAttributes a;
                 XGetWindowAttributes(d,w,&a);
@@ -195,7 +204,11 @@ with tempfile.TemporaryDirectory() as tmp:
             f.write(bytes([pixel,1,0]))
         f.write(b'\x3b')
     import os
-    for args in [["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
+    icon=tmp+'/test.ico'
+    image=subprocess.check_output([sys.argv[1],"ppm","-3"],input=b'P6\n64 64\n255\n'+bytes([104,55,43])*4096)
+    with open(icon,'wb') as f:
+        subprocess.run([sys.argv[1],"toico"],input=image,stdout=f,check=True)
+    for args in [["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
         p=subprocess.Popen([os.path.abspath(sys.argv[1])]+args,cwd=tmp,env=dict(os.environ,PLAN9_DISPLAY="x11"))
         try:
             subprocess.run([sys.argv[2],args[0]],check=True,timeout=5)
@@ -203,6 +216,8 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             if p.poll() is None: p.kill()
             p.wait()
+    for ext,flags in [('img',[]),('mask',['-m'])]:
+        assert open(tmp+'/64x64.'+ext,'rb').read()==subprocess.check_output([sys.argv[1],"ico"]+flags+[icon],env=dict(os.environ,PLAN9_DISPLAY=""))
     rotated=open(tmp+'/canvas.2.bit','rb').read()
     assert rotated.startswith(b'compressed\n') and list(map(int,rotated[23:71].split()))==[0,0,1,3]
     result=tmp+'/term'
