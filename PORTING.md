@@ -153,7 +153,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dc.c` | 1 | Partial (rc batch escapes, pending diagnostic mode, negative bases and some macro and formatting edge cases) |
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Pending |
-| `src/cmd/deroff.c` | 1 | Pending |
+| `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
 | `src/cmd/devdraw` | 29 | Pending |
 | `src/cmd/dial.c` | 1 | Pending |
 | `src/cmd/dict` | 28 | Pending |

@@ -433,3 +433,23 @@ compare ed
 printf 'one\ntwo\nthree\n' > "$tmp/created"
 printf '/two/p\n?one?p\n1,2d\np\nq\nq\n' > "$tmp/input"
 compare ed "$tmp/created"
+
+cat > "$tmp/input" <<'ROFF'
+.TH NAME 1
+.SH NAME
+.B bold words
+.I italic
+.PP
+Hello, world. \fIThis\fP example shows an_object and co\%operate.
+.EQ
+delim $$
+.EN
+inline $ignored$ equation
+.PS
+box "drawing title"
+.PE
+ROFF
+compare deroff
+compare deroff -w
+compare deroff -_
+compare deroff -ms
