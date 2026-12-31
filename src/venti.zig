@@ -1,0 +1,374 @@
+// Venti block formats. All numeric fields in roots and directory entries
+// are big endian. Block identity is the standard SHA-1 score of the payload.
+const std = @import("std");
+const mem = std.mem;
+const Str = []const u8;
+pub const Score = [20]u8;
+pub const empty: Score = .{ 0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09 };
+pub const data_type = 0;
+pub const dir_type = 8;
+pub const root_type = 16;
+pub const corrupt = 255;
+
+pub fn score(bytes: Str) Score {
+    var result: Score = undefined;
+    std.crypto.hash.Sha1.hash(bytes, &result, .{});
+    return result;
+}
+
+pub fn parse(text: Str) !Score {
+    const hex = if (mem.cutScalar(u8, text, ':')) |parts| parts[1] else text;
+    if (hex.len != 40) return error.InvalidScore;
+    var s: Score = undefined;
+    _ = std.fmt.hexToBytes(&s, hex) catch return error.InvalidScore;
+    return s;
+}
+
+pub fn toDisk(kind: u8) u8 {
+    return switch (kind) {
+        data_type => 13,
+        dir_type => 2,
+        root_type => 1,
+        1...7, 9...15 => (kind & 7) + 2,
+        else => corrupt,
+    };
+}
+pub fn fromDisk(n: u8) u8 {
+    return switch (n) {
+        1 => root_type,
+        2 => dir_type,
+        13 => data_type,
+        3...9 => n + 6,
+        else => corrupt,
+    };
+}
+
+pub fn extend(kind: u8, buf: []u8, len: usize) void {
+    std.debug.assert(len <= buf.len);
+    var pos = len;
+    if (kind & 7 != 0) {
+        pos -= pos % 20;
+        while (buf.len - pos >= 20) : (pos += 20) @memcpy(buf[pos..][0..20], &empty);
+    }
+    @memset(buf[pos..], 0);
+}
+
+pub fn truncate(kind: u8, buf: Str) Str {
+    if (kind == root_type) return buf[0..@min(Root.size, buf.len)];
+    if (kind & 7 == 0) return mem.trimEnd(u8, buf, "\x00");
+    var n = buf.len - buf.len % 20;
+    while (n >= 20 and mem.eql(u8, buf[n - 20 .. n], &empty)) n -= 20;
+    return buf[0..n];
+}
+
+fn packSize(n: u32, big: bool) !u16 {
+    if (!big) return @intCast(n);
+    var count = n;
+    var shift: u16 = 0;
+    while (count >= 2048) : (shift += 1) {
+        if (count & 1 != 0) return error.InvalidBlockSize;
+        count >>= 1;
+    }
+    return @as(u16, @intCast(count)) << 5 | shift;
+}
+
+fn unpackSize(n: u16, big: bool) !u32 {
+    if (!big) return n;
+    const size = @as(u64, n >> 5) << @as(u5, @truncate(n));
+    return std.math.cast(u32, size) orelse error.InvalidBlockSize;
+}
+
+pub const Root = struct {
+    pub const size = 300;
+    name: Str,
+    kind: Str,
+    link: Score,
+    blocksize: u32,
+    prev: Score = empty,
+
+    pub fn pack(r: Root) ![size]u8 {
+        if (r.blocksize < 256) return error.InvalidBlockSize;
+        const big = r.blocksize >= 65536;
+        var b: [size]u8 = @splat(0);
+        mem.writeInt(u16, b[0..2], if (big) 0x8002 else 2, .big);
+        const n = @min(r.name.len, 127);
+        const k = @min(r.kind.len, 127);
+        @memcpy(b[2..][0..n], r.name[0..n]);
+        @memcpy(b[130..][0..k], r.kind[0..k]);
+        @memcpy(b[258..278], &r.link);
+        mem.writeInt(u16, b[278..280], try packSize(r.blocksize, big), .big);
+        @memcpy(b[280..300], &r.prev);
+        return b;
+    }
+
+    /// The name and type borrow the supplied root block.
+    pub fn unpack(b: Str) !Root {
+        if (b.len != size) return error.InvalidRootLength;
+        const version = mem.readInt(u16, b[0..2], .big);
+        if (version & 0x7fff != 2) return error.UnknownVersion;
+        const blocksize = try unpackSize(mem.readInt(u16, b[278..280], .big), version & 0x8000 != 0);
+        if (blocksize < 256) return error.InvalidBlockSize;
+        return .{ .name = mem.sliceTo(b[2..129], 0), .kind = mem.sliceTo(b[130..257], 0), .link = b[258..278].*, .blocksize = blocksize, .prev = b[280..300].* };
+    }
+};
+
+pub const Entry = struct {
+    pub const encoded_size = 40;
+    pub const active = 1;
+    pub const local = 32;
+    pub const noarchive = 128;
+    gen: u32 = 0,
+    psize: u32,
+    dsize: u32,
+    kind: u8,
+    flags: u8 = active,
+    size: u48 = 0,
+    link: Score = empty,
+
+    pub fn pack(e: Entry) ![encoded_size]u8 {
+        if (e.kind >= root_type) return error.InvalidType;
+        const big = e.psize >= 65536 or e.dsize >= 65536;
+        var b: [encoded_size]u8 = @splat(0);
+        mem.writeInt(u32, b[0..4], e.gen, .big);
+        mem.writeInt(u16, b[4..6], try packSize(e.psize, big), .big);
+        mem.writeInt(u16, b[6..8], try packSize(e.dsize, big), .big);
+        b[8] = (e.flags & 0xa1) | ((e.kind & 7) << 2) | ((e.kind & 8) >> 2);
+        if (big) b[8] |= 64;
+        mem.writeInt(u48, b[14..20], e.size, .big);
+        @memcpy(b[20..40], &e.link);
+        return b;
+    }
+
+    pub fn unpack(b: Str) !Entry {
+        if (b.len != encoded_size) return error.InvalidEntryLength;
+        const big = b[8] & 64 != 0;
+        var e = Entry{
+            .gen = mem.readInt(u32, b[0..4], .big),
+            .psize = try unpackSize(mem.readInt(u16, b[4..6], .big), big),
+            .dsize = try unpackSize(mem.readInt(u16, b[6..8], .big), big),
+            .kind = ((b[8] >> 2) & 7) | ((b[8] & 2) << 2),
+            .flags = b[8] & 0xa1,
+            .size = mem.readInt(u48, b[14..20], .big),
+            .link = b[20..40].*,
+        };
+        if (e.flags & active != 0) {
+            // Older vac archives omitted sizes for empty files.
+            if (e.psize == 0 and e.dsize == 0 and mem.eql(u8, &e.link, &empty)) {
+                e.psize = 4096;
+                e.dsize = 4096;
+            }
+            if (e.psize < 256 or e.dsize < 256) return error.InvalidBlockSize;
+        }
+        return e;
+    }
+};
+
+test "libventi entry and root records with large blocks" {
+    const t = std.testing;
+    const r = Root{ .name = "name", .kind = "vac", .blocksize = 131072, .link = empty };
+    const root = try r.pack();
+    var expected: [Root.size]u8 = @splat(0);
+    @memcpy(expected[0..6], "\x80\x02name");
+    @memcpy(expected[130..133], "vac");
+    @memcpy(expected[258..278], &empty);
+    @memcpy(expected[278..280], "\x80\x07");
+    @memcpy(expected[280..300], &empty);
+    try t.expectEqualSlices(u8, &expected, &root);
+    try t.expectEqualDeep(r, try Root.unpack(&root));
+    const e = Entry{ .gen = 1234, .kind = 13, .dsize = 65536, .psize = 8192, .size = 0x123456789abc };
+    const entry = try e.pack();
+    try t.expectEqualStrings("000004d280038006570000000000123456789abcda39a3ee5e6b4b0d3255bfef95601890afd80709", &std.fmt.bytesToHex(entry, .lower));
+    try t.expectEqualDeep(e, try Entry.unpack(&entry));
+    var invalid = e;
+    invalid.dsize += 1;
+    try t.expectError(error.InvalidBlockSize, invalid.pack());
+    try t.expectError(error.InvalidRootLength, Root.unpack(root[0..299]));
+}
+
+test "scores, disk type conversion and zero extension" {
+    const t = std.testing;
+    try t.expectEqual(empty, score(""));
+    try t.expectEqual(empty, try parse("vac:DA39A3EE5E6B4B0D3255BFEF95601890AFD80709"));
+    try t.expectError(error.InvalidScore, parse("vac:1234"));
+    for (0..17) |i| {
+        const kind: u8 = @intCast(i);
+        try t.expectEqual(toDisk(kind), toDisk(fromDisk(toDisk(kind))));
+    }
+    var buf: [65]u8 = undefined;
+    @memcpy(buf[0..20], &score("abc"));
+    extend(1, &buf, 20);
+    try t.expectEqualSlices(u8, &empty, buf[20..40]);
+    try t.expectEqual(20, truncate(1, &buf).len);
+    @memcpy(buf[0..3], "abc");
+    extend(data_type, &buf, 3);
+    try t.expectEqualStrings("abc", truncate(data_type, &buf));
+    const old = Entry{ .kind = data_type, .psize = 0, .dsize = 0 };
+    try t.expectEqual(4096, (try Entry.unpack(&try old.pack())).psize);
+}
+
+const Io = std.Io;
+pub const Version = enum { v02, v04 };
+
+pub fn negotiate(in: *Io.Reader, out: *Io.Writer) !Version {
+    try out.writeAll("venti-04:02-libventi\n");
+    try out.flush();
+    const line = try in.takeDelimiterInclusive('\n');
+    if (line.len > 1024 or !mem.startsWith(u8, line, "venti-")) return error.InvalidVersion;
+    const end = mem.indexOfScalar(u8, line[6..], '-') orelse return error.InvalidVersion;
+    var versions = mem.splitScalar(u8, line[6..][0..end], ':');
+    while (versions.next()) |v| {
+        if (mem.eql(u8, v, "04")) return .v04;
+        if (mem.eql(u8, v, "02")) return .v02;
+    }
+    return error.InvalidVersion;
+}
+
+pub fn putLength(out: *Io.Writer, version: Version, n: usize) !void {
+    if (version == .v02) try out.writeInt(u16, std.math.cast(u16, n) orelse return error.PacketTooLarge, .big) else try out.writeInt(u32, std.math.cast(u32, n) orelse return error.PacketTooLarge, .big);
+}
+pub fn getLength(in: *Io.Reader, version: Version) !u32 {
+    return if (version == .v02) try in.takeInt(u16, .big) else try in.takeInt(u32, .big);
+}
+
+/// One outstanding request per connection. Reads fill a caller-supplied
+/// buffer, and writes verify the score returned by the storage service.
+pub const Client = struct {
+    in: *Io.Reader,
+    out: *Io.Writer,
+    version: Version = .v04,
+    tag: u8 = 0,
+    reason: [1024]u8 = undefined,
+    reason_len: usize = 0,
+
+    pub fn connect(c: *Client) !void {
+        c.version = try negotiate(c.in, c.out);
+        const version: Str = if (c.version == .v04) "04" else "02";
+        try c.start(4, 18);
+        try c.out.writeAll("\x00\x02");
+        try c.out.writeAll(version);
+        try c.out.writeAll("\x00\x09anonymous\x00\x00\x00");
+        const n = try c.reply(4);
+        if (n < 4 or n > 1028) return error.InvalidHello;
+        const len = try c.in.takeInt(u16, .big);
+        if (len != n - 4) return error.InvalidHello;
+        try c.in.discardAll(len);
+        if (try c.in.takeInt(u16, .big) != 0) return error.UnsupportedEncoding;
+    }
+    fn start(c: *Client, kind: u8, n: usize) !void {
+        try putLength(c.out, c.version, n + 2);
+        try c.out.writeAll(&.{ kind, c.tag });
+    }
+    fn reply(c: *Client, kind: u8) !u32 {
+        try c.out.flush();
+        const n = try getLength(c.in, c.version);
+        if (n < 2) return error.InvalidReply;
+        const op = try c.in.takeByte();
+        if (try c.in.takeByte() != c.tag) return error.InvalidTag;
+        c.tag +%= 1;
+        if (op == 1) {
+            if (n < 4 or n > 1028 or try c.in.takeInt(u16, .big) != n - 4) return error.InvalidReply;
+            c.reason_len = n - 4;
+            try c.in.readSliceAll(c.reason[0..c.reason_len]);
+            return error.Remote;
+        }
+        if (op != kind + 1) return error.InvalidReply;
+        return n - 2;
+    }
+    fn simple(c: *Client, kind: u8) !void {
+        try c.start(kind, 0);
+        if (try c.reply(kind) != 0) return error.InvalidReply;
+    }
+    pub fn ping(c: *Client) !void {
+        try c.simple(2);
+    }
+    pub fn sync(c: *Client) !void {
+        try c.simple(16);
+    }
+    pub fn read(c: *Client, link: Score, kind: u8, buf: []u8) !Str {
+        if (kind > root_type) return error.InvalidType;
+        if (mem.eql(u8, &empty, &link)) return buf[0..0];
+        const count = std.math.cast(u32, buf.len) orelse return error.PacketTooLarge;
+        if (c.version == .v02 and count > 65535) return error.PacketTooLarge;
+        try c.start(12, if (count >= 65536) 26 else 24);
+        try c.out.writeAll(&link);
+        try c.out.writeAll(&.{ toDisk(kind), 0 });
+        if (count >= 65536) try c.out.writeInt(u32, count, .big) else try c.out.writeInt(u16, @intCast(count), .big);
+        const n = try c.reply(12);
+        if (n > buf.len) return error.InvalidReply;
+        try c.in.readSliceAll(buf[0..n]);
+        if (!mem.eql(u8, &score(buf[0..n]), &link)) return error.ScoreMismatch;
+        return buf[0..n];
+    }
+    pub fn write(c: *Client, kind: u8, buf: Str) !Score {
+        if (kind > root_type) return error.InvalidType;
+        if (buf.len == 0) return empty;
+        try c.start(14, 4 + buf.len);
+        try c.out.writeAll(&.{ toDisk(kind), 0, 0, 0 });
+        try c.out.writeAll(buf);
+        if (try c.reply(14) != 20) return error.InvalidReply;
+        var link: Score = undefined;
+        try c.in.readSliceAll(&link);
+        if (!mem.eql(u8, &score(buf), &link)) return error.ScoreMismatch;
+        return link;
+    }
+};
+
+pub const Session = struct {
+    stream: Io.net.Stream,
+    rb: [8192]u8,
+    wb: [8192]u8,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    client: Client,
+
+    /// Keep the Session at a stable address until close.
+    pub fn connect(s: *Session, io: Io, host: Str) !void {
+        s.stream = try @import("client.zig").dialService(io, host, "venti");
+        errdefer s.stream.close(io);
+        s.reader = s.stream.reader(io, &s.rb);
+        s.writer = s.stream.writer(io, &s.wb);
+        s.client = .{ .in = &s.reader.interface, .out = &s.writer.interface };
+        try s.client.connect();
+    }
+    pub fn close(s: *Session, io: Io) void {
+        s.stream.close(io);
+    }
+};
+
+test "version 02 packets, remote error and score validation" {
+    const t = std.testing;
+    const frames = "venti-02-fixture\n" ++
+        "\x00\x06\x05\x00\x00\x00\x00\x00" ++
+        "\x00\x02\x03\x01" ++
+        "\x00\x07\x01\x02\x00\x03bad" ++
+        "\x00\x05\x0d\x03abc" ++
+        "\x00\x05\x0d\x04xyz";
+    var in = Io.Reader.fixed(frames);
+    var bytes: [512]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var c = Client{ .in = &in, .out = &out };
+    try c.connect();
+    try c.ping();
+    var buf: [512]u8 = undefined;
+    const link = score("abc");
+    try t.expectError(error.Remote, c.read(link, 0, &buf));
+    try t.expectEqualStrings("bad", c.reason[0..c.reason_len]);
+    try t.expectEqualStrings("abc", try c.read(link, 0, &buf));
+    try t.expectError(error.ScoreMismatch, c.read(link, 0, &buf));
+    try t.expect(mem.startsWith(u8, out.buffered(), "venti-04:02-libventi\n\x00\x14\x04\x00\x00\x0202\x00\x09anonymous\x00\x00\x00\x00\x02\x02\x01"));
+}
+
+test "version 04 write and sync requests" {
+    const t = std.testing;
+    var replies: [32]u8 = undefined;
+    @memcpy(replies[0..6], "\x00\x00\x00\x16\x0f\x00");
+    @memcpy(replies[6..26], &score("data"));
+    @memcpy(replies[26..32], "\x00\x00\x00\x02\x11\x01");
+    var in = Io.Reader.fixed(&replies);
+    var bytes: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var c = Client{ .in = &in, .out = &out };
+    try t.expectEqual(score("data"), try c.write(data_type, "data"));
+    try c.sync();
+    try t.expectEqualStrings("\x00\x00\x00\x0a\x0e\x00\x0d\x00\x00\x00data\x00\x00\x00\x02\x10\x01", out.buffered());
+}
