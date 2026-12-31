@@ -57,6 +57,7 @@ pub const Canvas = struct {
     font: ?mem.Image = null,
     unicode: ?@import("../font.zig").Font = null,
     margin: i32 = 4,
+    clip: @import("../scanclip.zig").Mask = null,
     base: State,
     state: State,
     // A path-only view of an existing image. The caller retains ownership.
@@ -95,12 +96,12 @@ pub const Canvas = struct {
         s.quality();
     }
     fn dot(c: *Canvas, x: i32, y: i32, color: u32) void {
-        if (x >= c.margin and y >= c.margin and x < c.image.r.max.x - c.margin and y < c.image.r.max.y - c.margin) c.image.put(draw.Pt(x, y), color);
+        if (x >= c.margin and y >= c.margin and x < c.image.r.max.x - c.margin and y < c.image.r.max.y - c.margin and @import("../scanclip.zig").visible(c.clip, x, y)) c.image.put(draw.Pt(x, y), color);
     }
     fn span(c: *Canvas, l: i32, r: i32, y: i32, color: u32) void {
         if (y < c.margin or y >= c.image.r.max.y - c.margin) return;
         var x = @max(l, c.margin);
-        while (x <= @min(c.image.r.max.x - c.margin - 1, r)) : (x += 1) c.image.put(draw.Pt(x, y), color);
+        while (x <= @min(c.image.r.max.x - c.margin - 1, r)) : (x += 1) c.dot(x, y, color);
     }
     // Step only inside the viewport, including when a projected point is very far away.
     pub fn vec(c: *Canvas, to: XY) void {
