@@ -66,6 +66,7 @@ const Font = struct {
     size: i64,
     metrics: Metrics = .{},
     pk: ?*const Pk = null,
+    vf: ?*const Virtual = null,
     fn widths(f: *Font, data: Str) !void {
         if (data.len < 24) return error.TruncatedMetricFile;
         const total: usize = std.mem.readInt(u16, data[0..2], .big);
@@ -86,11 +87,18 @@ const Font = struct {
             f.metrics.widths[i] = @divFloor(fraction * f.size, 1 << 20);
         }
     }
-    fn read(r: *Io.Reader, a: Alloc, search: ?Search, arena: Alloc, budget: *usize, dpi: i32, mag: i64) !Font {
+    fn read(r: *Io.Reader, l: *Loader, parent: i64) anyerror!Font {
+        if (l.remaining == 0) return error.TooManyFonts;
+        l.remaining -= 1;
         try r.discardAll(4);
-        const size = try field(r, 4, true);
-        if (size <= 0) return error.InvalidFontSize;
-        const design = try field(r, 4, true);
+        var size = try field(r, 4, true);
+        var design = try field(r, 4, true);
+        if (parent != 0) {
+            if (size <= 0 or size >= 1 << 24) return error.InvalidFontSize;
+            size = scaled(size, parent);
+            design = @divFloor(design, 16);
+        }
+        if (size <= 0 or size > std.math.maxInt(i32)) return error.InvalidFontSize;
         const area = try r.takeByte();
         const count = try r.takeByte();
         try r.discardAll(area);
@@ -98,15 +106,16 @@ const Font = struct {
         const name = try r.take(count);
         f.metrics.load(family(name));
         for (&f.metrics.widths) |*w| w.* = @divTrunc(w.* * size, 100);
-        if (search) |s| {
-            if (design > 0) {
-                const resolution = @round(@as(f64, @floatFromInt(dpi)) * @as(f64, @floatFromInt(mag)) * @as(f64, @floatFromInt(size)) / (1000 * @as(f64, @floatFromInt(design))));
-                if (resolution >= 1 and resolution <= 96000) f.pk = try s.bitmap(a, arena, name, @intFromFloat(resolution), budget);
+        if (l.search) |s| {
+            try l.virtual(&f, name);
+            if (design > 0 and f.vf == null) {
+                const resolution = @round(@as(f64, @floatFromInt(l.dpi)) * @as(f64, @floatFromInt(l.mag)) * @as(f64, @floatFromInt(size)) / (1000 * @as(f64, @floatFromInt(design))));
+                if (resolution >= 1 and resolution <= 96000) f.pk = try s.bitmap(l.a, l.arena, name, @intFromFloat(resolution), &l.budget);
                 if (f.pk) |pk| for (&pk.glyphs, 0..) |*slot, i| {
                     if (slot.*) |g| f.metrics.widths[i] = @divFloor(@as(i64, g.tfm) * size, 1 << 20);
                 };
             }
-            try s.lookup(a, name, &f);
+            try s.lookup(l.a, name, &f);
         }
         return f;
     }
@@ -159,6 +168,158 @@ fn rule(r: *Raster, scale: f64, p: Position, w: i64, h: i64) void {
         @memset(row[@intCast(rect.min.x)..@intCast(rect.max.x)], @intCast(r.ink));
     }
 }
+const Fonts = std.AutoHashMapUnmanaged(i64, Font);
+const Loader = struct {
+    a: Alloc,
+    arena: Alloc,
+    search: ?Search,
+    dpi: i32,
+    mag: i64,
+    remaining: usize = 4096,
+    budget: usize = 32 * 1024 * 1024,
+    chain: [12]Str = undefined,
+    depth: usize = 0,
+    fn virtual(l: *Loader, f: *Font, name: Str) anyerror!void {
+        // Do not re-open a virtual font when it refers to the physical
+        // font with the same name.
+        if (!Search.valid(name)) return;
+        for (l.chain[0..l.depth]) |prev| if (std.mem.eql(u8, prev, name)) return;
+        const leaf = try std.fmt.allocPrint(l.a, "{s}.vf", .{name});
+        defer l.a.free(leaf);
+        const data = try l.search.?.find(l.arena, leaf, 8 * 1024 * 1024) orelse return;
+        if (l.depth >= l.chain.len or data.len > l.budget) return error.VirtualFontTooLarge;
+        l.budget -= data.len;
+        l.chain[l.depth] = name;
+        l.depth += 1;
+        defer l.depth -= 1;
+        const vf = try l.arena.create(Virtual);
+        vf.* = .{};
+        try vf.parse(l, f, data);
+        f.vf = vf;
+    }
+};
+
+// VFtoVP sections 7–9, https://tug.ctan.org/info/knuth-pdf/etc/vftovp.pdf
+// Local font sizes, packet dimensions and widths are 12.20 multiples
+// of the outer font size. Design sizes are in 12.20 TeX points.
+const Virtual = struct {
+    fonts: Fonts = .empty,
+    first: i64 = -1,
+    packets: std.AutoHashMapUnmanaged(i64, Packet) = .empty,
+    const Packet = struct { data: Str, width: i64 };
+    fn parse(v: *Virtual, l: *Loader, f: *Font, data: Str) !void {
+        var r = Io.Reader.fixed(data);
+        if (try r.takeByte() != 247 or try r.takeByte() != 202) return error.InvalidVirtualFont;
+        try r.discardAll(try r.takeByte());
+        try r.discardAll(8);
+        while (true) {
+            const op = try r.takeByte();
+            switch (op) {
+                243...246 => {
+                    if (v.packets.count() != 0) return error.InvalidVirtualFont;
+                    const id = try field(&r, op - 242, false);
+                    if (v.first == -1) v.first = id;
+                    try v.fonts.put(l.arena, id, try Font.read(&r, l, f.size));
+                },
+                0...242 => {
+                    const long = op == 242;
+                    const length: usize = if (long) @intCast(try field(&r, 4, false)) else op;
+                    const code = try field(&r, if (long) 4 else 1, false);
+                    const width = scaled(try field(&r, if (long) 4 else 3, long), f.size);
+                    if (v.packets.contains(code) or l.budget < @sizeOf(Packet)) return error.InvalidVirtualFont;
+                    l.budget -= @sizeOf(Packet);
+                    try v.packets.put(l.arena, code, .{ .data = try r.take(length), .width = width });
+                    if (code < 256) f.metrics.widths[@intCast(code)] = width;
+                },
+                248 => return,
+                else => return error.InvalidVirtualFont,
+            }
+        }
+    }
+};
+fn scaled(n: i64, size: i64) i64 {
+    return @divFloor(n * size, 1 << 20);
+}
+const Frame = struct {
+    fonts: *const Fonts,
+    font_id: i64 = -1,
+    pos: Position = .{},
+    stack: std.ArrayList(Position) = .empty,
+    em: i64 = 0,
+    remaining: *usize,
+    fn dimension(frame: *Frame, r: *Io.Reader, n: u8) !i64 {
+        const raw = try field(r, n, true);
+        if (frame.em == 0) return raw;
+        if (@abs(raw) >= 1 << 24) return error.InvalidVirtualDimension;
+        return scaled(raw, frame.em);
+    }
+    fn character(frame: *Frame, a: Alloc, r: *Raster, scale: f64, specials: *Special, font: *const Font, n: i64) anyerror!i64 {
+        const v = font.vf orelse return font.glyph(r, scale, frame.pos, n);
+        const packet = v.packets.get(n) orelse return error.MissingVirtualCharacter;
+        var child = Frame{ .fonts = &v.fonts, .font_id = v.first, .em = font.size, .pos = .{ .h = frame.pos.h, .v = frame.pos.v }, .remaining = frame.remaining };
+        defer child.stack.deinit(a);
+        var stream = Io.Reader.fixed(packet.data);
+        while (stream.bufferedLen() != 0) {
+            if (frame.remaining.* == 0) return error.VirtualFontTooComplex;
+            frame.remaining.* -= 1;
+            try child.command(a, r, scale, specials, &stream, try stream.takeByte());
+        }
+        if (child.stack.items.len != 0) return error.UnbalancedVirtualCharacter;
+        return if (n < 256) font.metrics.widths[@intCast(n)] else packet.width;
+    }
+    fn command(frame: *Frame, a: Alloc, r: *Raster, scale: f64, specials: *Special, src: *Io.Reader, op: u8) !void {
+        const pos = &frame.pos;
+        switch (op) {
+            0...131, 133...136 => {
+                const n = if (op < 128) op else try field(src, if (op <= 131) op - 127 else op - 132, false);
+                const font = frame.fonts.getPtr(frame.font_id) orelse return error.MissingFont;
+                const advance = try frame.character(a, r, scale, specials, font, n);
+                if (op < 132) pos.h += advance;
+            },
+            132, 137 => {
+                const h = try frame.dimension(src, 4);
+                const w = try frame.dimension(src, 4);
+                rule(r, scale, pos.*, w, h);
+                if (op == 132) pos.h += w;
+            },
+            138 => {},
+            141 => {
+                if (frame.stack.items.len >= 65536) return error.StackOverflow;
+                try frame.stack.append(a, pos.*);
+            },
+            142 => pos.* = frame.stack.pop() orelse return error.StackUnderflow,
+            143...146 => pos.h += try frame.dimension(src, op - 142),
+            147...151 => {
+                if (op != 147) pos.w = try frame.dimension(src, op - 147);
+                pos.h += pos.w;
+            },
+            152...156 => {
+                if (op != 152) pos.x = try frame.dimension(src, op - 152);
+                pos.h += pos.x;
+            },
+            157...160 => pos.v += try frame.dimension(src, op - 156),
+            161...165 => {
+                if (op != 161) pos.y = try frame.dimension(src, op - 161);
+                pos.v += pos.y;
+            },
+            166...170 => {
+                if (op != 166) pos.z = try frame.dimension(src, op - 166);
+                pos.v += pos.z;
+            },
+            171...234 => frame.font_id = op - 171,
+            235...238 => frame.font_id = try field(src, op - 234, false),
+            239...242 => {
+                const data = try Special.read(src, op);
+                try specials.apply(a, data);
+                try specials.tpic.apply(r, units(pos.h, scale, r.dpi), units(pos.v, scale, r.dpi), data);
+                r.ink = specials.ink;
+            },
+            else => return error.InvalidDviCommand,
+        }
+        // Leave headroom for the next scaled width or rule endpoint.
+        if (@abs(pos.h) > 1 << 56 or @abs(pos.v) > 1 << 56) return error.InvalidDviPosition;
+    }
+};
 pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !void {
     var src = Io.Reader.fixed(data);
     if (try src.takeByte() != 247 or try src.takeByte() != 2) return error.InvalidDvi;
@@ -168,18 +329,19 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
     if (num <= 0 or den <= 0 or mag <= 0) return error.InvalidDviUnits;
     const scale = @as(f64, @floatFromInt(num)) * @as(f64, @floatFromInt(mag)) / (@as(f64, @floatFromInt(den)) * 254000000);
     try src.discardAll(try src.takeByte());
-    var bitmap_arena = std.heap.ArenaAllocator.init(a);
-    defer bitmap_arena.deinit();
-    var budget: usize = 32 * 1024 * 1024;
-    var fonts: std.AutoHashMapUnmanaged(i64, Font) = .empty;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var loader = Loader{ .a = a, .arena = arena.allocator(), .search = search, .dpi = dpi, .mag = mag };
+    var fonts: Fonts = .empty;
     defer fonts.deinit(a);
-    var font_id: i64 = -1;
-    var pos = Position{};
-    var stack: std.ArrayList(Position) = .empty;
-    defer stack.deinit(a);
+    var remaining: usize = 1 << 24;
+    var frame = Frame{ .fonts = &fonts, .remaining = &remaining };
+    defer frame.stack.deinit(a);
     if (dpi < 1 or dpi > 9600) return error.InvalidResolution;
     var specials = Special{ .width = @divTrunc(17 * dpi, 2), .height = 11 * dpi };
     defer specials.stack.deinit(a);
+    specials.tpic.mag = @as(f64, @floatFromInt(mag)) / 1000;
+    defer specials.tpic.points.deinit(a);
     var page: ?Raster = null;
     defer if (page) |*r| r.deinit();
     while (true) {
@@ -189,8 +351,9 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
             139 => {
                 if (page != null) return error.NestedPage;
                 try src.discardAll(44);
-                pos = .{};
-                font_id = -1;
+                specials.tpic.clear();
+                frame.pos = .{};
+                frame.font_id = -1;
                 const bg = specials.layout(src, dpi) catch |err| switch (err) {
                     error.EndOfStream => 255,
                     else => return err,
@@ -203,61 +366,19 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
             },
             243...246 => {
                 const id = try field(&src, op - 242, false);
-                if (fonts.count() >= 4096) return error.TooManyFonts;
-                try fonts.put(a, id, try Font.read(&src, a, search, bitmap_arena.allocator(), &budget, dpi, mag));
+                try fonts.put(a, id, try Font.read(&src, &loader, 0));
                 continue;
             },
             248 => if (page != null) return error.UnclosedPage else return,
             else => {},
         }
         const r = if (page) |*p| p else return error.MissingPage;
-        switch (op) {
-            0...131, 133...136 => {
-                const n = if (op < 128) op else try field(&src, if (op <= 131) op - 127 else op - 132, false);
-                const font = fonts.getPtr(font_id) orelse return error.MissingFont;
-                const advance = try font.glyph(r, scale, pos, n);
-                if (op < 132) pos.h += advance;
-            },
-            132, 137 => {
-                const h = try field(&src, 4, true);
-                const w = try field(&src, 4, true);
-                rule(r, scale, pos, w, h);
-                if (op == 132) pos.h += w;
-            },
-            140 => {
-                if (stack.items.len != 0) return error.UnbalancedPage;
-                try mem.writememimage(r.image, out);
-                r.deinit();
-                page = null;
-            },
-            141 => try stack.append(a, pos),
-            142 => pos = stack.pop() orelse return error.StackUnderflow,
-            143...146 => pos.h += try field(&src, op - 142, true),
-            147...151 => {
-                if (op != 147) pos.w = try field(&src, op - 147, true);
-                pos.h += pos.w;
-            },
-            152...156 => {
-                if (op != 152) pos.x = try field(&src, op - 152, true);
-                pos.h += pos.x;
-            },
-            157...160 => pos.v += try field(&src, op - 156, true),
-            161...165 => {
-                if (op != 161) pos.y = try field(&src, op - 161, true);
-                pos.v += pos.y;
-            },
-            166...170 => {
-                if (op != 166) pos.z = try field(&src, op - 166, true);
-                pos.v += pos.z;
-            },
-            171...234 => font_id = op - 171,
-            235...238 => font_id = try field(&src, op - 234, false),
-            239...242 => {
-                try specials.apply(a, try Special.read(&src, op));
-                r.ink = specials.ink;
-            },
-            else => return error.InvalidDviCommand,
-        }
+        if (op == 140) {
+            if (frame.stack.items.len != 0) return error.UnbalancedPage;
+            try mem.writememimage(r.image, out);
+            r.deinit();
+            page = null;
+        } else try frame.command(a, r, scale, &specials, &src, op);
     }
 }
 test "DVI signed movement, stack, rules, text, skipped special and page reset" {
@@ -346,4 +467,56 @@ test "DVI page layout scans late background and nested color specials" {
     defer second.deinit();
     try t.expectEqual(first.r, second.r);
     try t.expectEqual(255, second.pixel(d.Pt(0, 0)));
+}
+
+test "DVI nested virtual fonts use local font sizes, isolated motion and outer widths" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const vf = "\xf7\xca\x00" ++ @as([8]u8, @splat(0));
+    // The inner character is a rule half an em wide and a quarter em high.
+    const inner = vf ++ "\xf2\x00\x00\x00\x09\x00\x00\x01\x00\x00\x08\x00\x00" ++ "\x84\x00\x04\x00\x00\x00\x08\x00\x00\xf8";
+    const local_font = "\xf3\x0c\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x01\x00\x00\x05inner";
+    const outer = vf ++ local_font ++ "\x07A\x08\x00\x00" ++ "\x91\x02\x00\x00\x81\x01\x00\xf8";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "inner.vf", .data = inner });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outer.vf", .data = outer });
+    const dir = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(dir);
+    const pre = "\xf7\x02\x00\x03\xe0\x30\x00\x00\x00\x64\x00\x00\x03\xe8\x00";
+    const font = "\xf3\x00" ++ @as([7]u8, @splat(0)) ++ "\x10\x00\x00\x00\x10\x00\x05outer";
+    const doc = pre ++ font ++ "\x8b" ++ @as([44]u8, @splat(0)) ++ "\xabAA\x8c\xf8";
+    var bytes = Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    const search = Search{ .io = t.io, .dirs = dir };
+    try render(t.allocator, doc, 100, &bytes.writer, search);
+    var reader = Io.Reader.fixed(bytes.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    for (97..101) |y| for (100..116) |x| {
+        const dark = y >= 98 and y < 100 and ((x - 100) % 8 >= 2 and (x - 100) % 8 < 6);
+        try t.expectEqual(if (dark) @as(u32, 0) else 255, im.pixel(d.Pt(@intCast(x), @intCast(y))));
+    };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outer.vf", .data = vf ++ "\x01A\x08\x00\x00\x8d\xf8" });
+    try t.expectError(error.UnbalancedVirtualCharacter, render(t.allocator, doc, 100, &bytes.writer, search));
+}
+
+test "DVI tpic specials render shaded circles, thick paths and splines relative to the cursor" {
+    const t = std.testing;
+    const pre = "\xf7\x02\x00\x03\xe0\x30\x00\x00\x00\x64\x00\x00\x03\xe8\x00";
+    const bop = "\x8b" ++ @as([44]u8, @splat(0));
+    const data = pre ++ bop ++ special("pn 40") ++ special("sh") ++ special("ar 250 250 250 250 0.0 6.2832") ++
+        "\x8f\x3c" ++ special("pa 0 0") ++ special("pa 500 0") ++ special("fp") ++
+        special("pn 10") ++ special("pa 0 500") ++ special("pa 250 0") ++ special("pa 500 500") ++ special("sp") ++ "\x8c\xf8";
+    var bytes = Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    try render(t.allocator, data, 100, &bytes.writer, null);
+    var reader = Io.Reader.fixed(bytes.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    try t.expectEqual(128, im.pixel(d.Pt(125, 125)));
+    try t.expectEqual(0, im.pixel(d.Pt(150, 125)));
+    try t.expectEqual(255, im.pixel(d.Pt(155, 125)));
+    for (98..102) |y| try t.expectEqual(0, im.pixel(d.Pt(185, @intCast(y))));
+    try t.expectEqual(255, im.pixel(d.Pt(185, 102)));
+    try t.expectEqual(0, im.pixel(d.Pt(185, 113)));
 }
