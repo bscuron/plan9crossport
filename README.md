@@ -580,8 +580,14 @@ individual buckets unpopulated. Use offline files for formatting.
 
 `buildindex` and `syncindex` write only changed buckets. Both update a
 configured Bloom filter. With `buildindex -i`, only the named sections
-are written and `-b` requests the Bloom update. Both commands sort the
-clump records in memory and require space for the Bloom filter.
+are written and `-b` requests the Bloom update. By default both commands
+sort all clump records in memory. Use `buildindex -M size` or
+`syncindex -I size` to limit the sort buffer. Each record takes 38 bytes.
+If the buffer cannot hold all records, the command counts entries before
+writing, then rescans the directories for each batch of whole buckets.
+The buffer must fit the largest populated bucket. The counts take two
+bytes per index bucket. Allow separate space for the Bloom filter and
+I/O buffers. Use `syncindex -B size` to cache disk blocks across arenas.
 
 `checkindex` uses the bounded disk-based check described above. Use
 `-B size` to cache index blocks during random lookups. The cache is

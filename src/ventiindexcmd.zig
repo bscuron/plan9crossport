@@ -257,11 +257,9 @@ fn packRecord(range: *const Range, rec: va.Directory.Record) !Record {
     return entry.pack();
 }
 
-fn collect(idx: *Index) ![]Record {
-    var count: usize = 0;
-    for (idx.arenas.items) |range| count = try std.math.add(usize, count, range.arena.tail.current.clumps);
-    const records = try idx.a.alloc(Record, count);
-    errdefer idx.a.free(records);
+// Preflight a segmented build by counting every bucket before writing
+// anything. Subsequent passes only fetch clumps for their bucket range.
+fn scan(idx: *Index, div: u64, lo: u32, hi: u32, records: []Record, counts: ?[]u16) !void {
     var n: usize = 0;
     for (idx.arenas.items) |*range| {
         const ar = &range.arena;
@@ -269,13 +267,24 @@ fn collect(idx: *Index) ![]Record {
         defer idx.a.free(data);
         var dir = va.Directory{ .arena = ar, .buffer = data };
         while (try dir.next()) |rec| {
-            records[n] = try packRecord(range, rec);
-            n += 1;
+            const id: u32 = @intCast(mem.readInt(u32, rec.score[0..4], .big) / div);
+            if (id < lo or id >= hi) continue;
+            const record = try packRecord(range, rec);
+            if (counts) |sizes| {
+                if (sizes[id] == idx.sections.items[0].h.capacity()) return error.BucketFull;
+                sizes[id] += 1;
+            } else {
+                if (n == records.len) return error.ChangedArena;
+                records[n] = record;
+                n += 1;
+            }
         }
         if (dir.offset != ar.tail.current.used) return error.BadArenaStats;
     }
-    mem.sort(Record, records, {}, less);
-    return records;
+    if (counts == null) {
+        if (records.len != n) return error.ChangedArena;
+        mem.sort(Record, records, {}, less);
+    }
 }
 
 fn number(record: *const Record, div: u64) u32 {
@@ -312,7 +321,7 @@ fn selected(h: ix.Section, names: []const Str) bool {
     return names.len == 0;
 }
 
-fn process(idx: *Index, names: []const Str, want_bloom: bool) !void {
+fn process(idx: *Index, names: []const Str, want_bloom: bool, limit: ?u64) !void {
     const sections = idx.sections.items;
     const bs = sections[0].h.block_size;
     for (names) |name| {
@@ -320,17 +329,19 @@ fn process(idx: *Index, names: []const Str, want_bloom: bool) !void {
             if (eq(name, mem.sliceTo(&s.h.section, 0))) break;
         } else return error.UnknownSection;
     }
-    const records = try collect(idx);
+    var total: u64 = 0;
+    for (idx.arenas.items) |range| total += range.arena.tail.current.clumps;
+    const max_records = if (limit) |bytes| @min(total, bytes / ix.Entry.size) else total;
+    const capacity = std.math.cast(usize, max_records) orelse return error.BadSize;
+    const records = try idx.a.alloc(Record, capacity);
     defer idx.a.free(records);
     const div = ((@as(u64, 1) << 32) + idx.buckets - 1) / idx.buckets;
-    // Detect overflowing buckets before touching any section.
-    var start: usize = 0;
-    while (start < records.len) {
-        const bucket = number(&records[start], div);
-        var end = start + 1;
-        while (end < records.len and number(&records[end], div) == bucket) end += 1;
-        if (end - start > sections[0].h.capacity()) return error.BucketFull;
-        start = end;
+    const counts = try idx.a.alloc(u16, if (max_records < total) idx.buckets else 0);
+    defer idx.a.free(counts);
+    if (counts.len > 0) {
+        @memset(counts, 0);
+        try scan(idx, div, 0, idx.buckets, &.{}, counts);
+        for (counts) |n| if (n > capacity) return error.IndexMemoryTooSmall;
     }
     const bloom = if (want_bloom) idx.bloom_disk orelse try locked(idx.io, idx.bloom orelse return error.MissingBloom, !idx.readonly) else null;
     defer if (idx.bloom_disk == null) {
@@ -338,40 +349,35 @@ fn process(idx: *Index, names: []const Str, want_bloom: bool) !void {
     };
     var bits: []u8 = &.{};
     defer idx.a.free(bits);
+    var filter: ?ix.Bloom = null;
     if (bloom) |d| {
         var header: [16]u8 = undefined;
         try d.read(0, &header);
-        const filter = try ix.Bloom.unpack(&header);
-        if (filter.size > d.size) return error.BadBloom;
-        bits = try idx.a.alloc(u8, filter.size);
+        filter = try ix.Bloom.unpack(&header);
+        if (filter.?.size > d.size) return error.BadBloom;
+        bits = try idx.a.alloc(u8, filter.?.size);
         @memset(bits, 0);
-        populate(filter, bits, records);
     }
     const buf = try idx.a.alloc(u8, bs);
     defer idx.a.free(buf);
-    var pos: usize = 0;
-    for (sections) |s| {
-        const h = s.h;
-        const chosen = selected(h, names);
-        var bucket = h.start;
-        while (bucket < h.stop) : (bucket += 1) {
-            const first = pos;
-            while (pos < records.len and number(&records[pos], div) == bucket) pos += 1;
-            if (!chosen) continue;
-            const wanted = mem.sliceAsBytes(records[first..pos]);
-            const off = try h.bucket(bucket);
-            try s.disk.read(off, buf);
-            const existing = ix.Bucket.open(buf, h.bucket_magic) catch null;
-            if (existing) |b| if (b.count == pos - first and eq(buf[6..][0..wanted.len], wanted)) continue;
-            if (idx.readonly) return error.IndexMismatch;
-            @memset(buf, 0);
-            mem.writeInt(u16, buf[0..2], @intCast(pos - first), .big);
-            mem.writeInt(u32, buf[2..6], h.bucket_magic, .big);
-            @memcpy(buf[6..][0..wanted.len], wanted);
-            try s.disk.source.file.writePositionalAll(idx.io, buf, off);
+    var lo: u32 = 0;
+    while (lo < idx.buckets) {
+        var hi = idx.buckets;
+        var n = capacity;
+        if (counts.len > 0) {
+            hi = lo;
+            n = 0;
+            while (hi < idx.buckets and counts[hi] <= capacity - n) : (hi += 1) n += counts[hi];
         }
-        if (chosen and !idx.readonly) try s.disk.source.file.sync(idx.io);
+        const batch = records[0..n];
+        try scan(idx, div, lo, hi, batch, null);
+        if (filter) |f| populate(f, bits, batch);
+        try applyBatch(idx, names, div, lo, hi, batch, buf);
+        lo = hi;
     }
+    if (!idx.readonly) for (sections) |s| {
+        if (selected(s.h, names)) try s.disk.source.file.sync(idx.io);
+    };
     if (bloom) |d| {
         if (idx.readonly) {
             var p: usize = 0;
@@ -388,6 +394,40 @@ fn process(idx: *Index, names: []const Str, want_bloom: bool) !void {
     }
 }
 
+fn applyBatch(idx: *Index, names: []const Str, div: u64, lo: u32, hi: u32, records: []const Record, buf: []u8) !void {
+    // The single-pass path doesn't have a separate count scan.
+    var start: usize = 0;
+    while (start < records.len) {
+        const bucket = number(&records[start], div);
+        var end = start + 1;
+        while (end < records.len and number(&records[end], div) == bucket) end += 1;
+        if (end - start > idx.sections.items[0].h.capacity()) return error.BucketFull;
+        start = end;
+    }
+    var pos: usize = 0;
+    for (idx.sections.items) |s| {
+        const h = s.h;
+        const chosen = selected(h, names);
+        var bucket = @max(lo, h.start);
+        while (bucket < @min(hi, h.stop)) : (bucket += 1) {
+            const first = pos;
+            while (pos < records.len and number(&records[pos], div) == bucket) pos += 1;
+            if (!chosen) continue;
+            const wanted = mem.sliceAsBytes(records[first..pos]);
+            const off = try h.bucket(bucket);
+            try s.disk.read(off, buf);
+            const existing = ix.Bucket.open(buf, h.bucket_magic) catch null;
+            if (existing) |b| if (b.count == pos - first and eq(buf[6..][0..wanted.len], wanted)) continue;
+            if (idx.readonly) return error.IndexMismatch;
+            @memset(buf, 0);
+            mem.writeInt(u16, buf[0..2], @intCast(pos - first), .big);
+            mem.writeInt(u32, buf[2..6], h.bucket_magic, .big);
+            @memcpy(buf[6..][0..wanted.len], wanted);
+            try s.disk.source.file.writePositionalAll(idx.io, buf, off);
+        }
+    }
+}
+
 pub fn maintain(io: Io, a: Alloc, cmd: @import("command.zig").Command, argv: Args) !u8 {
     var args = argv;
     const check = cmd == .@"venti/checkindex";
@@ -399,6 +439,7 @@ pub fn maintain(io: Io, a: Alloc, cmd: @import("command.zig").Command, argv: Arg
     var fix = false;
     var skip_empty = false;
     var block_bytes: u64 = 0;
+    var limit: ?u64 = null;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
@@ -411,8 +452,13 @@ pub fn maintain(io: Io, a: Alloc, cmd: @import("command.zig").Command, argv: Arg
             'f' => if (check) {
                 fix = true;
             } else return error.Usage,
+            'M', 'I' => {
+                if (check or (flag == 'M') != build) return error.Usage;
+                limit = try va.units(try value(arg[end..], &args));
+                break;
+            },
             'B' => {
-                if (!check) return error.Usage;
+                if (build) return error.Usage;
                 block_bytes = try va.units(try value(arg[end..], &args));
                 break;
             },
@@ -438,7 +484,23 @@ pub fn maintain(io: Io, a: Alloc, cmd: @import("command.zig").Command, argv: Arg
         // Only the Bloom filter can be changed by checkindex -f.
         try state.openBuffers(fix);
         try state.verifyPaged(block_bytes, fix, skip_empty);
-    } else try process(idx, names.items, bloom or (idx.bloom != null and names.items.len == 0));
+    } else {
+        const share = block_bytes / idx.arenas.items.len;
+        const caches = try a.alloc(Cache, if (share == 0) 0 else idx.arenas.items.len);
+        defer a.free(caches);
+        var used: usize = 0;
+        defer for (caches[0..used]) |*cache| cache.deinit();
+        for (idx.arenas.items) |*range| {
+            const arena = &range.arena;
+            const bs = arena.head.blocksize;
+            const count = std.math.cast(usize, share / bs) orelse return error.BadSize;
+            if (count == 0) continue;
+            caches[used] = try Cache.init(a, arena.disk, bs, count);
+            arena.disk = caches[used].disk();
+            used += 1;
+        }
+        try process(idx, names.items, bloom or (idx.bloom != null and names.items.len == 0), limit);
+    }
     if (verbose) std.debug.print("{s}: index is correct\n", .{if (check) "checkindex" else if (build) "buildindex" else "syncindex"});
     return 0;
 }
@@ -470,7 +532,7 @@ pub const Online = struct {
             @memset(o.cache, null);
         } else {
             o.idx.readonly = true;
-            try process(&o.idx, &.{}, o.filter != null);
+            try process(&o.idx, &.{}, o.filter != null, null);
             o.idx.readonly = readonly;
         }
         return o;
