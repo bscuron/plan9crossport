@@ -449,6 +449,10 @@ Run `srv store` in the console after opening an image, or pass
 while using the console. The service holds the image lock and serializes
 console commands with 9P requests and scheduled snapshots. Use `close`
 to stop the service and return to the prompt, or `quit` to stop both.
+On a writable service, `halt` waits for any current transaction and
+pauses 9P requests and scheduled snapshots. Run `check` to inspect the
+filesystem while it is paused. Use `unhalt` to resume pending requests.
+Exiting the console while halted releases the lock and stops the service.
 Without a service, each console command takes its own image lock.
 
 For offline edits, open a local image with `fsys main open -V` and use

@@ -133,6 +133,8 @@ const Settings = struct {
     edits: std.ArrayList(writes.Action) = .empty,
     queries: std.ArrayList(Query) = .empty,
     terminal: bool = false,
+    can_halt: bool = false,
+    halted: bool = false,
     input: ?*Io.Reader = null,
     tty: bool = false,
     cache: usize = 1000,
@@ -169,6 +171,15 @@ const Settings = struct {
             if (!eq(o.volume, volume)) o.volume = try o.keep(volume);
             break :blk words.next() orelse return;
         } else first;
+        if (eq(cmd, "halt") or eq(cmd, "unhalt")) {
+            if (words.next() != null) return error.BadConfig;
+            if (!o.can_halt) return error.WritableServiceRequired;
+            const halt = eq(cmd, "halt");
+            if (halt == o.halted) return if (halt) error.Halted else error.NotHalted;
+            o.halted = halt;
+            return;
+        }
+        if (o.halted and !eq(cmd, "check")) return error.Halted;
         if (eq(cmd, "unconfig")) {
             if (o.opened or o.service != null) return error.AlreadyOpen;
             if (o.path == null or words.next() != null) return error.BadConfig;
@@ -352,12 +363,19 @@ const Console = struct {
     fn posted(raw: *anyopaque, state: ?ram.Control.State) anyerror!void {
         const c: *Console = @ptrCast(@alignCast(raw));
         c.o.clear();
+        c.o.can_halt = state != null;
+        defer c.o.can_halt = false;
         try c.loop(state);
     }
 
     fn loop(c: *Console, state: ?ram.Control.State) anyerror!void {
         const o = c.o;
         const out = c.out;
+        // Release the service before the listener cancels client sessions.
+        defer if (o.halted) {
+            state.?.mutex.unlock(c.io);
+            o.halted = false;
+        };
         while (true) {
             if (o.tty) try out.print("{s}: ", .{if (o.opened) o.volume else "prompt"});
             try out.flush();
@@ -365,7 +383,7 @@ const Console = struct {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (eq(line, "exit") or eq(line, "quit")) break;
             if (eq(line, "help")) {
-                try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nsrv name stat label block df epoch sync check vac create remove wstat snap snapclean snaptime close unconfig exit\n");
+                try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nsrv name stat label block df epoch sync check halt unhalt vac create remove wstat snap snapclean snaptime close unconfig exit\n");
                 continue;
             }
             if (line.len == 0 or line[0] == '#') continue;
@@ -376,6 +394,18 @@ const Console = struct {
                 try out.print("error: {s}\n", .{@errorName(err)});
                 continue;
             };
+            if (o.halted != before.halted) {
+                // The service commits synchronously under the same lock.
+                // Holding it across prompts also pauses scheduled snapshots.
+                const mutex = state.?.mutex;
+                if (o.halted) {
+                    mutex.lock(c.io) catch |err| {
+                        o.halted = false;
+                        return err;
+                    };
+                } else mutex.unlock(c.io);
+                continue;
+            }
             if (c.catalog != null) {
                 if (!o.opened) return;
                 c.active(state) catch |err| {
@@ -400,8 +430,8 @@ const Console = struct {
         const o = c.o;
         const cat = c.catalog.?;
         const mutex = if (state) |s| s.mutex else &cat.lock;
-        try mutex.lock(c.io);
-        defer mutex.unlock(c.io);
+        if (!o.halted) try mutex.lock(c.io);
+        defer if (!o.halted) mutex.unlock(c.io);
         if (state) |s| {
             const live = c.live.?;
             if (s.failed.*) return error.StorageUnavailable;
