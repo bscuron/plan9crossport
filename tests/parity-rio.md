@@ -59,3 +59,11 @@ reference was plan9port at `5eb5c9fa`.
   reference had no border and restored its frame when the client
   returned to 360×230 at (159,233). The hints test covers these three
   findings on both managers.
+
+Running `tests/rio-reference.py` with original 9term clients found
+that a right click in the active terminal opened the Zig manager's
+desktop menu. The trace showed an actual button 3 followed by a
+synthetic root button 3 from devdraw with CurrentTime. The reference
+kept the text visible. The manager now ignores the bounced press over
+the active client. The full comparison including nested creation and
+hidden-window restoration passed on both managers.

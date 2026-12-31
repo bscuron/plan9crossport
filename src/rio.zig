@@ -486,6 +486,15 @@ const Manager = struct {
                 try m.shuffle(X.half(msg, 28) & 1 != 0),
             4, 5, 6, 7 => {
                 const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
+                // Original devdraw forwards unused terminal buttons to the
+                // root via XSendEvent with CurrentTime. The original press
+                // was already dispatched to this active client.
+                if (msg[0] == (128 | 4) and msg[1] == 3 and X.word(msg, 4) == 0 and X.word(msg, 12) == m.w.root and m.pending == null) {
+                    if (m.find(m.focused)) |i| {
+                        const r = m.clients.items[i].outer orelse return null;
+                        if (p.x >= r.x and p.x < r.x + r.width and p.y >= r.y and p.y < r.y + r.height) return null;
+                    }
+                }
                 switch (msg[0] & 127) {
                     4 => try m.press(msg[1], m.frame.owner(m.w, X.word(msg, 12)), m.frame.owner(m.w, X.word(msg, 16)), p),
                     5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28) & 1 != 0),
