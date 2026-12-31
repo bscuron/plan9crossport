@@ -58,7 +58,7 @@ pub const Path = struct {
     }
     // Test pixel centers against a half-open edge range. Nonzero fills
     // accumulate edge direction, while starred operators toggle parity.
-    fn runs(path: *Path, p: anytype, odd: bool, save: bool) !void {
+    fn runs(path: *Path, p: anytype, odd: bool, output: enum { fill, clip, text }) !void {
         const im = p.raster.image;
         const a = im.a;
         const scale = @as(f64, @floatFromInt(p.raster.dpi)) / 72;
@@ -106,13 +106,26 @@ pub const Path = struct {
                 if (depth == 0) try builder.add(a, y, left, pixel(e.x, im.r.max.x));
             }
         }
-        if (save) {
+        if (output == .clip) {
             if (builder.spans.items.len > p.clip_budget.*) return error.ClipTooComplex;
             p.clip_budget.* -= builder.spans.items.len;
             p.state.clip = try p.a.dupe(clip.Span, builder.spans.items);
         } else for (builder.spans.items) |span| {
+            if (output == .text) {
+                if (p.state.mode >= 4) try p.saveSpan(span);
+                if (p.state.mode == 1 or p.state.mode == 5 or p.state.mode == 7) continue;
+            }
+
             const row = im.data[@as(usize, @intCast(span.y)) * im.stride ..];
             @memset(row[@intCast(span.left)..@intCast(span.right)], @intCast(p.state.fill));
+        }
+    }
+    pub fn glyph(path: *Path, p: anytype, a: Alloc) !void {
+        try path.end(a);
+        if (p.state.mode != 1) try path.runs(p, false, .text);
+        switch (p.state.mode) {
+            1, 2, 5, 6 => try @import("stroke.zig").paint(p, path.pts.items, path.ends.items),
+            else => {},
         }
     }
     pub fn op(path: *Path, p: anytype, key: Str, args: []const Str) !void {
@@ -158,9 +171,9 @@ pub const Path = struct {
         if (!stroke and !fill and !eq(key, "n")) return;
         if (key[0] == 's' or key[0] == 'b') try path.close(a);
         try path.end(a);
-        if (fill) try path.runs(p, key[key.len - 1] == '*', false);
+        if (fill) try path.runs(p, key[key.len - 1] == '*', .fill);
         if (stroke) try @import("stroke.zig").paint(p, path.pts.items, path.ends.items);
-        if (path.pending) |odd| try path.runs(p, odd, true);
+        if (path.pending) |odd| try path.runs(p, odd, .clip);
         path.pending = null;
         path.pts.clearRetainingCapacity();
         path.ends.clearRetainingCapacity();
