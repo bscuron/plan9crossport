@@ -931,6 +931,7 @@ const Host = struct {
     show_window: ?u32 = null,
     commands: Io.Group = .init,
     active_commands: usize = 0,
+    running: ?*Command = null,
     command_env: ?*const std.process.Environ.Map = null,
     command_bin: Str = "",
     error_window: ?u32 = null,
@@ -996,6 +997,10 @@ const Host = struct {
         h.ready.broadcast(h.io);
     }
     fn deinit(h: *Host) void {
+        h.mutex.lockUncancelable(h.io);
+        var next = h.running;
+        while (next) |job| : (next = job.next) job.control.stop(h.io);
+        h.mutex.unlock(h.io);
         h.commands.cancel(h.io);
         h.clearCollection();
         h.clearLog();
@@ -1559,6 +1564,10 @@ const Command = struct {
     bin: Str = "",
     dir: Str = "",
     output_dir: Str = "",
+    label: Str = "",
+    tag_name: Str = "",
+    next: ?*Command = null,
+    control: @import("editorpipe.zig").Control = .{},
     text: Str = "",
     input: ?Str = null,
     replace: bool = false,
@@ -1578,7 +1587,6 @@ const Command = struct {
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
         const where = address orelse if (owner) |w| w.dot else zero;
-        if (h.active_commands >= 16) return error.TooManyCommands;
         if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
         const job = try std.heap.page_allocator.create(Command);
@@ -1586,7 +1594,7 @@ const Command = struct {
         errdefer job.free();
         const a = job.arena.allocator();
         job.env = try parent.clone(a);
-        _ = job.env.swapRemove("acmeaddr");
+        for ([_]Str{ "acmeaddr", "winid", "samfile", "%" }) |key| _ = job.env.swapRemove(key);
         if (chord_address) |value| try job.env.put("acmeaddr", value);
         const cwd = try std.process.currentPathAlloc(h.io, a);
         job.dir = cwd;
@@ -1606,6 +1614,8 @@ const Command = struct {
         job.where = where;
         if (mode == '|' or mode == '>') job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
         job.replace = owner != null and (mode == '|' or mode == '<');
+        const first = script[0 .. std.mem.findAny(u8, script, " \t\r\n") orelse script.len];
+        job.label = try a.dupe(u8, std.fs.path.basename(first));
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
         job.is_filter = job.replace and address != null;
@@ -1614,20 +1624,74 @@ const Command = struct {
         job.collecting = list != null;
         if (list) |op| try h.beginCollection(owner.?, op);
         errdefer if (job.collecting) h.clearCollection();
+        job.tag_name = try std.mem.concat(a, u8, &.{ job.label, " " });
+        const row = &h.headers[0];
+        if (row.text == null) try row.init(h.a, row.contents(0));
+        try row.text.?.insertSlice(h.a, 0, job.tag_name);
+        row.dot = zero;
+        row.origin = 0;
+        job.next = h.running;
+        h.running = job;
         h.active_commands += 1;
-        errdefer h.active_commands -= 1;
+        h.changed = true;
+        errdefer job.unlink();
         try h.commands.concurrent(h.io, worker, .{job});
     }
+    fn unlink(job: *Command) void {
+        const h = job.host;
+        var link = &h.running;
+        while (link.*) |current| {
+            if (current == job) {
+                link.* = current.next;
+                break;
+            }
+            link = &current.next;
+        }
+        h.active_commands -= 1;
+        const row = &h.headers[0];
+        if (row.text) |*tag| {
+            if (std.mem.find(u8, tag.items, job.tag_name)) |at| {
+                tag.replaceRange(h.a, at, job.tag_name.len, "") catch unreachable;
+                row.dot = zero;
+                row.origin = 0;
+            }
+        }
+        h.changed = true;
+    }
+    fn kill(h: *Host, arguments: Str) !void {
+        var names = std.mem.tokenizeAny(u8, arguments, " \t\n");
+        while (names.next()) |name| {
+            var found = false;
+            var item = h.running;
+            while (item) |job| : (item = job.next) {
+                if (!eq(job.label, name)) continue;
+                job.control.stop(h.io);
+                found = true;
+            }
+            if (!found) try h.warn("Kill: no process {s}\n", .{name});
+        }
+    }
     const Result = @import("editorpipe.zig").Result;
+    fn emit(ctx: *anyopaque, bytes: Str) anyerror!void {
+        const job: *Command = @ptrCast(@alignCast(ctx));
+        const h = job.host;
+        try h.mutex.lock(h.io);
+        defer h.mutex.unlock(h.io);
+        try h.outputIn(job.id, job.output_dir, bytes);
+    }
     fn capture(job: *Command) !Result {
+        const shell = job.env.get("acmeshell") orelse "";
         return @import("editorpipe.zig").capture(job.host.io, job.arena.allocator(), .{
             .runner = job.bin,
             .dir = job.dir,
             .env = &job.env,
             .command = job.text,
             .input = job.input,
-            .cap = 4 * 1024 * 1024,
-            .label = "acme",
+            .stream = if (job.replace or job.collecting) null else .{ .context = job, .emit = emit },
+            .shell = if (shell.len == 0) null else shell,
+            .label = job.label,
+            .acme_status = true,
+            .control = &job.control,
         });
     }
     fn publish(job: *Command, captured: Result) !void {
@@ -1663,12 +1727,13 @@ const Command = struct {
         defer job.free();
         const h = job.host;
         var buf: [256]u8 = undefined;
-        const result = job.capture() catch |err| if (err == error.Canceled) return error.Canceled else Result{ .diagnostics = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n" };
-        try h.mutex.lock(h.io);
+        const outcome = job.capture();
+        h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
-        h.active_commands -= 1;
-        h.changed = true;
-        job.publish(result) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
+        defer job.unlink();
+        const result = outcome catch |err| if (err == error.Canceled) return error.Canceled else Result{ .diagnostics = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n" };
+        const final = if (job.control.stopped) Result{ .diagnostics = std.fmt.bufPrint(&buf, "{s}: exit signal: kill\n", .{job.label}) catch "exit signal: kill\n" } else result;
+        job.publish(final) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
     }
 };
 
@@ -1814,8 +1879,10 @@ const View = struct {
     scroll_hold: ?ScrollHold = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
-    header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, stamp: u64 } = null,
+    header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, stamp: u64, argument: ?Argument = null } = null,
     selection_owner: ?u32 = null,
+    selection_tag: bool = false,
+    selection_header: ?usize = null,
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
     chord_op: u32 = 0,
@@ -1844,21 +1911,41 @@ const View = struct {
         dot: Range,
         generation: u64,
 
-        fn capture(w: *Window) Argument {
-            return .{ .id = w.id, .dot = w.dot, .generation = w.doc.generation };
+        tag: bool,
+        header: ?usize,
+
+        fn capture(v: *View, fallback: ?*Window) ?Argument {
+            if (v.selection_header) |i| {
+                const state = &v.host.headers[i];
+                return .{ .id = 0, .dot = state.dot, .generation = std.hash.Wyhash.hash(0, state.contents(i)), .tag = true, .header = i };
+            }
+            const w = (if (v.selection_owner) |id| v.host.get(id) else fallback) orelse return null;
+            return .{ .id = w.id, .dot = if (v.selection_tag) w.tag_dot else w.dot, .generation = Sweep.version(w, v.selection_tag), .tag = v.selection_tag, .header = null };
         }
-        fn resolve(arg: Argument, h: *Host) !*Window {
-            const w = h.get(arg.id) orelse return error.SelectionChanged;
-            if (w.doc.generation != arg.generation or !std.meta.eql(arg.dot, w.dot)) return error.SelectionChanged;
-            return w;
-        }
-        fn location(w: *Window, a: Alloc) !Str {
-            if (w.name_len == 0) return "";
-            const q0 = runes(w.doc.body.items[0..w.dot.start]);
-            const q1 = q0 + runes(w.doc.body.items[w.dot.start..w.dot.end]);
-            const name = w.tag.items[0..w.name_len];
-            if (q0 == q1) return std.fmt.allocPrint(a, "{s}:#{d}", .{ name, q0 });
-            return std.fmt.allocPrint(a, "{s}:#{d},#{d}", .{ name, q0, q1 });
+        const Value = struct { text: Str, location: Str };
+        fn resolve(arg: Argument, h: *Host) !Value {
+            var name: Str = "";
+            const text = if (arg.header) |i| blk: {
+                const state = &h.headers[i];
+                const content = state.contents(i);
+                if (std.hash.Wyhash.hash(0, content) != arg.generation or !std.meta.eql(state.dot, arg.dot)) return error.SelectionChanged;
+                break :blk content;
+            } else blk: {
+                const w = h.get(arg.id) orelse return error.SelectionChanged;
+                if (Sweep.version(w, arg.tag) != arg.generation or !std.meta.eql(arg.dot, if (arg.tag) w.tag_dot else w.dot)) return error.SelectionChanged;
+                if (!arg.tag) name = w.tag.items[0..w.name_len];
+                break :blk if (arg.tag) w.tag.items else w.doc.body.items;
+            };
+            var r = arg.dot;
+            if (r.start == r.end) {
+                while (r.start > 0 and word(text[r.start - 1])) r.start -= 1;
+                while (r.end < text.len and word(text[r.end])) r.end += 1;
+            }
+            const value = text[r.start..r.end];
+            if (name.len == 0) return .{ .text = value, .location = "" };
+            const q0 = runes(text[0..r.start]);
+            const q1 = q0 + runes(value);
+            return .{ .text = value, .location = if (q0 == q1) try std.fmt.allocPrint(h.a, "{s}:#{d}", .{ name, q0 }) else try std.fmt.allocPrint(h.a, "{s}:#{d},#{d}", .{ name, q0, q1 }) };
         }
     };
     const Sweep = struct {
@@ -2226,6 +2313,7 @@ const View = struct {
                 v.cursor = at;
                 v.tagging = true;
                 v.header = index;
+                v.selection_header = index;
                 tagstate.dot = .{ .start = @min(v.cursor, v.tag_anchor), .end = @max(v.cursor, v.tag_anchor) };
                 return;
             }
@@ -2263,7 +2351,6 @@ const View = struct {
                 return;
             }
         }
-        if (index == 0 and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
         if (index == 0 and v.warning.len != 0 and !eq(v.warning, "Dirty")) {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
@@ -2362,6 +2449,9 @@ const View = struct {
                 }
                 v.tagging = true;
                 v.clampTag(commands);
+                v.selection_owner = w.id;
+                v.selection_tag = true;
+                v.selection_header = null;
                 w.tag_dot = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
                 return;
             }
@@ -2443,6 +2533,7 @@ const View = struct {
         const end = std.mem.findAny(u8, text, " \t") orelse text.len;
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
+        if (eq(cmd, "Kill")) return Command.kill(v.host, arg);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "New")) {
             if (arg.len == 0) {
@@ -2881,6 +2972,23 @@ const View = struct {
     fn action(v: *View, w: *Window, op: u8, where: Range, external: bool) !void {
         return v.actionWithArg(w, op, where, external, null);
     }
+    fn executeArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value) !void {
+        const argtext = src.text;
+        if (std.mem.findAny(u8, needle, "\r\n\x00") != null or std.mem.findAny(u8, argtext, "\r\n\x00") != null) return error.MultilineArgument;
+        var line = Io.Writer.Allocating.init(v.host.a);
+        defer line.deinit();
+        try line.writer.print("{s} ", .{needle});
+        if (builtin(commandWord(needle))) {
+            try line.writer.writeAll(argtext);
+            return v.selectedCommand(w, line.written());
+        }
+        try @import("flags.zig").quote(&line.writer, argtext);
+        try v.requestEntry(.run, line.written());
+        defer v.prompt = .none;
+        Command.startArg(v.host, w, v.entry.items, null, null, if (src.location.len == 0) null else src.location) catch |err| {
+            v.warning = @errorName(err);
+        };
+    }
     fn actionWithArg(v: *View, w: *Window, op: u8, where: Range, external: bool, argument: ?Argument) !void {
         const in_tag = std.ascii.isLower(op);
         const reverse = op == 'r' or op == 'R';
@@ -2906,7 +3014,8 @@ const View = struct {
         if (hi == lo) return;
         const needle = text[lo..hi];
         const source = if (argument) |arg| try arg.resolve(v.host) else null;
-        const argtext = if (source) |src| src.doc.body.items[src.dot.start..src.dot.end] else "";
+        defer if (source) |src| v.host.a.free(src.location);
+        const argtext = if (source) |src| src.text else "";
         if (!external and w.readers != 0) {
             if (argtext.len > 256) return error.ArgumentTooLong;
             // Publish a chord as one group. A partial event would leave the
@@ -2928,26 +3037,14 @@ const View = struct {
                 try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, needle);
             }
             if (source) |src| {
-                const location = try Argument.location(src, v.host.a);
-                defer v.host.a.free(location);
+                const location = src.location;
                 try w.record(v.host, 'M', op, 0, 0, 0, argtext);
                 try w.record(v.host, 'M', op, 0, 0, 0, location);
             }
             return;
         }
         if (!lookup) {
-            if (!external and source != null) {
-                if (std.mem.findAny(u8, needle, "\r\n\x00") != null or std.mem.findAny(u8, argtext, "\r\n\x00") != null) return error.MultilineArgument;
-                var line = Io.Writer.Allocating.init(v.host.a);
-                defer line.deinit();
-                try line.writer.print("{s} ", .{needle});
-                if (builtin(needle)) {
-                    try line.writer.writeAll(argtext);
-                    return v.selectedCommand(w, line.written());
-                }
-                try @import("flags.zig").quote(&line.writer, argtext);
-                return v.submitLocal(w, .run, line.written());
-            }
+            if (!external) if (source) |src| return v.executeArgument(w, needle, src);
             if (external) {
                 // A 9P client may replay a built-in, but may not launch
                 // jobs, inject arguments or synthesize an Edit submission.
@@ -3324,15 +3421,11 @@ const View = struct {
                         dot.* = zero;
                         return;
                     },
-                    0xf00d, 0xf018 => dot.* = zero,
+                    0xf00d, 0xf018 => return,
                     else => {},
                 }
             }
-            if (k == 27 or k == 10 or k == 13) {
-                v.tagging = false;
-                v.header = null;
-                return;
-            }
+            if (k == 27 or k == 0xf00d or k == 0xf018) return;
         }
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
@@ -3348,7 +3441,12 @@ const View = struct {
                 v.prompt = .none;
                 return;
             },
-            10, 13 => {
+            9 => if (editing_tag) "\t" else return,
+            10, 13 => blk: {
+                if (editing_tag) {
+                    if (w) |file| file.tag_expanded = true;
+                    break :blk "\n";
+                }
                 v.submitEntry(w orelse return) catch |err| {
                     v.warning = @errorName(err);
                     std.debug.print("acme: {s}: {s}\n", .{ @tagName(v.prompt), v.warning });
@@ -3397,9 +3495,16 @@ const View = struct {
             },
             else => return,
         };
-        if (std.mem.indexOfAny(u8, insert, "\x00\r\n") != null) return;
-        if (selection.start != selection.end) return v.changeEntry(w, selection.start, selection.end, insert);
-        try v.changeEntry(w, v.cursor, v.cursor, insert);
+        const lo = if (selection.start != selection.end) selection.start else v.cursor;
+        const hi = if (selection.start != selection.end) selection.end else v.cursor;
+        // Keep command prompts single-line and avoid introducing a newline
+        // into a native filename. The tag command area can span many lines.
+        if (std.mem.findScalar(u8, insert, 0) != null) return;
+        if (!editing_tag or (w != null and lo < w.?.name_len)) {
+            if (std.mem.indexOfAny(u8, insert, "\r\n") != null) return;
+        }
+        try v.changeEntry(w, lo, hi, insert);
+        if (editing_tag and (k == 22 or k == 0xf100 + 'v')) dot.* = .{ .start = lo, .end = v.cursor };
     }
     fn cursorLeft(text: Str, pos: usize) usize {
         return if (pos >= 2 and eq(text[pos - 2 .. pos], "\r\n")) pos - 2 else previous(text, pos);
@@ -3604,6 +3709,8 @@ const View = struct {
                     dot.* = t.span;
                     if (!v.tagging) {
                         v.selection_owner = w.id;
+                        v.selection_tag = false;
+                        v.selection_header = null;
                         w.last_input = w.dot.start;
                         try v.reveal(w);
                     }
@@ -3640,6 +3747,8 @@ const View = struct {
             2, 0xf100 + 'a' => {
                 w.dot = .{ .start = 0, .end = text.len };
                 v.selection_owner = w.id;
+                v.selection_tag = false;
+                v.selection_header = null;
             },
             3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
                 if (where.start == where.end) return;
@@ -3658,6 +3767,8 @@ const View = struct {
                     try v.paste(w, where, data);
                     w.dot.start = where.start;
                     v.selection_owner = w.id;
+                    v.selection_tag = false;
+                    v.selection_header = null;
                 }
             },
             25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
@@ -4096,7 +4207,7 @@ const View = struct {
         const w = v.host.get(s.id);
         const state = &v.host.headers[s.index];
         const text = state.contents(s.index);
-        if ((s.id != 0 and w == null) or s.index > v.ncol or m.buttons & ~@as(u32, 2) != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
+        if ((s.id != 0 and w == null) or s.index > v.ncol or m.buttons & ~@as(u32, 3) != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
             v.header_sweep = null;
             v.chord = m.buttons != 0;
             return;
@@ -4115,7 +4226,17 @@ const View = struct {
                 if (s.index != 0) try v.deleteColumn(s.index - 1);
                 return;
             }
+            if (s.argument) |arg| {
+                const src = try arg.resolve(v.host);
+                defer v.host.a.free(src.location);
+                return v.executeArgument(w, needle, src);
+            }
             return v.selectedCommand(w, needle);
+        }
+        if (s.argument != null) return;
+        if (m.buttons & 1 != 0) {
+            v.header_sweep.?.argument = Argument.capture(v, w);
+            return;
         }
         const band: Band = if (s.index == 0) .row else .column;
         const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
@@ -4144,8 +4265,7 @@ const View = struct {
         }
         if (s.argument != null) return;
         if (m.buttons & 1 != 0) {
-            const owner = if (v.selection_owner) |id| v.host.get(id) orelse w else w;
-            v.sweep.?.argument = Argument.capture(owner);
+            v.sweep.?.argument = Argument.capture(v, w);
             return;
         }
         const i = @min(v.selected, v.visible() - 1);
@@ -4197,6 +4317,8 @@ const View = struct {
         if (button == 4) {
             owner.dot.start = start;
             v.selection_owner = owner.id;
+            v.selection_tag = false;
+            v.selection_header = null;
         }
     }
     fn mouse(v: *View, event: XWindow.Mouse) !void {
@@ -4318,6 +4440,8 @@ const View = struct {
             }
             if (pressed & 1 != 0) {
                 v.selection_owner = w.id;
+                v.selection_tag = false;
+                v.selection_header = null;
                 if (v.last_click) |click| if (click.id == w.id and click.pos == pos and m.time -% click.time < 500) {
                     v.last_click = null;
                     w.dot = doubleClick(text, pos);
@@ -6139,7 +6263,8 @@ test "Acme displays tag and body carets at the same time through focus changes" 
     const tx2 = View.gutter + try font.stringWidth(w.tag.items);
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
-    try v.key(10);
+    try v.mouse(.{ .buttons = 0, .x = bx, .y = v.bodyArea(0, w).min.y + 4, .time = 3 });
+    try v.typeKey(27);
     try v.paint();
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
@@ -6178,8 +6303,8 @@ test "Acme edits the full path and generated file menu directly with independent
     try v.key('β');
     try v.key(27);
     try t.expectEqualStrings("δβ", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
-    try v.key(10);
-    try v.key(26);
+    try v.mouse(.{ .buttons = 0, .x = 50, .y = y + v.top, .time = 5 });
+    try v.typeKey(26);
     try t.expectEqualStrings("my λ file", try copy.path());
     try t.expect(!w.doc.dirty);
     try v.key(25);
@@ -7092,4 +7217,110 @@ test "Acme directory +Errors is shared by command output and the source window, 
     try job.publish(.{ .out = "command\n", .success = true });
     try t.expectEqualStrings("window error\ncommand\n", messages.doc.body.items);
     try t.expectEqualStrings("warning\n", console.doc.body.items);
+}
+
+test "Acme 2-1 expands an empty body dot and passes tag selections without an address" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.rename(a, "file");
+    try w.write(&h, .body, "λ word def");
+    w.dot = .{ .start = 4, .end = 4 };
+    const body = try View.Argument.capture(&v, w).?.resolve(&h);
+    defer a.free(body.location);
+    try t.expectEqualStrings("word", body.text);
+    try t.expectEqualStrings("file:#2,#6", body.location);
+    v.selection_tag = true;
+    w.tag_dot = .{ .start = 1, .end = 4 };
+    const tag = View.Argument.capture(&v, w).?;
+    const value = try tag.resolve(&h);
+    try t.expectEqualStrings("ile", value.text);
+    try t.expectEqualStrings("", value.location);
+    w.tag_dot = zero;
+    try t.expectError(error.SelectionChanged, tag.resolve(&h));
+}
+
+test "Acme honors acmeshell, merges stderr with stdout, and reports command exit status" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    try env.put("acmeaddr", "inherited");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    const owner = try h.create("file");
+    try Command.start(&h, owner, "echo one; echo two >&2; echo three; echo ${acmeaddr-none}; exit 4", null, null);
+    try h.commands.await(t.io);
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("one\ntwo\nthree\nnone\necho: exit 4\n", messages.doc.body.items);
+    try Command.startArg(&h, owner, "echo \"$acmeaddr\"", null, null, "other:#1,#2");
+    try h.commands.await(t.io);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "other:#1,#2\n"));
+}
+test "Acme file and header tags accept tabs, line breaks and multiline paste" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    w.tag_expanded = false;
+    for ("file\tcmd\nabc") |c| try v.key(c);
+    try t.expect(w.tag_expanded);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "file\tcmd\nabc"));
+    try v.key(23);
+    try v.key(21);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "file\tcmd"));
+    try v.clip.write(a, "word abc\nsecon");
+    try v.key(22);
+    try t.expectEqualStrings("word abc\nsecon", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.key(0xf00d);
+    try v.key(0xf018);
+    try t.expectEqualStrings("word abc\nsecon", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    v.focusHeader(0);
+    try v.key(10);
+    try v.key(9);
+    try v.key('λ');
+    try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "\n\tλ"));
+    try t.expectEqualStrings("", w.doc.body.items);
+}
+
+
+test "Acme Kill targets its own live commands by basename and removes their row labels" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    {
+        try h.mutex.lock(t.io);
+        defer h.mutex.unlock(t.io);
+        try Command.start(&h, null, "/bin/sleep 2", null, null);
+        try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "sleep Newcol"));
+        try v.selectedCommand(null, "Kill sleep missing");
+    }
+    try h.commands.await(t.io);
+    try t.expectEqualStrings(View.row_text, h.headers[0].contents(0));
+    try t.expect(h.running == null and h.active_commands == 0);
+    const errors = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("Kill: no process missing\nsleep: exit signal: kill\n", errors.doc.body.items);
 }

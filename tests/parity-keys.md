@@ -36,3 +36,11 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   `abcword abc`, Ctrl-E Ctrl-W left `abcword `. Ctrl-A followed by `yes`
   prepended `yes`. Moving the insertion point to the start of the next
   line and typing Ctrl-U removed the preceding newline.
+- **KEY-13** At the end of the file tag, type `file`, Tab, `cmd`,
+  Enter, `abc`. Both editors preserved the tab and newline in the tag
+  and left the body unchanged. Ctrl-W removed `abc`, Ctrl-U removed the
+  newline, then typing `xyz`, Left, `k` appended `xykz`. A separate
+  button 1+2 cut across two body lines followed by 1+3 in the tag pasted
+  both lines. The selected endpoint differed by one letter with the
+  different fonts. Command prompts stay single-line, and keyboard paste
+  still refuses to introduce a newline within the native filename.

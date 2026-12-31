@@ -177,7 +177,10 @@ pub fn main(init: std.process.Init) !void {
     try shove(init, first, other_name);
     var before: Rect = undefined;
     if (GetWindowRect(first, &before) == 0) return error.NoIndependentWindow;
-    var rio = try std.process.spawn(init.io, .{ .argv = &.{ args[1], "-virtuals", "2", "-term", command } });
+    var env = try init.environ_map.clone(a);
+    defer env.deinit();
+    try env.put("PLAN9_RIO_TEST_CLIENT_PID", try std.fmt.allocPrint(a, "{d}", .{owner_pid}));
+    var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ args[1], "-virtuals", "2", "-term", command } });
     defer if (rio.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = rio.wait(init.io) catch {};
@@ -186,7 +189,9 @@ pub fn main(init: std.process.Init) !void {
     defer cleanup(title);
     std.debug.print("rio started\n", .{});
     const second = try newClient(w, title, null);
-    std.debug.print("two clients opened\n", .{});
+    var launched_pid: u32 = 0;
+    _ = GetWindowThreadProcessId(second, &launched_pid);
+    std.debug.print("two clients opened {*}/{d} and {*}/{d}\n", .{ first, owner_pid, second, launched_pid });
     Sleep(500);
     try tile(w, first, second);
     std.debug.print("tile passed\n", .{});
