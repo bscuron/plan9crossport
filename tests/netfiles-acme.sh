@@ -53,16 +53,18 @@ printf edited | "$bin/9p" write "acme/$id/body"
 retry read_equals rdsel α
 read_equals body "$(printf 'αβγ\nedited')"
 if test -n "${2:-}"; then
-    # Two equally sized windows. Click the second tag with button 2.
+    # The two-line rules file gives its unused space to the new client.
+    # The second tag starts at y=82 with the 15-pixel font.
+    tag_y=90
     tag=$("$bin/9p" read "acme/$id/tag")
     put=${tag%%Put*}
-    "$2" acme "$((18+9*${#put}))" 326
+    "$2" acme "$((18+9*${#put}))" "$tag_y"
     saved(){ test "$("$bin/9p" read local/message)" = "$(printf 'αβγ\nedited')"; }
     retry saved
     printf reloaded | "$bin/netfileput" local message
     tag=$("$bin/9p" read "acme/$id/tag")
     get=${tag%%Get*}
-    "$2" acme "$((18+9*${#get}))" 326
+    "$2" acme "$((18+9*${#get}))" "$tag_y"
     retry read_equals body reloaded
     # Replace the second window with a new, as yet unsaved document.
     printf 'delete\n' | "$bin/9p" write "acme/$id/ctl"
@@ -72,14 +74,14 @@ if test -n "${2:-}"; then
     printf 'created α' | "$bin/9p" write "acme/$id/body"
     tag=$("$bin/9p" read "acme/$id/tag")
     put=${tag%%Put*}
-    "$2" acme "$((18+9*${#put}))" 326
+    "$2" acme "$((18+9*${#put}))" "$tag_y"
     created(){ test "$("$bin/9p" read local/draft 2>/dev/null)" = 'created α'; }
     retry created
     printf 'name /n/local/a Del b\n' | "$bin/9p" write "acme/$id/ctl"
     printf ' copy' | "$bin/9p" write "acme/$id/body"
     tag=$("$bin/9p" read "acme/$id/tag")
     put=${tag%%Put*}
-    "$2" acme "$((18+9*${#put}))" 326
+    "$2" acme "$((18+9*${#put}))" "$tag_y"
     copied(){ test "$("$bin/9p" read 'local/a Del b' 2>/dev/null)" = 'created α copy'; }
     retry copied
     created

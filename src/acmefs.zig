@@ -1087,7 +1087,12 @@ const Window = struct {
                 const end = w.doc.body.items.len;
                 const ins = try Insertion.init(h.a, w.doc.body.items, end, bytes);
                 defer ins.deinit(h.a);
+                const follow = h.editor != null and (w.reveal_output or (w.origin <= end and end <= w.frame_end));
                 try w.edit(h, .{ .start = ins.at, .end = end }, ins.text, 'E');
+                if (follow and bytes.len != 0) {
+                    w.dot = .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len };
+                    w.reveal_output = true;
+                }
             },
             .data, .xdata => {
                 const current = w.address();
@@ -1181,6 +1186,9 @@ const Host = struct {
     command_bin: Str = "",
     error_window: ?u32 = null,
     visible_columns: usize = 1,
+    // The graphical server and the UI share the same layout lock.
+    // Offscreen services have no display or pointer.
+    editor: ?*View = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
     click_focus: bool = false,
@@ -1913,7 +1921,9 @@ const Session = struct {
                     // Unlike the local Del command, ctl del checks even
                     // when the document has another live view.
                     if (eq(line, "del") and w.otherView() and !try w.canDiscard(h)) return error.Dirty;
-                    try w.control(h, line);
+                    if (h.editor != null and (eq(line, "del") or eq(line, "delete"))) {
+                        try h.editor.?.closeFile(w, line);
+                    } else try w.control(h, line);
                 }
                 if (w.deleted) return;
             }
@@ -1979,7 +1989,18 @@ const Session = struct {
         if (n.kind == .draw) return null;
         // /acme is an empty directory when listed, but accepts root walks.
         if (n.kind == .root or n.kind == .acme) {
-            for (roots) |kind| if (eq(name, @tagName(kind))) return if (kind == .new) .{ .kind = .dir, .id = (try s.h.create("")).id } else .{ .kind = kind };
+            for (roots) |kind| {
+                if (!eq(name, @tagName(kind))) continue;
+                if (kind != .new) return .{ .kind = kind };
+                const w = try s.h.create("");
+                if (s.h.editor) |v| {
+                    const column = @min(v.client_column orelse v.ncol, v.ncol -| 1);
+                    v.client_column = column;
+                    v.placeFile(w, column, null);
+                    w.frame_width = draw.Dx(v.bodyArea(column, w));
+                }
+                return .{ .kind = .dir, .id = w.id };
+            }
             const id = std.fmt.parseInt(u32, name, 10) catch return null;
             if (s.h.get(id) == null) return null;
             return .{ .kind = .dir, .id = id };
@@ -2742,6 +2763,9 @@ const View = struct {
     drag: ?struct { band: Band, id: u32, column: usize, start: draw.Point, button: u32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
+    // activecol follows typing and button 1, independent of which file
+    // is currently executing a command.
+    client_column: ?usize = null,
     warning: Str = "",
     closing: bool = false,
     prompt: Prompt = .none,
@@ -3703,27 +3727,30 @@ const View = struct {
         };
         if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
-            const column = w.column;
-            const s = v.stack(column);
-            const index = std.mem.findScalar(*Window, s.windows[0..s.len], w);
-            if (index != null) v.measureStack(column, s);
-            w.control(v.host, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
+            v.closeFile(w, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
                 if (err != error.Dirty) v.warning = @errorName(err);
-                return;
             };
-            if (index) |j| v.giveSpace(w, s, j);
-            const saved = v.saved_pointer;
-            v.saved_pointer = null;
-            if (saved != null and saved.?.id == w.id) {
-                v.warp = saved.?.point;
-            } else if (index) |j| {
-                if (j + 1 < s.len) v.warp_del = s.windows[j + 1].id;
-            }
-            if (v.columns[column] == w.id) v.columns[column] = 0;
-            if (v.focus == w.id) v.focusAfterDelete(column);
             return;
         }
         if (eq(cmd, "Delcol")) return v.deleteColumn(w.column);
+    }
+
+    fn closeFile(v: *View, w: *Window, command: Str) !void {
+        const column = w.column;
+        const s = v.stack(column);
+        const index = std.mem.findScalar(*Window, s.windows[0..s.len], w);
+        if (index != null) v.measureStack(column, s);
+        try w.control(v.host, command);
+        if (index) |j| v.giveSpace(w, s, j);
+        const saved = v.saved_pointer;
+        v.saved_pointer = null;
+        if (saved != null and saved.?.id == w.id) {
+            v.warp = saved.?.point;
+        } else if (index) |j| {
+            if (j + 1 < s.len) v.warp_del = s.windows[j + 1].id;
+        }
+        if (v.columns[column] == w.id) v.columns[column] = 0;
+        if (v.focus == w.id) v.focusAfterDelete(column);
     }
 
     fn focusAfterDelete(v: *View, column: usize) void {
@@ -3770,6 +3797,7 @@ const View = struct {
         v.columns[end] = 0;
         v.widths[end] = 1000;
         v.ncol = end;
+        if (v.client_column) |i| v.client_column = if (i == column) null else if (i > column) i - 1 else i;
         v.host.visible_columns = v.ncol;
         v.focusAfterDelete(@min(column, v.ncol -| 1));
     }
@@ -5023,7 +5051,13 @@ const View = struct {
             };
         }
         defer v.literal_key = false;
-        if (v.prompt != .none or v.host.click_focus) return v.key(k);
+        const typing = k != 0x80 and k != 0xf011 and k != 0xf012;
+        if (v.prompt != .none or v.host.click_focus) {
+            if (typing and v.prompt == .none and v.header != 0) {
+                v.client_column = if (v.header) |i| i - 1 else v.selected;
+            }
+            return v.key(k);
+        }
         const point = v.pointer orelse return v.key(k);
         if (!draw.ptinrect(point, v.target.r)) return;
         if (point.y < v.headerHeight(0)) {
@@ -5051,6 +5085,7 @@ const View = struct {
                 v.tagging = tag_hit;
                 v.header = null;
             }
+            if (typing) v.client_column = v.columnAt(i);
         }
         return v.key(k);
     }
@@ -5365,6 +5400,7 @@ const View = struct {
                 w.column = mapping[w.column];
             };
             v.selected = mapping[v.selected];
+            if (v.client_column) |i| v.client_column = mapping[i];
         } else {
             // rowdragcol places the divider at the pointer, leaving
             // 80 pixels of text and a scrollbar on either side.
@@ -6021,12 +6057,16 @@ const View = struct {
         }
         if (v.ncol == 0) return;
         const i = v.hitColumn(m.x);
-        if (pressed != 0 and v.beginDrag(i, m)) return;
+        if (pressed != 0 and v.beginDrag(i, m)) {
+            v.client_column = v.columnAt(i);
+            return;
+        }
         if (pressed != 0 and m.y >= v.headerHeight(0)) {
             if (v.paneWindow(i, m.y)) |pane_window| {
                 // Selecting a collapsed window restores its previous height.
                 // Keep this click relative to the tag that was hit.
                 const old_top = v.slot(i, pane_window).min.y;
+                if (pressed == 1 and m.x >= v.pane(i).min.x + v.scroll_width) v.client_column = v.columnAt(i);
                 v.activate(pane_window.id);
                 if (m.y >= old_top and m.y < old_top + v.fileHeight(pane_window)) {
                     m.y += v.slot(i, pane_window).min.y - old_top;
@@ -6035,6 +6075,7 @@ const View = struct {
                 if (m.y < v.bodyTop(i) and (pressed & 6 != 0 or m.x >= v.pane(i).min.x + v.text_gutter)) {
                     const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
+                    if (pressed == 1) v.client_column = v.selected;
                     return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
                 }
                 if (m.y >= v.bodyTop(i) and pressed & 7 != 0) {
@@ -6159,6 +6200,8 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     view.clip.attach(io, env, &x);
     defer view.clip.deinit(a);
     view.initialLayout(start_directory);
+    h.editor = &view;
+    defer h.editor = null;
     // Try the same namespace lookup as the 9P client. A Windows desktop
     // can still edit files without a namespace or Unix socket support.
     var listener = post.listen(io, a, h.user, env, "acme") catch |err| {
@@ -6215,6 +6258,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     // rio Delete can close the X connection without sending DestroyNotify.
     // Losing devdraw is a hangup in plan9port, including during a repaint.
     while (!hung_up.load(.monotonic)) {
+        var warp: ?draw.Point = null;
         const timeout = if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds());
         const event: XWindow.Event = if (try x.waitEvent(timeout)) x.event() catch |err| {
             if (using_x11 and (err == error.EndOfStream or err == error.ReadFailed)) break;
@@ -6284,16 +6328,15 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             pending = 0;
             if (repaint) try view.paint();
+            warp = view.warp;
+            view.warp = null;
+            if (warp) |pt| view.pointer = pt;
         }
         if (repaint) x.present(view.target) catch |err| {
             if (using_x11 and err == error.WriteFailed) break;
             return err;
         };
-        if (view.warp) |pt| {
-            view.warp = null;
-            view.pointer = pt;
-            x.warp(pt);
-        }
+        if (warp) |pt| x.warp(pt);
         repaint = false;
     }
     hung_up.store(true, .monotonic);
