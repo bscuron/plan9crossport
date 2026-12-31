@@ -63,3 +63,10 @@ with tempfile.TemporaryDirectory() as directory:
         for day in range(1, 32)))
     for ahead in ("010", "0x10days", "\v3", "-18446744073709551617"):
         check("calendar", "-dp", ahead, "reminders", env=env)
+
+    # Include every day so the reminder test doesn't depend on today's date.
+    Path(directory, "malformed").write_bytes(b"".join(
+        f"{month}/{day} ".encode() + b"A\x80x\xff\n"
+        for month in range(1, 13) for day in range(1, 32)))
+    check("calendar", "malformed", env=env)
+    check("calendar", "-y", "malformed", env=env)
