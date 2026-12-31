@@ -99,3 +99,24 @@ with tempfile.TemporaryDirectory() as directory:
     for options in ("-l13 -d -2", "-l12 -d -2", "-l14 -d -2", "-l11 -d -2",
                     "-l15 -h custom -o8 -i", "-l12 -n:2 -d +2", "-l14 -n:2 -d -p -f"):
         check(b"", options, files)
+
+# die() reports the message on stderr but puts the newline on stdout.
+for options in ("-tq", "-t2 -w2", "-t2 -n:2 -w5"):
+    check(b"x\n", options)
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "file"
+    path.write_bytes(b"text\n")
+    check(b"", "-tm", [path] * 9)
+    check(b"", "-tm", [path] * 10)
+    check(b"", "-tm -w1", [path] * 10)
+    check(b"", "-tm", [Path(directory) / "missing"] + [path] * 9)
+
+# Width limits printable columns. Unexpanded tabs, carriage returns
+# and backspaces can fill the page buffer before the columns are full.
+for options, limit in (("-t2 -l2 -w5", 17), ("-t2 -l2 -w6", 20),
+                       ("-t2 -l2 -w5 -n:1", 11), ("-t2 -l3 -d -w5", 11)):
+    for n in (limit - 1, limit, limit + 1):
+        check(b"\t" * n + b"\n", options)
+for data in (b"\b" * 20, b"a\b" * 10, b"x" * 4096, b"\r" * 17,
+             b"a\n" * 4 + b"\t" * 17, b"\t" * 9 + b"\n" + b"\t" * 8):
+    check(data + b"\n", "-t2 -l2 -w5")
