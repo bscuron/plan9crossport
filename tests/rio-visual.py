@@ -245,10 +245,29 @@ def check_frame(shot, x, y, w, h, active):
               f"Wrong frame color at {x + dx},{y + dy}")
 
 
+def desktops(screen, first, background):
+    # The middle-button menu and wheel switch only on the background.
+    screen.move(855, 150)
+    screen.button(2, True)
+    screen.snapshot("03-desktops")
+    screen.move(855, 166)
+    screen.button(2, False)
+    time.sleep(.4)
+    empty = screen.snapshot("03-two")
+    check(empty.data == background.data, "Second desktop was not empty")
+    screen.click(5, 855, 166)
+    check(screen.snapshot("03-end").data == empty.data, "Wheel wrapped past desktop Two")
+    screen.click(4, 855, 166)
+    time.sleep(.4)
+    check(screen.snapshot("03-back").data == first.data, "Wheel did not restore desktop One")
+    screen.click(4, 855, 166)
+    check(screen.snapshot("03-start").data == first.data, "Wheel wrapped before desktop One")
+
+
 def exercise(screen, rio, env, wine, font):
     # A predictable, private working directory keeps host paths off screen.
     cwd = Path(env["WINEPREFIX"]) / "drive_c"
-    command = [wine, str(rio)]
+    command = [wine, str(rio), "-virtuals", "2"]
     grey = os.environ.get("RIO_TEST_GREY") == "1"
     if grey:
         command.append("-grey")
@@ -295,6 +314,8 @@ def exercise(screen, rio, env, wine, font):
         check(shot.color(x + 200, y + 180) == "ffffff", "Missing 9term text area")
         check(expanded, "rc list expansion failed in " + label + " terminal")
         check_frame(shot, x, y, 570, 410, True)
+        if i == 0:
+            desktops(screen, shot, desktop)
     check_frame(shot, 40, 90, 570, 410, False)
     screen.move(245, 280)
     check(screen.pointer("inactive") == arrow, "Hover cursor changed on inactive terminal")

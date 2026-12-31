@@ -747,7 +747,8 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         0x111 => m.command(hwnd, w & 0xffff, l),
         0x20a => {
             const delta: i16 = @bitCast(@as(u16, @truncate(w >> 16)));
-            m.switchTo((m.desktop + if (delta > 0) m.count - 1 else @as(u8, 1)) % m.count);
+            if (delta > 0 and m.desktop > 0) m.switchTo(m.desktop - 1);
+            if (delta < 0 and m.desktop + 1 < m.count) m.switchTo(m.desktop + 1);
         },
         0x100 => switch (w) {
             'N' => m.command(hwnd, 1, 0),

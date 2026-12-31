@@ -384,7 +384,7 @@ The menu remembers your last selection. Drag a border with the right button
 to move the window, or with the left or middle button to resize it.
 A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
 With multiple desktops, hold the middle button on the background to select
-one, or use the scroll wheel.
+one, or use the scroll wheel. Scrolling stops at the first and last desktop.
 
 ![Windows rio under Wine with two mouse-drawn rc terminals and the right-button menu](docs/rio-wine.png)
 
@@ -883,7 +883,7 @@ python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
 python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
 ```
 
-Open `zig-out/rio.html` for side-by-side and difference views of 18 stages.
+Open `zig-out/rio.html` for side-by-side and difference views of 23 stages.
 The report includes the RGB mismatch count and bounding box at each step.
 Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
 the result. To compare with the same X11 Lucida Typewriter Bold font,
