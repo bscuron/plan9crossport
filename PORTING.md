@@ -59,16 +59,16 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/doctype` | 1 | Partial (also accepts standard input) |
 | `bin/fossil` | 1 | Installed all six Fossil commands |
 | `bin/fs` | 1 | Installed fs/ command aliases for all eight tape and disk servers |
-| `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
+| `bin/g` | 1 | Partial (native source discovery and /dev/null count and listing behavior. Filenames remain literal instead of shell word splitting) |
 | `bin/ipso` | 1 | Pending |
 | `bin/kill` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/label` | 1 | Partial |
-| `bin/lc` | 1 | Partial |
+| `bin/lc` | 1 | Partial (ls -p and mc pipeline tested, terminal sizing pending) |
 | `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
 | `bin/man` | 1 | Partial (section and index lookup, terminal pages, troff output, HTML, proof and page preview. Full typesetter layout and equation preprocessing pending) |
 | `bin/mount` | 1 | Partial (Linux kernel 9P routing and FUSE fallback, no live mounts tested) |
-| `bin/nobs` | 1 | Partial |
+| `bin/nobs` | 1 | Partial (sed overstrike removal tested on ASCII, Unicode and incomplete lines. Shares sed limits) |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
 | `bin/osxvers` | 1 | Partial (sw_vers on macOS, native test pending) |
 | `bin/ps` | 1 | Partial (host ps or tasklist. Windows fields differ, native testing pending) |
