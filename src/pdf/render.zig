@@ -534,3 +534,18 @@ test "PDF high depth samples and per-channel decode arrays" {
     try expectImageRow("BI /W 3 /H 1 /BPC 16 /CS /G ID \x00\x00\x80\x00\xff\xff EI", "", &.{ 0, 128, 255 });
     try expectImageRow("BI /W 2 /H 1 /BPC 8 /CS /RGB /D [1 0 0 1 0 1] ID \x00\x00\x00\xff\xff\x00 EI", "", &.{ 76, 150 });
 }
+
+test "PDF soft mask overrides color keys and composites over painted content" {
+    try expectImageRow(".8 g 0 0 1 1 re f /Im Do", "5 0 obj<</Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Mask[0 0]/SMask 6 0 R/Length 1>>stream\n\x00\nendstream\nendobj\n" ++
+        "6 0 obj<</Subtype/Image/Width 3/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Length 3>>stream\n\x00\x80\xff\nendstream\nendobj\n", &.{ 204, 204, 102, 102, 0, 0 });
+}
+
+test "PDF explicit stencil mask with inverted decode and different dimensions" {
+    try expectImageRow("/Im Do", "5 0 obj<</Subtype/Image/Width 4/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Mask 6 0 R/Length 4>>stream\n\x40\x80\xc0\x00\nendstream\nendobj\n" ++
+        "6 0 obj<</Subtype/Image/Width 2/Height 1/ImageMask true/Decode[1 0]/Length 1>>stream\n\x80\nendstream\nendobj\n", &.{ 64, 128, 255, 255 });
+}
+
+test "PDF matte correction removes the original background before blending" {
+    try expectImageRow("0 g 0 0 1 1 re f /Im Do", "5 0 obj<</Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/SMask 6 0 R/Length 1>>stream\n\x9f\nendstream\nendobj\n" ++
+        "6 0 obj<</Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Matte[1]/Length 1>>stream\n\x80\nendstream\nendobj\n", &.{32});
+}
