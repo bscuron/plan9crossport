@@ -24,6 +24,14 @@ pub const Format = struct {
     precision: usize = 6,
 
     pub fn parse(s: Str) !Format {
+        return parseFlags(s, false);
+    }
+
+    pub fn parsePlan9(s: Str) !Format {
+        return parseFlags(s, true);
+    }
+
+    fn parseFlags(s: Str, comptime plan9: bool) !Format {
         var fmt: Format = .{};
         var i: usize = 0;
         while (i < s.len) : (i += 1) {
@@ -34,22 +42,44 @@ pub const Format = struct {
             }
             fmt.before = s[0..i];
             i += 1;
-            while (i < s.len) : (i += 1) switch (s[i]) {
-                '+' => fmt.sign = '+',
-                ' ' => if (fmt.sign == null) {
-                    fmt.sign = ' ';
-                },
-                '-' => fmt.left = true,
-                '0' => fmt.zero = true,
-                '#' => fmt.alternate = true,
-                else => break,
-            };
-            fmt.width = try field(s, &i);
-            if (i < s.len and s[i] == '.') {
-                i += 1;
-                fmt.precision = try field(s, &i);
-                if (fmt.precision > 200) return error.InvalidFormat;
+            // lib9 permits flags between and after the width and
+            // precision fields. Keep the stricter printf grammar for awk.
+            var width = false;
+            var precision = false;
+            while (i < s.len) : (i += 1) {
+                const c = s[i];
+                if (c == '.') {
+                    if (!plan9 and precision) return error.InvalidFormat;
+                    width = true;
+                    if (!precision) fmt.precision = 0;
+                    precision = true;
+                } else if (std.ascii.isDigit(c) and (width or c != '0')) {
+                    const value = try field(s, &i);
+                    i -= 1;
+                    if (width) {
+                        precision = true;
+                        fmt.precision = value;
+                    } else {
+                        width = true;
+                        fmt.width = value;
+                    }
+                } else {
+                    if (!plan9 and width) break;
+                    switch (c) {
+                        '+' => fmt.sign = '+',
+                        ' ' => if (fmt.sign == null) {
+                            fmt.sign = ' ';
+                        },
+                        '-' => fmt.left = true,
+                        '0' => fmt.zero = true,
+                        '#' => fmt.alternate = true,
+                        // These integer flags do not affect floating output.
+                        ',', '\'', 'h', 'u' => if (!plan9) break,
+                        else => break,
+                    }
+                }
             }
+            if (fmt.precision > 200) return error.InvalidFormat;
             if (i >= s.len or std.mem.findScalar(u8, "efgEG", s[i]) == null) return error.InvalidFormat;
             fmt.verb = s[i];
             fmt.after = s[i + 1 ..];
@@ -147,4 +177,13 @@ test "signed fixed decimals, binary rounding and negative zero" {
     try std.testing.expectEqualStrings("-0.12", try fmt.render(&buf, -0.125));
     try std.testing.expectEqualStrings("2.67", try fmt.render(&buf, 2.675));
     try std.testing.expectEqualStrings("-0.00", try fmt.render(&buf, -0.0));
+}
+
+test "Plan 9 flags can follow numeric fields without changing printf parsing" {
+    for ([_]Str{ "%8.2+,f", "%'08hu.2f", "%8+2f" }) |text| {
+        const fmt = try Format.parsePlan9(text);
+        try std.testing.expectEqual(8, fmt.width);
+        try std.testing.expectEqual(2, fmt.precision);
+        try std.testing.expectError(error.InvalidFormat, Format.parse(text));
+    }
 }

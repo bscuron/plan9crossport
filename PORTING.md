@@ -230,7 +230,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/samterm` | 14 | Partial (resizable in-process command and editing panes, Unicode selection, clipboard, scrolling, button chords, edit and file menus. B and E submit file locations over a local socket. Separate wire protocol, general plumbing and independent views pending) |
 | `src/cmd/scat` | 18 | Partial (astro, catalogue and name queries, patch decoding, flat, print, keep, drop gamma, expand and offscreen or interactive chart output. Chart details, DSS plates and validation with the optional full catalogue pending) |
 | `src/cmd/sed.c` | 1 | Partial (8192-rune input limit and backreference diagnostics. Oversize replacements, some file errors and escaped script line handling differ) |
-| `src/cmd/seq.c` | 1 | Partial (decimal and hexadecimal input prefixes, -w, floating formats and subnormal rounding. Finite values, single conversion, precision up to 200. Rounding edge cases may differ) |
+| `src/cmd/seq.c` | 1 | Partial (decimal and hexadecimal input prefixes, -w, lib9 floating flags and subnormal rounding. Finite values, single conversion, precision up to 200. Rounding edge cases may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |
 | `src/cmd/sha1sum.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/sleep.c` | 1 | Partial |

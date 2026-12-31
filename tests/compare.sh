@@ -650,6 +650,9 @@ compare seq 0x1 0x1.ap1extra
 compare seq 1_2 '  2e+tail'
 compare seq -w -f '  % 5g' -1 1
 compare seq -f '%+ g' -0 1
+compare seq -f '%8.2+,f' 1234 1234
+compare seq -f "%'08hu.2f" 1234 1234
+compare seq -f '%8+2f' 1234 1234
 compare seq -f '%.17g' 4.9e-324 4.9e-324 5e-323
 compare seq -f '%.1g' 5e-309 5e-309 1.6e-308
 compare seq -f '%.6E' 1e-312 1e-312 1e-311
