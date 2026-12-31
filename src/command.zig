@@ -49,6 +49,7 @@ pub const Command = enum {
     yesterday,
     idiff,
     dial,
+    acidtypes,
     auxstats,
     @"9pfuse",
     mount,
