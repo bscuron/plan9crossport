@@ -287,7 +287,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
-| `src/libhttpd` | 20 | Pending |
+| `src/libhttpd` | 20 | Partial (request and response streams, escapes, queries, content matching, redirects and dates. Legacy Hio, header negotiation and diagnostics pending) |
 | `src/libip` | 25 | Partial (IP and Ethernet parsing, masks, protocol sums. Interface APIs and legacy syntax pending) |
 | `src/libmach` | 74 | Pending |
 | `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Vector primitives pending) |

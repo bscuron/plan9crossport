@@ -317,6 +317,10 @@ lasts until EOF. Without `-i`, the server runs in the foreground, posting
 independent file handles. Use a trusted, private namespace because the
 service accepts unauthenticated attach. Mounting and `-p` remain pending.
 
+`plan9.httpd` exposes Zig HTTP server and request streams with helpers
+for parsing queries, matching content types, formatting dates, escaping
+URLs and HTML, and sending redirects or method errors.
+
 `plan9.lib9p.serve` dispatches one request at a time per stream to a
 callback, checks negotiated message sizes and sets reply tags. Pass a
 mutex to guard mutable state shared by multiple clients. The helper
