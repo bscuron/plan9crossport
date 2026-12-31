@@ -43,6 +43,14 @@ pub const Raster = struct {
         r.image.deinit();
     }
     pub fn glyph(r: *Raster, code: Str, face: Str, size: i64, x: i64, y: i64) !void {
+        try r.glyphInto(r, code, face, size, x, y);
+    }
+    pub fn cover(r: *Raster, i: i32, j: i32, density: u32) !void {
+        const pt = draw.Pt(i, j);
+        r.image.put(pt, (r.image.pixel(pt) * (27 - density) + r.ink * density) / 27);
+    }
+    /// Send nonzero coverage samples (1..27) to a renderer or clip builder.
+    pub fn glyphInto(r: *Raster, target: anytype, code: Str, face: Str, size: i64, x: i64, y: i64) !void {
         const c = substitute(code);
         if (c == ' ' or size <= 0) return;
         const index: usize = if (eq(face, "I") or eq(face, "HI")) 1 else if (eq(face, "B") or eq(face, "HB")) 2 else if (eq(face, "BI")) 3 else 0;
@@ -78,8 +86,7 @@ pub const Raster = struct {
                         if (u >= left and u < right) density += f.bits.pixel(draw.Pt(u, v));
                     }
                 }
-                const pt = draw.Pt(i, j);
-                if (density != 0 and @import("scanclip.zig").visible(r.clip, i, j)) r.image.put(pt, (r.image.pixel(pt) * (27 - density) + r.ink * density) / 27);
+                if (density != 0 and @import("scanclip.zig").visible(r.clip, i, j)) try target.cover(i, j, density);
             }
         }
     }
