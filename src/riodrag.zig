@@ -5,6 +5,8 @@ const Point = @import("draw.zig").Point;
 const Window = @import("xwindow.zig");
 const Rect = X.Rect;
 const Drag = @This();
+const cursors = @import("riocursors.zig");
+const corner = 25;
 button: u8,
 from: Point,
 original: ?Rect = null,
@@ -17,9 +19,17 @@ last: ?Rect = null,
 pub fn begin(button: u8, from: Point, g: X.Message) Drag {
     const border: i32 = X.half(&g, 20);
     const original = Rect{ .x = X.signed(&g, 12), .y = X.signed(&g, 14), .width = X.half(&g, 16) + 2 * border, .height = X.half(&g, 18) + 2 * border };
-    const x = from.x - original.x;
-    const y = from.y - original.y;
-    return .{ .button = button, .from = from, .original = original, .left = x < 10, .right = x >= original.width - 10, .top = y < 10, .bottom = y >= original.height - 10 };
+    const direction = orientation(original, from);
+    return .{ .button = button, .from = from, .original = original, .left = direction == .nw or direction == .w or direction == .sw, .right = direction == .ne or direction == .e or direction == .se, .top = direction == .nw or direction == .n or direction == .ne, .bottom = direction == .sw or direction == .s or direction == .se };
+}
+fn orientation(r: Rect, p: Point) cursors.Direction {
+    return cursors.direction(p.x - r.x, p.y - r.y, r.width, r.height, corner);
+}
+pub fn borderCursor(w: *Window, r: Rect, p: Point) u32 {
+    return w.id + 18 + @as(u32, @backingInt(orientation(r, p)));
+}
+pub fn cursor(d: Drag, w: *Window) u32 {
+    return if (d.button == 3 or d.original == null) w.id + 14 else borderCursor(w, d.original.?, d.from);
 }
 pub fn onBorder(d: Drag, border: i32) bool {
     const r = d.original.?;
@@ -63,6 +73,14 @@ pub fn init(w: *Window) !void {
     }
     try w.request(60, 0, &.{gc}, "");
     for ([_]u32{ src, mask }) |id| try w.request(54, 0, &.{id}, "");
+    // Use the same core cursor font pairs as rio/cursor.c. In Direction
+    // order the even glyph is the foreground and its successor the mask.
+    const font = w.id + 15;
+    try w.request(45, 0, &.{ font, 6 }, "cursor");
+    for ([_]u32{ 138, 136, 96, 14, 16, 12, 70, 134 }, 0..) |glyph, i| {
+        try w.request(94, 0, &.{ w.id + 18 + @as(u32, @intCast(i)), font, font, glyph | ((glyph + 1) << 16), 0, 0xffff0000, 0xffffffff }, "");
+    }
+    try w.request(46, 0, &.{font}, "");
     // Override-redirect strips keep the red outline opaque over any client.
     for (0..4) |i| {
         const id = w.id + 8 + @as(u32, @intCast(i));
@@ -99,4 +117,19 @@ test "northwest resize keeps opposite corner and right button moves" {
     var moved = d;
     moved.button = 3;
     try std.testing.expectEqual(Rect{ .x = 20, .y = 0, .width = 100, .height = 50 }, moved.rect(.{ .x = 20, .y = 0 }));
+}
+
+test "border pulls retain the orientation at the initial press" {
+    var g: X.Message = @splat(0);
+    g[12] = 10;
+    g[14] = 20;
+    g[16] = 192;
+    g[18] = 92;
+    g[20] = 4;
+    const corner_drag = Drag.begin(2, .{ .x = 35, .y = 22 }, g);
+    const edge_drag = Drag.begin(1, .{ .x = 36, .y = 22 }, g);
+    try std.testing.expect(corner_drag.left and corner_drag.top);
+    try std.testing.expect(!edge_drag.left and edge_drag.top);
+    try std.testing.expectEqual(Rect{ .x = 70, .y = 40, .width = 140, .height = 80 }, corner_drag.rect(.{ .x = 70, .y = 40 }));
+    try std.testing.expectEqual(Rect{ .x = 10, .y = 40, .width = 200, .height = 80 }, edge_drag.rect(.{ .x = 70, .y = 40 }));
 }
