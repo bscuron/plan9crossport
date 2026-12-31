@@ -4,7 +4,7 @@ const Io = std.Io;
 const Str = []const u8;
 const Msg = p.Message;
 const Args = []const [:0]const u8;
-const Operation = enum { read, write, create, rm, stat, ls, rdwr, con };
+const Operation = enum { read, write, create, rm, stat, ls, rdwr, con, readfd, writefd };
 const capacity = 8192 + 24;
 
 fn eq(a: Str, b: Str) bool {
@@ -387,7 +387,29 @@ pub const Session = struct {
         s.stream.close(io);
     }
 };
+fn transferDescriptor(io: Io, session: *Session, read: bool, out: *Io.Writer) !void {
+    const fdpass = @import("openfd.zig");
+    if (!fdpass.supported) return error.Unsupported;
+    // Read exactly the Ropenfd frame. Buffered read-ahead would swallow
+    // the following control byte and discard its SCM_RIGHTS descriptor.
+    session.input = session.stream.reader(io, &.{});
+    const c = &session.client;
+    _ = try c.call(.{ .kind = .Topenfd, .fid = c.fid, .mode = if (read) 0 else 17 });
+    const file = try fdpass.receive(io, session.stream);
+    defer file.close(io);
+    const source = if (read) file else Io.File.stdin();
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = source.readStreaming(io, &.{&buf}) catch |err| if (err == error.EndOfStream) return else return err;
+        if (read) {
+            try out.writeAll(buf[0..n]);
+            try out.flush();
+        } else try file.writeStreamingAll(io, buf[0..n]);
+    }
+}
+
 fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, out: *Io.Writer) !void {
+    if ((opts.operation == .readfd or opts.operation == .writefd) and !std.mem.startsWith(u8, opts.address, "unix!")) return error.Unsupported;
     var session: Session = undefined;
     try session.connect(io, opts.address, user, opts.aname, opts.debug);
     defer session.close(io);
@@ -403,6 +425,7 @@ fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, ou
                 _ = try c.call(.{ .kind = .Tremove, .fid = 2 });
                 return;
             },
+            .readfd, .writefd => return transferDescriptor(io, &session, opts.operation == .readfd, out),
             .con => return console(io, c, opts.preserve_cr, out),
             .ls => try list(io, c, a, opts, out),
             .stat => try printStat(out, try c.stat()),

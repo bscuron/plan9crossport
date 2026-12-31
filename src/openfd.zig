@@ -38,6 +38,38 @@ pub fn send(out: *net.Stream.Writer, end: net.Stream) !void {
     try out.interface.flush();
 }
 
+// The accompanying control message contains the process-local handle.
+// The numeric unixfd field in Ropenfd belongs to the sender.
+pub fn receive(io: Io, stream: net.Stream) !Io.File {
+    var control: [net.cmsg.space(@sizeOf(posix.fd_t))]u8 align(net.cmsg_align) = undefined;
+    var byte: [1]u8 = undefined;
+    var buffers = [_][]u8{&byte};
+    const read = try stream.readWithControl(io, &buffers, &control);
+    var messages = net.cmsg.Iterator{ .control = control[0..read.control_len] };
+    var file: ?Io.File = null;
+    errdefer if (file) |f| f.close(io);
+    var invalid = read.control_truncated or read.data_len != 1 or byte[0] != 0;
+    while (messages.next()) |msg| {
+        if (msg.header.level != posix.SOL.SOCKET or msg.header.type != posix.SCM.RIGHTS) continue;
+        var fds = std.mem.window(u8, msg.data, @sizeOf(posix.fd_t), @sizeOf(posix.fd_t));
+        while (fds.next()) |bytes| {
+            if (bytes.len != @sizeOf(posix.fd_t)) return error.InvalidDescriptor;
+            const f = Io.File{ .handle = std.mem.bytesToValue(posix.fd_t, bytes), .flags = .{ .nonblocking = false } };
+            if (file == null) {
+                file = f;
+            } else {
+                f.close(io);
+                invalid = true;
+            }
+        }
+    }
+    if (invalid) return error.InvalidDescriptor;
+    const result = file orelse return error.MissingDescriptor;
+    if (posix.errno(posix.system.fcntl(result.handle, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC))) != .SUCCESS)
+        return error.CloseOnExec;
+    return result;
+}
+
 test "openfd transfers a connected descriptor on its own control byte" {
     if (!supported) return error.SkipZigTest;
     const t = std.testing;
@@ -67,4 +99,27 @@ test "openfd transfers a connected descriptor on its own control byte" {
     try sender.interface.writeAll("x");
     try t.expectEqual(1, try received.read(io, &buffers));
     try t.expectEqual('x', byte[0]);
+}
+
+test "openfd receiver accepts the control byte only with a descriptor" {
+    if (!supported) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    const transport = try pair(io);
+    defer for (transport) |stream| stream.close(io);
+    var writer = transport[0].writer(io, &.{});
+    try writer.interface.writeAll("\x00");
+    try t.expectError(error.MissingDescriptor, receive(io, transport[1]));
+    const ends = try pair(io);
+    defer for (ends) |stream| stream.close(io);
+    var frame: [32]u8 = undefined;
+    writer = transport[0].writer(io, &frame);
+    try send(&writer, ends[1]);
+    const file = try receive(io, transport[1]);
+    defer file.close(io);
+    try file.writeStreamingAll(io, "hello");
+    var buf: [5]u8 = undefined;
+    var slices = [_][]u8{&buf};
+    try t.expectEqual(5, try ends[0].read(io, &slices));
+    try t.expectEqualStrings("hello", &buf);
 }
