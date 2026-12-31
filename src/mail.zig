@@ -59,3 +59,41 @@ test "upas/unesc decodes hex escapes and retains spacing" {
     try escapes("Subject: =?utf-8?Q?Caf=C3=A9_=23?= =?x?B?YQ?=\n", &w);
     try std.testing.expectEqualStrings("Subject: Café_# YQ\n", w.buffered());
 }
+
+const mailbox = @import("mailbox.zig");
+pub fn load(io: Io, a: Alloc, env: *const Env, path: Str) !Str {
+    if (std.mem.eql(u8, path, "-")) {
+        var buf: [8192]u8 = undefined;
+        var r = Io.File.stdin().readerStreaming(io, &buf);
+        return r.interface.allocRemaining(a, .unlimited);
+    }
+    if (Io.Dir.cwd().statFile(io, path, .{})) |stat| {
+        const file = if (stat.kind == .directory) try std.fs.path.join(a, &.{ path, "rawunix" }) else path;
+        return Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited);
+    } else |err| if (err != error.FileNotFound or std.fs.path.isAbsolute(path)) return err;
+    var data = Io.Writer.Allocating.init(a);
+    const remote = try std.fmt.allocPrintSentinel(a, "{s}/rawunix", .{path}, 0);
+    const status = try @import("client.zig").run(io, a, env.get("USER") orelse env.get("USERNAME") orelse "none", env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "read", "--", remote }, &data.writer);
+    if (status != 0) return error.FileNotFound;
+    return data.written();
+}
+pub fn msgcat(io: Io, gpa: Alloc, env: *const Env, args: Args, out: *Io.Writer) !u8 {
+    if (args.len == 0) {
+        try out.writeAll("usage: msgcat mail/mbox/msgn\n");
+        return 1;
+    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = load(io, a, env, args[0]) catch {
+        try out.print("no such message {s}\n", .{args[0]});
+        return 2;
+    };
+    const msg = try mailbox.Message.parse(a, raw, 0);
+    try out.writeAll(msg.unixheader);
+    try out.writeAll(try mailbox.words(a, msg.header));
+    try out.writeByte('\n');
+    try msg.text(out);
+    try out.writeByte('\n');
+    return 0;
+}

@@ -1,0 +1,196 @@
+// RFC 822 messages and MIME parts. Parsed slices live in the caller's arena.
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+const eq = std.ascii.eqlIgnoreCase;
+fn trim(s: Str) Str {
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+fn parameter(s: Str, name: Str) Str {
+    var parts = std.mem.splitScalar(u8, s, ';');
+    _ = parts.next();
+    while (parts.next()) |part| {
+        const p = std.mem.cutScalar(u8, part, '=') orelse continue;
+        if (eq(trim(p[0]), name)) return std.mem.trim(u8, p[1], " \t\r\n\"");
+    }
+    return "";
+}
+fn decode(a: Alloc, bytes: Str, encoding: Str, header: bool) !Str {
+    if (eq(encoding, "base64") or (header and eq(encoding, "B"))) {
+        const d = std.base64.standard.decoderWithIgnore(" \r\t\n");
+        const buf = try a.alloc(u8, d.calcSizeUpperBound(bytes.len));
+        return buf[0 .. d.decode(buf, bytes) catch return bytes];
+    }
+    if (!eq(encoding, "quoted-printable") and !(header and eq(encoding, "Q"))) return bytes;
+    var out = Io.Writer.Allocating.init(a);
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        if (bytes[i] == '=') {
+            if (std.mem.startsWith(u8, bytes[i..], "=\r\n")) {
+                i += 2;
+                continue;
+            }
+            if (std.mem.startsWith(u8, bytes[i..], "=\n")) {
+                i += 1;
+                continue;
+            }
+            if (i + 2 < bytes.len and std.ascii.isHex(bytes[i + 1]) and std.ascii.isHex(bytes[i + 2])) {
+                try out.writer.writeByte(try std.fmt.parseInt(u8, bytes[i + 1 .. i + 3], 16));
+                i += 2;
+                continue;
+            }
+        }
+        try out.writer.writeByte(if (header and bytes[i] == '_') ' ' else bytes[i]);
+    }
+    return out.written();
+}
+fn charset(a: Alloc, data: Str, name: Str) !Str {
+    if (name.len == 0 or eq(name, "utf-8") or eq(name, "us-ascii")) return data;
+    return @import("tcs.zig").toUtf(a, name, data);
+}
+pub fn words(a: Alloc, s: Str) !Str {
+    if (std.mem.find(u8, s, "=?") == null) return s;
+    var out = Io.Writer.Allocating.init(a);
+    var rest = s;
+    var last = false;
+    while (std.mem.find(u8, rest, "=?")) |i| {
+        const tail = rest[i + 2 ..];
+        const cs = std.mem.cutScalar(u8, tail, '?') orelse break;
+        const coding = std.mem.cutScalar(u8, cs[1], '?') orelse break;
+        if (!eq(coding[0], "Q") and !eq(coding[0], "B")) {
+            try out.writer.writeAll(rest[0 .. i + 2]);
+            rest = tail;
+            last = false;
+            continue;
+        }
+        const end = std.mem.find(u8, coding[1], "?=") orelse break;
+        if (!last or trim(rest[0..i]).len > 0) try out.writer.writeAll(rest[0..i]);
+        const decoded = try decode(a, coding[1][0..end], coding[0], true);
+        try out.writer.writeAll(try charset(a, decoded, cs[0]));
+        rest = coding[1][end + 2 ..];
+        last = true;
+    }
+    try out.writer.writeAll(rest);
+    return out.written();
+}
+pub const Message = struct {
+    raw: Str,
+    unixheader: Str = "",
+    header: Str = "",
+    body: Str = "",
+    mime: Str = "text/plain",
+    filename: Str = "",
+    fields: std.StringHashMapUnmanaged(Str) = .empty,
+    parts: std.ArrayList(Message) = .empty,
+    pub fn field(m: *const Message, name: Str) Str {
+        return m.fields.get(name) orelse "";
+    }
+    pub fn parse(a: Alloc, input: Str, depth: usize) anyerror!Message {
+        if (depth > 32) return error.MimeNesting;
+        var m = Message{ .raw = input };
+        var rest = input;
+        if (std.mem.startsWith(u8, rest, "From ")) {
+            const n = std.mem.findScalar(u8, rest, '\n') orelse return error.InvalidMailbox;
+            m.unixheader = rest[0 .. n + 1];
+            rest = rest[n + 1 ..];
+        }
+        const start = rest;
+        while (rest.len > 0) {
+            const n = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+            const line = std.mem.trimEnd(u8, rest[0..n], "\r");
+            if (line.len == 0) {
+                m.header = start[0 .. start.len - rest.len];
+                rest = rest[@min(n + 1, rest.len)..];
+                break;
+            }
+            const parts = std.mem.cutScalar(u8, line, ':') orelse break;
+            const key = try std.ascii.allocLowerString(a, parts[0]);
+            var val = trim(parts[1]);
+            rest = rest[@min(n + 1, rest.len)..];
+            while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) {
+                const e = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+                val = try std.mem.concat(a, u8, &.{ val, " ", trim(rest[0..e]) });
+                rest = rest[@min(e + 1, rest.len)..];
+            }
+            if (!m.fields.contains(key)) try m.fields.put(a, key, try words(a, val));
+            m.header = start[0 .. start.len - rest.len];
+        }
+        const content = m.field("content-type");
+        if (content.len > 0) m.mime = try std.ascii.allocLowerString(a, trim(std.mem.sliceTo(content, ';')));
+        m.filename = parameter(m.field("content-disposition"), "filename");
+        if (m.filename.len == 0) m.filename = parameter(content, "name");
+        m.body = try decode(a, rest, m.field("content-transfer-encoding"), false);
+        if (std.mem.startsWith(u8, m.mime, "text/")) m.body = try charset(a, m.body, parameter(content, "charset"));
+        const boundary = parameter(content, "boundary");
+        if (std.mem.startsWith(u8, m.mime, "multipart/") and boundary.len != 0) {
+            const marker = try std.mem.concat(a, u8, &.{ "--", boundary });
+            var first: ?usize = null;
+            var pos: usize = 0;
+            while (pos < m.body.len) {
+                const end = std.mem.findScalarPos(u8, m.body, pos, '\n') orelse m.body.len;
+                const line = std.mem.trimEnd(u8, m.body[pos..end], " \r\t");
+                if (std.mem.startsWith(u8, line, marker)) {
+                    const suffix = line[marker.len..];
+                    if (suffix.len == 0 or eq(suffix, "--")) {
+                        if (first) |from| {
+                            var bytes = m.body[from..pos];
+                            if (std.mem.endsWith(u8, bytes, "\n")) bytes = bytes[0 .. bytes.len - 1];
+                            if (std.mem.endsWith(u8, bytes, "\r")) bytes = bytes[0 .. bytes.len - 1];
+                            try m.parts.append(a, try parse(a, bytes, depth + 1));
+                        }
+                        if (suffix.len != 0) break;
+                        first = end + 1;
+                    }
+                }
+                pos = end + 1;
+            }
+        }
+        return m;
+    }
+    pub fn text(m: *const Message, out: *Io.Writer) anyerror!void {
+        if (m.parts.items.len != 0) {
+            if (eq(m.mime, "multipart/alternative") or eq(m.mime, "multipart/related")) {
+                for (m.parts.items) |*part| if (eq(part.mime, "text/plain")) return part.text(out);
+            }
+            for (m.parts.items, 0..) |*part, i| {
+                if (i > 0) try out.writeByte('\n');
+                try part.text(out);
+            }
+        } else if (eq(m.mime, "text/html")) {
+            var scan = @import("html.zig").Scanner{ .rest = m.body };
+            while (scan.next()) |item| if (item.kind == .text) try out.writeAll(item.text);
+        } else if (std.mem.startsWith(u8, m.mime, "text/") or std.mem.startsWith(u8, m.mime, "message/")) try out.writeAll(m.body) else try out.writeAll(m.mime);
+    }
+};
+pub fn mbox(a: Alloc, raw: Str) ![]Message {
+    var messages: std.ArrayList(Message) = .empty;
+    var rest = raw;
+    while (rest.len > 0) {
+        const n = if (std.mem.find(u8, rest, "\nFrom ")) |pos| pos + 1 else rest.len;
+        var msg = try Message.parse(a, rest[0..n], 0);
+        if (msg.unixheader.len > 0) msg.body = try std.mem.replaceOwned(u8, a, msg.body, "\n>From ", "\nFrom ");
+        try messages.append(a, msg);
+        rest = rest[n..];
+    }
+    return messages.items;
+}
+test "mbox separators, folded encoded words, quoted printable and multipart alternatives" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input = "From sender Mon Jan 1\nSubject: =?UTF-8?Q?Caf=C3=A9?=\n =?utf-8?B?IQ==?=\nContent-Type: multipart/alternative; boundary=\"b\"\n\n--b\nContent-Type: text/html\n\n<b>other</b>\n--b\nContent-Transfer-Encoding: quoted-printable\n\n=41=\nB\n--b--\nFrom other Tue Jan 2\nSubject: second\n\nraw\n>From sender\n";
+    const list = try mbox(arena.allocator(), input);
+    try std.testing.expectEqual(2, list.len);
+    try std.testing.expectEqualStrings("Café!", list[0].field("subject"));
+    var buf: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try list[0].text(&w);
+    try std.testing.expectEqualStrings("AB", w.buffered());
+    try std.testing.expectEqualStrings("raw\nFrom sender\n", list[1].body);
+}
+test "MIME text transfer and character set decoding" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const m = try Message.parse(arena.allocator(), "Content-Type: text/plain; charset=windows-1252\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=80 10", 0);
+    try std.testing.expectEqualStrings("€ 10", m.body);
+}

@@ -92,7 +92,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/u` | 1 | Partial (executable, sourcing pending) |
 | `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/unmount` | 1 | Pending |
-| `bin/upas` | 6 | Pending |
+| `bin/upas` | 6 | Partial (msgcat reads rawunix files, local messages and stdin. Spam profile scripts pending) |
 | `bin/venti` | 1 | Partial (nested command installation) |
 | `bin/vmount` | 1 | Pending |
 | `bin/vwhois` | 1 | Partial (plumb to seemail) |
@@ -260,7 +260,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
-| `src/cmd/upas` | 133 | Partial (unesc header escapes. Mailbox, filtering, composition and transport still pending) |
+| `src/cmd/upas` | 133 | Partial (unesc, mbox and MIME parsing. Mailbox server, filtering, composition and transport still pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |

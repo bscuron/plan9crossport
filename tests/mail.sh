@@ -22,3 +22,26 @@ cmp "$tmp/expected" "$LOG"
 printf 'Subject: =?utf-8?Q?Caf=C3=A9?=\n' | "$nine" upas/unesc >"$tmp/result"
 printf 'Subject: Café\n' >"$tmp/expected"
 cmp "$tmp/expected" "$tmp/result"
+mkdir "$tmp/msg"
+cat > "$tmp/msg/rawunix" <<'MESSAGE'
+From local Fri Dec 25 00:00:00 2026
+Subject: =?UTF-8?B?SGVsbG8=?=
+Content-Type: multipart/alternative; boundary="test"
+
+--test
+Content-Type: text/html
+
+<p>other</p>
+--test
+Content-Type: text/plain
+Content-Transfer-Encoding: quoted-printable
+
+One=20message.
+--test--
+MESSAGE
+"$nine" upas/msgcat "$tmp/msg" > "$tmp/result"
+grep -q '^Subject: Hello$' "$tmp/result"
+grep -q '^One message\.$' "$tmp/result"
+! grep -q 'other' "$tmp/result"
+"$nine" msgcat - <"$tmp/msg/rawunix" >"$tmp/again"
+cmp "$tmp/result" "$tmp/again"

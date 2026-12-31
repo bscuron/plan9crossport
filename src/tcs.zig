@@ -326,3 +326,14 @@ test "tcs converts legacy code pages, Japanese and HTML entities" {
         try std.testing.expectEqualStrings(case[3], w.buffered());
     }
 }
+
+/// Decode a named charset from a MIME part inside the message arena.
+pub fn toUtf(a: Allocator, name: Str, data_in: Str) !Str {
+    const cs = charset(name) orelse return data_in;
+    var out = Io.Writer.Allocating.init(a);
+    var c = Converter{ .out = &out.writer, .from = cs, .to = charset("utf").?, .silent = true };
+    defer c.reverse.deinit(a);
+    try c.prepare(a);
+    try c.convert(data_in, "");
+    return out.written();
+}

@@ -128,6 +128,7 @@ pub const Command = enum {
     yacc,
     unesc,
     wmail,
+    msgcat,
     auxpm,
     troff2png,
     grep,
@@ -195,6 +196,7 @@ pub const Command = enum {
 };
 
 pub const aliases = [_][]const u8{
+    "upas/msgcat",
     "upas/unesc",
     "disk/mkfs",
     "disk/mkext",
