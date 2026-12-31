@@ -5,6 +5,7 @@ pub const geometry = @import("geometry.zig");
 pub const Bin = @import("bin.zig");
 pub const avl = @import("avl.zig");
 pub const complete = @import("complete.zig");
+pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
 pub const ninep = @import("ninep.zig");
 pub const getns = @import("namespace.zig").getns;
@@ -12,6 +13,7 @@ pub const Client = @import("client.zig").Client;
 pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
+    _ = flate;
     _ = avl;
     _ = Bin;
     _ = geometry;

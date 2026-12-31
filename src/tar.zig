@@ -247,7 +247,9 @@ fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
     defer alloc.free(window);
     var decoder: flate.Decompress = undefined;
     if (opts.zip) decoder = .init(&fr.interface, .gzip, window);
-    const reader = if (opts.zip) &decoder.reader else &fr.interface;
+    var hashbuf: [8192]u8 = undefined;
+    var checked = decoder.reader.hashed(flate.Container.Hasher.init(.gzip), &hashbuf);
+    const reader = if (opts.zip) &checked.reader else &fr.interface;
     var names: [4096]u8 = undefined;
     var links: [4096]u8 = undefined;
     var it = std.tar.Iterator.init(reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
@@ -263,7 +265,11 @@ fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
         if (opts.relative and std.mem.startsWith(u8, file.name, "#")) try out.writeAll("./");
         try out.print("{s}\n", .{file.name});
     }
-    if (opts.zip) _ = try reader.discardRemaining();
+    if (opts.zip) {
+        _ = try reader.discardRemaining();
+        const trailer = decoder.container_metadata.gzip;
+        if (trailer.crc != checked.hasher.gzip.crc.final() or trailer.count != checked.hasher.gzip.count) return error.BadChecksum;
+    }
 }
 
 pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u8 {
