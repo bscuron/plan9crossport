@@ -9,6 +9,7 @@ export NAMESPACE="$tmp"
 "$nine" fontsrv -p . | grep -x 'Fixed/' >/dev/null
 "$nine" fontsrv -p Fixed | grep -x '19a/' >/dev/null
 "$nine" fontsrv -p Fixed/31a | grep -x 'x000040.bit' >/dev/null
+"$nine" fontsrv -p Fixed/15/font | grep -x "         15          11" >/dev/null
 "$nine" fontsrv -p Fixed/31a/font | grep -x '0x000040 0x00005f x000040.bit' >/dev/null
 if "$nine" fontsrv -p Fixed/31a/x000041.bit 2>/dev/null; then exit 1; fi
 "$nine" fontsrv -s testfont &

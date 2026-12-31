@@ -51,6 +51,7 @@ const Node = struct {
 const Stamp = @import("metadata.zig").Stamp;
 const Window = struct {
     name_len: usize = 0,
+    fixed: bool = false,
     stamp: ?Stamp = null,
     id: u32,
     number: Str,
@@ -115,9 +116,9 @@ const Window = struct {
         w.stamp = .{ .inode = saved.inode, .mtime = saved.mtime.nanoseconds, .size = saved.size };
         w.dirty = false;
     }
-    fn ctl(w: *Window, out: *Io.Writer, verbose: bool) !void {
+    fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
-        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ 800, "fixed/unicode.9x15.font", 72, 0, 0 });
+        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ 800, h.fonts[@intFromBool(w.fixed)], @as(u32, @intCast(h.tabs[@intFromBool(w.fixed)])), 0, 0 });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -174,6 +175,8 @@ const Host = struct {
     io: Io,
     a: Alloc,
     user: Str,
+    fonts: [2]Str = .{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" },
+    tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
     windows: std.ArrayList(*Window) = .empty,
     mutex: Io.Mutex = .init,
@@ -287,7 +290,7 @@ const Session = struct {
             defer text.deinit();
             for (h.windows.items) |win| {
                 if (win.deleted) continue;
-                try win.ctl(&text.writer, false);
+                try win.ctl(h, &text.writer, false);
                 try text.writer.print("{s}\n", .{win.tag.items});
             }
             s.reply.clearRetainingCapacity();
@@ -300,7 +303,7 @@ const Session = struct {
         switch (n.kind) {
             .tag => return slice(w.tag.items, t.offset, buf.len),
             .body => return slice(body, t.offset, buf.len),
-            .ctl => try w.ctl(&out, true),
+            .ctl => try w.ctl(h, &out, true),
             .addr => try out.print("{d:>11} {d:>11} ", .{ runes(body[0..w.addr.start]), runes(body[0..w.addr.end]) }),
             .data, .xdata => {
                 const end = if (n.kind == .data) body.len else w.addr.end;
@@ -378,8 +381,26 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
     defer h.deinit();
-    for (args) |arg| {
-        if (arg.len > 0 and arg[0] == '-') return error.Usage;
+    var rest = args;
+    while (rest.len > 0 and rest[0].len > 1 and rest[0][0] == '-') {
+        const arg = rest[0];
+        rest = rest[1..];
+        if (eq(arg, "--")) break;
+        switch (arg[1]) {
+            'f', 'F' => h.fonts[@intFromBool(arg[1] == 'F')] = try @import("services.zig").value(arg[2..], &rest),
+            else => return error.Usage,
+        }
+    }
+    const bin = try std.process.executableDirPathAlloc(io, a);
+    defer a.free(bin);
+    const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
+    var main_font = try Font.openAt(io, a, root, h.fonts[0]);
+    defer main_font.deinit();
+    var alt_font = try Font.openAt(io, a, root, h.fonts[1]);
+    defer alt_font.deinit();
+    const tabs = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
+    for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = @max(1, try face.runeWidth('0')) * @as(i32, if (tabs == 0) 4 else tabs);
+    for (rest) |arg| {
         const path = try std.fs.path.resolve(a, &.{ cwd, arg });
         defer a.free(path);
         const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
@@ -399,7 +420,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         }
     }
     if (@import("builtin").os.tag != .windows and eq(env.get("PLAN9_DISPLAY") orelse "", "x11")) {
-        try interactive(&h, env);
+        try interactive(&h, env, &main_font, &alt_font);
         return 0;
     }
     try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
@@ -442,11 +463,13 @@ fn previous(text: Str, pos: usize) usize {
 const View = struct {
     host: *Host,
     font: *Font,
+    alternate: *Font,
+    top: i32,
     target: Image,
     focus: u32 = 1,
     anchor: ?usize = null,
     buttons: u32 = 0,
-    const top = 18;
+
     const height = 600;
 
     fn current(v: *View) !*Window {
@@ -470,8 +493,17 @@ const View = struct {
             }
         }
     }
+    fn tagFrame(v: *View, w: *Window) !Frame {
+        var tag = try Frame.init(v.host.a, v.font, draw.Rect(0, 0, 800, v.top));
+        errdefer tag.deinit();
+        tag.maxtab = v.host.tabs[0];
+        try tag.insert(0, if (w.dirty) "* Next New Put Get Font | " else "  Next New Put Get Font | ");
+        try tag.insert(tag.count(), w.tag.items);
+        return tag;
+    }
     fn bodyFrame(v: *View, w: *Window) !Frame {
-        var f = try Frame.init(v.host.a, v.font, draw.Rect(14, top, 800, height));
+        var f = try Frame.init(v.host.a, if (w.fixed) v.alternate else v.font, draw.Rect(14, v.top, 800, height));
+        f.maxtab = v.host.tabs[@intFromBool(w.fixed)];
         errdefer f.deinit();
         const text = w.body.items;
         w.origin = @min(w.origin, text.len);
@@ -483,14 +515,13 @@ const View = struct {
     fn paint(v: *View) !void {
         const w = try v.current();
         v.target.fill(0x888844ff);
-        var tag = try Frame.init(v.host.a, v.font, draw.Rect(0, 0, 800, top));
+        var tag = try v.tagFrame(w);
         defer tag.deinit();
-        try tag.insert(0, if (w.dirty) "* Next New Put Get | " else "  Next New Put Get | ");
-        try tag.insert(tag.count(), w.tag.items);
         try tag.redraw(v.target, .{ .back = 0xeaffffff }, false);
         var f = try v.bodyFrame(w);
         defer f.deinit();
         try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w.dot.start >= w.origin and w.dot.start <= advance(w.body.items, w.origin, f.count()));
+        const top: usize = @intCast(v.top);
         const scale = height - top;
         const total = @max(1, w.body.items.len);
         const y0 = top + scale * w.origin / total;
@@ -554,13 +585,16 @@ const View = struct {
         if (m.buttons & 1 == 0) v.anchor = null;
         const w = try v.current();
         const text = w.body.items;
-        if (m.y < top) {
+        if (m.y < v.top) {
             if (pressed & 3 != 0) {
-                if (m.x >= 18 and m.x < 54) v.cycle() else if (m.x >= 63 and m.x < 90) v.focus = (try v.host.create("")).id else if (pressed & 2 != 0 and m.x >= 99 and m.x < 126) {
+                var tag = try v.tagFrame(w);
+                defer tag.deinit();
+                const pos = tag.charOfPoint(draw.Pt(m.x, m.y));
+                if (pos >= 2 and pos < 6) v.cycle() else if (pos >= 7 and pos < 10) v.focus = (try v.host.create("")).id else if (pressed & 2 != 0 and pos >= 11 and pos < 14) {
                     w.putFile(v.host) catch |err| std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
-                } else if (pressed & 2 != 0 and m.x >= 135 and m.x < 162) {
+                } else if (pressed & 2 != 0 and pos >= 15 and pos < 18) {
                     w.getFile(v.host) catch |err| std.debug.print("acme: Get: {s}\n", .{@errorName(err)});
-                }
+                } else if (pressed & 2 != 0 and pos >= 19 and pos < 23) w.fixed = !w.fixed;
             }
             return;
         }
@@ -587,19 +621,14 @@ const View = struct {
 fn service(s: *post.Service, h: *Host) !void {
     try s.run(h.io, h, Host.session);
 }
-fn interactive(h: *Host, env: *const std.process.Environ.Map) !void {
+fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alternate: *Font) !void {
     const io = h.io;
     const a = h.a;
-    const bin = try std.process.executableDirPathAlloc(io, a);
-    defer a.free(bin);
-    const path = try std.fs.path.join(a, &.{ env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".", "font/fixed/unicode.9x15.font" });
-    defer a.free(path);
-    var font = try Font.open(io, a, path);
-    defer font.deinit();
+    if (font.height > 290 or alternate.height > 290) return error.FontTooLarge;
     var x: XWindow = undefined;
     try x.open(io, a, env, "acme", 800, 600);
     defer x.close();
-    var view = View{ .host = h, .font = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
+    var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 3, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
     defer view.target.deinit();
     if (h.windows.items.len == 0) _ = try h.create("");
     var listener = try post.listen(io, a, h.user, env, "acme");
