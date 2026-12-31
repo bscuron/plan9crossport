@@ -177,6 +177,10 @@ rm "$tmp/created"
 compare wc -lwrbc
 compare wc -rb "$tmp/input" src/main.zig
 compare sleep 0
+compare time
+"$nine" time /bin/echo timed > "$tmp/got" 2> "$tmp/err"
+test "$(cat "$tmp/got")" = timed
+grep -q "r .* /bin/echo timed" "$tmp/err"
 compare fsize . "$tmp/input"
 compare mtime "$tmp/input"
 "$nine" mkdir -pm700 "$tmp/d/sub"

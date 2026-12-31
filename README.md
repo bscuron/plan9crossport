@@ -101,6 +101,7 @@ are separate processes and require an installation of their own.
 | `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
+| `time command [arg ...]` | Report child CPU and elapsed time on standard error |
 
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret

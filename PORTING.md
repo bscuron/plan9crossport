@@ -250,7 +250,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tcs` | 45 | Pending |
 | `src/cmd/tee.c` | 1 | Partial |
 | `src/cmd/test.c` | 1 | Partial |
-| `src/cmd/time.c` | 1 | Pending |
+| `src/cmd/time.c` | 1 | Partial (uses host search path, Windows CPU counters and signal behavior pending) |
 | `src/cmd/touch.c` | 1 | Partial |
 | `src/cmd/tpic` | 21 | Pending |
 | `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |

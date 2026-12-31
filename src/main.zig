@@ -134,6 +134,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .diff => return @import("diff.zig").run(io, alloc, args, out),
         .sed => return @import("sed.zig").run(io, alloc, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
+        .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {
             if (args.len == 0) return 0;
             const seconds = fs.number(args[0], 10);
