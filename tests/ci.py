@@ -14,6 +14,9 @@ if __name__ == "__main__":
     if result.returncode:
         # Preserve the initial assertion or compiler diagnostic ahead of the
         # build command and summary, which can be much longer than the error.
-        print(f"::error title={annotation(' '.join(command))}::{annotation(text[:4000])}", flush=True)
+        diagnostic = text[:4000]
+        if "tests/windows.py" in command:
+            diagnostic = text[-4000:]
+        print(f"::error title={annotation(' '.join(command))}::{annotation(diagnostic)}", flush=True)
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)

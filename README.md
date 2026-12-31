@@ -254,7 +254,7 @@ are separate processes and require an installation of their own.
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme [-f font] [-F alternate] [files ...]` | Edit files in resizable columns and serve window files over 9P when a namespace is available. Middle-click Newcol to split, Put or Get to save or reload, or Font to switch typefaces. Ctrl-N creates a buffer, Ctrl-W cycles buffers, Ctrl-O opens and Ctrl-S saves. For a new buffer enter a path and press Enter, or Escape to cancel. Use Ctrl-A/C/X/V to select all, copy, cut or paste and Ctrl-Z/Y to undo or redo. |
+| `acme [-f font] [-F alternate] [files ...]` | Edit files in resizable columns and serve window files over 9P when a namespace is available. Middle-click Newcol to split, Put or Get to save or reload, or Font to switch typefaces. Ctrl-N creates a buffer, Ctrl-W cycles buffers, Ctrl-O opens and Ctrl-S saves. For a new buffer enter a path and press Enter, or Escape to cancel. Right-click a directory entry to open it, or a word in text to look it up. Use Ctrl-A/C/X/V to select all, copy, cut or paste and Ctrl-Z/Y to undo or redo. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |

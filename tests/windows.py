@@ -70,17 +70,24 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
     run(nine, ["rc", "-c", "cat | cat | cat"], raw, output=raw)
     print(f"{checks} command checks passed", flush=True)
-    if desktop and (runner or env.get("GITHUB_ACTIONS") == "true"):
-        # A desktop-wide window manager must run in a disposable session.
-        for name in ("rio-test.exe", "rio-term.exe"):
-            result = run(prefix / name, ["rio.exe"], output=None)
-            sys.stderr.buffer.write(result.stderr)
-        print("Rio desktop tests passed", flush=True)
-    if desktop:
-        result = run(prefix / "window-test.exe", [], output=None)
+    if not desktop:
+        return
+    tests = [("window-test.exe", [])]
+    # A desktop-wide window manager must run in a disposable session.
+    if runner or env.get("GITHUB_ACTIONS") == "true":
+        tests.extend((name, ["rio.exe"]) for name in ("rio-term.exe", "rio-test.exe"))
+    failures = []
+    for name, args in tests:
+        try:
+            result = run(prefix / name, args, output=None)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            failures.append(str(error))
+            continue
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)
-        print("Desktop test executable passed", flush=True)
+        print(f"{name} passed", flush=True)
+    if failures:
+        raise SystemExit("\n".join(failures))
 
 
 def main():

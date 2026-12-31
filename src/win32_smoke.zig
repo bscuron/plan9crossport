@@ -73,6 +73,8 @@ test "native resize updates the client frame" {
     try w.present(frame);
 }
 
+extern "user32" fn LoadCursorW(?win.HINSTANCE, *const anyopaque) callconv(.winapi) ?win.HANDLE;
+extern "user32" fn SetCursor(?win.HANDLE) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn GetCursor() callconv(.winapi) ?win.HANDLE;
 extern "user32" fn SendMessageW(win.HWND, u32, usize, isize) callconv(.winapi) isize;
 test "client area selects and resets a Plan 9 cursor" {
@@ -82,12 +84,18 @@ test "client area selects and resets a Plan 9 cursor" {
     var w: Window = undefined;
     try w.open(t.io, t.allocator, &env, "Cursor", 200, 100);
     defer w.close();
+    const arrow = LoadCursorW(null, @ptrFromInt(32512)) orelse return error.NoArrow;
+    const wait = LoadCursorW(null, @ptrFromInt(32514)) orelse return error.NoWaitCursor;
+    _ = SetCursor(wait);
+    try t.expect(GetCursor() == wait);
+    try t.expectEqual(1, SendMessageW(w.hwnd, 0x20, @intFromPtr(w.hwnd), 1));
+    try t.expect(GetCursor() == arrow);
     try w.setCursor(.{ .offset = draw.Pt(-3, -5), .clr = @splat(255), .set = @splat(85) });
     const custom = w.custom_cursor orelse return error.CursorMissing;
     try t.expectEqual(1, SendMessageW(w.hwnd, 0x20, @intFromPtr(w.hwnd), 1));
     try t.expect(GetCursor() == custom);
     try w.setCursor(null);
-    try t.expect(GetCursor() != custom);
+    try t.expect(GetCursor() == arrow);
 }
 
 extern "user32" fn FindWindowExW(?win.HWND, ?win.HWND, [*:0]const u16, ?[*:0]const u16) callconv(.winapi) ?win.HWND;
@@ -181,4 +189,32 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     const created = try tmp.dir.readFileAlloc(io, new_file, t.allocator, .limited(100));
     defer t.allocator.free(created);
     try t.expectEqualStrings("new", created);
+}
+
+test "Acme button 3 opens a Unicode directory entry in a private folder" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "sample δ.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "file" });
+    const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
+    defer t.allocator.free(path);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", std.fs.path.dirname(path).? } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try acmeWindow(editor.id.?);
+    const point = 20 | (50 << 16);
+    try t.expect(PostMessageW(h, 0x204, 2, point) != 0);
+    try t.expect(PostMessageW(h, 0x205, 0, point) != 0);
+    for ([_]u16{ '!', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
+    try t.expect((try editor.wait(io)).success());
+    const saved = try tmp.dir.readFileAlloc(io, file, t.allocator, .limited(100));
+    defer t.allocator.free(saved);
+    try t.expectEqualStrings("!file", saved);
 }

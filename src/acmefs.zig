@@ -138,8 +138,37 @@ const Window = struct {
         if (w.name_len == 0 or w.isdir) return error.NoFile;
         return w.tag.items[0..w.name_len];
     }
+    fn getDirectory(w: *Window, h: *Host) !void {
+        var dir = try Io.Dir.cwd().openDir(h.io, w.tag.items[0..w.name_len], .{ .iterate = true });
+        defer dir.close(h.io);
+        var arena = std.heap.ArenaAllocator.init(h.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var names: std.ArrayList(Str) = .empty;
+        var it = dir.iterate();
+        while (try it.next(h.io)) |entry| {
+            const suffix: Str = if (entry.kind == .directory) "/" else "";
+            try names.append(a, try std.mem.concat(a, u8, &.{ entry.name, suffix, "\n" }));
+        }
+        std.mem.sort(Str, names.items, {}, struct {
+            fn less(_: void, l: Str, r: Str) bool {
+                return std.mem.lessThan(u8, l, r);
+            }
+        }.less);
+        var listing: Buffer = .empty;
+        errdefer listing.deinit(h.a);
+        for (names.items) |name| try listing.appendSlice(h.a, name);
+        w.resetHistory(h.a);
+        w.body.deinit(h.a);
+        w.body = listing;
+        w.stamp = null;
+        w.addr = zero;
+        w.dot = zero;
+        w.origin = 0;
+    }
     fn getFile(w: *Window, h: *Host) !void {
         if (w.dirty) return error.Dirty;
+        if (w.isdir) return w.getDirectory(h);
         const name = try w.path();
         const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
         const contents = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
@@ -202,8 +231,8 @@ const Window = struct {
         w.resetHistory(h.a);
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
-        const q0 = runes(w.body.items[0..where.start]);
-        if (where.start != where.end) try w.notify(h, source, 'D', q0, q0 + runes(w.body.items[where.start..where.end]), "");
+        const q0 = if (w.readers == 0) 0 else runes(w.body.items[0..where.start]);
+        if (w.readers != 0 and where.start != where.end) try w.notify(h, source, 'D', q0, q0 + runes(w.body.items[where.start..where.end]), "");
         try w.body.replaceRange(h.a, where.start, where.end - where.start, text);
         if (text.len != 0) try w.notify(h, source, 'I', q0, q0 + runes(text), text);
         for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
@@ -456,6 +485,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     defer alt_font.deinit();
     const tabs = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
     for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = @max(1, try face.runeWidth('0')) *| @as(i32, if (tabs == 0) 4 else tabs);
+    const display = env.get("PLAN9_DISPLAY") orelse "";
+    const graphical = (@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env);
     for (rest) |arg| {
         const path = try std.fs.path.resolve(a, &.{ cwd, arg });
         defer a.free(path);
@@ -469,7 +500,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         if (info.kind == .directory) {
             const name = try std.fmt.allocPrint(a, "{s}/", .{std.mem.trimEnd(u8, path, "/")});
             defer a.free(name);
-            _ = try h.create(name);
+            const dir = try h.create(name);
+            if (graphical) try dir.getFile(&h);
         } else {
             const w = try h.create(path);
             try w.getFile(&h);
@@ -477,8 +509,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     }
     // Explorer launches acme.exe without a shell or a display variable.
     // An explicit offscreen selection still runs the 9P service alone.
-    const display = env.get("PLAN9_DISPLAY") orelse "";
-    if ((@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env)) {
+    if (graphical) {
         try interactive(&h, env, &main_font, &alt_font);
         return 0;
     }
@@ -754,7 +785,17 @@ const View = struct {
         const text = w.body.items;
         w.origin = @min(w.origin, text.len);
         const rest = text[w.origin..];
-        const visible_text = rest[0..@min(rest.len, 65536)];
+        // Even with wrapping, no more than maxlines complete lines can fit.
+        const chunk = rest[0..@min(rest.len, 65536)];
+        var limit: usize = 0;
+        for (0..f.maxlines) |_| {
+            const newline = std.mem.findScalar(u8, chunk[limit..], '\n') orelse {
+                limit = chunk.len;
+                break;
+            };
+            limit += newline + 1;
+        }
+        const visible_text = chunk[0..limit];
         try f.insert(0, visible_text);
         f.select(runes(visible_text[0..@min(visible_text.len, w.dot.start -| w.origin)]), runes(visible_text[0..@min(visible_text.len, w.dot.end -| w.origin)]));
         return f;
@@ -805,6 +846,53 @@ const View = struct {
         v.cursor = name.len;
         v.prompt = prompt;
     }
+    fn openPath(v: *View, path: Str) !void {
+        const h = v.host;
+        for (h.windows.items) |other| {
+            if (other.deleted) continue;
+            const tagged = other.tag.items[0..other.name_len];
+            const existing = if (other.isdir and tagged.len > 1) tagged[0 .. tagged.len - 1] else tagged;
+            if (eq(existing, path) or (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) return v.activate(other.id);
+        }
+        const info = try Io.Dir.cwd().statFile(h.io, path, .{});
+        if (info.kind != .directory and info.kind != .file) return error.NotRegularFile;
+        const name = if (info.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
+        defer if (name) |n| h.a.free(n);
+        const opened = try h.create(name orelse path);
+        errdefer {
+            _ = h.windows.pop();
+            opened.deinit(h.a);
+        }
+        try opened.getFile(h);
+        v.activate(opened.id);
+    }
+    fn look(v: *View, w: *Window, pos: usize) !void {
+        const text = w.body.items;
+        const inside = pos >= w.dot.start and pos < w.dot.end;
+        var lo = if (inside) w.dot.start else pos;
+        var hi = if (inside) w.dot.end else pos;
+        if (!inside) {
+            const delim: Str = if (w.isdir) "\n" else " \n\t\r'\"<>()[]";
+            while (lo > 0 and std.mem.findScalar(u8, delim, text[lo - 1]) == null) lo -= 1;
+            while (hi < text.len and std.mem.findScalar(u8, delim, text[hi]) == null) hi += 1;
+        }
+        if (hi == lo) return;
+        const needle = text[lo..hi];
+        const h = v.host;
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        const name = w.tag.items[0..w.name_len];
+        const base = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
+        const path = try std.fs.path.resolve(h.a, &.{ cwd, base, needle });
+        defer h.a.free(path);
+        v.openPath(path) catch |err| {
+            if (w.isdir or err != error.FileNotFound) return err;
+            // Button 3 searches forward and wraps if the word is not a file.
+            const match = if (std.mem.find(u8, text[hi..], needle)) |at| hi + at else std.mem.find(u8, text[0..hi], needle) orelse return;
+            w.dot = .{ .start = match, .end = match + needle.len };
+            w.origin = if (std.mem.findScalarLast(u8, text[0..match], '\n')) |at| at + 1 else 0;
+        };
+    }
     fn submitPath(v: *View, w: *Window) !void {
         const h = v.host;
         if (v.entry.items.len == 0) return error.BadName;
@@ -814,20 +902,7 @@ const View = struct {
         defer h.a.free(path);
         switch (v.prompt) {
             .none => unreachable,
-            .open => {
-                for (h.windows.items) |other| {
-                    if (other.deleted) continue;
-                    const existing = other.tag.items[0..other.name_len];
-                    if (eq(existing, path) or (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) return v.activate(other.id);
-                }
-                const opened = try h.create(path);
-                errdefer {
-                    _ = h.windows.pop();
-                    opened.deinit(h.a);
-                }
-                try opened.getFile(h);
-                v.activate(opened.id);
-            },
+            .open => try v.openPath(path),
             .name => try w.rename(h.a, path),
             .put => {
                 if (w.name_len != 0) return error.FileChanged;
@@ -1018,10 +1093,17 @@ const View = struct {
                 }
             }
         }
-        if (m.buttons & 1 != 0) {
+        if (m.buttons & 1 != 0 or pressed & 4 != 0) {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1)));
             defer f.deinit();
             const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
+            if (pressed & 4 != 0) {
+                v.warning = "";
+                v.look(w, pos) catch |err| {
+                    v.warning = @errorName(err);
+                };
+                return;
+            }
             const anchor = @min(text.len, v.anchor orelse pos);
             v.anchor = anchor;
             w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
@@ -1061,6 +1143,7 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
 fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     const io = h.io;
     var repaint = true;
+    var pending: usize = 0;
     while (true) {
         const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else 40)) try x.event() else .ignored;
         {
@@ -1087,6 +1170,13 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             if (view.closing) return;
             if (h.changed) repaint = true;
             h.changed = false;
+            // A burst of typing or mouse motion needs only one redraw.
+            // Limit batches to keep the display responsive during drags.
+            if (repaint and pending < 16 and try x.waitEvent(0)) {
+                pending += 1;
+                continue;
+            }
+            pending = 0;
             if (repaint) try view.paint();
         }
         if (repaint) try x.present(view.target);
@@ -1222,4 +1312,41 @@ test "Acme path entry edits Unicode, cancels, protects existing files and focuse
     try v.key(10);
     try t.expectEqual(opened.id, v.focus);
     try t.expectEqualStrings("!initial", opened.body.items);
+}
+
+test "Acme button three opens a directory entry, refreshes Get and wraps literal searches" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "a θ.txt";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "greeting_ψ\n\ngreeting_ψ" });
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(path);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    try v.openPath(path);
+    const dir = try v.current();
+    try t.expectEqualStrings(file ++ "\n", dir.body.items);
+    try tmp.dir.createDir(t.io, "folder", .default_dir);
+    try v.execute(dir, "Get");
+    try t.expectEqualStrings(file ++ "\nfolder/\n", dir.body.items);
+    try v.mouse(.{ .buttons = 4, .x = 20, .y = 3 * v.top + 3, .time = 1 });
+    const opened = try v.current();
+    try t.expectEqualStrings("greeting_ψ\n\ngreeting_ψ", opened.body.items);
+    try v.look(opened, 1);
+    try t.expectEqual("greeting_ψ\n\n".len, opened.dot.start);
+    try v.look(opened, opened.dot.start);
+    try t.expectEqual(0, opened.dot.start);
+    try v.openPath(path);
+    try t.expectEqual(dir.id, v.focus);
+    try v.look(dir, file.len + 1);
+    try t.expect((try v.current()).isdir);
+    try t.expect((try v.current()).body.items.len == 0);
 }
