@@ -22,7 +22,7 @@ Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows,
 `devdraw`, `sam`, `acme`, `faces` and document viewers. `paint` launches a
 window directly. The Windows backend displays top-down 32-bit memory images
 through GDI and uses the Win32 message queue for input. Client sizes are
-fixed except in `9term`, `paint` and image and document viewers.
+fixed except in `9term`, `acme`, `paint` and image and document viewers.
 Graphical devdraw exchanges Unicode text with the
 X11, macOS and Windows clipboards.
 On Windows, run `zig-out\bin\acme.exe` after a normal build. Acme opens a
@@ -254,7 +254,7 @@ are separate processes and require an installation of their own.
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme [-f font] [-F alternate] [files ...]` | Serve in-memory editor windows over 9P in the current namespace. Enable the graphical backend for keyboard editing, mouse selection and scrolling. Ctrl-N creates a window and Ctrl-W cycles windows. Ctrl-S saves a named window. Middle-click Put or Get to save or reload, or Font to switch the current window’s typeface. |
+| `acme [-f font] [-F alternate] [files ...]` | Edit files in resizable columns and serve window files over 9P when a namespace is available. Middle-click Newcol to split, Put or Get to save or reload, or Font to switch typefaces. Ctrl-N creates a buffer, Ctrl-W cycles buffers and Ctrl-S saves. Use Ctrl-A/C/X/V to select all, copy, cut or paste and Ctrl-Z/Y to undo or redo. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |
