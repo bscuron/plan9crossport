@@ -584,6 +584,9 @@ compare pic
 compare svgpic
 printf '.G1\n1 2\n2 4\n.G2\n' > "$tmp/input"
 compare grap -l
+printf '.G1\ncoord log log x 1,100 y 1,100\n1 1\n10 10\n.G2\n' > "$tmp/input"
+compare grap -l
+compare grap -l "$tmp/lines-do-not-exist"
 printf '.G1\ncoord x 0,10 y 0,20\nticks off\nlabel left "time"\nlabel bot "day"\ndraw dashed\n0 0\n1 2\n.G2\n' > "$tmp/input"
 compare grap -l
 printf '.G1\nticks off\nfor i=1 to 3 do {next at i,i*i}\n.G2\n' > "$tmp/input"
