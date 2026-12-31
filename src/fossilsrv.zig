@@ -5,6 +5,7 @@ const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const fs = @import("fossil.zig");
+const writes = @import("fossilwrite.zig");
 const vt = @import("venti.zig");
 const disk = @import("diskfs.zig");
 const ram = @import("ramfs.zig");
@@ -22,6 +23,9 @@ const Settings = struct {
     stdio: bool = false,
     offline: bool = false,
     opened: bool = false,
+    readonly: bool = false,
+    a: Alloc = undefined,
+    edits: std.ArrayList(writes.Action) = .empty,
     cache: usize = 1000,
     export_path: ?Str = null,
     check: bool = false,
@@ -43,8 +47,18 @@ const Settings = struct {
             o.volume = volume;
             break :blk words.next() orelse return;
         } else first;
+        if (eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
+            if (!o.opened or o.readonly) return error.ReadOnly;
+            try o.edits.append(o.a, .{ .op = cmd, .args = words.rest() });
+            return;
+        }
         if (eq(cmd, "vac") or eq(cmd, "check")) {
             if (!o.opened) return error.MissingPath;
+            if (eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
+                if (!o.opened or o.readonly) return error.ReadOnly;
+                try o.edits.append(o.a, .{ .op = cmd, .args = words.rest() });
+                return;
+            }
             if (eq(cmd, "vac")) o.export_path = words.next() orelse return error.MissingPath else o.check = true;
             if (words.next() != null) return error.BadConfig;
             return;
@@ -66,7 +80,8 @@ const Settings = struct {
                 if (flag[0] != '-') return error.BadConfig;
                 for (flag[1..]) |f| switch (f) {
                     'V' => o.offline = true,
-                    'a', 'r', 'A' => {},
+                    'r' => o.readonly = true,
+                    'a', 'A' => {},
                     else => return error.UnsupportedOption,
                 };
             }
@@ -129,7 +144,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     defer arena.deinit();
     const alloc = arena.allocator();
     var args = argv;
-    var o = Settings{ .host = env.get("venti") };
+    var o = Settings{ .a = alloc, .host = env.get("venti") };
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
@@ -145,11 +160,19 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             else => return error.Usage,
         };
     }
+    const editing = o.edits.items.len != 0;
     const report = o.check or o.export_path != null;
-    if (args.len != 0 or !o.opened or (o.stdio and (report or o.service != null)) or (!o.stdio and !report and o.service == null)) return error.Usage;
-    const d = try disk.Disk.open(io, .cwd(), o.path.?);
+    if (args.len != 0 or !o.opened or (o.stdio and (report or o.service != null)) or (!o.stdio and !report and o.service == null and !editing)) return error.Usage;
+    const d = if (editing) try @import("ventimove.zig").locked(io, o.path.?, true) else try disk.Disk.open(io, .cwd(), o.path.?);
     defer d.close();
     var im = try fs.Image.open(d);
+    if (editing) {
+        var editor = try writes.Editor.open(a, im);
+        defer editor.deinit();
+        try editor.apply(o.edits.items);
+        if (!report and o.service == null and !o.stdio) return 0;
+        im = editor.im;
+    }
     const h = im.header;
     var cache = try disk.Cache.init(a, d, h.block_size, @min(o.cache, h.end));
     defer cache.deinit();
