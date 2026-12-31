@@ -2,6 +2,7 @@
 import argparse
 import ctypes as C
 from ctypes.util import find_library
+import multiprocessing
 import os
 from pathlib import Path
 import secrets
@@ -42,6 +43,61 @@ class XImage(C.Structure):
         ("depth", C.c_int), ("stride", C.c_int), ("bits_per_pixel", C.c_int),
         ("red", C.c_ulong), ("green", C.c_ulong), ("blue", C.c_ulong),
     ]
+
+
+def host_windows(display, ready):
+    """Give Wine the X11 map and configure replies missing on bare Xvfb.
+
+    Without WM_STATE transitions the Win32 window becomes hidden but
+    Wine can leave its X window mapped. Honor every requested geometry
+    without adding host decorations or interfering with input.
+    """
+    class Changes(C.Structure):
+        _fields_ = [
+            ("x", C.c_int), ("y", C.c_int), ("width", C.c_int), ("height", C.c_int),
+            ("border", C.c_int), ("above", C.c_ulong), ("detail", C.c_int),
+        ]
+
+    class Request(C.Structure):
+        _fields_ = [
+            ("type", C.c_int), ("serial", C.c_ulong), ("sent", C.c_int),
+            ("display", C.c_void_p), ("parent", C.c_ulong), ("window", C.c_ulong),
+        ] + Changes._fields_ + [("mask", C.c_ulong)]
+
+    x = C.CDLL(find_library("X11"))
+    x.XOpenDisplay.restype = C.c_void_p
+    d = C.c_void_p(x.XOpenDisplay(display.encode()))
+    check(d.value, "Cannot open private Xvfb display")
+    x.XDefaultRootWindow.restype = C.c_ulong
+    root = C.c_ulong(x.XDefaultRootWindow(d))
+    # SubstructureRedirectMask and SubstructureNotifyMask.
+    x.XSelectInput(d, root, C.c_long((1 << 20) | (1 << 19)))
+    x.XInternAtom.restype = C.c_ulong
+    state = C.c_ulong(x.XInternAtom(d, b"WM_STATE", 0))
+    normal = (C.c_ulong * 2)(1, 0)
+    x.XSync(d, 0)
+
+    @C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p)
+    def gone(_, event):
+        # A window may have been destroyed before its UnmapNotify arrived.
+        return 0
+
+    x.XSetErrorHandler(gone)
+    ready.send(True)
+    event = (C.c_long * 24)()
+    request = Request.from_buffer(event)
+    while True:
+        x.XNextEvent(d, C.byref(event))
+        window = C.c_ulong(request.window)
+        if request.type == 20:  # MapRequest
+            x.XMapWindow(d, window)
+            x.XChangeProperty(d, window, state, state, 32, 0, normal, 2)
+        elif request.type == 23:  # ConfigureRequest
+            values = Changes.from_buffer(event, Request.x.offset)
+            x.XConfigureWindow(d, window, request.mask, C.byref(values))
+        elif request.type == 18:  # UnmapNotify
+            x.XDeleteProperty(d, window, state)
+        x.XFlush(d)
 
 
 class Screen:
@@ -220,15 +276,34 @@ def exercise(screen, rio, env, wine):
     inside = screen.snapshot("08-nested")
     check_frame(inside, 170, 235, 315, 270, True)
     check_frame(inside, 115, 145, 430, 515, False)
+    # New was the last selection. Hide is four rows lower. The hidden
+    # window then appears one row below Hide on the next invocation.
+    screen.drag(3, 940, 110, 0, 64)
+    screen.click(3, 315, 351)
+    time.sleep(.4)
+    hidden = screen.snapshot("09-hidden")
+    check_frame(hidden, 115, 145, 430, 515, True)
+    # Compare the entire exposed area with the same client before New.
+    for y in range(235, 505):
+        check(hidden.row(170, y, 315) == shaped.row(170, y, 315), "Stale terminal after Hide")
+    screen.move(950, 132)
+    screen.button(3, True)
+    screen.snapshot("09-restore-menu")
+    screen.move(950, 148)
+    screen.button(3, False)
+    time.sleep(.4)
+    visible = screen.snapshot("09-visible")
+    check_frame(visible, 170, 235, 315, 270, True)
+    check_frame(visible, 115, 145, 430, 515, False)
     # Start a GUI app independently of rio, then verify that rio releases it.
     note = sp.Popen([wine, "notepad"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     time.sleep(1)
-    managed = screen.snapshot("09-notepad")
-    check(note.poll() is None and managed.data != inside.data, "Notepad failed to appear")
+    managed = screen.snapshot("10-notepad")
+    check(note.poll() is None and managed.data != visible.data, "Notepad failed to appear")
     sp.run([wine, str(rio), "exit"], cwd=cwd, env=env, timeout=10, check=True)
     check(proc.wait(timeout=10) == 0, "rio exit failed")
     time.sleep(.5)
-    restored = screen.snapshot("10-restored")
+    restored = screen.snapshot("11-restored")
     check(note.poll() is None and restored.data != managed.data, "External window lost on exit")
 
 
@@ -255,6 +330,7 @@ def main():
         sp.run(["xauth", "add", env["DISPLAY"], ".", secrets.token_hex(16)], env=env, check=True)
         server = sp.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1280x800x24",
                            "-nolisten", "tcp", "-auth", env["XAUTHORITY"]], env=env)
+        host = None
         try:
             lock = Path("/tmp/.X" + env["DISPLAY"][1:] + "-lock")
             for _ in range(50):
@@ -266,16 +342,27 @@ def main():
                 time.sleep(.1)
             else:
                 raise RuntimeError("Display not ready")
+            ctx = multiprocessing.get_context("spawn")
+            ready, sender = ctx.Pipe(duplex=False)
+            host = ctx.Process(target=host_windows, args=(env["DISPLAY"], sender))
+            host.start()
+            sender.close()
+            check(ready.poll(10) and ready.recv(), "Private X11 host failed to start")
+            ready.close()
             screen = Screen(env, args.output)
             try:
                 sp.run([wine, "wineboot", "-i"], env=env, timeout=90, check=True,
                        stdout=sp.DEVNULL, stderr=sp.DEVNULL)
                 exercise(screen, rio, env, wine)
+                check(host.is_alive(), "Private X11 host stopped unexpectedly")
             finally:
                 screen.x.XCloseDisplay(screen.display)
                 sp.run(["wineserver", "-k"], env=env, timeout=15)
                 sp.run(["wineserver", "-w"], env=env, timeout=30)
         finally:
+            if host is not None and host.pid is not None:
+                host.terminate()
+                host.join(5)
             server.terminate()
             server.wait(timeout=10)
 
