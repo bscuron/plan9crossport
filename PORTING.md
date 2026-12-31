@@ -173,7 +173,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/fossil` | 49 | Pending |
 | `src/cmd/freq.c` | 1 | Pending |
 | `src/cmd/fsize.c` | 1 | Partial |
-| `src/cmd/getflags.c` | 1 | Pending |
+| `src/cmd/getflags.c` | 1 | Partial |
 | `src/cmd/grap` | 15 | Pending |
 | `src/cmd/graph` | 5 | Pending |
 | `src/cmd/grep` | 6 | Pending |
@@ -261,7 +261,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/units.y` | 1 | Pending |
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Pending |
-| `src/cmd/usage.c` | 1 | Pending |
+| `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |
 | `src/cmd/venti` | 90 | Pending |

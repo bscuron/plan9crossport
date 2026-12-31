@@ -18,6 +18,8 @@ use the `.exe` suffix.
 
 | Command | Behavior |
 | --- | --- |
+| `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
+| `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
 | `echo [-n] [text ...]` | Join arguments with spaces |
 | `basename [-d] path [suffix]` | Extract a filename or directory |
 | `cleanname [-d pwd] name ...` | Simplify slash-separated paths lexically |
