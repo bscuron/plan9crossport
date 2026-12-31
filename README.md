@@ -41,7 +41,7 @@ are separate processes and require an installation of their own.
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |
 | `sum [-r5] [file ...]` | Print Plan 9 CRC, Research or System V checksums |
 | `freq [-dxocr] [file ...]` | Count byte or rune occurrences in each input |
-| `split [-n lines] [-f stem] [file]` | Split by line count into files from aa through zz |
+| `split [-n lines] [-f stem] [-e exp] [-s suffix] [-ix] [file]` | Split by line count or pattern, naming pieces from captures |
 | `xd [-r] [-s] [-S] [-u] [-a{odx}] [formats] [file ...]` | Dump words, bytes, characters or runes with offsets |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
