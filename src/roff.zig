@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const utf = @import("utf.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
 
@@ -54,20 +55,42 @@ const Form = struct {
     }
 };
 
-fn include(io: Io, a: std.mem.Allocator, out: *Io.Writer, source: Str, depth: usize) anyerror!bool {
-    if (source.len == 0 or (source[0] != '.' and source[0] != '\'')) {
-        try out.print("{s}\n", .{source});
-        return false;
-    }
-    var line = source;
-    var i: usize = 1;
-    while (i + 1 < source.len) : (i += 1) {
-        if (source[i - 1] != '\\' and starts(source[i..], "\\\"")) {
-            line = source[0..i];
-            break;
+fn request(line: Str) bool {
+    return line.len > 0 and (line[0] == '.' or line[0] == '\'');
+}
+
+fn canonical(body: Str) bool {
+    // The first sed inserts a separator only before two nonblank,
+    // non-backslash runes. One-letter macros keep their indentation.
+    var rest = body;
+    for (0..2) |_| {
+        const r = utf.decode(rest) orelse return false;
+        switch (r.value) {
+            ' ', '\t', '\\' => return false,
+            else => rest = rest[r.width..],
         }
     }
-    const body = std.mem.trimStart(u8, line[1..], " \t");
+    return true;
+}
+
+fn include(io: Io, a: std.mem.Allocator, out: *Io.Writer, source: Str, depth: usize) anyerror!bool {
+    var line = source;
+    var body: Str = "";
+    if (request(line)) {
+        var i: usize = 1;
+        while (i + 1 < source.len) : (i += 1) {
+            if (source[i - 1] != '\\' and starts(source[i..], "\\\"")) {
+                line = source[0..i];
+                break;
+            }
+        }
+        body = std.mem.trimStart(u8, line[1..], " \t");
+    } else {
+        // Even without a leading control character, awk can see a
+        // standalone dot or apostrophe as the first whitespace field.
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (request(trimmed) and trimmed.len > 1 and (trimmed[1] == ' ' or trimmed[1] == '\t')) body = trimmed[1..];
+    }
     var parts = std.mem.tokenizeAny(u8, body, " \t");
     const cmd = parts.next() orelse "";
     const nx = std.mem.eql(u8, cmd, "nx");
@@ -76,12 +99,39 @@ fn include(io: Io, a: std.mem.Allocator, out: *Io.Writer, source: Str, depth: us
         if (parts.next()) |path| _ = try scan(io, a, out, path, null, depth + 1);
         return nx;
     }
-    try out.print("{c}{s}\n", .{ source[0], body });
+    if (request(line)) {
+        try out.writeByte(line[0]);
+        // Each enclosing soelim runs the final sed once more.
+        var rest = if (canonical(body)) body else line[1..];
+        for (0..depth + 1) |_| {
+            if (!starts(rest, " ")) break;
+            rest = rest[1..];
+        }
+        line = rest;
+    }
+    try out.print("{s}\n", .{line});
     return false;
 }
 
+fn sedLine(r: *Io.Reader, record: *Io.Writer.Allocating) !bool {
+    var left: usize = 8192;
+    while (utf.read(r) catch null) |rune| {
+        if (rune.value == '\n') return true;
+        if (rune.value == 0 or left == 0) continue;
+        try utf.write(&record.writer, rune.value);
+        left -= 1;
+    }
+    return record.written().len != 0;
+}
+
 fn scan(io: Io, a: std.mem.Allocator, out: *Io.Writer, path: ?Str, form: ?*Form, depth: usize) anyerror!bool {
-    const file = if (path) |name| try Io.Dir.cwd().openFile(io, name, .{}) else Io.File.stdin();
+    const file = if (path) |name| Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
+        if (form != null) return err;
+        std.debug.print("sed: Can't open {f}\n", .{utf.fmtString(name)});
+        // awk ignores the status of recursive system() calls.
+        if (depth != 0) return false;
+        return error.CannotOpenInput;
+    } else Io.File.stdin();
     defer if (path != null) file.close(io);
     var buf: [4096]u8 = undefined;
     var input = file.readerStreaming(io, &buf);
@@ -90,9 +140,14 @@ fn scan(io: Io, a: std.mem.Allocator, out: *Io.Writer, path: ?Str, form: ?*Form,
     defer record.deinit();
     while (true) {
         record.clearRetainingCapacity();
-        const n = try r.streamDelimiterEnding(&record.writer, '\n');
-        if (r.seek != r.end) r.toss(1) else if (n == 0) break;
-        if (form) |f| f.add(record.written()) else if (try include(io, a, out, record.written(), depth)) return true;
+        if (form) |f| {
+            const n = try r.streamDelimiterEnding(&record.writer, '\n');
+            if (r.seek != r.end) r.toss(1) else if (n == 0) break;
+            f.add(record.written());
+        } else {
+            if (!try sedLine(r, &record)) break;
+            if (try include(io, a, out, record.written(), depth)) return true;
+        }
     }
     return false;
 }
@@ -108,7 +163,11 @@ pub fn run(io: Io, a: std.mem.Allocator, argv: Args, detect: bool, out: *Io.Writ
     }
     var form = Form{};
     for (0..@max(args.len, 1)) |i| {
-        if (try scan(io, a, out, if (args.len > 0) args[i] else null, if (detect) &form else null, 0)) break;
+        const done = scan(io, a, out, if (args.len > 0) args[i] else null, if (detect) &form else null, 0) catch |err| switch (err) {
+            error.CannotOpenInput => return 1,
+            else => return err,
+        };
+        if (done) break;
     }
     if (detect) {
         var names = Io.Writer.Allocating.init(a);
@@ -187,4 +246,25 @@ pub fn tref(io: Io, gpa: std.mem.Allocator, args: Args, out: *Io.Writer) !u8 {
         }
     }
     return 0;
+}
+
+test "soelim preserves short requests and applies final sed at each level" {
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    for ([_]Str{ ".   €", ".  €x", "'\tX", ".  x\\a", ".  XX \\\"note", "ordinary \\\"text" }) |line| {
+        try std.testing.expect(!try include(std.testing.io, std.testing.allocator, &out, line, 0));
+    }
+    try std.testing.expect(!try include(std.testing.io, std.testing.allocator, &out, ".   €", 1));
+    try std.testing.expectEqualStrings(".  €\n.€x\n'\tX\n. x\\a\n.XX \nordinary \\\"text\n. €\n", out.buffered());
+}
+
+test "soelim strips NULs and decodes sed input as runes" {
+    var in = Io.Reader.fixed("a\x00b\xffzzz\nend");
+    var record = Io.Writer.Allocating.init(std.testing.allocator);
+    defer record.deinit();
+    try std.testing.expect(try sedLine(&in, &record));
+    try std.testing.expectEqualStrings("ab�zzz", record.written());
+    record.clearRetainingCapacity();
+    try std.testing.expect(try sedLine(&in, &record));
+    try std.testing.expectEqualStrings("end", record.written());
 }

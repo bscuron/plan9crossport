@@ -86,7 +86,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/samsave` | 1 | Partial (force and terminal confirmation) |
 | `bin/sig` | 1 | Partial (section 3 synopsis parser plus host man on Unix. Complex roff formatting differs) |
 | `bin/slay` | 1 | Partial (prints Unix signal commands for matching processes) |
-| `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
+| `bin/soelim` | 1 | Partial (nested .so and .nx, short request spacing, rune input, directory reads and missing file diagnostics compared. Includes use literal paths and a depth limit of 64. Oversized lines and errors in operands following .nx can differ) |
 | `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
 | `bin/src` | 1 | Partial (scripts, PATH, -n and -s, embedded ELF, PE and Mach-O DWARF and B. PDB and external debug files pending) |
 | `bin/ssam` | 1 | Partial (stream editing, -n, -e, -f. Shares sam command limits) |
