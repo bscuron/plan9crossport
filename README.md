@@ -164,7 +164,7 @@ are separate processes and require an installation of their own.
 | `uncompress [-cfnv] [file ...]` | Decode Unix .Z streams |
 | `zcat [file ...]` | Decode Unix .Z streams to standard output |
 | `bunzip2 [-cvD] [file ...]` | Decompress bzip2 blocks, including older randomized blocks, and verify checksums |
-| `bzip2 [-vcD] [-1-9] [file ...]` | Compress bzip2 blocks, retaining inputs |
+| `bzip2 [-vcD] [-1-9] [file ...]` | Compress bzip2 blocks with adaptive Huffman tables, retaining inputs |
 | `zip [-vD] [-1-9] [-f archive] file ...` | Create a ZIP archive on stdout or in a file, using ZIP64 for large members, offsets and entry counts |
 | `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
 | `32vfs`, `v6fs`, `v10fs` | Serve old Unix disk images with the archive server options. `32vfs -b` selects 512 or 1024 bytes per block |
