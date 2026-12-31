@@ -34,11 +34,11 @@ const Walk = struct {
         return @bitCast(@divTrunc(blocks *% w.block, 1024));
     }
 
-    fn value(w: *Walk, info: Io.File.Stat, total: u64, nested: bool) u64 {
+    fn value(w: *Walk, path: Str, info: Io.File.Stat, total: u64, nested: bool) u64 {
         // With -tq the caller overrides nested times with qids, but
         // the time returned for the operand is printed unchanged.
         if (w.time and !(nested and w.qid)) return meta.seconds(info, w.access);
-        if (w.qid) return @as(@Int(.unsigned, @bitSizeOf(Io.File.INode)), @bitCast(info.inode));
+        if (w.qid) return meta.qidPath(path, info);
         return total;
     }
 
@@ -56,7 +56,7 @@ const Walk = struct {
             // The original opens each operand, but only stats its children.
             // Check access without blocking on FIFOs or opening devices.
             Io.Dir.cwd().access(w.io, path, .{ .read = true }) catch |err| return w.warn(path, err);
-            return w.value(info, w.size(info.size), nested);
+            return w.value(path, info, w.size(info.size), nested);
         }
         const dir = Io.Dir.cwd().openDir(w.io, path, .{ .iterate = true }) catch |err| return w.warn(path, err);
         defer dir.close(w.io);
@@ -83,9 +83,9 @@ const Walk = struct {
                 total +%= n;
                 if (w.summary) continue;
             } else n = w.size(child.size);
-            try w.report(name, w.value(child, n, true));
+            try w.report(name, w.value(name, child, n, true));
         }
-        return w.value(info, total, nested);
+        return w.value(path, info, total, nested);
     }
 };
 
