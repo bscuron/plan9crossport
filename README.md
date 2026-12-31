@@ -879,7 +879,10 @@ to its installation root. Run both test sessions and generate a report with
 `sh tests/rio-parity.sh zig-out/windows zig-out/rio-tests`. An optional third
 argument gives the X11 menu font path for a second, pixel-exact check.
 Set `RIO_TEST_GREY=1` to exercise `-grey` on both desktops.
-Each run keeps its own screenshots and HTML reports in a fresh directory.
+Set `RIO_X11_MANAGER=zig-out/bin/rio` to also test Zig's X11 window manager
+using the same original 9term clients and check every pixel against the
+installed manager. Each run writes screenshots and HTML reports to its own
+directory.
 
 For separate captures and a report at a fixed path, run the steps individually.
 

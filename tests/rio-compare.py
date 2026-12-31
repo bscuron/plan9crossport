@@ -51,7 +51,9 @@ def main():
     parser.add_argument("wine", type=Path)
     parser.add_argument("report", type=Path)
     parser.add_argument("--exact", action="store_true", help="fail for any mismatched pixel")
+    parser.add_argument("--x11-port", action="store_true", help="label the second set as Zig X11 rio")
     args = parser.parse_args()
+    candidate = "Zig X11 rio" if args.x11_port else "Windows rio under Wine"
     blocks = []
     cursors = []
     for label in ("desktop", "first", "second", "inactive"):
@@ -72,7 +74,7 @@ def main():
         summary = f"{n:,} different pixels ({100*n/(a[0]*a[1]):.3f}%) · {bounds}"
         blocks.append(f"""<section class="{'different' if n else 'same'}"><h2>{html.escape(stage)}</h2><p>{summary}</p>
         <div><img alt="Installed X11 rio" src="data:image/png;base64,{a[3]}">
-        <img alt="Windows rio under Wine" src="data:image/png;base64,{b[3]}"></div></section>""")
+        <img alt="{candidate}" src="data:image/png;base64,{b[3]}"></div></section>""")
     overview = (f"{len(STAGES)-changed} of {len(STAGES)} stages match exactly. "
                 f"{total:,} differing pixels across {changed} stages.")
     print(overview)
@@ -93,7 +95,7 @@ def main():
     In difference view, black means identical. Screenshots exclude the hardware pointer.</p>
     <header><button aria-pressed="false" onclick="this.setAttribute('aria-pressed',document.body.classList.toggle('diff'))">Difference view</button>
     <button aria-pressed="false" onclick="this.setAttribute('aria-pressed',document.body.classList.toggle('only-changes'))">Only changed stages</button>
-    Installed X11 rio on the left · Windows rio under Wine on the right</header>
+    Installed X11 rio on the left · """ + candidate + """ on the right</header>
     """ + "".join(blocks), encoding="utf-8")
     if args.exact and total:
         raise SystemExit(f"{total} differing pixels across {len(STAGES)} stages")
