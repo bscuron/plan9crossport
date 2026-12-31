@@ -240,6 +240,33 @@ fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: 
         try session.send(data);
     }
 }
+// Acme win removes the terminal's BS-space-BS feedback. A stand-alone
+// carriage return starts a new line at the head of a read, or overwrites
+// the current line when its beginning is within the same read.
+fn transcript(bytes: []u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    var line: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const byte = bytes[i];
+        if (byte == 8) {
+            if (std.mem.startsWith(u8, bytes[i..], "\x08 \x08")) i += 2;
+            continue;
+        }
+        if (byte == '\r') {
+            if (i + 1 < bytes.len and (bytes[i + 1] == '\r' or bytes[i + 1] == '\n')) continue;
+            if (line != 0) {
+                n = line;
+                continue;
+            }
+        }
+        bytes[n] = if (byte == '\r') '\n' else byte;
+        n += 1;
+        if (bytes[n - 1] == '\n') line = n;
+    }
+    return n;
+}
+
 fn output(console: *Console, session: *pty.Session) anyerror!void {
     var buf: [4096]u8 = undefined;
     var n: usize = 0;
@@ -249,7 +276,8 @@ fn output(console: *Console, session: *pty.Session) anyerror!void {
         if (@import("builtin").os.tag != .windows) {
             try console.mutex.lock(console.io);
             defer console.mutex.unlock(console.io);
-            n += console.echo.cancel(buf[n..][0..count]);
+            const data = buf[n..][0..count];
+            n += transcript(data[0..console.echo.cancel(data)]);
         } else n += count;
         var end: usize = 0;
         var written: usize = 0;
@@ -406,4 +434,10 @@ test "win only recognizes a prompt ending in a colon" {
     try std.testing.expect(noEchoPrompt("Enter passphrase: "));
     try std.testing.expect(!noEchoPrompt("Password changed\n"));
     try std.testing.expect(!noEchoPrompt("Ready: "));
+}
+
+test "win drops CRLF and erase feedback and replaces progress lines" {
+    var buf = "old\rnew\nsecond\rreplace\r\nprev\x08!\nabc\x08 \x08D\n".*;
+    const n = transcript(&buf);
+    try std.testing.expectEqualStrings("old\nnew\nreplace\nprev!\nabcD\n", buf[0..n]);
 }
