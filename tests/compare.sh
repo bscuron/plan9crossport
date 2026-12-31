@@ -176,6 +176,16 @@ cmp "$tmp/ref.data" "$tmp/got.data"
 grep -a -q 'permission denied' "$tmp/isorep"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 if "$nine" 9660srv -s -f "$tmp/isoreq" </dev/null 2>/dev/null; then exit 1; fi
+rm "$tmp/ref" "$tmp/got"
+"$ref/dump9660" -Mr -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref"
+"$nine" mk9660 -r -s "$tmp/cdsrc" "$tmp/got"
+# Compare the file record through NM, omitting volatile TF access times.
+for which in ref got; do
+    dd if="$tmp/$which" bs=1 skip=39176 count=97 of="$tmp/$which.data" 2>/dev/null
+done
+cmp "$tmp/ref.data" "$tmp/got.data"
+"$nine" 9660srv -s -f "$tmp/got" < "$tmp/isoreq" > "$tmp/isorep"
+test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 rm "$tmp/isoreq" "$tmp/isorep" "$tmp/ref.data" "$tmp/got.data" "$tmp/cdsrc/hello.txt"
 rmdir "$tmp/cdsrc"
 compare compress

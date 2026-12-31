@@ -100,7 +100,7 @@ are separate processes and require an installation of their own.
 | `zip [-vD] [-1-9] [-f archive] file ...` | Create a ZIP archive on stdout or in a file |
 | `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
 | `9660srv -s [-9Jrv] -f image` | Serve an ISO 9660 image read-only over 9P on standard I/O |
-| `mk9660 [-9j] [-p proto] [-s src] [-v volume] image` | Write ISO 9660 images with optional Plan 9 or Joliet names |
+| `mk9660 [-9jr] [-p proto] [-s src] [-v volume] image` | Write ISO 9660 images with Plan 9, Joliet or Rock Ridge extensions |
 | `dump9660 -M [mk9660 options] image` | Write a single ISO 9660 image |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
