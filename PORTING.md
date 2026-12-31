@@ -266,7 +266,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/vbackup` | 28 | Pending |
 | `src/cmd/venti` | 90 | Pending |
 | `src/cmd/wc.c` | 1 | Partial |
-| `src/cmd/xd.c` | 1 | Pending |
+| `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Pending |
 | `src/cmd/zerotrunc.c` | 1 | Pending |
 | `src/lib9` | 180 | Partial |
