@@ -82,7 +82,11 @@ pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer, store: anytype, max_bloc
                 const limit = if (version == .v02) @min(max_block, 65533) else max_block;
                 try data.resize(a, @min(limit, count));
                 const bytes = store.read(link, kind, data.items) catch |err| {
-                    try response.fail(if (err == error.NotFound) "no such block" else @errorName(err));
+                    try response.fail(switch (@as(anyerror, err)) {
+                        error.NotFound => "no such block",
+                        error.BlockTooLarge => "read too small",
+                        else => @errorName(err),
+                    });
                     continue;
                 };
                 if (bytes.len > data.items.len) {

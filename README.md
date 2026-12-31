@@ -297,7 +297,7 @@ are separate processes and require an installation of their own.
 | `fossil/last image` | Print the last archived VAC score |
 | `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
 | `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
-| `vbackup [-DiVnv] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
+| `vbackup [-DfiVnv] [-w workers] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
 | `vcat [-z] score` | Restore an image to stdout, leaving free blocks sparse in regular files unless given `-z` |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vmqsv] [-a archive] [-b size] [-d archive] [-e pattern] [-x rules] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
@@ -538,7 +538,10 @@ Backups scan allocated blocks from regular disk images and use
 `plan9.venti.FileBuilder` to reuse unchanged scores from the previous
 snapshot. Pass `-M` to set the mount path, which otherwise defaults to
 the image name. As in plan9port, `-n` skips data changes but publishes
-the root record. Writes are synchronous and single-threaded.
+the root record. Use `-w workers` to write data blocks in parallel on
+separate Venti sessions. All data writes complete before publication.
+Use `-f` to probe each changed block and skip uploads when it already
+exists on the server.
 
 `plan9.vac.Builder` builds directories with indexed metadata and publishes
 a VAC root. `vac` streams file contents and keeps directory metadata in

@@ -91,13 +91,15 @@ put 8192 '\003\000\000\000\004\000\000\000\005'
 put 24576 '\377'
 put 24591 '\010'
 put 1007616 '\001'
-"$nine" vbackup -m box -M /home disk >record
+"$nine" vbackup -w 3 -m box -M /home disk >record
 score=$(awk 'NR==1 {print $3}' record)
 test "$score" = ext2:9f0b53f3bae8e0829c9515bf7038b5dfa82333ee
+"$nine" vbackup -fw2 -m box -M /home disk >record
+test "$(awk 'NR==1 {print $3}' record)" = "$score"
 "$nine" vcat "$score" >out
 cmp disk out
 put 1007616 '\002'
-"$nine" vbackup -i -m box -M /home disk "$score" >record
+"$nine" vbackup -if -w 2 -m box -M /home disk "$score" >record
 score=$(awk 'NR==1 {print $3}' record)
 test "$score" = ext2:0debd39f270de667311fa973460fa6e4980c9baf
 "$nine" vcat -z "$score" >out
