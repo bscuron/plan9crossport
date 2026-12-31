@@ -171,6 +171,24 @@ fn acmeWindow(id: win.HANDLE) !win.HWND {
     return error.AcmeWindowNotFound;
 }
 
+fn expectAcmeSave(id: win.HANDLE, dir: std.Io.Dir, file: []const u8, expected: []const u8, stage: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    for (0..300) |_| {
+        if (WaitForSingleObject(id, 50) == 0) {
+            std.debug.print("acme exited during {s}\n", .{stage});
+            return error.AcmeClosed;
+        }
+        const actual = dir.readFile(t.io, file, &buf) catch continue;
+        if (std.mem.eql(u8, expected, actual)) return;
+    }
+    const actual = dir.readFile(t.io, file, &buf) catch |err| {
+        std.debug.print("acme timeout during {s}, scratch read failed with {s}\n", .{ stage, @errorName(err) });
+        return error.AcmeSaveTimeout;
+    };
+    std.debug.print("acme timeout during {s}, expected {x}, read {x}\n", .{ stage, expected, actual });
+    return error.AcmeSaveTimeout;
+}
+
 test "installed acme edits and saves a Windows path with spaces and Unicode" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
@@ -193,7 +211,10 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expect(PostMessageW(h, 0x102, '!', 0) != 0);
     // A close request with unsaved changes must leave the editor open.
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
-    for ([_]u16{ 19, 1, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "old!", "first Put after close warning");
+    for ([_]u16{ 1, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "old! λ🚀", "second Put after undo and redo");
     const new_file = "new α.txt";
     const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
     defer t.allocator.free(path);
@@ -202,8 +223,9 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     for ([_]u16{ 14, 'n', 'e', 'w', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
     try t.expect(PostMessageW(h, 0x102, 13, 0) != 0);
+    try expectAcmeSave(editor.id.?, tmp.dir, new_file, "new", "new file path entry");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
-    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 20000));
+    if (WaitForSingleObject(editor.id.?, 10000) != 0) return error.AcmeDidNotCloseAfterAllSaves;
     try t.expect((try editor.wait(io)).success());
     const saved = try tmp.dir.readFileAlloc(io, file, t.allocator, .limited(100));
     defer t.allocator.free(saved);

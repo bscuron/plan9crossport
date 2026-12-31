@@ -192,17 +192,40 @@ const Window = struct {
     fn putFile(w: *Window, h: *Host) !void {
         const name = try w.path();
         const dir = Io.Dir.cwd();
-        const file = if (w.stamp != null) try dir.openFile(h.io, name, .{ .mode = .read_write }) else try dir.createFile(h.io, name, .{ .exclusive = true });
-        defer file.close(h.io);
-        if (w.stamp) |old| {
-            const info = try file.stat(h.io);
-            if (info.kind != .file or info.inode != old.inode or info.mtime.nanoseconds != old.mtime or info.size != old.size) return error.FileChanged;
+        const saved = blk: {
+            const file = if (w.stamp != null) try dir.openFile(h.io, name, .{ .mode = .read_write }) else try dir.createFile(h.io, name, .{ .exclusive = true });
+            defer file.close(h.io);
+            if (w.stamp) |old| {
+                const info = try file.stat(h.io);
+                if (info.kind != .file or info.inode != old.inode or info.mtime.nanoseconds != old.mtime or info.size != old.size) return error.FileChanged;
+            }
+            try file.writeStreamingAll(h.io, w.body.items);
+            try file.setLength(h.io, w.body.items.len);
+            try file.sync(h.io);
+            break :blk try file.stat(h.io);
+        };
+        var stamp: Stamp = .{ .inode = saved.inode, .mtime = saved.mtime.nanoseconds, .size = saved.size };
+        if (@import("builtin").os.tag == .windows) {
+            // NTFS may defer the final write time until the last writer
+            // closes. Accept a later stamp only for the identical saved
+            // file, never for a replacement or a concurrent editor's data.
+            const closed = Stamp.get(h.io, name) orelse return error.FileChanged;
+            if (closed.inode != stamp.inode or closed.size != w.body.items.len) return error.FileChanged;
+            if (closed.mtime != stamp.mtime) {
+                const check = try dir.openFile(h.io, name, .{});
+                defer check.close(h.io);
+                var buf: [16384]u8 = undefined;
+                var offset: usize = 0;
+                while (offset < w.body.items.len) {
+                    const chunk = buf[0..@min(buf.len, w.body.items.len - offset)];
+                    if (try check.readPositionalAll(h.io, chunk, offset) != chunk.len or !eq(chunk, w.body.items[offset..][0..chunk.len])) return error.FileChanged;
+                    offset += chunk.len;
+                }
+                if (!std.meta.eql(closed, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
+                stamp = closed;
+            }
         }
-        try file.writeStreamingAll(h.io, w.body.items);
-        try file.setLength(h.io, w.body.items.len);
-        try file.sync(h.io);
-        const saved = try file.stat(h.io);
-        w.stamp = .{ .inode = saved.inode, .mtime = saved.mtime.nanoseconds, .size = saved.size };
+        w.stamp = stamp;
         w.dirty = false;
         w.saved_revision = w.revision;
     }
@@ -1028,6 +1051,7 @@ const View = struct {
             10, 13 => {
                 v.submitPath(w) catch |err| {
                     v.warning = @errorName(err);
+                    std.debug.print("acme: {s}: {s}\n", .{ @tagName(v.prompt), v.warning });
                 };
                 v.prompt = .none;
                 return;
