@@ -19,7 +19,9 @@ permissions:
 
 concurrency:
   group: native-${{ github.ref }}
-  cancel-in-progress: true
+  # Let a running master build finish even during a series of port merges.
+  # Newer pushes can still replace the pending run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   native:
