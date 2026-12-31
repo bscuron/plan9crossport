@@ -70,6 +70,34 @@ fn duration(text: Str) Error!u64 {
     return seconds;
 }
 
+// test -t compares the descriptor with /dev/cons, not the host tty.
+// Use raw calls because an arbitrary user-supplied fd may be closed.
+fn isCons(fd: i32) bool {
+    if (fd < 0) return false;
+    const S = std.posix.S;
+    switch (@import("builtin").os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var a: linux.Statx = undefined;
+            var b: linux.Statx = undefined;
+            const fields = linux.STATX{ .TYPE = true, .INO = true };
+            if (linux.statx(linux.AT.FDCWD, "/dev/cons", 0, fields, &a) != 0 or
+                linux.statx(fd, "", linux.AT.EMPTY_PATH, fields, &b) != 0) return false;
+            if (!a.mask.TYPE or !b.mask.TYPE or a.mode & S.IFMT != b.mode & S.IFMT) return false;
+            if (S.ISCHR(a.mode) or S.ISBLK(a.mode)) return a.rdev_major == b.rdev_major and a.rdev_minor == b.rdev_minor;
+            return a.mask.INO and b.mask.INO and a.ino == b.ino;
+        },
+        .openbsd, .freebsd, .netbsd, .dragonfly, .macos => {
+            var a: std.c.Stat = undefined;
+            var b: std.c.Stat = undefined;
+            if (std.c.fstatat(std.posix.AT.FDCWD, "/dev/cons", &a, 0) != 0 or std.c.fstat(fd, &b) != 0) return false;
+            if (a.mode & S.IFMT != b.mode & S.IFMT) return false;
+            return if (S.ISCHR(a.mode) or S.ISBLK(a.mode)) a.rdev == b.rdev else a.ino == b.ino;
+        },
+        else => return false,
+    }
+}
+
 const Parser = struct {
     io: Io,
     args: Args,
@@ -123,9 +151,8 @@ const Parser = struct {
             'n', 'z' => return ((try p.take()).len == 0) == (a[1] == 'z'),
             'c', 'b', 'u', 'g' => return false,
             't' => {
-                if (p.args.len != 0 and integer(try p.take()) == null) return syntax("not a valid file descriptor number ", "");
-                // Upstream compares the descriptor to Plan 9 /dev/cons.
-                return false;
+                const fd = if (p.args.len == 0) 1 else integer(try p.take()) orelse return syntax("not a valid file descriptor number ", "");
+                return isCons(fd);
             },
             'e', 'r', 'w', 'x' => {
                 Io.Dir.cwd().access(p.io, try p.take(), .{ .read = a[1] == 'r', .write = a[1] == 'w', .execute = a[1] == 'x' }) catch return false;
@@ -202,4 +229,9 @@ test "test distinguishes directory lengths and symlinks from their targets" {
         try t.expectEqual(0, run(t.io, &.{ "-s", path }));
         try t.expectEqual(1, run(t.io, &.{ "-d", path }));
     }
+}
+
+test "test -t rejects unavailable descriptors" {
+    try std.testing.expectEqual(1, run(std.testing.io, &.{ "-t", "-1" }));
+    try std.testing.expectEqual(1, run(std.testing.io, &.{ "-t", "2147483647" }));
 }

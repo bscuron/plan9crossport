@@ -255,7 +255,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tbl` | 24 | Partial (basic formats, numeric alignment, boxes, horizontal spans, minimum and equal column widths, multiline T{ blocks, vertical spans, type sizes and leading, equation delimiters, line weight, double frames, partial rules and format changes. Block refilling and rules on terminals, complex intersections and diagnostics pending) |
 | `src/cmd/tcs` | 45 | Partial (all named character sets recognized, JIS detection, TUNE combinations, malformed inputs and diagnostics differ) |
 | `src/cmd/tee.c` | 1 | Partial (binary streams, append and interrupt handling checked on OpenBSD. Native Windows console signal test pending) |
-| `src/cmd/test.c` | 1 | Partial |
+| `src/cmd/test.c` | 1 | Partial (base-zero integers and ages, directory and symlink predicates compared on OpenBSD. Unix -t checks /dev/cons identity. Positive console match and native cross-target checks pending) |
 | `src/cmd/time.c` | 1 | Partial (host command search with Unix /bin fallback. Failed commands still report status and elapsed time. Win32 process CPU counters verified under Wine. POSIX signal names match Plan 9 wait. Parent tolerates Ctrl-C while waiting. Core dump suffix pending) |
 | `src/cmd/touch.c` | 1 | Partial (Explicit timestamps, usage and missing-file diagnostics with -c compared on OpenBSD) |
 | `src/cmd/tpic` | 21 | Partial (TeX layout backend, labels, shapes, milliinch scaling, dashed strokes, dotted discs, .ps pen changes and zero-extent coordinates. Advanced pic syntax pending) |
