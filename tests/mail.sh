@@ -41,10 +41,17 @@ One=20message.
 MESSAGE
 "$nine" upas/msgcat "$tmp/msg" > "$tmp/result"
 grep -q '^Subject: Hello$' "$tmp/result"
-grep -q '^One message\.$' "$tmp/result"
+grep -q '^multipart/alternative$' "$tmp/result"
 ! grep -q 'other' "$tmp/result"
 "$nine" msgcat - <"$tmp/msg/rawunix" >"$tmp/again"
 cmp "$tmp/result" "$tmp/again"
+printf 'Content-Type: text/html\n\n<p>first</p><!--cut-->\n<b>second</b>\n' |
+    "$nine" upas/msgcat - >"$tmp/html"
+printf 'Content-Type: text/html\n\n<p>first</p><!--cut-->\nfirst\nsecond\n<p></p><b></b>\n' >"$tmp/expected"
+cmp "$tmp/html" "$tmp/expected"
+printf 'Content-Type: multipart/related; boundary=b\n\n--b\nContent-Type: text/plain\n\nhello\n--b--\n' |
+    "$nine" upas/msgcat - >"$tmp/related"
+grep -q '^hello$' "$tmp/related"
 (
     export NAMESPACE="$tmp"
     "$(dirname "$nine")/upas/fs" -s -f "$tmp/msg/rawunix" &

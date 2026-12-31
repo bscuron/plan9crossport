@@ -159,6 +159,7 @@ const Text = struct {
                 try t.insert(r.value);
                 bytes = bytes[r.width..];
             }
+            t.show = t.cursor;
         } else {
             var candidates = Io.Writer.Allocating.init(t.a);
             defer candidates.deinit();
@@ -371,7 +372,15 @@ const Text = struct {
             },
             1, 5, 0xf011, 0xf012 => {
                 // Move from q0 (q1 for Right), leaving selected text intact.
-                if (t.anchor != t.end) t.cursor = if (k == 0xf012) @max(t.anchor, t.end) else @min(t.anchor, t.end);
+                const selected = t.anchor != t.end;
+                const q0 = if (selected) @min(t.anchor, t.end) else t.cursor;
+                const q1 = if (selected) @max(t.anchor, t.end) else t.cursor;
+                // A blocked motion must not collapse a selection. Ctrl-E
+                // always resets the selection, including at a line end.
+                if (k == 0xf011 and q0 == 0) return;
+                if (k == 0xf012 and q1 == t.len()) return;
+                if (k == 1 and (q0 == 0 or q0 == t.output.items.len or t.rune(q0 - 1) == '\n')) return;
+                t.cursor = if (k == 0xf012) q1 else q0;
                 switch (k) {
                     1 => {
                         const stop = if (t.cursor >= t.output.items.len) t.output.items.len else 0;
@@ -380,8 +389,8 @@ const Text = struct {
                     5 => while (t.cursor < t.len() and t.rune(t.cursor) != '\n') {
                         t.cursor += 1;
                     },
-                    0xf011 => t.cursor -|= 1,
-                    0xf012 => t.cursor = @min(t.len(), t.cursor + 1),
+                    0xf011 => t.cursor -= 1,
+                    0xf012 => t.cursor += 1,
                     else => unreachable,
                 }
                 t.anchor = 0;
@@ -734,6 +743,13 @@ const Editor = struct {
         defer t.a.free(bytes);
         try e.clip.write(t.a, bytes);
     }
+    fn complete(e: *Editor, t: *Text, base: Io.Dir) !void {
+        // wkeyctl snarfs and cuts the selection before namecomplete
+        // examines the word immediately to the left of q0.
+        e.capture(t) catch {};
+        t.cut();
+        try t.complete(e.io, base);
+    }
     fn plumb(e: *Editor, t: *Text) !void {
         var i = @min(t.anchor, t.end);
         var j = @max(t.anchor, t.end);
@@ -1068,7 +1084,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     continue;
                 }
                 if (editing and (k == 6 or k == 0xf014)) {
-                    text.complete(io, .cwd()) catch {};
+                    editor.complete(&text, .cwd()) catch {};
                 } else {
                     if (editing and text.anchor != text.end and (k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
                         editor.capture(&text) catch {};
@@ -1240,8 +1256,16 @@ test "9term OSC directories and hold, completion and nested double clicks" {
     try t.expectEqualStrings("cd {ef} gh", inside);
     text.doubleClick(17);
     try t.expectEqual(3, text.end - text.anchor);
-    try text.insert('h');
-    try text.complete(t.io, tmp.dir);
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    var editor = Editor{ .io = t.io, .env = &env };
+    defer editor.clip.deinit(t.allocator);
+    for ("hbad") |c| try text.insert(c);
+    text.anchor = text.len();
+    text.end = text.len() - 3;
+    try editor.complete(&text, tmp.dir);
+    try t.expectEqualStrings("bad", try editor.clip.read(t.allocator));
+    try t.expectEqual(text.len(), text.show.?);
     const input = try text.encode(text.output.items.len, text.len());
     defer t.allocator.free(input);
     try t.expectEqualStrings("hello ", input);
@@ -1442,6 +1466,15 @@ test "9term cooked line navigation and erasure respect held line boundaries" {
     for ([_]u32{ 27, 'a', 'b', 10, 'π', 'z', 1, 'x', 5, '!', 1, 21, 1, '>', 5, 10, 23 }) |k| try t.key(fake, k, true, 20);
     try std.testing.expectEqualSlices(u21, &.{ 'a', 'b', 'x', 'π', 'z', '!' }, t.input.items[1..]);
     try std.testing.expectEqual(0, writer.written().len);
+    t.anchor = 0;
+    t.end = 1;
+    try t.key(fake, 0xf011, true, 20);
+    try std.testing.expectEqual(1, t.end);
+    t.anchor = t.output.items.len + 2;
+    t.end = t.output.items.len;
+    try t.key(fake, 1, true, 20);
+    try std.testing.expectEqual(t.output.items.len + 2, t.anchor);
+    try std.testing.expectEqual(t.output.items.len, t.end);
     t.anchor = t.output.items.len + 4;
     t.end = t.output.items.len + 2;
     try t.key(fake, 0xf012, true, 20);
@@ -1522,6 +1555,9 @@ test "9term local transcript edits and child output preserve the pending command
     try std.testing.expectEqual(t.len(), t.end);
     try std.testing.expectEqual(t.len() - 2, t.anchor);
     try t.key(fake, 0xf012, true, 10);
+    try std.testing.expectEqual(t.len() - 2, t.anchor);
+    try std.testing.expectEqual(t.len(), t.end);
+    try t.key(fake, 5, true, 10);
     try t.key(fake, 10, true, 10);
     try std.testing.expectEqualStrings("echo\n", writer.written());
     try t.key(fake, 8, true, 10);

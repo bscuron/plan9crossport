@@ -170,3 +170,12 @@ with tempfile.TemporaryDirectory() as home:
                "x utilde", "x highbar", "x lowbar", "x dotdot", "i dot",
                "x dyad", "x tilde", "x vec = y dyad", "up 25 x back 10 y down 25 z fwd 5 x"]
     compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in accents).encode())
+    limits = ["sum from 0 to n x sub i", "lim from {n -> inf} sum from 0 to n x sub i",
+              "x from 1", "y to 3", "prod from {i = 1} to n {x + y} bar"]
+    compare("eqn", data=("".join(f".EQ\n{x}\n.EN\n" for x in limits)
+                         + ".EQ\ndelim $$\n.EN\nInline $x to y$ and $sum from i to j$.\n").encode())
+    piles = ["pile {a above b above c}",
+             "matrix { lcol { x sub i above y sub 2 } ccol { 1 above 2 } }",
+             "rpile 25 {a + b above c}", "cpile {a above b}",
+             "x + lpile {x above y above z} + y", "matrix {col {1 above 2} rcol {x above y} }"]
+    compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in piles).encode())

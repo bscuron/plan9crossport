@@ -130,12 +130,29 @@ def chords(screen, cwd):
         check([x for x in range(17, 100) if im.color(x, 16) == "cccccc"] == list(range(17, 44)),
               "Repeated paste should leave a single selected copy")
     screen.button(1, False)
+    # Neither Right at the end nor Ctrl-A at the input boundary can
+    # move the caret. The pasted text should still be selected.
+    right = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(0xff53))
+    for down in (1, 0):
+        screen.xt.XTestFakeKeyEvent(screen.display, right, down, C.c_ulong(20))
+    control(screen, "a")
+    screen.type("z")
+    control(screen, "e")
+    # Select the suffix in "z onebogus". Ctrl-F completes the remaining
+    # prefix and puts the suffix in the snarf buffer for the next paste.
+    (cwd / "onefile").touch()
+    screen.type(" onebogus")
+    screen.move(62, 22)
+    screen.button(1, True)
+    screen.move(107, 22)
+    screen.button(1, False)
+    control(screen, "f")
     screen.type("z\n")
     for _ in range(50):
-        if (cwd / "typed").exists() and (cwd / "typed").read_bytes() == b"z\n":
+        if (cwd / "typed").exists() and (cwd / "typed").read_bytes() == b"z onefile z\n":
             return
         time.sleep(.05)
-    raise RuntimeError("Typing did not replace the pasted selection")
+    raise RuntimeError("Typing or completing did not replace the selection")
 
 
 def edit(screen, cwd):

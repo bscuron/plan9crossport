@@ -303,3 +303,12 @@ failed search with two local synthetic messages. Summary dates are still
 printed in full. The same fixture checks sibling MIME ranges, prompt
 paths, empty lines advancing beyond a parent's final part, and quoting
 plain text from an alternative without printing its HTML version.
+
+`python3 tests/msgcat-reference.py zig-out` compares the installed
+$PLAN9/bin/upas/msgcat script with the port on one temporary 9P service.
+All nine cases matched byte for byte. HTML includes the first line,
+the stripped text and the remaining tags. Related mail picks a plain
+text alternative from the first two parts, while mixed, alternative
+and PDF messages print the type. The Mail and nedmail readers keep
+their own MIME display logic. The installed script uses a temporary
+file and sam. Zig renders the same views in memory.
