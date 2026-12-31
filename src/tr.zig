@@ -59,9 +59,14 @@ const Options = struct { delete: bool = false, complement: bool = false, squeeze
 
 // tr accumulates fullrune's nominal input width before chartorune,
 // including when chartorune replaces a malformed sequence with Runeerror.
-fn readRune(in: *Io.Reader) !?u21 {
+fn readRune(in: *Io.Reader, out: *Io.Writer) !?u21 {
+    // A producer can wait for translated output before sending more input.
+    // Flush before both an empty read and a partial multibyte refill.
+    if (in.bufferedLen() == 0) try out.flush();
     const lead = in.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
-    const bytes = in.peek(utf.required(lead)) catch |err| if (err == error.EndOfStream) return null else return err;
+    const width = utf.required(lead);
+    if (in.bufferedLen() < width) try out.flush();
+    const bytes = in.peek(width) catch |err| if (err == error.EndOfStream) return null else return err;
     const result = utf.decode(bytes).?.value;
     in.toss(bytes.len);
     return result;
@@ -113,7 +118,7 @@ fn translate(a: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: Option
         }
     }
     var last: ?u21 = null;
-    while (try readRune(in)) |r| {
+    while (try readRune(in, out)) |r| {
         var c = r;
         const mapped = if (c <= high) map[c] else null;
         if (opts.delete) {

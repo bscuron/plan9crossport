@@ -32,3 +32,19 @@ for data in (
 for args in (("-Q",), ("-d",), ("-sd", "b"), ("z-a", "a"),
              ("a", r"\400"), ("aa", "xy")):
     check(b"", *args)
+
+# Keep the producer open, as a pipeline which waits for a response before
+# sending the rest of a UTF-8 sequence would do.
+if os.name == "posix":
+    import select
+    for cmd in ((reference,), (nine, "tr"), (nine.with_name("tr"),)):
+        with subprocess.Popen([*cmd, "a", "A"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as pipe:
+            for data, expected in ((b"a", b"A"), (b"a\xe2", b"A"), (b"\x82\xac", "€".encode())):
+                pipe.stdin.write(data)
+                pipe.stdin.flush()
+                if not select.select([pipe.stdout], [], [], 10)[0]:
+                    pipe.kill()
+                    raise AssertionError((cmd, "output not flushed", data))
+                assert pipe.stdout.read(len(expected)) == expected
+            pipe.stdin.close()
+            assert pipe.wait(timeout=10) == 0
