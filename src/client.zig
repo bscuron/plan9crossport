@@ -109,13 +109,19 @@ pub const Client = struct {
         return r.data;
     }
     pub fn write(c: *Client, offset: u64, bytes: Str) !void {
-        var pos: usize = 0;
+        var at = offset;
+        try c.writeAt(&at, bytes);
+    }
+    fn writeAt(c: *Client, offset: *u64, bytes: Str) !void {
+        var rest = bytes;
         while (true) {
-            const data = bytes[pos..][0..@min(bytes.len - pos, c.unit)];
-            const r = try c.call(.{ .kind = .Twrite, .fid = c.fid, .offset = offset + pos, .data = data });
+            const data = rest[0..@min(rest.len, c.unit)];
+            const r = try c.call(.{ .kind = .Twrite, .fid = c.fid, .offset = offset.*, .data = data });
+            if (r.count > data.len) return error.InvalidLength;
+            offset.* += r.count;
             if (r.count != data.len) return error.ShortWrite;
-            pos += data.len;
-            if (pos == bytes.len) break;
+            rest = rest[data.len..];
+            if (rest.len == 0) break;
         }
     }
     fn stat(c: *Client) !p.Stat {
@@ -328,18 +334,31 @@ fn streamData(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.
         var input = Io.File.stdin().readerStreaming(io, &buf);
         var record = Io.Writer.Allocating.init(a);
         defer record.deinit();
+        const quiet = c.quiet;
+        c.quiet = true;
+        defer c.quiet = quiet;
+        var wrote = false;
         while (true) {
             if (opts.operation == .rdwr) {
-                const data = try c.read(0);
-                try out.print("{s}\n", .{data});
-                try out.flush();
-                offset = data.len;
+                offset = 0;
+                if (c.read(0)) |data| {
+                    try out.print("{s}\n", .{data});
+                    try out.flush();
+                    offset = data.len;
+                } else |err| switch (err) {
+                    error.Remote => std.debug.print("read: {s}\n", .{c.remote_error}),
+                    else => return err,
+                }
             }
             const line = try nextLine(&input.interface, &record, opts.lines) orelse break;
-            try c.write(offset, line);
-            offset += line.len;
+            wrote = true;
+            c.writeAt(&offset, line) catch |err| switch (err) {
+                error.Remote => std.debug.print("write: {s}\n", .{c.remote_error}),
+                error.ShortWrite => std.debug.print("write: short write\n", .{}),
+                else => return err,
+            };
         }
-        if (opts.operation == .rdwr) return;
+        if (opts.operation == .rdwr or wrote) return;
     } else while (true) {
         const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch |err| if (err == error.EndOfStream) break else return err;
         try c.write(offset, buf[0..n]);
@@ -473,7 +492,9 @@ fn nextLine(reader: *Io.Reader, record: *Io.Writer.Allocating, keep_newline: boo
         reader.toss(1);
         if (keep_newline) try record.writer.writeByte('\n');
     } else if (len == 0) return null;
-    return record.written();
+    // Brdstr consumes the full line. The line-oriented commands then
+    // send strlen(line) bytes, even when that is a zero-length write.
+    return std.mem.sliceTo(record.written(), 0);
 }
 
 test "line mode preserves empty lines and unterminated input" {
@@ -654,4 +675,15 @@ test "console skips a pending tag across wraparound" {
     try std.testing.expectEqual(p.notag - 1, client.nextTag(0));
     try std.testing.expectEqual(1, client.nextTag(0));
     try std.testing.expectEqual(2, client.nextTag(null));
+}
+
+test "9p write -l and rdwr consume complete records past embedded NULs" {
+    const t = std.testing;
+    var input = Io.Reader.fixed("ab\x00cd\n\x00xyz\nend");
+    var result = Io.Writer.Allocating.init(t.allocator);
+    defer result.deinit();
+    try t.expectEqualStrings("ab", (try nextLine(&input, &result, true)).?);
+    try t.expectEqualStrings("", (try nextLine(&input, &result, false)).?);
+    try t.expectEqualStrings("end", (try nextLine(&input, &result, true)).?);
+    try t.expect((try nextLine(&input, &result, true)) == null);
 }

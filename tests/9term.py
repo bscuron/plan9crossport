@@ -230,10 +230,12 @@ def raw_input(prefix, custom_interrupt=False):
                 proc.wait(timeout=5)
 
 
-def held_eot(prefix):
+def held_input(prefix, raw_send=False):
     with private_display(prefix) as (screen, env, cwd):
         script = "stty raw -echo; /bin/dd bs=1 count=5 of=typed 2>/dev/null; wintext >seen"
-        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+        if raw_send:
+            script = "stty raw -echo; echo run; /bin/dd bs=1 count=8 of=typed 2>/dev/null; wintext >seen"
+        proc = sp.Popen([prefix / "bin/9term", "-s" if raw_send else "-cs", "-W", "740x440", "/bin/sh", "-c",
                          record_listener + script + wait_for_done],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
@@ -247,27 +249,43 @@ def held_eot(prefix):
             screen.x.XSetInputFocus(screen.display, window, 1, 0)
             screen.x.XSync(screen.display, 0)
             screen.escape()
-            screen.type("ab")
-            control(screen, "d")
-            screen.type("c")
+            if raw_send:
+                screen.type("ab\nc")
+                screen.move(17, 7)
+                screen.button(1, True)
+                screen.move(44, 7)
+                screen.button(1, False)
+                screen.move(300, 130)
+                screen.button(2, True)
+                screen.move(300, 215)  # Send
+                screen.button(2, False)
+            else:
+                screen.type("ab")
+                control(screen, "d")
+                screen.type("c")
             time.sleep(.3)
-            check(typed.read_bytes() == b"", "Ctrl-D bypassed hold")
+            check(typed.read_bytes() == b"", "Input bypassed hold")
             screen.escape()
-            time.sleep(.3)
-            check(typed.read_bytes() == b"ab\x04", "Release should send only through Ctrl-D")
-            screen.type("\n")
+            if not raw_send:
+                time.sleep(.3)
+                check(typed.read_bytes() == b"ab\x04", "Release should send only through Ctrl-D")
+                screen.type("\n")
             for _ in range(50):
                 if (cwd / "seen").exists() and (cwd / "seen").read_bytes():
                     break
                 time.sleep(.1)
-            check(typed.read_bytes() == b"ab\x04c\n", "Wrong input after Ctrl-D")
-            check((cwd / "seen").read_bytes() == typed.read_bytes(), "Ctrl-D lost from wintext")
+            if raw_send:
+                check(typed.read_bytes() == b"ab\ncrun\n", "Raw Send preceded editable input")
+                check((cwd / "seen").read_bytes() == b"run\nab\nc", "Raw Send was echoed")
+            else:
+                check(typed.read_bytes() == b"ab\x04c\n", "Wrong input after Ctrl-D")
+                check((cwd / "seen").read_bytes() == typed.read_bytes(), "Ctrl-D lost from wintext")
         finally:
             if not (cwd / "seen").exists() and proc.poll() is None:
                 # Finish dd even on a failed check so the listener can close.
-                screen.type("12345\n")
+                screen.type("12345678\n")
                 screen.escape()
-                screen.type("12345\n")
+                screen.type("12345678\n")
             finish(proc, cwd)
 
 
@@ -577,7 +595,8 @@ if __name__ == "__main__":
     for root in prefixes:
         defaults(root)
         transcript(root)
-        held_eot(root)
+        held_input(root)
+        held_input(root, raw_send=True)
         cooked_input(root)
         plumbing(root)
         raw_input(root)
