@@ -208,6 +208,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
@@ -244,6 +245,11 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 `plan9.venti.Session` dials a TCP or Unix socket and negotiates version
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
+`venti/fmtarenas` overwrites the target file’s arena layout. It preserves
+the first 256 KiB. The default is version 5 with 8192-byte blocks. Version
+4 clears the arena region unless `-Z` is specified. Use an existing,
+pre-sized regular file. Raw devices and symlink targets are rejected.
+
 `plan9.ventiArena` reads version 3 partition maps and version 4 and 5
 arena headers and trailers. `venti/verifyarena` accepts a partition file
 with optional arena names or one raw arena on stdin. It returns a failing
