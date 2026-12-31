@@ -86,6 +86,7 @@ are separate processes and require an installation of their own.
 | `bunzip2 [-cvD] [file ...]` | Decompress bzip2 blocks and verify checksums |
 | `bzip2 [-vcD] [-1-9] [file ...]` | Compress bzip2 blocks, retaining inputs |
 | `zip [-vD] [-1-9] [-f archive] file ...` | Create a ZIP archive on stdout or in a file |
+| `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |

@@ -282,20 +282,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Wr
     return 0;
 }
 
-fn validPath(path: Str) bool {
-    if (std.mem.findAny(u8, path, "\\:\x00") != null) return false;
-    var parts = std.mem.tokenizeScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return false;
-        if (@import("builtin").os.tag == .windows and !std.mem.eql(u8, part, ".") and std.mem.endsWith(u8, part, ".")) return false;
-    }
-    return true;
-}
-
 fn extract(io: Io, it: *std.tar.Iterator, file: std.tar.Iterator.File, mtime: u32, opts: Options) !void {
     // Resolve each parent from an open directory without following symlinks.
     // Keep absolute archive names under the chosen extraction directory.
-    if (!validPath(file.name)) return error.UnsafeArchivePath;
     if (file.kind == .sym_link) {
         std.debug.print("tar: can't make (sym)link {s}\n", .{file.name});
         return;
@@ -303,39 +292,21 @@ fn extract(io: Io, it: *std.tar.Iterator, file: std.tar.Iterator.File, mtime: u3
     const path = std.mem.trim(u8, file.name, "/");
     const directory = file.kind == .directory or std.mem.endsWith(u8, file.name, "/");
     const perms: Io.File.Permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(@intCast((file.mode & 0o777) | @as(u32, if (directory) 0o700 else 0)));
-    var dir = Io.Dir.cwd();
-    var owned = false;
-    defer if (owned) dir.close(io);
-    var parts = std.mem.tokenizeScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, ".")) continue;
-        const last = parts.peek() == null;
-        if (last and !directory) {
-            if (opts.keep) {
-                if (dir.statFile(io, part, .{ .follow_symlinks = false })) |_| return else |err| if (err != error.FileNotFound) return err;
-            }
-            var dest = try dir.createFileAtomic(io, part, .{ .permissions = perms, .replace = !opts.keep });
-            defer dest.deinit(io);
-            var buf: [8192]u8 = undefined;
-            var writer = dest.file.writerStreaming(io, &buf);
-            try it.streamRemaining(file, &writer.interface);
-            try writer.flush();
-            if (opts.times) try dest.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, mtime) * std.time.ns_per_s } } });
-            if (opts.keep) try dest.link(io) else try dest.replace(io);
-        } else {
-            dir.createDir(io, part, if (last) perms else .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
-            const next = try dir.openDir(io, part, .{ .follow_symlinks = false });
-            if (owned) dir.close(io);
-            dir = next;
-            owned = true;
-        }
-    }
+    var dest = try @import("archive.zig").Destination.open(io, path, directory, perms, opts.keep);
+    defer dest.close(io);
+    if (dest.file) |*f| {
+        var buf: [8192]u8 = undefined;
+        var writer = f.file.writerStreaming(io, &buf);
+        try it.streamRemaining(file, &writer.interface);
+        try writer.flush();
+        try dest.finish(io, if (opts.times) mtime else null, opts.keep);
+    } else if (opts.keep) return;
     if (opts.verbose) std.debug.print("{s}\n", .{path});
 }
 
 test "archive paths and prefix selection" {
-    try std.testing.expect(!validPath("a/../outside"));
-    try std.testing.expect(validPath("./foo/bar"));
+    try std.testing.expect(!@import("archive.zig").validPath("a/../outside"));
+    try std.testing.expect(@import("archive.zig").validPath("./foo/bar"));
     try std.testing.expect(matches("src/a", &.{"src"}));
     try std.testing.expect(!matches("src2/a", &.{"src"}));
 }
