@@ -5,20 +5,7 @@ const mem = @import("memdraw.zig");
 const draw = @import("draw.zig");
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
-const Subfont = struct {
-    bits: mem.Image,
-    ascent: i32,
-    table: Str,
-    fn load(a: Alloc, bytes: Str) !Subfont {
-        var r = std.Io.Reader.fixed(bytes);
-        var bits = try mem.readmemimage(a, &r);
-        errdefer bits.deinit();
-        const header = try r.take(36);
-        const n = try std.fmt.parseInt(usize, std.mem.trim(u8, header[0..12], " "), 10);
-        const ascent = try std.fmt.parseInt(i32, std.mem.trim(u8, header[24..36], " "), 10);
-        return .{ .bits = bits, .ascent = ascent, .table = try r.take((n + 1) * 6) };
-    }
-};
+const Subfont = @import("font.zig").Subfont;
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }

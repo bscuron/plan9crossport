@@ -1,0 +1,160 @@
+// Plan 9 font descriptors and packed subfont metrics.
+// The font image is followed by three 12-byte decimal fields and n+1 Fontchars.
+const std = @import("std");
+const mem = @import("memdraw.zig");
+const draw = @import("draw.zig");
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+pub const Subfont = struct {
+    bits: mem.Image,
+    ascent: i32,
+    table: Str,
+    pub fn load(a: Alloc, bytes: Str) !Subfont {
+        var r = std.Io.Reader.fixed(bytes);
+        var bits = try mem.readmemimage(a, &r);
+        errdefer bits.deinit();
+        const header = try r.take(36);
+        const n = try std.fmt.parseInt(usize, std.mem.trim(u8, header[0..12], " "), 10);
+        if (n > 65536) return error.BadSubfont;
+        const ascent = try std.fmt.parseInt(i32, std.mem.trim(u8, header[24..36], " "), 10);
+        return .{ .bits = bits, .ascent = ascent, .table = try r.take((n + 1) * 6) };
+    }
+};
+
+const Io = std.Io;
+pub const Glyph = struct {
+    image: mem.Image,
+    rect: draw.Rectangle,
+    bearing: i32,
+    advance: i32,
+    baseline: i32,
+
+    pub fn render(g: Glyph, dst: mem.Image, origin: draw.Point, clip: draw.Rectangle, color: u32) void {
+        var y = g.rect.min.y;
+        while (y < g.rect.max.y) : (y += 1) {
+            var x = g.rect.min.x;
+            while (x < g.rect.max.x) : (x += 1) {
+                const point = draw.Pt(origin.x + g.bearing + (x - g.rect.min.x), origin.y + g.baseline + y);
+                if (!draw.ptinrect(point, clip) or !draw.ptinrect(point, dst.r) or !draw.ptinrect(point, dst.clipr)) continue;
+                const alpha = g.image.rgba(draw.Pt(x, y)) >> 24;
+                if (alpha == 0) continue;
+                const bg = dst.rgba(point);
+                var result: u32 = 0;
+                inline for (.{ 0, 8, 16, 24 }) |shift| {
+                    const mixed = (((color >> shift) & 255) * alpha + ((bg >> shift) & 255) * (255 - alpha) + 127) / 255;
+                    result |= mixed << shift;
+                }
+                dst.put(point, mem.encode(dst.chan, result));
+            }
+        }
+    }
+};
+const Range = struct {
+    low: u21,
+    high: u21,
+    offset: u16,
+    path: Str,
+    sub: ?Subfont = null,
+    missing: bool = false,
+};
+pub const Font = struct {
+    arena: std.heap.ArenaAllocator,
+    io: Io,
+    height: i32,
+    ascent: i32,
+    ranges: []Range,
+
+    pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const descriptor = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+        var lines = std.mem.splitScalar(u8, descriptor, '\n');
+        var height: i32 = 0;
+        var ascent: i32 = 0;
+        var ranges: std.ArrayList(Range) = .empty;
+        while (lines.next()) |line| {
+            var cols = std.mem.tokenizeAny(u8, line, " \t\r");
+            const first = cols.next() orelse continue;
+            if (first[0] == '#') continue;
+            const second = cols.next() orelse return error.BadFont;
+            if (height == 0) {
+                height = try std.fmt.parseInt(u16, first, 10);
+                ascent = try std.fmt.parseInt(u16, second, 10);
+                if (height <= 0 or ascent > height) return error.BadFont;
+                continue;
+            }
+            const third = cols.next() orelse return error.BadFont;
+            const fourth = cols.next();
+            const filename = fourth orelse third;
+            const low = try std.fmt.parseInt(u21, first, 0);
+            const high = try std.fmt.parseInt(u21, second, 0);
+            if (high < low) return error.BadFont;
+            try ranges.append(a, .{ .low = low, .high = high, .offset = if (fourth == null) 0 else try std.fmt.parseInt(u16, third, 0), .path = if (std.fs.path.isAbsolute(filename)) filename else try std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse ".", filename }) });
+        }
+        if (ranges.items.len == 0) return error.BadFont;
+        return .{ .arena = arena, .io = io, .height = height, .ascent = ascent, .ranges = ranges.items };
+    }
+    pub fn deinit(f: *Font) void {
+        f.arena.deinit();
+        f.* = undefined;
+    }
+    fn read(f: *Font, path: Str) !Subfont {
+        const a = f.arena.allocator();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        for ([_]Str{ "", ".3", ".2", ".1", ".0" }) |suffix| {
+            const file = try std.fmt.bufPrint(&buf, "{s}{s}", .{ path, suffix });
+            const bytes = Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25)) catch |err| if (err == error.FileNotFound) continue else return err;
+            return Subfont.load(a, bytes);
+        }
+        return error.FileNotFound;
+    }
+    pub fn glyph(f: *Font, rune: u21) !?Glyph {
+        for (f.ranges) |*r| {
+            if (rune < r.low or rune > r.high or r.missing) continue;
+            if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {
+                error.FileNotFound => {
+                    r.missing = true;
+                    continue;
+                },
+                else => return err,
+            };
+            const sf = &r.sub.?;
+            const index = @as(usize, rune - r.low) + r.offset;
+            if (index + 1 >= sf.table.len / 6) continue;
+            const ch = sf.table[6 * index ..];
+            if (ch[5] == 0) continue;
+            const rect = draw.Rect(std.mem.readInt(u16, ch[0..2], .little), ch[2], std.mem.readInt(u16, ch[6..8], .little), ch[3]);
+            if (!draw.rectinrect(rect, sf.bits.r)) return error.BadSubfont;
+            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i8, @bitCast(ch[4])), .advance = ch[5], .baseline = f.ascent - sf.ascent };
+        }
+        return if (rune == 0) null else f.glyph(0);
+    }
+    pub fn runeWidth(f: *Font, rune: u21) !i32 {
+        return if (try f.glyph(rune)) |g| g.advance else 0;
+    }
+    pub fn stringWidth(f: *Font, s: Str) !i32 {
+        var width: i32 = 0;
+        var rest = s;
+        while (@import("utf.zig").decode(rest)) |r| {
+            width = try std.math.add(i32, width, try f.runeWidth(r.value));
+            rest = rest[r.width..];
+        }
+        return width;
+    }
+};
+
+test "fixed Unicode subfonts, measurement and clipped rendering" {
+    var f = try Font.open(std.testing.io, std.testing.allocator, "src/font/fixed/unicode.9x15.font");
+    defer f.deinit();
+    try std.testing.expectEqual(27, try f.stringWidth("Aλé"));
+    var dst = try mem.Image.init(std.testing.allocator, draw.Rect(0, 0, 20, 20), draw.GREY8);
+    defer dst.deinit();
+    (try f.glyph('A')).?.render(dst, draw.Pt(1, 1), draw.Rect(0, 0, 6, 20), 0xffffffff);
+    var ink: usize = 0;
+    for (dst.data, 0..) |pixel, i| if (pixel != 0) {
+        try std.testing.expect(i % 20 < 6);
+        ink += 1;
+    };
+    try std.testing.expect(ink != 0);
+}
