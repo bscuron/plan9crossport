@@ -142,8 +142,8 @@ pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
             else => return error.Usage,
         };
     }
-    if (args.len != i + 1 or !std.mem.startsWith(u8, args[i], "unix!")) return error.Usage;
-    var service = try post.listenPath(io, a, args[i][5..]);
+    if (args.len != i + 1) return error.Usage;
+    var service = try post.Listener.init(io, a, args[i]);
     defer service.deinit(io);
     var rb: [lib.max_frame]u8 = undefined;
     var wb: [lib.max_frame]u8 = undefined;

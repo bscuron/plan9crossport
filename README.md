@@ -174,7 +174,7 @@ are separate processes and require an installation of their own.
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
-| `9pserve [-nuv] [-c address] [-M msize] unix!path` | Share one upstream 9P stream over a local socket |
+| `9pserve [-nuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
@@ -247,7 +247,9 @@ packs whole directory records and tracks the offset of the next read.
 `mntgen -s service` uses this interface to expose a dynamic directory in
 the namespace. Native mounting under `/n` remains pending.
 
-`9pserve` runs in the foreground. It exchanges upstream messages on
+`9pserve` runs in the foreground. Specify the listener as `unix!path` or
+`tcp!127.0.0.1!port` for local clients. The service has no transport
+encryption. It exchanges upstream messages on
 standard input and output unless `-c` selects a Unix socket or TCP address.
 Use `-M` only for a previously negotiated stream. Each local client gets
 its own fid space. The upstream connection handles one request at a time,
