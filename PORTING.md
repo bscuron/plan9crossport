@@ -269,7 +269,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
 | `src/cmd/zerotrunc.c` | 1 | Partial |
-| `src/lib9` | 180 | Partial (UTF rune I/O, classification and case mapping. tests/runetype.sh compares every code point with the pinned lib9 tables) |
+| `src/lib9` | 180 | Partial (UTF rune I/O, classification, case mapping, bounded UTF copies, lengths, searches and rune string operations. tests/runetype.sh compares every code point and multibyte truncation with the pinned lib9) |
 | `src/lib9p` | 15 | Partial (framed request dispatch, directory read offsets and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
