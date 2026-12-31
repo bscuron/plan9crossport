@@ -87,7 +87,24 @@ const Pipe = struct {
         };
     }
 };
-pub const Result = struct { out: Str = "", diagnostics: Str = "", success: bool = false };
+pub const Result = struct {
+    out: Str = "",
+    diagnostics: Str = "",
+    // Acme appends a failed command's status as a selected warning
+    // after any terminal output. Sam consumes one diagnostics stream.
+    status: Str = "",
+    success: bool = false,
+
+    fn finish(a: std.mem.Allocator, job: Request, term: std.process.Child.Term, out: Str, diagnostics: Str) !Result {
+        const status = try statusText(a, job, term);
+        return .{
+            .out = out,
+            .diagnostics = if (job.acme_status or status.len == 0) diagnostics else try std.mem.concat(a, u8, &.{ diagnostics, status }),
+            .status = if (job.acme_status) status else "",
+            .success = term.success(),
+        };
+    }
+};
 fn feed(io: Io, file: Io.File, data: Str) anyerror!void {
     defer file.close(io);
     file.writeStreamingAll(io, data) catch |err| if (err != error.BrokenPipe) return err;
@@ -135,7 +152,7 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
         if (job.control) |control| control.detach(io);
         const term = try child.wait(io);
         if (feeder) |*f| try f.await(io);
-        return .{ .diagnostics = try statusText(a, job, term), .success = term.success() };
+        return Result.finish(a, job, term, "", "");
     }
     var storage: Io.File.MultiReader.Buffer(2) = undefined;
     var streams: Io.File.MultiReader = undefined;
@@ -157,8 +174,7 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
     if (job.control) |control| control.detach(io);
     const term = try child.wait(io);
     if (feeder) |*f| try f.await(io);
-    const status = try statusText(a, job, term);
-    return .{ .out = try streams.toOwnedSlice(0), .diagnostics = try std.mem.concat(a, u8, &.{ streams.reader(1).buffered(), status }), .success = term.success() };
+    return Result.finish(a, job, term, try streams.toOwnedSlice(0), try streams.toOwnedSlice(1));
 }
 
 fn statusText(a: std.mem.Allocator, job: Request, term: std.process.Child.Term) !Str {
