@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
+const chart = @import("scat/chart.zig");
 const records = @import("scat/record.zig");
 const tables = @import("scat/tables.zig");
 const Record = records.Record;
@@ -79,6 +80,8 @@ const Session = struct {
     scratch: List = .empty,
     planets: [12]Record = undefined,
     nplanets: usize = 0,
+    sidereal: f64 = 0,
+    latitude: f64 = 0,
     gamma: f64 = 0,
     offsets: []usize = &.{},
     fn file(self: *Session, comptime base: Str) !Str {
@@ -176,8 +179,16 @@ const Session = struct {
         var result = Writer.Allocating.init(alloc);
         _ = try @import("astro.zig").runWithInput(self.io, alloc, env, args.items, input, &result.writer);
         if (!initial) try self.out.writeAll(result.written());
-        var lines = std.mem.splitScalar(u8, result.written(), '\n');
-        try self.out.print("{s}\n", .{lines.next() orelse return});
+        try self.readPositions(result.written());
+    }
+    fn readPositions(self: *Session, data: Str) !void {
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        const header = lines.next() orelse return;
+        try self.out.print("{s}\n", .{header});
+        var location = std.mem.tokenizeScalar(u8, header, ' ');
+        for (0..5) |_| _ = location.next();
+        self.sidereal = records.parseAngle(location.next() orelse "");
+        self.latitude = records.parseAngle(location.next() orelse "");
         self.nplanets = 0;
         while (lines.next()) |line| {
             if (line.len < 11 or self.nplanets == self.planets.len) break;
@@ -249,6 +260,38 @@ const Session = struct {
         self.list.items.len = n;
         try self.show(false);
     }
+    fn expand(self: *Session, arg: Str) !void {
+        const delta = if (arg.len == 0) 0 else std.fmt.parseInt(u8, arg, 10) catch return std.debug.print("syntax error in expand\n", .{});
+        try self.flat();
+        if (self.list.items.len == 0) return self.show(false);
+        const field = chart.Field.bounds(self.list.items, records.real(delta));
+        try field.print(self.out);
+        var keep: usize = 0;
+        for (self.list.items) |r| if (r.kind == .planet) {
+            self.list.items[keep] = r;
+            keep += 1;
+        };
+        self.list.items.len = keep;
+        // A quarter-degree grid covers the coarser patches near the poles too.
+        var seen: [92054]bool = @splat(false);
+        var x = field.left;
+        while (x <= @min(field.left + 360, field.right)) : (x += 0.25) {
+            var y = field.low;
+            while (y <= field.high) : (y += 0.25) {
+                const index = records.patch(@mod(x, 360), y) orelse continue;
+                if (index < seen.len) seen[index] = true;
+            }
+        }
+        for (seen, 0..) |yes, index| if (yes) try self.append(try self.patchData(index));
+        try self.flat();
+        keep = 0;
+        for (self.list.items) |r| if (field.contains(r)) {
+            self.list.items[keep] = r;
+            keep += 1;
+        };
+        self.list.items.len = keep;
+        try self.show(false);
+    }
     fn lookup(self: *Session, env: *const Env, input: *Reader, line: Str) !void {
         var s = trim(line);
         var reset = true;
@@ -266,6 +309,11 @@ const Session = struct {
             if (self.list.items.len == 0) return std.debug.print("no records\n", .{});
             try self.flat();
             return self.show(false);
+        }
+        if (tail(s, "expand")) |arg| return self.expand(arg);
+        if (tail(s, "plot")) |options| {
+            try self.flat();
+            return chart.render(self.arena, self.out, self.list.items, options, self.sidereal, self.latitude);
         }
         if (tail(s, "astro")) |flags| return self.astronomy(env, input, flags, false);
         if (tail(s, "gamma")) |rest| {
@@ -394,15 +442,35 @@ test "scat named records, Messier index, flat and filtering" {
     try session.lookup(&env, &stdin, "drop galaxy");
     try std.testing.expectEqualStrings("NGC1 \"Orion\"\nNGC1 \"Orion\"\nNGC1\n3 items\n3 items\nempty\n", out.written());
 }
-test "scat reads astro input from the current command stream" {
+test "scat reads astro positions and observer coordinates" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var out = Writer.Allocating.init(a);
     var session = Session{ .io = std.testing.io, .arena = a, .dir = ".", .out = &out.writer };
     var env = Env.init(a);
-    var stdin = Reader.fixed("2024 4 8 18 0\n40 74 0\n");
-    try session.astronomy(&env, &stdin, "-dl", true);
+    var stdin = Reader.fixed("");
+    try session.readPositions("2024  4  8 18:00:00 GMT  2h13m57s +40°00'00\" +74°00'00\"    0\n   The sun  1h11m34s +07°35'09\"  207.4634   54.7118  959.7721  0.3384\n");
+    try std.testing.expectEqual(40, session.latitude);
     try session.lookup(&env, &stdin, "sun");
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "sun\t1h11m34.0s +7°35'09.0\" 207.46° 54.71° 15'59.8\" 0.3384\n"));
+}
+
+test "sky chart wraps across midnight, renders a zenith-up image" {
+    const items = [_]Record{
+        .{ .kind = .planet, .index = 0, .name = "sun", .ra = 359.7, .dec = 10, .semi = 960 },
+        .{ .kind = .planet, .index = 1, .name = "moon", .ra = 0.5, .dec = 11, .semi = 982 },
+    };
+    const f = chart.Field.bounds(&items, 0);
+    try std.testing.expect(f.contains(items[0]) and f.contains(items[1]));
+    try std.testing.expectEqual(2.5, f.right - f.left);
+    const alloc = std.testing.allocator;
+    var out = Writer.Allocating.init(alloc);
+    defer out.deinit();
+    try chart.render(alloc, &out.writer, &items, "dx 180 dy 160 zenithup", 172, 40);
+    var reader = Io.Reader.fixed(out.written());
+    var image = try @import("memdraw.zig").readmemimage(alloc, &reader);
+    defer image.deinit();
+    try std.testing.expectEqual(180, image.r.max.x);
+    try std.testing.expectEqual(160, image.r.max.y);
 }
