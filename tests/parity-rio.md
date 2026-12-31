@@ -95,3 +95,8 @@ hidden-window restoration passed on both managers.
   until motion and canceled pulls across the far edge. A separate
   XLowerWindow request lowered the client in Zig while the reference
   ignored it. Both builds passed after the gesture and stacking fixes.
+* RIO-28 and 32. A 50-character hidden client name made the reference
+  menu 458 pixels wide. Zig truncated at 30 bytes and 278 pixels.
+  Shift-Control and button 2 displayed a 647×20 version popup in the
+  reference and a 35×36 desktop menu in the port. The probes now agree.
+  X11 ImageText8 labels are still limited to 255 bytes.
