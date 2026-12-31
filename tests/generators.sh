@@ -4,7 +4,7 @@ set -eu
 nine=${NINE:-zig-out/bin/9}
 bin=$(cd "$(dirname "$nine")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp"/scanner.l "$tmp"/lex.yy.c "$tmp"/scanner "$tmp"/copy.c "$tmp"/calc.y "$tmp"/calc.tab.c "$tmp"/calc.tab.h "$tmp"/calc.output "$tmp"/calc "$tmp"/numbers.l "$tmp"/tokens.c "$tmp"/expected "$tmp"/actual; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp"/scanner.l "$tmp"/lex.yy.c "$tmp"/scanner "$tmp"/grammar.o "$tmp"/y.tab.c "$tmp"/y.tab.h "$tmp"/figure "$tmp"/tpic "$tmp"/copy.c "$tmp"/calc.y "$tmp"/calc.tab.c "$tmp"/calc.tab.h "$tmp"/calc.output "$tmp"/calc "$tmp"/numbers.l "$tmp"/tokens.c "$tmp"/expected "$tmp"/actual; rmdir "$tmp"' EXIT
 cd "$tmp"
 cat >scanner.l <<'LEX'
 %s BODY
@@ -68,6 +68,8 @@ if test -n "${PLAN9:-}" && test -x "$PLAN9/bin/yacc"; then
             "$PLAN9/bin/yacc" -S -o copy.c "$file" >expected
             "$bin/yacc" -S -o calc.tab.c "$file" >actual
             cmp expected actual
+            "$bin/yacc" -Sd "$file" >actual
+            cc -std=gnu99 -w -I. -I"$(dirname "$file")" -I"$PLAN9/include" -c y.tab.c -o grammar.o
             rm -f expected actual
         fi
     done
@@ -115,3 +117,29 @@ cc -std=c99 lex.yy.c -o scanner
 printf 'abcc aaaa z\nabc\n' | ./scanner >actual
 printf 'head(ab)full(abcc)next(abcc)head(ab)full(abc)next(abc)short(ab)cc cut(aaa)a bad(z)z\nhead(ab)full(abc)next(abc)short(ab)c\n' >expected
 cmp expected actual
+
+# Compile the original tpic grammar and scanner together with the pinned
+# support sources. This exercises custom input/unput, YYSTYPE and negative EOF.
+if test -n "${PLAN9:-}" && test -x "$PLAN9/bin/tpic" && test -r "$PLAN9/src/cmd/tpic/picl.l"; then
+    source_dir="$PLAN9/src/cmd/tpic"
+    "$bin/9" yacc -Sd "$source_dir/picy.y" >actual
+    "$bin/9" lex "$source_dir/picl.l"
+    set -- y.tab.c lex.yy.c
+    for source in arcgen blockgen boxgen circgen for input linegen main misc movegen pltex print symtab tex textgen; do
+        set -- "$@" "$source_dir/$source.c"
+    done
+    cc -w -std=gnu99 -I. -I"$source_dir" -I"$PLAN9/include" "$@" -lm -o tpic
+    cat >figure <<'FIG'
+.PS
+box "test"; arrow; circle radius 0.2
+.PE
+.PS
+x = 0.5
+line up x then right 1.25
+ellipse "value"
+.PE
+FIG
+    "$PLAN9/bin/tpic" <figure >expected
+    ./tpic <figure >actual
+    cmp expected actual
+fi
