@@ -20,13 +20,13 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Node = struct {
+pub const Node = struct {
     parent: usize,
     stat: p.Stat,
     data: std.ArrayList(u8) = .empty,
     opens: usize = 0,
 
-    fn init(a: Alloc, parent: usize, stat: p.Stat) !Node {
+    pub fn init(a: Alloc, parent: usize, stat: p.Stat) !Node {
         var s = stat;
         s.name = try a.dupe(u8, s.name);
         errdefer a.free(s.name);
@@ -37,18 +37,18 @@ const Node = struct {
         s.muid = try a.dupe(u8, s.muid);
         return .{ .parent = parent, .stat = s };
     }
-    fn deinit(n: *Node, a: Alloc) void {
+    pub fn deinit(n: *Node, a: Alloc) void {
         for ([_]Str{ n.stat.name, n.stat.uid, n.stat.gid, n.stat.muid }) |s| a.free(s);
         n.data.deinit(a);
     }
-    fn isDir(n: *const Node) bool {
+    pub fn isDir(n: *const Node) bool {
         return n.stat.mode & dir != 0;
     }
     fn permits(n: *const Node, user: Str, bit: u32) bool {
         return n.stat.mode & bit != 0 or (eq(n.stat.gid, user) and n.stat.mode & (bit << 3) != 0) or
             (eq(n.stat.uid, user) and n.stat.mode & (bit << 6) != 0);
     }
-    fn resize(n: *Node, a: Alloc, len: usize) !void {
+    pub fn resize(n: *Node, a: Alloc, len: usize) !void {
         const old = n.data.items.len;
         try n.data.resize(a, len);
         if (len > old) @memset(n.data.items[old..], 0);

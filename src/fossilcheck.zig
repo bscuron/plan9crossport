@@ -131,6 +131,27 @@ const Checker = struct {
     }
 };
 
+/// Validate ownership before a local copy-on-write transaction. Closed,
+/// shared and archived blocks need epoch-aware reclamation.
+pub fn owned(a: Alloc, r: fs.Reader) ![]u8 {
+    const im = &r.image;
+    if (im.super.high != im.super.low or im.super.current != fs.nil or im.super.next != fs.nil) return error.EpochHistory;
+    const seen = try a.alloc(u8, im.header.count());
+    errdefer a.free(seen);
+    @memset(seen, 0);
+    var buf: [512]u8 = undefined;
+    var sink = Io.Writer.Discarding.init(&buf);
+    var checker = Checker{ .a = a, .out = &sink.writer, .r = r, .epoch = im.super.high, .verbose = false, .seen = seen };
+    try checker.epochs();
+    for (seen, 0..) |*mark, i| {
+        const label = try im.label(@intCast(i));
+        if (label.state == 0 and mark.* == 0) continue;
+        if (mark.* == 0 or label.state != fs.Label.allocated or label.epoch != im.super.high) return error.UnsupportedLabel;
+        mark.* = 1;
+    }
+    return seen;
+}
+
 pub fn check(a: Alloc, r: fs.Reader, verbose: bool, out: *Io.Writer) !void {
     const seen = try a.alloc(u8, r.image.header.count());
     defer a.free(seen);
