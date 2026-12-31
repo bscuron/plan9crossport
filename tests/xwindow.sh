@@ -84,8 +84,8 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xkey.keycode=XKeysymToKeycode(d,'a');
                     XSendEvent(d,w,False,KeyPressMask,&e);
                     e.xbutton.type=ButtonPress;
-                    e.xbutton.x=acme?181:4;
-                    e.xbutton.y=7;
+                    e.xbutton.x=acme?142:4;
+                    e.xbutton.y=acme?39:7;
                     e.xbutton.button=acme?2:1;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
                     XSync(d,False);

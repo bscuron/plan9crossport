@@ -109,6 +109,17 @@ test "installed acme opens a visible window without a namespace or explicit disp
         _ = editor.wait(io) catch {};
     };
     const h = try acmeWindow(editor.id.?);
+    // A middle click on Newcol should draw a central divider on the
+    // original 800-pixel client. Check the real client pixels, then resize.
+    try t.expect(PostMessageW(h, 0x207, 16, (5 << 16) | 20) != 0);
+    try t.expect(PostMessageW(h, 0x208, 0, (5 << 16) | 20) != 0);
+    for (0..100) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 399, 120) == 0 and GetPixel(dc, 398, 120) == 0xeaffff and GetPixel(dc, 400, 120) == 0xeaffff) break;
+    } else return error.AcmeMissingDivider;
+    try t.expect(SetWindowPos(h, null, 0, 0, 580, 400, 6) != 0);
     // Allow late namespace errors to surface before closing.
     try t.expectEqual(258, WaitForSingleObject(editor.id.?, 500));
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
