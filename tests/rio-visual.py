@@ -459,12 +459,15 @@ def reshape_checks(screen):
     screen.move(1110, 565)
     screen.button(3, True)
     cursor("box", "box")
-    screen.move(915, 420)
-    screen.move(715, 265)
-    cursor("reverse", "box")
-    preview = screen.snapshot("reshape-reverse")
-    check_outline(preview, *smaller)
-    check_frame(preview, *second, False)
+    # Repeatedly expose the lower corners by shrinking and expanding.
+    # A single sample can miss a stale square copied from the client.
+    for _ in range(3):
+        screen.move(915, 420)
+        screen.move(715, 265)
+        cursor("reverse", "box")
+        preview = screen.snapshot("reshape-reverse")
+        check_outline(preview, *smaller)
+        check_frame(preview, *second, False)
     screen.button(3, False)
     screen.move(850, 380)
     cursor("released", "second")

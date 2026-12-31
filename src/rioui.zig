@@ -395,9 +395,12 @@ pub fn preview(_: HWND, x: i32, y: i32, width: i32, height: i32) void {
     const thickness: i32 = if (nostalgia) 3 else 4;
     const dx = @min(width, thickness);
     const dy = @min(height, thickness);
+    // Each pixel belongs to exactly one window. Overlapping the ends
+    // lets Wine copy client pixels over the corners on reverse sweeps.
+    const side = @max(0, height - dy * 2);
     const boxes = [_][4]i32{
-        .{ x, y, width, dy },  .{ x, y + height - dy, width, dy },
-        .{ x, y, dx, height }, .{ x + width - dx, y, dx, height },
+        .{ x, y, width, dy },     .{ x, y + @max(dy, height - dy), width, @min(dy, height - dy) },
+        .{ x, y + dy, dx, side }, .{ x + @max(dx, width - dx), y + dy, @min(dx, width - dx), side },
     };
     for (&edges, boxes) |*edge, b| {
         if (edge.* == null) edge.* = CreateWindowExW(0x080000a8, edge_class, wide(""), 0x80000000, b[0], b[1], b[2], b[3], null, null, instance, null) orelse return clearOutline();
@@ -406,10 +409,10 @@ pub fn preview(_: HWND, x: i32, y: i32, width: i32, height: i32) void {
     // lower the outline along with it when another client gains focus.
     var batch = BeginDeferWindowPos(4);
     for (edges, boxes) |edge, b| {
-        batch = DeferWindowPos(batch orelse break, edge.?, topmost, b[0], b[1], b[2], b[3], 0x50);
+        batch = DeferWindowPos(batch orelse break, edge.?, topmost, b[0], b[1], b[2], b[3], 0x150);
     }
     if (batch == null or EndDeferWindowPos(batch.?) == 0) {
-        for (edges, boxes) |edge, b| _ = SetWindowPos(edge.?, topmost, b[0], b[1], b[2], b[3], 0x50);
+        for (edges, boxes) |edge, b| _ = SetWindowPos(edge.?, topmost, b[0], b[1], b[2], b[3], 0x150);
     }
     for (edges) |edge| _ = UpdateWindow(edge.?);
 }
