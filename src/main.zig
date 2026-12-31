@@ -92,6 +92,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .units => return @import("units.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .plot => return @import("plot.zig").run(io, alloc, args, out),
         .lpsend, .lpdsend => return @import("lpwire.zig").run(io, alloc, args, cmd == .lpdsend, out),
+        .lpdaemon => return @import("lpdaemon.zig").run(io, alloc, env, out),
         .lp => return @import("lp.zig").run(io, alloc, env, args, out),
         .tr2post => return @import("tr2post.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .psdownload, .psfonts => return @import("psdownload.zig").run(io, alloc, env.get("PLAN9"), args, cmd == .psfonts, out),

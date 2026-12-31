@@ -30,3 +30,16 @@ printf 'p1\ns10\nf1\ncA\n' | "$nine" lp -d stream -p tr2post -L -c 2 > "$PLAN9/p
 grep -q '/landscape true def' "$PLAN9/post"
 grep -q '/#copies 2 store' "$PLAN9/post"
 grep -q '(A) 0 0 w' "$PLAN9/post"
+# Both protocols share the same queue. Verify handshakes and byte counts.
+printf '%s\n' '-dlocal -Mhost -uuser' 3 > "$PLAN9/request"
+printf 'a\000b\000' >> "$PLAN9/request"
+"$nine" lpdaemon < "$PLAN9/request" > "$PLAN9/ack"
+printf '\000\000' > "$PLAN9/expected"
+cmp "$PLAN9/expected" "$PLAN9/ack"
+printf '\002local\n\0033 dfA023host\na\000b\000\00224 cfA023host\nHhost\nPuser\nodfA023host\n\000' | "$nine" lpdaemon > "$PLAN9/ack"
+printf '\000\000\000\000\000' > "$PLAN9/expected"
+cmp "$PLAN9/expected" "$PLAN9/ack"
+printf '\004local\n' | "$nine" lpdaemon > "$PLAN9/status"
+test "$(grep -c '^host[0-9].*user[[:space:]]0[[:space:]]3$' "$PLAN9/status")" -eq 2
+printf 'a\000b' > "$PLAN9/expected"
+for file in "$PLAN9"/lp/queue/local/*.1; do cmp "$PLAN9/expected" "$file"; done

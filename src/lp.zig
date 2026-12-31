@@ -221,6 +221,12 @@ fn listProcesses(io: Io, a: Alloc, lib: Io.Dir, out: *Io.Writer) !void {
     for (names.items) |name| try out.print("{s}\n", .{name});
 }
 pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, out: *Io.Writer) !u8 {
+    return submit(io, gpa, env, args, out, null);
+}
+
+// Incoming jobs supply bytes directly. Never treat a remote argument as a local
+// input path, reprocess remote ditroff requests or relay them to another host.
+pub fn submit(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, out: *Io.Writer, received: ?Str) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -230,7 +236,12 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
     const hostname: Str = if (windows) env.get("COMPUTERNAME") orelse "gnot" else std.posix.gethostname(&hostbuf) catch "gnot";
     const host = env.get("sysname") orelse hostname[0 .. std.mem.findScalar(u8, hostname, '.') orelse hostname.len];
     var opt: Options = .{ .origin = host, .user = env.get("user") orelse env.get("USER") orelse env.get("USERNAME") orelse "none", .dest = env.get("LPDEST") orelse "", .process = env.get("LPPROC") };
+    if (received != null) opt.user = "daemon";
     const files = args[try opt.parse(a, args)..];
+    if (received != null) {
+        if (files.len != 0 or opt.reset or !component(opt.dest) or eq(opt.dest, "?")) return error.InvalidRequest;
+        opt.process = "noproc";
+    }
     const libpath = try std.fs.path.join(a, &.{ root, "lp" });
     const lib = try Io.Dir.cwd().openDir(io, libpath, .{});
     defer lib.close(io);
@@ -257,6 +268,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
         std.debug.print("device {s} is not in {s}/devices\n", .{ opt.dest, libpath });
         return 1;
     };
+    if (received != null and (!eq(dev.host, host) or !eq(dev.spooler, "generic") or eq(dev.status, "lpd"))) return error.InvalidRequest;
     if (opt.kill or opt.query) {
         const method = if (opt.kill) dev.kill else dev.status;
         if (eq(method, "-")) {
@@ -279,7 +291,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
     const remote = !direct and !bsd and !eq(dev.host, host);
     if (remote and (opt.kill or opt.query)) {
         const line = try a.print("-d{s} -{c}", .{ dev.name, if (opt.kill) @as(u8, 'k') else @as(u8, 'q') });
-        const ids = if (!opt.kill) "" else if (files.len == 0) try stdin(io, a) else try std.mem.join(a, " ", files);
+        const ids = if (!opt.kill) "" else if (files.len == 0) received orelse try stdin(io, a) else try std.mem.join(a, " ", files);
         try (Request{ .options = line }).send(io, a, dev.host, ids, out);
         return 0;
     }
@@ -289,7 +301,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
         const path = try std.fs.path.join(a, &.{ "queue", dev.name });
         if (!opt.kill and !opt.query) {
             if (!eq(dev.spooler, "generic")) return error.UnsupportedSpooler;
-            try out.print("{s} {s}\n", .{ host, dev.host });
+            if (received == null) try out.print("{s} {s}\n", .{ host, dev.host });
             try lib.createDirPath(io, path);
         }
         const dir = lib.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
@@ -298,7 +310,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
         };
         q = .{ .io = io, .a = a, .dir = dir };
         if (opt.kill) {
-            var ids = std.mem.tokenizeAny(u8, if (files.len == 0) try stdin(io, a) else try std.mem.join(a, " ", files), " \t\n\r");
+            var ids = std.mem.tokenizeAny(u8, if (files.len == 0) received orelse try stdin(io, a) else try std.mem.join(a, " ", files), " \t\n\r");
             const jobs = try q.?.jobs();
             while (ids.next()) |id| for (jobs) |job| {
                 if (!eq(job.id, id)) continue;
@@ -321,7 +333,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args, 
         var buf = std.heap.ArenaAllocator.init(gpa);
         defer buf.deinit();
         const b = buf.allocator();
-        const input = if (eq(file, "-")) try stdin(io, b) else try Io.Dir.cwd().readFileAlloc(io, file, b, .unlimited);
+        const input = received orelse if (eq(file, "-")) try stdin(io, b) else try Io.Dir.cwd().readFileAlloc(io, file, b, .unlimited);
         const data = try process(io, b, root, opt, dev, input);
         if (bsd) {
             const request: Request = .{ .printer = dev.output, .origin = opt.origin, .user = opt.user, .kind = 'f' };

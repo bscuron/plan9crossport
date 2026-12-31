@@ -136,6 +136,7 @@ are separate processes and require an installation of their own.
 | `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
 | `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
 | `lpsend address` and `lpdsend [options] host [file]` | Submit jobs to Plan 9 and BSD line-printer services |
+| `lpdaemon` | Receive a single Plan 9 or BSD line-printer connection on standard input and output for a local generic queue |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
 | `tr2post [options] [files ...]` | Convert UTF device troff output into PostScript |
 | `psdownload [options] [files ...]` and `psfonts` | Embed fonts named in PostScript document comments |
