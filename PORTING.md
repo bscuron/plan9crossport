@@ -127,7 +127,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9term` | 22 | Partial (X11 9term, PTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection and middle-button send. Tested on OpenBSD. Acme win, menus, completion, resizing, wintext socket and other displays pending) |
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
-| `src/cmd/acme` | 37 | Partial (9P window service and optional single-pane X11 editing, main and alternate fonts, tab widths, Unicode addresses, selection, body, tag, event and control files. Get and Put check for unsaved or conflicting changes. Columns, command execution and full control language pending) |
+| `src/cmd/acme` | 37 | Partial (9P window service and optional single-pane X11 and Win32 editing, main and alternate fonts, tab widths, Unicode addresses, selection, body, tag, event and control files. Get and Put check for unsaved or conflicting changes. Columns, command execution and full control language pending) |
 | `src/cmd/acmeevent.c` | 1 | Partial |
 | `src/cmd/ascii.c` | 1 | Partial (diagnostic prefix differs, native validation pending) |
 | `src/cmd/astro` | 32 | Partial (positions, events, occultations, local time. Equal-time event order, extreme dates and malformed input may differ. Upstream satellite list is empty) |
@@ -154,7 +154,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
-| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching and strings. Optional local X11 presentation, keyboard and mouse. Resize, window stacking and other native backends pending) |
+| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching and strings. Optional local X11 and Win32 presentation, keyboard and mouse. Resize, window stacking and macOS backend and Windows runtime testing pending) |
 | `src/cmd/dial.c` | 1 | Pending |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
@@ -164,7 +164,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, line limits, some error cases and interactive shell behavior differ) |
 | `src/cmd/eqn` | 26 | Partial (inline and display expressions, fractions, scripts, radicals. Matrices, accents, limits, sizing and device tuning pending) |
-| `src/cmd/faces` | 7 | Partial (dblook, 48-pixel face loading, offscreen contact sheets, X11 browsing, history and showmail. Live seemail events and resizing pending) |
+| `src/cmd/faces` | 7 | Partial (dblook, 48-pixel face loading, offscreen contact sheets, X11 and Win32 browsing, history and showmail. Live seemail events and resizing pending) |
 | `src/cmd/factor.c` | 1 | Pending |
 | `src/cmd/file.c` | 1 | Partial (host device types and rare headers need further checks) |
 | `src/cmd/fmt.c` | 1 | Partial |
@@ -188,7 +188,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/index` | 20 | Partial (make.index in memory. Standalone stages and intermediate files pending) |
 | `src/cmd/ip` | 50 | Pending |
 | `src/cmd/join.c` | 1 | Partial (implements documented -v, uses OpenBSD line length limit) |
-| `src/cmd/jpg` | 32 | Partial (Huffman sequential and progressive jpg with field merging, ico and toico, yuv, animated gif viewing, first frame conversion with transparency and togif output, bmp with pinned 64-bit palette offset and 16-bit row spacing, ppm, toppm, non-interlaced png and topng file conversion, X11 viewing. Buffered jpg movie playback assumes 25 fps. Icon menus, streaming and native non-X11 displays pending. The pinned png reader rejects interlaced PNG) |
+| `src/cmd/jpg` | 32 | Partial (Huffman sequential and progressive jpg with field merging, ico and toico, yuv, animated gif viewing, first frame conversion with transparency and togif output, bmp with pinned 64-bit palette offset and 16-bit row spacing, ppm, toppm, non-interlaced png and topng file conversion, X11 and Win32 viewing. Buffered jpg movie playback assumes 25 fps. Icon menus, streaming and native non-X11 and Win32 displays pending. The pinned png reader rejects interlaced PNG) |
 | `src/cmd/lex` | 8 | Partial (C scanner output with NFA tables. REJECT, variable trailing context, legacy internals and diagnostics pending) |
 | `src/cmd/listen1.c` | 1 | Pending |
 | `src/cmd/look.c` | 1 | Partial |
@@ -209,16 +209,16 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
-| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO and troff streams, reversal, resolution, native tr2post text and drawings, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode and DCTDecode in grayscale, X11 pan, zoom and page navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and menus pending) |
-| `src/cmd/paint` | 3 | Partial (X11 brush strokes, flood fill, expanding canvas, palette, zoom, pan, undo and file I/O. Command entry uses the window title. Pipeline commands, resizing and other displays pending) |
+| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO and troff streams, reversal, resolution, native tr2post text and drawings, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode and DCTDecode in grayscale, X11 and Win32 pan, zoom and page navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and menus pending) |
+| `src/cmd/paint` | 3 | Partial (X11 and Win32 brush strokes, flood fill, expanding canvas, palette, zoom, pan, undo and file I/O. Command entry uses the window title. Pipeline commands, resizing and other displays pending) |
 | `src/cmd/pbd.c` | 1 | Partial. Current directory basename. |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
-| `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout or in an X11 window. Pause, server mode, non-ASCII glyphs and pixel parity pending) |
+| `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout or in an X11 or Win32 window. Pause, server mode, non-ASCII glyphs and pixel parity pending) |
 | `src/cmd/plumb` | 7 | Partial (sender and foreground plumber, dynamic rules, process launch and flush pending) |
 | `src/cmd/postscript` | 86 | Partial (psdownload and psfonts support document comments, resident lists and map files. Trailer scans buffer in memory. tr2post supports fonts, charlib, drawings, picture inclusion, page lists and setup options. Legacy postreverse, hardcopy, printfont, psencoding, text2post, laserbar, ibmfont and macfont available. Miscellaneous converters and diagnostics pending) |
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Pending |
-| `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11, Times fonts, drawing primitives, magnification, offsets and split views. Tracking, custom fonts and MAP files pending) |
+| `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11 and Win32, Times fonts, drawing primitives, magnification, offsets and split views. Tracking, custom fonts and MAP files pending) |
 | `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
 | `src/cmd/rc` | 29 | Partial (batch execution, job control, glob expansion and interactive mode pending) |
 | `src/cmd/read.c` | 1 | Partial |
@@ -282,7 +282,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libcomplete` | 3 | Partial |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views, NFS wire integration pending) |
-| `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap and PCF fonts, virtual font paths and glyph rendering, server protocol subset and local X11. Client connection pending) |
+| `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap and PCF fonts, virtual font paths and glyph rendering, server protocol subset and local X11 and Win32. Client connection pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |

@@ -1,7 +1,7 @@
 // Local X11 viewer shared by native images, page renderers and bitmap filters.
 // Retain compressed pages and only keep the current page expanded.
 const std = @import("std");
-const Window = @import("xwindow.zig");
+const Window = @import("window.zig").Window;
 const d = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Image = mem.Image;
@@ -11,7 +11,7 @@ const Alloc = std.mem.Allocator;
 const Env = std.process.Environ.Map;
 const Args = []const [:0]const u8;
 pub fn enabled(env: *const Env) bool {
-    return @import("builtin").os.tag != .windows and std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
+    return @import("window.zig").enabled(env);
 }
 pub const Size = struct {
     w: u16,
@@ -61,7 +61,6 @@ pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?
     return play(io, a, env, title, data, size, &.{}, 1);
 }
 pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size, delays: []const i32, loops: u16) !bool {
-    if (@import("builtin").os.tag == .windows) return error.DisplayUnavailable;
     if (data.len == 0) return false;
     var src = Io.Reader.fixed(data);
     var im = try mem.readmemimage(a, &src);

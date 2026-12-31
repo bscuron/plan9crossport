@@ -419,7 +419,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             try w.getFile(&h);
         }
     }
-    if (@import("builtin").os.tag != .windows and eq(env.get("PLAN9_DISPLAY") orelse "", "x11")) {
+    if (@import("window.zig").enabled(env)) {
         try interactive(&h, env, &main_font, &alt_font);
         return 0;
     }
@@ -439,7 +439,7 @@ test "selection replacement maps UTF-8 byte offsets to rune addresses" {
     try std.testing.expectEqual(2, runes(w.body.items[0..w.addr.start]));
 }
 
-const XWindow = @import("xwindow.zig");
+const XWindow = @import("window.zig").Window;
 const Frame = @import("frame.zig").Frame;
 const draw = @import("draw.zig");
 const Image = @import("memdraw.zig").Image;
@@ -631,10 +631,17 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 3, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
     defer view.target.deinit();
     if (h.windows.items.len == 0) _ = try h.create("");
+    // Windows does not have a per-display namespace by default.
+    if (@import("builtin").os.tag == .windows and env.get("NAMESPACE") == null)
+        return editLoop(h, &view, &x);
     var listener = try post.listen(io, a, h.user, env, "acme");
     defer listener.deinit(io);
     var worker = try io.concurrent(service, .{ &listener, h });
     defer worker.cancel(io) catch {};
+    return editLoop(h, &view, &x);
+}
+fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
+    const io = h.io;
     var repaint = true;
     while (true) {
         const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else 40)) try x.event() else .ignored;

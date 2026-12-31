@@ -197,7 +197,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: Args, out: *Io.
     var messages: std.ArrayList(*const Message) = .empty;
     const cols: usize = @intCast(@divTrunc(width, 54));
     const count = cols * @as(usize, @intCast(@divTrunc(height, 84)));
-    const interactive = @import("builtin").os.tag != .windows and eq(env.get("PLAN9_DISPLAY") orelse "", "x11");
+    const interactive = @import("window.zig").enabled(env);
     for (boxes.items) |path| {
         const msgs = if (eq(path, "mbox")) try @import("nedmail.zig").remote(io, a, env, user, "mail") else try @import("mailbox.zig").mbox(a, try @import("mail.zig").load(io, a, env, path));
         var n = msgs.len;
@@ -213,7 +213,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: Args, out: *Io.
         try mem.writememimage(screen.image, out);
         return 0;
     }
-    var win: @import("xwindow.zig") = undefined;
+    var win: @import("window.zig").Window = undefined;
     try win.open(io, gpa, env, "faces", @intCast(width), @intCast(height));
     defer win.close();
     var frame = try mem.Image.init(gpa, screen.image.r, draw.XRGB32);

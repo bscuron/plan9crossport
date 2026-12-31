@@ -1,0 +1,235 @@
+// The renderer already stores x8r8g8b8 pixels in B,G,R,X order. A top-down
+// BI_RGB DIB uses the same bytes and needs no conversion or vertical flip.
+const std = @import("std");
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const W = @This();
+const win = std.os.windows;
+const HWND = win.HWND;
+const HDC = win.HDC;
+const Handle = win.HANDLE;
+const Image = @import("memdraw.zig").Image;
+const Wide = [*:0]const u16;
+const Point = extern struct { x: i32, y: i32 };
+const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const Message = extern struct { hwnd: ?HWND, id: u32, w: usize, l: isize, time: u32, pt: Point, private: u32 };
+const Class = extern struct {
+    style: u32 = 0,
+    proc: *const fn (HWND, u32, usize, isize) callconv(.winapi) isize = procedure,
+    extra: i32 = 0,
+    window_extra: i32 = 0,
+    instance: win.HINSTANCE,
+    icon: ?Handle = null,
+    cursor: ?Handle,
+    background: ?Handle = null,
+    menu: ?Wide = null,
+    name: Wide = class_name,
+};
+const Bitmap = extern struct {
+    size: u32 = 40,
+    width: i32,
+    height: i32,
+    planes: u16 = 1,
+    bits: u16 = 32,
+    compression: u32 = 0,
+    length: u32 = 0,
+    xppm: i32 = 0,
+    yppm: i32 = 0,
+    used: u32 = 0,
+    important: u32 = 0,
+};
+const class_name = std.unicode.utf8ToUtf16LeStringLiteral("Plan9ZigFramebuffer");
+const api = struct {
+    extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?win.HINSTANCE;
+    extern "kernel32" fn GetFileType(Handle) callconv(.winapi) u32;
+    extern "kernel32" fn PeekNamedPipe(Handle, ?*anyopaque, u32, ?*u32, *u32, ?*u32) callconv(.winapi) i32;
+    extern "user32" fn RegisterClassW(*const Class) callconv(.winapi) u16;
+    extern "user32" fn LoadCursorW(?win.HINSTANCE, Wide) callconv(.winapi) ?Handle;
+    extern "user32" fn CreateWindowExW(u32, Wide, Wide, u32, i32, i32, i32, i32, ?HWND, ?Handle, win.HINSTANCE, ?*anyopaque) callconv(.winapi) ?HWND;
+    extern "user32" fn AdjustWindowRect(*Rect, u32, i32) callconv(.winapi) i32;
+    extern "user32" fn DestroyWindow(HWND) callconv(.winapi) i32;
+    extern "user32" fn DefWindowProcW(HWND, u32, usize, isize) callconv(.winapi) isize;
+    extern "user32" fn SetWindowTextW(HWND, Wide) callconv(.winapi) i32;
+    extern "user32" fn ValidateRect(HWND, ?*const Rect) callconv(.winapi) i32;
+    extern "user32" fn GetDC(HWND) callconv(.winapi) ?HDC;
+    extern "user32" fn ReleaseDC(HWND, HDC) callconv(.winapi) i32;
+    extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
+    extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
+    extern "user32" fn ScreenToClient(HWND, *Point) callconv(.winapi) i32;
+    extern "user32" fn GetMessageTime() callconv(.winapi) i32;
+    extern "user32" fn PeekMessageW(*Message, ?HWND, u32, u32, u32) callconv(.winapi) i32;
+    extern "user32" fn TranslateMessage(*const Message) callconv(.winapi) i32;
+    extern "user32" fn DispatchMessageW(*const Message) callconv(.winapi) isize;
+    extern "user32" fn MsgWaitForMultipleObjectsEx(u32, ?[*]const Handle, u32, u32, u32) callconv(.winapi) u32;
+    extern "gdi32" fn SetDIBitsToDevice(HDC, i32, i32, u32, u32, i32, i32, u32, u32, [*]const u8, *const Bitmap, u32) callconv(.winapi) i32;
+};
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32 };
+pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
+a: Alloc,
+hwnd: HWND = undefined,
+width: u16,
+height: u16,
+pending: [128]Event = undefined,
+first: usize = 0,
+count: usize = 0,
+high: ?u16 = null,
+closing: bool = false,
+// The applications run one message loop and own one top-level window on
+// each GUI thread. Keep the Window at a stable address until close.
+threadlocal var active: ?*W = null;
+
+pub fn open(self: *W, _: Io, a: Alloc, _: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
+    if (active != null) return error.WindowAlreadyOpen;
+    const name = try std.unicode.wtf8ToWtf16LeAllocZ(a, title);
+    defer a.free(name);
+    const instance = api.GetModuleHandleW(null) orelse return error.NoModule;
+    const class = Class{ .instance = instance, .cursor = api.LoadCursorW(null, @ptrFromInt(32512)) };
+    if (api.RegisterClassW(&class) == 0 and @backingInt(win.GetLastError()) != 1410) return error.RegisterClassFailed;
+    // A fixed client rectangle, caption, minimize button and system menu.
+    const style = 0x10ca0000;
+    var r = Rect{ .left = 0, .top = 0, .right = width, .bottom = height };
+    if (api.AdjustWindowRect(&r, style, 0) == 0) return error.InvalidRectangle;
+    self.* = .{ .a = a, .width = width, .height = height };
+    active = self;
+    errdefer active = null;
+    self.hwnd = api.CreateWindowExW(0, class_name, name, style, std.math.minInt(i32), 0, r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;
+}
+pub fn close(self: *W) void {
+    _ = api.DestroyWindow(self.hwnd);
+    active = null;
+}
+pub fn label(self: *W, text: []const u8) !void {
+    const title = try std.unicode.wtf8ToWtf16LeAllocZ(self.a, text);
+    defer self.a.free(title);
+    if (api.SetWindowTextW(self.hwnd, title) == 0) return error.InvalidLabel;
+}
+pub fn present(self: *W, im: Image) !void {
+    if (im.chan != @import("draw.zig").XRGB32 or im.stride != @as(usize, self.width) * 4 or im.data.len != im.stride * self.height) return error.WrongFrame;
+    const dc = api.GetDC(self.hwnd) orelse return error.NoDeviceContext;
+    defer _ = api.ReleaseDC(self.hwnd, dc);
+    const bitmap = Bitmap{ .width = self.width, .height = -@as(i32, self.height) };
+    if (api.SetDIBitsToDevice(dc, 0, 0, self.width, self.height, 0, 0, 0, self.height, im.data.ptr, &bitmap, 0) == 0) return error.PresentFailed;
+}
+fn push(self: *W, e: Event) void {
+    if (self.count == self.pending.len) return;
+    self.pending[(self.first + self.count) % self.pending.len] = e;
+    self.count += 1;
+}
+fn character(self: *W, c: u16) void {
+    const high = self.high;
+    self.high = null;
+    if (c >= 0xd800 and c <= 0xdbff) {
+        self.high = c;
+        return;
+    }
+    const value: u32 = if (c >= 0xdc00 and c <= 0xdfff) blk: {
+        const h = high orelse return;
+        break :blk 0x10000 + (@as(u32, h - 0xd800) << 10) + (c - 0xdc00);
+    } else if (c == 13) 10 else c;
+    self.push(.{ .key = value });
+}
+fn special(k: usize) ?u32 {
+    return switch (k) {
+        0x21 => 0xf00f,
+        0x22 => 0xf013,
+        0x23 => 0xf018,
+        0x24 => 0xf00d,
+        0x25 => 0xf011,
+        0x26 => 0xf00e,
+        0x27 => 0xf012,
+        0x28 => 0x80,
+        0x2d => 0xf014,
+        0x2e => 127,
+        0x70...0x7b => @intCast(k - 0x70 + 0xf001),
+        else => null,
+    };
+}
+fn signed(value: usize) i32 {
+    return @as(i16, @bitCast(@as(u16, @truncate(value))));
+}
+fn buttons(flags: usize) u32 {
+    return @intCast((flags & 1) | ((flags & 16) >> 3) | ((flags & 2) << 1));
+}
+fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
+    const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
+    switch (id) {
+        0x10 => self.closing = true,
+        0x0f => {
+            _ = api.ValidateRect(hwnd, null);
+            self.push(.expose);
+        },
+        0x100 => if (special(w)) |k| {
+            self.push(.{ .key = k });
+        } else return api.DefWindowProcW(hwnd, id, w, l),
+        0x102 => self.character(@truncate(w)),
+        0x200, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20a => {
+            const coords: usize = @bitCast(l);
+            var pt = Point{ .x = signed(coords), .y = signed(coords >> 16) };
+            var b = buttons(w);
+            if (id == 0x20a) {
+                _ = api.ScreenToClient(hwnd, &pt);
+                b |= if (signed(w >> 16) > 0) @as(u32, 8) else 16;
+            } else if (id != 0x200) {
+                if (b != 0) _ = api.SetCapture(hwnd) else _ = api.ReleaseCapture();
+            }
+            var m = Mouse{ .x = pt.x, .y = pt.y, .buttons = b, .time = @bitCast(api.GetMessageTime()) };
+            self.push(.{ .mouse = m });
+            if (id == 0x20a) {
+                m.buttons &= 7;
+                self.push(.{ .mouse = m });
+            }
+        },
+        else => return api.DefWindowProcW(hwnd, id, w, l),
+    }
+    return 0;
+}
+fn pump(self: *W) bool {
+    var msg: Message = undefined;
+    while (self.count == 0 and !self.closing and api.PeekMessageW(&msg, null, 0, 0, 1) != 0) {
+        if (msg.id == 0x12) {
+            self.closing = true;
+            break;
+        }
+        _ = api.TranslateMessage(&msg);
+        _ = api.DispatchMessageW(&msg);
+    }
+    return self.closing or self.count != 0;
+}
+pub fn waitEvent(self: *W, ms: i32) !bool {
+    if (self.pump()) return true;
+    const result = api.MsgWaitForMultipleObjectsEx(0, null, @bitCast(ms), 0x04ff, 4);
+    if (result == 0xffffffff) return error.WaitFailed;
+    return self.pump();
+}
+pub fn ready(self: *W, stdin_ready: bool) !bool {
+    const h = Io.File.stdin().handle;
+    while (true) {
+        if (self.pump()) return true;
+        if (stdin_ready or api.GetFileType(h) != 3) return false;
+        var n: u32 = 0;
+        if (api.PeekNamedPipe(h, null, 0, null, &n, null) == 0 or n != 0) return false;
+        if (try self.waitEvent(10)) return true;
+    }
+}
+pub fn event(self: *W) !Event {
+    while (!try self.waitEvent(-1)) {}
+    if (self.closing) return .close;
+    const e = self.pending[self.first];
+    self.first = (self.first + 1) % self.pending.len;
+    self.count -= 1;
+    return e;
+}
+test "Windows input maps mouse buttons, negative coordinates, private keys and surrogate pairs" {
+    const t = std.testing;
+    try t.expectEqual(2, buttons(16));
+    try t.expectEqual(4, buttons(2));
+    try t.expectEqual(-3, signed(0xfffd));
+    try t.expectEqual(@as(?u32, 0xf011), special(0x25));
+    var w = W{ .a = t.allocator, .width = 1, .height = 1 };
+    w.character(0xd83d);
+    w.character(0xde80);
+    w.character(13);
+    try t.expectEqual(0x1f680, w.pending[0].key);
+    try t.expectEqual(10, w.pending[1].key);
+    try t.expectEqual(40, @sizeOf(Bitmap));
+}

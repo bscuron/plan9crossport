@@ -299,9 +299,9 @@ pub const Device = struct {
         }
     }
 };
-const Window = @import("xwindow.zig");
+const Window = @import("window.zig").Window;
 const Env = std.process.Environ.Map;
-const native = @import("builtin").os.tag != .windows;
+
 const Display = struct { io: Io, env: *const Env };
 
 fn Queue(comptime T: type) type {
@@ -356,12 +356,12 @@ pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer) !void {
 fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
     var window: Window = undefined;
     var active = false;
-    defer if (native and active) window.close();
+    defer if (active) window.close();
     var events: Events = .{};
     var device = Device{ .a = a };
     defer device.deinit();
     while (true) {
-        if (native and active and try window.ready(in.bufferedLen() != 0)) {
+        if (active and try window.ready(in.bufferedLen() != 0)) {
             switch (try window.event()) {
                 .key => |k| events.keys.add(k),
                 .mouse => |m| events.mouse.add(m),
@@ -380,7 +380,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         const body = try a.alloc(u8, size - 6);
         defer a.free(body);
         try in.readSliceAll(body);
-        if (native and active and (kind == 2 or kind == 10 or kind == 32)) {
+        if (active and (kind == 2 or kind == 10 or kind == 32)) {
             if (kind == 2) events.reads.add(tag) else events.keyboard.add(.{ .kind = kind, .tag = tag });
             try events.dispatch(out);
             continue;
@@ -393,7 +393,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
             reply.writer.end = 0;
             try putString(&reply.writer, @errorName(err));
         };
-        if (native and code != 1) {
+        if (code != 1) {
             if (kind == 14 and display != null) {
                 var fields = Io.Reader.fixed(body);
                 _ = try string(&fields);
@@ -424,8 +424,8 @@ pub fn run(io: Io, a: Alloc, env: *const Env, args: []const [:0]const u8, out: *
     };
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    const use_x = native and std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
-    try loop(a, &input.interface, out, if (use_x) .{ .io = io, .env = env } else null);
+    const use_display = @import("window.zig").enabled(env);
+    try loop(a, &input.interface, out, if (use_display) .{ .io = io, .env = env } else null);
     return 0;
 }
 test "draw image information, readback, malformed commands and dpi" {

@@ -12,6 +12,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.os.tag == .windows) {
+        mod.linkSystemLibrary("user32", .{});
+        mod.linkSystemLibrary("gdi32", .{});
+    }
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     b.installArtifact(exe);
     b.installDirectory(.{ .source_dir = b.path("src/face"), .install_dir = .prefix, .install_subdir = "face" });
