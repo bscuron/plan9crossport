@@ -91,6 +91,13 @@ done
 printf 'file %s/One\n1\n' "$tmp" | "$nine" split -x -e '^file (.*)' -s .txt
 test "$(cat "$tmp/One.txt")" = 1
 rm "$tmp/One.txt"
+"$ref/gzip" -c "$tmp/input" > "$tmp/created"
+compare gunzip -t "$tmp/created"
+compare gunzip -c "$tmp/created"
+"$nine" gzip -c "$tmp/input" > "$tmp/created"
+"$ref/gunzip" -c "$tmp/created" > "$tmp/got"
+cmp "$tmp/input" "$tmp/got"
+rm "$tmp/created"
 compare file
 compare file -m
 compare file src src/main.zig README.md tests/compare.sh "$tmp/input"
