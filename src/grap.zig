@@ -542,6 +542,14 @@ const Graph = struct {
         while (l.peek().len != 0) {
             if (l.accept(";")) continue;
             if (eq(l.peek(), "graph") and depth == 0) return;
+            if (eq(l.peek(), ".") or eq(l.peek(), "pic")) {
+                const raw = if (l.accept("pic")) std.mem.trimStart(u8, l.rest, " ") else std.mem.trimStart(u8, l.rest, " \t\r");
+                const end = std.mem.findScalar(u8, raw, '\n') orelse raw.len;
+                try graph.body.print("{s}\n", .{raw[0..end]});
+                l.rest = raw[end..];
+                graph.code = true;
+                continue;
+            }
             if (try graph.expr.control(graph, l, l.peek(), depth, false)) continue;
             const start = l.rest;
             while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
@@ -645,7 +653,7 @@ const Graph = struct {
             const xy = try graph.pair(&l);
             if (l.accept("rad") or l.accept("radius")) radius = try graph.val(&l);
             if (radius > 0) try graph.body.print("circle rad {f} at {s}\n", .{ g(radius), xy }) else try graph.body.print("\"\\s-3\\(ob\\s0\" at {s}\n", .{xy});
-        } else if (eq(op, "pic")) try graph.body.print("{s}\n", .{trim(l.rest)}) else if (eq(op, "plot") or string(op) or eq(op, "sprintf")) {
+        } else if (eq(op, "plot") or string(op) or eq(op, "sprintf")) {
             if (!eq(op, "plot")) l.rest = s;
             if (string(l.peek()) or eq(l.peek(), "sprintf")) {
                 const text = try graph.textList(&l);
@@ -672,7 +680,7 @@ const Context = struct {
     lib: ?Str,
     vars: pic.Variables = .{},
     quantum: pic.P = .{},
-    defs: @import("pic/expand.zig").Definitions = .{},
+    defs: @import("pic/expand.zig").Definitions = .{ .grap = true },
     fn picture(c: *Context, source: Str) !void {
         const a = c.alloc;
         var body = Writer.Allocating.init(a);
@@ -705,7 +713,8 @@ const Context = struct {
         }
         try graph.render(c.out, body.written());
     }
-    fn process(c: *Context, data: Str, name: Str) !void {
+    fn process(c: *Context, data: Str, path_name: Str) !void {
+        var name = path_name;
         try c.out.print(".lf 1 {s}\n", .{name});
         var rest = data;
         var n: usize = 0;
@@ -731,7 +740,7 @@ const Context = struct {
                 }
                 c.defs.source = .{ .out = c.out, .file = name, .line = n + 1 };
                 drawing = rest;
-            } else try c.out.writeAll(before[0 .. before.len - rest.len]);
+            } else if (!try @import("pic/expand.zig").lineDirective(line, &n, &name, c.out)) try c.out.writeAll(before[0 .. before.len - rest.len]);
         }
         if (drawing != null) return error.MissingEnd;
     }

@@ -103,7 +103,24 @@ fn substitute(a: Alloc, text: Str, args: []const Str) !Str {
     }
     return sub.items;
 }
+/// Honor an enclosing roff preprocessor's logical line and filename.
+/// SVG and TeX consume source directives without emitting roff requests.
+pub fn lineDirective(line: Str, n: *usize, file: *Str, out: ?*std.Io.Writer) !bool {
+    if (!std.mem.startsWith(u8, line, ".lf")) return false;
+    var fields = std.mem.tokenizeAny(u8, line[3..], " \t\r");
+    const value = std.fmt.parseInt(u32, fields.next() orelse return false, 10) catch return false;
+    n.* = value;
+    const name = fields.next();
+    if (name) |s| file.* = s;
+    if (out) |w| {
+        try w.print(".lf {d}", .{value});
+        if (name) |s| try w.print(" {s}", .{s});
+        try w.writeByte('\n');
+    }
+    return true;
+}
 pub const Definitions = struct {
+    grap: bool = false,
     map: std.StringHashMapUnmanaged(Str) = .empty,
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
@@ -112,6 +129,15 @@ pub const Definitions = struct {
         var result: std.ArrayList(u8) = .empty;
         while (l.rest.len > 0) {
             const before = l.rest;
+            // A raw roff line (or grap's pic escape) belongs to the
+            // downstream processor. Macro names and copy are literal here.
+            const bol = input.len == before.len or input[input.len - before.len - 1] == '\n';
+            if (bol and ((at(before) == '.' and (before.len == 1 or !std.ascii.isDigit(before[1]))) or (self.grap and (std.mem.startsWith(u8, before, "pic ") or std.mem.startsWith(u8, before, "pic\t"))))) {
+                const end = std.mem.findScalar(u8, before, '\n') orelse before.len;
+                try result.appendSlice(a, before[0..end]);
+                l.rest = before[end..];
+                continue;
+            }
             const word = l.take();
             if (word.len == 0) break;
             if (word[0] == ';') {
@@ -127,12 +153,12 @@ pub const Definitions = struct {
                 try self.map.put(a, name, text);
             } else if (std.mem.eql(u8, word, "undef")) {
                 _ = self.map.remove(l.take());
-            } else if (std.mem.eql(u8, word, "copy")) {
+            } else if (std.mem.eql(u8, word, "copy") or std.mem.eql(u8, word, "include")) {
                 var file: ?Str = null;
                 var template: ?Str = null;
                 var until: ?Str = null;
                 while (true) {
-                    if (l.accept("thru")) {
+                    if (l.accept("thru") or l.accept("through")) {
                         if (self.map.get(l.peek())) |text| {
                             _ = l.take();
                             template = text;

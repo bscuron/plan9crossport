@@ -75,6 +75,21 @@ PICTURES
 
 printf '1,2 "hello, world"\n3 4 "cool"\n' >"$tmp/points"
 printf 'define icon @box "first"\ncircle "second"@\nicon\n' >"$tmp/shapes"
+printf '.lf 72    chapter.roff\n.PS\ninclude "%s"\n.PE\n.lf 12\n.PS\ncircle\n.PE\n' "$tmp/shapes" >"$tmp/input"
+check_pictures
+printf '.PS\ninclude "%s" through {box $3 at $1,$2}\n.PE\n' "$tmp/points" >"$tmp/input"
+check_pictures
+printf '.lf 72    chapter.roff\n.G1\ninclude "%s" through {$3 at $1,$2}\n.G2\n.lf 12\n.G1\n.lf 300 foo\n.ps 14\n1 2\n.G2\n' "$tmp/points" >"$tmp/input"
+compare_diagram grap -l
+cat >"$tmp/input" <<'GRAPH'
+.G1
+define icon @circle@
+.ds V icon
+pic box "first"; circle; arrow
+1 2
+.G2
+GRAPH
+compare_diagram grap -l
 printf '.PS\ncopy "%s"\n.PE\n' "$tmp/shapes" >"$tmp/input"
 check_pictures
 printf '.PS\ncopy "%s" thru {box $3 at $1,$2}\n.PE\n' "$tmp/points" >"$tmp/input"
