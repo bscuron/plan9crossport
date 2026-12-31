@@ -50,6 +50,28 @@ static void click(Display *d, Window w, int x, int y) {
     e.xbutton.type = ButtonRelease;
     XSendEvent(d,w,False,ButtonReleaseMask,&e);
 }
+static int proofcheck(Display *d,Window w){
+    key(d,w,'p');
+    key(d,w,'7');
+    key(d,w,0xff0d);
+    key(d,w,'/');
+    key(d,w,'2');
+    key(d,w,0xff0d);
+    XSync(d,False);
+    for(int i=0;i<100;i++){
+        XImage *im=XGetImage(d,w,0,0,410,30,AllPlanes,ZPixmap);
+        int ok=XGetPixel(im,5,10)==0 && XGetPixel(im,390,20)==0 && XGetPixel(im,390,10)==0xffffff;
+        XDestroyImage(im);
+        if(ok){
+            menu(d,w,3,1);
+            key(d,w,'q');
+            XSync(d,False);
+            return 0;
+        }
+        usleep(25000);
+    }
+    return 1;
+}
 static int pagecopy(Display *d,Window w,int x,int y){
     XEvent e={0};
     menu(d,w,2,1);
@@ -156,6 +178,7 @@ int main(int argc, char **argv){
                 XSync(d,False);
                 return 0;
             }
+            if(s && argc==2 && !strcmp(s,"proof")) return proofcheck(d,w);
             if(s && argc==2 && !strcmp(s,"ico")){
                 menu(d,w,3,0);
                 menu(d,w,3,0);
@@ -253,7 +276,10 @@ with tempfile.TemporaryDirectory() as tmp:
     image=subprocess.check_output([sys.argv[1],"ppm","-3"],input=b'P6\n64 64\n255\n'+bytes([104,55,43])*4096)
     with open(icon,'wb') as f:
         subprocess.run([sys.argv[1],"toico"],input=image,stdout=f,check=True)
-    for args in [["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
+    proof=tmp+'/test.tr'
+    with open(proof,'wb') as f:
+        f.write(b'x res 720 1 1\np1\nH0\nV240\nDl 480 0\np7\nH0\nV480\nDl 480 0\np9\n')
+    for args in [["proof","-m.3",proof],["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
         p=subprocess.Popen([os.path.abspath(sys.argv[1])]+args,cwd=tmp,env=dict(os.environ,PLAN9_DISPLAY="x11"))
         try:
             subprocess.run([sys.argv[2],args[0]],check=True,timeout=5)

@@ -197,7 +197,7 @@ are separate processes and require an installation of their own.
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
 | Image viewing | Enable the graphical backend for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
 | `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post, text2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images. In a graphical window use button 2 for image operations, button 3 for pages or a number and Enter to jump. After selecting zoom in, drag with button 2. Zerox opens a copy in another window |
-| `proof [-d] [-F fontdir] [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with vector graphics and Plan 9 bitmap fonts. Use -F for a directory containing a MAP file |
+| `proof [-d] [-F fontdir] [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with vector graphics and Plan 9 bitmap fonts. Use -F for a directory containing a MAP file. In a window, type a page number, m.7, x1, y1 or /2 and press Enter. Button 1 pans and button 3 opens the menu |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
 | `hardcopy`, `printfont` and `psencoding` | Generate PostScript hardcopy programs or font specimens and select the default encoding |
 | `laserbar [options] code` | Generate Code 39 barcode PostScript |

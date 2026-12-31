@@ -1,4 +1,4 @@
-// Offscreen proof device. Emit one compressed Plan 9 image per sheet.
+// Troff proof device. Render visible panels or emit compressed Plan 9 sheets.
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
@@ -66,6 +66,10 @@ pub const Preview = struct {
     out: *Io.Writer,
     options: Options,
     book: ?*Book = null,
+    index: ?*std.ArrayList(i64) = null,
+    live: ?*Live = null,
+    seen: usize = 0,
+    panel: draw.Rectangle = draw.ZR,
     faces: [33]Str = @splat("R"),
     face: usize = 1,
     size: i64 = 10,
@@ -109,7 +113,9 @@ pub const Preview = struct {
     }
     fn commit(d: *Preview) !void {
         if (d.raster) |*r| {
-            if (d.options.views == 1) {
+            if (d.live) |live| {
+                try mem.memimagedraw(live.screen, d.panel, r.image, draw.ZP, null, draw.ZP, .S);
+            } else if (d.options.views == 1) {
                 try mem.writememimage(r.image, d.out);
             } else {
                 const w = r.image.r.max.x;
@@ -135,12 +141,23 @@ pub const Preview = struct {
             d.raster = null;
         }
     }
-    pub fn startPage(d: *Preview, _: i64) !void {
+    pub fn startPage(d: *Preview, label: i64) !void {
+        if (d.index) |pages| return pages.append(d.a, label);
         try d.commit();
         d.pos.y = 0;
         const divisor = @max(1, @round(real(d.resolution) / (100 * d.options.mag)));
         const dpi: i32 = d.options.ppi orelse d.sheet_dpi orelse @intFromFloat(@max(1, @round(real(d.resolution) / divisor)));
-        d.raster = try Raster.init(d.a, @divTrunc(dpi * 17, 2), dpi * 11, dpi);
+        if (d.live) |live| {
+            const i = d.seen;
+            d.seen += 1;
+            if (i > live.current or live.current - i >= d.options.views) return;
+            const slot = d.options.views - 1 - @as(i32, @intCast(live.current - i));
+            const w = @max(1, @divTrunc(draw.Dx(live.screen.r), d.columns));
+            const rows = @divTrunc(d.options.views + d.columns - 1, d.columns);
+            const h = @max(1, @divTrunc(draw.Dy(live.screen.r), rows));
+            d.panel = draw.rectaddpt(draw.Rect(0, 0, w, h), draw.Pt(w * @mod(slot, d.columns), h * @divTrunc(slot, d.columns)));
+            d.raster = try Raster.init(d.a, w, h, dpi);
+        } else d.raster = try Raster.init(d.a, @divTrunc(dpi * 17, 2), dpi * 11, dpi);
     }
     pub fn endPage(d: *Preview) !void {
         try d.commit();
@@ -232,7 +249,7 @@ pub fn render(a: Alloc, data: Str, ppi: i32, out: *Io.Writer) !void {
     try ditroff.convert(&preview, data);
 }
 
-pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var options: Options = .{};
     const i = try options.parse(args);
     const bin = try std.process.executableDirPathAlloc(io, gpa);
@@ -250,7 +267,13 @@ pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 
     var reader = file.readerStreaming(io, &buf);
     const data = try reader.interface.allocRemaining(gpa, .unlimited);
     defer gpa.free(data);
-    try ditroff.convert(&preview, data);
+    if (@import("window.zig").enabled(env)) {
+        var pages: std.ArrayList(i64) = .empty;
+        defer pages.deinit(gpa);
+        preview.index = &pages;
+        try ditroff.convert(&preview, data);
+        if (pages.items.len > 0) try browse(io, gpa, env, &preview, pages.items, data);
+    } else try ditroff.convert(&preview, data);
     return 0;
 }
 test "split pages keep clipped line and text in distinct panels" {
@@ -283,4 +306,202 @@ test "proof -F loads the requested font MAP in a ditroff stream" {
     d.book = &book;
     try ditroff.convert(&d, "x res 720 1 1\np1\nH720\nV720\ns16\nf1\nCfi\n");
     try t.expect(book.cache.count() > 0);
+}
+
+const Menu = @import("viewmenu.zig").Menu;
+const items = [_]Str{ "next", "prev", "page n", "again", "bigger", "smaller", "pan", "quit" };
+const Live = struct {
+    screen: mem.Image,
+    labels: []const i64,
+    options: Options,
+    current: usize = 0,
+    blank: bool = false,
+    fn command(l: *Live, raw: Str) !bool {
+        var input = std.mem.trim(u8, raw, " \t");
+        l.blank = false;
+        if (input.len == 0) {
+            if (l.current + 1 == l.labels.len) return true;
+            l.current += 1;
+            return false;
+        }
+        const arg = ditroff.trim(input[1..]);
+        switch (input[0]) {
+            'q' => return true,
+            'c' => l.blank = true,
+            'd' => l.options.debug = !l.options.debug,
+            'm', 'x', 'y', '/' => |op| {
+                const n = try std.fmt.parseFloat(f64, arg);
+                if (!std.math.isFinite(n)) return error.InvalidArgument;
+                switch (op) {
+                    'm' => l.options.mag = if (n <= 0.1 or n >= 10) 10.0 / 11.0 else n,
+                    '/' => l.options.views = @intFromFloat(std.math.clamp(n, 1, 40)),
+                    'x' => l.options.offset.x += @trunc(std.math.clamp(n * 100, -1e8, 1e8)),
+                    'y' => l.options.offset.y += @trunc(std.math.clamp(n * 100, -1e8, 1e8)),
+                    else => unreachable,
+                }
+            },
+            else => {
+                if (input[0] == 'p') input = arg;
+                if (input.len == 0) return false;
+                if (input[0] == '+' or input[0] == '-') {
+                    const steps = if (input.len == 1) 1 else @max(1, try std.fmt.parseInt(usize, input[1..], 10));
+                    l.current = if (input[0] == '-') l.current -| steps else @min(l.current +| steps, l.labels.len - 1);
+                } else {
+                    const page = try std.fmt.parseInt(i64, input, 10);
+                    for (l.labels, 0..) |numbered, i| {
+                        l.current = i;
+                        if (numbered >= page) break;
+                    }
+                }
+            },
+        }
+        return false;
+    }
+    fn paint(l: *Live, src: *Preview, data: Str) !void {
+        @memset(l.screen.data, 255);
+        if (l.blank) return;
+        var preview = Preview.init(src.a, l.options, src.out);
+        defer preview.deinit();
+        preview.book = src.book;
+        if (preview.book) |b| b.debug = l.options.debug;
+        preview.live = l;
+        if (l.options.debug) std.debug.print("proof: page {d} mag {d} views {d}\n", .{ l.labels[l.current], l.options.mag, l.options.views });
+        try ditroff.convert(&preview, data);
+    }
+};
+fn browse(io: Io, a: Alloc, env: *const std.process.Environ.Map, src: *Preview, labels: []const i64, data: Str) !void {
+    var font = try @import("font.zig").Font.open(io, a, "*default*");
+    defer font.deinit();
+    var win: @import("window.zig").Window = undefined;
+    try win.openResizable(io, a, env, "proof", 770, 740);
+    defer win.close();
+    var live = Live{ .screen = try mem.Image.init(a, draw.Rect(0, 0, 770, 740), draw.XRGB32), .labels = labels, .options = src.options };
+    defer live.screen.deinit();
+    var buf: [96]u8 = undefined;
+    var len: usize = 0;
+    var buttons: u32 = 0;
+    var primary: u32 = 0;
+    var menu: ?Menu = null;
+    var previous: ?draw.Point = null;
+    var pan = false;
+    var dirty = true;
+    while (true) {
+        if (dirty) {
+            try live.paint(src, data);
+            if (menu) |m| try m.draw(live.screen, &font, 0);
+            try win.present(live.screen);
+            dirty = false;
+        }
+        switch (try win.event()) {
+            .close => return,
+            .expose => try win.present(live.screen),
+            .ignored => if (win.takeResize()) |dims| {
+                const next = try mem.Image.init(a, draw.Rect(0, 0, dims.w, dims.h), draw.XRGB32);
+                live.screen.deinit();
+                live.screen = next;
+                menu = null;
+                dirty = true;
+            },
+            .key => |k| {
+                switch (k) {
+                    'q', 4, 127 => return,
+                    27 => {
+                        len = 0;
+                        pan = false;
+                        menu = null;
+                        dirty = true;
+                    },
+                    8 => len -|= 1,
+                    10 => {
+                        const input = buf[0..len];
+                        len = 0;
+                        if (live.command(input) catch {
+                            try win.label("proof: invalid command");
+                            continue;
+                        }) return;
+                        dirty = true;
+                    },
+                    0xf011, 0xf00e, 0xf00f => {
+                        _ = try live.command("-");
+                        dirty = true;
+                    },
+                    0xf012, 0x80, 0xf013 => {
+                        _ = try live.command("+");
+                        dirty = true;
+                    },
+                    else => if (k >= 32 and k < 127 and len < buf.len) {
+                        buf[len] = @intCast(k);
+                        len += 1;
+                    },
+                }
+                try win.label(if (len == 0) "proof" else buf[0..len]);
+            },
+            .mouse => |m| {
+                const was = buttons;
+                if (m.buttons & 1 == 0) primary = 0 else if (primary == 0) primary = m.primary;
+                buttons = (m.buttons & ~@as(u32, 1)) | primary;
+                const p = draw.Pt(m.x, m.y);
+                if (menu) |*popup| {
+                    const old = popup.selected;
+                    popup.hit(p);
+                    if (buttons != 4) {
+                        if (buttons == 0) if (popup.selected) |index| switch (index) {
+                            0 => if (try live.command("")) return,
+                            1 => _ = try live.command("-"),
+                            2 => {
+                                buf[0] = 'p';
+                                len = 1;
+                                try win.label("page?");
+                            },
+                            3 => _ = try live.command("p"),
+                            4 => live.options.mag = @min(9.99, live.options.mag * 1.1),
+                            5 => live.options.mag = @max(0.11, live.options.mag / 1.1),
+                            6 => pan = true,
+                            7 => return,
+                            else => unreachable,
+                        };
+                        menu = null;
+                        dirty = true;
+                    } else dirty = old != popup.selected;
+                } else if (buttons & 7 != 0 and (pan or buttons == 1 or previous != null)) {
+                    if (previous) |last| {
+                        live.options.offset.x += real(p.x - last.x);
+                        live.options.offset.y += real(p.y - last.y);
+                        live.blank = false;
+                        dirty = true;
+                    }
+                    previous = p;
+                    pan = false;
+                } else if (buttons == 4 and was == 0) {
+                    menu = Menu.open(live.screen, p, 4, 0, 0, &items, &font);
+                    dirty = true;
+                } else {
+                    previous = null;
+                    if (buttons & 24 != 0) {
+                        _ = try live.command(if (buttons & 8 != 0) "-" else "+");
+                        dirty = true;
+                    }
+                }
+            },
+        }
+    }
+}
+test "proof live commands honor page numbers, relative jumps and split panels" {
+    const t = std.testing;
+    var live = Live{ .screen = try mem.Image.init(t.allocator, draw.Rect(0, 0, 100, 60), draw.XRGB32), .labels = &.{ 1, 7, 9 }, .options = .{} };
+    defer live.screen.deinit();
+    _ = try live.command("p 7");
+    try t.expectEqual(1, live.current);
+    _ = try live.command("+3");
+    try t.expectEqual(2, live.current);
+    _ = try live.command("-");
+    _ = try live.command("/2");
+    _ = try live.command("m .3");
+    var out = Io.Writer.fixed(&.{});
+    var preview = Preview.init(t.allocator, .{}, &out);
+    defer preview.deinit();
+    try live.paint(&preview, "x res 720 1 1\np1\nH0\nV240\nDl 480 0\np7\nH0\nV480\nDl 480 0\np9\n");
+    try t.expectEqual(0, live.screen.pixel(draw.Pt(5, 10)) & 0xffffff);
+    try t.expectEqual(0, live.screen.pixel(draw.Pt(55, 20)) & 0xffffff);
+    try t.expectEqual(0xffffff, live.screen.pixel(draw.Pt(55, 10)) & 0xffffff);
 }
