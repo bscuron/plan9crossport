@@ -141,11 +141,14 @@ pub const Menu = struct {
 test "menu release outside or below cancels" {
     var w: Window = undefined;
     w.root_height = 600;
-    var menu = Menu{ .w = &w };
+    var menu = Menu{ .w = &w, .row = 16, .ascent = 12, .widths = @splat(9) };
     menu.start(3, 1);
     try std.testing.expectEqual(5, menu.n);
+    try std.testing.expectEqual(67, menu.width);
+    try std.testing.expect(menu.hit(1, 73) == null);
+    try std.testing.expect(menu.hit(69, 73) == null);
     try std.testing.expectEqual(4, menu.hit(8, 73).?);
-    try std.testing.expect(menu.hit(4, 91) == null);
+    try std.testing.expect(menu.hit(4, 82) == null);
     menu.start(2, 3);
     try std.testing.expectEqual(Action.desktop, menu.items[1].action);
     try std.testing.expectEqual(3, menu.n);
