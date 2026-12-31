@@ -74,17 +74,37 @@ fn readWord(input: *Io.Reader, buf: []u21) !?Key {
 const Dictionary = struct {
     file: ?*Io.File.Reader = null,
     reader: *Io.Reader,
-    size: u64,
+    size: ?u64,
 
     fn seek(d: Dictionary, offset: u64) !void {
         if (d.file) |f| try f.seekTo(offset) else d.reader.seek = @intCast(offset);
+    }
+
+    fn positionStream(d: Dictionary, entry: []u21) !bool {
+        const f = d.file.?;
+        // A failed Bseek sets the base offset to -1. locate() probes
+        // the second line and rewinds to offset zero, one byte into the
+        // original buffer. A pipe cannot be rewound beyond that buffer.
+        // Scan once instead of retrying a failed seek indefinitely.
+        if (f.err != null) {
+            std.debug.print("Bseek: unknown state 0\nBseek: unknown state 0\n", .{});
+            return error.ReadFailed;
+        }
+        if (f.pos != 0) return false;
+        while (try utf.read(d.reader)) |r| {
+            if (r.value == '\n') break;
+        } else return false;
+        _ = try readWord(d.reader, entry) orelse return false;
+        if (f.pos > d.reader.end) return false;
+        d.reader.seek = 1;
+        return true;
     }
 
     fn lookup(d: Dictionary, o: Options, raw: Key, key: Key, out: *Io.Writer) !bool {
         var entry_buf: [4000]u21 = undefined;
         var word_buf: [4000]u21 = undefined;
         var lo: u64 = 0;
-        var hi = d.size;
+        var hi = d.size orelse 0;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             try d.seek(mid);
@@ -97,7 +117,20 @@ const Dictionary = struct {
             const entry = try readWord(d.reader, &entry_buf) orelse break;
             if (o.compare(key, o.canonical(entry, &word_buf)) == .gt) lo = next else hi = next;
         }
-        try d.seek(lo);
+        if (d.size != null) {
+            try d.seek(lo);
+        } else {
+            const ready = d.positionStream(&entry_buf) catch |err| switch (err) {
+                error.ReadFailed => {
+                    // Bgetrune left the Bio stream inactive. Both Boffset
+                    // and the final Bseek report that state to stderr.
+                    std.debug.print("Boffset: unknown state 0\nBseek: unknown state 0\n", .{});
+                    return false;
+                },
+                else => return err,
+            };
+            if (!ready) return false;
+        }
         var found = false;
         while (try readWord(d.reader, &entry_buf)) |entry| {
             const word = o.canonical(entry, &word_buf);
@@ -185,7 +218,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
         file_reader = file.reader(io, &buf);
         d.file = &file_reader;
         d.reader = &file_reader.interface;
-        d.size = try file_reader.getSize();
+        d.size = file_reader.getSize() catch |err| switch (err) {
+            error.Streaming => null,
+            else => return err,
+        };
     }
     if (!o.interactive) return @intFromBool(!try d.lookup(o, raw[0..n], o.canonical(raw[0..n], key_buf), out));
     var stdin_buf: [8192]u8 = undefined;
