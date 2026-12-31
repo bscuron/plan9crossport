@@ -46,3 +46,5 @@ for i in range(20000):
     print("abbc:   value-" + str(i))
 PY
 compare -F ':[ ]+' '/abc|abbc/{n+=match($2,/[0-9]+/);m+=RLENGTH;t+=gsub(/b+/,"#",$1)} END{print NR,n,m,t}'
+
+python3 tests/awk-tools.py

@@ -1,0 +1,76 @@
+"""Compare the seven pinned awk scripts under a private working directory."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import difflib
+import os
+import subprocess
+
+plan9 = Path(os.environ.get("PLAN9", "../plan9port")).resolve()
+nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
+env = dict(os.environ, PLAN9=str(plan9), LC_ALL="C", winid="test")
+
+
+def compare(script, files, *options):
+    def run(command):
+        # The installation log script writes to /dev/stdout and /dev/stderr.
+        # Regular files keep those descriptors reopenable on all Unix hosts.
+        with (tmp / "out").open("wb") as out, (tmp / "err").open("wb") as err:
+            result = subprocess.run(
+                [*command, *options, "-f", plan9 / script, *files],
+                cwd=tmp, env=env, stdin=subprocess.DEVNULL,
+                stdout=out, stderr=err, timeout=90,
+            )
+        return result.returncode, (tmp / "out").read_bytes(), (tmp / "err").read_bytes()
+
+    status, stdout, stderr = run([plan9 / "bin/awk"])
+    assert status == 0 and stdout, (script, status, stderr[:300])
+    for command in ([nine, "awk"], [nine.with_name("awk")]):
+        actual, out, err = run(command)
+        assert status == actual, (command, script, actual, err[:300])
+        for stream, want, got in [("stdout", stdout, out), ("stderr", stderr, err)]:
+            if got != want:
+                delta = difflib.diff_bytes(
+                    difflib.unified_diff, want.splitlines(True), got.splitlines(True)
+                )
+                raise AssertionError((command, script, stream, b"".join(delta)[:600]))
+
+
+with TemporaryDirectory() as path:
+    tmp = Path(path)
+    rows = ["alpha or beta", "problematico, a, ci, che", "blank", "(or)", "a(b)c"]
+    (tmp / "raw").write_text("".join(f"{i}\t{rows[i % len(rows)]}\n" for i in range(5000)))
+    for name in ["rev", "t", "comfix", "canonind"]:
+        compare(f"src/cmd/dict/{name}.awk", ["raw"], "-F\t")
+        assert not (tmp / "junk").exists()
+
+    (tmp / "venti").write_text(
+        "1234/2023 06:07:08 arena1 (5-10)\n"
+        "1234/2023 06:07:08 arena1: 0 used mirrored\n"
+        "1234/2023 06:07:10 arena2 (11-20)\n"
+        "1234/2023 06:07:15 arena2: 120 used mirrored\n"
+        "1234/2023 06:07:16 arena3 (21-30)\n"
+        "1234/2023 06:07:16 arena3: extra status information\n"
+    )
+    compare("src/cmd/venti/srv/mirror-log.awk", ["venti"])
+
+    (tmp / "install").write_text(
+        "* Installing\n\tlog starts\ncd src/lib9; mk install\n"
+        "9c file.c\nfile.c:23: error\ndiagnostic details\ncd src\n"
+        "mk install\nnothing to see\n"
+    )
+    compare("dist/isum.awk", ["install"])
+
+    # Keep the checker's directory traversal, source list and tools local.
+    (tmp / "bin").mkdir()
+    (tmp / "bin/echo").touch()
+    (tmp / "lib").mkdir()
+    for section in "13478":
+        directory = tmp / f"man/man{section}"
+        directory.mkdir(parents=True)
+        (directory / "INDEX").write_text("echo echo.1\n")
+    pages = []
+    for name in ["cal", "comm", "cmp", "echo", "fmt", "look", "sleep", "sort"]:
+        page = Path("man/man1") / (name + ".1")
+        (tmp / page).write_bytes((plan9 / page).read_bytes())
+        pages.append(page)
+    compare("dist/checkman.awk", pages)
