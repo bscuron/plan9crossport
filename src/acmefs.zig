@@ -1160,6 +1160,39 @@ const Host = struct {
         }
         for (state.headers, 0..) |text, i| if (text) |value| try h.headers[i].init(h.a, value);
     }
+    fn reason(code: Str, storage: *[256]u8) Str {
+        if (eq(code, "FileNotFound")) return "No such file or directory";
+        if (eq(code, "AccessDenied") or eq(code, "PermissionDenied")) return "Permission denied";
+        if (eq(code, "PathAlreadyExists")) return "file already exists";
+        if (eq(code, "IsDir")) return "Is a directory";
+        if (eq(code, "NotDir")) return "Not a directory";
+        if (eq(code, "NoFile") or eq(code, "BadName")) return "no file name";
+        if (eq(code, "InvalidDump") or eq(code, "TruncatedDump")) return "bad dump file";
+        if (eq(code, "BadFont")) return "bad font";
+        if (eq(code, "FileChanged")) return "modified since last read";
+        if (eq(code, "SelectionChanged")) return "selection changed";
+        if (eq(code, "NoSpaceLeft")) return "No space left on device";
+        if (eq(code, "Busy")) return "file is busy";
+        if (std.mem.findScalar(u8, code, ' ') != null) return code;
+        var n: usize = 0;
+        for (code, 0..) |letter, index| {
+            if (n + 2 > storage.len) break;
+            if (index > 0 and std.ascii.isUpper(letter) and std.ascii.isLower(code[index - 1])) {
+                storage[n] = ' ';
+                n += 1;
+            }
+            storage[n] = std.ascii.toLower(letter);
+            n += 1;
+        }
+        return storage[0..n];
+    }
+    fn fileWarning(h: *Host, saving: bool, name: Str, err: anyerror) !void {
+        if (err == error.Dirty or (saving and (err == error.FileChanged or err == error.PathAlreadyExists))) return;
+        if (name.len == 0) return h.output(0, "no file name\n");
+        var buf: [256]u8 = undefined;
+        const operation: Str = if (!saving) "open" else if (Stamp.get(h.io, name) == null) "create file" else "write file";
+        try h.warn("can't {s} {s}: {s}\n", .{ operation, name, reason(@errorName(err), &buf) });
+    }
     fn warn(h: *Host, comptime format: Str, args: anytype) !void {
         const message = try std.fmt.allocPrint(h.a, format, args);
         defer h.a.free(message);
@@ -2213,12 +2246,8 @@ const View = struct {
         const path = if (file.len != 0) try h.a.dupe(u8, file) else try std.fs.path.join(h.a, &.{ home.?, "acme.dump" });
         defer h.a.free(path);
         (if (saving) v.saveDump(path) else v.loadDump(path)) catch |err| {
-            const reason: Str = switch (err) {
-                error.PathAlreadyExists => "file already exists",
-                error.FileNotFound => "No such file or directory",
-                error.InvalidDump, error.TruncatedDump => "bad dump file",
-                else => @errorName(err),
-            };
+            var buf: [256]u8 = undefined;
+            const reason = Host.reason(@errorName(err), &buf);
             try h.warn("can't {s} {s}: {s}\n", .{ if (saving) @as(Str, "create dump file") else "open load file", path, reason });
         };
     }
@@ -2452,10 +2481,6 @@ const View = struct {
                 return;
             }
         }
-        if (index == 0 and v.warning.len != 0 and !eq(v.warning, "Dirty")) {
-            try f.insert(f.count(), "   | ");
-            try f.insert(f.count(), v.warning);
-        }
         if (v.header_sweep) |sweep| {
             if (sweep.index == index and sweep.stamp == std.hash.Wyhash.hash(0, text)) {
                 const lo = @min(sweep.anchor, sweep.point) -| tagstate.origin;
@@ -2677,32 +2702,37 @@ const View = struct {
             defer h.a.free(name);
             if (eq(cmd, "Get")) {
                 w.getPath(h, name) catch |err| {
-                    if (err != error.Dirty) try h.warn("can't open {s}: {s}\n", .{ name, @errorName(err) });
+                    try h.fileWarning(false, name, err);
                     return;
                 };
                 h.logWindow(w, "get");
             } else w.saveFile(h, name, false) catch |err| {
-                if (err != error.FileChanged and err != error.PathAlreadyExists) try h.warn("can't write {s}: {s}\n", .{ name, @errorName(err) });
+                try h.fileWarning(true, name, err);
             };
             return;
         }
         if (eq(cmd, "Incl")) {
             var paths = std.mem.tokenizeAny(u8, arg, " \t");
             while (paths.next()) |dir| w.addInclude(v.host, dir) catch |err| {
-                v.warning = @errorName(err);
+                const h = v.host;
+                const name = try v.editPath(w, h.a, dir);
+                defer h.a.free(name);
+                var buf: [256]u8 = undefined;
+                try h.warn("{s}: {s}\n", .{ name, Host.reason(@errorName(err), &buf) });
             };
             return;
         }
         if (eq(cmd, "Tab")) {
             const n = std.fmt.parseInt(u16, arg, 10) catch 0;
-            if (n != 0) w.tabstop = n else v.warning = "Expected a positive tab width";
+            if (n != 0) w.tabstop = n else return v.execute(w, "Tab");
             return;
         }
         if (eq(cmd, "Indent")) {
             if (eq(arg, "ON") or eq(arg, "OFF")) {
                 v.host.autoindent = eq(arg, "ON");
                 for (v.host.windows.items) |view| view.indent = null;
-            } else if (eq(arg, "on") or eq(arg, "off")) w.indent = eq(arg, "on") else v.warning = "Indent on, off, ON or OFF";
+                try v.host.warn("Indent {s}\n", .{arg});
+            } else if (arg.len >= 2) w.indent = eq(arg, "on");
             return;
         }
         if (eq(cmd, "Run")) return v.requestEntry(.run, arg);
@@ -2744,10 +2774,7 @@ const View = struct {
             defer a.free(msg);
             return v.host.output(0, msg);
         }
-        if (eq(cmd, "Indent")) {
-            v.warning = if (w.indent orelse v.host.autoindent) "Indent on" else "Indent off";
-            return;
-        }
+        if (eq(cmd, "Indent")) return;
         if (eq(cmd, "Send")) return v.sendSelection(w) catch |err| {
             v.warning = @errorName(err);
         };
@@ -2774,7 +2801,7 @@ const View = struct {
                 if (other.deleted or other.name_len == 0 or other.readers != 0 or !other.modified()) continue;
                 if ((try seen.getOrPut(v.host.a, other.doc)).found_existing) continue;
                 other.saveFile(v.host, try other.path(), true) catch |err| {
-                    if (err != error.FileChanged and err != error.PathAlreadyExists) v.warning = @errorName(err);
+                    try v.host.fileWarning(true, other.tag.items[0..other.name_len], err);
                 };
             }
             return;
@@ -2807,9 +2834,12 @@ const View = struct {
         if (eq(cmd, "Paste")) return v.key(22);
         if (eq(cmd, "Undo")) return v.key(26);
         if (eq(cmd, "Redo")) return v.key(25);
-        if (eq(cmd, "Put")) return v.key(19);
+        if (eq(cmd, "Put")) {
+            if (w.isdir) return;
+            return w.putFile(v.host) catch |err| try v.host.fileWarning(true, w.tag.items[0..w.name_len], err);
+        }
         if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
-            if (err != error.Dirty) v.warning = @errorName(err);
+            try v.host.fileWarning(false, w.tag.items[0..w.name_len], err);
         };
         if (eq(cmd, "Font")) return w.setFont(v.host, if (w.fixed) "var" else "fix");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
@@ -2911,6 +2941,13 @@ const View = struct {
             if (y < v.slot(i, w).max.y) return w;
         };
         return s.windows[s.active];
+    }
+    fn showWarning(v: *View) !void {
+        const code = v.warning;
+        v.warning = "";
+        if (code.len == 0 or eq(code, "Dirty") or eq(code, "NotFound")) return;
+        var buf: [256]u8 = undefined;
+        try v.host.warn("{s}\n", .{Host.reason(code, &buf)});
     }
     fn paint(v: *View) !void {
         if (v.ncol == 0) {
@@ -3930,7 +3967,7 @@ const View = struct {
             19, 0xf100 + 's' => {
                 if (w.name_len == 0) return v.requestEntry(.put, "");
                 w.putFile(v.host) catch |err| {
-                    if (err != error.FileChanged and err != error.PathAlreadyExists) v.warning = @errorName(err);
+                    try v.host.fileWarning(true, w.tag.items[0..w.name_len], err);
                 };
                 return;
             },
@@ -4756,6 +4793,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                 try x.setCursor(if (box) View.box_cursor else null);
             }
             if (view.closing) return;
+            try view.showWarning();
             if (view.scroll_hold != null and try view.repeatScroll(Io.Timestamp.now(io, .awake).toMilliseconds())) repaint = true;
             if (h.changed) repaint = true;
             h.changed = false;
@@ -5970,7 +6008,7 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     try t.expectEqualStrings("  λ\r\n  ", w.doc.body.items);
     try v.execute(w, "ID");
     try v.execute(w, "Tab");
-    try t.expectEqualStrings("/mnt/acme/1/\n: Tab 3\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqualStrings("Indent OFF\n/mnt/acme/1/\n: Tab 3\n", h.get(h.error_window.?).?.doc.body.items);
     try v.selectedCommand(w, "Edit ,s/λ/x/");
     try t.expectEqual(.none, v.prompt);
     try t.expectEqualStrings("  x\r\n  ", w.doc.body.items);
@@ -7735,4 +7773,33 @@ test "Acme Dump and Load use HOME or an explicit name and append complete sessio
     try tmp.dir.writeFile(t.io, .{ .sub_path = "more", .data = data[0 .. data.len - 2] });
     try t.expectError(error.TruncatedDump, v.loadDump(file));
     try t.expectEqual(4, h.windows.items.len);
+}
+
+test "Acme file and command warnings identify the file in +Errors and leave the row prompt free" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try v.newWindow();
+    try v.execute(w, "Put");
+    try v.execute(w, "Get");
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("no file name\nno file name\n", messages.doc.body.items);
+    try t.expectEqual(.none, v.prompt);
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path, "missing" });
+    defer a.free(path);
+    try w.rename(a, path);
+    try v.execute(w, "Get");
+    try v.selectedCommand(w, "Tab invalid");
+    v.warning = "SelectionChanged";
+    try v.showWarning();
+    const expected = try std.fmt.allocPrint(a, "can't open {s}: No such file or directory\n{s}: Tab 4\nselection changed\n", .{ path, path });
+    defer a.free(expected);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, expected));
+    try t.expectEqualStrings("", v.warning);
 }
