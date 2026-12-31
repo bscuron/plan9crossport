@@ -90,6 +90,8 @@ are separate processes and require an installation of their own.
 | `bzip2 [-vcD] [-1-9] [file ...]` | Compress bzip2 blocks, retaining inputs |
 | `zip [-vD] [-1-9] [-f archive] file ...` | Create a ZIP archive on stdout or in a file |
 | `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
+| `mk9660 [-9j] [-p proto] [-s src] [-v volume] image` | Write ISO 9660 images with optional Plan 9 or Joliet names |
+| `dump9660 -M [mk9660 options] image` | Write a single ISO 9660 image |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |

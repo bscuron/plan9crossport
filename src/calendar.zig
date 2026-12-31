@@ -388,3 +388,8 @@ pub const DosTime = struct {
         return local - Zone.local(io, path, local).offset;
     }
 };
+
+pub fn isoDate(stamp: u32) [7]u8 {
+    const c = Civil.fromSeconds(stamp, .{});
+    return .{ @intCast(c.year - 1900), @intCast(c.month), c.day, c.time.getHoursIntoDay(), c.time.getMinutesIntoHour(), c.time.getSecondsIntoMinute(), 0 };
+}
