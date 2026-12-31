@@ -112,6 +112,7 @@ pub const Command = enum {
     @"fossil/conf",
     @"fossil/flfmt",
     @"fossil/last",
+    @"fossil/view",
     vnfs,
     disknfs,
     vbackup,

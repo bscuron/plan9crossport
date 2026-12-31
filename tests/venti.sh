@@ -112,12 +112,17 @@ dd if=/dev/zero of=fs bs=1048576 count=2 2>/dev/null
     -c 'create /active/blob adm adm 644' -c 'wstat /active/blob - - - - 8200' \
     -c 'snap -a -d /archive/first' -c 'wstat /active/blob - - - - 32' -c 'snap -a'
 last=$("$nine" fossil/last fs)
+PLAN9_DISPLAY= "$nine" fossil/view "$last" >out
+grep -q '^vac version=0x2' out
+grep -q 'dirEntry elem=blob ' out
 "$nine" unvac -c "$last" archive/first/blob >out
 test "$(wc -c <out)" -eq 8200
 "$nine" fossil/flfmt -y -v "$last" fs
 "$nine" fossil/flchk fs >out
 grep -q 'lost=0(0.0%)' out
 "$nine" fossil/flfmt -y -v "$(cat archive.vac)" fs
+PLAN9_DISPLAY= "$nine" fossil/view fs >out
+grep -q 'dirEntry elem=payload ' out
 "$nine" fossil/flchk fs >out
 grep -q 'lost=0(0.0%)' out
 exported=$("$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open -r' -c 'fsys main vac /')

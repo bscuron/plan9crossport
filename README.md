@@ -298,6 +298,7 @@ are separate processes and require an installation of their own.
 | `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
 | `fossil/flfmt [-y] [-b blocksize] [-l label] [-h host] [-v score] image` | Format a pre-sized regular file as a new Fossil filesystem |
 | `fossil/last image` | Print the last archived VAC score |
+| `fossil/view [-a] image-or-vac-score` | Browse Fossil and VAC blocks, labels and metadata |
 | `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
 | `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
 | `vbackup [-DfiVnv] [-w workers] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
@@ -412,6 +413,13 @@ configuration sector in place without creating a backup.
 `fossil/flchk` runs read-only. Pass `-v` to print directory names and
 `-f` to skip fetching Venti blocks. The checker stops on invalid block
 links, and directory checks require accessible metadata.
+
+Use `9 fossil/view image` or `9 fossil/view vac:score` to inspect the
+block tree. Set `venti` for Venti-backed data and add `-a` to include
+inactive entries. In a graphical session, right-click a box to expand
+or collapse a branch, drag with button 1 to pan and use button 2 to
+exit. With no graphical backend selected the command prints the tree.
+The viewer limits the tree to 100,000 nodes and 128 levels.
 
 Run `9 fossil/fossil -t` for a console on standard input and output.
 Use `fsys main config image` then `open -V`, or supply startup commands
