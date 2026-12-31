@@ -171,6 +171,9 @@ to release each reference. `InputStack` follows nested `#include` directives
 relative to the directory passed to its initializer. It reports excessive
 nesting as an error at 32 open files.
 
+The `plan9.disk.rdproto` reader expands Plan 9 filesystem prototypes into an
+arena-owned tree with paths, permissions and owner information.
+
 The `plan9.flate` module provides raw and zlib DEFLATE streams using Zig
 readers and writers, bounded block operations, CRC tables and Adler-32.
 Stream operations return the uncompressed size and CRC-32. Zig allocators

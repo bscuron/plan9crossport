@@ -280,7 +280,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libbin` | 3 | Partial (aligned allocation, growth and release, shrinking rejected) |
 | `src/libbio` | 22 | Partial |
 | `src/libcomplete` | 3 | Partial |
-| `src/libdisk` | 6 | Pending |
+| `src/libdisk` | 6 | Partial (rdproto tree and metadata, disk geometry and SCSI pending) |
 | `src/libdiskfs` | 18 | Pending |
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors and palette, display protocol pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
