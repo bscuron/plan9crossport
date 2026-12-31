@@ -22,6 +22,8 @@ use the `.exe` suffix.
 | `basename [-d] path [suffix]` | Extract a filename or directory |
 | `cleanname [-d pwd] name ...` | Simplify slash-separated paths lexically |
 | `cat [file ...]` | Copy bytes in order |
+| `read [-m] [-n nlines] [file ...]` | Read one line by default, with status 1 on an empty read |
+| `uniq [-cdu] [-fields] [+bytes] [file]` | Filter adjacent matching newline-terminated records |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
 | `md5sum [file ...]` | Print an MD5 checksum per input |
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |
