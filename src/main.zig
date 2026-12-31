@@ -94,6 +94,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             }
         },
         .rm => return fs.rm(io, args),
+        .@"test" => return @import("testcmd.zig").run(io, args),
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
         .read => return @import("lines.zig").read(io, args, out),
         .uniq => return @import("lines.zig").uniq(io, args, out),

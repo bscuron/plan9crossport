@@ -30,6 +30,7 @@ pub const Command = enum {
     split,
     mkdir,
     rm,
+    @"test",
     touch,
     mtime,
     fsize,

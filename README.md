@@ -47,6 +47,7 @@ are separate processes and require an installation of their own.
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
 | `rm [-fr] [file ...]` | Remove files or empty directories. Refuse roots, `.` and `..` |
+| `test expression` | Evaluate string, numeric, file and time predicates. Plan 9 mode bits and console tests return false |
 | `touch [-c] [-t time] files ...` | Set modification time in seconds since the Unix epoch |
 | `mtime file ...` | Print modification times and names |
 | `fsize file ...` | Print file lengths, reporting zero for directories |
