@@ -174,3 +174,8 @@ with tempfile.TemporaryDirectory() as home:
               "x from 1", "y to 3", "prod from {i = 1} to n {x + y} bar"]
     compare("eqn", data=("".join(f".EQ\n{x}\n.EN\n" for x in limits)
                          + ".EQ\ndelim $$\n.EN\nInline $x to y$ and $sum from i to j$.\n").encode())
+    piles = ["pile {a above b above c}",
+             "matrix { lcol { x sub i above y sub 2 } ccol { 1 above 2 } }",
+             "rpile 25 {a + b above c}", "cpile {a above b}",
+             "x + lpile {x above y above z} + y", "matrix {col {1 above 2} rcol {x above y} }"]
+    compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in piles).encode())

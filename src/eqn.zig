@@ -312,13 +312,122 @@ const Parser = struct {
         p.ctx.classes[box.id] = .{ .left = box.left, .right = box.right };
     }
 
+    const Column = struct {
+        alignment: enum { left, center, right },
+        gap: f64,
+        cells: []Box,
+
+        fn parse(p: *Parser, word: Str, level: u8, font: Str, scale: f64) anyerror!Column {
+            if (!isColumn(word)) return error.ExpectedColumn;
+            var gap: f64 = if (eq(word, "pile") or eq(word, "col")) 0 else 0.4;
+            if (!eq(p.peek(), "{")) {
+                const n = try std.fmt.parseInt(i32, try p.take(), 10);
+                gap = @as(f64, @floatFromInt(n)) / 100;
+            }
+            if (!eq(try p.take(), "{")) return error.MissingBrace;
+            var cells: std.ArrayList(Box) = .empty;
+            while (true) {
+                if (eq(p.peek(), "}") or eq(p.peek(), "above")) return error.ExpectedExpression;
+                try cells.append(p.ctx.a, try p.sequence(try p.reserve(), level + 1, font, scale));
+                const sep = try p.take();
+                if (eq(sep, "}")) break;
+                if (!eq(sep, "above")) return error.MissingBrace;
+            }
+            return .{ .alignment = switch (word[0]) {
+                'l' => .left,
+                'r' => .right,
+                else => .center,
+            }, .gap = gap * scale, .cells = cells.items };
+        }
+
+        fn render(col: Column, p: *Parser, scale: f64) !Box {
+            const w = p.ctx.out;
+            const id = try p.reserve();
+            const mid = (col.cells.len - 1) / 2;
+            var height: f64 = 0;
+            var below: f64 = 0;
+            for (col.cells, 0..) |cell, i| {
+                height += cell.height;
+                if (i != 0) height += col.gap;
+                if (i > mid) below += cell.height + col.gap;
+                try Box.measured(w, cell.id, scale);
+                if (i == 0) try w.print(".nr {d} \\n({d}\n", .{ id, cell.id }) else try w.print(".if \\n({d}>\\n({d} .nr {d} \\n({d}\n", .{ cell.id, id, id, cell.id });
+            }
+            const base = if (col.cells.len % 2 == 1) below + col.cells[mid].base else below - 0.5 * scale - col.gap;
+            try w.print(".ds {d} \\v'{d}m'\\h'{d}u*\\n({d}u'\\\n", .{ id, rounded(base / scale), @intFromBool(col.alignment == .right), id });
+            var total: f64 = 0;
+            var i = col.cells.len;
+            while (i > 0) {
+                i -= 1;
+                const cell = col.cells[i];
+                const dy = (total + cell.base) / scale;
+                try w.print("\\v'{d}m'", .{rounded(-dy)});
+                switch (col.alignment) {
+                    .left => try w.print("\\*({d}\\h'-\\n({d}u'", .{ cell.id, cell.id }),
+                    .right => try w.print("\\h'-\\n({d}u'\\*({d}", .{ cell.id, cell.id }),
+                    .center => try w.print("\\h'\\n({d}u-\\n({d}u/2u'\\*({d}\\h'-\\n({d}u-\\n({d}u/2u'", .{ id, cell.id, cell.id, id, cell.id }),
+                }
+                try w.print("\\v'{d}m'\\\n", .{rounded(dy)});
+                total += cell.height + col.gap;
+                p.release(cell);
+            }
+            try w.print("\\v'{d}m'\\h'{d}u*\\n({d}u'\n", .{ rounded(-base / scale), @intFromBool(col.alignment != .right), id });
+            return p.resultBox(id, height, base);
+        }
+    };
+
+    fn isColumn(word: Str) bool {
+        for ([_]Str{ "col", "ccol", "rcol", "lcol", "pile", "cpile", "rpile", "lpile" }) |name| if (eq(word, name)) return true;
+        return false;
+    }
+    fn resultBox(p: *Parser, id: usize, height: f64, base: f64) Box {
+        const classes = p.ctx.classes[id];
+        return .{ .id = id, .height = height, .base = base, .left = classes.left, .right = classes.right };
+    }
+    fn matrix(p: *Parser, level: u8, font: Str, scale: f64) anyerror!Box {
+        if (!eq(try p.take(), "{")) return error.MissingBrace;
+        var cols: std.ArrayList(Column) = .empty;
+        while (!eq(p.peek(), "}")) {
+            const col = try Column.parse(p, try p.take(), level, font, scale);
+            if (cols.items.len != 0 and col.cells.len != cols.items[0].cells.len) return error.UnequalRows;
+            try cols.append(p.ctx.a, col);
+        }
+        _ = try p.take();
+        if (cols.items.len == 0) return error.ExpectedColumn;
+        // Use a common baseline and height across each matrix row.
+        for (0..cols.items[0].cells.len) |i| {
+            var up: f64 = 0;
+            var down: f64 = 0;
+            for (cols.items) |col| {
+                const cell = col.cells[i];
+                up = @max(up, cell.height - cell.base);
+                down = @max(down, cell.base);
+            }
+            for (cols.items) |col| {
+                col.cells[i].base = down;
+                col.cells[i].height = up + down;
+            }
+        }
+        const boxes = try p.ctx.a.alloc(Box, cols.items.len);
+        for (cols.items, boxes) |col, *box| box.* = try col.render(p, scale);
+        const id = try p.reserve();
+        const w = p.ctx.out;
+        try w.print(".ds {d} \"", .{id});
+        for (boxes, 0..) |box, i| {
+            if (i != 0) try w.writeAll("\\ \\ ");
+            try w.print("\\*({d}", .{box.id});
+            p.release(box);
+        }
+        try w.writeByte('\n');
+        return p.resultBox(id, boxes[0].height, boxes[0].base);
+    }
+
     fn limits(p: *Parser, main: Box, lower: ?Box, upper: ?Box, scale: f64, small: f64) !Box {
         const w = p.ctx.out;
         const id = try p.reserve();
         // fromto allocates a new string without resetting its spacing
         // classes. Retain them on reuse, including between equations.
-        const classes = p.ctx.classes[id];
-        var result = Box{ .id = id, .height = main.height, .base = main.base, .left = classes.left, .right = classes.right };
+        var result = p.resultBox(id, main.height, main.base);
         try Box.measured(w, main.id, scale);
         try w.print(".nr {d} \\n({d}\n", .{ id, main.id });
         for ([2]?Box{ lower, upper }) |limit| if (limit) |b| {
@@ -358,7 +467,13 @@ const Parser = struct {
         const word = try p.take();
         var b = Box{ .id = id, .height = scale };
         const w = p.ctx.out;
-        if (eq(word, "{")) {
+        if (eq(word, "matrix") or isColumn(word)) {
+            p.used[id] = false;
+            if (eq(word, "matrix")) b = try p.matrix(level, font, scale) else {
+                const col = try Column.parse(p, word, level, font, scale);
+                b = try col.render(p, scale);
+            }
+        } else if (eq(word, "{")) {
             b = try p.sequence(id, level + 1, font, scale);
             if (!eq(try p.take(), "}")) return error.MissingBrace;
         } else if (eq(word, "up") or eq(word, "down") or eq(word, "back") or eq(word, "fwd")) {
@@ -418,7 +533,7 @@ const Parser = struct {
     }
     fn sequence(p: *Parser, id: usize, level: u8, font: Str, scale: f64) anyerror!Box {
         var b = try p.unit(id, level, font, 0, scale);
-        while (p.tokens.len > 0 and !eq(p.peek(), "}")) {
+        while (p.tokens.len > 0 and !eq(p.peek(), "}") and !eq(p.peek(), "above")) {
             const right = try p.unit(try p.reserve(), level, font, 0, scale);
             try b.combine(right, p.ctx.out);
             p.release(right);
@@ -617,4 +732,17 @@ test "inline delimiters inside quoted font text" {
     const source = ".EQ\ndelim $$\n.EN\n$font L \"$$\" )$.\n";
     const result = try manual(arena.allocator(), source);
     try std.testing.expect(std.mem.find(u8, result, ".ds 12 \"\\fL$$\\fP\n") != null);
+}
+test "matrix columns require equal row counts and bounded registers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var ctx = Context{ .a = a, .out = &w.writer };
+    try std.testing.expectError(error.UnequalRows, ctx.emit("matrix { col { x above y } col { z } }", 11));
+    var data = Io.Writer.Allocating.init(a);
+    try data.writer.writeAll("pile {x");
+    for (0..100) |_| try data.writer.writeAll(" above y");
+    try data.writer.writeAll("}");
+    try std.testing.expectError(error.ExpressionTooDeep, ctx.emit(data.written(), 11));
 }
