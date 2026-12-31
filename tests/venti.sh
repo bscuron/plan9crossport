@@ -7,8 +7,9 @@ nine=$bin/9
 tmp=$(mktemp -d)
 src_pid=
 dst_pid=
+fs_pid=
 cleanup() {
-    for pid in "$src_pid" "$dst_pid"; do
+    for pid in "$fs_pid" "$src_pid" "$dst_pid"; do
         if test -n "$pid"; then
             kill "$pid" 2>/dev/null || :
             wait "$pid" 2>/dev/null || :
@@ -16,7 +17,7 @@ cleanup() {
     done
     rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac \
-        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record
+        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -81,6 +82,21 @@ score=$(awk 'NR==1 {print $3}' record)
 test "$score" = ext2:0debd39f270de667311fa973460fa6e4980c9baf
 "$nine" vcat -z "$score" >out
 cmp disk out
+# Mount the previously stored VAC archive as a Fossil image, then read
+# multi-block file data through its namespace service.
+dd if=/dev/zero of=fs bs=1048576 count=2 2>/dev/null
+"$nine" fossil/flfmt -v "$(cat archive.vac)" fs
+"$nine" fossil/flchk fs >out
+grep -q 'lost=0(0.0%)' out
+export NAMESPACE="$tmp"
+"$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open -r' -c 'srv fossil.sock' &
+fs_pid=$!
+wait_socket fossil.sock
+"$nine" 9p -A main read fossil.sock/payload >out
+cmp payload out
+kill "$fs_pid"
+wait "$fs_pid" 2>/dev/null || :
+fs_pid=
 kill "$dst_pid"
 wait "$dst_pid" 2>/dev/null || :
 dst_pid=

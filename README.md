@@ -212,7 +212,7 @@ are separate processes and require an installation of their own.
 | `fossil/fossil [-Di] [-c command] [-f image]` | Serve a read-only Fossil tree over 9P from startup commands or an embedded configuration |
 | `fossil/flchk [-fv] [-c cacheblocks] [-h host] image` | Check epochs, labels, references and directories, reporting unreachable blocks |
 | `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
-| `fossil/flfmt [-y] [-b blocksize] [-l label] image` | Format a pre-sized regular file as a new Fossil filesystem |
+| `fossil/flfmt [-y] [-b blocksize] [-l label] [-h host] [-v score] image` | Format a pre-sized regular file as a new Fossil filesystem |
 | `fossil/last image` | Print the last archived VAC score |
 | `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
 | `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
@@ -249,6 +249,9 @@ under `bin/disk/`. The launcher also recognizes these paths, for example
 local directory entries. `fossil/flfmt` overwrites filesystem data, preserving
 the first 128 KiB including the configuration. It requires `-y` to replace
 a recognized Fossil filesystem. Use a disposable image when testing.
+With `-v`, the formatter loads a VAC root from Venti before writing
+the disk. Choose a block size at least as large as the archive block size.
+The restored image continues to use Venti for its file contents.
 `fossil/conf -w` reads from stdin or a named file. It replaces the 1 KiB
 configuration sector in place without creating a backup.
 `fossil/flchk` runs read-only. Pass `-v` to print directory names and
