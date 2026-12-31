@@ -228,7 +228,7 @@ are separate processes and require an installation of their own.
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
 | `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Ctrl-F or Insert completes filenames. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
 | `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q to exit |
-| `ico [-dm] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) as a stream of native images, or build an indexed icon collection |
+| `ico [-dm] [-W size] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) or build an indexed icon collection. With graphics enabled, right-click for write image or write mask and right-click a thumbnail to save it. Scroll to view more icons |
 | `jpg [-39cdefFJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures, paired fields and concatenated field movies, with YCbCr or RGB dithering |
 | `yuv` | Convert 8-bit or 10-bit PAL and NTSC Abekas frames |
 | `bmp` | Convert Windows bitmaps with indexed, RGB, bitfield or run-length encoding |
