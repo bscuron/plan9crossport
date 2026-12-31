@@ -279,7 +279,7 @@ test "arena trailer distinguishes unsealed, verified and corrupt input" {
     try t.expectError(error.ScoreMismatch, verify(t.io, t.allocator, &in, 512, 0));
 }
 
-fn units(raw: Str) !u64 {
+pub fn units(raw: Str) !u64 {
     if (raw.len == 0) return error.BadSize;
     const shift: u6 = switch (std.ascii.toLower(raw[raw.len - 1])) {
         'k' => 10,

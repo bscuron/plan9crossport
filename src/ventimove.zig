@@ -129,7 +129,7 @@ fn verify(io: Io, a: Alloc, ar: *const va.Arena) !void {
     } else try va.check(a, ar);
 }
 
-fn locked(io: Io, path: Str, writable: bool) !Disk {
+pub fn locked(io: Io, path: Str, writable: bool) !Disk {
     const f = try Io.Dir.cwd().openFile(io, path, .{ .mode = if (writable) .read_write else .read_only, .lock = if (writable) .exclusive else .shared, .lock_nonblocking = true, .follow_symlinks = false });
     errdefer f.close(io);
     const stat = try f.stat(io);

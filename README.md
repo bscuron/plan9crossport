@@ -262,6 +262,9 @@ are separate processes and require an installation of their own.
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/wrarena [-v] [-h host] [-M limit] [-o offset] file [clumpoffset]` | Replay verified clumps from a raw arena or a partition |
+| `venti/fmtisect [-1Z] [-b size] name file` | Initialize a Venti index section |
+| `venti/fmtindex [-a] config` | Write index and arena range tables or extend an existing map |
+| `venti/fmtbloom [-n blocks] [-N hashes] [-s size] file` | Initialize a Bloom filter with a block count or hash count |
 | `venti/mirrorarenas [-Fv] source destination [ranges]` | Mirror selected arenas between matching regular-file partitions |
 | `venti/checkarenas [-av] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
 | `venti/findscore [-v] file score` | Locate a block score in arena directories |
@@ -373,6 +376,14 @@ with its checksum and moves on to the next arena. It skips sealed arenas
 and stops writing after an I/O failure.
 Use `-r` for read-only access. Configurations containing `isect` or `bloom`
 require `-r`. Crash recovery is pending.
+
+`plan9.ventiIndex` encodes section headers, buckets, index entries and
+Bloom filter headers. The index formatters overwrite regular files.
+`fmtisect` reserves the first 256 KiB and initializes version 2 by default.
+`-1` selects version 1 and clears the section unless given `-Z`.
+`fmtbloom` writes from byte zero. `fmtindex` records the mapping from
+`index`, `arenas` and `isect` lines in a configuration. It leaves the
+individual buckets unpopulated. Use offline files for formatting.
 
 `venti/fmtarenas` overwrites the target file’s arena layout. It preserves
 the first 256 KiB. The default is version 5 with 8192-byte blocks. Version

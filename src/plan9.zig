@@ -24,6 +24,7 @@ pub const sunrpc = @import("sunrpc.zig");
 pub const diskfs = @import("diskfs.zig");
 pub const disk = @import("disk.zig");
 pub const vac = @import("vac.zig");
+pub const ventiIndex = @import("ventiindex.zig");
 pub const ventiArena = @import("ventiarena.zig");
 pub const serveVenti = @import("ventisrv.zig").serve;
 pub const venti = @import("venti.zig");
@@ -59,6 +60,7 @@ test {
     _ = disk;
     _ = vac;
     _ = @import("ventimove.zig");
+    _ = ventiIndex;
     _ = ventiArena;
     _ = venti;
     _ = flate;
