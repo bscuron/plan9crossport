@@ -348,6 +348,9 @@ const Client = struct {
 const Manager = struct {
     a: Alloc,
     term: Str,
+    extensions: bool,
+    sweep_new: bool,
+    shell_command: bool,
     env: std.process.Environ.WindowsBlock,
     instance: win.HINSTANCE,
     drag: ?Drag = null,
@@ -435,6 +438,13 @@ const Manager = struct {
         _ = BringWindowToTop(h);
         _ = SetForegroundWindow(h);
     }
+    fn ownsProcess(m: *Manager, pid: u32) bool {
+        // Wine requires PROCESS_QUERY_INFORMATION for IsProcessInJob.
+        const candidate = OpenProcess(0x400, 0, pid) orelse return false;
+        defer _ = CloseHandle(candidate);
+        var inside: i32 = 0;
+        return IsProcessInJob(candidate, m.job, &inside) != 0 and inside != 0;
+    }
     fn discover(h: HWND, _: isize) callconv(.winapi) i32 {
         const m = active orelse return 0;
         const host = m.host orelse return 0;
@@ -464,23 +474,27 @@ const Manager = struct {
                 return 1;
             }
         }
-        // Desktop tests must never tile or hide unrelated applications.
-        // Clients started by rio itself have already been matched above.
-        if (m.adopt_pid) |allowed| if (allowed != pid) return 1;
-        if (!caption) return 1; // Only accept borderless clients launched by this manager.
-        const process = OpenProcess(0x100000, 0, pid) orelse return 1;
+        // A custom shell command can create a child with a different PID.
+        // Only accept that exception after checking the manager's job.
+        const launched = m.shell_command and m.ownsProcess(pid);
+        if (!launched) {
+            // Test controllers may only adopt their independent fixture.
+            if (m.adopt_pid) |allowed| if (allowed != pid) return 1;
+            if (!caption) return 1;
+        }
+        const process = OpenProcess(if (launched) 0x100401 else 0x100000, 0, pid) orelse return 1;
         var c = Client{ .process = process, .pid = pid, .thread = thread, .hwnd = h, .desktop = m.desktop };
         m.clients.ensureUnusedCapacity(m.a, 1) catch {
             _ = CloseHandle(process);
             return 1;
         };
-        if (!c.attach(m, host, m.clients.items.len, false)) {
+        if (!c.attach(m, host, m.clients.items.len, launched)) {
             _ = CloseHandle(process);
             return 1;
         }
         m.clients.appendAssumeCapacity(c);
         c.repaint();
-        if (GetForegroundWindow() == h) m.update(h);
+        if (launched) m.focus(h) else if (GetForegroundWindow() == h) m.update(h);
         return 1;
     }
     fn refresh(m: *Manager) void {
@@ -908,7 +922,7 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         // A client may exit while the button is held. Freeze the menu IDs.
         m.hidden.appendSlice(m.a, m.history.items()) catch {};
     }
-    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .areas = m.areas.items, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
+    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .areas = m.areas.items, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items, .sweep_new = m.sweep_new })) |rc| {
         if (msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
         return rc;
     }
@@ -932,6 +946,16 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             if (delta > 0 and m.desktop > 0) m.switchTo(m.desktop - 1);
             if (delta < 0 and m.desktop + 1 < m.count) m.switchTo(m.desktop + 1);
         },
+        0x100 => if (m.extensions) switch (w) {
+            'N' => m.command(hwnd, 1, 0),
+            'T' => m.command(hwnd, 2, 0),
+            9 => m.command(hwnd, 3, 0),
+            'H' => m.command(hwnd, 5, 0),
+            'R' => m.command(hwnd, 6, 0),
+            'Q' => m.command(hwnd, 7, 0),
+            0x70...0x7b => m.command(hwnd, w - 0x70 + 101, 0),
+            else => return DefWindowProcW(hwnd, msg, w, l),
+        } else return DefWindowProcW(hwnd, msg, w, l),
         else => return DefWindowProcW(hwnd, msg, w, l),
     }
     return 0;
@@ -975,6 +999,16 @@ fn placeDesktop(hwnd: HWND) void {
     std.mem.swap(std.ArrayList(Rect), &m.areas, &survey.areas);
     _ = SetWindowPos(hwnd, bottom, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x50);
 }
+// X11 uses WM_CLASS to decide which New clients need a rectangle.
+// Windows terminals and editors share the framebuffer window class.
+fn terminalCommand(command: Str) bool {
+    var words = std.mem.tokenizeAny(u8, command, " \t\"");
+    while (words.next()) |word| {
+        const name = std.fs.path.stem(std.fs.path.basenameWindows(word));
+        if (std.ascii.endsWithIgnoreCase(name, "term")) return true;
+    }
+    return false;
+}
 pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, live_resize: bool, count: u8, action: ?usize) !u8 {
     if (action) |id| {
         const hwnd = FindWindowW(class_name, title) orelse return error.NoRio;
@@ -996,6 +1030,9 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer a.free(bin);
     const default = try std.fmt.allocPrint(a, "\"{s}\\9.exe\" 9term {s} \"{s}\\9.exe\" rc -i", .{ bin, if (scrolling) "-ws" else "-w", bin });
     defer a.free(default);
+    const shell = if (term) |arg| std.mem.findAny(u8, arg, "&|<>^%") != null else false;
+    const command = if (shell) try std.fmt.allocPrint(a, "\"{s}\" /d /s /c \"{s}\"", .{ env.get("COMSPEC") orelse "cmd.exe", term.? }) else term orelse default;
+    defer if (shell) a.free(command);
     var vars = try env.clone(a);
     defer vars.deinit();
     const adopt_pid = if (vars.get("PLAN9_RIO_TEST_CLIENT_PID")) |pid| try std.fmt.parseInt(u32, pid, 10) else null;
@@ -1009,7 +1046,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    var manager = Manager{ .extensions = std.mem.eql(u8, env.get("PLAN9PORT_EXTENSIONS") orelse "", "1"), .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = command, .sweep_new = if (term) |arg| terminalCommand(arg) else true, .shell_command = shell, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     defer manager.deinit();
     active = &manager;
     defer active = null;

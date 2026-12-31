@@ -163,6 +163,7 @@ const Editor = struct {
     limit: ?Range = null,
     acme_address: bool = false,
     acme_edit: bool = false,
+    allow_marks: bool = true,
     nested: ?*AcmeNested = null,
     unordered: bool = false,
     last: Str = "",
@@ -352,7 +353,7 @@ const Editor = struct {
             },
             '\'' => blk: {
                 _ = p.take();
-                if (e.acme_edit) return error.AcmeMarkAddress;
+                if (!e.allow_marks) return error.AcmeMarkAddress;
                 break :blk e.mark;
             },
             '$' => blk: {
@@ -572,7 +573,7 @@ const Editor = struct {
                 }
                 if (e.acme_edit) e.substitution = d;
             },
-            'k' => if (e.acme_edit) return error.AcmeMarkCommand else {
+            'k' => if (!e.allow_marks) return error.AcmeMarkCommand else {
                 e.mark = d;
             },
             'd' => try e.change(d, ""),
@@ -1202,7 +1203,7 @@ pub const AcmeFile = struct {
 
 /// Stage changes against existing Acme documents only. The editor owns
 /// file operations and processes. No Editor here has an IO or shell handle.
-pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, nested: ?*AcmeNested) !struct { output: Str, pattern: Str } {
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, nested: ?*AcmeNested, extensions: bool) !struct { output: Str, pattern: Str } {
     var output = Io.Writer.Allocating.init(arena);
     const env = std.process.Environ.Map.init(arena);
     var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = previous };
@@ -1210,7 +1211,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     const editors = try arena.alloc(Editor, files.len);
     for (files, editors) |f, *e| {
         if (f.dot.start > f.dot.end or f.dot.end > f.text.len) return error.Address;
-        e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true };
+        e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true, .allow_marks = extensions };
         try menu.files.append(arena, e);
     }
     editors[0].nested = nested;

@@ -6,8 +6,10 @@ const monitors = @import("riomonitors.zig");
 const Pair = [2]i32;
 fn number(s: Str) !i32 {
     if (s.len == 0 or !std.ascii.isDigit(s[0])) return error.BadSyntax;
-    for (s) |c| if (!std.ascii.isDigit(c)) return error.BadSyntax;
-    return std.fmt.parseInt(i32, s, 10) catch return error.BadSyntax;
+    const hex = std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X");
+    const digits = if (hex) s[2..] else s;
+    for (digits) |c| if (!std.ascii.isHex(c)) return error.BadSyntax;
+    return std.fmt.parseInt(i32, digits, if (hex) 16 else if (s[0] == '0') 8 else 10) catch return error.BadSyntax;
 }
 fn pair(s: Str) !Pair {
     const i = std.mem.indexOfAny(u8, s, ", ") orelse return error.BadSyntax;
@@ -23,7 +25,15 @@ pub fn geometry(original: Str, old: X.Rect) !X.Rect {
     if (delta != 0) s = s[1..];
     var pos: ?Pair = null;
     var size: ?Pair = null;
-    if (std.mem.indexOfScalar(u8, s, 'x')) |i| {
+    // strtol(..., 0) consumes the hexadecimal prefix before looking
+    // for the 'x' that separates the two dimensions.
+    var dim_end: usize = 0;
+    if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) {
+        dim_end = 2;
+        while (dim_end < s.len and std.ascii.isHex(s[dim_end])) dim_end += 1;
+    } else while (dim_end < s.len and std.ascii.isDigit(s[dim_end])) dim_end += 1;
+    if (dim_end < s.len and s[dim_end] == 'x') {
+        const i = dim_end;
         const j = std.mem.indexOfScalarPos(u8, s, i + 1, '@') orelse s.len;
         size = .{ try number(s[0..i]), try number(s[i + 1 .. j]) };
         if (j < s.len) pos = try pair(s[j + 1 ..]);
@@ -104,6 +114,9 @@ test "absolute and relative sizes, positions and corners" {
     const old = X.Rect{ .x = 10, .y = 20, .width = 50, .height = 30 };
     try std.testing.expectEqual(old, try geometry("50x30@10,20", std.mem.zeroes(X.Rect)));
     try std.testing.expectEqual(old, try geometry("10 20 60 50", std.mem.zeroes(X.Rect)));
+    try std.testing.expectEqual(old, try geometry("062x036@012,024", std.mem.zeroes(X.Rect)));
+    try std.testing.expectEqual(old, try geometry("0x32x0X1e@0xa,0x14", std.mem.zeroes(X.Rect)));
+    try std.testing.expectError(error.BadSyntax, geometry("08,09", old));
     try std.testing.expectEqual(15, (try geometry("-1,5", old)).y);
     try std.testing.expectEqual(53, (try geometry("+3x2", old)).width);
     try std.testing.expectError(error.BadSyntax, geometry("10,20 30,40", old));

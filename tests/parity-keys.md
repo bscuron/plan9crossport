@@ -162,8 +162,9 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
 - **KEY-11, KEY-12, KEY-41** Confirmed the existing additions using a
   CRLF file. At the start of the body, Ctrl-C, Delete and Enter inserted
   bytes 03, 7f and 0a upstream. The port used the clipboard shortcut,
-  deleted the first letter and inserted CRLF. Kept the shortcuts,
-  forward deletion and CRLF preservation.
+  deleted the first letter and inserted CRLF. The default now inserts these three bytes.
+  Set `PLAN9PORT_EXTENSIONS=1` to retain the extra shortcuts, forward
+  deletion and CRLF typing. The prompt test enables this explicitly.
 - **KEY-38** In a directory containing `file01` through `file24` both
   editors returned the same three rows of eight tab-separated names
   in a single 800-pixel column using `lucm/unicode.9.font`. Earlier
@@ -193,6 +194,27 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   expected the local Unix account on attach. The port previously
   accepted every name. It now accepts the configured username and
   the native local account for interoperation, and rejects unrelated
-  names before allocating a fid. This is a protocol check, not client
-  authentication. The namespace permissions still control access.
+  names before allocating a fid. This protocol check relies on namespace
+  permissions to control access.
   The tests cover the native and Zig 9P clients and a private namespace.
+- **MOUSE-16** Swept from (16,200) to (16,635) on a 1,000-line file
+  with 10 runes per line, 800×600 window and 15-pixel font. Three
+  consecutive holds of about 140, 440 and 730 ms selected 280, 310
+  and 330 runes upstream. Zig previously selected 260 each time.
+  Both now give the upstream sequence, with a possible one-step
+  timing variation on a busy machine. A subsequent sweep up from
+  (16,300) to (16,30) selected 240 runes. B2 and B3 sweeps both
+  remained at 260 runes as in the reference. A Zig test uses exact
+  synthetic timestamps for the 100 ms repeat, reversal and release.
+- **MOUSE-03, MOUSE-27, MOUSE-28** See KEY-16, KEY-01, KEY-28
+  and [the layout comparisons](parity-layout.md) for selection, focus
+  and pointer movement.
+- **MOUSE-08, MOUSE-09, MOUSE-11, FS-12, FS-13** See CMD-01, CMD-06,
+  CMD-07, CMD-10, CMD-11 and CMD-18 in [the command checks](parity-files.md)
+  and FS-10 here. Ordinary command output streams immediately. Filter
+  replacement remains buffered to protect text when a command fails.
+- **MOUSE-19, MOUSE-20, MOUSE-29** See the held scroll buttons and
+  button 2 drag in [the mouse checks](parity-mouse.md) and the box
+  cursor comparison under VIS-15 in [the layout checks](parity-layout.md).
+- **FS-26** Kept the port's protection against overwriting concurrent
+  edits in wrsel. The selection pipe and wrsel unit tests exercise this.

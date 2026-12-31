@@ -1127,6 +1127,7 @@ const Header = struct {
 };
 
 const Host = struct {
+    extensions: bool = false,
     mountpoint: ?Str = null,
     native_user: ?Str = null,
     debug_threads: bool = false,
@@ -2430,7 +2431,7 @@ const Command = struct {
 };
 
 pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
-    var h = Host{ .io = io, .a = a, .user = user, .wheel_setting = env.get("mousescrollsize") };
+    var h = Host{ .io = io, .a = a, .user = user, .extensions = eq(env.get("PLAN9PORT_EXTENSIONS") orelse "", "1"), .wheel_setting = env.get("mousescrollsize") };
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
     defer h.deinit();
@@ -2593,6 +2594,7 @@ fn previous(text: Str, pos: usize) usize {
 
 const Plumbing = @import("acmeplumb.zig");
 const View = struct {
+    literal_key: bool = false,
     plumbing: ?*Plumbing = null,
     untitled: u32 = 0,
     host: *Host,
@@ -2609,6 +2611,7 @@ const View = struct {
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
+    selection_scroll: ?struct { id: u32, generation: u64, lines: i32, due: i64 } = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
     header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, lookup: bool, stamp: u64, argument: ?Argument = null } = null,
@@ -4227,7 +4230,7 @@ const View = struct {
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
         var nested: sam.AcmeNested = .{};
-        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, if (local) &nested else null) catch |err| switch (err) {
+        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, if (local) &nested else null, h.extensions) catch |err| switch (err) {
             error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
             error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
             else => return err,
@@ -4509,6 +4512,11 @@ const View = struct {
         if (v.tagging) {
             v.clampTag(text);
             selection = dot.*;
+            if (v.literal_key) {
+                if (!v.snarfTyping(' ', text, selection)) return;
+                if (selection.start == selection.end) selection = .{ .start = v.cursor, .end = v.cursor };
+                return v.changeEntry(w, selection.start, selection.end, &.{@intCast(k)});
+            }
             if (k == 2 or k == 0xf100 + 'a') {
                 dot.* = .{ .start = 0, .end = text.len };
                 v.cursor = text.len;
@@ -4622,7 +4630,7 @@ const View = struct {
         return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else advance(text, pos, 1);
     }
     fn insertBreak(v: *View, w: *Window, where: Range, extend: bool) !void {
-        const linebreak: Str = if (w.doc.crlf) "\r\n" else "\n";
+        const linebreak: Str = if (v.host.extensions and w.doc.crlf) "\r\n" else "\n";
         if (!(w.indent orelse v.host.autoindent)) return w.typedReplace(v.host, where, linebreak, extend);
         const before = w.doc.body.items[0..where.start];
         const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
@@ -4633,7 +4641,7 @@ const View = struct {
         try w.typedReplace(v.host, where, data, extend);
     }
     fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
-        if (!w.doc.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
+        if (!v.host.extensions or !w.doc.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
         var converted: Buffer = .empty;
         defer converted.deinit(v.host.a);
         for (data, 0..) |c, i| {
@@ -4670,12 +4678,54 @@ const View = struct {
         const y = std.math.clamp(m.y, rect.min.y + 1, rect.max.y - 1);
         if (m.x != center or m.y != y) v.warp = draw.Pt(center, y);
     }
+    // libframe scrolls immediately when a selection crosses the edge
+    // and calls framescroll(0) to pace each subsequent step at 100 ms.
+    fn selectionEdge(v: *View, w: *Window, f: *const Frame, m: XWindow.Mouse) void {
+        const pt = draw.Pt(m.x, std.math.clamp(m.y, v.target.r.min.y, v.target.r.max.y - 1));
+        const lines = f.scrollLines(pt);
+        if (lines == 0 or v.buttons != 1 or v.chord) {
+            v.selection_scroll = null;
+            return;
+        }
+        if (v.selection_scroll) |*held| {
+            if (held.id == w.id and held.generation == w.doc.generation and (held.lines > 0) == (lines > 0)) {
+                held.lines = lines;
+                return;
+            }
+        }
+        v.selection_scroll = .{ .id = w.id, .generation = w.doc.generation, .lines = lines, .due = 0 };
+    }
+    fn repeatSelection(v: *View, now: i64) !bool {
+        var held = v.selection_scroll.?;
+        if (now < held.due) return false;
+        v.selection_scroll = null;
+        const w = v.host.get(held.id) orelse return false;
+        const anchor = v.anchor orelse return false;
+        if (v.focus != held.id or w.doc.generation != held.generation or v.buttons != 1 or v.chord) return false;
+        const down = held.lines > 0;
+        const text = w.doc.body.items;
+        if (down and w.dot.end == text.len) return false;
+        const before = w.origin;
+        try v.scroll(w, down, @abs(held.lines));
+        if (w.origin == before) return false;
+        const pos = if (down) blk: {
+            var f = try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
+            defer f.deinit();
+            break :blk advance(text, w.origin, f.count());
+        } else w.origin;
+        w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
+        held.due = now + 100;
+        v.selection_scroll = held;
+        return true;
+    }
     fn scrollWait(v: *View, now: i64) i32 {
+        if (v.selection_scroll) |held| return @intCast(std.math.clamp(held.due - now, 0, 40));
         const hold = v.scroll_hold orelse return 40;
         if (hold.button == 2) return 40;
         return @intCast(std.math.clamp(hold.due - now, 0, 40));
     }
     fn repeatScroll(v: *View, now: i64) !bool {
+        if (v.selection_scroll != null) return v.repeatSelection(now);
         const hold = v.scroll_hold orelse return false;
         if (hold.button == 2 or now < hold.due) return false;
         v.scroll_hold.?.due = now + 80;
@@ -4767,6 +4817,15 @@ const View = struct {
     // rowtype chooses a Text at key time. Pointer motion changes neither
     // the selection nor the keyboard insertion point within that Text.
     fn typeKey(v: *View, k: u32) !void {
+        // Physical control characters are text in Acme. Commands and
+        // mouse chords call key directly and keep their semantic actions.
+        if (!v.host.extensions and v.prompt == .none) {
+            v.literal_key = switch (k) {
+                2...4, 7, 11, 12, 14...20, 22, 24...26, 28...31, 127 => true,
+                else => false,
+            };
+        }
+        defer v.literal_key = false;
         if (v.prompt != .none or v.host.click_focus) return v.key(k);
         const point = v.pointer orelse return v.key(k);
         if (!draw.ptinrect(point, v.target.r)) return;
@@ -4813,7 +4872,7 @@ const View = struct {
         v.header_sweep = null;
         if (v.tagging and v.header != null) return v.editEntry(null, k);
         const w = v.activeWindow() orelse {
-            if (k == 14) try v.addBuffer();
+            if (!v.literal_key and k == 14) try v.addBuffer();
             return;
         };
         v.warning = "";
@@ -4852,7 +4911,7 @@ const View = struct {
             try v.bodyKey(w, k, start < dot.start);
             if (w.doc.generation != generation) w.last_input = w.dot.end;
         }
-        switch (k) {
+        switch (if (v.literal_key) @as(u32, 32) else k) {
             8, 9, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
                     v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len };
@@ -4866,6 +4925,11 @@ const View = struct {
     fn bodyKey(v: *View, w: *Window, k: u32, extend: bool) !void {
         const text = w.doc.body.items;
         var where = w.dot;
+        if (v.literal_key) {
+            if (!v.snarfTyping(' ', text, where)) return;
+            try w.typedReplace(v.host, where, &.{@intCast(k)}, extend);
+            return v.reveal(w);
+        }
         if (!v.snarfTyping(k, text, where)) return;
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
@@ -4948,8 +5012,8 @@ const View = struct {
             0xf011, 0xf012, 1, 5 => {
                 const pos = switch (k) {
                     1, 5 => lineEdge(text, where.start, k == 5),
-                    0xf011 => cursorLeft(text, where.start),
-                    0xf012 => cursorRight(text, where.end),
+                    0xf011 => if (v.host.extensions) cursorLeft(text, where.start) else previous(text, where.start),
+                    0xf012 => if (v.host.extensions) cursorRight(text, where.end) else advance(text, where.end, 1),
                     else => unreachable,
                 };
                 w.dot = .{ .start = pos, .end = pos };
@@ -4963,7 +5027,7 @@ const View = struct {
                 if (k == 127) {
                     if (where.start == where.end) where.end = cursorRight(text, where.end);
                 } else if (k == 8 or k == 21 or k == 23) {
-                    const from = if (k == 8) cursorLeft(text, where.start) else eraseStart(text, where.start, k);
+                    const from = if (k == 8 and !v.host.extensions) previous(text, where.start) else if (k == 8) cursorLeft(text, where.start) else eraseStart(text, where.start, k);
                     where.start = @max(@min(where.start, w.origin), from);
                 } else try @import("utf.zig").write(&writer, @intCast(k));
                 try w.typedReplace(v.host, where, writer.buffered(), extend);
@@ -5621,6 +5685,7 @@ const View = struct {
             v.sweep = null;
             v.header_sweep = null;
             v.scroll_hold = null;
+            v.selection_scroll = null;
             v.warp = null;
             v.anchor = null;
             v.buttons = 0;
@@ -5654,6 +5719,7 @@ const View = struct {
         v.click_time = if (pressed == 1) m.time else null;
         if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
+        if (m.buttons != 1) v.selection_scroll = null;
         v.shift = m.shift;
         if (v.scroll_hold) |*hold| {
             if (m.buttons & hold.button == 0) {
@@ -5760,6 +5826,7 @@ const View = struct {
                     return;
                 }
             }
+            if (v.anchor != null) v.selectionEdge(w, &f, m);
             const anchor = @min(text.len, v.anchor orelse pos);
             v.anchor = anchor;
             w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
@@ -5915,7 +5982,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             if (view.closing) return;
             try view.showWarning();
-            if (view.scroll_hold != null and try view.repeatScroll(Io.Timestamp.now(io, .awake).toMilliseconds())) repaint = true;
+            if ((view.scroll_hold != null or view.selection_scroll != null) and try view.repeatScroll(Io.Timestamp.now(io, .awake).toMilliseconds())) repaint = true;
             if (h.changed) repaint = true;
             h.changed = false;
             // A burst of typing or mouse motion needs only one redraw.
@@ -6257,6 +6324,31 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try v.paint();
 }
 
+test "Acme physical controls insert bytes and menu commands still undo" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test", .autoindent = false };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    try w.doc.body.appendSlice(a, "abc\r\n");
+    w.doc.crlf = true;
+    try v.typeKey(3);
+    try v.typeKey(127);
+    try v.typeKey(10);
+    try t.expectEqualStrings("\x03\x7f\nabc\r\n", w.doc.body.items);
+    try v.execute(w, "Undo");
+    try t.expectEqualStrings("abc\r\n", w.doc.body.items);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    try v.typeKey(24);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "\x18"));
+}
+
 test "CRLF keeps raw event positions while cursor movement, paste and indentation treat the pair as one break" {
     const t = std.testing;
     const a = t.allocator;
@@ -6267,6 +6359,7 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const w = try v.newWindow();
+    h.extensions = true;
     w.doc.crlf = true;
     w.readers = 1;
     try w.replace(&h, zero, "a\r\n  β");
@@ -7250,6 +7343,7 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try v.newWindow();
+    h.extensions = true;
     w.doc.crlf = true;
     try w.replace(&h, zero, "  λ");
     try v.selectedCommand(w, "Indent on");
@@ -7894,7 +7988,7 @@ test "Acme edits the full path and generated file menu directly with independent
     try v.key(27);
     try t.expectEqualStrings("δβ", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
     try v.mouse(.{ .buttons = 0, .x = 50, .y = y + v.top, .time = 5 });
-    try v.typeKey(26);
+    try v.typeKey(0xf100 + 'z');
     try t.expectEqualStrings("my λ file", try copy.path());
     try t.expect(!w.doc.dirty);
     try v.key(25);
@@ -9440,4 +9534,35 @@ test "Acme address stays at rune numbers across body edits and advances on data 
     try t.expectEqual(old_end, w.address());
     try w.replace(&h, .{ .start = 0, .end = 4 }, "");
     try t.expectEqual(w.doc.body.items.len, w.address().end);
+}
+
+test "Acme primary selection scrolls beyond complete rows until release or reversal" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    for (0..100) |_| try w.doc.body.appendSlice(a, "λ\n");
+    const rect = v.bodyArea(0, w);
+    const y = rect.min.y + font.height;
+    try v.mouse(.{ .buttons = 1, .x = 16, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 16, .y = 305, .time = 2 });
+    const start = w.dot;
+    try t.expect(try v.repeatScroll(100));
+    try t.expectEqual(start.start, w.dot.start);
+    try t.expectEqual(start.end + 3, w.dot.end);
+    try t.expect(!try v.repeatScroll(199));
+    try t.expect(try v.repeatScroll(200));
+    try t.expectEqual(@as(usize, 6), w.origin);
+    try v.mouse(.{ .buttons = 1, .x = 16, .y = rect.min.y - font.height, .time = 3 });
+    try t.expect(try v.repeatScroll(210));
+    try t.expectEqual(@as(usize, 0), w.origin);
+    try t.expectEqual(Range{ .start = 0, .end = 3 }, w.dot);
+    try v.mouse(.{ .buttons = 0, .x = 16, .y = 0, .time = 4 });
+    try t.expect(v.selection_scroll == null);
+    try t.expect(!try v.repeatScroll(400));
 }

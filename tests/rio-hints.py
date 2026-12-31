@@ -111,6 +111,20 @@ def exercise(manager, kind=None):
                     else:
                         assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
                 return
+            if kind == "nostalgia":
+                rio = run(manager, "-nostalgia", "-debug", "-virtuals", "-1")
+                time.sleep(.7)
+                assert rio.poll() is None
+                s.move(640, 380)
+                assert s.pointer("box")[:2] == (1, 1)
+                assert len((s.output / "cursor-box.txt").read_text().splitlines()) == 149
+                probe("a", 0, 0, expected=(3, 3))
+                s.button(2, True)
+                shot = s.snapshot("desktops")
+                assert [y for y in range(800) if shot.color(640, y) == "88cc88"] == [372, 373, 438, 439]
+                s.move(800, 380)
+                s.button(2, False)
+                return
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
@@ -244,5 +258,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in ("labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in ("nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

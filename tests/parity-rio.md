@@ -101,16 +101,46 @@ hidden-window restoration passed on both managers.
   reference and a 35×36 desktop menu in the port. The probes now agree.
   X11 ImageText8 labels are still limited to 255 bytes.
 
+* RIO-30 and 33. `tests/rio.sh` checks separate New commands on both
+  Xvfb screens, shared desktop changes, and restart requested through
+  the second screen. New no longer needs an artificial sweep for
+  xmessage. The reference exposed a one-pixel shift on restart in the
+  port. A client with a one-pixel native border at (100,60) had content
+  at (101,61) before management, (100,60) while managed, (100,60)
+  after restart and (101,61) after exit. Both now match these positions.
+  The Zig manager still restarts its event loop in-process.
+* RIO-34 to 37. Run `python3 tests/rio-tools.py PREFIX` to repeat the
+  restart, xshove and winwatch checks. The reference on a 1280×800
+  display opened winwatch at 900×600 in eaffff. It added a newly
+  launched xmessage during continuous motion, while Zig had waited
+  for a full second of inactivity and opened at 240×320 in dfffff.
+  xshove geometry used base-zero conversion in the reference, including
+  octal 0200 and hexadecimal 0x80 for width 128. Zig had parsed 0200
+  as decimal and rejected 0x80. Both pass the updated checks.
 * RIO-W3 and RIO-W4. On a private Wine desktop, post Delete and a
   button 3 selection over a disposable child, holding Shift at release.
   The old manager sent a normal close (exit 0) and plain Q then exited
   rio. The updated controller checks exit 1, a surviving independent
   client and a surviving manager. The forced path verifies membership
   in rio's Windows job. Adopted applications still get WM_CLOSE.
-  The extra unmodified desktop keys have been removed.
+  The extra desktop keys now require `PLAN9PORT_EXTENSIONS=1`.
 * RIO-W5. Kept the optional Windows live resize mode and Escape cancel.
   Default behavior uses a red outline and commits on release.
 * RIO-W6. Windows now follows the X11 row threshold and button chord
   rules described under RIO-10, 26 and 27. Hidden entries use up to
   255 UTF-16 units, stop at a colon and fall back to class then no label.
   Native icon labels and X11 WM_ICON_NAME are not interchangeable.
+* RIO-W7. Like the App fixture on X11, a nonterminal Windows test
+  client launched with a shell redirection should appear immediately
+  after choosing New. The old controller timed out waiting for it.
+  Windows now runs commands with shell operators through COMSPEC and
+  checks child membership in rio's job before attaching their windows.
+  The Windows controller exercises tiling, movement and Shift-Delete
+  on that child. Windows uses the command name to identify terminal
+  programs because its shared window class does not expose WM_CLASS.
+  Wrappers with arbitrary names may not trigger the terminal sweep.
+* RIO-31. A reference launch with -nostalgia -debug -virtuals -1
+  logged events and defaulted to four desktops. Its arrow had a
+  (1,1) hotspot and 149 visible pixels and its first window's origin
+  was (3,3). Zig rejected the flags. The hints test now checks both
+  managers. Debug traces use Zig's own X11 event diagnostics.

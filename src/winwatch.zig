@@ -46,7 +46,7 @@ fn layout(items: []Item, width: i32, height: i32, fh: i32) void {
     }
 }
 fn render(items: []Item, im: Image, font: *Font) !void {
-    im.fill(0xdfffffff);
+    im.fill(0xeaffffff);
     layout(items, d.Dx(im.r), d.Dy(im.r), font.height);
     for (items) |item| {
         const r = item.r;
@@ -84,6 +84,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     var titles = false;
     var fontname: Str = "/lib/font/bit/lucsans/unicode.8.font";
     var exclude: ?Str = null;
+    var explicit_size = false;
     var spec = X.Rect{ .x = 0, .y = 0, .width = 240, .height = 320 };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -101,12 +102,20 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
                 switch (c) {
                     'f' => fontname = val,
                     'e' => exclude = val,
-                    else => spec = try @import("xshove.zig").geometry(val, spec),
+                    else => {
+                        spec = try @import("xshove.zig").geometry(val, spec);
+                        explicit_size = true;
+                    },
                 }
                 break;
             },
             else => return error.Usage,
         };
+    }
+    if (!native and !explicit_size) {
+        const desktop = try @import("window.zig").initialSize(io, a, env);
+        spec.width = desktop.w;
+        spec.height = desktop.h;
     }
     var matcher = if (exclude) |s| try regex.Matcher.init(a, s, .{}) else null;
     defer if (matcher) |*m| m.deinit();
@@ -142,7 +151,10 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
         std.mem.sort(Item, items.items, sort, Item.less);
         try render(items.items, im, &font);
         try w.present(im);
-        while (try w.waitEvent(1000)) {
+        const refreshed = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        while (true) {
+            const elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - refreshed;
+            if (elapsed >= 1000 or !try w.waitEvent(@intCast(1000 - elapsed))) break;
             switch (try w.event()) {
                 .close => return 0,
                 .key => |k| if (k == 'q' or k == 127) return 0,
@@ -160,6 +172,8 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
                         }
                         pressed = null;
                     }
+                    // winwatch also refreshes on mouse input, capped at 5 Hz.
+                    if (std.Io.Timestamp.now(io, .awake).toMilliseconds() - refreshed >= 200) break;
                 },
                 .ignored => if (w.takeResize()) |dims| {
                     const frame = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);

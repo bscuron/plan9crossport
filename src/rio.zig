@@ -72,6 +72,7 @@ const Manager = struct {
     count: u8,
     grey: bool,
     scrolling: bool,
+    debug: bool = false,
     menu: Menu,
     term: ?Str,
     env: *const std.process.Environ.Map,
@@ -189,7 +190,7 @@ const Manager = struct {
         if (drag.original != null and p.x == drag.from.x and p.y == drag.from.y) return m.focus(id, true);
         // Sweep dimensions include both edges of the four-pixel frame.
         var r = drag.rect(p);
-        const border: i32 = if (action == .new) 4 else X.half(&try m.q.dimensions(id), 20);
+        const border: i32 = if (action == .new) m.frame.thickness else X.half(&try m.q.dimensions(id), 20);
         r.width -= 2 * border;
         r.height -= 2 * border;
         const invalid = r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535;
@@ -210,11 +211,11 @@ const Manager = struct {
             }
             if (action == .new or (action == .reshape and m.target != 0)) {
                 try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
-                m.drag = .{ .from = p, .button = button };
+                m.drag = .{ .from = p, .button = button, .border = m.frame.thickness };
                 if (action == .reshape) {
                     const i = m.find(m.target) orelse return m.cancel();
                     m.drag.?.hints = m.clients.items[i].hints;
-                    m.drag.?.border = if (m.clients.items[i].outer == null) 0 else Frame.thickness;
+                    m.drag.?.border = if (m.clients.items[i].outer == null) 0 else m.frame.thickness;
                 }
                 return;
             }
@@ -407,7 +408,7 @@ const Manager = struct {
         }
         const g = try m.q.dimensions(id);
         const border = X.half(&g, 20);
-        const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else Frame.thickness;
+        const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else m.frame.thickness;
         const frame: i32 = @intCast(thickness);
         var x = X.signed(&g, 12);
         var y = X.signed(&g, 14);
@@ -417,9 +418,9 @@ const Manager = struct {
             m.cascade = @mod(m.cascade + 1, 10);
         }
         try m.w.request(12, 0, &.{ id, 19, @bitCast(x - frame), @bitCast(y - frame), thickness }, "");
-        var outer = X.Rect{ .x = x - frame, .y = y - frame, .width = @as(i32, X.half(&g, 16)) + 8, .height = @as(i32, X.half(&g, 18)) + 8 };
+        var outer = X.Rect{ .x = x - frame, .y = y - frame, .width = @as(i32, X.half(&g, 16)) + 2 * frame, .height = @as(i32, X.half(&g, 18)) + 2 * frame };
         if (placement) |rect| {
-            outer = .{ .x = rect.x, .y = rect.y, .width = rect.width + 8, .height = rect.height + 8 };
+            outer = .{ .x = rect.x, .y = rect.y, .width = rect.width + 2 * frame, .height = rect.height + 2 * frame };
             try rect.configure(m.w, id);
         }
         // The X server remaps save-set members if the manager dies, even
@@ -437,7 +438,7 @@ const Manager = struct {
             return;
         }
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
-        if (place or (parent != 0 and parent == m.focused)) try m.focus(id, true);
+        if (m.frame.thickness == 3 or place or (parent != 0 and parent == m.focused)) try m.focus(id, true);
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
         if (m.target == id and m.pending == .new) return m.cancel();
@@ -479,7 +480,7 @@ const Manager = struct {
             const width = if (mask & 4 != 0) X.half(msg, 20) else X.half(&g, 16);
             const height = if (mask & 8 != 0) X.half(msg, 22) else X.half(&g, 18);
             const previous = X.half(&g, 20);
-            border = if (width >= m.w.root_width and height >= m.w.root_height) 0 else Frame.thickness;
+            border = if (width >= m.w.root_width and height >= m.w.root_height) 0 else m.frame.thickness;
             // Preserve the client origin even when resizing without moving.
             if (mask & 1 == 0) x = X.signed(&g, 12) + previous;
             if (mask & 2 == 0) y = X.signed(&g, 14) + previous;
@@ -505,7 +506,9 @@ const Manager = struct {
             const keep_hidden = m.restarting and c.hidden;
             if (!keep_hidden and !c.visible(m.desktop)) try m.w.request(8, 0, &.{c.id}, "");
             if (m.q.dimensions(c.id) catch null) |g| {
-                const dx = @as(i32, X.half(&g, 20)) - @as(i32, c.border);
+                // Return the native border to the client's original outer
+                // origin. The next manager adopts that same origin.
+                const dx: i32 = X.half(&g, 20);
                 try m.w.request(12, 0, &.{ c.id, 19, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), c.border }, "");
             }
             if (!keep_hidden) try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
@@ -523,6 +526,7 @@ const Manager = struct {
     }
     fn event(m: *Manager, msg: Str) !?Result {
         const id = X.word(msg, 8);
+        if (m.debug) std.debug.print("rio: screen {d} event {d} window 0x{x}\n", .{ m.screen, msg[0] & 127, id });
         switch (msg[0] & 127) {
             1 => if (msg[1] != 0) {
                 const deferred_client = if (m.pending == .new) m.target else 0;
@@ -571,7 +575,7 @@ const Manager = struct {
             22 => if (m.find(id)) |i| {
                 const b: i32 = X.half(msg, 24);
                 if (m.frame.client == id) try m.frame.hide(m.w);
-                m.clients.items[i].outer = if (b == Frame.thickness) .{ .x = X.signed(msg, 16), .y = X.signed(msg, 18), .width = X.half(msg, 20) + 2 * b, .height = X.half(msg, 22) + 2 * b } else null;
+                m.clients.items[i].outer = if (b == m.frame.thickness) .{ .x = X.signed(msg, 16), .y = X.signed(msg, 18), .width = X.half(msg, 20) + 2 * b, .height = X.half(msg, 22) + 2 * b } else null;
             },
             23 => try m.configure(msg),
             28 => if (id == 40) {
@@ -636,7 +640,7 @@ const Manager = struct {
                 try w.request(33, 0, &.{ w.root, mask | (@as(u32, m.tabcode) << 16) | (1 << 24), 1 }, "");
             break;
         };
-        try Drag.init(w);
+        try Drag.init(w, m.frame.thickness == 3);
         try Frame.init(w);
         if (m.screen == 0) try w.request(22, 0, &.{ w.id, m.atoms.running, 0 }, "");
         try m.property(m.atoms.number, 6, m.count);
@@ -712,11 +716,13 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     var font: ?Str = null;
     var action: ?Result = null;
     var live_resize = false;
+    var debug = false;
+    var nostalgia = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (eq(arg, "-help") or eq(arg, "--help")) {
-            std.debug.print("usage: rio [-s] [-grey] [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
+            std.debug.print("usage: rio [-s] [-grey] [-debug] [-nostalgia] [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
             if (@import("builtin").os.tag == .windows) std.debug.print("rio manages regular windows on this desktop, including already open applications.\n" ++
                 "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
                 "On a border, drag with left or middle to resize, right to move.\n" ++
@@ -735,9 +741,15 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         } else if (eq(arg, "-virtuals")) {
             i += 1;
             if (i >= args.len) return error.Usage;
-            count = try std.fmt.parseInt(u8, args[i], 10);
-            if (count > 12) count = 4;
-            count = @max(count, 1);
+            const value = std.fmt.parseInt(i32, args[i], 10) catch 0;
+            if (value < 0 or value > 12) {
+                std.debug.print("rio: wrong number of virtual displays, defaulting to 4\n", .{});
+                count = 4;
+            } else count = @intCast(@max(1, value));
+        } else if (eq(arg, "-nostalgia") and @import("builtin").os.tag != .windows) {
+            nostalgia = true;
+        } else if (eq(arg, "-debug") and @import("builtin").os.tag != .windows) {
+            debug = true;
         } else if (eq(arg, "-live") and @import("builtin").os.tag == .windows) {
             live_resize = true;
         } else if (eq(arg, "-grey")) grey = true else if (eq(arg, "-s")) scrolling = true else if (eq(arg, "exit") or eq(arg, "restart")) {
@@ -780,6 +792,8 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             try screen.queries.openScreen(io, a, env, n);
             errdefer screen.queries.close();
             screen.manager = .{ .history = &history, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), font) };
+            screen.manager.debug = debug;
+            if (nostalgia) screen.manager.frame.thickness = 3;
             try screen.manager.start();
             started += 1;
         }

@@ -97,6 +97,10 @@ const App = struct {
     box: acme.Window = undefined,
     mutex: Io.Mutex = .init,
     states: []State,
+    message_arena: std.heap.ArenaAllocator,
+    env: *const std.process.Environ.Map,
+    service: Str,
+    short: u8,
     mail_address: Str,
     control_path: Str,
     mailbox_name: Str,
@@ -121,31 +125,121 @@ const App = struct {
         opened: bool = false,
     };
     const deleted = "(deleted)-";
-    const Row = struct { start: usize, first_end: usize, end: usize };
+    const Row = struct { start: usize, first_end: usize, end: usize, id: ?usize };
 
+    fn nextRow(body: Str, begin: usize) Row {
+        const end = begin + (std.mem.findScalar(u8, body[begin..], '\n') orelse body.len - begin);
+        const first = body[begin..end];
+        const line = if (std.mem.startsWith(u8, first, deleted)) first[deleted.len..] else first;
+        var pos = @min(body.len, end + 1);
+        while (pos < body.len and body[pos] == '\t') {
+            pos += if (std.mem.findScalar(u8, body[pos..], '\n')) |n| n + 1 else body.len - pos;
+        }
+        const id = if (std.mem.cutScalar(u8, line, '/')) |key| std.fmt.parseInt(usize, key[0], 10) catch null else null;
+        return .{ .start = begin, .first_end = end, .end = pos, .id = id };
+    }
     fn row(body: Str, id: usize) ?Row {
         var pos: usize = 0;
         while (pos < body.len) {
-            const end = pos + (std.mem.findScalar(u8, body[pos..], '\n') orelse body.len - pos);
-            const first = body[pos..end];
-            const line = if (std.mem.startsWith(u8, first, deleted)) first[deleted.len..] else first;
-            const begin = pos;
-            pos = @min(body.len, end + 1);
-            const key = std.mem.cutScalar(u8, line, '/') orelse continue;
-            if ((std.fmt.parseInt(usize, key[0], 10) catch continue) != id) continue;
-            while (pos < body.len and body[pos] == '\t') {
-                pos += if (std.mem.findScalar(u8, body[pos..], '\n')) |n| n + 1 else body.len - pos;
-            }
-            return .{ .start = begin, .first_end = end, .end = pos };
+            const r = nextRow(body, pos);
+            if (r.id == id) return r;
+            pos = r.end;
         }
         return null;
     }
-    fn control(app: *App, data: Str) !void {
+    // Mailbox numbers can be reused if a service is restarted. Compare
+    // the selected bytes in the same server session before committing.
+    fn verify(app: *App, s: *@import("client.zig").Session, m: *const Message) !void {
+        const path = try std.fmt.allocPrint(app.allocator, "{s}/{d}/rawunix", .{ app.mailbox_name, m.remote_id.? });
+        defer app.allocator.free(path);
+        try s.client.walk(path);
+        defer _ = s.client.call(.{ .kind = .Tclunk, .fid = s.client.fid }) catch {};
+        try s.client.open(0);
+        var pos: usize = 0;
+        while (true) {
+            const bytes = try s.client.read(pos);
+            if (bytes.len == 0) break;
+            if (!std.mem.startsWith(u8, m.raw[pos..], bytes)) return error.MailboxChanged;
+            pos += bytes.len;
+        }
+        if (pos != m.raw.len) return error.MailboxChanged;
+    }
+
+    fn stateById(states: []State, id: usize) ?*State {
+        // remoteBox returns its numbered entries in ascending order.
+        var left: usize = 0;
+        var right = states.len;
+        while (left < right) {
+            const i = left + (right - left) / 2;
+            const number = states[i].message.remote_id.?;
+            if (id == number) return if (states[i].removed) null else &states[i];
+            if (id < number) right = i else left = i + 1;
+        }
+        return null;
+    }
+
+    fn refresh(app: *App, a: Alloc) !void {
+        try app.control("refresh", null);
+        var next = std.heap.ArenaAllocator.init(app.allocator);
+        defer next.deinit();
+        const messages = try @import("nedmail.zig").remoteBox(app.io, next.allocator(), app.env, app.user, app.service, app.mailbox_name);
+        const states = try next.allocator().alloc(State, messages.len);
+        for (messages, states) |*m, *st| st.* = .{ .message = m };
+        const text = try app.boxText(a, "body");
+        var pending = false;
+        for (app.states) |old| {
+            if (old.removed) continue;
+            if (stateById(states, old.message.remote_id.?)) |st| {
+                if (eq(old.message.raw, st.message.raw)) {
+                    st.marked = old.marked;
+                    st.opened = old.opened;
+                    pending = pending or old.marked;
+                    continue;
+                }
+            }
+            if (old.opened or old.marked) return error.MailboxChanged;
+        }
+        var result = Io.Writer.Allocating.init(a);
+        const year = calendar.Civil.localTime(app.io, null, Io.Timestamp.now(app.io, .real).toSeconds()).year;
+        var lines = std.AutoHashMapUnmanaged(usize, Str).empty;
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const r = nextRow(text, pos);
+            pos = r.end;
+            if (r.id) |id| try lines.put(a, id, text[r.start..r.end]);
+        }
+        var i = messages.len;
+        while (i != 0) {
+            i -= 1;
+            const m = &messages[i];
+            const id = m.remote_id.?;
+            if (stateById(app.states, id)) |old| {
+                if (eq(old.message.raw, m.raw)) if (lines.get(id)) |line| {
+                    // Keep any Save annotations and menu edits on this row.
+                    try result.writer.writeAll(line);
+                    continue;
+                };
+            }
+            if (states[i].marked) try result.writer.writeAll(deleted);
+            try listing(a, &result.writer, messages[i..][0..1], app.short, year);
+        }
+        if (!eq(result.written(), text)) try app.change(text, 0, text.len, result.written());
+        std.mem.swap(std.heap.ArenaAllocator, &app.message_arena, &next);
+        app.states = states;
+        try app.box.ctl(if (pending) "dirty\n" else "clean\n");
+    }
+
+    fn control(app: *App, data: Str, saving: ?*const Message) !void {
         // A control request must fit into one 9P write. Splitting a delete
         // list would let the server apply only part of the user's action.
         var s: @import("client.zig").Session = undefined;
         try s.connect(app.io, app.mail_address, app.user, "", false);
         defer s.close(app.io);
+        if (saving) |m| {
+            try app.verify(&s, m);
+        } else if (std.mem.startsWith(u8, data, "delete ")) {
+            for (app.states) |item| if (item.marked and !item.opened) try app.verify(&s, item.message);
+        }
         try s.client.walk(app.control_path);
         try s.client.open(1);
         if (data.len > s.client.unit) return error.CommandTooLong;
@@ -155,8 +249,7 @@ const App = struct {
         var path = if (std.mem.startsWith(u8, text, app.name)) text[app.name.len..] else text;
         if (std.mem.startsWith(u8, path, deleted)) path = path[deleted.len..];
         const id = std.fmt.parseInt(usize, std.mem.trimEnd(u8, path, "/"), 10) catch return null;
-        for (app.states) |*state| if (!state.removed and state.message.remote_id == id) return state;
-        return null;
+        return stateById(app.states, id);
     }
     fn boxText(app: *App, a: Alloc, leaf: Str) !Str {
         var out = Io.Writer.Allocating.init(a);
@@ -185,7 +278,7 @@ const App = struct {
         const id = state.message.remote_id.?;
         const r = row(text, id) orelse return error.MissingRow;
         const note = if (target.len == 0) "\t[saved]" else try std.fmt.allocPrint(a, "\t[saved {s}]", .{target});
-        try app.control(try std.fmt.allocPrint(a, "save {s} {d}/", .{ dest, id }));
+        try app.control(try std.fmt.allocPrint(a, "save {s} {d}/", .{ dest, id }), state.message);
         try app.change(text, r.first_end, r.first_end, note);
         for (app.states) |item| if (item.marked) return;
         try app.box.ctl("clean\n");
@@ -202,16 +295,24 @@ const App = struct {
             }
             try cmd.writer.print(" {d}", .{state.message.remote_id.?});
         }
-        try app.control(cmd.written());
+        const text = try app.boxText(a, "body");
+        var remaining = Io.Writer.Allocating.init(a);
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const r = nextRow(text, pos);
+            pos = r.end;
+            if (r.id) |id| if (stateById(app.states, id)) |item| {
+                if (item.marked and !item.opened) continue;
+            };
+            try remaining.writer.writeAll(text[r.start..r.end]);
+        }
+        try app.control(cmd.written(), null);
         for (app.states) |*state| {
             if (!state.marked or state.opened) continue;
             state.removed = true;
             state.marked = false;
-            const text = try app.boxText(a, "body");
-            defer a.free(text);
-            const r = row(text, state.message.remote_id.?) orelse continue;
-            try app.change(text, r.start, r.end, "");
         }
+        if (!eq(text, remaining.written())) try app.change(text, 0, text.len, remaining.written());
         try app.box.write("addr", "#0");
         try app.box.ctl(if (pending) "dot=addr\n" else "clean\ndot=addr\n");
     }
@@ -238,34 +339,39 @@ const App = struct {
                 if (target.len != 0) try app.save(a, item, target);
                 try app.mark(a, item, true);
             }
+        } else if (eq(verb, "Get")) {
+            try app.refresh(a);
         } else if (eq(verb, "Put")) {
             try app.put(a);
         } else return .delegate;
         return .handled;
     }
-    fn open(app: *App, state: *State, marked: bool) Io.Cancelable!void {
+    fn open(app: *App, id: usize, raw: Str, marked: bool) Io.Cancelable!void {
+        defer app.allocator.free(raw);
         defer {
             app.mutex.lockUncancelable(app.io);
-            state.opened = false;
+            if (stateById(app.states, id)) |item| item.opened = false;
             app.mutex.unlock(app.io);
         }
-        app.message(state, marked) catch |err| {
+        app.message(id, raw, marked) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             std.debug.print("Mail: {s}\n", .{@errorName(err)});
         };
     }
-    fn message(app: *App, state: *State, marked: bool) !void {
-        const m = state.message;
+    fn message(app: *App, id: usize, raw: Str, marked: bool) !void {
         var arena = std.heap.ArenaAllocator.init(app.allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        var parsed = try Message.parse(a, raw, 0);
+        parsed.remote_id = id;
+        const m = &parsed;
         const name = try std.fmt.allocPrint(a, "{s}{d}/", .{ app.name, m.remote_id.? });
         var content = Io.Writer.Allocating.init(a);
         try render(a, &content.writer, m);
         var w: acme.Window = undefined;
         try app.window(&w, a, name, if (marked) "Q Reply all UnDelmesg Save " else "Q Reply all Delmesg Save ", content.written());
         defer w.close(app.io);
-        try app.serve(&w, state, false);
+        try app.serve(&w, m, false);
     }
     fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str) !void {
         const number = app.next.fetchAdd(1, .monotonic);
@@ -317,8 +423,7 @@ const App = struct {
             std.debug.print("Mail: {s}\n", .{@errorName(err)});
         };
     }
-    fn serve(app: *App, w: *acme.Window, state: ?*State, composing: bool) anyerror!void {
-        const m = if (state) |item| item.message else null;
+    fn serve(app: *App, w: *acme.Window, m: ?*const Message, composing: bool) anyerror!void {
         var events = try acme.Events.open(w);
         defer events.close();
         if (composing) {
@@ -336,7 +441,10 @@ const App = struct {
                     if (target.opened) continue;
                     target.opened = true;
                     errdefer target.opened = false;
-                    try app.group.concurrent(app.io, open, .{ app, target, target.marked });
+                    // Get can replace the menu snapshot while this window is open.
+                    const raw = try app.allocator.dupe(u8, target.message.raw);
+                    errdefer app.allocator.free(raw);
+                    try app.group.concurrent(app.io, open, .{ app, target.message.remote_id.?, raw, target.marked });
                     continue;
                 }
             }
@@ -363,9 +471,18 @@ const App = struct {
                     try app.draft(scratch.allocator(), m, cmd, "");
                     continue;
                 }
+                const state = if (m) |msg| stateById(app.states, msg.remote_id.?) orelse return error.MessageUnavailable else null;
                 const action = app.mailboxCommand(scratch.allocator(), state, text, arg) catch |err| {
                     if (err == error.Canceled) return error.Canceled;
-                    try w.write("errors", try std.fmt.allocPrint(scratch.allocator(), "Mail: {s}: {s}\n", .{ text, @errorName(err) }));
+                    const why: Str = switch (err) {
+                        error.MailboxChanged => "mailbox changed outside Mail, check marked messages",
+                        error.BadMailboxName => "invalid mailbox name",
+                        error.MissingRow => "message missing from mailbox menu",
+                        error.CommandTooLong => "too many messages in one operation",
+                        error.Remote => "mailbox service rejected request",
+                        else => @errorName(err),
+                    };
+                    try w.write("errors", try std.fmt.allocPrint(scratch.allocator(), "Mail: {s}: {s}\n", .{ text, why }));
                     continue;
                 };
                 switch (action) {
@@ -400,18 +517,26 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
     defer arena.deinit();
     const a = arena.allocator();
     const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
-    const messages = try @import("nedmail.zig").remoteBox(io, a, env, user, service, name);
     var app = App{
+        .message_arena = .init(gpa),
+        .env = env,
+        .service = service,
+        .short = short,
         .io = io,
         .allocator = gpa,
         .address = try std.fmt.allocPrint(a, "unix!{s}/acme", .{ns}),
         .user = user,
         .name = try std.fmt.allocPrint(a, "Mail/{s}/", .{name}),
-        .states = try a.alloc(App.State, messages.len),
+        .states = &.{},
         .mailbox_name = name,
         .mail_address = try std.fmt.allocPrint(a, "unix!{s}/{s}", .{ ns, service }),
         .control_path = try std.fmt.allocPrint(a, "{s}/ctl", .{name}),
     };
+    defer app.message_arena.deinit();
+    // A read-only fixture may omit ctl. It can still be browsed.
+    app.control("refresh", null) catch |err| if (err == error.Canceled) return err;
+    const messages = try @import("nedmail.zig").remoteBox(io, app.message_arena.allocator(), env, user, service, name);
+    app.states = try app.message_arena.allocator().alloc(App.State, messages.len);
     for (messages, app.states) |*message, *state| state.* = .{ .message = message };
     var content = Io.Writer.Allocating.init(a);
     const now = Io.Timestamp.now(io, .real).toSeconds();
