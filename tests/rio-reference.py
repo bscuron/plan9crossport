@@ -201,7 +201,15 @@ def private_display(plan9, output=None, second=False):
         auth = cwd / "auth"
         auth.touch(mode=0o600)
         (cwd / "ns").mkdir(mode=0o700)
-        env = dict(DISPLAY=f":{9000 + secrets.randbelow(2500)}", XAUTHORITY=str(auth),
+        # Multiple worktrees may run their GUI checks concurrently.
+        # Skip existing displays and still verify the server PID below.
+        for _ in range(50):
+            number = 9000 + secrets.randbelow(2500)
+            if not Path(f"/tmp/.X{number}-lock").exists() and not Path(f"/tmp/.X11-unix/X{number}").exists():
+                break
+        else:
+            raise RuntimeError("No free Xvfb display")
+        env = dict(DISPLAY=f":{number}", XAUTHORITY=str(auth),
                    PLAN9=str(plan9.resolve()), NAMESPACE=str(cwd / "ns"),
                    PATH=str(plan9.resolve() / "bin") + os.pathsep + os.environ["PATH"],
                    HOME=root, home=root, SHELL="/bin/sh", USER="rio", user="rio")

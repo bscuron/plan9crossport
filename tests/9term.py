@@ -35,6 +35,34 @@ def defaults(prefix):
             proc.wait(timeout=5)
 
 
+def transcript(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        lines = b"".join(b"line %03d\n" % i for i in range(72))
+        controls = b"HELLO\x1b[32mword\x1b[m\nabc\b!\nX\n\bY\n"
+        (cwd / "lines").write_bytes(lines + controls + b"\x1b];work/-host\x07")
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         "cat lines; sleep 1; wintext >seen && touch ready; read done"],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            for _ in range(80):
+                if (cwd / "ready").exists():
+                    break
+                time.sleep(.1)
+            expected = lines + b"HELLO\x1b[32mword\x1b[m\nab!\nXY\n"
+            check((cwd / "seen").read_bytes() == expected, "wintext changed scrollback or control bytes")
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            title = C.c_char_p()
+            check(screen.x.XFetchName(screen.display, window, C.byref(title)), "Missing title")
+            try:
+                check(title.value == b"work/-host", f"Unexpected 9term title {title.value!r}")
+            finally:
+                screen.x.XFree(title)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 def plumbing(prefix):
     with private_display(prefix) as (screen, env, cwd):
         children = []
@@ -170,6 +198,33 @@ def scrollbar(screen):
         stop = thumb("stop")
         time.sleep(.2)
         check(thumb("after-release") == stop, "Scrollbar kept repeating after release")
+
+
+def drag_scroll(screen):
+    screen.click(2, 7, 180)
+    screen.move(24, 178)
+    screen.button(1, True)
+    try:
+        # Both endpoints are in the right half of a glyph.
+        screen.move(50, 178)
+        im = screen.snapshot("glyphs")
+        check([x for x in range(17, 70) if im.color(x, 166) == "cccccc"] == list(range(17, 44)),
+              "Selection endpoints should use the glyph under the pointer")
+        screen.move(100, 466)
+        time.sleep(.5)
+        below = thumb_top(screen.snapshot("below"))
+        check(below > thumb_top(im), "Dragging below the frame did not scroll down")
+        screen.move(100, 0)
+        time.sleep(.7)
+        check(thumb_top(screen.snapshot("above")) < below, "Dragging above the frame did not scroll up")
+    finally:
+        screen.button(1, False)
+    time.sleep(.2)
+    stop = thumb_top(screen.snapshot("drag-stop"))
+    time.sleep(.3)
+    check(thumb_top(screen.snapshot("drag-release")) == stop, "Scrolling continued after selection")
+    screen.click(2, 7, 436)
+    screen.click(1, 90, 400)
 
 
 def menu(screen):
@@ -338,6 +393,7 @@ def exercise(prefix, setting, expected):
                 menu(screen)
             if setting == "4":
                 scrollbar(screen)
+                drag_scroll(screen)
                 # Narrow to 41 columns. Rewrapping the earlier lines must
                 # leave the same numbered line at the top of the window.
                 screen.click(2, 7, 180)
@@ -363,6 +419,7 @@ if __name__ == "__main__":
         prefixes.append(Path(os.environ["PLAN9"]).resolve())
     for root in prefixes:
         defaults(root)
+        transcript(root)
         plumbing(root)
         raw_input(root)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
