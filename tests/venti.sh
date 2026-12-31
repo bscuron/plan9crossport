@@ -142,23 +142,32 @@ dd if=/dev/zero of=bloom bs=1048576 count=1 2>/dev/null
 "$nine" venti/fmtbloom -N 8 bloom
 "$nine" venti/fmtisect -b 8192 sec index
 printf 'index ix\narenas mirror\nisect index\nbloom bloom\n' >index.conf
-"$nine" venti/fmtindex index.conf
+if "$nine" venti/conf index >out 2>/dev/null; then exit 1; fi
+"$nine" venti/conf -w index index.conf
+"$bin/venti/conf" index >out
+cmp index.conf out
+if dd if=/dev/zero bs=8192 count=1 2>/dev/null | "$nine" venti/conf -w index 2>/dev/null; then exit 1; fi
+"$nine" venti/conf index >out
+cmp index.conf out
+"$nine" venti/fmtindex index
 cp index original
 "$nine" venti/fmtindex -a index.conf
 cmp original index
 "$nine" venti/buildindex index.conf
 "$nine" venti/checkindex index.conf
 cp index original
-"$nine" venti/syncindex index.conf
+"$nine" venti/syncindex index
 cmp original index
-"$nine" venti/venti -s -c index.conf -a "unix!$tmp/index.sock" &
+"$nine" venti/venti -s -c index -a "unix!$tmp/index.sock" &
 fs_pid=$!
 wait_socket index.sock
 printf 'indexed-block' | "$nine" venti/write -h "unix!$tmp/index.sock" >out
 kill "$fs_pid"
 wait "$fs_pid" 2>/dev/null || :
 fs_pid=
-"$nine" venti/checkindex index.conf
+"$nine" venti/checkindex index
+"$nine" venti/clumpstats index >out
+grep -q '^clumps = [1-9]' out
 "$nine" venti/rdarena -q mirror dst0 >arena
 "$nine" venti/wrarena -v arena >out
 grep -qx "$(cut -d: -f2 archive.vac)" out
