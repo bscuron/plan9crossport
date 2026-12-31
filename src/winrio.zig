@@ -16,9 +16,6 @@ const title = wide("rio");
 const Point = extern struct { x: i32 = 0, y: i32 = 0 };
 const monitors = @import("riomonitors.zig");
 const Rect = monitors.Rect;
-const MonitorInfo = extern struct { size: u32 = @sizeOf(MonitorInfo), screen: Rect = undefined, work: Rect = undefined, flags: u32 = 0 };
-extern "user32" fn EnumDisplayMonitors(?Handle, ?*const Rect, *const fn (Handle, ?Handle, *const Rect, isize) callconv(.winapi) i32, isize) callconv(.winapi) i32;
-extern "user32" fn GetMonitorInfoW(Handle, *MonitorInfo) callconv(.winapi) i32;
 extern "user32" fn SetWindowRgn(HWND, ?Handle, i32) callconv(.winapi) i32;
 extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(.winapi) ?Handle;
 extern "gdi32" fn CombineRgn(Handle, Handle, Handle, i32) callconv(.winapi) i32;
@@ -791,19 +788,6 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     }
     return 0;
 }
-const Survey = struct {
-    a: Alloc,
-    areas: std.ArrayList(Rect) = .empty,
-    fn add(monitor: Handle, _: ?Handle, _: *const Rect, data: isize) callconv(.winapi) i32 {
-        const survey: *Survey = @ptrFromInt(@as(usize, @bitCast(data)));
-        var info: MonitorInfo = .{};
-        if (GetMonitorInfoW(monitor, &info) == 0) return 0;
-        const r = info.work;
-        if (r.right > r.left and r.bottom > r.top) survey.areas.append(survey.a, r) catch return 0;
-        return 1;
-    }
-};
-
 // Clip out gaps between monitors and leave each taskbar accessible. The
 // system owns a region after a successful SetWindowRgn.
 pub fn shapeDesktop(hwnd: HWND, areas: []const Rect, origin: Rect) bool {
@@ -826,12 +810,13 @@ pub fn shapeDesktop(hwnd: HWND, areas: []const Rect, origin: Rect) bool {
 
 fn placeDesktop(hwnd: HWND) void {
     const m = active orelse return;
-    var survey = Survey{ .a = m.a };
+    const Survey = @import("winmonitors.zig").Survey;
+    var survey = Survey.read(m.a, true) catch blk: {
+        var fallback = Survey{ .a = m.a, .work = true };
+        fallback.areas.append(m.a, workarea()) catch return;
+        break :blk fallback;
+    };
     defer survey.areas.deinit(m.a);
-    if (EnumDisplayMonitors(null, null, Survey.add, @bitCast(@intFromPtr(&survey))) == 0 or survey.areas.items.len == 0) {
-        survey.areas.clearRetainingCapacity();
-        survey.areas.append(m.a, workarea()) catch return;
-    }
     var r = monitors.bounds(survey.areas.items);
     if (!shapeDesktop(hwnd, survey.areas.items, r)) {
         r = workarea();
