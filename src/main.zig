@@ -65,6 +65,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
         .namespace => return @import("namespace.zig").run(io, alloc, user, env, args, out),
         .plumb => return @import("plumb.zig").run(io, alloc, user, env, args),
+        .plumber => return @import("plumber.zig").run(io, alloc, user, env, args),
         .acmeevent => return @import("acme.zig").run(io, out),
         .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
         .label, .awd => return @import("label.zig").run(io, alloc, env, args, cmd == .awd),

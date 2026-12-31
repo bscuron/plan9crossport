@@ -1,0 +1,287 @@
+const std = @import("std");
+const p = @import("ninep.zig");
+const Msg = p.Message;
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const Rules = @import("plumbrules.zig").Rules;
+const Message = @import("plumb.zig").Message;
+const max_frame = 8192 + 24;
+const max_buffer = 16 * 1024 * 1024;
+const Fid = struct {
+    id: usize = 0,
+    opened: bool = false,
+    buf: std.ArrayList(u8) = .empty,
+};
+const Hub = struct {
+    a: Alloc,
+    io: Io,
+    user: Str,
+    rules: Rules,
+    text: Str,
+    mutex: Io.Mutex = .init,
+    ready: Io.Condition = .init,
+    readers: std.ArrayList(*Fid) = .empty,
+    fn name(h: *Hub, id: usize) Str {
+        return switch (id) {
+            0 => ".",
+            1 => "rules",
+            2 => "send",
+            else => h.rules.ports.items[id - 3],
+        };
+    }
+    fn stat(h: *Hub, id: usize) p.Stat {
+        return .{ .qid = .{ .kind = if (id == 0) 128 else 0, .path = id }, .mode = switch (id) {
+            0 => 0x8000016d,
+            1 => 0o440,
+            2 => 0o220,
+            else => 0o440,
+        }, .uid = h.user, .gid = h.user, .muid = h.user, .name = h.name(id) };
+    }
+    fn find(h: *Hub, name_: Str) ?usize {
+        for (1..3 + h.rules.ports.items.len) |i| if (std.mem.eql(u8, h.name(i), name_)) return i;
+        return null;
+    }
+    fn close(h: *Hub, f: *Fid) void {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        for (h.readers.items, 0..) |sub, i| if (sub == f) {
+            _ = h.readers.swapRemove(i);
+            break;
+        };
+        f.buf.deinit(h.a);
+        h.a.destroy(f);
+    }
+    fn deliver(h: *Hub, m: Message, a: Alloc) !void {
+        const routed = try h.rules.route(a, m);
+        const id = h.find(routed.dst) orelse return error.NoMatch;
+        var w = Io.Writer.Allocating.init(a);
+        try routed.pack(&w.writer);
+        const bytes = w.written();
+        try h.mutex.lock(h.io);
+        defer h.mutex.unlock(h.io);
+        var found = false;
+        for (h.readers.items) |f| {
+            if (f.id != id) continue;
+            if (f.buf.items.len + bytes.len > max_buffer) return error.QueueFull;
+            try f.buf.ensureUnusedCapacity(h.a, bytes.len);
+            found = true;
+        }
+        if (!found) return error.NoReader;
+        for (h.readers.items) |f| if (f.id == id) {
+            f.buf.appendSliceAssumeCapacity(bytes);
+        };
+        h.ready.broadcast(h.io);
+    }
+    fn send(h: *Hub, f: *Fid, data: Str) !void {
+        if (data.len + f.buf.items.len > max_buffer) return error.TooLarge;
+        errdefer f.buf.clearRetainingCapacity();
+        try f.buf.appendSlice(h.a, data);
+        var rest: Str = f.buf.items;
+        var arena = std.heap.ArenaAllocator.init(h.a);
+        defer arena.deinit();
+        while (rest.len > 0) {
+            const msg = Message.unpack(arena.allocator(), &rest) catch |err| if (err == error.Incomplete) break else return err;
+            try h.deliver(msg, arena.allocator());
+        }
+        std.mem.copyForwards(u8, f.buf.items[0..rest.len], rest);
+        f.buf.items.len = rest.len;
+    }
+    fn receive(h: *Hub, f: *Fid, out: []u8) !Str {
+        if (out.len == 0) return "";
+        try h.mutex.lock(h.io);
+        defer h.mutex.unlock(h.io);
+        while (f.buf.items.len == 0) try h.ready.wait(h.io, &h.mutex);
+        const n = @min(out.len, f.buf.items.len);
+        @memcpy(out[0..n], f.buf.items[0..n]);
+        std.mem.copyForwards(u8, f.buf.items[0 .. f.buf.items.len - n], f.buf.items[n..]);
+        f.buf.items.len -= n;
+        return out[0..n];
+    }
+};
+const Client = struct {
+    h: *Hub,
+    limit: usize = max_frame,
+    fids: std.AutoHashMapUnmanaged(u32, *Fid) = .empty,
+    scratch: [max_frame]u8 = undefined,
+    fn clear(c: *Client) void {
+        var it = c.fids.valueIterator();
+        while (it.next()) |f| c.h.close(f.*);
+        c.fids.clearRetainingCapacity();
+    }
+    fn add(c: *Client, key: u32, id: usize) !void {
+        if (c.fids.contains(key)) return error.Busy;
+        const f = try c.h.a.create(Fid);
+        errdefer c.h.a.destroy(f);
+        f.* = .{ .id = id };
+        try c.fids.put(c.h.a, key, f);
+    }
+    fn handle(c: *Client, t: *const Msg, r: *Msg) !void {
+        const h = c.h;
+        switch (t.kind) {
+            .Tversion => {
+                if (t.msize < 256) return error.BadVersion;
+                c.clear();
+                c.limit = @min(max_frame, t.msize);
+                r.msize = @intCast(c.limit);
+                r.version = "9P2000";
+                return;
+            },
+            .Tattach => {
+                try c.add(t.fid, 0);
+                r.qid = h.stat(0).qid;
+                return;
+            },
+            .Tflush => return,
+            else => {},
+        }
+        const f = c.fids.get(t.fid) orelse return error.BadFid;
+        switch (t.kind) {
+            .Tclunk => {
+                _ = c.fids.remove(t.fid);
+                h.close(f);
+            },
+            .Twalk => {
+                if (f.opened) return error.Busy;
+                var id = f.id;
+                for (t.names[0..t.nwalk]) |part| {
+                    if (id != 0) return error.NotDir;
+                    if (!std.mem.eql(u8, part, ".") and !std.mem.eql(u8, part, "..")) id = h.find(part) orelse return error.FileNotFound;
+                    r.qids[r.nwalk] = h.stat(id).qid;
+                    r.nwalk += 1;
+                }
+                if (t.newfid != t.fid) try c.add(t.newfid, id) else f.id = id;
+            },
+            .Tstat => r.stat = try h.stat(f.id).encode(&c.scratch),
+            .Topen => {
+                if (f.opened) return error.Busy;
+                if ((t.mode & 3) != @as(u8, @intFromBool(f.id == 2))) return error.AccessDenied;
+                if (f.id >= 3) {
+                    try h.mutex.lock(h.io);
+                    defer h.mutex.unlock(h.io);
+                    try h.readers.append(h.a, f);
+                }
+                f.opened = true;
+                r.qid = h.stat(f.id).qid;
+                r.iounit = @intCast(c.limit - 24);
+            },
+            .Twrite => {
+                if (!f.opened or f.id != 2) return error.AccessDenied;
+                try h.send(f, t.data);
+                r.count = @intCast(t.data.len);
+            },
+            .Tread => {
+                if (!f.opened or f.id == 2) return error.AccessDenied;
+                const n = @min(t.count, c.limit - 24);
+                if (f.id == 0) {
+                    var off: usize = 0;
+                    var used: usize = 0;
+                    for (1..3 + h.rules.ports.items.len) |id| {
+                        const entry = h.stat(id).encode(c.scratch[used..]) catch break;
+                        if (off >= t.offset) {
+                            if (used + entry.len > n) break;
+                            used += entry.len;
+                        }
+                        off += entry.len;
+                    }
+                    r.data = c.scratch[0..used];
+                } else if (f.id == 1) {
+                    const start = @min(t.offset, h.text.len);
+                    r.data = h.text[start..][0..@min(n, h.text.len - start)];
+                } else r.data = try h.receive(f, c.scratch[0..n]);
+            },
+            else => return error.AccessDenied,
+        }
+    }
+};
+fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
+    var c = Client{ .h = h };
+    defer {
+        c.clear();
+        c.fids.deinit(h.a);
+    }
+    var buf: [max_frame]u8 = undefined;
+    var reply: [max_frame]u8 = undefined;
+    while (true) {
+        try in.readSliceAll(buf[0..4]);
+        const size = std.mem.readInt(u32, buf[0..4], .little);
+        if (size < 7 or size > c.limit) return error.BadLength;
+        try in.readSliceAll(buf[4..size]);
+        const t = try Msg.decode(buf[0..size]);
+        if (@backingInt(t.kind) & 1 != 0) return error.BadRequest;
+        var r = Msg{ .kind = @fromBackingInt(@intCast(@backingInt(t.kind) + 1)), .tag = t.tag };
+        c.handle(&t, &r) catch |err| {
+            r = .{ .kind = .Rerror, .tag = t.tag, .ename = switch (err) {
+                error.Canceled => return err,
+                error.FileNotFound => "plumb file does not exist",
+                error.NoMatch => "no matching plumb rule",
+                error.NoReader => "no client for plumb port",
+                error.AccessDenied => "permission denied",
+                else => @errorName(err),
+            } };
+        };
+        try out.writeAll(try r.encode(reply[0..c.limit]));
+        try out.flush();
+    }
+}
+pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, argv: []const [:0]const u8) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = env.get("PLAN9") orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
+    const dir = try std.fs.path.join(a, &.{ root, "plumb" });
+    var path: ?Str = null;
+    var args = argv;
+    while (args.len != 0) {
+        if (std.mem.eql(u8, args[0], "-p") and args.len > 1) {
+            path = args[1];
+            args = args[2..];
+            continue;
+        }
+        if (!std.mem.eql(u8, args[0], "-f") and !std.mem.eql(u8, args[0], "-d")) return error.Usage;
+        args = args[1..];
+    }
+    const home = env.get("HOME") orelse ".";
+    if (path == null) {
+        const config = try std.fs.path.join(a, &.{ home, "lib", "plumbing" });
+        if (Io.Dir.cwd().access(io, config, .{})) |_| {
+            path = config;
+        } else |_| {}
+    }
+    const file = path orelse try std.fs.path.join(a, &.{ dir, "initial.plumbing" });
+    const text = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 * 1024 * 1024));
+    var h = Hub{ .a = gpa, .io = io, .user = user, .text = text, .rules = .{ .a = a, .io = io, .dir = dir } };
+    defer h.readers.deinit(gpa);
+    try h.rules.vars.put(a, "home", home);
+    try h.rules.vars.put(a, "plan9", root);
+    try h.rules.parse(text, 0);
+    try @import("post9p.zig").serve(io, gpa, user, env, "plumb", &h, session);
+    return 0;
+}
+
+test "fragmented messages reach every subscribed fid" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var hub = Hub{ .io = std.testing.io, .a = a, .user = "test", .text = "", .rules = .{ .a = arena.allocator(), .io = std.testing.io, .dir = "" } };
+    defer hub.readers.deinit(a);
+    try hub.rules.parse("type is text\nplumb to edit\n", 0);
+    var client = Client{ .h = &hub };
+    defer {
+        client.clear();
+        client.fids.deinit(a);
+    }
+    var reply = Msg{ .kind = .Ropen };
+    for ([_]u32{ 1, 2 }) |id| {
+        try client.add(id, 3);
+        try client.handle(&.{ .kind = .Topen, .fid = id }, &reply);
+    }
+    var send = Fid{ .id = 2 };
+    defer send.buf.deinit(a);
+    try hub.send(&send, "a\n\n/\ntext\n\n4\na");
+    try hub.send(&send, "\x00bc");
+    for (hub.readers.items) |reader| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("a\nedit\n/\ntext\n\n4\na\x00bc", try hub.receive(reader, &buf));
+    }
+}
