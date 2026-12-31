@@ -115,7 +115,7 @@ fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resiza
     self.* = .{ .a = a, .width = width, .height = height, .resizable = resizable };
     active = self;
     errdefer active = null;
-    self.hwnd = api.CreateWindowExW(0, class_name, name, style, std.math.minInt(i32), 0, r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;
+    self.hwnd = api.CreateWindowExW(0, class_name, name, style, std.math.minInt(i32), std.math.minInt(i32), r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;
 }
 pub fn close(self: *W) void {
     _ = api.DestroyWindow(self.hwnd);

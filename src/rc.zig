@@ -421,6 +421,22 @@ const Shell = struct {
         return error.FileNotFound;
     }
 
+    // On Windows a .file redirection reopens its handle. An anonymous
+    // pipe already connected to another child cannot be reopened that way.
+    fn relay(io: Io, from: Io.File, to: Io.File) Io.Cancelable!void {
+        defer from.close(io);
+        defer to.close(io);
+        var buf: [16384]u8 = undefined;
+        while (true) {
+            const n = from.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            if (n == 0) return;
+            to.writeStreamingAll(io, buf[0..n]) catch return;
+        }
+    }
+
     fn pipeline(sh: *Shell, words: Words, expanded: ?Words) anyerror!void {
         try sh.out.flush();
         var child_env = Env.init(sh.a);
@@ -430,6 +446,8 @@ const Shell = struct {
             if (Env.validateKeyForPut(entry.key_ptr.*)) try child_env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
         }
         if (sh.vars.get("path")) |paths| try child_env.put("PATH", try std.mem.join(sh.a, &.{std.fs.path.delimiter}, paths));
+        var relays: Io.Group = .init;
+        defer relays.cancel(sh.io);
         var children: std.ArrayList(std.process.Child) = .empty;
         defer for (children.items) |*child| child.kill(sh.io);
         var rest = words;
@@ -476,11 +494,12 @@ const Shell = struct {
             const previous = children.getLastOrNull();
             const pipe = if (previous) |p| p.stdout else null;
             try children.ensureUnusedCapacity(sh.a, 1);
-            const child = std.process.spawn(sh.io, .{
+            const bridge = @import("builtin").os.tag == .windows and pipe != null and input == null;
+            var child = std.process.spawn(sh.io, .{
                 .cwd = .{ .path = sh.cwd },
                 .argv = argv.items,
                 .environ_map = &child_env,
-                .stdin = if (input orelse pipe) |f| .{ .file = f } else .inherit,
+                .stdin = if (bridge) .pipe else if (input orelse pipe) |f| .{ .file = f } else .inherit,
                 .stdout = if (output) |f| .{ .file = f } else if (more or sh.capture) .pipe else .inherit,
             }) catch |err| {
                 std.debug.print("{s}: {s}\n", .{ argv.items[0], @errorName(err) });
@@ -488,7 +507,11 @@ const Shell = struct {
                 return;
             };
             if (pipe) |f| {
-                f.close(sh.io);
+                if (bridge) {
+                    errdefer child.kill(sh.io);
+                    try relays.concurrent(sh.io, relay, .{ sh.io, f, child.stdin.? });
+                    child.stdin = null;
+                } else f.close(sh.io);
                 children.items[children.items.len - 1].stdout = null;
             }
             children.appendAssumeCapacity(child);
@@ -502,6 +525,7 @@ const Shell = struct {
                 _ = try r.interface.streamRemaining(sh.out);
             }
         }
+        try relays.await(sh.io);
         for (children.items) |*child| {
             const term = try child.wait(sh.io);
             if (!term.success()) sh.status = switch (term) {

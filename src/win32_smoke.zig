@@ -21,7 +21,15 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
     defer frame.deinit();
     frame.put(draw.Pt(4, 3), 0xff0000);
     frame.put(draw.Pt(4, 124), 0x0000ff);
-    try w.present(frame);
+    // Wine's X11 driver maps the window asynchronously. Pump messages
+    // until the client area is drawable before checking actual pixels.
+    for (0..100) |_| {
+        if (try w.waitEvent(25)) _ = try w.event();
+        try w.present(frame);
+        const dc = GetDC(w.hwnd) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(w.hwnd, dc);
+        if (GetPixel(dc, 4, 3) != 0xffffffff and GetPixel(dc, 4, 124) != 0xffffffff) break;
+    } else return error.ClientNotDrawable;
     {
         const dc = GetDC(w.hwnd) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(w.hwnd, dc);
