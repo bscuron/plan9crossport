@@ -637,6 +637,8 @@ test "libventi random edits and truncation preserve old snapshots through a loca
     try t.expectEqual(3200, try expanded.readAt(0, &buf));
     try t.expectEqualStrings("starXXb", buf[251..258]);
     try t.expect(std.mem.allEqual(u8, buf[258..], 0));
+    try exerciseDirectory(client, original.entry, edited.entry);
+
     // Compare a sequence of edits against freshly streamed snapshots.
     var expected: [4800]u8 = @splat(0);
     var entry = f.entry;
@@ -657,4 +659,41 @@ test "libventi random edits and truncation preserve old snapshots through a loca
         try t.expectEqual(copy.kind, entry.kind);
         try t.expectEqual(copy.link, entry.link);
     }
+}
+
+fn exerciseDirectory(client: *vt.Client, initial: vt.Entry, replacement: vt.Entry) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    var parent = vt.Entry{ .kind = vt.dir_type, .psize = 256, .dsize = 256 };
+    for (0..7) |i| {
+        var dir = try vt.File.open(a, client, parent, 256);
+        defer dir.close(a);
+        try t.expectEqual(i, try dir.dirSize());
+        const result = try dir.insert(a, initial);
+        try t.expectEqual(i, result.index);
+        try t.expectEqual(0, result.gen);
+        parent = result.directory;
+        if (i == 5) try t.expectEqual(256, parent.size);
+    }
+    try t.expectEqual(296, parent.size);
+    var full = try vt.File.open(a, client, parent, 256);
+    defer full.close(a);
+    try t.expectEqual(initial, try full.child(6, 0));
+    var deleted = try vt.File.open(a, client, try full.remove(a, 5, 0), 256);
+    defer deleted.close(a);
+    try t.expectError(error.BadIndex, deleted.child(5, 0));
+    const added = try deleted.insert(a, initial);
+    try t.expectEqual(5, added.index);
+    try t.expectEqual(1, added.gen);
+    var reused = try vt.File.open(a, client, added.directory, 256);
+    defer reused.close(a);
+    try t.expectError(error.BadIndex, reused.replace(a, 5, replacement));
+    try t.expectError(error.BadIndex, reused.remove(a, 5, 0));
+    var updated = replacement;
+    updated.gen = 1;
+    var changed = try vt.File.open(a, client, try reused.replace(a, 5, updated), 256);
+    defer changed.close(a);
+    try t.expectEqual(updated, try changed.child(5, 1));
+    try t.expectEqual(initial, try full.child(5, 0));
+    try t.expectEqual(initial, try changed.child(6, 0));
 }
