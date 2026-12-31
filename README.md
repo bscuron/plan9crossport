@@ -164,6 +164,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
 | `9pserve [-nuv] [-c address] [-M msize] unix!path` | Share one upstream 9P stream over a local socket |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
@@ -207,6 +208,12 @@ Use `-M` only for a previously negotiated stream. Each local client gets
 its own fid space. The upstream connection handles one request at a time,
 so a blocking file read can stall all clients. In-flight flush, descriptor
 passing, preauthenticated attach and log files remain pending.
+
+`srv` runs in the foreground and shares its upstream stream through the
+same bridge as `9pserve`. Use `-n` to reject authentication requests.
+Preauthentication through factotum remains pending. `9fs` checks for an
+existing service first and starts a foreground bridge if missing. The
+`sources` alias uses `9p.io`. Stale namespace sockets are left in place.
 
 `9import` supports the clear exportfs tree handshake with explicit
 `-A` on trusted transports. The default authenticated mode, filters,

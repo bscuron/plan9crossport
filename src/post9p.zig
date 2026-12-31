@@ -48,8 +48,12 @@ pub const Service = struct {
     }
 };
 
+pub fn validName(name: Str) bool {
+    return !(name.len == 0 or std.mem.indexOfAny(u8, name, "/\\\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."));
+}
+
 pub fn listen(io: Io, a: Allocator, user: Str, env: *const Env, name: Str) !Service {
-    if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.BadServiceName;
+    if (!validName(name)) return error.BadServiceName;
     const namespace = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
     defer a.free(namespace);
     if (namespace.len == 0) return error.NamespaceNotSet;

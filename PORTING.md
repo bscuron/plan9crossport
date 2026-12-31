@@ -47,7 +47,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/9.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
 | `bin/9c` | 1 | Partial (GNU and Clang drivers, diagnostic filtering and legacy hosts pending) |
-| `bin/9fs` | 1 | Pending |
+| `bin/9fs` | 1 | Partial (existing service check, foreground bridge, preserves stale sockets) |
 | `bin/9l` | 1 | Partial (autolib dependencies, framework flags and explicit linking, X11 paths and platform diagnostics pending) |
 | `bin/B` | 1 | Partial (sam pipe and plumber) |
 | `bin/E` | 1 | Partial (wait for changes to first file using inode, size and mtime) |
@@ -239,7 +239,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
 | `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial |
-| `src/cmd/srv.c` | 1 | Pending |
+| `src/cmd/srv.c` | 1 | Partial (foreground service, -D and -n, preauthentication pending) |
 | `src/cmd/strings.c` | 1 | Partial |
 | `src/cmd/sum.c` | 1 | Partial |
 | `src/cmd/svgpic` | 18 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |

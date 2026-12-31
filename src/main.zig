@@ -78,6 +78,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .label, .awd => return @import("label.zig").run(io, alloc, env, args, cmd == .awd),
         .rc => return @import("rc.zig").run(io, alloc, env, args, out),
         .p => return @import("pager.zig").run(io, alloc, env, args, out),
+        .@"9fs" => return @import("services.zig").fs9(io, alloc, user, env, args),
+        .srv => return @import("services.zig").srv(io, alloc, user, env, args),
         .@"9import" => return @import("services.zig").import9(io, alloc, user, env, args),
         .@"9pserve" => return @import("proxy.zig").run(io, alloc, args, out),
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, env.get("DISPLAY"), args, out),
