@@ -163,3 +163,9 @@ final unterminated group on close, and retain variables and ports across
 truncation. A pending image read survives replacement and receives data
 routed by a new rule. `zig test src/plumber.zig -j1` additionally checks
 that a malformed update leaves the previous rules usable.
+
+On OpenBSD the installed plumber and Zig port both returned local file
+descriptors for rules, image and send. The test reads the published rules,
+reuses the transferred fid number and closes the 9P socket before sending
+the synthetic data to the private reader. These descriptor checks require
+Unix socket descriptor passing. Ordinary 9P still works without it.

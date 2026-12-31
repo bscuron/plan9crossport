@@ -6,6 +6,7 @@ const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Rules = @import("plumbrules.zig").Rules;
 const Message = @import("plumb.zig").Message;
+const fdpass = @import("openfd.zig");
 const max_frame = 8192 + 24;
 const max_buffer = 16 * 1024 * 1024;
 const Fid = struct {
@@ -24,6 +25,7 @@ const Hub = struct {
     home: Str = "",
     root: Str = "",
     writing: bool = false,
+    descriptors: Io.Group = .init,
     rules_lock: Io.Mutex = .init,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
@@ -80,6 +82,11 @@ const Hub = struct {
     fn find(h: *Hub, name_: Str) ?usize {
         for (1..3 + h.rules.ports.items.len) |i| if (std.mem.eql(u8, h.name(i), name_)) return i;
         return null;
+    }
+    fn drop(h: *Hub, f: *Fid) void {
+        h.rules_lock.lockUncancelable(h.io);
+        defer h.rules_lock.unlock(h.io);
+        h.close(f);
     }
     fn close(h: *Hub, f: *Fid) void {
         if (f.id == 1 and f.opened and f.mode != 0) {
@@ -237,6 +244,69 @@ const Client = struct {
         f.* = .{ .id = id };
         try c.fids.put(c.h.a, key, f);
     }
+    fn dispatch(c: *Client, t: *const Msg, r: *Msg, peer: *?Io.net.Stream) !void {
+        if (!fdpass.supported or t.kind != .Topenfd) return c.handle(t, r);
+        const h = c.h;
+        const streams = try fdpass.pair(h.io);
+        errdefer for (streams) |stream| stream.close(h.io);
+        var request = t.*;
+        request.kind = .Topen;
+        try c.handle(&request, r);
+        // A successful openfd transfers ownership away from this session
+        // and immediately releases the fid number for subsequent walks.
+        const f = c.fids.fetchRemove(t.fid).?.value;
+        errdefer h.drop(f);
+        try h.descriptors.concurrent(h.io, descriptor, .{ h, f, streams[0] });
+        peer.* = streams[1];
+    }
+
+    fn descriptor(h: *Hub, f: *Fid, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(h.io);
+        defer h.drop(f);
+        var c = Client{ .h = h };
+        defer c.fids.deinit(h.a);
+        c.fids.put(h.a, 1, f) catch return;
+        if (f.id >= 3) {
+            // Observe peer closure even if there is no more port traffic.
+            var worker = h.io.concurrent(copyToStream, .{ &c, f, stream }) catch return;
+            defer worker.cancel(h.io) catch {};
+            var byte: [1]u8 = undefined;
+            var buffers = [_][]u8{&byte};
+            _ = stream.read(h.io, &buffers) catch return;
+            return;
+        }
+        if (f.mode != 1) {
+            c.copyToStream(f, stream) catch return;
+            if (f.mode == 0) return;
+            stream.shutdown(h.io, .send) catch return;
+        }
+        var data: [max_frame - 24]u8 = undefined;
+        var buffers = [_][]u8{&data};
+        while (true) {
+            const n = stream.read(h.io, &buffers) catch return;
+            if (n == 0) return;
+            var reply = Msg{ .kind = .Rwrite };
+            c.handle(&.{ .kind = .Twrite, .fid = 1, .data = data[0..n] }, &reply) catch return;
+        }
+    }
+
+    fn copyToStream(c: *Client, f: *Fid, stream: Io.net.Stream) anyerror!void {
+        const h = c.h;
+        var out = stream.writer(h.io, &.{});
+        var offset: u64 = 0;
+        while (true) {
+            if (f.id >= 3) {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                while (f.buf.items.len == 0) try h.ready.wait(h.io, &h.mutex);
+            }
+            var reply = Msg{ .kind = .Rread };
+            try c.handle(&.{ .kind = .Tread, .fid = 1, .count = max_frame - 24, .offset = offset }, &reply);
+            if (reply.data.len == 0) return;
+            try out.interface.writeAll(reply.data);
+            offset += reply.data.len;
+        }
+    }
     fn handle(c: *Client, t: *const Msg, r: *Msg) !void {
         const h = c.h;
         try h.rules_lock.lock(h.io);
@@ -326,7 +396,8 @@ const Client = struct {
         }
     }
 };
-fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
+fn session(h: *Hub, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
+    const out = &stream.interface;
     var c = Client{ .h = h };
     defer {
         h.rules_lock.lockUncancelable(h.io);
@@ -353,7 +424,9 @@ fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
             continue;
         }
         var r = Msg{ .kind = @fromBackingInt(@intCast(@backingInt(t.kind) + 1)), .tag = t.tag };
-        c.handle(&t, &r) catch |err| {
+        var peer: ?Io.net.Stream = null;
+        defer if (peer) |end| end.close(h.io);
+        c.dispatch(&t, &r, &peer) catch |err| {
             r = .{ .kind = .Rerror, .tag = t.tag, .ename = switch (err) {
                 error.Canceled => return err,
                 error.FileNotFound => "plumb file does not exist",
@@ -366,6 +439,7 @@ fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
         };
         try out.writeAll(try r.encode(reply[0..c.limit]));
         try out.flush();
+        if (fdpass.supported) if (peer) |end| try fdpass.send(stream, end);
     }
 }
 pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, argv: []const [:0]const u8) !u8 {
@@ -398,6 +472,7 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, a
     defer rule_arena.deinit();
     var h = Hub{ .a = gpa, .io = io, .user = user, .rule_arena = &rule_arena, .root = root, .home = home, .rules = .{ .a = a, .io = io, .dir = dir } };
     defer h.readers.deinit(gpa);
+    defer h.descriptors.cancel(io);
     try h.reload(text, true);
     try @import("post9p.zig").serve(io, gpa, user, env, "plumb", &h, session);
     return 0;

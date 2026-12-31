@@ -139,6 +139,30 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock
         routed = sent.replace(b"Mail\n\n", b"Mail\nimage\n", 1)
         responses((117, 21, data(routed)), (119, 22, pack("<I", len(sent))))
         print("Live rules, exclusive writes and port retention passed")
+
+        if hasattr(socket, "SCM_RIGHTS"):
+            def openfd(leaf, mode):
+                rpc(110, 2, pack("<IIH", 1, 20, 1) + string(leaf))
+                reply = rpc(98, 3, pack("<IB", 20, mode))
+                byte, ancillary, flags, _ = sock.recvmsg(1, socket.CMSG_SPACE(4))
+                if len(reply) != 21 or len(byte) != 1 or flags & socket.MSG_CTRUNC:
+                    raise AssertionError("incomplete Ropenfd")
+                if len(ancillary) != 1 or ancillary[0][:2] != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    raise AssertionError("missing local descriptor")
+                return struct.unpack_from("i", ancillary[0][2])[0]
+
+            with os.fdopen(openfd(b"rules", 0), "rb") as rules_file:
+                if rules_file.read() != rules_text():
+                    raise AssertionError("rules via openfd")
+            with socket.socket(fileno=openfd(b"image", 0)) as reader, \
+                    socket.socket(fileno=openfd(b"send", 1)) as sender:
+                reader.settimeout(4)
+                # The descriptors outlive the 9P session and reuse fid 20.
+                sock.close()
+                sender.sendall(sent)
+                if reader.recv(len(routed), socket.MSG_WAITALL) != routed:
+                    raise AssertionError("plumber openfd delivery")
+            print("Plumber local descriptor read, write and fid reuse passed")
     finally:
         plumber.terminate()
         plumber.wait(timeout=4)
