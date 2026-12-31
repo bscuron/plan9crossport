@@ -4,6 +4,7 @@ import ctypes as C
 from contextlib import contextmanager
 from pathlib import Path
 import runpy
+import shutil
 import subprocess as sp
 import time
 
@@ -11,9 +12,12 @@ fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
 
 
 @contextmanager
-def acme(prefix, options, names, body=None):
+def acme(prefix, options, names, body=None, dpi=None, header=17):
     with fixture["private_display"](prefix) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
+        if dpi:
+            sp.run(["xrdb", "-merge"], cwd=cwd, env=env, check=True,
+                   input=f"Xft.dpi: {dpi}\n".encode())
         for name in {*names, "two"}:
             (cwd / name).write_bytes((body or "Zerox\ntwo\n" + "a\n" * 50).encode())
         cmd = [prefix / "bin/acme", "-f", "/lib/font/bit/lucsans/unicode.8.font"]
@@ -29,7 +33,13 @@ def acme(prefix, options, names, body=None):
                         return
                 raise RuntimeError("Unexpected Acme geometry during " + name)
 
-            wait("ready", lambda im: im.color(1, 18) == "8888cc")
+            wait("ready", lambda im: im.color(1, header+1) == "8888cc")
+            if dpi:
+                ctl = sp.check_output([prefix / "bin/9p", "read", "acme/1/ctl"],
+                                      cwd=cwd, env=env, timeout=10).split()
+                width = 800 if "-W" in options else 900
+                assert width - int(ctl[5]) == {17: 16, 18: 23, 34: 32}[header], ctl
+                assert int(ctl[7]) == (72 if header == 34 else 36), ctl
             yield screen, wait
         finally:
             if editor.poll() is None:
@@ -45,6 +55,17 @@ def tags(image, count=600):
 
 
 def main(prefix):
+    # devdraw reads Xft.dpi only in the absence of explicit geometry.
+    if shutil.which("xrdb"):
+        for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),
+                                          (266, 17, 12, ["-W", "800x600"])):
+            with acme(prefix, ["-c1", *options], ["one"], dpi=dpi, header=header) as (_, wait):
+                border = {17: 2, 18: 3, 34: 4}[header]
+                wait("dpi", lambda im: im.color(border-1, 2*header+10) == "8888cc"
+                     and im.color(border, 2*header+10) == "eaffff"
+                     and im.color(1, header-1) == "000000"
+                     and im.color(box-1, header) == "8888cc"
+                     and im.color(box, header) == "eaffff")
     # The private screen is 1280 by 800. The 3:2 limit reduces the
     # default width from 960 to 900. Explicit sizes take precedence.
     for opts, w, h in (([], 900, 600), (["-W", "622x453"], 622, 453)):

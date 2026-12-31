@@ -37,3 +37,14 @@ Zig layout put it at x=617, 418 and 480 and started the resized file
 tags at y=34, 380 and 545 instead of 34, 367 and 520 on the first
 resize. Both builds now pass the same three resize checks in
 `acme-layout.py`. The test includes the final partial line of slack.
+
+VIS-18 reproduced on private X11 displays using xrdb and Xft.dpi.
+With a single file and no -W, the original Zig port always used
+17-pixel headers, a 12-pixel layout button and a 16-pixel gutter.
+The reference at 192 DPI gave 18, 17 and 23 respectively, with a
+36-pixel tab. At 266 DPI it gave 34, 24 and 32, with a 72-pixel tab.
+Both implementations now pass these checks in `acme-layout.py`,
+including the reference's unscaled behavior with -W. The test requires
+xrdb for this section. Native macOS Retina metrics remain unverified
+because the reference runs on Linux here. The X11 parser handles the
+Xft.dpi and Xft*dpi keys directly, without general Xrm pattern matching.
