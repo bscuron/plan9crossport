@@ -34,6 +34,7 @@ pub const Command = enum {
     adict,
     pbd,
     idiff,
+    mnihongo,
     wintext,
     devdraw,
     auxclog,

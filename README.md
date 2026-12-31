@@ -198,6 +198,7 @@ are separate processes and require an installation of their own.
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `quote1`, `quote2` | Find previous commands in the current window and rerun the latest match with rc |
 | `idiff` | Interactively merge two files with diff and rc |
+| `mnihongo` | Embed Japanese bitmap glyphs as PostScript masks in ditroff streams |
 | `pbd` | Print the current directory basename |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
