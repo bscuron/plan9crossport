@@ -192,6 +192,8 @@ const Row = struct {
     pending: usize,
     pos: i128 = 0,
     input_pos: usize = 0,
+    col: usize = 0,
+    printed: usize = 0,
 
     fn flush(row: *Row) !void {
         const tab = row.o.compress;
@@ -215,45 +217,55 @@ const Row = struct {
         const s = try std.fmt.bufPrint(&buf, "{d}", .{n});
         try row.w.splatByteAll(' ', row.o.num -| s.len);
         try row.w.writeAll(s);
-        try row.w.writeByte(row.o.num_sep);
-        row.pos += row.o.num + @as(usize, @intFromBool(row.o.num_sep >= 32));
+        row.pos += row.o.num;
+        try row.put(row.o.num_sep);
     }
 
-    fn cell(row: *Row, text: []const u21) !usize {
-        var col: usize = 0;
-        var printed: usize = 0;
+    fn cell(row: *Row, text: []const u21) !void {
+        row.col = 0;
+        row.printed = 0;
         for (text) |c| {
             if (c == ' ' or (row.o.expand != 0 and c == row.o.expand_char)) {
                 const n = if (row.o.expand != 0 and c == row.o.expand_char) row.o.expand - row.input_pos % row.o.expand else 1;
                 row.input_pos +|= n;
-                col +|= n;
+                row.col +|= n;
                 row.pending +|= n;
                 continue;
             }
             if (c >= 32) row.input_pos +|= 1 else if (c == '\r') row.input_pos = 0 else if (c == 8 or c == 27) row.input_pos -|= 1;
-            if (c == 8 or c == 27) {
-                if (c == 8 and col == 0) continue;
-                if (c == 8 and row.pending == 0 and col > printed) {
-                    col -= 1;
-                    continue;
-                }
-                col -|= 1;
-                if (c == 8 and row.pending != 0) {
-                    row.pending -= 1;
-                    continue;
-                }
-            } else if (c == '\r') {
-                row.pending = 0;
-                row.pos = 0;
-                col = 0;
-            } else if (c >= 32) col +|= 1;
-            if (col > row.o.width) continue;
-            try row.flush();
-            try utf.write(row.w, c);
-            printed = col;
-            if (c >= 32) row.pos += 1 else if (c == 8 or c == 27) row.pos -|= 1;
+            try row.put(c);
         }
-        return col;
+    }
+
+    // pr.c routes both separators through put before resetting the
+    // column position. A full column can suppress either separator.
+    fn put(row: *Row, c: u21) !void {
+        if (c == ' ') {
+            row.pending +|= 1;
+            row.col +|= 1;
+            return;
+        }
+        if (c == 8 or c == 27) {
+            if (c == 8 and row.col == 0) return;
+            if (c == 8 and row.pending == 0 and row.col > row.printed) {
+                row.col -= 1;
+                return;
+            }
+            row.col -|= 1;
+            if (c == 8 and row.pending != 0) {
+                row.pending -= 1;
+                return;
+            }
+        } else if (c == '\r') {
+            row.pending = 0;
+            row.pos = 0;
+            row.col = 0;
+        } else if (c >= 32) row.col +|= 1;
+        if (row.col > row.o.width) return;
+        try row.flush();
+        try utf.write(row.w, c);
+        row.printed = row.col;
+        if (c >= 32) row.pos += 1 else if (c == 8 or c == 27) row.pos -|= 1;
     }
 };
 
@@ -333,7 +345,6 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         var input_pos: usize = 0;
         for (0..rows) |i| {
             var row = Row{ .o = o, .w = out, .pending = o.offset };
-            var width: usize = 0;
             var unterminated = false;
             var first = true;
             for (0..o.columns) |col| {
@@ -348,9 +359,8 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
                 if (data.end == .feed and data.text.len == 0) break;
                 if (!first) {
                     if (o.separator) |c| {
-                        try row.flush();
-                        try out.writeByte(c);
-                    } else row.pending = @max(1, row.pending +| o.width +| 1 -| width);
+                        try row.put(c);
+                    } else row.pending = @max(1, row.pending +| o.width +| 1 -| row.col);
                 }
                 if (o.num != 0 and (first or o.mode == .across)) {
                     try row.numberLabel(line);
@@ -358,8 +368,10 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
                 }
                 first = false;
                 row.input_pos = input_pos;
-                width = try row.cell(data.text);
-                input_pos = if (data.end == .eof) row.input_pos else 0;
+                try row.cell(data.text);
+                // get() synthesizes a newline for an exhausted merge file
+                // while another stream has input, resetting tab expansion.
+                input_pos = if (data.end == .eof and o.mode != .merge) row.input_pos else 0;
                 unterminated = data.end == .eof and col == 0;
                 if (data.end == .feed) break;
             }
@@ -428,6 +440,6 @@ test "pr balances columns and expands custom tabs" {
     var buf: [64]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     var row = Row{ .o = &o, .w = &w, .pending = 0 };
-    _ = try row.cell(&.{ 'a', ':', 'b' });
+    try row.cell(&.{ 'a', ':', 'b' });
     try std.testing.expectEqualStrings("a   b", w.buffered());
 }
