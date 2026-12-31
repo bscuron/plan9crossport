@@ -15,6 +15,10 @@ pub const Entry = struct {
     mode: u32,
     size: u64,
     mtime: u32,
+    atime: u32 = 0,
+    uid_number: u32 = 0,
+    gid_number: u32 = 0,
+    link: ?Str = null,
     children: std.ArrayList(*Entry) = .empty,
 
     pub fn directory(e: *const Entry) bool {
@@ -73,7 +77,15 @@ const Builder = struct {
         const bits: u32 = if (@import("builtin").os.tag == .windows) (if (dir) @as(u32, 0o755) else 0o644) else stat.permissions.toMode() & 0o777;
         const e = try b.alloc.create(Entry);
         e.* = .{ .name = name, .source = source, .mode = bits | @as(u32, if (dir) dir_bit else 0), .size = stat.size, .mtime = meta.seconds(stat, false), .uid = "sys", .gid = "sys" };
+        e.atime = meta.seconds(stat, true);
+        if (stat.kind == .sym_link) {
+            var target: [Io.Dir.max_path_bytes]u8 = undefined;
+            const len = try Io.Dir.cwd().readLink(b.io, source, &target);
+            e.link = try b.alloc.dupe(u8, target[0..len]);
+        }
         if (meta.owner(source)) |owner| {
+            e.uid_number = owner.uid;
+            e.gid_number = owner.gid;
             e.uid = try @import("ls.zig").account(b.alloc, b.passwd, owner.uid);
             e.gid = try @import("ls.zig").account(b.alloc, b.groups, owner.gid);
         }
