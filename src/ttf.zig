@@ -45,6 +45,13 @@ pub fn open(io: Io, a: Alloc, path: Str, index: usize) !Ttf {
     return parse(a, file, index);
 }
 pub fn parse(a: Alloc, file: Str, index: usize) !Ttf {
+    return parseSfnt(a, file, index, true);
+}
+/// CID-keyed PDF subsets address glyph IDs directly and may omit cmap.
+pub fn parseIndexed(a: Alloc, file: Str) !Ttf {
+    return parseSfnt(a, file, 0, false);
+}
+fn parseSfnt(a: Alloc, file: Str, index: usize, unicode: bool) !Ttf {
     var base: usize = 0;
     if (std.mem.startsWith(u8, file, "ttcf")) {
         if (index >= try read(u32, file, 8)) return error.BadTrueType;
@@ -69,6 +76,7 @@ pub fn parse(a: Alloc, file: Str, index: usize) !Ttf {
         .down = try read(i16, hhea, 6),
     };
     if (t.units < 16 or t.units > 16384 or t.n == 0 or t.metrics == 0 or t.metrics > t.n or t.up <= 0 or t.down > 0) return error.BadTrueType;
+    if (!unicode) return t;
     const cmap = try table(file, base, "cmap");
     const n = try read(u16, cmap, 2);
     var bmp: ?Str = null;

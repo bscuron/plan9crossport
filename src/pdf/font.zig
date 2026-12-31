@@ -1,0 +1,128 @@
+// PDF simple and horizontal Identity-H composite font selection. Widths
+// are stored in em units. CID ranges stay compact even for a full plane.
+const Font = @This();
+const std = @import("std");
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const pdf = @import("document.zig");
+const Lexer = pdf.Lexer;
+const get = pdf.get;
+const eq = pdf.eq;
+const num = pdf.num;
+const dpost = @import("../postscript/dpost.zig");
+fn real(n: anytype) f64 {
+    return @floatFromInt(n);
+}
+
+const Range = struct { first: u16, last: u16, value: f64 };
+const Ttf = @import("../ttf.zig");
+
+composite: bool = false,
+cid_map: ?Str = null,
+default_width: f64 = 1,
+ranges: []const Range = &.{},
+embedded: ?*const Ttf = null,
+face: Str = "R",
+widths: [256]f64 = @splat(0.5),
+pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font {
+    const fonts = doc.resolve(get(resources, "/Font"));
+    const parent = doc.resolve(get(fonts, key));
+    const composite = eq(get(parent, "/Subtype"), "/Type0") and eq(doc.resolve(get(parent, "/Encoding")), "/Identity-H");
+    var children = Lexer.array(doc.resolve(get(parent, "/DescendantFonts")));
+    const font = if (composite) doc.resolve(children.value() orelse return error.InvalidCIDFont) else parent;
+    const raw = get(font, "/BaseFont");
+    const base = if (std.mem.findScalar(u8, raw, '+')) |i| raw[i + 1 ..] else std.mem.trimStart(u8, raw, "/");
+    var f: Font = .{ .composite = composite };
+    const bold = std.mem.find(u8, base, "Bold") != null or std.mem.find(u8, base, "Demi") != null;
+    const italic = std.mem.find(u8, base, "Italic") != null or std.mem.find(u8, base, "Oblique") != null;
+    f.face = if (bold) if (italic) "BI" else "B" else if (italic) "I" else "R";
+    var metrics: dpost.Metrics = .{};
+    metrics.load(if (raw.len == 0) "Times-Roman" else base);
+    for (metrics.widths, 0..) |width, i| f.widths[i] = real(width) / 100;
+    const desc = doc.resolve(get(font, "/FontDescriptor"));
+    const file = pdf.ref(get(desc, "/FontFile2")) orelse pdf.ref(get(desc, "/FontFile3"));
+    if (file) |id| {
+        if (doc.objects.get(id)) |obj| {
+            if (get(obj.value, "/Subtype").len == 0 or eq(get(obj.value, "/Subtype"), "/OpenType")) {
+                const bytes = try obj.contents(a);
+                const parsed = try a.create(Ttf);
+                if (if (composite) Ttf.parseIndexed(a, bytes) else Ttf.parse(a, bytes, 0)) |ttf| {
+                    parsed.* = ttf;
+                    f.embedded = parsed;
+                    for (&f.widths, 0..) |*width, i| {
+                        if (ttf.mapping.get(@intCast(i))) |glyph| width.* = try ttf.glyphAdvance(glyph);
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {}, // Fall back to Times for unsupported subsets.
+                }
+            }
+        }
+    }
+    if (composite) {
+        const gid = get(font, "/CIDToGIDMap");
+        if (pdf.ref(gid)) |id| {
+            const obj = doc.objects.get(id) orelse return error.InvalidCIDFont;
+            if (obj.stream != null) f.cid_map = try obj.contents(a);
+        }
+        const dw = doc.resolve(get(font, "/DW"));
+        if (dw.len > 0) f.default_width = try num(dw) / 1000;
+        f.ranges = try cidWidths(a, doc, doc.resolve(get(font, "/W")));
+        return f;
+    }
+    const first = std.fmt.parseInt(usize, get(font, "/FirstChar"), 10) catch 0;
+    var widths = Lexer.array(doc.resolve(get(font, "/Widths")));
+    if (first < 256) for (f.widths[first..]) |*width| {
+        width.* = (try num(widths.next() orelse break)) / 1000;
+    };
+    return f;
+}
+
+fn add(ranges: *std.ArrayList(Range), a: Alloc, first: u16, last: u16, value: Str) !void {
+    if (first > last or (ranges.items.len > 0 and ranges.getLast().last >= first)) return error.InvalidCIDWidth;
+    try ranges.append(a, .{ .first = first, .last = last, .value = try num(value) / 1000 });
+}
+fn cidWidths(a: Alloc, doc: *const pdf.Document, values: Str) ![]const Range {
+    var ranges: std.ArrayList(Range) = .empty;
+    var it = Lexer.array(values);
+    while (it.next()) |token| {
+        const first = try std.fmt.parseInt(u16, token, 10);
+        const next = doc.resolve(it.value() orelse return error.InvalidCIDWidth);
+        if (pdf.starts(next, "[")) {
+            var list = Lexer.array(next);
+            var code: u32 = first;
+            while (list.next()) |v| : (code += 1) {
+                if (code > 65535) return error.InvalidCIDWidth;
+                try add(&ranges, a, @intCast(code), @intCast(code), v);
+            }
+        } else {
+            const last = try std.fmt.parseInt(u16, next, 10);
+            try add(&ranges, a, first, last, it.next() orelse return error.InvalidCIDWidth);
+        }
+    }
+    return ranges.items;
+}
+pub fn advance(f: *const Font, c: u16) f64 {
+    if (!f.composite) return f.widths[c];
+    var lo: usize = 0;
+    var hi = f.ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = f.ranges[mid];
+        if (c < r.first) hi = mid else if (c > r.last) lo = mid + 1 else return r.value;
+    }
+    return f.default_width;
+}
+pub fn glyphId(f: *const Font, c: u16) ?u16 {
+    const font = f.embedded orelse return null;
+    if (!f.composite) return font.mapping.get(c);
+    const id = if (f.cid_map) |map| idx: {
+        const offset = @as(usize, c) * 2;
+        if (offset + 2 > map.len) return null;
+        break :idx std.mem.readInt(u16, map[offset..][0..2], .big);
+    } else c;
+    return if (id < font.n) id else null;
+}
+pub fn fallback(_: *const Font, c: u16) u8 {
+    return if (c == 173) '-' else if (c >= 127) '?' else @intCast(c);
+}

@@ -9,7 +9,6 @@ const Lexer = pdf.Lexer;
 const get = pdf.get;
 const eq = pdf.eq;
 const num = pdf.num;
-const dpost = @import("../postscript/dpost.zig");
 const Span = @import("../scanclip.zig").Span;
 const Raster = @import("../raster.zig").Raster;
 const mem = @import("../memdraw.zig");
@@ -49,51 +48,7 @@ const Matrix = struct {
         return .{ .a = try num(args[0]), .b = try num(args[1]), .c = try num(args[2]), .d = try num(args[3]), .e = try num(args[4]), .f = try num(args[5]) };
     }
 };
-const Ttf = @import("../ttf.zig");
-const Font = struct {
-    embedded: ?*const Ttf = null,
-    face: Str = "R",
-    widths: [256]f64 = @splat(0.5),
-    fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font {
-        const fonts = doc.resolve(get(resources, "/Font"));
-        const font = doc.resolve(get(fonts, key));
-        const raw = get(font, "/BaseFont");
-        const base = if (std.mem.findScalar(u8, raw, '+')) |i| raw[i + 1 ..] else std.mem.trimStart(u8, raw, "/");
-        var f: Font = .{};
-        const bold = std.mem.find(u8, base, "Bold") != null or std.mem.find(u8, base, "Demi") != null;
-        const italic = std.mem.find(u8, base, "Italic") != null or std.mem.find(u8, base, "Oblique") != null;
-        f.face = if (bold) if (italic) "BI" else "B" else if (italic) "I" else "R";
-        var metrics: dpost.Metrics = .{};
-        metrics.load(if (raw.len == 0) "Times-Roman" else base);
-        for (metrics.widths, 0..) |width, i| f.widths[i] = real(width) / 100;
-        const desc = doc.resolve(get(font, "/FontDescriptor"));
-        const file = pdf.ref(get(desc, "/FontFile2")) orelse pdf.ref(get(desc, "/FontFile3"));
-        if (file) |id| {
-            if (doc.objects.get(id)) |obj| {
-                if (get(obj.value, "/Subtype").len == 0 or eq(get(obj.value, "/Subtype"), "/OpenType")) {
-                    const bytes = try obj.contents(a);
-                    const parsed = try a.create(Ttf);
-                    if (Ttf.parse(a, bytes, 0)) |ttf| {
-                        parsed.* = ttf;
-                        f.embedded = parsed;
-                        for (&f.widths, 0..) |*width, i| {
-                            if (ttf.mapping.get(@intCast(i))) |glyph| width.* = try ttf.glyphAdvance(glyph);
-                        }
-                    } else |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => {}, // Fall back to Times for unsupported subsets.
-                    }
-                }
-            }
-        }
-        const first = std.fmt.parseInt(usize, get(font, "/FirstChar"), 10) catch 0;
-        var widths = Lexer.array(doc.resolve(get(font, "/Widths")));
-        if (first < 256) for (f.widths[first..]) |*width| {
-            width.* = (try num(widths.next() orelse break)) / 1000;
-        };
-        return f;
-    }
-};
+const Font = @import("font.zig");
 const Outline = struct {
     matrix: Matrix,
     a: Alloc,
@@ -192,18 +147,18 @@ const Page = struct {
         }
         p.state.clip = runs[0..n];
     }
-    fn showByte(p: *Page, c: u8) !void {
+    fn showCode(p: *Page, c: u16) !void {
         const s = p.state;
         const m = s.ctm.concat(p.tm);
         const pt = m.point(0, s.rise);
         const size = @abs(s.size) * @sqrt(m.c * m.c + m.d * m.d);
         if (s.mode >= 4 and p.text_clip == null) p.text_clip = .empty;
         if (s.mode != 3 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
-            const code = if (c == 173) '-' else if (c >= 127) '?' else c;
+            const code = s.font.fallback(c);
             p.raster.ink = if (s.mode == 1 or s.mode == 5) s.stroke else s.fill;
             const glyph = m.concat(.{ .a = s.size * s.stretch, .d = s.size, .f = s.rise });
             const text = @import("text.zig");
-            const gid = if (s.font.embedded) |font| font.mapping.get(c) else null;
+            const gid = s.font.glyphId(c);
             if (gid) |id| {
                 var sink = Outline{ .matrix = glyph, .a = p.raster.image.a };
                 defer sink.deinit();
@@ -211,12 +166,15 @@ const Page = struct {
                 try sink.path.glyph(p, sink.a);
             } else try text.bitmap(p, code, glyph);
         }
-        const step = s.size * s.font.widths[c] + s.spacing + (if (c == ' ') s.word_spacing else 0);
+        const step = s.size * s.font.advance(c) + s.spacing + (if (c == ' ' and !s.font.composite) s.word_spacing else 0);
         p.tm.translate(s.stretch * step, 0);
     }
     fn show(p: *Page, token: Str) !void {
         var bytes = try pdf.ByteString.init(token);
-        while (try bytes.next()) |c| try p.showByte(c);
+        while (try bytes.next()) |c| {
+            const code: u16 = if (p.state.font.composite) (@as(u16, c) << 8) | (try bytes.next() orelse return error.TruncatedCID) else c;
+            try p.showCode(code);
+        }
     }
     fn op(p: *Page, key: Str, args: []const Str) !void {
         const s = &p.state;
@@ -715,4 +673,30 @@ test "PDF embedded TrueType glyph outlines support fill, stroke, advance and cli
         const expected: u32 = if (fill or stroke) 0 else if (clipped) 128 else 255;
         try t.expectEqual(expected, im.pixel(draw.Pt(@intCast(x), @intCast(y))));
     };
+}
+
+test "PDF Identity-H uses CID widths and glyph IDs from an embedded subset without cmap" {
+    const t = std.testing;
+    var font = testFont();
+    std.mem.writeInt(u16, font[4..6], 6, .big);
+    const input = try std.fmt.allocPrint(t.allocator, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 80 24]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Font<</F 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "BT /F 16 Tf 2 4 Td [<00010002> 0 <0003000400050001>] TJ ET\nendstream\nendobj\n" ++
+        "5 0 obj<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[7 0 R]>>endobj\n6 0 obj<</Length {d}>>stream\n{s}\nendstream\nendobj\n" ++
+        "7 0 obj<</Type/Font/Subtype/CIDFontType2/DW 875/W[1 [750 1000] 3 4 625]/CIDToGIDMap 8 0 R/FontDescriptor<</FontFile2 6 0 R>>>>endobj\n" ++
+        "8 0 obj<</Length 25/Filter/ASCIIHexDecode>>stream\n000000010001000100010001>\nendstream\nendobj\n", .{ font.len, &font });
+    defer t.allocator.free(input);
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for (0..80) |x| {
+        var expected: u32 = 255;
+        for ([_]usize{ 2, 14, 30, 40, 50, 64 }) |start| if (x >= start and x < start + 8) {
+            expected = 0;
+        };
+        try t.expectEqual(expected, im.pixel(draw.Pt(@intCast(x), 10)));
+    }
 }
