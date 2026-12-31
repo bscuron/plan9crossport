@@ -14,6 +14,7 @@ pub const Command = enum {
     sum,
     freq,
     tee,
+    tail,
     mkdir,
     touch,
     mtime,
