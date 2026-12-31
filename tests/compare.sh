@@ -68,6 +68,10 @@ test "$(wc -c < "$tmp/got")" -eq 119
 compare cal sept 1752
 compare cal feb 1900
 compare cal 2024
+compare date -n 0x1234
+compare date -u 0
+compare date -u 951782400
+compare date -u -- -1
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1

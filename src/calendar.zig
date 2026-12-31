@@ -91,10 +91,9 @@ pub fn cal(io: Io, zone_path: ?Str, args: Args, out: *Io.Writer) !u8 {
     const whole = args.len == 1 and (month == 0 or month > 12);
     const year: usize = if (args.len == 2 or whole) numeric(args[args.len - 1]) else blk: {
         const now = Io.Timestamp.now(io, .real).toSeconds();
-        const local = now + Zone.local(io, zone_path, now).offset;
-        const date = (epoch.EpochSeconds{ .secs = @intCast(@max(0, local)) }).getEpochDay().calculateYearDay();
-        if (args.len == 0) month = date.calculateMonthDay().month.numeric();
-        break :blk date.year;
+        const civil = Civil.fromSeconds(now, Zone.local(io, zone_path, now));
+        if (args.len == 0) month = civil.month;
+        break :blk std.math.cast(usize, civil.year) orelse 0;
     };
     if (year < 1 or year > 9999 or (!whole and (month < 1 or month > 12))) {
         try out.writeAll("cal: bad argument\n");
@@ -120,4 +119,97 @@ test "calendar skips eleven days at the change to Gregorian dates" {
     var out = Io.Writer.fixed(&buf);
     try std.testing.expectEqual(0, try cal(std.testing.io, null, &.{ "sept", "1752" }, &out));
     try std.testing.expectEqualStrings("   September 1752\n" ++ heading ++ "\n       1  2 14 15 16\n17 18 19 20 21 22 23\n24 25 26 27 28 29 30\n\n\n\n", out.buffered());
+}
+
+const weekdays = [_]Str{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+
+const Civil = struct {
+    year: i64,
+    month: usize,
+    day: u8,
+    weekday: usize,
+    time: epoch.DaySeconds,
+
+    fn fromSeconds(utc: i64, zone: Zone) Civil {
+        // Shift into one complete Gregorian cycle to handle negative timestamps.
+        const local = @as(i128, utc) + zone.offset;
+        const cycle = 146097 * 86400;
+        const within = epoch.EpochSeconds{ .secs = @intCast(@mod(local, cycle)) };
+        const yd = within.getEpochDay().calculateYearDay();
+        const md = yd.calculateMonthDay();
+        return .{
+            .year = @intCast(@divFloor(local, cycle) * 400 + yd.year),
+            .month = md.month.numeric(),
+            .day = md.day_index + 1,
+            .weekday = @intCast((within.getEpochDay().day + 4) % 7),
+            .time = within.getDaySeconds(),
+        };
+    }
+};
+
+fn secondsArgument(s: Str) i64 {
+    var digits = std.mem.trimStart(u8, s, " \t\n\r");
+    const negative = std.mem.startsWith(u8, digits, "-");
+    if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
+    var base: u8 = 10;
+    if (std.mem.startsWith(u8, digits, "0")) {
+        base = 8;
+        if (digits.len >= 2 and std.ascii.toLower(digits[1]) == 'x') {
+            base = 16;
+            digits = digits[2..];
+        }
+    }
+    var result: u64 = 0;
+    for (digits) |c| {
+        const d = std.fmt.charToDigit(c, base) catch break;
+        result = result *| base +| d;
+    }
+    return @bitCast(if (negative) 0 -% result else result);
+}
+
+pub fn date(io: Io, zone_path: ?Str, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var gmt = false;
+    var as_number = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const flag = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, flag, "--")) break;
+        for (flag[1..]) |c| switch (c) {
+            'u' => gmt = true,
+            'n' => as_number = true,
+            else => {
+                std.debug.print("usage: date [-un] [seconds]\n", .{});
+                return 1;
+            },
+        };
+    }
+    const now = if (args.len == 1) secondsArgument(args[0]) else Io.Timestamp.now(io, .real).toSeconds();
+    if (as_number) {
+        try out.print("{d}\n", .{now});
+        return 0;
+    }
+    const zone: Zone = if (gmt) .{} else Zone.local(io, zone_path, now);
+    const civil = Civil.fromSeconds(now, zone);
+    // lib9's asctime emits only 19xx or 20xx, even for post-2099 dates.
+    const year = @as(i64, if (civil.year >= 2000) 2000 else 1900) + @mod(civil.year, 100);
+    try out.print("{s} {s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2} {s} {d}\n", .{
+        weekdays[civil.weekday], months[civil.month - 1][0..3], civil.day, civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour(), civil.time.getSecondsIntoMinute(), zone.name, year,
+    });
+    return 0;
+}
+
+test "date accepts base prefixes, pre-epoch and leap day timestamps" {
+    const cases = [_]struct { Args, Str }{
+        .{ &.{ "-n", "0x123" }, "291\n" },
+        .{ &.{ "-u", "--", "-1" }, "Wed Dec 31 23:59:59 GMT 1969\n" },
+        .{ &.{ "-u", "951782400" }, "Tue Feb 29 00:00:00 GMT 2000\n" },
+        .{ &.{ "-u", "4294967295" }, "Sun Feb  7 06:28:15 GMT 2006\n" },
+    };
+    for (cases) |case| {
+        var buf: [128]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try std.testing.expectEqual(0, try date(std.testing.io, null, case[0], &out));
+        try std.testing.expectEqualStrings(case[1], out.buffered());
+    }
 }
