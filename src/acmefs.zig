@@ -2605,6 +2605,8 @@ const View = struct {
     target: Image,
     warp: ?draw.Point = null,
     pointer: ?draw.Point = null,
+    saved_pointer: ?struct { id: u32, point: draw.Point } = null,
+    warp_del: ?u32 = null,
     compose: @import("compose.zig") = .{},
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
@@ -2785,6 +2787,7 @@ const View = struct {
         if (v.ncol != before) _ = try v.newWindow();
     }
     fn addColumn(v: *View) void {
+        v.saved_pointer = null;
         if (v.ncol >= v.columns.len or (v.ncol > 0 and draw.Dx(v.pane(v.ncol - 1)) < 100)) {
             return;
         }
@@ -2947,9 +2950,7 @@ const View = struct {
                 if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.headerHeight(0)))))));
             } else {
                 const to = if (start_directory or w.scratch()) v.ncol - 1 else @min(i / 8, v.ncol - 1);
-                v.insertFile(w, to, null, null);
-                const origin = v.slot(to, w).min;
-                v.warp = draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
+                v.placeFile(w, to, null);
             }
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
@@ -2989,6 +2990,7 @@ const View = struct {
         return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - v.dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
     fn resize(v: *View, next: Image) void {
+        v.saved_pointer = null;
         const width = draw.Dx(next.r);
         const height = draw.Dy(next.r);
         const old_width = draw.Dx(v.target.r);
@@ -3255,6 +3257,15 @@ const View = struct {
             w.tag_height = @as(i32, @intCast(rows)) * v.font.height + 1;
             rect.max.y = rect.min.y + w.tag_height - 1;
             try f.setRects(rect);
+            // movetodel uses the new tag geometry after the upper pane closes.
+            if (v.warp_del == w.id) {
+                v.warp_del = null;
+                const pos = runes(commands[0..w.name_len]) + 2;
+                if (pos < f.count()) {
+                    const point = f.pointOfChar(pos);
+                    v.warp = draw.Pt(point.x + 4, point.y + v.font.height - 4);
+                }
+            }
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
             const line = @as(i32, @intFromBool(rect.max.y < v.slot(i, w).max.y));
             v.fill(draw.Rect(left, rect.max.y, rect.max.x, rect.max.y + line), 0x8888cc);
@@ -3541,10 +3552,21 @@ const View = struct {
         if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
             const column = w.column;
+            const s = v.stack(column);
+            const index = std.mem.findScalar(*Window, s.windows[0..s.len], w);
+            if (index != null) v.measureStack(column, s);
             w.control(v.host, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
                 if (err != error.Dirty) v.warning = @errorName(err);
                 return;
             };
+            if (index) |j| v.giveSpace(w, s, j);
+            const saved = v.saved_pointer;
+            v.saved_pointer = null;
+            if (saved != null and saved.?.id == w.id) {
+                v.warp = saved.?.point;
+            } else if (index) |j| {
+                if (j + 1 < s.len) v.warp_del = s.windows[j + 1].id;
+            }
             if (v.columns[column] == w.id) v.columns[column] = 0;
             if (v.focus == w.id) v.focusAfterDelete(column);
             return;
@@ -3564,6 +3586,7 @@ const View = struct {
     }
 
     fn deleteColumn(v: *View, column: usize) !void {
+        v.saved_pointer = null;
         if (column >= v.ncol) return;
         const h = v.host;
         // A warning may append +Errors and reallocate the window list.
@@ -5112,6 +5135,7 @@ const View = struct {
             if (m.y < top or m.y >= top + v.fileHeight(w)) return false;
             v.drag = .{ .band = .file, .id = w.id, .column = i, .button = m.buttons, .start = start };
         }
+        v.saved_pointer = null;
         return true;
     }
     fn dragColumn(v: *View, from: usize, x: i32) void {
@@ -5193,15 +5217,18 @@ const View = struct {
         upper.weight = @max(0, (boundary_y - start - minimum) * 10);
         lower.weight = @max(0, (end + v.dividerBefore(end == v.target.r.max.y) - boundary_y - minimum) * 10);
     }
-    fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
+    fn giveSpace(v: *View, w: *Window, s: Stack, index: usize) void {
         // Closing a window gives its height to the next one, or the
         // previous one at the bottom of a column.
-        v.measureStack(from, s);
         if (s.len > 1) {
-            const neighbour = s.windows[if (s.active + 1 < s.len) s.active + 1 else s.active - 1];
+            const neighbour = s.windows[if (index + 1 < s.len) index + 1 else index - 1];
             neighbour.weight += w.weight + 10 * v.headerHeight(0);
-            v.columns[w.column] = neighbour.id;
+            if (v.columns[w.column] == w.id) v.columns[w.column] = neighbour.id;
         } else v.columns[w.column] = 0;
+    }
+    fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
+        v.measureStack(from, s);
+        v.giveSpace(w, s, s.active);
         v.insertFile(w, to, y, null);
         v.warpFile(to, w);
     }
@@ -5212,6 +5239,14 @@ const View = struct {
     fn placeFile(v: *View, w: *Window, column: usize, source: ?*Window) void {
         v.ncol = @max(v.ncol, column + 1);
         v.insertFile(w, column, null, source);
+        v.saved_pointer = null;
+        if (v.pointer) |pt| {
+            if (draw.ptinrect(pt, v.target.r)) v.saved_pointer = .{ .id = w.id, .point = pt };
+        }
+        if (v.buttons == 0) {
+            const origin = v.slot(column, w).min;
+            v.warp = draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
+        }
     }
     fn usedLines(v: *View, member: *Window, body: draw.Rectangle) i32 {
         var f = v.bodyFrame(member, body) catch return @divTrunc(draw.Dy(body), v.bodyFont(member).height);
@@ -5623,6 +5658,7 @@ const View = struct {
         v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
     }
     fn mouseChord(v: *View, button: u32) !void {
+        v.saved_pointer = null;
         const w = v.activeWindow();
         v.chord = true;
         v.last_click = null;
