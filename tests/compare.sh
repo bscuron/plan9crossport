@@ -689,3 +689,12 @@ printf 'P4\n8 2\n\377\200' > "$tmp/input"
 compare ppm -3
 printf 'P6\n2 1\n255\nabcxyz' > "$tmp/input"
 compare ppm -ce "$tmp/input"
+printf 'P3\n3 2\n255\n255 0 0 0 255 0 0 0 255 10 20 30 40 50 60 70 80 90\n' > "$tmp/input"
+"$nine" ppm -t < "$tmp/input" > "$tmp/lines"
+"$nine" topng -c sample -g 0.5 < "$tmp/lines" > "$tmp/input"
+compare png -9
+compare png -k9
+compare png -t
+compare png -ce
+"$nine" png -t < "$tmp/input" > "$tmp/got"
+cmp "$tmp/lines" "$tmp/got"

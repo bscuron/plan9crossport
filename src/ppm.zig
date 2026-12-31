@@ -116,41 +116,63 @@ pub fn read(a: Alloc, bytes: Str, opt: Options) !mem.Image {
     if (width == 0 or height == 0 or max == 0 or max > 65535 or width > 0x7fffffff or height > 0x7fffffff) return error.BadFormat;
     const min_bytes = if (kind == '4') (@as(u64, width) + 7) / 8 else width;
     if (min_bytes * height > p.bytes.len) return error.EndOfStream;
+    var source = Samples{ .p = &p, .kind = kind, .grey = grey, .bitmap = bitmap, .max = max };
+    return convert(a, width, height, grey, opt, &source);
+}
+const Triple = [3]i32;
+const Samples = struct {
+    p: *Parser,
+    kind: u8,
+    grey: bool,
+    bitmap: bool,
+    max: u32,
+    bits: u8 = 0,
+    pub fn pixel(self: *Samples, x: usize, _: usize) !Triple {
+        const p = self.p;
+        const kind = self.kind;
+        const grey = self.grey;
+        const max = self.max;
+        const bitmap = self.bitmap;
+        var bits = self.bits;
+        var rgb: Triple = undefined;
+        for (0..if (grey) @as(usize, 1) else 3) |i| {
+            const n: u32 = switch (kind) {
+                '1' => blk: {
+                    try p.skip();
+                    const ch = try p.next();
+                    if (ch != '0' and ch != '1') return error.BadFormat;
+                    break :blk ch - '0';
+                },
+                '4' => blk: {
+                    // The pinned reader starts at bit 6 and pads the eighth pixel.
+                    if (x % 8 == 0) bits = (try p.next()) << 1;
+                    const b = bits >> 7;
+                    bits <<= 1;
+                    break :blk b;
+                },
+                '2', '3' => try p.number(),
+                else => try p.next(),
+            };
+            if (n > max) return error.BadFormat;
+            rgb[i] = @intCast((if (bitmap) max - n else n) * 255 / max);
+        }
+        if (grey) rgb = @splat(rgb[0]);
+        self.bits = bits;
+        return rgb;
+    }
+};
+pub fn convert(a: Alloc, width: u32, height: u32, grey: bool, opt: Options, source: anytype) !mem.Image {
     const chan = if (grey and !opt.force_rgb and opt.chan == d.RGB24) d.GREY8 else opt.chan;
     var im = try mem.Image.init(a, d.Rect(0, 0, @intCast(width), @intCast(height)), chan);
     errdefer im.deinit();
-    const Triple = [3]i32;
     const errors = try a.alloc(Triple, if (chan == d.CMAP8 and opt.diffuse) width + 1 else 0);
     defer a.free(errors);
     @memset(errors, @splat(0));
     var palette: [4096]?u8 = @splat(null);
     for (0..height) |y| {
         var carry: Triple = @splat(0);
-        var bits: u8 = 0;
         for (0..width) |x| {
-            var rgb: Triple = undefined;
-            for (0..if (grey) @as(usize, 1) else 3) |i| {
-                const n: u32 = switch (kind) {
-                    '1' => blk: {
-                        try p.skip();
-                        const ch = try p.next();
-                        if (ch != '0' and ch != '1') return error.BadFormat;
-                        break :blk ch - '0';
-                    },
-                    '4' => blk: {
-                        // The pinned reader starts at bit 6 and pads the eighth pixel.
-                        if (x % 8 == 0) bits = (try p.next()) << 1;
-                        const b = bits >> 7;
-                        bits <<= 1;
-                        break :blk b;
-                    },
-                    '2', '3' => try p.number(),
-                    else => try p.next(),
-                };
-                if (n > max) return error.BadFormat;
-                rgb[i] = @intCast((if (bitmap) max - n else n) * 255 / max);
-            }
-            if (grey) rgb = @splat(rgb[0]);
+            var rgb = try source.pixel(x, y);
             const pixel: u32 = switch (chan) {
                 d.GREY8 => @intCast(@divTrunc(rgb[0] * 721 + rgb[1] * 7154 + rgb[2] * 2125, 10000)),
                 d.RGB24 => @intCast(rgb[0] * 65536 + rgb[1] * 256 + rgb[2]),
@@ -184,11 +206,16 @@ pub fn read(a: Alloc, bytes: Str, opt: Options) !mem.Image {
     }
     return im;
 }
-fn ppmUsage() u8 {
+fn ppmUsage(format: Format) u8 {
+    if (format == .png) {
+        std.debug.print("usage: png -39cdekrtv -W winsize [file.png ...]\n", .{});
+        return 1;
+    }
     std.debug.print("usage: ppm -39cdektv -W winsize [file.ppm ...]\n", .{});
     return 1;
 }
-pub fn ppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
+pub const Format = enum { ppm, png };
+pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opt = Options{};
     var raw = false;
@@ -210,7 +237,8 @@ pub fn ppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
                 opt.chan = d.RGB24;
                 if (c == '3') opt.force_rgb = true;
             },
-            else => return ppmUsage(),
+            'r', 'D' => if (format != .png) return ppmUsage(format),
+            else => return ppmUsage(format),
         };
     }
     if (!raw and !compressed and !quiet) return error.DisplayUnavailable;
@@ -221,7 +249,10 @@ pub fn ppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
         var reader = file.readerStreaming(io, &buf);
         const data = try reader.interface.allocRemaining(a, .unlimited);
         defer a.free(data);
-        var im = try read(a, data, opt);
+        var im = switch (format) {
+            .ppm => try read(a, data, opt),
+            .png => try @import("png.zig").read(a, data, opt),
+        };
         defer im.deinit();
         if (raw) {
             var desc: [8]u8 = undefined;
@@ -229,7 +260,7 @@ pub fn ppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
             try out.writeAll(im.data);
         } else if (compressed) try mem.writememimage(im, out);
         if (raw or compressed) {
-            if (args.len > 1) std.debug.print("ppm: exiting after one file\n", .{});
+            if (args.len > 1) std.debug.print("{s}: exiting after one file\n", .{@tagName(format)});
             break;
         }
     }

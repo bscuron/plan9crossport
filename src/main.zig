@@ -176,7 +176,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mc, .lc => return @import("columns.zig").run(io, alloc, env.get("timezone"), cmd == .lc, args, out),
         .crop => return @import("crop.zig").run(io, alloc, args, out),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
-        .ppm => return @import("ppm.zig").ppm(io, alloc, args, out),
+        .ppm, .png => return @import("ppm.zig").run(if (cmd == .ppm) .ppm else .png, io, alloc, args, out),
         .topng => return @import("png.zig").topng(io, alloc, args, out),
         .resample => return @import("resample.zig").run(io, alloc, args, out),
         .nobs => {
