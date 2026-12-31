@@ -226,6 +226,15 @@ pub const Regex = struct {
         return work.search(re, u8, input, start);
     }
 
+    /// Restrict matches to a byte range without introducing artificial
+    /// line boundaries. Reverse searches choose the longest match ending
+    /// furthest to the right, including matches that overlap.
+    pub fn findWithin(re: *const Regex, input: Str, region: Span, reverse: bool) !?Match {
+        var work: Workspace(128) = .{};
+        defer work.deinit(re.alloc);
+        return work.bounded(re, u8, input, region.start, @min(region.end, input.len), reverse);
+    }
+
     /// Return rune offsets when searching a decoded buffer.
     pub fn findRunes(re: *const Regex, input: []const u21, start: usize) !?Match {
         var work: Workspace(128) = .{};
@@ -267,6 +276,9 @@ fn Workspace(comptime groups: usize) type {
         }
 
         fn search(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize) !?State {
+            return work.bounded(re, T, input, start, input.len, false);
+        }
+        fn bounded(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize, end: usize, reverse: bool) !?State {
             const alloc = re.alloc;
             const current = &work.current;
             const next = &work.next;
@@ -277,10 +289,10 @@ fn Workspace(comptime groups: usize) type {
             @memset(visited, std.math.maxInt(usize));
             var best: ?State = null;
             var pos = start;
-            while (pos <= input.len) {
+            while (pos <= end) {
                 const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) utf.decode(input[pos..]) else .{ .value = input[pos], .width = 1 };
                 const c = if (rune) |r| r.value else 0;
-                if (best == null) {
+                if (reverse or best == null) {
                     var initial = State{};
                     initial.groups[0] = .{ .start = pos, .end = pos };
                     try current.append(alloc, .{ .pc = re.start, .match = initial });
@@ -319,14 +331,17 @@ fn Workspace(comptime groups: usize) type {
                             .accept => {
                                 t.match.groups[0].?.end = pos;
                                 const s = t.match.groups[0].?;
-                                if (best == null or s.start < best.?.groups[0].?.start or
-                                    (s.start == best.?.groups[0].?.start and pos > best.?.groups[0].?.end)) best = t.match;
+                                if (best) |*prior| {
+                                    const old = prior.groups[0].?;
+                                    const improves = if (reverse) pos > old.end or (pos == old.end and s.start < old.start) else s.start < old.start or (s.start == old.start and pos > old.end);
+                                    if (improves) best = t.match;
+                                } else best = t.match;
                                 break;
                             },
                         }
                     }
                 }
-                if (rune == null or (best != null and next.items.len == 0)) break;
+                if (rune == null or (!reverse and best != null and next.items.len == 0)) break;
                 std.mem.swap(std.ArrayList(Thread), current, next);
                 pos += rune.?.width;
             }

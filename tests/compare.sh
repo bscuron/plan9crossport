@@ -851,6 +851,9 @@ compare bundle "$tmp/input" "$tmp/lines"
 compare samsave "$tmp/created" -f
 cmp "$tmp/input" "$tmp/created"
 
+printf 'ababa\nλababa\n' > "$tmp/lines"
+printf '#6?aba?=#\n#6+?aba?=#\n#6-?aba?=#\n#6-/aba/=#\n#6+/aba/=#\n#6/aba/=#\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
 printf 'aa\nb\nabé\n' > "$tmp/lines"
 cp "$tmp/lines" "$tmp/input"
 compare ssam

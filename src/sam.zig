@@ -66,6 +66,7 @@ const Editor = struct {
     text: Str,
     dot: Range,
     mark: Range = span(0, 0),
+    limit: ?Range = null,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
     history: std.ArrayList(struct { text: Str, dot: Range }) = .empty,
@@ -142,6 +143,19 @@ const Editor = struct {
         if (pos >= e.text.len) return error.Address;
         return span(pos, endLine(e.text, pos));
     }
+    fn searchAddress(e: *Editor, p: *Parser, dot: Range, negative: bool) !Range {
+        const delim = p.take();
+        const reverse = negative != (delim == '?');
+        var r = try e.regex(p, delim);
+        defer r.deinit();
+        const bounds = e.limit orelse span(0, e.text.len);
+        const region = if (reverse) span(bounds.start, @min(dot.start, bounds.end)) else span(@max(bounds.start, dot.end), bounds.end);
+        if (try r.findWithin(e.text, region, reverse)) |m| return m.groups[0].?;
+        if (e.limit == null) {
+            if (try r.findWithin(e.text, bounds, reverse)) |m| return m.groups[0].?;
+        }
+        return error.Search;
+    }
     fn simple(e: *Editor, p: *Parser, dot: Range) !?Range {
         p.skip();
         var d: Range = switch (p.peek()) {
@@ -168,19 +182,19 @@ const Editor = struct {
             },
             '0'...'9' => try e.line(0, try p.num(0)),
             '+', '-' => dot,
-            '/' => blk: {
-                var r = try e.regex(p, p.take());
-                defer r.deinit();
-                const m = try r.find(e.text, dot.end) orelse try r.find(e.text, 0) orelse return error.Search;
-                break :blk m.groups[0].?;
-            },
+            '/', '?' => try e.searchAddress(p, dot, false),
             else => return null,
         };
         while (true) {
             p.skip();
-            if (p.peek() != '+' and p.peek() != '-') break;
-            const positive = p.take() == '+';
-            if (p.peek() == '#') {
+            const positive = switch (p.peek()) {
+                '+', '-' => p.take() == '+',
+                '/', '?' => true,
+                else => break,
+            };
+            if (p.peek() == '/' or p.peek() == '?') {
+                d = try e.searchAddress(p, d, !positive);
+            } else if (p.peek() == '#') {
                 _ = p.take();
                 var pos = if (positive) d.end else d.start;
                 for (0..try p.num(1)) |_| {
@@ -583,10 +597,13 @@ pub fn editBuffer(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: S
 /// Resolve an Acme or sam address against an existing UTF-8 buffer.
 /// The input selection and returned range are byte offsets.
 pub fn resolveAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
+    return resolveAddressWithin(gpa, text, dot, expression, null);
+}
+pub fn resolveAddressWithin(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range) !Range {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var unused = Io.Writer.fixed(&.{});
-    var e = Editor{ .a = arena.allocator(), .scratch = gpa, .text = text, .dot = dot, .out = &unused };
+    var e = Editor{ .a = arena.allocator(), .scratch = gpa, .text = text, .dot = dot, .limit = limit, .out = &unused };
     var p = Parser{ .s = std.mem.trim(u8, expression, " \t\r\n") };
     const result = try e.address(&p, dot) orelse return error.Address;
     p.skip();
@@ -809,4 +826,16 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
         }
     }
     return 0;
+}
+
+test "sam reverse context searches preserve overlaps and line anchors" {
+    const t = std.testing;
+    const text = "ababa\nλababa";
+    try t.expectEqual(span(10, 13), try resolveAddress(t.allocator, text, span(0, 0), "?aba?"));
+    try t.expectEqual(span(2, 5), try resolveAddress(t.allocator, text, span(6, 6), ".-/aba/"));
+    try t.expectEqual(span(0, 5), try resolveAddress(t.allocator, text, span(6, 6), "?a.*a?"));
+    try t.expectEqual(span(2, 5), try resolveAddress(t.allocator, text, span(0, 0), "#6?aba?"));
+    try t.expectEqual(span(8, 11), try resolveAddress(t.allocator, text, span(0, 0), "#6-?aba?"));
+    try t.expectEqual(span(8, 11), try resolveAddress(t.allocator, text, span(6, 6), ".+/aba/"));
+    try t.expectError(error.Search, resolveAddressWithin(t.allocator, text, span(0, 0), "/aba$/", span(0, 3)));
 }
