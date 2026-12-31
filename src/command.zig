@@ -5,6 +5,8 @@ pub const Command = enum {
     usage,
     man,
     mk,
+    @"9ar",
+    @"9c",
     news,
     soelim,
     tref,
