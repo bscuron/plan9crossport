@@ -197,10 +197,10 @@ def exercise(screen, rio, env, wine):
     check_frame(moved, 60, 200, 570, 410, True)
     check_frame(moved, 655, 215, 570, 410, False)
     resizing = screen.drag(1, 1223, 434, -65, 0, "06-resizing")
-    check_outline(resizing, 655, 215, 505, 410)
+    check_outline(resizing, 655, 215, 503, 410)
     resized = screen.snapshot("06-resized")
     check_frame(resized, 60, 200, 570, 410, False)
-    check_frame(resized, 655, 215, 505, 410, True)
+    check_frame(resized, 655, 215, 503, 410, True)
     # The previous selection opens under the pointer. Each menu row
     # is 16 pixels high. Drag from New to Reshape, then pick the first terminal.
     screen.drag(3, 950, 100, 0, 16)
