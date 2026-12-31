@@ -84,6 +84,8 @@ are separate processes and require an installation of their own.
 | `wmail [address]` | Open a mailto URL or invoke the configured MAILER in 9term. |
 | `upas/fs [-dnp] [-f mbox] [-s | -S name]` | Serve a read-only local mbox with numbered MIME parts by 9P on standard I/O or a namespace service. |
 | `upas/msgcat message` | Display a local message or mailfs rawunix file with decoded headers and MIME text. |
+| `upas/nedmail [-rn] [-f mbox | -s message | -S service]` | Browse local and 9P messages, inspect MIME parts and save selected text or raw messages. |
+| `mail [-rn] [-f mbox]` | Read a mailbox with nedmail. Outbound delivery is pending. |
 | `auxpm [-mpercent] [files ...]` | Single-column troff page composition with margins, spacing and page titles. |
 | `troff2png [troff options] [files ...]` | Render a cropped manuscript page with embedded Times bitmap fonts at 144 dpi. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |

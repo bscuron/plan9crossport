@@ -260,7 +260,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
-| `src/cmd/upas` | 133 | Partial (unesc, mbox and MIME parsing. Read-only upas/fs mbox snapshots. Live updates, filtering, composition and transport still pending) |
+| `src/cmd/upas` | 133 | Partial (unesc, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Mailbox editing, live updates, filtering, composition and transport still pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |
