@@ -14,7 +14,85 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
+const Schedule = struct {
+    archive: ?u32 = null,
+    interval: ?u32 = null,
+    lifetime: ?u32 = null,
+    last: u32 = 0,
+    cleaned: u32 = 0,
+
+    fn enabled(s: Schedule) bool {
+        return s.archive != null or (s.interval orelse 0) != 0 or s.lifetime != null;
+    }
+    fn parse(s: *Schedule, args: Str) !void {
+        var words = std.mem.tokenizeAny(u8, args, " \t\r");
+        while (words.next()) |flag| {
+            const arg = words.next() orelse return error.MissingValue;
+            const value = if (eq(arg, "none")) null else try std.fmt.parseInt(u32, arg, 10);
+            if (eq(flag, "-a")) {
+                if (value) |v| {
+                    if (arg.len != 4 or v / 100 >= 24 or v % 100 >= 60) return error.InvalidTime;
+                    s.archive = (v / 100) * 60 + v % 100;
+                } else s.archive = null;
+            } else if (eq(flag, "-s")) s.interval = value else if (eq(flag, "-t")) s.lifetime = value else return error.BadConfig;
+        }
+    }
+    fn show(s: Schedule, out: *Io.Writer) !void {
+        try out.writeAll("\tsnaptime -a ");
+        if (s.archive) |v| try out.print("{d:0>2}{d:0>2}", .{ v / 60, v % 60 }) else try out.writeAll("none");
+        try out.writeAll(" -s ");
+        if (s.interval) |v| try out.print("{d}", .{v}) else try out.writeAll("none");
+        try out.writeAll(" -t ");
+        if (s.lifetime) |v| try out.print("{d}", .{v}) else try out.writeAll("none");
+        try out.writeByte('\n');
+    }
+};
+
+const Live = struct {
+    editor: *writes.Editor,
+    client: ?*vt.Client,
+    zone: ?Str,
+    schedule: Schedule,
+    fn tick(raw: *anyopaque, now: u32) !u64 {
+        const live: *Live = @ptrCast(@alignCast(raw));
+        const e = live.editor;
+        const s = &live.schedule;
+        const minute = now / 60;
+        if (s.last == minute) return e.qid;
+        const first = s.last == 0;
+        s.last = minute;
+        var actions: [3]writes.Action = undefined;
+        var n: usize = 0;
+        if (s.interval) |step| if (step != 0 and minute % step == 0) {
+            actions[n] = .{ .op = "snap", .args = "", .zone = live.zone };
+            n += 1;
+        };
+        if (s.archive) |arch| {
+            const tm = @import("calendar.zig").Civil.localTime(e.im.disk.io, live.zone, now);
+            const local = @as(u32, tm.time.getHoursIntoDay()) * 60 + tm.time.getMinutesIntoHour();
+            if (local == arch or (first and !try e.hasArchive(live.zone, if (local < arch) now -| 86400 else now))) {
+                actions[n] = .{ .op = "snap", .args = "-a", .zone = live.zone, .client = live.client };
+                n += 1;
+            }
+        }
+        var age: [16]u8 = undefined;
+        if (s.lifetime) |life| if (s.cleaned == 0 or minute -| s.cleaned > life) {
+            s.cleaned = minute;
+            actions[n] = .{ .op = "snapclean", .args = try std.fmt.bufPrint(&age, "{d}", .{life}) };
+            n += 1;
+        };
+        if (n == 0) return e.qid;
+        var fresh = try writes.Editor.open(e.a, e.im);
+        defer fresh.deinit();
+        try fresh.apply(actions[0..n]);
+        try e.adopt(&fresh);
+        return e.qid;
+    }
+};
+
 const Settings = struct {
+    schedule: Schedule = .{},
+    show_times: bool = false,
     path: ?Str = null,
     volume: Str = "main",
     service: ?Str = null,
@@ -34,9 +112,10 @@ const Settings = struct {
     check: bool = false,
 
     fn pending(o: *Settings) bool {
-        return o.check or o.export_path != null or o.edits.items.len != 0 or o.queries.items.len != 0;
+        return o.show_times or o.check or o.export_path != null or o.edits.items.len != 0 or o.queries.items.len != 0;
     }
     fn clear(o: *Settings) void {
+        o.show_times = false;
         o.check = false;
         o.export_path = null;
         o.edits.clearRetainingCapacity();
@@ -68,6 +147,14 @@ const Settings = struct {
             o.opened = false;
             o.readonly = false;
             o.offline = false;
+            return;
+        }
+        if (eq(cmd, "snaptime")) {
+            if (!o.opened) return error.MissingPath;
+            if (words.peek() == null) o.show_times = true else {
+                if (o.readonly) return error.ReadOnly;
+                try o.schedule.parse(words.rest());
+            }
             return;
         }
         if (eq(cmd, "stat") or eq(cmd, "df") or eq(cmd, "epoch") or eq(cmd, "sync")) {
@@ -163,7 +250,8 @@ const Catalog = struct {
 };
 
 fn commit(raw: *anyopaque, qid: u64) !void {
-    const editor: *writes.Editor = @ptrCast(@alignCast(raw));
+    const live: *Live = @ptrCast(@alignCast(raw));
+    const editor = live.editor;
     editor.qid = qid;
     try editor.flush();
 }
@@ -205,7 +293,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         const line = std.mem.trim(u8, raw, " \t\r");
         if (eq(line, "exit") or eq(line, "quit")) break;
         if (eq(line, "help")) {
-            try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nstat df epoch sync check vac create remove wstat snap snapclean close exit\n");
+            try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nstat df epoch sync check vac create remove wstat snap snapclean snaptime close exit\n");
             continue;
         }
         if (line.len == 0 or line[0] == '#') continue;
@@ -307,7 +395,7 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     defer temporary.deinit();
     const alloc = temporary.allocator();
     const editing = o.edits.items.len != 0;
-    const report = o.check or o.export_path != null or o.queries.items.len != 0;
+    const report = o.show_times or o.check or o.export_path != null or o.queries.items.len != 0;
     if (!o.opened or (o.stdio and (report or o.service != null)) or (!o.stdio and !report and o.service == null and !editing and !o.terminal)) return error.Usage;
     const writable = !o.readonly and (o.service != null or o.stdio);
     const d = try @import("ventimove.zig").locked(io, o.path.?, editing or writable);
@@ -333,6 +421,7 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     defer cache.deinit();
     im.disk = cache.disk();
     var cat = Catalog{ .io = io, .a = a, .arena = alloc, .reader = .{ .image = im, .client = if (online) &session.client else null }, .scratch = try alloc.alloc(u8, h.block_size) };
+    if (o.show_times) try o.schedule.show(out);
     for (o.queries.items) |q| try q.runQuery(a, &cat.reader, o.volume, out);
     if (o.check) try @import("fossilcheck.zig").check(a, cat.reader, false, out);
     if (o.export_path) |path| {
@@ -345,7 +434,9 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     }
     if (writable) {
         const editor = &state.?;
-        var backend = ram.Persistence{ .context = editor, .commit = commit, .volume = o.volume, .user = user };
+        if (o.schedule.archive != null and !online) return error.NoVentiAddress;
+        var live = Live{ .editor = editor, .client = if (online) &session.client else null, .zone = o.zone, .schedule = o.schedule };
+        var backend = ram.Persistence{ .context = &live, .tick = if (o.schedule.enabled()) Live.tick else null, .commit = commit, .volume = o.volume, .user = user };
         try backend.serve(io, a, editor.nodes.items, editor.qid, env, o.service, o.debug, out);
         return 0;
     }
@@ -368,4 +459,37 @@ test "Fossil startup sequence resolves the embedded configuration path" {
     try t.expect(o.opened and o.offline);
     try t.expectEqual(64, o.cache);
     try t.expectError(error.MultipleFileSystems, o.command("fsys other open", null));
+}
+
+test "scheduled Fossil snapshots preserve open file slots and fire once per minute" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    const a = t.allocator;
+    const file = try tmp.dir.createFile(io, "fs", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, 2 * 1024 * 1024);
+    try fs.format(io, a, file, 4096, "test", false);
+    const d = disk.Disk{ .io = io, .source = .{ .file = file }, .size = 2 * 1024 * 1024 };
+    var editor = try writes.Editor.open(a, try fs.Image.open(d));
+    defer editor.deinit();
+    try editor.apply(&.{.{ .op = "create", .args = "/active/test adm adm 644" }});
+    const index = for (editor.nodes.items, 0..) |slot, i| {
+        if (slot != null and eq(slot.?.stat.name, "test")) break i;
+    } else return error.MissingFile;
+    const node = &editor.nodes.items[index].?;
+    const qid = node.stat.qid.path;
+    node.opens = 2;
+    var live = Live{ .editor = &editor, .client = null, .zone = null, .schedule = .{} };
+    try t.expectError(error.InvalidTime, live.schedule.parse("-a 2440"));
+    try live.schedule.parse("-a none -s 5 -t 60");
+    _ = try Live.tick(&live, 60 * 9);
+    try t.expectEqual(1, editor.im.super.high);
+    _ = try Live.tick(&live, 60 * 10);
+    _ = try Live.tick(&live, 60 * 10 + 45);
+    try t.expectEqual(2, editor.im.super.high);
+    try t.expectEqual(2, node.opens);
+    try t.expectEqual(qid, node.stat.qid.path);
+    try t.expectEqualStrings("test", node.stat.name);
 }

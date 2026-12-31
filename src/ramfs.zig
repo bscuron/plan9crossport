@@ -104,6 +104,7 @@ pub const Image = struct {
 pub const Persistence = struct {
     context: *anyopaque,
     commit: *const fn (*anyopaque, u64) anyerror!void,
+    tick: ?*const fn (*anyopaque, u32) anyerror!u64 = null,
     volume: Str,
     user: Str,
     failed: bool = false,
@@ -111,6 +112,8 @@ pub const Persistence = struct {
     pub fn serve(b: *Persistence, io: Io, a: Alloc, nodes: []?Node, next: u64, env: *const std.process.Environ.Map, service: ?Str, debug: bool, out: *Io.Writer) !void {
         var owner = Server{ .a = a, .nodes = nodes, .next_path = next, .backend = b };
         var host = Host{ .owner = &owner, .io = io, .debug = debug };
+        var timer = if (b.tick != null) try io.concurrent(Host.timer, .{&host}) else null;
+        defer if (timer) |*task| task.cancel(io) catch {};
         if (service) |name| return @import("post9p.zig").serve(io, a, b.user, env, name, &host, Host.session);
         var buf: [max_frame]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
@@ -489,6 +492,22 @@ const Host = struct {
     debug: bool,
     mutex: Io.Mutex = .init,
 
+    fn timer(h: *Host) Io.Cancelable!void {
+        const backend = h.owner.backend.?;
+        while (true) {
+            try Io.sleep(h.io, .fromSeconds(1), .awake);
+            try h.mutex.lock(h.io);
+            defer h.mutex.unlock(h.io);
+            if (backend.failed) return;
+            const prior = h.io.swapCancelProtection(.blocked);
+            defer _ = h.io.swapCancelProtection(prior);
+            h.owner.next_path = backend.tick.?(backend.context, seconds(h.io)) catch |err| {
+                backend.failed = true;
+                std.debug.print("scheduled update: {s}\n", .{@errorName(err)});
+                return;
+            };
+        }
+    }
     fn connect(h: *Host) Server {
         return .{ .a = h.owner.a, .nodes = h.owner.nodes, .shared = h, .backend = h.owner.backend };
     }

@@ -492,6 +492,60 @@ pub const Editor = struct {
         }
         return pair;
     }
+    /// A live service uses slot numbers for fids. Reloading a dated
+    /// snapshot may change directory order, so preserve every existing
+    /// object's slot, open count and qid when adopting the new tree.
+    pub fn adopt(e: *Editor, fresh: *Editor) !void {
+        const a = e.a;
+        const nodes = try a.alloc(?Node, e.nodes.items.len);
+        defer a.free(nodes);
+        @memset(nodes, null);
+        const prior = try a.alloc(?fs.Entry, nodes.len);
+        defer a.free(prior);
+        @memset(prior, null);
+        const indices = try a.alloc(usize, fresh.nodes.items.len);
+        defer a.free(indices);
+        var recorded: Snapshots = .empty;
+        errdefer recorded.deinit(a);
+        var next: usize = 1;
+        for (fresh.nodes.items, 0..) |slot, i| {
+            var node = slot orelse continue;
+            const parent = if (i == 0) 0 else indices[node.parent];
+            const index = if (i == 0) 0 else e.find(parent, node.stat.name) orelse blk: {
+                while (next < nodes.len and e.nodes.items[next] != null) next += 1;
+                if (next == nodes.len) return error.TooManyFiles;
+                next += 1;
+                break :blk next - 1;
+            };
+            if (nodes[index] != null) return error.DuplicateName;
+            if (e.nodes.items[index]) |old| {
+                if (old.stat.qid.path != node.stat.qid.path) return error.ChangedTree;
+                node.opens = old.opens;
+            }
+            node.parent = parent;
+            nodes[index] = node;
+            indices[i] = index;
+            prior[index] = fresh.prior.items[i];
+            if (fresh.snapshots.get(i)) |saved| try recorded.put(a, index, saved);
+        }
+        for (e.nodes.items) |*slot| if (slot.*) |*n| n.deinit(a);
+        @memcpy(e.nodes.items, nodes);
+        @memset(fresh.nodes.items, null);
+        @memcpy(e.owned, fresh.owned);
+        @memcpy(e.prior.items, prior);
+        e.snapshots.deinit(a);
+        e.snapshots = recorded;
+        e.total = fresh.total;
+        e.im = fresh.im;
+        e.qid = fresh.qid;
+    }
+    pub fn hasArchive(e: *Editor, zone: ?Str, stamp: u32) !bool {
+        const now = @import("calendar.zig").Civil.localTime(e.im.disk.io, zone, stamp);
+        var buf: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "/archive/{d}/{d:0>2}{d:0>2}", .{ @as(u32, @intCast(now.year)), now.month, now.day });
+        _ = e.resolve(path) catch return false;
+        return true;
+    }
     fn dated(e: *Editor, zone: ?Str, buf: []u8, archive: bool) !Str {
         const now = @import("calendar.zig").Civil.localTime(e.im.disk.io, zone, Io.Timestamp.now(e.im.disk.io, .real).toSeconds());
         const year = try std.fmt.bufPrint(buf, "/{s}/{d}", .{ if (archive) "archive" else "snapshot", @as(u32, @intCast(now.year)) });
