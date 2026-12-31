@@ -49,16 +49,20 @@ pub const Raster = struct {
         const pt = draw.Pt(i, j);
         r.image.put(pt, (r.image.pixel(pt) * (27 - density) + r.ink * density) / 27);
     }
-    /// Send nonzero coverage samples (1..27) to a renderer or clip builder.
-    pub fn glyphInto(r: *Raster, target: anytype, code: Str, face: Str, size: i64, x: i64, y: i64) !void {
-        const c = substitute(code);
-        if (c == ' ' or size <= 0) return;
+    /// The returned mask is borrowed until the raster is released.
+    pub fn times(r: *Raster, face: Str) !Subfont {
         const index: usize = if (eq(face, "I") or eq(face, "HI")) 1 else if (eq(face, "B") or eq(face, "HB")) 2 else if (eq(face, "BI")) 3 else 0;
         if (r.fonts[index] == null) {
             const faces = [_]Str{ @embedFile("font/times/R.23.1"), @embedFile("font/times/I.23.1"), @embedFile("font/times/B.23.1"), @embedFile("font/times/BI.23.1") };
             r.fonts[index] = try Subfont.load(r.image.a, faces[index]);
         }
-        const f = r.fonts[index].?;
+        return r.fonts[index].?;
+    }
+    /// Send nonzero coverage samples (1..27) to a renderer or clip builder.
+    pub fn glyphInto(r: *Raster, target: anytype, code: Str, face: Str, size: i64, x: i64, y: i64) !void {
+        const c = substitute(code);
+        if (c == ' ' or size <= 0) return;
+        const f = try r.times(face);
         const ch = f.table[@as(usize, c) * 6 ..];
         const left: i32 = std.mem.readInt(u16, ch[0..2], .little);
         const right: i32 = std.mem.readInt(u16, ch[6..8], .little);
