@@ -173,6 +173,21 @@ rm -f "$tmp/ref" "$tmp/got"
 mkdir "$tmp/cdsrc"
 printf 'cd image test' > "$tmp/cdsrc/hello.txt"
 printf '+\n' > "$tmp/lines"
+# Update each other's dump image. The three immutable snapshots must use
+# the same file extent regardless of which implementation wrote it first.
+for flags in -9cj -r; do
+    "$ref/dump9660" "$flags" -n 1735819200 -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref"
+    "$nine" dump9660 -n 1735905600 -s "$tmp/cdsrc" "$tmp/ref"
+    "$ref/dump9660" -n 1735992000 -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref"
+    "$nine" dump9660 "$flags" -n 1735819200 -s "$tmp/cdsrc" "$tmp/got"
+    "$ref/dump9660" -n 1735905600 -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/got"
+    "$nine" dump9660 -n 1735992000 -s "$tmp/cdsrc" "$tmp/got"
+    for which in ref got; do
+        test "$(LC_ALL=C grep -ao 'plan 9 dump cd' "$tmp/$which" | wc -l)" -eq 4
+        test "$(LC_ALL=C grep -ao 'cd image test' "$tmp/$which" | wc -l)" -eq 1
+        rm "$tmp/$which"
+    done
+done
 "$ref/dump9660" -M9 -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref"
 "$nine" mk9660 -9 -s "$tmp/cdsrc" "$tmp/got"
 # Compare payload, file records and both path tables, excluding directory times.
