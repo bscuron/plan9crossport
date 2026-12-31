@@ -1234,6 +1234,35 @@ const View = struct {
         }
         try w.replace(v.host, where, converted.items);
     }
+    // Acme's textbacknl bounds a long physical line at 128 runes.
+    fn backLines(text: Str, from: usize, count: usize) usize {
+        var at = from;
+        for (0..count) |_| {
+            if (at == 0) break;
+            at = cursorLeft(text, at);
+            for (1..128) |_| {
+                if (at == 0 or text[at - 1] == '\n') break;
+                at = cursorLeft(text, at);
+            }
+        }
+        return at;
+    }
+    fn scroll(v: *View, w: *Window, down: bool, amount: ?usize) !void {
+        const rect = v.bodyArea(@min(v.selected, v.visible() - 1), w);
+        const height = if (w.fixed) v.alternate.height else v.font.height;
+        const rows: usize = @intCast(@divTrunc(draw.Dy(rect), height));
+        const lines = @min(rows, amount orelse @max(1, rows * 2 / 3));
+        if (lines == 0) return;
+        if (!down) {
+            w.origin = backLines(w.body.items, w.origin, lines);
+            return;
+        }
+        var frame = try v.bodyFrame(w, rect);
+        defer frame.deinit();
+        const y = rect.min.y + @as(i32, @intCast(lines)) * height;
+        const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
+        w.origin = advance(w.body.items, w.origin, n);
+    }
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         const w = try v.current();
@@ -1278,6 +1307,7 @@ const View = struct {
                 v.cycle();
                 return;
             },
+            0xf00f, 0xf013 => return v.scroll(w, k == 0xf013, null),
             0xf011, 0xf012, 0xf00d, 0xf018, 0xf00e, 0x80 => {
                 const pos = switch (k) {
                     0xf00e, 0x80 => vertical(text, where.start, k == 0x80),
@@ -1304,13 +1334,17 @@ const View = struct {
         if (w.dot.start < w.origin) w.origin = w.dot.start;
         var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
         defer frame.deinit();
-        if (w.dot.start > advance(w.body.items, w.origin, frame.count()) or (frame.full and frame.p0 == frame.count())) {
-            w.origin = w.dot.start;
-            var lines: usize = 0;
-            var steps: usize = 0;
-            while (w.origin > 0 and lines < @max(1, frame.maxlines / 2) and steps < 1600) : (steps += 1) {
-                w.origin = previous(w.body.items, w.origin);
-                if (w.body.items[w.origin] == '\n') lines += 1;
+        if (w.dot.start > advance(w.body.items, w.origin, frame.count()) or !draw.ptinrect(frame.pointOfChar(frame.p0), frame.r)) {
+            // Narrow panes can wrap a physical line many times. Reduce
+            // the context until the caret is actually visible in the frame.
+            w.origin = backLines(w.body.items, w.dot.start, @max(1, frame.maxlines / 2));
+            while (w.origin < w.dot.start) {
+                var trial = try v.bodyFrame(w, frame.entire);
+                defer trial.deinit();
+                if (w.dot.start <= advance(w.body.items, w.origin, trial.count()) and draw.ptinrect(trial.pointOfChar(trial.p0), trial.r)) break;
+                var next = w.origin + (w.dot.start - w.origin + 1) / 2;
+                while (next < w.dot.start and w.body.items[next] & 0xc0 == 0x80) next += 1;
+                w.origin = next;
             }
         }
     }
@@ -1428,27 +1462,11 @@ const View = struct {
                 while (w.origin > 0 and text[w.origin - 1] != '\n') w.origin -= 1;
             } else {
                 const n = y / @as(usize, @intCast(if (w.fixed) v.alternate.height else v.font.height));
-                for (0..n) |_| {
-                    if ((pressed & 1 != 0) != v.host.reverse_scroll) {
-                        w.origin -|= 1;
-                        while (w.origin > 0 and text[w.origin - 1] != '\n') w.origin -= 1;
-                    } else if (std.mem.findScalar(u8, text[w.origin..], '\n')) |offset| {
-                        w.origin += offset + 1;
-                    } else break;
-                }
+                try v.scroll(w, (pressed & 4 != 0) != v.host.reverse_scroll, n);
             }
             return;
         }
-        if (pressed & 24 != 0) {
-            for (0..3) |_| {
-                if (pressed & 8 != 0) {
-                    w.origin = w.origin -| 1;
-                    while (w.origin > 0 and text[w.origin - 1] != '\n') w.origin -= 1;
-                } else if (std.mem.findScalar(u8, text[w.origin..], '\n')) |n| {
-                    w.origin += n + 1;
-                }
-            }
-        }
+        if (pressed & 24 != 0) return v.scroll(w, pressed & 16 != 0, 3);
         if (m.buttons & 1 != 0 or pressed & 6 != 0) {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
@@ -1950,4 +1968,34 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     try t.expectEqual(3, v.ncol);
     try t.expectEqual(8, v.stack(0).len);
     try t.expectEqual(1, v.stack(1).len);
+}
+
+test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor in a narrow pane" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 130, 3 * (font.height + 1) + font.height * 6), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    for (0..1000) |_| try w.body.appendSlice(a, "x\r\n");
+    w.dot = .{ .start = 3, .end = 4 };
+    try v.key(0xf013);
+    try t.expectEqual(12, w.origin);
+    try t.expectEqual(3, w.dot.start);
+    try v.key(0xf00f);
+    try t.expectEqual(0, w.origin);
+    h.reverse_scroll = true;
+    try v.mouse(.{ .buttons = 1, .x = 5, .y = 3 * v.top + font.height * 2, .time = 1 });
+    try t.expectEqual(6, w.origin);
+    for (0..50000) |_| try w.body.appendSlice(a, "λ");
+    try v.key(0xf018);
+    try t.expectEqual(w.body.items.len, w.dot.start);
+    try t.expect(w.origin < w.dot.start and w.origin % 2 == 0);
+    var frame = try v.bodyFrame(w, v.bodyArea(0, w));
+    defer frame.deinit();
+    try t.expect(draw.ptinrect(frame.pointOfChar(frame.p0), frame.r));
+    try t.expectEqual(w.body.items.len, advance(w.body.items, w.origin, frame.p0));
 }
