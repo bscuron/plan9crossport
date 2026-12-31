@@ -202,6 +202,9 @@ const Page = struct {
             s.* = p.stack.pop() orelse return error.InvalidGraphicsStack;
         } else if (eq(key, "cm")) {
             s.ctm = s.ctm.concat(try Matrix.parse(args));
+        } else if (eq(key, "sh")) {
+            if (args.len != 1) return error.InvalidShading;
+            try @import("shading.zig").paint(p, args[0]);
         } else if (eq(key, "Do")) {
             if (args.len == 0 or p.depth >= 16 or p.remaining.* == 0) return error.InvalidXObject;
             p.remaining.* -= 1;
@@ -469,4 +472,59 @@ test "PDF text clips combine glyphs at ET, intersect the parent clip and restore
         }
     }
     for (ink) |count| try t.expect(count > 5 and count < 300);
+}
+
+test "axial PDF gradient observes its matrix, clip, bounds and extension" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 16 8]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Shading<</Ramp 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "1 0 15 6 re W n 2 0 0 1 .5 0 cm /Ramp sh\nendstream\nendobj\n" ++
+        "5 0 obj<</ShadingType 2/ColorSpace/DeviceGray/Coords[2 0 6 0]/Extend[true false]/BBox[0 2 8 8]/Function 6 0 R>>endobj\n" ++
+        "6 0 obj<</FunctionType 2/Domain[0 1]/C0[0]/C1[.8]/N 2>>endobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_][3]i32{
+        .{ 0, 3, 255 },  .{ 1, 3, 0 },   .{ 4, 3, 0 },   .{ 8, 3, 51 }, .{ 12, 3, 204 },
+        .{ 13, 3, 255 }, .{ 8, 1, 255 }, .{ 8, 6, 255 },
+    }) |pt| try t.expectEqual(@as(u32, @intCast(pt[2])), im.pixel(draw.Pt(pt[0], pt[1])));
+}
+
+test "radial PDF shading uses stitched functions and inverted encodings" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 13 9]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Shading<</Ring 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n/Ring sh\nendstream\nendobj\n" ++
+        "5 0 obj<</ShadingType 3/ColorSpace/DeviceGray/Coords[6.5 4.5 0 6.5 4.5 4]/Function 6 0 R>>endobj\n" ++
+        "6 0 obj<</FunctionType 3/Domain[0 1]/Functions[7 0 R 7 0 R]/Bounds[.5]/Encode[0 1 1 0]>>endobj\n" ++
+        "7 0 obj<</FunctionType 2/Domain[0 1]/N 1>>endobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_]u32{ 0, 128, 255, 128, 0, 255, 255 }, 0..) |expected, i| {
+        const d: i32 = @intCast(i);
+        try t.expectEqual(expected, im.pixel(draw.Pt(6 + d, 4)));
+        try t.expectEqual(expected, im.pixel(draw.Pt(6 - d, 4)));
+    }
+}
+
+test "axial PDF shading with separate RGB components and named color space" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 3 1]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</ColorSpace<</S/DeviceRGB>>/Shading<</A 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n/A sh\nendstream\nendobj\n" ++
+        "5 0 obj<</ShadingType 2/ColorSpace/S/Coords[.5 0 2.5 0]/Function[6 0 R 7 0 R 7 0 R]>>endobj\n" ++
+        "6 0 obj<</FunctionType 2/Domain[0 1]/C0[1]/C1[0]/N 1>>endobj\n" ++
+        "7 0 obj<</FunctionType 2/Domain[0 1]/N 1>>endobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_]u32{ 76, 128, 179 }, 0..) |value, x| try t.expectEqual(value, im.pixel(draw.Pt(@intCast(x), 0)));
 }
