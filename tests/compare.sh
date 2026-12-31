@@ -78,6 +78,21 @@ compare gunzip -c "$tmp/created"
 "$ref/gunzip" -c "$tmp/created" > "$tmp/got"
 cmp "$tmp/input" "$tmp/got"
 rm "$tmp/created"
+"$ref/tar" cf "$tmp/created" src/main.zig README.md
+compare tar tf "$tmp/created"
+compare tar tvf "$tmp/created" src
+"$nine" tar cf "$tmp/got" src/main.zig README.md
+"$ref/tar" tf "$tmp/got" > "$tmp/ref"
+"$nine" tar tf "$tmp/got" > "$tmp/err"
+cmp "$tmp/ref" "$tmp/err"
+"$nine" tar rf "$tmp/got" tests/compare.sh
+"$ref/tar" tf "$tmp/got" > "$tmp/ref"
+test "$(tail -1 "$tmp/ref")" = tests/compare.sh
+"$nine" tar czf "$tmp/created" README.md
+tarbin=$(cd "$(dirname "$nine")" && pwd)/tar
+(cd "$tmp" && "$tarbin" xzf created)
+cmp README.md "$tmp/README.md"
+rm "$tmp/README.md" "$tmp/created"
 compare file
 compare file -m
 compare file src src/main.zig README.md tests/compare.sh "$tmp/input"

@@ -44,7 +44,7 @@ fn digits(n: u64) usize {
     return if (n == 0) 1 else std.math.log10_int(n) + 1;
 }
 
-fn account(alloc: std.mem.Allocator, db: Str, id: u32) !Str {
+pub fn account(alloc: std.mem.Allocator, db: Str, id: u32) !Str {
     var lines = std.mem.tokenizeScalar(u8, db, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, ':');
