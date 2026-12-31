@@ -117,6 +117,8 @@ const Dump = @import("acmedump.zig");
 // A document owns the bytes, on-disk identity and history. A Zerox
 // window has its own tag, selections, viewport, font and event readers.
 const Document = struct {
+    current: ?*Window = null,
+
     views: std.ArrayList(*Window) = .empty,
     body: Buffer = .empty,
     crlf: bool = false,
@@ -127,6 +129,12 @@ const Document = struct {
     warned: bool = false,
     stamp: ?DiskState = null,
     generation: u64 = 0,
+
+    fn indexed(d: *Document) ?*Window {
+        if (d.current) |w| if (!w.deleted) return w;
+        for (d.views.items) |view| if (!view.deleted) return view;
+        return null;
+    }
 
     fn create(a: Alloc, w: *Window) !*Document {
         const d = try a.create(Document);
@@ -171,6 +179,7 @@ const Window = struct {
     edit_output: ?Buffer = null,
     edit_busy: bool = false,
     events: Buffer = .empty,
+    show_pending: bool = false,
     // A reply can return the click range or the expansion (libacme).
     // Keep local gestures separate from data supplied by the 9P writer.
     delegated: std.ArrayList(Delegated) = .empty,
@@ -192,6 +201,7 @@ const Window = struct {
     dump_top: f64 = 0,
     deleted: bool = false,
     readers: usize = 0,
+    rdsel_open: bool = false,
     ctl_owner: ?*Session = null,
     origin: usize = 0,
     scroll_counts: ?struct { generation: u64, len: usize, origin: usize, first: usize, total: usize } = null,
@@ -384,6 +394,7 @@ const Window = struct {
     }
     fn detach(w: *Window, a: Alloc) void {
         const doc = w.doc;
+        if (doc.current == w) doc.current = null;
         const index = std.mem.findScalar(*Window, doc.views.items, w).?;
         _ = doc.views.swapRemove(index);
         if (doc.views.items.len != 0) return;
@@ -402,6 +413,7 @@ const Window = struct {
         w.detach(a);
         w.doc = source.doc;
         w.doc.views.appendAssumeCapacity(w);
+        w.doc.current = w;
     }
     fn copyIncludes(w: *Window, a: Alloc, source: *Window) !void {
         try w.includes.ensureUnusedCapacity(a, source.includes.items.len);
@@ -770,7 +782,7 @@ const Window = struct {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (eq(line, "show")) {
-                h.show_window = w.id;
+                w.show_pending = true;
                 continue;
             }
             if (eq(line, "get")) {
@@ -1040,7 +1052,6 @@ const Host = struct {
     tabstop: u16 = 4,
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
-    show_window: ?u32 = null,
     commands: Io.Group = .init,
     active_commands: usize = 0,
     running: ?*Command = null,
@@ -1068,8 +1079,8 @@ const Host = struct {
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     // The log is a broadcast stream. Each open starts at the current end.
-    // Retain a bounded history so an abandoned reader cannot grow it forever.
-    log_entries: [256]?Str = @splat(null),
+    // Retain unread records until every interested fid has read or closed.
+    log_entries: std.ArrayList(struct { text: Str, remaining: usize }) = .empty,
     log_end: u64 = 0,
     log_readers: usize = 0,
     editout_busy: bool = false,
@@ -1103,17 +1114,28 @@ const Host = struct {
         return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
     }
     fn clearLog(h: *Host) void {
-        for (&h.log_entries) |*slot| {
-            if (slot.*) |text| h.a.free(text);
-            slot.* = null;
-        }
+        for (h.log_entries.items) |entry| h.a.free(entry.text);
+        h.log_entries.deinit(h.a);
+        h.log_entries = .empty;
+    }
+    fn logIndex(h: *Host, at: u64) usize {
+        return h.log_entries.items.len - @as(usize, @intCast(h.log_end - at));
     }
     fn logWindow(h: *Host, w: *Window, op: Str) void {
         if (h.log_readers == 0) return;
+        const list = &h.log_entries;
+        if (list.items.len == list.capacity) {
+            var used: usize = 0;
+            for (list.items) |entry| {
+                if (entry.remaining != 0) break;
+                h.a.free(entry.text);
+                used += 1;
+            }
+            if (used != 0) list.replaceRangeAssumeCapacity(0, used, &.{});
+            list.ensureUnusedCapacity(h.a, 1) catch return;
+        }
         const entry = std.fmt.allocPrint(h.a, "{d} {s} {s}\n", .{ w.id, op, w.tag.items[0..w.name_len] }) catch return;
-        const slot = &h.log_entries[h.log_end % h.log_entries.len];
-        if (slot.*) |old| h.a.free(old);
-        slot.* = entry;
+        list.appendAssumeCapacity(.{ .text = entry, .remaining = h.log_readers });
         h.log_end += 1;
         h.ready.broadcast(h.io);
     }
@@ -1139,6 +1161,11 @@ const Host = struct {
         return if (w.deleted) null else w;
     }
     fn create(h: *Host, name: Str) !*Window {
+        const w = try h.allocateWindow(name);
+        h.logWindow(w, "new");
+        return w;
+    }
+    fn allocateWindow(h: *Host, name: Str) !*Window {
         const id: u32 = @intCast(h.windows.items.len + 1);
         const number = try std.fmt.allocPrint(h.a, "{d}", .{id});
         const w = h.a.create(Window) catch |err| {
@@ -1162,13 +1189,12 @@ const Host = struct {
         try h.layout.resize(h.a, h.windows.items.len + 1);
         try h.windows.append(h.a, w);
         h.order.appendAssumeCapacity(w);
-        h.logWindow(w, "new");
         h.changed = true;
         return w;
     }
     fn zerox(h: *Host, source: *Window) !*Window {
         if (source.isdir) return error.IsDir;
-        const w = try h.create(source.tag.items[0..source.name_len]);
+        const w = try h.allocateWindow(source.tag.items[0..source.name_len]);
         errdefer {
             _ = h.windows.pop();
             _ = h.order.pop();
@@ -1273,6 +1299,10 @@ const Host = struct {
         if (eq(code, "InvalidDump") or eq(code, "TruncatedDump")) return "bad dump file";
         if (eq(code, "BadFont")) return "bad font";
         if (eq(code, "FileChanged")) return "modified since last read";
+        if (eq(code, "Address")) return "address out of range";
+        if (eq(code, "Order")) return "addresses out of order";
+        if (eq(code, "NoPattern")) return "no previous regular expression";
+        if (eq(code, "Search")) return "no match for regexp";
         if (eq(code, "SelectionChanged")) return "selection changed";
         if (eq(code, "NoSpaceLeft")) return "No space left on device";
         if (eq(code, "Busy")) return "file is busy";
@@ -1398,6 +1428,7 @@ const Fid = struct {
     fn openSelection(f: *Fid, h: *Host, w: *Window) !void {
         if (f.node.kind == .rdsel) {
             f.snapshot = try h.a.dupe(u8, w.doc.body.items[w.dot.start..w.dot.end]);
+            w.rdsel_open = true;
             return;
         }
         w.join_next = false;
@@ -1611,10 +1642,14 @@ const Session = struct {
         }
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
+            for (s.h.log_entries.items[s.h.logIndex(f.log_at)..]) |*entry| entry.remaining -= 1;
             s.h.log_readers -= 1;
             if (s.h.log_readers == 0) s.h.clearLog();
         }
-        if (f.snapshot) |snapshot| s.h.a.free(snapshot);
+        if (f.snapshot) |snapshot| {
+            s.h.windows.items[f.node.id - 1].rdsel_open = false;
+            s.h.a.free(snapshot);
+        }
         if (f.node.kind == .wrsel and f.mode != null) {
             const w = s.h.get(f.node.id) orelse return;
             if (w.doc.generation == f.generation) {
@@ -1679,15 +1714,11 @@ const Session = struct {
         if (n.kind == .cons or n.kind == .label) return "";
         if (n.kind == .log) {
             while (f.log_at == h.log_end) try h.ready.wait(h.io, &h.mutex);
-            if (h.log_end - f.log_at > h.log_entries.len) {
-                f.log_at = h.log_end - h.log_entries.len;
-                f.log_offset = 0;
-                return error.LogOverrun;
-            }
-            const entry = h.log_entries[f.log_at % h.log_entries.len].?;
-            const bytes = slice(entry, f.log_offset, buf.len);
+            const entry = &h.log_entries.items[h.logIndex(f.log_at)];
+            const bytes = slice(entry.text, f.log_offset, buf.len);
             f.log_offset += bytes.len;
-            if (f.log_offset == entry.len) {
+            if (f.log_offset == entry.text.len) {
+                entry.remaining -= 1;
                 f.log_offset = 0;
                 f.log_at += 1;
             }
@@ -1696,10 +1727,13 @@ const Session = struct {
         if (n.kind == .index) {
             var text = Io.Writer.Allocating.init(h.a);
             defer text.deinit();
-            for (h.windows.items) |win| {
-                if (win.deleted) continue;
-                try win.ctl(h, &text.writer, false);
-                try text.writer.print("{s}\n", .{win.tag.items});
+            for (0..h.visible_columns) |column| {
+                for (h.order.items) |win| {
+                    if (win.deleted or win.column != column or win.doc.indexed() != win) continue;
+                    try win.ctl(h, &text.writer, false);
+                    const tag = win.tag.items;
+                    try text.writer.print("{s}\n", .{tag[0 .. std.mem.findScalar(u8, tag, '\n') orelse tag.len]});
+                }
             }
             s.reply.clearRetainingCapacity();
             try s.reply.appendSlice(h.a, slice(text.written(), t.offset, buf.len));
@@ -1838,6 +1872,7 @@ const Session = struct {
                     f.log_at = h.log_end;
                     h.log_readers += 1;
                 }
+                if (n.kind == .rdsel and h.get(n.id).?.rdsel_open) return failure("already in use");
                 if (n.kind == .rdsel or n.kind == .wrsel) try f.openSelection(h, h.get(n.id).?);
                 if (n.kind == .addr) {
                     const w = h.get(n.id).?;
@@ -2251,6 +2286,7 @@ const View = struct {
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
+    pointer_window: ?u32 = null,
     click_time: ?u32 = null,
     last_click: ?struct { id: u32, pos: usize, time: u32, tag: bool, header: ?usize } = null,
     chord: bool = false,
@@ -3422,6 +3458,9 @@ const View = struct {
         if (file.len == 0) return true;
         const path = try v.editPath(w, v.host.a, file);
         defer v.host.a.free(path);
+        return v.lookupExists(path);
+    }
+    fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
         _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.NameTooLong => return false,
@@ -3462,7 +3501,7 @@ const View = struct {
         const backward = if (expression.len > 1 and expression[0] == '?' and expression[expression.len - 1] == '/') try h.a.dupe(u8, expression) else null;
         defer if (backward) |bytes| h.a.free(bytes);
         if (backward) |bytes| bytes[bytes.len - 1] = '?';
-        target.dot = try @import("sam.zig").resolveAddress(h.a, target.doc.body.items, target.dot, backward orelse expression);
+        target.dot = try @import("sam.zig").resolveLookAddress(h.a, target.doc.body.items, target.dot, backward orelse expression);
         try v.reveal(target);
     }
     fn replay(v: *View) !void {
@@ -3489,8 +3528,8 @@ const View = struct {
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
         }
     }
-    fn openInclude(v: *View, w: *Window, needle: Str) !bool {
-        if (std.fs.path.isAbsolute(needle) or std.mem.startsWith(u8, needle, "./")) return false;
+    fn includePath(v: *View, w: *Window, needle: Str) !?Str {
+        if (std.fs.path.isAbsolute(needle) or std.mem.startsWith(u8, needle, "./")) return null;
         const h = v.host;
         const plan9 = try std.fs.path.join(h.a, &.{ h.root, "include" });
         defer h.a.free(plan9);
@@ -3499,13 +3538,26 @@ const View = struct {
         const system = if (@import("builtin").os.tag == .windows) defaults[0..1] else defaults[0..];
         for (0..count + system.len) |i| {
             const dir = if (i < count) w.includes.items[count - 1 - i] else system[i - count];
-            v.openReference(needle, dir, false) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => continue,
-                else => return err,
-            };
-            return true;
+            const path = try std.fs.path.resolve(h.a, &.{ dir, needle });
+            errdefer h.a.free(path);
+            if (try v.lookupExists(path)) return path;
+            h.a.free(path);
         }
-        return false;
+        return null;
+    }
+    // Expanded events keep the source coordinates but carry the full
+    // filename as seen by the remote client, followed by any address.
+    fn eventFilename(v: *View, w: *Window, needle: Str, literal: bool, include: bool) !?Str {
+        const a = v.host.a;
+        const end = if (literal) needle.len else addressSeparator(needle) orelse needle.len;
+        if (end == 0) return null;
+        const name = needle[0..end];
+        if (std.mem.findAny(u8, name, "\x00\n\r") != null) return null;
+        const inc = if (include) try v.includePath(w, name) else null;
+        const path = inc orelse try v.editPath(w, a, name);
+        defer a.free(path);
+        if (inc == null and !try v.lookupExists(path)) return null;
+        return try std.mem.concat(a, u8, &.{ path, needle[end..] });
     }
     fn look(v: *View, w: *Window, pos: usize) !void {
         try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
@@ -3571,6 +3623,7 @@ const View = struct {
         }
         if (hi == lo) return;
         const needle = text[lo..hi];
+        const bracketed = !w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
         const source = if (argument) |arg| try arg.resolve(v.host) else null;
         defer if (source) |src| v.host.a.free(src.location);
         const argtext = if (source) |src| src.text else "";
@@ -3580,9 +3633,11 @@ const View = struct {
             // client waiting for a missing expansion, argument or location.
             const queued = w.events.items.len;
             errdefer w.events.shrinkRetainingCapacity(queued);
+            const filename = if (lookup and !literal_word) try v.eventFilename(w, needle, w.isdir and !in_tag, bracketed) else null;
+            defer if (filename) |name| v.host.a.free(name);
             var flags: u8 = if (source != null) 8 else 0;
             if (lookup) {
-                if (w.isdir and !in_tag) flags |= 4;
+                if (filename != null) flags |= 5 else if (addressSeparator(needle) == 0) flags |= 1;
             } else {
                 if (builtin(commandWord(needle))) flags |= 1;
             }
@@ -3592,7 +3647,7 @@ const View = struct {
             try w.record(v.host, 'M', op, start, start + runes(input), flags | if (expanded) @as(u8, 2) else 0, input);
             if (expanded) {
                 const q0 = runes(text[0..lo]);
-                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, needle);
+                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, filename orelse needle);
             }
             if (source) |src| {
                 const location = src.location;
@@ -3631,7 +3686,13 @@ const View = struct {
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
         const jump = !(in_tag and selected_click);
-        if (!w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>' and try v.openInclude(w, needle)) return v.placeLook(jump);
+        if (bracketed) {
+            if (try v.includePath(w, needle)) |path| {
+                defer v.host.a.free(path);
+                try v.openPath(path);
+                return v.placeLook(jump);
+            }
+        }
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
@@ -4305,6 +4366,7 @@ const View = struct {
             return;
         };
         v.warning = "";
+        w.doc.current = w;
         // Track the beginning of contiguous keyboard input (Acme's eq0).
         // A 9P edit or a changed selection invalidates the saved byte offsets.
         const last = v.typed;
@@ -4460,18 +4522,25 @@ const View = struct {
         try v.reveal(w);
     }
     fn showRequested(v: *View) !bool {
-        const id = v.host.show_window orelse return false;
-        v.host.show_window = null;
-        const w = v.host.get(id) orelse return false;
-        v.activate(id);
-        v.last_click = null;
-        v.drag = null;
-        v.sweep = null;
-        try v.reveal(w);
-        return true;
+        var shown = false;
+        for (v.host.windows.items) |w| {
+            if (!w.show_pending) continue;
+            w.show_pending = false;
+            if (w.deleted or w.column >= v.ncol) continue;
+            const visible_stack = v.stack(w.column);
+            if (std.mem.findScalar(*Window, visible_stack.windows[0..visible_stack.len], w) == null or draw.Dy(v.bodyArea(w.column, w)) < v.bodyFont(w).height) {
+                if (v.host.get(v.columns[w.column])) |other| other.zoom = .normal;
+                v.columns[w.column] = w.id;
+                v.growFile(w.column, w, 1);
+            }
+            try v.reveal(w);
+            shown = true;
+        }
+        return shown;
     }
     fn reveal(v: *View, w: *Window) !void {
-        const i = @min(v.selected, v.visible() - 1);
+        if (v.ncol == 0) return;
+        const i = @min(w.column, v.visible() - 1);
         if (w.id == v.focus and draw.Dy(v.bodyArea(i, w)) < v.bodyFont(w).height)
             v.growFile(i, w, 1);
         try v.revealIn(w, i);
@@ -5106,6 +5175,18 @@ const View = struct {
             return;
         }
         v.pointer = draw.Pt(event.x, event.y);
+        if (v.host.log_readers != 0 and v.buttons == 0) {
+            const entered = blk: {
+                if (v.ncol == 0 or !draw.ptinrect(v.pointer.?, v.target.r)) break :blk null;
+                const col = v.hitColumn(event.x);
+                if (event.y < v.bodyTop(col)) break :blk null;
+                break :blk v.paneWindow(col, event.y);
+            };
+            if (entered) |w| {
+                if (v.pointer_window != w.id) v.host.logWindow(w, "focus");
+            }
+            v.pointer_window = if (entered) |w| w.id else null;
+        }
         var m = event;
         // Map button 1 once on press. A modifier pressed during the
         // gesture adds a chord instead of changing the drag into Execute.
@@ -5275,10 +5356,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             view.finishCollection() catch |err| {
                 view.warning = @errorName(err);
             };
-            if (try view.showRequested()) {
-                try x.foreground();
-                repaint = true;
-            }
+            if (try view.showRequested()) repaint = true;
             switch (event) {
                 .key => |k| {
                     try view.keyboardInput(k);
@@ -5918,9 +5996,19 @@ test "Acme source references distinguish Windows volumes and select sam addresse
     try v.openReference("source.zig:/δ/", cwd, false);
     try t.expectEqualStrings("δ", target.doc.body.items[target.dot.start..target.dot.end]);
     try t.expect(target.doc.dirty);
+    try v.openReference(":1oops", cwd, false);
+    try t.expectEqualStrings("αβ\n", target.doc.body.items[target.dot.start..target.dot.end]);
+    const before = target.dot;
+    var buf: [256]u8 = undefined;
+    for ([_]Str{ ":99", ":2,0", "://", ":/missing/" }, [_]Str{ "address out of range", "addresses out of order", "no previous regular expression", "no match for regexp" }) |addr, message| {
+        if (v.openReference(addr, cwd, false)) |_| return error.ExpectedInvalidAddress else |err| {
+            try t.expectEqualStrings(message, Host.reason(@errorName(err), &buf));
+            try t.expectEqual(before, target.dot);
+        }
+    }
 }
 
-test "Acme 9P show activates a hidden file and reveals its selected address" {
+test "Acme 9P show reveals the address without taking typing focus" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -5936,7 +6024,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     try other.write(&h, .ctl, "dot=addr\nshow\n");
     try t.expectEqual(first.id, v.focus);
     try t.expect(try v.showRequested());
-    try t.expectEqual(other.id, v.focus);
+    try t.expectEqual(first.id, v.focus);
     try t.expectEqual(other, v.stack(0).windows[0]);
     try t.expectEqualStrings("αβγ\n", other.doc.body.items[other.dot.start..other.dot.end]);
     try t.expect(other.origin != 0);
@@ -6106,6 +6194,13 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     try t.expectEqualStrings("αβ", w.doc.body.items[w.dot.start..w.dot.end]);
     const old = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 100 }, h.io);
     try t.expectEqualStrings("yλ", old.data);
+    var second = Session{ .h = &h };
+    defer second.reset();
+    try second.fids.put(h.a, 1, .{ .node = .{ .kind = .rdsel, .id = w.id } });
+    const open = Msg{ .kind = .Topen, .fid = 1, .mode = 0 };
+    try t.expectEqualStrings("already in use", (try second.dispatch(&open, h.io)).ename);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expectEqual(.Ropen, (try second.dispatch(&open, h.io)).kind);
     try w.history(&h, false);
     try t.expectEqualStrings("xyλz", w.doc.body.items);
     try w.history(&h, true);
@@ -6127,13 +6222,18 @@ test "Acme log readers track separate offsets and start with new events" {
     try s.fids.put(h.a, 1, .{ .node = .{ .kind = .log } });
     try s.fids.put(h.a, 2, .{ .node = .{ .kind = .log } });
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 0 }, h.io);
-    _ = try h.create("λ");
+    const second = try h.create("λ");
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 0 }, h.io);
     try first.control(&h, "del");
     try t.expectEqualStrings("2 ne", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 4 }, h.io)).data);
     try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 2, .count = 99 }, h.io)).data);
     try t.expectEqualStrings("w λ\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
     try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
+    for (0..300) |_| h.logWindow(second, "focus");
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
+    for (0..300) |_| try t.expectEqualStrings("2 focus λ\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expectEqual(0, h.log_entries.items.len);
 }
 
 test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
@@ -8602,4 +8702,71 @@ test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
     v.cursor = w.name_len + 4;
     try v.key(8);
     try t.expectEqualStrings("file Del Snarf | custom", w.tag.items);
+}
+
+test "Acme index follows column order and a single current view, with one log entry for Zerox" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test", .visible_columns = 2, .log_readers = 1 };
+    defer h.deinit();
+    const right = try h.create("right");
+    right.column = 1;
+    try right.write(&h, .tag, "abc\nsecond line");
+    const left = try h.create("left");
+    const clone = try h.zerox(right);
+    try t.expectEqual(3, h.log_end);
+    try t.expectEqualStrings("3 zerox right\n", h.log_entries.items[2].text);
+    var s = Session{ .h = &h };
+    defer s.reply.deinit(h.a);
+    var fid = Fid{ .node = .{ .kind = .index } };
+    const text = try s.read(&fid, &.{ .kind = .Tread, .count = 8000 });
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    try t.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, lines.next().?, " "), "2 "));
+    const line = lines.next().?;
+    try t.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "3 "));
+    try t.expect(std.mem.endsWith(u8, line, "abc"));
+    try t.expect(lines.next() == null);
+    right.doc.current = right;
+    try t.expectEqual(right, right.doc.indexed().?);
+    right.deleted = true;
+    try t.expectEqual(clone, right.doc.indexed().?);
+    try t.expectEqual(left, left.doc.indexed().?);
+}
+
+test "Acme lookup events carry absolute filenames, addresses and source rune coordinates" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create(name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "foo.c", .data = "line1\nline2\nline3\nline4\n" });
+    try w.replace(&h, zero, "λ foo.c:2:5: warning\n:2");
+    w.readers = 1;
+    try v.look(w, 4);
+    const full = try std.fs.path.join(a, &.{ std.fs.path.dirname(name).?, "foo.c:2" });
+    defer a.free(full);
+    var input = Io.Reader.fixed(w.events.items);
+    const event = (try @import("acme.zig").Event.read(&input)).?;
+    try t.expectEqual(7, event.original.flag);
+    try t.expectEqual(5, event.expanded.flag);
+    try t.expectEqual(2, event.expanded.q0);
+    try t.expectEqual(9, event.expanded.q1);
+    try t.expectEqualStrings(full, event.expanded.text.bytes());
+    try t.expectEqual(1, h.windows.items.len);
+    w.events.clearRetainingCapacity();
+    try v.look(w, w.doc.body.items.len - 2);
+    var addr = Io.Reader.fixed(w.events.items);
+    const target = (try @import("acme.zig").Event.read(&addr)).?;
+    try t.expectEqual(3, target.original.flag);
+    try t.expectEqual(1, target.expanded.flag);
+    try t.expectEqualStrings(":2", target.expanded.text.bytes());
 }

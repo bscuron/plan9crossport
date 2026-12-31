@@ -51,3 +51,14 @@ Run the regression tests with `zig test src/acmefs.zig -j1`.
 The Put tests also change the disk file again after the first warning
 and check that two views of one document cannot confirm a warning in
 a single Putall.
+
+## 9P control files
+
+FS-15 was reproduced with two files under private Xvfb and Acme -b -c1.
+After clicking and typing z in the first window, I set the other window's
+addr to $, wrote dot=addr and show, and typed y. Installed Acme kept zy
+in the first file. The port used to append y to the second file. The
+same probe now matches. tests/xwindow.sh checks typing focus and selects
+the second body explicitly before testing editing at its revealed address.
+It enumerates numeric directories to count shared views because index
+lists one current view per document.

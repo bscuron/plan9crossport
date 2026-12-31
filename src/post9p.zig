@@ -98,6 +98,51 @@ pub fn listenPath(io: Io, a: Allocator, path: Str) !Service {
     return listenOwned(io, a, try a.dupe(u8, path));
 }
 
+// Windows represents a Unix socket as an AF_UNIX reparse point. Zig's
+// stat kind alone cannot distinguish it from unrelated reparse points.
+const WindowsSocket = struct {
+    const win = std.os.windows;
+    const net = win.ws2_32;
+    const Address = net.sockaddr.un;
+    const TagInfo = extern struct { attributes: u32, tag: win.IO_REPARSE_TAG };
+    extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?win.HANDLE) callconv(.winapi) win.HANDLE;
+    extern "kernel32" fn GetFileInformationByHandleEx(win.HANDLE, u32, *TagInfo, u32) callconv(.winapi) i32;
+    extern "ws2_32" fn WSAStartup(u16, *anyopaque) callconv(.winapi) i32;
+    extern "ws2_32" fn WSACleanup() callconv(.winapi) i32;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
+    extern "ws2_32" fn socket(i32, i32, i32) callconv(.winapi) usize;
+    extern "ws2_32" fn closesocket(usize) callconv(.winapi) i32;
+    extern "ws2_32" fn connect(usize, *const Address, i32) callconv(.winapi) i32;
+
+    fn isSocket(path: Str) bool {
+        var wide: [win.PATH_MAX_WIDE + 1]u16 = undefined;
+        const n = win.wtf8ToWtf16Le(wide[0..win.PATH_MAX_WIDE], path) catch return false;
+        wide[n] = 0;
+        // OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT
+        const file = CreateFileW(wide[0..n :0].ptr, 0, 7, null, 3, 0x00200000, null);
+        if (file == win.INVALID_HANDLE_VALUE) return false;
+        defer win.CloseHandle(file);
+        var info: TagInfo = undefined;
+        return GetFileInformationByHandleEx(file, 9, &info, @sizeOf(TagInfo)) != 0 and
+            std.meta.eql(info.tag, win.IO_REPARSE_TAG.AF_UNIX);
+    }
+
+    // Use Winsock here because Zig's Windows UnixAddress.connect does
+    // not report CONNECTION_REFUSED separately from unexpected errors.
+    fn refused(path: Str) bool {
+        var addr = Address{ .path = @splat(0) };
+        if (path.len >= addr.path.len) return false;
+        @memcpy(addr.path[0..path.len], path);
+        var startup: [512]u8 align(8) = undefined;
+        if (WSAStartup(0x202, &startup) != 0) return false;
+        defer _ = WSACleanup();
+        const sock = socket(net.AF.UNIX, net.SOCK.STREAM, 0);
+        if (sock == std.math.maxInt(usize)) return false;
+        defer _ = closesocket(sock);
+        return connect(sock, &addr, @sizeOf(Address)) != 0 and WSAGetLastError() == 10061;
+    }
+};
+
 fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
     errdefer a.free(path);
     if (@import("builtin").os.tag == .openbsd and path.len >= 104) return error.NameTooLong;
@@ -108,8 +153,10 @@ fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
         // symlink, replace a regular file or assume a busy listener is dead.
         const cwd = Io.Dir.cwd();
         const before = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return err;
-        if (before.kind != .unix_domain_socket) return err;
-        if (address.connect(io)) |stream| {
+        const windows = @import("builtin").os.tag == .windows;
+        if (windows) {
+            if (!WindowsSocket.isSocket(path) or !WindowsSocket.refused(path)) return err;
+        } else if (before.kind != .unix_domain_socket) return err else if (address.connect(io)) |stream| {
             stream.close(io);
             return err;
         } else |why| switch (why) {
@@ -118,7 +165,8 @@ fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
             else => return err,
         }
         const now = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return err;
-        if (now.kind != .unix_domain_socket or now.inode != before.inode) return err;
+        if (now.inode != before.inode or now.kind != before.kind) return err;
+        if (windows and !WindowsSocket.isSocket(path)) return err;
         try cwd.deleteFile(io, path);
         break :retry try address.listen(io, .{});
     };

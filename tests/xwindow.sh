@@ -178,7 +178,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xbutton.y=argc>=4?atoi(argv[3]):acme?39:7;
                     int tag=argc>1 && !strcmp(argv[1],"tag");
                     int reverse=argc>1 && !strcmp(argv[1],"reverse");
-                    e.xbutton.button=reverse?3:(acme && !tag)?2:1;
+                    e.xbutton.button=reverse?3:(acme && !tag && strcmp(argv[1],"focus"))?2:1;
                     if(reverse) e.xbutton.state=ShiftMask;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
                     if(acme && !strcmp(argv[1],"sweep")){
@@ -303,7 +303,7 @@ with tempfile.TemporaryDirectory() as root:
     os.environ["tabstop"]="5"
     scratch=root+"/sample"
     open(scratch,"w").close()
-    # Keep keyboard focus on the 9P show target across window rearrangements.
+    # Use click focus so that 9P show and mouse movement cannot redirect typing.
     p=subprocess.Popen([sys.argv[1],"acme","-c1","-abrW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch])
     try:
         for _ in range(100):
@@ -360,12 +360,23 @@ with tempfile.TemporaryDirectory() as root:
                        input=b"font /mnt/font/Fixed/24/font\n",check=True)
         custom,tab=ctl()
         assert custom==b"/mnt/font/Fixed/24/font" and int(tab)>45,(custom,tab)
-        # A client can use dot=addr and show to focus a distant selection
-        # in a different file. The next GUI key replaces only that text.
+        # Showing a distant selection in a different file must leave the
+        # current typing focus alone. Click to select that file explicitly.
         target=subprocess.check_output([sys.argv[1],"9p","read","acme/new/ctl"]).split()[0].decode()
         path="acme/"+target+"/"
         lines=b"test\n"*200
         for leaf,data in (("body",lines),("addr",b"200"),("ctl",b"dot=addr\nshow\n")):
+            subprocess.run([sys.argv[1],"9p","write",path+leaf],input=data,check=True)
+        subprocess.run([sys.argv[2],"type"],check=True)
+        for _ in range(100):
+            first=subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])
+            if first==b"abc abc za": break
+            time.sleep(.02)
+        assert first==b"abc abc za",first
+        assert subprocess.check_output([sys.argv[1],"9p","read",path+"body"])==lines
+        subprocess.run([sys.argv[2],"focus","20","450"],check=True)
+        time.sleep(.2)
+        for leaf,data in (("addr",b"200"),("ctl",b"dot=addr\nshow\n")):
             subprocess.run([sys.argv[1],"9p","write",path+leaf],input=data,check=True)
         subprocess.run([sys.argv[2],"type"],check=True)
         for _ in range(100):
@@ -407,8 +418,10 @@ with tempfile.TemporaryDirectory() as root:
         # A middle-button Zerox creates a separate 9P window over the
         # same text. Closing one dirty view must leave the other intact.
         def windows():
-            return {r.split()[0].decode() for r in subprocess.check_output(
-                [sys.argv[1],"9p","read","acme/index"]).splitlines()}
+            # index includes one row per document. The service directory
+            # lists every open view, including additional Zerox windows.
+            names=subprocess.check_output([sys.argv[1],"9p","ls","acme/"]).decode().splitlines()
+            return {s.rstrip("/") for s in names if s.rstrip("/").isdigit()}
         before=windows()
         subprocess.run([sys.argv[1],"9p","write",path+"ctl"],input=b"show\n",check=True)
         x=16+9*len("New Cut Paste Snarf Sort ")+2
@@ -427,6 +440,7 @@ with tempfile.TemporaryDirectory() as root:
         with open(root+"/collected","wb") as f: f.write(b"opened")
         subprocess.run([sys.argv[1],"9p","write","acme/1/ctl"],input=b"show\n",check=True)
         before=windows()
+        subprocess.run([sys.argv[2],"focus","20","72"],check=True)
         subprocess.run([sys.argv[2],"openlist"],check=True)
         for _ in range(150):
             added=windows()-before
