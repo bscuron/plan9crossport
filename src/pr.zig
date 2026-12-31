@@ -48,8 +48,12 @@ const Options = struct {
         while (args.len > 0) {
             var arg: Str = args[0];
             args = args[1..];
-            if (arg.len == 0 or (arg[0] != '-' and arg[0] != '+') or arg.len == 1) {
+            if (arg.len == 0 or (arg[0] != '-' and arg[0] != '+')) {
                 try o.files.append(a, arg);
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "-")) {
+                try o.files.append(a, "");
                 continue;
             }
             if (arg[0] == '-') arg = arg[1..];
@@ -72,7 +76,7 @@ const Options = struct {
                         o.compress = number(&arg, 8);
                     },
                     'h' => {
-                        if (args.len == 0) return error.BadOption;
+                        if (args.len == 0) continue;
                         o.heading = args[0];
                         args = args[1..];
                     },
@@ -122,6 +126,16 @@ const Input = struct {
     name: Str,
     reader: Io.File.Reader,
     eof: bool = false,
+
+    fn hasData(in: *Input) !bool {
+        if (in.eof) return false;
+        _ = in.reader.interface.peekByte() catch |err| {
+            if (err != error.EndOfStream) return err;
+            in.eof = true;
+            return false;
+        };
+        return true;
+    }
 
     fn next(in: *Input, a: Allocator, o: *const Options) !?Record {
         var text: std.ArrayList(u21) = .empty;
@@ -265,19 +279,27 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         const a = arena.allocator();
         var records: std.ArrayList(Record) = .empty;
         var forced = false;
-        if (o.mode == .merge) {
+        if (o.mode == .merge and inputs.len > 1) {
+            // An exhausted file supplies blank cells while any other
+            // stream still has input. The last row stops at the last file
+            // with actual data, including on an exact page boundary.
+            var last: usize = 0;
             for (0..max_rows) |_| {
                 const before = records.items.len;
-                var any = false;
                 for (inputs) |*in| {
                     const data = try in.next(a, o);
-                    if (data != null) any = true;
                     try records.append(a, data orelse .{ .text = &.{} });
+                    if (data != null) last = records.items.len;
                 }
-                if (!any) {
-                    records.items.len = before;
+                if (last <= before) {
+                    records.items.len = last;
                     break;
                 }
+            }
+            if (last < records.items.len) {
+                for (inputs) |*in| {
+                    if (try in.hasData()) break;
+                } else records.items.len = last;
             }
         } else {
             while (records.items.len < max_rows *| o.columns) {
@@ -379,13 +401,13 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u
         defer for (readers[0..opened]) |in| {
             if (in.name.len != 0) in.file.close(io);
         };
-        for (o.files.items[start..][0..group], 0..) |name, i| {
+        for (o.files.items[start..][0..group]) |name| {
             const f = if (name.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, name, .{}) catch {
                 std.debug.print("pr: can't open {s}\n\n", .{name});
                 status = 1;
-                break;
+                continue;
             };
-            readers[i] = .{ .file = f, .name = name, .reader = f.readerStreaming(io, &buffers[i]) };
+            readers[opened] = .{ .file = f, .name = name, .reader = f.readerStreaming(io, &buffers[opened]) };
             opened += 1;
         }
         if (opened != group) continue;

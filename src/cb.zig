@@ -70,7 +70,7 @@ fn dataType(s: Str) bool {
     return any(s, &.{ "int", "float", "double", "long", "short", "char", "unsigned" });
 }
 fn binary(s: Str, prev: Str) bool {
-    if (any(s, &.{ "*", "&", "-" })) return prev.len > 0 and !dataType(prev) and !eq(prev, "return") and (word(prev[0]) or any(prev, &.{ ")", "]" }));
+    if (any(s, &.{ "*", "&", "-" })) return prev.len > 0 and !dataType(prev) and (word(prev[0]) or any(prev, &.{ ")", "]" }));
     return any(s, &.{ "+", "/", "%", "|", "^", "=", "<", ">", "?", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||" });
 }
 
@@ -85,6 +85,8 @@ const Style = struct {
         var extra: usize = 0;
         var parens: usize = 0;
         var do_depth: std.ArrayList(usize) = .empty;
+        const If = struct { depth: usize, extra: usize };
+        var ifs: std.ArrayList(If) = .empty;
         var cond = false;
         var in_case = false;
         var conditional = false;
@@ -99,7 +101,10 @@ const Style = struct {
             const next = if (index + 1 < tokens.len) tokens[index + 1].text else "";
             const newlines = std.mem.countScalar(u8, t.gap, '\n');
             const gap = t.gap[0 .. std.mem.findScalar(u8, t.gap, '\n') orelse t.gap.len];
-            const op = binary(s, prev) or (eq(s, ":") and conditional);
+            const before = if (index >= 2) tokens[index - 2].text else "";
+            const cast = eq(prev, ")") and dataType(before);
+            const struct_type = any(before, &.{ "struct", "union" });
+            const op = (binary(s, prev) and !(cast or struct_type)) or (eq(s, ":") and conditional);
             const brace = eq(s, "{");
             const closing = eq(s, "}");
             const case = any(s, &.{ "case", "default" });
@@ -108,27 +113,39 @@ const Style = struct {
             if (continued and style.join) split = false;
             if (style.strict and brace and depth > 0 and eq(prev, ")")) split = false;
             if (closing) {
+                while (ifs.getLastOrNull()) |item| {
+                    if (item.depth < depth) break;
+                    _ = ifs.pop();
+                }
                 depth -|= 1;
                 extra = 0;
                 split = true;
             }
-            if (t.kind == .comment and newlines == 0 and !eq(prev, "{")) split = false;
+            if (t.kind == .comment and newlines == 0) split = false;
             if (split and column != 0) {
-                if (break_line or !style.strict) try w.writeAll(gap);
+                if ((break_line or !style.strict) and !(index > 0 and tokens[index - 1].kind == .comment) and !any(prev, &.{ "else", "do" })) try w.writeAll(gap);
                 try w.writeByte('\n');
                 if (previous_function) try w.writeAll("\n\n") else if (newlines > 1) try w.splatByteAll('\n', newlines - 1);
                 column = 0;
             }
-            if (more_tabs and !brace and !eq(s, "if") and !closing) extra += 1;
+            if (more_tabs and !brace and !closing) extra += 1;
+            if (eq(s, "if")) try ifs.append(a, .{ .depth = depth, .extra = extra });
+            if (eq(s, "else")) {
+                if (ifs.getLastOrNull()) |item| if (item.depth == depth) {
+                    extra = item.extra;
+                    _ = ifs.pop();
+                };
+            }
             more_tabs = false;
             previous_function = false;
             break_line = false;
-            const indent = if (t.kind == .directive) 0 else (depth + extra) -| @as(usize, @intFromBool(case));
+            const label = eq(next, ":") and !conditional and !in_case;
+            const indent = if (t.kind == .directive) 0 else (depth + extra) -| @as(usize, @intFromBool(case or label));
             var spacing: Str = "";
             if (column != 0) {
                 spacing = if (newlines != 0) " " else gap;
-                if (eq(prev, "}") and any(s, &.{ "else", "while" })) spacing = " ";
-                if (style.strict) {
+                if (eq(prev, "}") and (eq(s, "else") or (style.strict and eq(s, "while")))) spacing = " ";
+                if (style.strict and t.kind != .comment) {
                     if (dataType(prev) and parens == 0 and !dataType(s) and !eq(s, ")")) spacing = "\t" else if (control(prev) or any(prev, &.{ "else", "do", ",", ";" }) or op or prev_binary or brace) spacing = " " else if (any(s, &.{ ";", ",", ")", "]", "." }) or any(prev, &.{ "(", "[", ".", "->" })) spacing = "";
                 }
                 if (column + s.len + spacing.len > style.limit and spacing.len != 0 and column > indent * 8 + 4) {
@@ -183,7 +200,7 @@ const Style = struct {
                     in_case = false;
                 }
                 conditional = false;
-            } else if (eq(s, "else") and !any(next, &.{ "if", "{" }) and style.strict) {
+            } else if ((eq(s, "else") and !any(next, &.{ "if", "{" }) and style.strict) or (eq(s, "do") and !eq(next, "{"))) {
                 try w.writeByte(' ');
                 break_line = true;
                 more_tabs = true;
