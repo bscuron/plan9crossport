@@ -3415,6 +3415,9 @@ const View = struct {
         if (file.len == 0) return true;
         const path = try v.editPath(w, v.host.a, file);
         defer v.host.a.free(path);
+        return v.lookupExists(path);
+    }
+    fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
         _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.NameTooLong => return false,
@@ -3482,8 +3485,8 @@ const View = struct {
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
         }
     }
-    fn openInclude(v: *View, w: *Window, needle: Str) !bool {
-        if (std.fs.path.isAbsolute(needle) or std.mem.startsWith(u8, needle, "./")) return false;
+    fn includePath(v: *View, w: *Window, needle: Str) !?Str {
+        if (std.fs.path.isAbsolute(needle) or std.mem.startsWith(u8, needle, "./")) return null;
         const h = v.host;
         const plan9 = try std.fs.path.join(h.a, &.{ h.root, "include" });
         defer h.a.free(plan9);
@@ -3492,13 +3495,26 @@ const View = struct {
         const system = if (@import("builtin").os.tag == .windows) defaults[0..1] else defaults[0..];
         for (0..count + system.len) |i| {
             const dir = if (i < count) w.includes.items[count - 1 - i] else system[i - count];
-            v.openReference(needle, dir, false) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => continue,
-                else => return err,
-            };
-            return true;
+            const path = try std.fs.path.resolve(h.a, &.{ dir, needle });
+            errdefer h.a.free(path);
+            if (try v.lookupExists(path)) return path;
+            h.a.free(path);
         }
-        return false;
+        return null;
+    }
+    // Expanded events keep the source coordinates but carry the full
+    // filename as seen by the remote client, followed by any address.
+    fn eventFilename(v: *View, w: *Window, needle: Str, literal: bool, include: bool) !?Str {
+        const a = v.host.a;
+        const end = if (literal) needle.len else addressSeparator(needle) orelse needle.len;
+        if (end == 0) return null;
+        const name = needle[0..end];
+        if (std.mem.findAny(u8, name, "\x00\n\r") != null) return null;
+        const inc = if (include) try v.includePath(w, name) else null;
+        const path = inc orelse try v.editPath(w, a, name);
+        defer a.free(path);
+        if (inc == null and !try v.lookupExists(path)) return null;
+        return try std.mem.concat(a, u8, &.{ path, needle[end..] });
     }
     fn look(v: *View, w: *Window, pos: usize) !void {
         try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
@@ -3564,6 +3580,7 @@ const View = struct {
         }
         if (hi == lo) return;
         const needle = text[lo..hi];
+        const bracketed = !w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
         const source = if (argument) |arg| try arg.resolve(v.host) else null;
         defer if (source) |src| v.host.a.free(src.location);
         const argtext = if (source) |src| src.text else "";
@@ -3573,9 +3590,11 @@ const View = struct {
             // client waiting for a missing expansion, argument or location.
             const queued = w.events.items.len;
             errdefer w.events.shrinkRetainingCapacity(queued);
+            const filename = if (lookup and !literal_word) try v.eventFilename(w, needle, w.isdir and !in_tag, bracketed) else null;
+            defer if (filename) |name| v.host.a.free(name);
             var flags: u8 = if (source != null) 8 else 0;
             if (lookup) {
-                if (w.isdir and !in_tag) flags |= 4;
+                if (filename != null) flags |= 5 else if (addressSeparator(needle) == 0) flags |= 1;
             } else {
                 if (builtin(commandWord(needle))) flags |= 1;
             }
@@ -3585,7 +3604,7 @@ const View = struct {
             try w.record(v.host, 'M', op, start, start + runes(input), flags | if (expanded) @as(u8, 2) else 0, input);
             if (expanded) {
                 const q0 = runes(text[0..lo]);
-                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, needle);
+                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, filename orelse needle);
             }
             if (source) |src| {
                 const location = src.location;
@@ -3624,7 +3643,13 @@ const View = struct {
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
         const jump = !(in_tag and selected_click);
-        if (!w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>' and try v.openInclude(w, needle)) return v.placeLook(jump);
+        if (bracketed) {
+            if (try v.includePath(w, needle)) |path| {
+                defer v.host.a.free(path);
+                try v.openPath(path);
+                return v.placeLook(jump);
+            }
+        }
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
@@ -8622,4 +8647,43 @@ test "Acme index follows column order and a single current view, with one log en
     right.deleted = true;
     try t.expectEqual(clone, right.doc.indexed().?);
     try t.expectEqual(left, left.doc.indexed().?);
+}
+
+test "Acme lookup events carry absolute filenames, addresses and source rune coordinates" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create(name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "foo.c", .data = "line1\nline2\nline3\nline4\n" });
+    try w.replace(&h, zero, "λ foo.c:2:5: warning\n:2");
+    w.readers = 1;
+    try v.look(w, 4);
+    const full = try std.fs.path.join(a, &.{ std.fs.path.dirname(name).?, "foo.c:2" });
+    defer a.free(full);
+    var input = Io.Reader.fixed(w.events.items);
+    const event = (try @import("acme.zig").Event.read(&input)).?;
+    try t.expectEqual(7, event.original.flag);
+    try t.expectEqual(5, event.expanded.flag);
+    try t.expectEqual(2, event.expanded.q0);
+    try t.expectEqual(9, event.expanded.q1);
+    try t.expectEqualStrings(full, event.expanded.text.bytes());
+    try t.expectEqual(1, h.windows.items.len);
+    w.events.clearRetainingCapacity();
+    try v.look(w, w.doc.body.items.len - 2);
+    var addr = Io.Reader.fixed(w.events.items);
+    const target = (try @import("acme.zig").Event.read(&addr)).?;
+    try t.expectEqual(3, target.original.flag);
+    try t.expectEqual(1, target.expanded.flag);
+    try t.expectEqualStrings(":2", target.expanded.text.bytes());
 }
