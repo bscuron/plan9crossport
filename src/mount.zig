@@ -61,7 +61,7 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, c
         return launch(io, env, &.{ if (os == .linux) "/bin/umount" else "/sbin/umount", args[0] });
     }
     if (cmd == .vmount) {
-        if (os != .linux) return error.UnsupportedMount;
+        if (os != .linux) return @import("vmount0.zig").run(io, &.{ "-h", "00", args[0], args[1] }, out);
         const source = try std.mem.concat(a, u8, &.{ args[0], ":/dump" });
         return launch(io, env, &.{ "/bin/mount", "-t", "nfs", "-o", "ro,timeo=100,rsize=8192,retrans=5,port=2049,mountport=2049,mountvers=3,nfsvers=3,nolock,soft,intr,udp", source, args[1] });
     }

@@ -266,6 +266,7 @@ are separate processes and require an installation of their own.
 | `dial [-e] addr` | Connect standard input and output to a TCP or Unix socket |
 | `9pfuse` | Serve a Linux FUSE mount in the foreground. Use a dash for the mount point to exchange FUSE frames on standard I/O |
 | `mount`, `unmount`, `vmount` | Choose Linux 9P, FUSE or read-only NFS mounting tools. Native mount privileges may be needed |
+| `vmount0 [-v] [-h hexhandle] address mountpoint` | Mount a read-only NFSv3 export by file handle on Linux, OpenBSD, FreeBSD or NetBSD. Use an IPv4 host or `udp!host!port` or `tcp!host!port` (default UDP port 2049). Requires mount privileges. Kernel mounts remain untested |
 | `mnihongo` | Embed Japanese bitmap glyphs as PostScript masks in ditroff streams |
 | `ps`, `psu` | Show process status using host ps or Windows tasklist |
 | `kill`, `slay`, `start`, `stop` | Print proposed signal commands for matching user processes |

@@ -94,7 +94,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/unmount` | 1 | Partial (host umount and Linux fusermount dispatch, no live unmounts tested) |
 | `bin/upas` | 6 | Partial (msgcat reads rawunix files, local messages and stdin. Profile scripts read local or 9P messages. Updates replace each file separately, concurrent writers and live mailbox changes pending) |
 | `bin/venti` | 1 | Installed Venti command aliases |
-| `bin/vmount` | 1 | Partial (Linux NFS mount arguments, other host adapters pending) |
+| `bin/vmount` | 1 | Partial (Linux NFS helper and OpenBSD, FreeBSD and NetBSD via vmount0. Kernel verification and additional host adapters pending) |
 | `bin/vwhois` | 1 | Partial (plumb to seemail) |
 | `bin/web` | 1 | Partial (one browser executable, file URLs and remote flags. Windows uses Explorer) |
 | `bin/wintext` | 1 | Partial (Acme, 9term and tmux, X11 terminal snapshots tested. Native Windows and macOS verification pending) |
@@ -263,7 +263,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, dated snapshots, merges, ordered path filters and incremental writes, unvac including incremental restore, vacfs over stdio or namespace, native mounts pending) |
-| `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and parallel writes, block deduplication probes and sparse restoration. disknfs and vnfs over loopback UDP with snapshot namespaces, nested mounts, live reconfiguration and disk refresh. Mount discovery and vmount0 pending) |
+| `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and parallel writes, block deduplication probes and sparse restoration. disknfs and vnfs over loopback UDP with snapshot namespaces, nested mounts, live reconfiguration and disk refresh. vmount0 native read-only NFSv3 adapters for Linux, OpenBSD, FreeBSD and NetBSD. Mount discovery and kernel verification pending) |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, randtest, devnull, ro, conf and embedded configuration, fmtarenas, fmtisect, fmtindex and fmtbloom, offline buildindex and syncindex with sort limits, bounded checkindex with Bloom repair for regular files, printarena, Whack encoding and decoding, checkarenas and conservative fixarenas on intact clump logs, findscore, clumpstats, printarenapart, rdarena, wrarena, mirrorarenas on regular files, verifyarena, venti with in-memory or disk-based lookup, bounded-memory startup checks for disk-based lookup, index, block and lump caches, arena appends, sealing and optional persistent index and Bloom updates) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |

@@ -54,6 +54,7 @@ pub const Command = enum {
     mount,
     unmount,
     vmount,
+    vmount0,
     mnihongo,
     wintext,
     devdraw,
