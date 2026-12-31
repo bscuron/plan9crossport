@@ -269,7 +269,7 @@ pub const Regex = struct {
     pub fn findWithin(re: *const Regex, input: Str, region: Span, reverse: bool) !?Match {
         var work: Workspace(128) = .{};
         defer work.deinit(re.alloc);
-        return work.bounded(re, u8, input, region.start, @min(region.end, input.len), reverse, false);
+        return work.bounded(re, u8, input, region.start, @min(region.end, input.len), reverse, .normal);
     }
 
     /// Return rune offsets when searching a decoded buffer.
@@ -301,10 +301,15 @@ pub const EditorMatcher = struct {
     /// newline is required for $, and a match may start at the limit only
     /// when the search starts there too. Keep the queues across iterations.
     pub fn findSam(m: *EditorMatcher, input: Str, region: Span) !?Capture(10) {
-        return m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), false, true);
+        return m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), false, .sam_text);
+    }
+    pub fn findAddress(m: *EditorMatcher, input: Str, region: Span, reverse: bool, acme: bool) !?Span {
+        const match = (try m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), reverse, if (acme) .normal else .sam_address)) orelse return null;
+        return match.groups[0];
     }
 };
 
+const Bounds = enum { normal, sam_text, sam_address };
 fn Workspace(comptime groups: usize) type {
     return struct {
         const State = Capture(groups);
@@ -320,9 +325,9 @@ fn Workspace(comptime groups: usize) type {
         }
 
         fn search(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize) !?State {
-            return work.bounded(re, T, input, start, input.len, false, false);
+            return work.bounded(re, T, input, start, input.len, false, .normal);
         }
-        fn bounded(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize, end: usize, reverse: bool, comptime sam: bool) !?State {
+        fn bounded(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize, end: usize, reverse: bool, mode: Bounds) !?State {
             const alloc = re.alloc;
             const current = &work.current;
             const next = &work.next;
@@ -336,7 +341,15 @@ fn Workspace(comptime groups: usize) type {
             while (pos <= end) {
                 const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) utf.decode(input[pos..]) else .{ .value = input[pos], .width = 1 };
                 const c = if (rune) |r| r.value else 0;
-                if ((reverse or best == null) and (!sam or pos < end or start == end)) {
+                // In sam's address machine, forward starts are before EOF
+                // and reverse starts are after BOF. A reverse search runs
+                // the forward machine and compares match ends at acceptance.
+                const can_start = switch (mode) {
+                    .normal => true,
+                    .sam_text => pos < end or start == end,
+                    .sam_address => reverse or pos < end,
+                };
+                if ((reverse or best == null) and can_start) {
                     var initial = State{};
                     initial.groups[0] = .{ .start = pos, .end = pos };
                     try current.append(alloc, .{ .pc = re.start, .match = initial });
@@ -363,7 +376,7 @@ fn Workspace(comptime groups: usize) type {
                                 break;
                             },
                             .bol => if (pos != 0 and input[pos - 1] != '\n') break,
-                            .eol => if ((sam or rune != null) and c != '\n') break,
+                            .eol => if (((mode != .normal and !reverse) or rune != null) and c != '\n') break,
                             .jump => {},
                             .split => |other| try current.append(alloc, .{ .pc = other, .match = t.match }),
                             .open => |i| {
@@ -373,6 +386,7 @@ fn Workspace(comptime groups: usize) type {
                                 if (i < groups) t.match.groups[i].?.end = pos;
                             },
                             .accept => {
+                                if (mode == .sam_address and reverse and pos == 0) break;
                                 t.match.groups[0].?.end = pos;
                                 const s = t.match.groups[0].?;
                                 if (best) |*prior| {
