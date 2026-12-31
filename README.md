@@ -209,6 +209,9 @@ least-recently-used block cache, invalidated by `Disk.sync` or `Cache.sync`.
 `diskfs.Ext2.open` and `diskfs.Ffs.open` accept a disk view. They expose four-byte handles,
 Unix attributes, permission checks, lookup, directory iteration, regular
 file and symbolic link reads. Call `sync` to reload filesystem metadata.
+`diskfs.Hfs.open(allocator, disk)` indexes HFS+ or HFSX catalog entries
+in memory. It uses five-byte handles and exposes resource forks as
+`._` files in AppleDouble format. Call `deinit` before closing the disk.
 
 The `plan9.flate` module provides raw and zlib DEFLATE streams using Zig
 readers and writers, bounded block operations, CRC tables and Adler-32.
