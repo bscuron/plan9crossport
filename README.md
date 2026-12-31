@@ -380,7 +380,9 @@ desktop. Rio places a gray background behind applications and gives ordinary
 top-level windows a colored border. It finds windows that were open before
 startup and windows started by other programs. Explorer and the taskbar stay
 running. Minimized, maximized, owned, utility, shell and elevated windows may
-be skipped. The background covers the primary work area. Use `-grey`
+be skipped. The background covers each monitor’s work area, leaving taskbars
+and gaps between displays clear. Menus stay on the monitor where you
+clicked. Tiling arranges windows independently on each monitor. Use `-grey`
 for the original staggered black and white dot pattern.
 
 Hold the right mouse button on the background or in the text area of a

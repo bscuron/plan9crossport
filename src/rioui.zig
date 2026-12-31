@@ -7,9 +7,10 @@ const HDC = win.HDC;
 const Wide = [*:0]const u16;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const menu_class = wide("Plan9RioMenu");
-pub const Ui = struct { desktop: u8, grey: bool, count: u8, active: ?HWND, hidden: []const HWND };
+pub const Ui = struct { areas: []const Rect, desktop: u8, grey: bool, count: u8, active: ?HWND, hidden: []const HWND };
 const Point = extern struct { x: i32, y: i32 };
-const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const monitors = @import("riomonitors.zig");
+const Rect = monitors.Rect;
 const Class = extern struct {
     style: u32 = 0,
     proc: *const fn (HWND, u32, usize, isize) callconv(.winapi) isize = menuProc,
@@ -189,13 +190,23 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
     _ = RegisterClassW(&.{ .instance = instance });
     var area: Rect = undefined;
     if (GetClientRect(host, &area) == 0) return;
+    if (ui.areas.len > 1) {
+        const origin = monitors.bounds(ui.areas);
+        for (ui.areas) |monitor| {
+            const local = monitor.relative(origin);
+            if (local.contains(p.x, p.y)) {
+                area = local;
+                break;
+            }
+        }
+    }
     state = .{ .button = button };
     if (button == 0x207) {
         for (desks[0..@min(ui.count, desks.len)], 0..) |name, i| state.add(name, 101 + i);
     } else {
         for (labels, ids) |name, id| state.add(name, id);
         for (ui.hidden, 0..) |h, i| {
-            if (@as(i32, @intCast(state.n + 1)) * row + 4 > area.bottom) break;
+            if (@as(i32, @intCast(state.n + 1)) * row + 4 > area.bottom - area.top) break;
             var text: [64:0]u16 = undefined;
             const n = GetWindowTextW(h, &text, 64);
             state.add(if (n > 0) &text else wide("Untitled"), 201 + i);
@@ -203,12 +214,12 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
     }
     if (state.n == 0) return;
     state.height = @as(i32, @intCast(state.n)) * row + 4;
-    state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), 0, @max(0, area.right - state.width));
+    state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), area.left, @max(area.left, area.right - state.width));
     // Like rio/grab.c, place the last selection under the mouse, even
     // when the screen edge forces the popup away from its usual origin.
     const index = @min(if (button == 0x207) @as(usize, ui.desktop) else last_action, state.n - 1);
     const offset = @divTrunc(row, 2) + @as(i32, @intCast(index)) * row;
-    state.y = std.math.clamp(p.y - offset, 0, @max(0, area.bottom - state.height));
+    state.y = std.math.clamp(p.y - offset, area.top, @max(area.top, area.bottom - state.height));
     state.sel = index;
     var pos = Point{ .x = state.x, .y = state.y };
     _ = ClientToScreen(host, &pos);
