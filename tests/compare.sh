@@ -477,6 +477,12 @@ printf '1.23456789012345678\nread(x)\n1.2E-2-3\nx\nread(x)\n123' > "$tmp/input"
 compare hoc
 printf '[AB]Xp[AB]Zp[AB]p[12]1+p[]Xp[]Zp[echo]Zp[echo]Xp[abcd]p _65P12.345P_1234567P0.01P123456789123456789123P\n' > "$tmp/input"
 compare dc
+printf '?p 1' > "$tmp/lines"
+printf '12\\\n34\n23p?45\\\n67p\n?89p' > "$tmp/input"
+compare dc -d "$tmp/lines"
+printf '[abc' > "$tmp/lines"
+printf 'de]p\n' > "$tmp/input"
+compare dc -- "$tmp/lines"
 printf "10k 3vp 1 3/p 1.5 2^p 2 _3^p 2 3%%p\\n" > "$tmp/input"
 compare dc
 printf "[la1+dsa*pla10>y]sy\\n0sa1\\nlyx\\n" > "$tmp/input"

@@ -268,6 +268,57 @@ pub const Machine = struct {
         try m.execute(&reader, 0);
     }
 
+    // The input file and stdin form one stream, even in the middle of
+    // a token. A '?' issued while the file is active reads stdin directly.
+    // Once the file ends it must use the joined reader's buffered bytes.
+    const FileThenStdin = struct {
+        file: ?*Io.Reader,
+        stdin: *Io.Reader,
+        machine: *Machine,
+        interface: Io.Reader,
+
+        fn stream(reader: *Io.Reader, writer: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *FileThenStdin = @fieldParentPtr("interface", reader);
+            if (self.file) |file| {
+                return file.stream(writer, limit) catch |err| {
+                    if (err != error.EndOfStream) return err;
+                    self.file = null;
+                    self.machine.stdin = reader;
+                    return self.stdin.stream(writer, limit);
+                };
+            }
+            return self.stdin.stream(writer, limit);
+        }
+    };
+
+    fn executeFile(m: *Machine, file: *Io.Reader) !void {
+        var buf: [8192]u8 = undefined;
+        var input = FileThenStdin{
+            .file = file,
+            .stdin = m.stdin,
+            .machine = m,
+            .interface = .{ .buffer = &buf, .vtable = &.{ .stream = FileThenStdin.stream }, .seek = 0, .end = 0 },
+        };
+        defer m.stdin = input.stdin;
+        try m.execute(&input.interface, 0);
+    }
+
+    fn question(m: *Machine, a: Allocator, in: *Io.Reader, depth: usize) !void {
+        var line: std.ArrayList(u8) = .empty;
+        while (try m.stdin.peekByte() == '!') {
+            m.stdin.toss(1);
+            try m.command(a, m.stdin, '!', depth);
+        }
+        try line.append(a, try m.stdin.takeByte());
+        while (true) {
+            const c = try m.stdin.takeByte();
+            if (c == '\n') break;
+            try line.append(a, c);
+            if (c == '\\') try line.append(a, try m.stdin.takeByte());
+        }
+        try m.macro(.{ .text = line.items }, depth, in);
+    }
+
     fn command(m: *Machine, a: Allocator, in: *Io.Reader, cmd: u8, depth: usize) anyerror!void {
         switch (cmd) {
             ' ', '\n' => {},
@@ -328,9 +379,7 @@ pub const Machine = struct {
             's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, try registerKey(in)),
             '[' => try m.string(a, in),
             'x' => try m.macro(try m.pop(a), depth, in),
-            '?' => {
-                if (try m.stdin.takeDelimiter('\n')) |line| try m.macro(.{ .text = try a.dupe(u8, line) }, depth, in);
-            },
+            '?' => try m.question(a, in, depth),
             'q' => m.quit = 2,
             'Q' => {
                 const n = try m.popInt(a);
@@ -391,17 +440,26 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: []
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     var m = Machine{ .io = io, .env = env, .gpa = gpa, .stdin = &stdin.interface, .out = out };
     defer m.deinit();
-    if (args.len != 0) {
-        const file = Io.Dir.cwd().openFile(io, args[0], .{}) catch {
-            std.debug.print("dc: can't open file {s}\n", .{args[0]});
+    var files = args;
+    while (files.len > 0 and files[0].len > 1 and files[0][0] == '-') {
+        const arg = files[0];
+        files = files[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+    }
+    if (files.len != 0) {
+        const file = Io.Dir.cwd().openFile(io, files[0], .{}) catch {
+            std.debug.print("dc: can't open file {s}\n", .{files[0]});
             return 1;
         };
         defer file.close(io);
+        if ((try file.stat(io)).kind == .directory) {
+            std.debug.print("dc: file {s} is a directory\n", .{files[0]});
+            return 1;
+        }
         var file_buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &file_buf);
-        try m.execute(&reader.interface, 0);
-    }
-    try m.execute(&stdin.interface, 0);
+        try m.executeFile(&reader.interface);
+    } else try m.execute(&stdin.interface, 0);
     return 0;
 }
 
@@ -447,4 +505,16 @@ test "dc raw byte blocks use base-100 digits and a scale byte" {
     defer m.deinit();
     try m.execute(&in, 0);
     try std.testing.expectEqualStrings("66\n2\n.000000000000000000000000000000000000000000000000000000000000000065\n1.00000000000000000000000000000000000000000000000049\n-1\n-2\n6\no\x00\nabcd\n#-\x17\x01\x03!6Lb\x01\x02\x17[N8\"\x0cYC-\x17\x01", out.written());
+}
+
+test "dc switches files within tokens and reads continued input from question" {
+    const gpa = std.testing.allocator;
+    var file = Io.Reader.fixed("?p 1");
+    var in = Io.Reader.fixed("12\\\n34\n23p?45\\\n67p\n?89p");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.executeFile(&file);
+    try std.testing.expectEqualStrings("1234\n123\n4567\n", out.written());
 }
