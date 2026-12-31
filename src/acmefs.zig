@@ -78,6 +78,8 @@ const Window = struct {
     isdir: bool = false,
     column: usize = 0,
     weight: i32 = 1000,
+    dump_command: ?Str = null,
+    dump_dir: ?Str = null,
     dump_id: ?usize = null,
     dump_top: f64 = 0,
     deleted: bool = false,
@@ -153,7 +155,14 @@ const Window = struct {
             if (if (redo) w.revision == w.changes.items.len or !w.changes.items[w.revision].continued else !c.continued) break;
         }
     }
+    fn clearDump(w: *Window, a: Alloc) void {
+        if (w.dump_command) |text| a.free(text);
+        if (w.dump_dir) |dir| a.free(dir);
+        w.dump_command = null;
+        w.dump_dir = null;
+    }
     fn deinit(w: *Window, a: Alloc) void {
+        w.clearDump(a);
         w.resetHistory(a);
         w.changes.deinit(a);
         w.tag.deinit(a);
@@ -304,6 +313,14 @@ const Window = struct {
             } else if (std.mem.startsWith(u8, line, "font ")) {
                 const face = line[5..];
                 if (eq(face, "fix") or eq(face, h.fonts[1])) w.fixed = true else if (eq(face, "var") or eq(face, h.fonts[0])) w.fixed = false else return error.BadFont;
+            } else if (std.mem.startsWith(u8, line, "dump ") or std.mem.startsWith(u8, line, "dumpdir ")) {
+                const directory = line[4] == 'd';
+                const text = line[if (directory) @as(usize, 8) else 5..];
+                if (text.len == 0 or std.mem.indexOfAny(u8, text, "\x00\r") != null) return error.BadControl;
+                const field = if (directory) &w.dump_dir else &w.dump_command;
+                const copy = try h.a.dupe(u8, text);
+                if (field.*) |old| h.a.free(old);
+                field.* = copy;
             } else if (eq(line, "dot=addr")) {
                 w.dot = w.addr;
             } else if (eq(line, "limit=addr")) {
@@ -314,6 +331,7 @@ const Window = struct {
                 if (eq(line, "del") and w.dirty) return error.Dirty;
                 h.logWindow(w, "del");
                 w.deleted = true;
+                w.clearDump(h.a);
                 w.resetHistory(h.a);
                 w.body.clearAndFree(h.a);
                 w.tag.clearAndFree(h.a);
@@ -675,7 +693,10 @@ const Session = struct {
         if (f.node.kind == .event and f.mode != null) {
             const w = s.h.windows.items[f.node.id - 1];
             w.readers -= 1;
-            if (w.readers == 0) w.events.clearRetainingCapacity();
+            if (w.readers == 0) {
+                w.events.clearRetainingCapacity();
+                w.clearDump(s.h.a);
+            }
         }
     }
     fn reset(s: *Session) void {
@@ -1224,11 +1245,16 @@ const View = struct {
         for (0..v.ncol) |i| {
             var ordinal: usize = 0;
             for (h.windows.items) |w| {
-                if (w.deleted or w.column != i or w.readers != 0) continue;
-                const stored = w.dirty or (!w.isdir and w.stamp == null);
+                if (w.deleted or w.column != i) continue;
+                // Only an active event client may substitute an e record for
+                // its own window. The loader skips these without execution.
+                const external = w.readers != 0;
+                if (external and w.dump_command == null) continue;
+                const stored = !external and (w.dirty or (!w.isdir and w.stamp == null));
+                const kind: u8 = if (external) 'e' else if (stored) 'F' else 'f';
                 const position = if (i < v.visible() and v.columnAt(i) == i) percent(v.slot(i, w).min.y - v.top, height) else 0;
                 const body = w.body.items;
-                try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ if (stored) @as(u8, 'F') else 'f', i, if (stored) ordinal else w.id, runes(body[0..w.dot.start]), runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
+                try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ kind, i, if (stored) ordinal else if (external) 0 else w.id, if (external) 0 else runes(body[0..w.dot.start]), if (external) 0 else runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
                 if (stored) try out.print("{d:>11} ", .{runes(body)});
                 if (w.fixed) try out.writeAll(h.fonts[1]);
                 try out.writeByte('\n');
@@ -1236,6 +1262,7 @@ const View = struct {
                 for (w.tag.items) |c| try out.writeByte(if (c == '\n') 0xff else c);
                 try out.writeByte('\n');
                 if (stored) try out.writeAll(body);
+                if (external) try out.print("{s}\n{s}\n", .{ w.dump_dir orelse "", w.dump_command.? });
                 ordinal += 1;
             }
         }
@@ -2876,6 +2903,11 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     const second = try v.current();
     try second.rename(a, file);
     try second.getFile(&h);
+    const client = try h.create("+Client");
+    client.readers = 1;
+    try client.control(&h, "dumpdir /sample path\ndump app\ndump app λ");
+    try t.expectError(error.BadControl, client.control(&h, "dump \x00"));
+    client.column = 1;
     v.widths[0] = 1500;
     v.widths[1] = 500;
     try v.saveDump(name);
@@ -2883,6 +2915,10 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "name with space", .data = "updated" });
     const state = try tmp.dir.readFileAlloc(t.io, "session", a, .limited(8192));
     defer a.free(state);
+    try t.expect(std.mem.endsWith(u8, state, "\n/sample path\napp λ\n"));
+    var session = Session{ .h = &h };
+    session.drop(.{ .node = .{ .kind = .event, .id = client.id }, .mode = 2 });
+    try t.expect(client.dump_command == null and client.dump_dir == null);
     var restored = Host{ .io = t.io, .a = a, .user = "test" };
     defer restored.deinit();
     try restored.load(state);
