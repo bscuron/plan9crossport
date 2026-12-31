@@ -20,6 +20,7 @@ pub const Object = struct {
     head_size: P = .{},
     clockwise: bool = false,
     inside_block: bool = false,
+    block: ?*Block = null,
     arc_radius: f64 = 0,
     head_count: usize = 2,
     fn anchor(o: Object, side: Str) P {
@@ -145,10 +146,32 @@ pub const Lexer = struct {
 const defaults = [_]struct { Str, f64 }{
     .{ "lineht", 0.5 }, .{ "linewid", 0.5 }, .{ "moveht", 0.5 }, .{ "movewid", 0.5 }, .{ "dashwid", 0.05 }, .{ "boxht", 0.5 }, .{ "boxwid", 0.75 }, .{ "circlerad", 0.25 }, .{ "arcrad", 0.25 }, .{ "ellipseht", 0.5 }, .{ "ellipsewid", 0.75 }, .{ "arrowht", 0.1 }, .{ "arrowwid", 0.05 }, .{ "textht", 0 }, .{ "textwid", 0 },
 };
+const Places = std.StringHashMapUnmanaged(Object);
+const Block = struct {
+    first: usize,
+    names: Places = .empty,
+    vars: Variables = .{},
+    fn translateNames(block: *Block, shift: P) void {
+        // Paths share storage with the display list. Move only the independent
+        // positions kept in the name table, including nested blocks.
+        var it = block.names.valueIterator();
+        while (it.next()) |o| {
+            o.center = o.center.add(shift);
+            o.exit = o.exit.add(shift);
+            if (o.block) |inner| inner.translateNames(shift);
+        }
+    }
+};
+const Outer = struct {
+    names: Places,
+    parent: ?*const Outer,
+};
 pub const Variables = struct {
+    parent: ?*const Variables = null,
     map: std.StringHashMapUnmanaged(f64) = .empty,
     pub fn get(v: *const Variables, key: Str) f64 {
         if (v.map.get(key)) |n| return n;
+        if (v.parent) |parent| return parent.get(key);
         if (eq(key, "scale")) return 1;
         if (eq(key, "fillval")) return 0.7;
         if (eq(key, "arrowhead")) return 2;
@@ -179,7 +202,8 @@ pub const Layout = struct {
     a: Alloc,
     vars: *Variables,
     objects: std.ArrayList(Object) = .empty,
-    places: std.StringHashMapUnmanaged(Object) = .empty,
+    places: Places = .empty,
+    outer: ?*const Outer = null,
     pos: P = .{},
     dir: P = .{ .x = 1 },
     bounds: Bounds = .{},
@@ -213,7 +237,25 @@ pub const Layout = struct {
         }
         return null;
     }
+    fn lookup(self: *Layout, key: Str) ?Object {
+        if (self.places.get(key)) |o| return o;
+        var scope = self.outer;
+        while (scope) |parent| : (scope = parent.parent) {
+            if (parent.names.get(key)) |o| return o;
+        }
+        return null;
+    }
     fn place(self: *Layout, l: *Lexer) !Object {
+        var o = try self.basePlace(l);
+        while (o.block) |block| {
+            var ahead = l.*;
+            if (!ahead.accept(".")) break;
+            o = block.names.get(ahead.take()) orelse break;
+            l.* = ahead;
+        }
+        return o;
+    }
+    fn basePlace(self: *Layout, l: *Lexer) !Object {
         const word = l.take();
         if (eq(word, "Here") or eq(word, "here")) return .{ .kind = .move, .center = self.pos };
         if (eq(word, "last") or ordinal(word) != null) {
@@ -222,7 +264,10 @@ pub const Layout = struct {
             if (reverse) while (l.accept("last")) {
                 n +|= 1;
             };
-            const kind = std.meta.stringToEnum(Kind, l.take()) orelse return error.UnknownPlace;
+            const kind = if (l.accept("[")) blk: {
+                try l.expect("]");
+                break :blk Kind.block;
+            } else std.meta.stringToEnum(Kind, l.take()) orelse return error.UnknownPlace;
             const objects = self.objects.items;
             for (0..objects.len) |i| {
                 const o = objects[if (reverse) objects.len - 1 - i else i];
@@ -232,10 +277,10 @@ pub const Layout = struct {
             }
             return error.UnknownPlace;
         }
-        return self.places.get(word) orelse error.UnknownPlace;
+        return self.lookup(word) orelse error.UnknownPlace;
     }
     fn named(self: *Layout, w: Str) bool {
-        return ordinal(w) != null or eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.places.contains(w);
+        return ordinal(w) != null or eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.lookup(w) != null;
     }
     pub fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
         if (self.depth >= 100) return error.TooDeep;
@@ -253,7 +298,7 @@ pub const Layout = struct {
             const has_corner = l.accept(".");
             const p = if (corner) |side| obj.anchor(side) else if (has_corner) obj.anchor(key) else if (obj.kind == .line or obj.kind == .arrow or obj.kind == .spline) obj.path[0] else obj.center;
             if (has_corner) key = l.take();
-            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht") or eq(key, "height")) obj.size.y else if (eq(key, "wid") or eq(key, "width")) obj.size.x else if (eq(key, "rad") or eq(key, "radius")) obj.size.x / 2 else return error.UnknownDimension;
+            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht") or eq(key, "height")) obj.size.y else if (eq(key, "wid") or eq(key, "width")) obj.size.x else if (eq(key, "rad") or eq(key, "radius")) obj.size.x / 2 else if (obj.block) |block| block.vars.map.get(key) orelse return error.UnknownDimension else return error.UnknownDimension;
         } else {
             const w = l.take();
             if (w.len == 0) return error.Syntax;
@@ -344,7 +389,7 @@ pub const Layout = struct {
         if (name.len != 0) try self.places.put(self.a, name, o);
         try self.objects.append(self.a, o);
     }
-    fn primitive(self: *Layout, l: *Lexer, name: Str, kind: Kind, group: ?usize) !void {
+    fn primitive(self: *Layout, l: *Lexer, name: Str, kind: Kind, group: ?*Block) !void {
         var o = Object{ .kind = kind, .head_size = .{ .x = self.get("arrowwid"), .y = self.get("arrowht") }, .head_count = @intFromFloat(@max(2, @min(100, self.get("arrowhead")))) };
         const linear = kind == .line or kind == .arrow or kind == .spline or kind == .move;
         var radius = self.get(if (kind == .arc) "arcrad" else "circlerad");
@@ -358,6 +403,7 @@ pub const Layout = struct {
         var start = self.pos;
         var at: ?P = null;
         var with: Str = "";
+        var reference: ?P = null;
         var steps: std.ArrayList(P) = .empty;
         var labels: std.ArrayList(Text) = .empty;
         var delta = P{};
@@ -381,6 +427,12 @@ pub const Layout = struct {
             } else if (eq(w, "with")) {
                 _ = l.accept(".");
                 with = l.take();
+                if (group) |block| {
+                    if (block.names.get(with)) |member| {
+                        reference = member.anchor(if (l.accept(".")) l.take() else "");
+                        with = "";
+                    }
+                }
             } else if (eq(w, "same")) {
                 if (self.previous(kind)) |prev| {
                     o.size = prev.size;
@@ -463,10 +515,13 @@ pub const Layout = struct {
             const half = P{ .x = o.size.x * self.dir.x / 2, .y = o.size.y * self.dir.y / 2 };
             o.center = at orelse self.pos.add(half);
             if (with.len != 0) o.center = o.center.add(o.center.sub(o.anchor(with)));
+            if (reference) |p| o.center = o.center.add(self.bounds.lo.midpoint(self.bounds.hi).sub(p));
             self.pos = o.center.add(half);
-            if (group) |first| {
+            if (group) |block| {
+                o.block = block;
                 const shift = o.center.sub(self.bounds.lo.midpoint(self.bounds.hi));
-                for (self.objects.items[first..]) |*child| {
+                block.translateNames(shift);
+                for (self.objects.items[block.first..]) |*child| {
                     child.inside_block = true;
                     child.center = child.center.add(shift);
                     for (child.path) |*pt| pt.* = pt.add(shift);
@@ -571,20 +626,37 @@ pub const Layout = struct {
                 const pos = self.pos;
                 const dir = self.dir;
                 const bounds = self.bounds;
-                const first = self.objects.items.len;
                 if (word[0] == '[') {
+                    const block = try self.a.create(Block);
+                    block.* = .{ .first = self.objects.items.len, .vars = .{ .parent = self.vars } };
                     self.bounds = .{};
                     self.pos = .{};
-                }
-                try self.parse(l, level + 1);
-                self.pos = pos;
-                self.dir = dir;
-                if (word[0] == '[' and first < self.objects.items.len) {
-                    try self.primitive(l, name, .block, first);
+                    {
+                        const outer = Outer{ .names = self.places, .parent = self.outer };
+                        const vars = self.vars;
+                        self.vars = &block.vars;
+                        self.outer = &outer;
+                        self.places = .empty;
+                        defer {
+                            self.vars = vars;
+                            self.outer = outer.parent;
+                            self.places = outer.names;
+                        }
+                        try self.parse(l, level + 1);
+                        block.names = self.places;
+                    }
+                    self.pos = pos;
+                    self.dir = dir;
+                    if (block.first == self.objects.items.len) self.bounds = .{ .lo = .{}, .hi = .{} };
+                    try self.primitive(l, name, .block, block);
                     self.bounds = bounds;
                     const group = self.objects.items[self.objects.items.len - 1];
                     self.bounds.include(group.center.sub(group.size.mul(0.5)));
                     self.bounds.include(group.center.add(group.size.mul(0.5)));
+                } else {
+                    try self.parse(l, level + 1);
+                    self.pos = pos;
+                    self.dir = dir;
                 }
                 continue;
             }
@@ -659,4 +731,19 @@ test "pic addresses numbered objects, corners, mixed coordinates and interpolate
     const mixed = layout.objects.items[3].path;
     try std.testing.expectEqual(P{ .x = 0.75, .y = 1.25 }, mixed[0]);
     try std.testing.expectEqual(P{ .x = 1.1875, .y = 0.5 }, mixed[1]);
+}
+
+test "block-local names and variables survive placement without replacing outer names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "A: box; Z: [ foo=1; A: circle; B: box ht foo ] with .A.e at A.e; line from A.w to Z.A.e; line from last [].A.n to first [].B.s; box ht Z.foo" };
+    try layout.parse(&l, 0);
+    try std.testing.expectEqual(P{}, layout.objects.items[4].path[0]);
+    try std.testing.expectEqual(P{ .x = 0.75 }, layout.objects.items[4].path[1]);
+    try std.testing.expectEqual(P{ .x = 0.5, .y = 0.25 }, layout.objects.items[5].path[0]);
+    try std.testing.expectEqual(P{ .x = 1.125, .y = -0.5 }, layout.objects.items[5].path[1]);
+    try std.testing.expectEqual(1, layout.objects.items[6].size.y);
+    try std.testing.expect(!vars.map.contains("foo"));
 }
