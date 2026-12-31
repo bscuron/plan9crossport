@@ -68,7 +68,7 @@ const Axis = struct {
         if (v <= 0) return error.InvalidLogarithm;
         return @log10(v);
     }
-    fn calculate(a: *Axis, margin: f64) !void {
+    fn calculate(a: *Axis, margin: f64, lograt: f64) !void {
         a.min = try a.convert(a.low);
         a.max = try a.convert(a.high);
         const dx = (a.max - a.min) * margin;
@@ -85,7 +85,7 @@ const Axis = struct {
         if (!std.math.isFinite(diff)) return error.InvalidRange;
         var r: f64 = 1;
         var s: f64 = 1;
-        if (a.log and a.high / a.low >= 5) {
+        if (a.log and a.high / a.low >= lograt) {
             a.decades = true;
             while (a.low * s < 1 and s < 1e300) s *= 10;
             const lo = a.low * s;
@@ -126,8 +126,9 @@ const Graph = struct {
     alloc: Alloc,
     expr: pic.Layout,
     body: *Writer,
-    width: f64 = 3,
-    height: f64 = 2,
+    width: f64 = -1,
+    height: f64 = -1,
+    previous_quantum: *pic.P,
     margin: f64 = 0.07,
     code: bool = false,
     auto: u8 = 5,
@@ -159,9 +160,24 @@ const Graph = struct {
         c.y.add(y);
         return std.fmt.allocPrint(graph.alloc, "xy_{s}({f},{f})", .{ c.name, g(try c.x.convert(x)), g(try c.y.convert(y)) });
     }
+    // Distinguish (x,y) from a parenthesized x expression followed by
+    // a comma. Ignore commas belonging to nested function calls.
+    fn pairParen(l: *Lexer) bool {
+        var look = l.*;
+        if (!look.accept("(")) return false;
+        var nesting: usize = 1;
+        while (look.peek().len > 0) {
+            const token = look.take();
+            if (eq(token, "(")) nesting += 1 else if (eq(token, ")")) {
+                nesting -= 1;
+                if (nesting == 0) return false;
+            } else if (nesting == 1 and eq(token, ",")) return l.accept("(");
+        }
+        return false;
+    }
     fn pair(graph: *Graph, l: *Lexer) !Str {
         const c = try graph.optionalName(l);
-        const paren = l.accept("(");
+        const paren = pairParen(l);
         const x = try graph.val(l);
         _ = l.accept(",");
         const y = try graph.val(l);
@@ -219,7 +235,7 @@ const Graph = struct {
     fn automatic(graph: *Graph, c: *Coordinate, out: *Writer, a: Axis, mask: u8) !void {
         const sides = graph.auto & mask;
         if (sides == 0 or a.high < a.low) return;
-        try out.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(graph.expr.vars.map.get("ticklen") orelse 0.1) });
+        try out.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(0.1) });
         if (a.high == a.low or a.q <= 0) return tick(c, out, sides, graph.inside, false, "", .{ .v = a.low }, false, sides);
         if (a.decades) {
             var x = a.q;
@@ -238,6 +254,11 @@ const Graph = struct {
     }
     fn render(graph: *Graph, out: *Writer, text: Str) !void {
         if (!graph.code) return;
+        const vars = graph.expr.vars.map;
+        if (graph.width < 0) graph.width = vars.get("framewid") orelse 3;
+        if (graph.height < 0) graph.height = vars.get("frameht") orelse 2;
+        const margin = vars.get("margin") orelse graph.margin;
+        const lograt = vars.get("lograt") orelse 5;
         try out.print("{s}: [\n", .{graph.name});
         var automatic_coord: ?*Coordinate = null;
         var index = graph.coords.items.len;
@@ -247,8 +268,8 @@ const Graph = struct {
             const coord = c.name;
             if (eq(coord, graph.default)) automatic_coord = c;
             try out.print("\t# {s} {f} .. {f}, {f} .. {f}\n", .{ coord, g(c.x.low), g(c.x.high), g(c.y.low), g(c.y.high) });
-            try c.x.calculate(graph.margin);
-            try c.y.calculate(graph.margin);
+            try c.x.calculate(margin, lograt);
+            try c.y.calculate(margin, lograt);
             try out.print("define xy_{s} @ \t", .{coord});
             try c.x.macro(out, "$1", graph.width);
             try out.writeAll(", ");
@@ -270,6 +291,11 @@ const Graph = struct {
         }
         if (graph.auto != 0 and automatic_coord != null) {
             const c = automatic_coord.?;
+            // The reference leaves the last step in its diagnostic line
+            // when a later graph has only one point on an axis.
+            if (c.x.high <= c.x.low) c.x.q = graph.previous_quantum.x;
+            if (c.y.high <= c.y.low) c.y.q = graph.previous_quantum.y;
+            graph.previous_quantum.* = .{ .x = c.x.q, .y = c.y.q };
             const x = c.x;
             const y = c.y;
             try out.print("Autoticks:\t# x {f}..{f}, y {f}..{f};   xt {f},{f}, yt {f},{f}, xq,xm = {f},0, yq,ym = {f},0\n", .{ g(x.low), g(x.high), g(y.low), g(y.high), g(x.tmin), g(x.tmax), g(y.tmin), g(y.tmax), g(x.q), g(y.q) });
@@ -291,6 +317,22 @@ const Graph = struct {
         return s;
     }
     const Text = struct { content: Str, count: usize, width: usize };
+    // String attributes on tick labels, numeric formats and series
+    // markers are accepted by grap but only the string value is used.
+    fn stringValue(graph: *Graph, l: *Lexer) !?Str {
+        const raw = if (l.accept("sprintf")) try graph.expr.sprintf(l, true) else if (string(l.peek())) unquote(l.take()) else return null;
+        while (true) {
+            if (l.accept("size")) {
+                _ = operator(l, ' ');
+                _ = try graph.val(l);
+            } else if (!l.accept("rjust") and !l.accept("ljust") and !l.accept("above") and !l.accept("below")) break;
+        }
+        return raw;
+    }
+    fn marker(graph: *Graph, l: *Lexer) !?Str {
+        const value = try graph.stringValue(l) orelse return null;
+        return try std.fmt.allocPrint(graph.alloc, "\"{s}\"", .{value});
+    }
     fn textList(graph: *Graph, l: *Lexer) !Text {
         var out = Writer.Allocating.init(graph.alloc);
         var count: usize = 0;
@@ -442,12 +484,12 @@ const Graph = struct {
                 const has_by = l.accept("by");
                 const op = if (has_by) operator(l, '+') else '+';
                 const step = if (has_by) try graph.val(l) else 1;
-                const format = if (string(l.peek())) l.take() else "";
+                const format = try graph.stringValue(l);
                 const descending = op == '-' or op == '/';
                 const limit = if (op == '*') 1.001 * end else end + 0.001 * step;
                 while (if (descending) x >= end else x <= limit) {
                     if (list.items.len >= 200) return error.TooManyTicks;
-                    const label = if (format.len != 0) try graph.expr.formatted(unquote(format), x) else try std.fmt.allocPrint(graph.alloc, "{s}{f}", .{ if (x < 0) "\\" else "", g(x) });
+                    const label = if (format) |fmt| try graph.expr.formatted(fmt, x) else try std.fmt.allocPrint(graph.alloc, "{s}{f}", .{ if (x < 0) "\\" else "", g(x) });
                     try list.append(graph.alloc, .{ .v = x, .label = label, .shift = shift });
                     const next_x = switch (op) {
                         '*' => x * step,
@@ -462,8 +504,8 @@ const Graph = struct {
                 while (l.peek().len != 0) {
                     const v = try graph.val(l);
                     if (list.items.len >= 200) return error.TooManyTicks;
-                    const tag = if (string(l.peek())) l.take() else "";
-                    try list.append(graph.alloc, .{ .v = v, .shift = shift, .label = if (tag.len == 0) null else try graph.expr.formatted(unquote(tag), v) });
+                    const tag = try graph.stringValue(l);
+                    try list.append(graph.alloc, .{ .v = v, .shift = shift, .label = if (tag) |fmt| try graph.expr.formatted(fmt, v) else null });
                     if (!l.accept(",")) break;
                 }
             }
@@ -510,14 +552,17 @@ const Graph = struct {
         var l = Lexer{ .rest = s };
         const op = l.take();
         if (op.len == 0) return;
-        graph.code = true;
-        if (number(op)) return graph.row(s);
         if (l.accept("=")) {
             const v = try graph.val(&l);
             try graph.expr.vars.map.put(graph.alloc, op, v);
-            if (eq(op, "margin")) graph.margin = v else if (eq(op, "frameht")) graph.height = v else if (eq(op, "framewid")) graph.width = v;
             return;
         }
+        if (eq(op, "print")) {
+            if (try graph.stringValue(&l)) |text| std.debug.print("\t{s}\n", .{text}) else std.debug.print("\t{f}\n", .{g(try graph.val(&l))});
+            return;
+        }
+        if (!eq(op, "coord") and !eq(op, "draw") and !eq(op, "new")) graph.code = true;
+        if (number(op)) return graph.row(s);
         if (eq(op, "frame")) {
             while (l.peek().len != 0) {
                 if (l.accept("ht") or l.accept("height")) graph.height = try graph.val(&l) else if (l.accept("wid") or l.accept("width")) graph.width = try graph.val(&l) else {
@@ -555,7 +600,7 @@ const Graph = struct {
                     const axis = if (word[0] == 'x') &c.x else &c.y;
                     _ = l.accept("from");
                     _ = try graph.optionalName(&l);
-                    const paren = l.accept("(");
+                    const paren = pairParen(&l);
                     const a = try graph.val(&l);
                     if (!l.accept("to")) _ = l.accept(",");
                     const b = try graph.val(&l);
@@ -577,9 +622,9 @@ const Graph = struct {
                 graph.index = 0;
                 c.started = false;
             }
-            c.marker = if (string(l.peek())) l.take() else null;
+            c.marker = try graph.marker(&l);
             c.series = if (style(l.peek()) != null) try graph.description(&l) else null;
-            if (string(l.peek())) c.marker = l.take();
+            if (c.marker == null) c.marker = try graph.marker(&l);
         } else if (eq(op, "next")) {
             const c = try graph.optionalName(&l);
             _ = l.accept("at");
@@ -609,11 +654,11 @@ const Graph = struct {
                 try graph.body.print("box invis wid 0 ht {d}*textht{s} at {s}\n", .{ text.count, text.content, xy });
             } else {
                 const v = try graph.val(&l);
-                const format = if (string(l.peek())) l.take() else "";
+                const format = try graph.stringValue(&l);
                 try l.expect("at");
                 const xy = try graph.pair(&l);
-                if (format.len > 0) {
-                    return graph.body.print("\"{s}\" at {s}\n", .{ try graph.expr.formatted(unquote(format), v), xy });
+                if (format) |fmt| {
+                    return graph.body.print("\"{s}\" at {s}\n", .{ try graph.expr.formatted(fmt, v), xy });
                 }
                 try graph.body.print("\"{s}{f}\" at {s}\n", .{ if (v < 0) "\\" else "", g(v), xy });
             }
@@ -626,20 +671,30 @@ const Context = struct {
     out: *Writer,
     lib: ?Str,
     vars: pic.Variables = .{},
+    quantum: pic.P = .{},
     defs: @import("pic/expand.zig").Definitions = .{},
     fn picture(c: *Context, source: Str) !void {
         const a = c.alloc;
         var body = Writer.Allocating.init(a);
-        const template = Graph{ .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars } };
+        inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
+            if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
+        }
+        const template = Graph{ .previous_quantum = &c.quantum, .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars } };
         var graph = template;
         const data = try c.defs.expand(c.io, a, source, 0);
         var input = Lexer{ .rest = data };
         while (input.peek().len != 0) {
             if (input.accept(";")) continue;
             if (input.accept("graph")) {
-                try graph.render(c.out, body.written());
-                body.clearRetainingCapacity();
-                graph = template;
+                if (graph.code) {
+                    try graph.render(c.out, body.written());
+                    body.clearRetainingCapacity();
+                    const height = graph.height;
+                    const width = graph.width;
+                    graph = template;
+                    graph.height = height;
+                    graph.width = width;
+                }
                 graph.name = input.take();
                 const start = input.rest;
                 while (input.peek().len != 0 and !eq(input.peek(), ";")) _ = input.take();

@@ -117,10 +117,42 @@ grid x from A 10 to 30 by 10 from B 1 to 3
 .G2
 GRAPH
 compare_diagram grap -l
+cat >"$tmp/input" <<'GRAPH'
+.G1
+frameht=3; framewid=6
+coord x 0,10 y 0,10
+graph First
+draw dashed
+1 2
+2 4
+graph Second with .sw at First.se + (0.5,0)
+1 2
+.G2
+.G1
+1 2
+.G2
+.G1
+draw solid
+.G2
+GRAPH
+compare_diagram grap -l
+printf '.G1\ndraw sprintf("x=%%g",5) dashed\n1 2\n2 4\n.G2\n' >"$tmp/input"
+compare_diagram grap -l
+printf '.G1\nprint frameht+framewid\nprint sprintf("n=%%g",2)\nprint ticklen\n.G2\n' >"$tmp/input"
+"$PLAN9/bin/grap" -l <"$tmp/input" >"$tmp/ref" 2>"$tmp/points"
+"$nine" grap -l <"$tmp/input" >"$tmp/got" 2>"$tmp/shapes"
+cmp "$tmp/ref" "$tmp/got"
+cmp "$tmp/points" "$tmp/shapes"
 while IFS= read -r statement; do
     printf '.G1\ncoord x 0,100 y 0,100\n%s\n.G2\n' "$statement" >"$tmp/input"
     compare_diagram grap -l
 done <<'GRAPH'
+frame ht frameht+1 wid framewid*2
+line from (1+2),3 to 4,5
+plot 3 "%.1f" size + 2 at 1,2
+plot 3 sprintf("v=%g",6) at 1,2
+ticks left at 1 sprintf("A%g",2),3 "x"
+ticks top from 1 to 2 sprintf("x%g",3)
 ticks bottom at 1,2 at 3,4
 ticks bottom at 2 "hi",4,6 at 7,8
 ticks top at 1,2 bottom at 5,6
