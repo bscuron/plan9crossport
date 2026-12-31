@@ -199,7 +199,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .core => return @import("core.zig").run(io, alloc, env, args, out),
         .src => return @import("src.zig").run(io, alloc, user, env, args, out),
         .seq => return @import("seq.zig").run(args, out),
-        .ascii => return @import("ascii.zig").run(args, out),
+        .ascii => return @import("ascii.zig").run(if (direct != null) self else argv[0], args, out),
         .unicode => return @import("text.zig").unicode(args, out),
         .unutf => return @import("text.zig").unutf(io, out),
         .strings => return @import("text.zig").strings(io, args, out),

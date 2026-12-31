@@ -483,6 +483,8 @@ compare seq -w -f '  % 5g' -1 1
 compare seq -f '%+ g' -0 1
 compare ascii
 compare ascii -8b2
+compare ascii -8b36
+compare ascii -b0x10 -c 7f a0 ff 100
 compare ascii -n é
 compare ascii -dt 65 66 255
 compare unicode -n 'A日😀' 'λ'
