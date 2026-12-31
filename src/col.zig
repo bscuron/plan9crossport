@@ -59,7 +59,7 @@ const Page = struct {
             if (!forward and p.y == p.origin) return;
             const old = p.rowAt(p.y);
             old.clearRetainingCapacity();
-            try old.appendSlice(p.alloc, p.line.items);
+            try old.appendSlice(p.alloc, std.mem.sliceTo(p.line.items, 0));
             p.y = if (forward) p.y + 1 else p.y - 1;
             p.high = @max(p.high, p.y);
             const new = p.rowAt(p.y);
@@ -82,6 +82,7 @@ const Page = struct {
         }
         while (p.col < p.x) {
             if (p.offset == p.line.items.len) try p.line.append(p.alloc, ' ');
+            if (p.line.items[p.offset] == 0) p.line.items[p.offset] = ' ';
             if (p.line.items[p.offset] == '\x08') p.col -|= 1 else p.col += 1;
             p.offset += 1;
         }
@@ -90,13 +91,19 @@ const Page = struct {
         const n = try std.unicode.wtf8Encode(c, &buf);
         if (p.offset == p.line.items.len) {
             try p.line.appendSlice(p.alloc, buf[0..n]);
-        } else if (p.last or p.line.items[p.offset] == ' ') {
+        } else if (p.last or p.line.items[p.offset] == ' ' or p.line.items[p.offset] == 0) {
             if (p.offset + n > p.line.items.len) try p.line.resize(p.alloc, p.offset + n);
             @memcpy(p.line.items[p.offset..][0..n], buf[0..n]);
         } else {
-            // Keep the oldest character first, followed by newest overstrike.
+            // Plan 9's outc stores an overstrike as one char, unlike
+            // ordinary runes and -b replacements which use runetochar.
+            // A zero low byte terminates the row when it is stored.
             try p.line.insert(p.alloc, p.offset + 1, '\x08');
-            try p.line.insertSlice(p.alloc, p.offset + 2, buf[0..n]);
+            try p.line.insert(p.alloc, p.offset + 2, @truncate(c));
+            p.offset = 0;
+            p.col = 0;
+            p.x += 1;
+            return;
         }
         p.x += n;
     }
