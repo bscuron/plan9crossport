@@ -122,7 +122,7 @@ pub const Page = struct {
         var page = Page{};
         var output = Io.Writer.Allocating.init(a);
         const w = &output.writer;
-        try w.writeAll(".na\n.in 5n\n");
+        try w.writeAll(".na\n.in 5n\n.nr PD 1\n");
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;
@@ -177,16 +177,21 @@ pub const Page = struct {
                 indent = 5;
                 width = 5;
                 paragraph_space = true;
+                try w.writeAll(".nr PD 1\n");
                 level = 0;
                 if (!heading) try w.writeAll(".fi\n.in 5n\n.sp\n") else try w.writeAll(".fi\n.in 5n\n");
                 try w.print(".ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
                 heading = true;
+                try w.writeAll(".ns\n");
                 continue;
             }
             if (starts(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
                 width = 5;
                 try w.print(".in {d}n\n", .{indent});
-                if (!heading and paragraph_space) try w.writeAll(".sp\n");
+                if (definition_heading != null) {
+                    // A custom macro reads the paragraph distance at invocation.
+                    try w.writeAll(".sp \\\\n(PD\n");
+                } else if (!heading and paragraph_space) try w.writeAll(".sp\n");
                 heading = true;
                 continue;
             }
@@ -253,6 +258,7 @@ pub const Page = struct {
             }
             if (eq(cmd, "PD") or eq(cmd, "PD0")) {
                 paragraph_space = !eq(cmd, "PD0") and (std.fmt.parseFloat(f64, std.mem.trimEnd(u8, rest, "v")) catch 1) >= 0.5;
+                try w.print(".nr PD {d}\n", .{@intFromBool(paragraph_space)});
                 continue;
             }
             if (eq(cmd, "TP") or eq(cmd, "IP") or eq(cmd, "HP")) {
@@ -347,7 +353,7 @@ pub const Page = struct {
         @memcpy(buf[70 - last ..], right[0..last]);
         try w.print("{s}\n", .{std.mem.trimEnd(u8, &buf, " ")});
     }
-    pub fn decorate(p: Page, io: Io, a: Allocator, body: Str, compact: bool, out: *Io.Writer) !void {
+    pub fn decorate(p: Page, io: Io, a: Allocator, body: Str, compact: bool, already_flushed: bool, out: *Io.Writer) !void {
         const date = @import("calendar.zig").DosTime.pack(io, null, Io.Timestamp.now(io, .real).toSeconds()).date;
         const stamp = try std.fmt.allocPrint(a, "(printed {d}/{d}/{d:0>2})", .{ (date >> 5) & 15, date & 31, (1980 + (date >> 9)) % 100 });
         var rest = std.mem.trim(u8, body, "\n");
@@ -371,11 +377,14 @@ pub const Page = struct {
             }
             if (compact) {
                 if (!blank) try out.writeByte('\n');
-            } else for (n..capacity + 3) |_| try out.writeByte('\n');
+            } else {
+                const trailing: usize = if (number > 1 and n == 0) 0 else 3;
+                for (n..capacity + trailing) |_| try out.writeByte('\n');
+            }
             try banner(out, try std.fmt.allocPrint(a, "Page {d}", .{number}), p.manual, stamp);
-            try out.writeAll(if (compact) "\n" else "\n\n\n");
+            try out.writeAll(if (compact) "\n" else if (number > 1 and n == 0) "\n\n\n\n\n\n" else "\n\n\n");
             rest = std.mem.trimStart(u8, rest, "\n");
-            if (rest.len == 0) break;
+            if (rest.len == 0 and (compact or !already_flushed or n < capacity)) break;
             number += 1;
         }
     }
