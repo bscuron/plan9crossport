@@ -448,8 +448,8 @@ const Window = struct {
         w.doc.stamp = null;
         w.doc.generation +%= 1;
     }
-    // Match winsettag1. Rebuild only when the file menu state changes
-    // so that hand edits to the generated area survive unrelated redraws.
+    // Match winsettag1. Invalidate the generated words when a keyboard
+    // edit touches them. Keep the user's command suffix after the bar.
     fn syncMenu(w: *Window, a: Alloc) !void {
         const menu_enabled = w.file_menu and !w.isdir and !std.mem.endsWith(u8, w.tag.items[0..w.name_len], "+Errors");
         const undo = menu_enabled and w.doc.revision > 0;
@@ -459,11 +459,13 @@ const Window = struct {
             (@as(u4, @intFromBool(put)) << 2) | (@as(u4, @intFromBool(w.isdir)) << 3);
         if (w.menu_state == state) return;
         var buf: [64]u8 = undefined;
-        const menu = try std.fmt.bufPrint(&buf, " Del Snarf{s}{s}{s}{s} |", .{
+        const missing_bar = std.mem.findScalar(u8, w.tag.items[w.name_len..], '|') == null;
+        const menu = try std.fmt.bufPrint(&buf, " Del Snarf{s}{s}{s}{s} |{s}", .{
             if (undo) @as(Str, " Undo") else "",
             if (redo) @as(Str, " Redo") else "",
             if (put) @as(Str, " Put") else "",
             if (w.isdir) @as(Str, " Get") else "",
+            if (missing_bar and w.doc.revision == 0) @as(Str, " Look ") else "",
         });
         const old = w.bar();
         try w.tag.replaceRange(a, w.name_len, old - w.name_len, menu);
@@ -3865,8 +3867,17 @@ const View = struct {
             header.origin = 0;
             header.dot = zero;
         } else if (v.tagging) {
-            try w.?.changeTag(h, lo, hi, insert, 'K');
-            w.?.tag_dot = zero;
+            const file = w.?;
+            const menu_edit = lo < file.bar() and (hi > file.name_len or lo > file.name_len);
+            try file.changeTag(h, lo, hi, insert, 'K');
+            if (menu_edit) file.menu_state = null;
+            const caret = lo + insert.len;
+            const suffix = !menu_edit and lo >= file.bar();
+            file.tag_dot = .{ .start = caret, .end = caret };
+            try file.syncMenu(h.a);
+            v.cursor = if (suffix) file.tag_dot.end else caret;
+            v.clampTag(file.tag.items);
+            return;
         } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
         v.cursor = lo + insert.len;
     }
@@ -7059,7 +7070,7 @@ test "Acme edits the full path and generated file menu directly with independent
     try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 2 });
     try v.key('x');
-    try t.expect(std.mem.startsWith(u8, w.tag.items, "my λ file Dxel"));
+    try t.expectEqualStrings("my λ file Del Snarf | Look ", w.tag.items);
     try t.expect(!w.doc.dirty);
     try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 3 });
     try v.mouse(.{ .buttons = 0, .x = View.gutter, .y = y, .time = 4 });
@@ -8453,4 +8464,34 @@ test "Acme event menu follows the last reader, data clunk ends nomark and backsp
     try w.write(&h, .body, "end");
     try w.history(&h, false);
     try t.expectEqualStrings("zaβ", w.doc.body.items);
+}
+
+
+test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try h.create("file");
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    try v.key(23);
+    try v.key(23);
+    try t.expectEqualStrings("file Del Snarf | Look ", w.tag.items);
+    try w.replace(&h, zero, "z");
+    try w.syncMenu(a);
+    v.cursor = w.tag.items.len;
+    try v.key(23);
+    try v.key(23);
+    try t.expectEqualStrings("file Del Snarf Undo Put |", w.tag.items);
+    try w.write(&h, .tag, " custom");
+    try w.control(&h, "nomenu");
+    v.cursor = w.name_len + 4;
+    try v.key(8);
+    try t.expectEqualStrings("file Del Snarf | custom", w.tag.items);
 }
