@@ -679,7 +679,7 @@ const Formatter = struct {
         word[0].word = (f.position > 0 or (word[0].control and f.line.items.len != 0)) and f.pending != 0;
         // Preserve word boundaries preceding a device control, even for
         // successive zero-width words separated by narrow spaces.
-        if (word[0].control and f.pending > 0) {
+        if (f.fill and word[0].control and f.pending > 0) {
             const space = try f.d.width(word[0].style, " ", false);
             if (space > 0) word[0].space_count = @intCast(std.math.clamp(@divTrunc(f.pending, space), 1, 255));
         }
@@ -1245,10 +1245,13 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     try f.init();
     try f.strings.put(a, "9", root);
     if (mode == .device) {
-        const fonts = try std.fs.path.join(a, &.{ root, "troff", "font", "devutf", "LuxiSans" });
-        if (Io.Dir.cwd().access(io, fonts, .{})) {
-            for ([_]Str{ "LuxiSans", "LuxiSans-Oblique", "LuxiSans-Bold", "LuxiSans-BoldOblique", "LuxiMono" }, [_]Str{ "R", "I", "B", "BI", "L" }, 1..) |font_name, label, pos| try f.mount(pos, label, font_name);
-        } else |_| {}
+        const macro = try std.fs.path.join(a, &.{ root, "tmac", "tmac.an" });
+        const definitions = Io.Dir.cwd().readFileAlloc(io, macro, a, .limited(1024 * 1024)) catch "";
+        var lines = std.mem.splitScalar(u8, definitions, '\n');
+        while (lines.next()) |line| {
+            if (!starts(line, ".fp ")) break;
+            try f.request(line, 0);
+        }
     }
     if (terminal) {
         f.manual_pages = !compact;

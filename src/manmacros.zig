@@ -45,7 +45,7 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
         const page = macroArg(&rest);
         const sec = macroArg(&rest);
         const suffix = macroArg(&rest);
-        if (!terminal) return try std.fmt.allocPrint(a, "\\f2\\X\x07html manref start {s} ({s})\x07{s}\\f1({s})\\X\x07html manref end {s} ({s})\x07{s}", .{ page, sec, page, sec, page, sec, suffix });
+        if (!terminal) return try std.fmt.allocPrint(a, "\\f2\\X\x07html manref start {s} ({s})\x07{s}\\^\\f1({s})\\X\x07html manref end {s} ({s})\x07{s}", .{ page, sec, page, sec, page, sec, suffix });
         return try std.fmt.allocPrint(a, "{s}({s}){s}", .{ page, sec, suffix });
     }
     if (eq(cmd, "HR")) {
@@ -88,7 +88,9 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
                 'R' => '1',
                 else => '5',
             };
-            try output.writer.print("\\f{c}{s}", .{ face, macroArg(&rest) });
+            const part = macroArg(&rest);
+            try output.writer.print("\\f{c}{s}", .{ face, part });
+            if (rest.len != 0 and (cmd[0] == 'I' or cmd[1] == 'I')) try output.writer.writeAll("\\^");
         }
         try output.writer.writeAll("\\f1");
         return output.written();

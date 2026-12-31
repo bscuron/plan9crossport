@@ -102,6 +102,13 @@ compare troff
 # Exercise the installed section 1 macros and fonts, including page breaks,
 # measured option labels, examples, nested font changes and empty paragraphs.
 export PLAN9="$(cd "$ref/.." && pwd)"
+# Exercise the complete typesetter pipeline, including the selected man/fonts
+# mounts and spacing around an italic manual reference.
+"$ref/man" -t 1 sleep >"$tmp/want"
+"$nine" man -t 1 sleep >"$tmp/have"
+cmp "$tmp/want" "$tmp/have"
+"$(dirname "$nine")/man" -t 1 sleep >"$tmp/have"
+cmp "$tmp/want" "$tmp/have"
 for name in echo basename comm tbl calendar hget look plot sleep tail cat seq p wintext; do
     "$ref/man" -n 1 "$name" >"$tmp/want"
     "$nine" man -n 1 "$name" >"$tmp/have"
