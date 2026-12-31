@@ -4,18 +4,29 @@ set -eu
 ref=${PLAN9:-../plan9port}/bin
 nine=${NINE:-zig-out/bin/9}
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/lines" "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
+trap 'rm -f "$tmp/err" "$tmp/referr" "$tmp/lines" "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
 printf 'a\rb\t\342\202\254\n\000\377\360\237\230\200\302' > "$tmp/input"
 compare() {
     cmd=$1
     shift
     expected=0
     actual=0
-    "$ref/$cmd" "$@" < "$tmp/input" > "$tmp/ref" || expected=$?
-    "$nine" "$cmd" "$@" < "$tmp/input" > "$tmp/got" || actual=$?
+    "$ref/$cmd" "$@" < "$tmp/input" > "$tmp/ref" 2>"$tmp/referr" || expected=$?
+    "$nine" "$cmd" "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err" || actual=$?
     test "$expected" = "$actual" || { echo "$cmd status $actual, expected $expected" >&2; exit 1; }
     cmp "$tmp/ref" "$tmp/got" || { echo "failed $cmd $*" >&2; exit 1; }
+    cmp "$tmp/referr" "$tmp/err"
+    actual=0
+    "$(dirname "$nine")/$cmd" "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err" || actual=$?
+    test "$expected" = "$actual"
+    cmp "$tmp/ref" "$tmp/got"
+    cmp "$tmp/referr" "$tmp/err"
 }
+"$nine"
+test "$(PLAN9="$tmp" "$nine" sh -c 'echo "$PLAN9 ${PATH%%:*}"')" = "$tmp $tmp/bin"
+actual=0
+"$nine" sh -c 'exit 23' || actual=$?
+test "$actual" = 23
 compare echo -n a '' b
 compare echo
 compare zerotrunc

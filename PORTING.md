@@ -43,7 +43,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | --- | ---: | --- |
 | `.github` | 2 | Pending |
 | `acid` | 24 | Pending |
-| `bin/9` | 1 | Pending |
+| `bin/9` | 1 | Partial |
 | `bin/9.rc` | 1 | Pending |
 | `bin/9ar` | 1 | Pending |
 | `bin/9c` | 1 | Pending |

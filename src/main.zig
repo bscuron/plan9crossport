@@ -18,6 +18,10 @@ pub fn main(init: std.process.Init) !u8 {
     const name = if (argv.len > 0) std.fs.path.stem(argv[0]) else "";
     const command = std.meta.stringToEnum(Command, name);
     const args = if (argv.len > 0) argv[1..] else argv;
+    if (command == null and eq(name, "9")) {
+        if (args.len == 0) return 0;
+        if (std.meta.stringToEnum(Command, args[0]) == null) return @import("launcher.zig").external(init, argv[0], args);
+    }
     const status = dispatch(init.io, init.gpa, init.environ_map, command, args, out) catch |err| {
         if (err == error.Usage) {
             std.debug.print("usage: 9 command [args...]\ncommands:", .{});

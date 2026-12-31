@@ -16,6 +16,11 @@ The build installs a copy of the same executable under each command name.
 Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
 use the `.exe` suffix.
 
+With no arguments, `9` exits successfully. Built-in commands take priority.
+For other names it runs an external program with `PLAN9/bin` first on
+`PATH`, using the installation root when `PLAN9` is unset. External programs
+are separate processes and require an installation of their own.
+
 | Command | Behavior |
 | --- | --- |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
