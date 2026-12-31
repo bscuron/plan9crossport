@@ -91,7 +91,7 @@ are separate processes and require an installation of their own.
 | `upas/addhash [-o file] profile scale ...` | Merge weighted Upas profiles and expire stale tokens. |
 | `upas/bayes [-Dk] [-m limit] profiles ... ~ messages ...` | Rank message hashes against mail profiles and report significant keywords. |
 | `dblook name domain` | Resolve face dictionaries and domain aliases in user and distribution face directories. |
-| `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. Interactive windows are pending. |
+| `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. With `PLAN9_DISPLAY=x11`, scroll with the wheel or j/k, right-click for sender and subject, left-click to clear history in -h mode, and press q to quit. |
 | `upas/aliasmail [-df] [-n namefiles] names ...` | Resolve system aliases and local self references. |
 | `upas/filter [-hb] recipient mailbox [regexp mailbox ...]` | Select a local mailbox by sender, header or message pattern and append under an exclusive lock. |
 | `upas/marshal -o draft [-8n] [-s subject] [-C cc] [-t type] [-a file] [-A inline] [recipients ...]` | Compose an offline MIME draft. Use -o - for stdout. Delivery is unavailable. |

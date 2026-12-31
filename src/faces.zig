@@ -194,21 +194,103 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: Args, out: *Io.
     defer screen.deinit();
     if (boxes.items.len == 0 and initload) try boxes.append(a, "mbox");
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var index: i32 = 0;
-    const cols = @divTrunc(width, 54);
+    var messages: std.ArrayList(*const Message) = .empty;
+    const cols: usize = @intCast(@divTrunc(width, 54));
+    const count = cols * @as(usize, @intCast(@divTrunc(height, 84)));
+    const interactive = @import("builtin").os.tag != .windows and eq(env.get("PLAN9_DISPLAY") orelse "", "x11");
     for (boxes.items) |path| {
         const msgs = if (eq(path, "mbox")) try @import("nedmail.zig").remote(io, a, env, user, "mail") else try @import("mailbox.zig").mbox(a, try @import("mail.zig").load(io, a, env, path));
         var n = msgs.len;
-        while (n > 0 and index < cols * @divTrunc(height, 84)) {
+        while (n > 0 and (interactive or messages.items.len < count)) {
             n -= 1;
             const m = &msgs[n];
             if (!history and (try seen.getOrPut(a, address(m))).found_existing) continue;
-            try paint(db, &screen, m, 3 + 54 * @mod(index, cols), 3 + 84 * @divTrunc(index, cols));
-            index += 1;
+            try messages.append(a, m);
         }
     }
-    try mem.writememimage(screen.image, out);
-    return 0;
+    if (!interactive) {
+        try sheet(gpa, db, &screen, messages.items, cols);
+        try mem.writememimage(screen.image, out);
+        return 0;
+    }
+    var win: @import("xwindow.zig") = undefined;
+    try win.open(io, gpa, env, "faces", @intCast(width), @intCast(height));
+    defer win.close();
+    var frame = try mem.Image.init(gpa, screen.image.r, draw.XRGB32);
+    defer frame.deinit();
+    var first: usize = 0;
+    var buttons: u32 = 0;
+    var dirty = true;
+    while (true) {
+        if (dirty) {
+            try sheet(gpa, db, &screen, messages.items[first..@min(first + count, messages.items.len)], cols);
+            try mem.memimagedraw(frame, frame.r, screen.image, draw.ZP, null, draw.ZP, .S);
+            try win.present(frame);
+            dirty = false;
+        }
+        const old = first;
+        const last = messages.items.len -| count;
+        switch (try win.event()) {
+            .close => return 0,
+            .expose => try win.present(frame),
+            .ignored => {},
+            .key => |k| switch (k) {
+                'q', 27, 127, 3 => return 0,
+                0xf00d => first = 0,
+                0xf018 => first = last,
+                0xf00f => first -|= count,
+                0xf013, ' ' => first = @min(last, first + count),
+                0xf00e, 0xf011, 'k' => first -|= cols,
+                0x80, 0xf012, 'j' => first = @min(last, first + cols),
+                else => {},
+            },
+            .mouse => |mouse| {
+                const pressed = mouse.buttons & ~buttons;
+                buttons = mouse.buttons;
+                if (pressed == 8) first -|= cols;
+                if (pressed == 16) first = @min(last, first + cols);
+                if (pressed == 1 and history) {
+                    messages.clearRetainingCapacity();
+                    first = 0;
+                    dirty = true;
+                    try win.label("faces");
+                }
+                if (pressed == 4 and mouse.x >= 0 and mouse.y >= 0) {
+                    const col: usize = @intCast(@divTrunc(mouse.x, 54));
+                    const row: usize = @intCast(@divTrunc(mouse.y, 84));
+                    const n = first + row * cols + col;
+                    if (col >= cols or n >= first + count or n >= messages.items.len) continue;
+                    const m = messages.items[n];
+                    var scratch = std.heap.ArenaAllocator.init(gpa);
+                    defer scratch.deinit();
+                    const temp = scratch.allocator();
+                    try win.label(try std.fmt.allocPrint(temp, "faces - {s} - {s}", .{ address(m), m.field("subject") }));
+                    if (m.remote_id) |id| {
+                        var digest: [20]u8 = undefined;
+                        std.crypto.hash.Sha1.hash(m.raw, &digest, .{});
+                        const path = try std.fmt.allocPrintSentinel(temp, "Mail/mbox/{d}", .{id}, 0);
+                        const attr = try std.fmt.allocPrintSentinel(temp, "digest={x}", .{digest}, 0);
+                        _ = @import("plumb.zig").run(io, gpa, user, env, &.{ "-s", "faces", "-d", "showmail", "-w", "/", "-a", attr, path }) catch |err| {
+                            std.debug.print("faces: showmail: {s}\\n", .{@errorName(err)});
+                            continue;
+                        };
+                    }
+                }
+            },
+        }
+        dirty = dirty or old != first;
+    }
+}
+fn sheet(gpa: Alloc, db: Database, screen: *Raster, messages: []const *const Message, cols: usize) !void {
+    @memset(screen.image.data, 255);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var lookup = db;
+    lookup.a = scratch.allocator();
+    for (messages, 0..) |m, index| {
+        try paint(lookup, screen, m, @intCast(3 + 54 * (index % cols)), @intCast(3 + 84 * (index / cols)));
+        _ = scratch.reset(.retain_capacity);
+    }
 }
 test "decode the pinned two-bit unknown face as a grayscale mask" {
     var im = try bitmap(std.testing.allocator, @embedFile("face/48x48x2/u/unknown.1"));
