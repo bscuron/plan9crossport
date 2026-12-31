@@ -8,11 +8,14 @@ reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin/sed"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 
-def check(*options, data=b"abc\n123\n"):
+def check(*options, data=b"abc\n123\n", existing=None):
     def run(*cmd):
+        output = Path(tmp) / "out"
+        if existing is not None:
+            output.write_bytes(existing)
         result = subprocess.run([*cmd, *options], cwd=tmp, input=data,
                                 capture_output=True, timeout=10)
-        return result.returncode, result.stdout, result.stderr
+        return result.returncode, result.stdout, result.stderr, output.read_bytes() if existing is not None else None
 
     expected = run(reference)
     for cmd in ((nine, "sed"), (nine.with_name("sed"),)):
@@ -74,3 +77,10 @@ with tempfile.TemporaryDirectory() as tmp:
         check("s/z/Z/g", data=b"b" * (n - 2) + b"zz\n")
         check("s/z/ZZ/g", data=b"b" * (n - 4) + b"zz\n")
         check("s/λ/🐈/", data=("λ" * n + "\n").encode())
+
+    # w and s///w share buffered files. Only -l makes short writes
+    # visible to a queued read of the same file before sed exits.
+    for script in ("w out", "s/a/A/w out", "2w out", "w out\ns/a/λ/w out",
+                   "w out\n?", "w out\ns/a/\\1/", "w out\nr out", "r out\nw out"):
+        check(script, existing=b"old")
+        check("-l", script, existing=b"old")
