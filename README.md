@@ -52,6 +52,7 @@ are separate processes and require an installation of their own.
 | `sort [options] [files ...]` | Sort or check lines with numeric, text, month and field keys |
 | `pr [options] [files ...]` | Paginate files in columns with headers and line numbering |
 | `diff [-acefmnbwr] file1 ... file2` | Compare files or directory trees and emit changes or editing scripts |
+| `sed [-gln] [-e script] [-f scriptfile] [files ...]` | Apply editing commands, addresses, and substitutions |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |

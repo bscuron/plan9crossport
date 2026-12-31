@@ -335,3 +335,18 @@ printf ' a  b\n\tc\n' > "$tmp/input"
 printf ' a\tb \n c\n' > "$tmp/created"
 compare diff -b "$tmp/input" "$tmp/created"
 compare diff -w "$tmp/input" "$tmp/created"
+
+printf 'one\ntwo\nthree\nFOUR\naab ab\n' > "$tmp/input"
+compare sed -n '2,4p'
+compare sed '1d; $s/(a+)(b)/\2-\1/g'
+compare sed -n '/two/,/FOUR/{ p; =; }'
+compare sed -g 's/[aeiou]/X/'
+compare sed 'y/oe/OE/'
+compare sed -n '1h; 2,3H; 4{ x; p; }'
+compare sed -n 'N; s/\n/:/p'
+compare sed -e '1q' "$tmp/input"
+compare sed -n -e 's/o/O/g; t print' -e 'd' -e ':print; p'
+compare sed '2a\
+appended'
+compare sed '2,4c\
+changed'
