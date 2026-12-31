@@ -21,11 +21,17 @@ const Objc = struct {
     send: *const anyopaque,
     send_rect: *const anyopaque,
     mode: Id,
+    warp_cursor: ?Warp,
+    const Warp = *const fn (Point) callconv(.c) i32;
     fn load() !Objc {
         var lib = try std.DynLib.open("/usr/lib/libobjc.A.dylib");
         var foundation = try std.DynLib.open("/System/Library/Frameworks/Foundation.framework/Foundation");
         _ = try std.DynLib.open("/System/Library/Frameworks/AppKit.framework/AppKit");
         return .{
+            .warp_cursor = if (std.DynLib.open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")) |cg| blk: {
+                var graphics = cg;
+                break :blk graphics.lookup(Warp, "CGWarpMouseCursorPosition");
+            } else |_| null,
             .class = lib.lookup(@FieldType(Objc, "class"), "objc_getClass") orelse return error.NoRuntime,
             .selector = lib.lookup(@FieldType(Objc, "selector"), "sel_registerName") orelse return error.NoRuntime,
             .send = lib.lookup(*const anyopaque, "objc_msgSend") orelse return error.NoRuntime,
@@ -175,6 +181,22 @@ fn rgbaCursor(dst: [*]u8, stride: usize, c: Cursor) void {
         @memset(pixel[0..3], if (white and !black) 255 else 0);
         pixel[3] = if (black or white) 255 else 0;
     };
+}
+pub fn warp(w: *Cocoa, p: @import("draw.zig").Point) void {
+    if (p.x < 0 or p.y < 0 or p.x >= w.width or p.y >= w.height) return;
+    const move = w.o.warp_cursor orelse return;
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    const screens = w.o.msg(Id, w.o.class("NSScreen"), "screens", .{});
+    const main = w.o.msg(Id, screens, "firstObject", .{});
+    if (main == nil) return;
+    // AppKit's origin is the bottom left of the menu-bar screen.
+    // CoreGraphics uses the top left of that screen, including on Retina.
+    const frame: *const fn (Id, Id) callconv(.c) Rect = @ptrCast(@alignCast(w.o.send_rect));
+    const height = frame(main, w.o.selector("frame")).size.height;
+    const point = Point{ .x = @floatFromInt(p.x), .y = @floatFromInt(@as(i32, w.height) - p.y) };
+    const absolute = w.o.msg(Point, w.window, "convertPointToScreen:", .{point});
+    _ = move(.{ .x = absolute.x, .y = height - absolute.y });
 }
 pub fn setCursor(w: *Cocoa, shape: ?Cursor) !void {
     const o = w.o;
