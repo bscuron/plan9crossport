@@ -243,7 +243,6 @@ const Editor = struct {
 };
 pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return error.Usage;
-    if (@import("builtin").os.tag == .windows) return error.DisplayUnavailable;
     var editor = Editor{ .a = a };
     defer editor.deinit();
     var filename: std.ArrayList(u8) = .empty;
@@ -252,7 +251,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
         try editor.load(io, args[0]);
         try filename.appendSlice(a, args[0]);
     }
-    var win: @import("xwindow.zig") = undefined;
+    var win: @import("window.zig").Window = undefined;
     try win.open(io, a, env, "paint", width, height);
     defer win.close();
     var screen = try Image.init(a, d.Rect(0, 0, width, height), d.XRGB32);

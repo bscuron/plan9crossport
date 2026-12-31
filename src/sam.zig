@@ -591,7 +591,7 @@ const Terminal = struct {
     const Font = @import("font.zig").Font;
     const Image = @import("memdraw.zig").Image;
     const draw = @import("draw.zig");
-    const X = @import("xwindow.zig");
+    const X = @import("window.zig").Window;
     const top = 124;
     menu: *Menu,
     font: *Font,
@@ -768,7 +768,6 @@ const Terminal = struct {
     }
 };
 pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args) !u8 {
-    if (@import("builtin").os.tag == .windows) return error.NoDisplay;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();

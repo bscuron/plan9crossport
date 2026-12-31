@@ -16,6 +16,20 @@ The build installs the reference manuals in `man/` and the word list,
 units database and fortunes in `lib/`. Set `PLAN9` to use data from another
 installation. Without it, these three databases are built into the executable.
 
+Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows or
+`PLAN9_DISPLAY=win32` for native Win32 windows. This enables interactive
+`devdraw`, `sam`, `acme`, `faces` and document viewers. `paint` launches a
+window directly. The Windows backend displays top-down 32-bit memory images
+through GDI and uses the Win32 message queue for input. Its client size is
+fixed. Windows builds have been cross-compiled only. Without `NAMESPACE`,
+graphical Acme on Windows runs without its 9P service. `9term` still needs
+X11 and a Unix PTY.
+
+```powershell
+$env:PLAN9_DISPLAY = "win32"
+.\zig-out\bin\9.exe sam README.md
+```
+
 The build installs a copy of the same executable under each command name.
 Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
 use the `.exe` suffix.
@@ -92,7 +106,7 @@ are separate processes and require an installation of their own.
 | `upas/addhash [-o file] profile scale ...` | Merge weighted Upas profiles and expire stale tokens. |
 | `upas/bayes [-Dk] [-m limit] profiles ... ~ messages ...` | Rank message hashes against mail profiles and report significant keywords. |
 | `dblook name domain` | Resolve face dictionaries and domain aliases in user and distribution face directories. |
-| `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. With `PLAN9_DISPLAY=x11`, scroll with the wheel or j/k, right-click for sender and subject, left-click to clear history in -h mode, and press q to quit. |
+| `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. With the graphical backend enabled, scroll with the wheel or j/k, right-click for sender and subject, left-click to clear history in -h mode, and press q to quit. |
 | `upas/aliasmail [-df] [-n namefiles] names ...` | Resolve system aliases and local self references. |
 | `upas/filter [-hb] recipient mailbox [regexp mailbox ...]` | Select a local mailbox by sender, header or message pattern and append under an exclusive lock. |
 | `upas/marshal -o draft [-8n] [-s subject] [-C cc] [-t type] [-a file] [-A inline] [recipients ...]` | Compose an offline MIME draft. Use -o - for stdout. Delivery is unavailable. |
@@ -159,7 +173,7 @@ are separate processes and require an installation of their own.
 | `lpdaemon` | Receive a single Plan 9 or BSD line-printer connection on standard input and output for a local generic queue |
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
-| Image viewing | Set `PLAN9_DISPLAY=x11` for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
+| Image viewing | Enable the graphical backend for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
 | `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images |
 | `proof [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with Times fonts and vector graphics to a stream of compressed Plan 9 images |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
@@ -186,28 +200,28 @@ are separate processes and require an installation of their own.
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
 | `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11 terminal for a command or the default shell. Escape toggles hold, arrow keys edit and scroll, middle click sends selected text |
-| `paint [file]` | Edit a native image in X11. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, q to exit |
+| `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, q to exit |
 | `ico [-dm] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) as a stream of native images, or build an indexed icon collection |
 | `jpg [-39cdefFJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures, paired fields and concatenated field movies, with YCbCr or RGB dithering |
 | `yuv` | Convert 8-bit or 10-bit PAL and NTSC Abekas frames |
 | `bmp` | Convert Windows bitmaps with indexed, RGB, bitfield or run-length encoding |
-| `gif`, `togif` | Play animated GIFs in X11, convert the first frame and write multi-frame GIFs with transparency |
+| `gif`, `togif` | Play animated GIFs in a native window, convert the first frame and write multi-frame GIFs with transparency |
 | `mk` | Evaluate mkfiles with includes, variables, virtual targets, pattern rules and `-n` dry runs. Recipes use sh on Unix and the bundled rc on Windows. |
 | `9ar`, `9c`, `9l` | Invoke the native archiver, compiler and linker with Plan 9 options |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
 | `B`, `E` | Open paths at an optional line in sam or via plumbing. E waits for the first file to change. |
 | `bundle` | Generate a self-extracting shell archive of text files |
 | `sam -d`, `ssam` | Apply addressed edits, substitutions, loops and undo across text buffers |
-| `sam` | Graphical file and command panes with `PLAN9_DISPLAY=x11`. Escape switches input focus |
+| `sam` | Graphical file and command panes with graphics enabled. Escape switches input focus |
 | `samsave` | Save recovered editor text with a prompt or `-f` |
 | `web`, `osxvers` | Launch a browser for links or local files and report the macOS compiler flag |
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme` | Serve in-memory editor windows over 9P in the current namespace. Set `PLAN9_DISPLAY=x11` for keyboard editing, mouse selection and scrolling. Ctrl-N creates a window and Ctrl-W cycles windows. Ctrl-S saves a named window. Middle-click Put or Get to save or reload. |
+| `acme` | Serve in-memory editor windows over 9P in the current namespace. Enable the graphical backend for keyboard editing, mouse selection and scrolling. Ctrl-N creates a window and Ctrl-W cycles windows. Ctrl-S saves a named window. Middle-click Put or Get to save or reload. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
-| `devdraw` | Serve the window system protocol on standard I/O offscreen or in a local 24-bit X11 window with `PLAN9_DISPLAY=x11` |
+| `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `quote1`, `quote2` | Find previous commands in the current window and rerun the latest match with rc |
 | `idiff` | Interactively merge two files with diff and rc |
