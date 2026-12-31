@@ -137,3 +137,12 @@ hidden-window restoration passed on both managers.
   (1,1) hotspot and 149 visible pixels and its first window's origin
   was (3,3). Zig rejected the flags. The hints test now checks both
   managers. Debug traces use Zig's own X11 event diagnostics.
+* RIO-W7. Like the App fixture on X11, a nonterminal Windows test
+  client launched with a shell redirection should appear immediately
+  after choosing New. The old controller timed out waiting for it.
+  Windows now runs commands with shell operators through COMSPEC and
+  checks child membership in rio's job before attaching their windows.
+  The Windows controller exercises tiling, movement and Shift-Delete
+  on that child. Windows uses the command name to identify terminal
+  programs because its shared window class does not expose WM_CLASS.
+  Wrappers with arbitrary names may not trigger the terminal sweep.

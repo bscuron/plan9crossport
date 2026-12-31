@@ -7,7 +7,7 @@ const HDC = win.HDC;
 const Wide = [*:0]const u16;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const menu_class = wide("Plan9RioMenu");
-pub const Ui = struct { areas: []const Rect, desktop: u8, grey: bool, count: u8, active: ?HWND, hidden: []const HWND };
+pub const Ui = struct { sweep_new: bool = true, areas: []const Rect, desktop: u8, grey: bool, count: u8, active: ?HWND, hidden: []const HWND };
 const Point = extern struct { x: i32, y: i32 };
 const monitors = @import("riomonitors.zig");
 const Rect = monitors.Rect;
@@ -447,7 +447,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         if (sel != null and state.button == 0x204) last_action = sel.?;
         const id = if (sel) |index| state.items[index].id else 0;
         cancel(host);
-        if (id == 1) {
+        if (id == 1 and ui.sweep_new) {
             sweep(host, id);
         } else if (id != 0) _ = SendMessageW(host, 0x111, id, -1);
         return 0;

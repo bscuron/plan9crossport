@@ -113,7 +113,7 @@ pub const Frame = struct {
             }
         }
     }
-    fn scrollLines(f: *const Frame, pt: Point) i32 {
+    pub fn scrollLines(f: *const Frame, pt: Point) i32 {
         if (pt.y < f.r.min.y) return -@divTrunc(f.r.min.y - pt.y, f.font.height) - 1;
         if (pt.y > f.r.max.y) return @divTrunc(pt.y - f.r.max.y, f.font.height) + 1;
         return 0;
