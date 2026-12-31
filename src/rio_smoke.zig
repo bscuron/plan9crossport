@@ -1,4 +1,4 @@
-// Private Win32 clients for rio. Only send commands to the process we started.
+// Use only on a disposable desktop. Rio manages independent applications.
 const std = @import("std");
 const win = std.os.windows;
 const HWND = win.HWND;
@@ -118,9 +118,9 @@ pub fn main(init: std.process.Init) !void {
         cleanup(other_title);
         _ = independent.wait(init.io) catch {};
     }
-    const outsider = try waitForClient(other_title, null);
+    const first = try waitForClient(other_title, null);
     var before: Rect = undefined;
-    if (GetWindowRect(outsider, &before) == 0) return error.NoIndependentWindow;
+    if (GetWindowRect(first, &before) == 0) return error.NoIndependentWindow;
     var rio = try std.process.spawn(init.io, .{ .argv = &.{ args[1], "-virtuals", "2", "-term", command } });
     defer if (rio.id) |id| {
         _ = TerminateProcess(id, 1);
@@ -129,8 +129,7 @@ pub fn main(init: std.process.Init) !void {
     const w = try manager(GetProcessId(rio.id.?));
     defer cleanup(title);
     std.debug.print("rio started\n", .{});
-    const first = try newClient(w, title, null);
-    const second = try newClient(w, title, first);
+    const second = try newClient(w, title, null);
     std.debug.print("two clients opened\n", .{});
     Sleep(500);
     try tile(w, first, second);
@@ -144,11 +143,16 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("hide and restore passed\n", .{});
     try send(w, 102);
     try visible(first, second, 0);
-    var after: Rect = undefined;
-    if (IsWindowVisible(outsider) == 0 or GetWindowRect(outsider, &after) == 0 or !std.meta.eql(before, after)) return error.IsolationFailed;
+    std.debug.print("independent client managed on desktop switch\n", .{});
     try send(w, 101);
     try visible(first, second, 2);
     std.debug.print("desktop switch passed\n", .{});
+    // Never close an unknown client, even if another program took focus.
+    if (GetForegroundWindow() != second) try send(w, 3);
+    for (0..100) |_| {
+        if (GetForegroundWindow() == second) break;
+        Sleep(50);
+    } else return error.UnexpectedFocus;
     try send(w, 4);
     for (0..100) |_| {
         if ((IsWindow(first) != 0) != (IsWindow(second) != 0)) break;
@@ -163,6 +167,10 @@ pub fn main(init: std.process.Init) !void {
         Sleep(50);
     } else return error.ExitFailed;
     if (!(try rio.wait(init.io)).success()) return error.RioFailed;
-    if (IsWindowVisible(remaining) == 0 or IsWindowVisible(outsider) == 0) return error.ExitRestoreFailed;
-    std.debug.print("isolation, delete and exit restore passed\n", .{});
+    if (IsWindowVisible(remaining) == 0) return error.ExitRestoreFailed;
+    if (remaining == first) {
+        var after: Rect = undefined;
+        if (GetWindowRect(first, &after) == 0 or !std.meta.eql(before, after)) return error.GeometryNotRestored;
+    }
+    std.debug.print("delete and exit restore passed\n", .{});
 }
