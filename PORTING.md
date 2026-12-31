@@ -154,7 +154,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
-| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching, strings, ellipses, arcs, lines and polygons. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Native macOS and Windows text clipboards. Resize, window stacking and macOS and Windows runtime testing pending) |
+| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching, strings, ellipses, arcs, lines and polygons. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Local X11, native macOS and Windows text clipboards. Resize, window stacking and macOS and Windows runtime testing pending) |
 | `src/cmd/dial.c` | 1 | Partial (TCP and Unix full-duplex transfer, -e and common service names. UDP and address diagnostics pending) |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |

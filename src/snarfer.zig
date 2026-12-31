@@ -133,3 +133,56 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
 test {
     _ = @import("winclip.zig");
 }
+
+// Graphical clients keep their X11 selection alive on a separate connection.
+// The worker owns the byte copy until another client replaces the selection
+// or the application closes. Reads never steal ownership.
+pub const Owner = struct {
+    w: Window,
+    clip: Clipboard,
+    task: Io.Group = .init,
+    pub fn start(io: Io, a: Alloc, env: *const std.process.Environ.Map, data: Str) !*Owner {
+        const self = try a.create(Owner);
+        errdefer a.destroy(self);
+        self.* = .{ .w = undefined, .clip = undefined };
+        try self.w.openHidden(io, a, env);
+        errdefer self.w.close();
+        if (data.len > self.w.limit - 24) return error.LargeClipboard;
+        self.clip = try Clipboard.init(a, &self.w);
+        try self.clip.values.appendSlice(a, data);
+        errdefer self.clip.values.deinit(a);
+        try self.w.request(22, 0, &.{ self.w.id, self.clip.selection, 0 }, "");
+        try self.w.request(23, 0, &.{self.clip.selection}, "");
+        try self.w.output.interface.flush();
+        const reply = try receive(&self.w);
+        if (reply[0] != 1 or word(&reply, 8) != self.w.id) return error.NoSelection;
+        try self.task.concurrent(io, serve, .{self});
+        return self;
+    }
+    fn serve(self: *Owner) Io.Cancelable!void {
+        while (true) {
+            const msg = receive(&self.w) catch return;
+            switch (msg[0] & 127) {
+                17, 29 => return,
+                30 => self.clip.send(&msg) catch return,
+                else => {},
+            }
+        }
+    }
+    pub fn stop(self: *Owner) void {
+        const a = self.clip.a;
+        self.task.cancel(self.w.io);
+        self.w.close();
+        self.clip.values.deinit(a);
+        a.destroy(self);
+    }
+};
+pub fn read(io: Io, a: Alloc, env: *const std.process.Environ.Map, out: *std.ArrayList(u8)) !void {
+    var w: Window = undefined;
+    try w.openHidden(io, a, env);
+    defer w.close();
+    var clip = try Clipboard.init(a, &w);
+    defer clip.values.deinit(a);
+    if (!try clip.fetch(clip.utf8)) _ = try clip.fetch(string);
+    std.mem.swap(std.ArrayList(u8), out, &clip.values);
+}
