@@ -170,6 +170,7 @@ pub const Command = enum {
     toppm,
     ppm,
     png,
+    yuv,
     bmp,
     gif,
     togif,

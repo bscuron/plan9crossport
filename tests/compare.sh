@@ -800,6 +800,8 @@ printf '\102\115\076\000\000\000\000\000\000\000\066\000\000\000\050\000\000\000
 compare bmp -3
 compare bmp -9
 compare bmp -kc
+dd if=/dev/zero of="$tmp/input" bs=1440 count=486 2>/dev/null
+compare yuv -t
 "$ref/togif" -t 1 "$tmp/lines" > "$tmp/input"
 compare gif -t
 compare gif -9

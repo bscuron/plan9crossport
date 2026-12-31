@@ -212,8 +212,8 @@ fn ppmUsage(format: Format) u8 {
         std.debug.print("usage: gif -39cdektv -W winsize [file.gif ...]\n", .{});
         return 1;
     }
-    if (format == .bmp) {
-        std.debug.print("usage: bmp -39cdektv -W winsize [file.bmp ...]\n", .{});
+    if (format == .bmp or format == .yuv) {
+        std.debug.print("usage: {s} -39cdektv -W winsize [file.{s} ...]\n", .{ @tagName(format), @tagName(format) });
         return 1;
     }
     if (format == .png) {
@@ -223,7 +223,7 @@ fn ppmUsage(format: Format) u8 {
     std.debug.print("usage: ppm -39cdektv -W winsize [file.ppm ...]\n", .{});
     return 1;
 }
-pub const Format = enum { ppm, png, bmp, gif };
+pub const Format = enum { ppm, png, bmp, gif, yuv };
 pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opt = Options{ .indexed = format == .gif };
@@ -261,6 +261,7 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
         var im = switch (format) {
             .ppm => try read(a, data, opt),
             .png => try @import("png.zig").read(a, data, opt),
+            .yuv => try @import("yuv.zig").read(a, data, opt),
             .bmp => try @import("bmp.zig").read(a, data, opt),
             .gif => try @import("gif.zig").read(a, data, opt, if (args.len == 0) "<stdin>" else args[i]),
         };
