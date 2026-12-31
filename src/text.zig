@@ -75,7 +75,11 @@ pub fn unicode(argv: Args, out: *Io.Writer) !u8 {
 pub fn unutf(io: Io, out: *Io.Writer) !u8 {
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    while (try utf.read(&input.interface)) |rune| try out.print("0x{x}\n", .{rune.value});
+    // unutf uses Bgetrune for input and unbuffered print for output.
+    while (utf.read(&input.interface) catch null) |rune| {
+        try out.print("0x{x}\n", .{rune.value});
+        try out.flush();
+    }
     return 0;
 }
 // Upstream writes filenames directly, while spans share an 8 KiB Biobuf.
