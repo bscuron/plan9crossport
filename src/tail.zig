@@ -11,6 +11,12 @@ const Options = struct {
     path: ?[]const u8 = null,
 };
 
+fn hasCount(arg: []const u8) bool {
+    if (arg.len == 0) return false;
+    const index: usize = @intFromBool(arg[0] == '+' or arg[0] == '-');
+    return index < arg.len and std.ascii.isDigit(arg[index]);
+}
+
 fn parse(argv: Args) !Options {
     var args = argv;
     var opts: Options = .{};
@@ -37,8 +43,8 @@ fn parse(argv: Args) !Options {
                 'c', 'n' => {
                     opts.bytes = arg[1] == 'c';
                     number = arg[2..];
-                    if (number.len == 0) {
-                        if (args.len == 0) return error.Usage;
+                    if (!hasCount(number)) {
+                        if (args.len == 0 or !hasCount(args[0])) return error.Usage;
                         number = args[0];
                         args = args[1..];
                     }
@@ -51,21 +57,22 @@ fn parse(argv: Args) !Options {
         }
         if (numbered) return error.ExcessOption;
         numbered = true;
-        if (number.len == 0) return error.Usage;
         opts.from_start = number[0] == '+';
         if (opts.from_start or number[0] == '-') number = number[1..];
-        var end: usize = 0;
-        while (end < number.len and std.ascii.isDigit(number[end])) end += 1;
-        if (end == 0) return error.Usage;
-        opts.count = std.fmt.parseInt(u31, number[0..end], 10) catch return error.TooBig;
+        opts.count = @import("filesystem.zig").number64(number, 0);
+        if (opts.count > std.math.maxInt(i32)) return error.TooBig;
         if (legacy) {
-            var suffix = number[end..];
+            var suffix = std.mem.trimStart(u8, number, "+-0123456789");
             if (suffix.len > 0 and std.mem.findScalar(u8, "bcl", suffix[0]) != null) {
                 if (suffix[0] == 'b') opts.count *= 1024;
                 opts.bytes = suffix[0] != 'l';
                 suffix = suffix[1..];
             }
-            if (std.mem.eql(u8, suffix, "r")) opts.reverse = true else if (std.mem.eql(u8, suffix, "f")) opts.follow = true else if (suffix.len != 0) return error.Usage;
+            if (suffix.len != 0) switch (suffix[0]) {
+                'r' => opts.reverse = true,
+                'f' => opts.follow = true,
+                else => return error.Usage,
+            };
         }
     }
     if (opts.reverse and (opts.bytes or opts.follow or opts.from_start)) return error.IncompatibleOptions;
@@ -102,11 +109,50 @@ fn startOffset(file: Io.File, io: Io, len: u64, n: u64) !u64 {
         if (pos + size == len and block[i - 1] == '\n') i -= 1;
         while (std.mem.findScalarLast(u8, block[0..i], '\n')) |j| {
             remaining -= 1;
-            if (remaining == 0) return pos + j + 1;
+            // reverse() in tail.c seeks to zero when its reverse scan
+            // stops on the first byte of an 8 KiB block.
+            if (remaining == 0) return if (j == 0) 0 else pos + j + 1;
             i = j;
         }
     }
     return 0;
+}
+
+// Walk regular files backwards without retaining the entire output. A line
+// crossing a block boundary is emitted by re-reading its suffix forwards.
+fn reverseFile(file: Io.File, io: Io, len: u64, count: u64, out: *Io.Writer) !void {
+    var pos = len;
+    var end = len;
+    var remaining = count;
+    var block: [8192]u8 = undefined;
+    var spill: [8192]u8 = undefined;
+    while (pos != 0 and remaining != 0) {
+        const size: usize = @intCast(@min(pos, block.len));
+        pos -= size;
+        if (try file.readPositionalAll(io, block[0..size], pos) != size) return error.LengthChanged;
+        var cursor = size;
+        if (end == len and pos + size == len and block[cursor - 1] == '\n') {
+            cursor -= 1;
+            end -= 1;
+        }
+        while (remaining != 0) {
+            const newline = std.mem.findScalarLast(u8, block[0..cursor], '\n');
+            if (newline == null and pos != 0) break;
+            const start = if (newline) |i| i + 1 else 0;
+            try out.writeAll(block[start..cursor]);
+            var offset = pos + cursor;
+            while (offset < end) {
+                const n: usize = @intCast(@min(spill.len, end - offset));
+                if (try file.readPositionalAll(io, spill[0..n], offset) != n) return error.LengthChanged;
+                try out.writeAll(spill[0..n]);
+                offset += n;
+            }
+            try out.writeByte('\n');
+            remaining -= 1;
+            cursor = newline orelse return;
+            end = pos + cursor;
+        }
+    }
 }
 
 fn writeReverse(data: []const u8, out: *Io.Writer) !void {
@@ -125,18 +171,28 @@ fn trim(data: []const u8, opts: Options) []const u8 {
     return data[offset..];
 }
 
+extern "c" fn strerror(code: c_int) [*:0]const u8;
+
+fn zeroError() []const u8 {
+    const builtin = @import("builtin");
+    if (builtin.link_libc) return std.mem.span(strerror(0));
+    return if (builtin.os.tag == .linux) "Success" else "No error";
+}
+
 pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     const opts = parse(argv) catch |err| {
-        std.debug.print("{s}\n", .{switch (err) {
-            error.IncompatibleOptions => "tail: incompatible options: No error",
-            error.ExcessOption => "tail: excess option: No error",
-            error.TooBig => "tail: too big: No error",
-            error.Usage => "usage: tail [-n N] [-c N] [-f] [-r] [+-N[bc][fr]] [file]",
-        }});
+        if (err == error.Usage) {
+            std.debug.print("usage: tail [-n N] [-c N] [-f] [-r] [+-N[bc][fr]] [file]\n", .{});
+        } else std.debug.print("tail: {s}: {s}\n", .{ switch (err) {
+            error.IncompatibleOptions => "incompatible options",
+            error.ExcessOption => "excess option",
+            error.TooBig => "too big",
+            error.Usage => unreachable,
+        }, zeroError() });
         return 1;
     };
     const file = if (opts.path) |path| Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-        std.debug.print("tail: {s}: {s}\n", .{ path, @errorName(err) });
+        std.debug.print("tail: {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
         return 1;
     } else Io.File.stdin();
     defer if (opts.path != null) file.close(io);
@@ -144,6 +200,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     const regular = stat.kind == .file;
     var skip: u64 = if (opts.from_start) opts.count else 0;
     if (regular) {
+        if (opts.reverse) {
+            try reverseFile(file, io, stat.size, opts.count, out);
+            return 0;
+        }
         var offset: u64 = 0;
         if (opts.bytes) {
             if (!opts.from_start and opts.count > stat.size) {
@@ -155,7 +215,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
         } else if (!opts.from_start) offset = try startOffset(file, io, stat.size, opts.count);
         try io.vtable.fileSeekTo(io.userdata, file, offset);
     }
-    const retain = (!regular and !opts.from_start) or opts.reverse;
+    const retain = !regular and !opts.from_start;
     var kept: std.ArrayList(u8) = .empty;
     defer kept.deinit(alloc);
     var threshold: usize = 16384;
