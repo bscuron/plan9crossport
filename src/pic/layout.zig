@@ -19,6 +19,7 @@ pub const Object = struct {
     heads: u2 = 0,
     head_size: P = .{},
     clockwise: bool = false,
+    inside_block: bool = false,
     arc_radius: f64 = 0,
     head_count: usize = 2,
     fn anchor(o: Object, side: Str) P {
@@ -27,17 +28,21 @@ pub const Object = struct {
             if (eq(side, "end")) return if (o.clockwise) o.path[0] else o.path[o.path.len - 1];
         }
         var offset = P{};
-        if (eq(side, "top") or eq(side, "north")) offset.y = 1 else if (eq(side, "bottom") or eq(side, "south")) offset.y = -1 else if (eq(side, "right") or eq(side, "east")) offset.x = 1 else if (eq(side, "left") or eq(side, "west")) offset.x = -1 else if (side.len <= 2) for (side) |ch| switch (ch) {
+        if (eq(side, "top") or eq(side, "north") or eq(side, "t")) offset.y = 1 else if (eq(side, "bottom") or eq(side, "south") or eq(side, "bot") or eq(side, "b")) offset.y = -1 else if (eq(side, "right") or eq(side, "east") or eq(side, "r")) offset.x = 1 else if (eq(side, "left") or eq(side, "west") or eq(side, "l")) offset.x = -1 else if (side.len <= 2) for (side) |ch| switch (ch) {
             'n' => offset.y = 1,
             's' => offset.y = -1,
             'w' => offset.x = -1,
             'e' => offset.x = 1,
             else => {},
         };
+        if (o.kind == .line or o.kind == .arrow or o.kind == .spline) {
+            const a = o.path[0];
+            const b = o.path[o.path.len - 1];
+            if (offset.x != 0 or offset.y != 0) return if (offset.x * (b.x - a.x) + offset.y * (b.y - a.y) > 0) b else a;
+        }
         if ((o.kind == .circle or o.kind == .ellipse or o.kind == .arc) and offset.x * offset.y != 0) offset = offset.mul(0.707);
         const p = o.center.add(.{ .x = o.size.x * offset.x / 2, .y = o.size.y * offset.y / 2 });
-        // Pic stores each resolved corner as a single-precision position.
-        return .{ .x = @as(f32, @floatCast(p.x)), .y = @as(f32, @floatCast(p.y)) };
+        return asPlace(p);
     }
 };
 pub const Bounds = struct {
@@ -108,6 +113,7 @@ pub const Lexer = struct {
             while (n < s.len and (std.ascii.isAlphanumeric(s[n]) or s[n] == '_')) n += 1;
         } else if (std.ascii.isDigit(ch) or (ch == '.' and s.len > 1 and std.ascii.isDigit(s[1]))) {
             while (n < s.len and (std.ascii.isDigit(s[n]) or s[n] == '.')) n += 1;
+            if (n + 2 <= s.len and Layout.ordinal(s[0 .. n + 2]) != null) n += 2;
             if (n < s.len and (s[n] == 'e' or s[n] == 'E')) {
                 n += 1;
                 if (n < s.len and (s[n] == '-' or s[n] == '+')) n += 1;
@@ -162,6 +168,10 @@ fn precedence(w: Str) u8 {
 fn quoted(w: Str) bool {
     return w.len >= 2 and w[0] == '"' and w[w.len - 1] == '"';
 }
+// Pic materializes corners and interpolated positions as float-valued places.
+fn asPlace(p: P) P {
+    return .{ .x = @as(f32, @floatCast(p.x)), .y = @as(f32, @floatCast(p.y)) };
+}
 fn dist(d: P) f64 {
     return @sqrt(d.x * d.x + d.y * d.y);
 }
@@ -186,23 +196,53 @@ pub const Layout = struct {
         }
         return null;
     }
+    fn ordinal(word: Str) ?usize {
+        if (eq(word, "first")) return 1;
+        if (word.len < 3 or !std.ascii.isDigit(word[0])) return null;
+        for ([_]Str{ "st", "nd", "rd", "th" }) |suffix| {
+            if (std.mem.endsWith(u8, word, suffix)) return std.fmt.parseInt(usize, word[0 .. word.len - 2], 10) catch null;
+        }
+        return null;
+    }
+    fn prefix(l: *Lexer) ?Str {
+        var ahead = l.*;
+        const word = ahead.take();
+        if (ahead.accept("of")) {
+            l.* = ahead;
+            return word;
+        }
+        return null;
+    }
     fn place(self: *Layout, l: *Lexer) !Object {
         const word = l.take();
         if (eq(word, "Here") or eq(word, "here")) return .{ .kind = .move, .center = self.pos };
-        if (eq(word, "last")) {
-            const k = std.meta.stringToEnum(Kind, l.take()) orelse return error.UnknownPlace;
-            return self.previous(k) orelse error.UnknownPlace;
+        if (eq(word, "last") or ordinal(word) != null) {
+            var n = ordinal(word) orelse 1;
+            const reverse = eq(word, "last") or l.accept("last");
+            if (reverse) while (l.accept("last")) {
+                n +|= 1;
+            };
+            const kind = std.meta.stringToEnum(Kind, l.take()) orelse return error.UnknownPlace;
+            const objects = self.objects.items;
+            for (0..objects.len) |i| {
+                const o = objects[if (reverse) objects.len - 1 - i else i];
+                if (o.inside_block or o.kind != kind) continue;
+                if (n <= 1) return o;
+                n -= 1;
+            }
+            return error.UnknownPlace;
         }
         return self.places.get(word) orelse error.UnknownPlace;
     }
     fn named(self: *Layout, w: Str) bool {
-        return eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.places.contains(w);
+        return ordinal(w) != null or eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.places.contains(w);
     }
     pub fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
         if (self.depth >= 100) return error.TooDeep;
         self.depth += 1;
         defer self.depth -= 1;
         var v: f64 = undefined;
+        const corner = prefix(l);
         if (l.accept("-")) v = -try self.value(l, 4) else if (l.accept("+")) v = try self.value(l, 4) else if (l.accept("(")) {
             v = try self.value(l, 1);
             try l.expect(")");
@@ -210,9 +250,10 @@ pub const Layout = struct {
             const obj = try self.place(l);
             try l.expect(".");
             var key = l.take();
-            const p = obj.anchor(key);
-            if (l.accept(".")) key = l.take();
-            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht")) obj.size.y else if (eq(key, "wid")) obj.size.x else obj.size.x / 2;
+            const has_corner = l.accept(".");
+            const p = if (corner) |side| obj.anchor(side) else if (has_corner) obj.anchor(key) else if (obj.kind == .line or obj.kind == .arrow or obj.kind == .spline) obj.path[0] else obj.center;
+            if (has_corner) key = l.take();
+            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht") or eq(key, "height")) obj.size.y else if (eq(key, "wid") or eq(key, "width")) obj.size.x else if (eq(key, "rad") or eq(key, "radius")) obj.size.x / 2 else return error.UnknownDimension;
         } else {
             const w = l.take();
             if (w.len == 0) return error.Syntax;
@@ -252,6 +293,7 @@ pub const Layout = struct {
         self.depth += 1;
         defer self.depth -= 1;
         var p: P = undefined;
+        const corner = prefix(l);
         var trial = l.*;
         const scalar = if (eq(l.peek(), "(")) self.value(&trial, 1) catch null else null;
         if (scalar != null and trial.accept(",")) {
@@ -259,12 +301,13 @@ pub const Layout = struct {
             p = .{ .x = scalar.?, .y = try self.value(l, 1) };
         } else if (l.accept("(")) {
             p = try self.position(l);
+            if (l.accept(",")) p.y = (try self.position(l)).y;
             try l.expect(")");
         } else if (self.named(l.peek())) {
             const saved = l.*;
             const o = try self.place(l);
-            const side = if (l.accept(".")) l.take() else "";
-            if (eq(side, "x") or eq(side, "y")) {
+            const side = corner orelse if (l.accept(".")) l.take() else "";
+            if (eq(side, "x") or eq(side, "y") or eq(l.peek(), ".")) {
                 l.* = saved;
                 p.x = try self.value(l, 1);
                 try l.expect(",");
@@ -272,11 +315,13 @@ pub const Layout = struct {
             } else p = o.anchor(side);
         } else {
             const x = try self.value(l, 1);
-            if (l.accept("between")) {
+            const angled = l.accept("<");
+            if (angled or l.accept("between")) {
                 const a = try self.position(l);
-                try l.expect("and");
+                try l.expect(if (angled) "," else "and");
                 const b = try self.position(l);
-                p = a.mul(1 - x).add(b.mul(x));
+                if (angled) try l.expect(">");
+                p = asPlace(a.add(b.sub(a).mul(x)));
             } else {
                 try l.expect(",");
                 p = .{ .x = x, .y = try self.value(l, 1) };
@@ -422,6 +467,7 @@ pub const Layout = struct {
             if (group) |first| {
                 const shift = o.center.sub(self.bounds.lo.midpoint(self.bounds.hi));
                 for (self.objects.items[first..]) |*child| {
+                    child.inside_block = true;
                     child.center = child.center.add(shift);
                     for (child.path) |*pt| pt.* = pt.add(shift);
                 }
@@ -598,4 +644,19 @@ test "arcs double undersized radii until the chord fits strictly" {
     const arc = layout.objects.items[0];
     try std.testing.expectEqual(2, arc.arc_radius);
     try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 3)) - 2, layout.bounds.lo.y, 1e-12);
+}
+
+test "pic addresses numbered objects, corners, mixed coordinates and interpolated places" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "A: box; B: box at 2,1; line from top of 2nd last box to 2nd box.b; line from (A.e,B.n) to .5<first box,last box>" };
+    try layout.parse(&l, 0);
+    const path = layout.objects.items[2].path;
+    try std.testing.expectEqual(P{ .x = 0.375, .y = 0.25 }, path[0]);
+    try std.testing.expectEqual(P{ .x = 2, .y = 0.75 }, path[1]);
+    const mixed = layout.objects.items[3].path;
+    try std.testing.expectEqual(P{ .x = 0.75, .y = 1.25 }, mixed[0]);
+    try std.testing.expectEqual(P{ .x = 1.1875, .y = 0.5 }, mixed[1]);
 }
