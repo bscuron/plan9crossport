@@ -26,6 +26,8 @@ use the `.exe` suffix.
 | `comm [-123] file1 file2` | Merge sorted lines, suppressing selected columns. Use `-` for stdin |
 | `look [-dfinx] [-t c] [string] [file]` | Find matching keys in sorted lines or the embedded Plan 9 word list |
 | `join [options] file1 file2` | Join sorted records on matching fields |
+| `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
+| `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
 | `md5sum [file ...]` | Print an MD5 checksum per input |
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |

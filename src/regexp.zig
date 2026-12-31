@@ -289,3 +289,75 @@ test "invalid expressions clean up partial programs" {
         try std.testing.expectError(error.InvalidPattern, compile(std.testing.allocator, pattern, .{}));
     }
 }
+
+/// Reusable workspace for repeated searches that don't need captures.
+pub const Matcher = struct {
+    re: Regex,
+    visited: []usize,
+    active: std.ArrayList(usize) = .empty,
+    next: std.ArrayList(usize) = .empty,
+
+    pub fn init(alloc: Allocator, pattern: Str, options: Options) !Matcher {
+        var re = try compile(alloc, pattern, options);
+        errdefer re.deinit();
+        return .{ .re = re, .visited = try alloc.alloc(usize, re.code.items.len) };
+    }
+
+    pub fn deinit(m: *Matcher) void {
+        const alloc = m.re.alloc;
+        m.active.deinit(alloc);
+        m.next.deinit(alloc);
+        alloc.free(m.visited);
+        m.re.deinit();
+    }
+
+    pub fn matches(m: *Matcher, input: Str) !bool {
+        const alloc = m.re.alloc;
+        @memset(m.visited, std.math.maxInt(usize));
+        m.active.clearRetainingCapacity();
+        m.next.clearRetainingCapacity();
+        var pos: usize = 0;
+        while (true) {
+            const rune = utf.decode(input[pos..]);
+            const c = if (rune) |r| r.value else 0;
+            try m.active.append(alloc, m.re.start);
+            while (m.active.pop()) |start| {
+                var pc = start;
+                while (m.visited[pc] != pos) {
+                    m.visited[pc] = pos;
+                    const inst = m.re.code.items[pc];
+                    switch (inst.op) {
+                        .accept => return true,
+                        .open, .close, .jump => {},
+                        .split => |other| try m.active.append(alloc, other),
+                        .bol => if (pos != 0 and input[pos - 1] != '\n') break,
+                        .eol => if (rune != null and c != '\n') break,
+                        else => {
+                            if (rune == null) break;
+                            const ok = switch (inst.op) {
+                                .char => |ch| c == ch,
+                                .dot => m.re.options.dot_newline or c != '\n',
+                                .class => |cl| m.re.contains(cl, c),
+                                else => unreachable,
+                            };
+                            if (ok) try m.next.append(alloc, inst.next);
+                            break;
+                        },
+                    }
+                    pc = inst.next;
+                }
+            }
+            if (rune == null) return false;
+            std.mem.swap(std.ArrayList(usize), &m.active, &m.next);
+            pos += rune.?.width;
+        }
+    }
+};
+
+test "reusable matcher resets both pending and visited states" {
+    var matcher = try Matcher.init(std.testing.allocator, "a+b|^日.$", .{});
+    defer matcher.deinit();
+    for ([_]Str{ "aab", "nothing", "日a", "日" }, [_]bool{ true, false, true, false }) |s, expected| {
+        try std.testing.expectEqual(expected, try matcher.matches(s));
+    }
+}
