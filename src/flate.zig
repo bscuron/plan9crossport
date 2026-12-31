@@ -84,6 +84,21 @@ fn decode(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer, format: flate.Cont
 pub fn deflate(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: usize) !Stats {
     return encode(alloc, in, out, level, .raw);
 }
+/// Trace the encoded blocks to stderr. At level three include literals and
+/// distance/length pairs. The encoder and output stream remain unchanged.
+pub fn deflateDebug(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: usize, debug: usize) !Stats {
+    if (debug == 0) return deflate(alloc, in, out, level);
+    const trace = try alloc.create(@import("flatetrace.zig"));
+    defer alloc.destroy(trace);
+    trace.* = .{ .detail = debug >= 3 };
+    var buf: [8192]u8 = undefined;
+    var observed = out.hashed(trace, &buf);
+    const stats = try deflate(alloc, in, &observed.writer, level);
+    try observed.writer.flush();
+    trace.finish();
+    return stats;
+}
+
 pub fn inflate(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer) !Stats {
     return decode(alloc, in, out, .raw);
 }

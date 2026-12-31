@@ -933,6 +933,11 @@ The `plan9.flate` module provides raw and zlib DEFLATE streams using Zig
 readers and writers, bounded block operations, CRC tables and Adler-32.
 Stream operations return the uncompressed size and CRC-32. Zig allocators
 and errors replace explicit initialization and numeric return codes.
+For a DEFLATE block trace on stderr, use `deflateDebug` or pass `-D`
+to `gzip` or `zip`. The trace reports the encoded block type, bit costs,
+literal count and match count. The encoder exposes its actual encoded
+cost in place of plan9port’s estimates for alternative Huffman tables.
+`-DDD` also prints input literals and distance/length pairs.
 
 ## Regular expressions
 

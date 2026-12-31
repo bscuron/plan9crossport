@@ -9,12 +9,17 @@ const Options = struct {
     stdout: bool = false,
     table: bool = false,
     verbose: bool = false,
+    debug: usize = 0,
     times: bool = false,
     level: usize = 6,
     zone: ?Str = null,
 };
 
 pub fn compress(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, name: ?Str, time: u32, level: usize) !void {
+    return compressDebug(alloc, in, out, name, time, level, 0);
+}
+
+fn compressDebug(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, name: ?Str, time: u32, level: usize, debug: usize) !void {
     try out.writeAll("\x1f\x8b\x08");
     try out.writeByte(if (name != null) 8 else 0);
     try out.writeInt(u32, time, .little);
@@ -23,7 +28,7 @@ pub fn compress(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, name:
         try out.writeAll(n);
         try out.writeByte(0);
     }
-    const stats = try flate.deflate(alloc, in, out, level);
+    const stats = try flate.deflateDebug(alloc, in, out, level, debug);
     try out.writeInt(u32, stats.crc, .little);
     try out.writeInt(u32, @truncate(stats.size), .little);
 }
@@ -123,7 +128,7 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
     if (file) |f| writer = f.writerStreaming(io, &outbuf);
     const target = if (file != null) &writer.interface else out;
     if (!opts.decode and opts.verbose and path != null) std.debug.print("compressing {s} to {s}\n", .{ header_name.?, dest });
-    const result = if (opts.decode) decompress(io, alloc, in, target, opts, dest, file) else compress(alloc, in, target, header_name, mtime, opts.level);
+    const result = if (opts.decode) decompress(io, alloc, in, target, opts, dest, file) else compressDebug(alloc, in, target, header_name, mtime, opts.level, opts.debug);
     result catch |err| {
         const text = switch (err) {
             error.BadMagic => "bad gzip file magic",
@@ -162,6 +167,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, decode: bool, argv: Arg
                 'd' => opts.decode = true,
                 'c' => opts.stdout = true,
                 'v' => opts.verbose = true,
+                'D' => opts.debug += 1,
                 't' => opts.table = true,
                 'T' => opts.times = true,
                 '1'...'9' => opts.level = c - '0',
