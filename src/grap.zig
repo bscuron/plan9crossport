@@ -130,7 +130,48 @@ const Coordinate = struct {
     marker: ?Str = null,
     started: bool = false,
 };
+// The parser consumes a lookahead token before reporting an error. A
+// newline advances the line number and puts the next physical line into
+// the diagnostic. Resume the surrounding roff input after that line.
+const Fault = struct {
+    source: Str = "",
+    offset: usize = 0,
+    message: Str = "syntax error",
+    printed: ?f64 = null,
+    newline_lookahead: bool = false,
+
+    fn mark(fault: *Fault, rest: Str) void {
+        if (@intFromPtr(rest.ptr) < @intFromPtr(fault.source.ptr)) return;
+        const pos = @intFromPtr(rest.ptr) - @intFromPtr(fault.source.ptr);
+        if (pos <= fault.source.len) fault.offset = pos;
+    }
+    fn report(fault: Fault, program: Str, file: Str, first: usize, original: Str) struct { line: usize, rest: Str } {
+        const prefix = fault.source[0..fault.offset];
+        const line_count = std.mem.countScalar(u8, prefix, '\n');
+        var input = original;
+        for (0..line_count) |_| {
+            if (std.mem.cutScalar(u8, input, '\n')) |pair| input = pair[1] else break;
+        }
+        const line = std.mem.sliceTo(input, '\n');
+        var stop = if (std.mem.findScalarLast(u8, prefix, '\n')) |i| prefix.len - i - 1 else prefix.len;
+        stop = @min(line.len, stop);
+        var rest = input[@min(line.len + 1, input.len)..];
+        const next = stop == line.len;
+        const at = first + line_count + @as(usize, @intFromBool(next));
+        const tail = if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
+        if (next) rest = rest[@min(tail.len + 1, rest.len)..];
+        var split = stop;
+        if (!next or fault.newline_lookahead) while (split > 0) {
+            split -= 1;
+            if (line[split] == ' ' or line[split] == '\t') break;
+        };
+        std.debug.print("{s}: {s} near {s}:{d}\n context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ program, fault.message, file, at, line[0..split], line[split..stop], if (next and fault.newline_lookahead) "\n" else "", tail });
+        if (fault.printed) |value| std.debug.print("\t{f}\n", .{g(value)});
+        return .{ .line = at, .rest = rest };
+    }
+};
 const Graph = struct {
+    fault: *Fault,
     alloc: Alloc,
     expr: pic.Layout,
     body: *Writer,
@@ -164,6 +205,11 @@ const Graph = struct {
         return graph.expr.value(l, 1);
     }
     fn point(graph: *Graph, c: *Coordinate, x: f64, y: f64) !Str {
+        if ((c.x.log and x <= 0) or (c.y.log and y <= 0)) {
+            const is_x = c.x.log and x <= 0;
+            graph.fault.message = try std.fmt.allocPrint(graph.alloc, "can't take log of {c} coord {f}", .{ if (is_x) @as(u8, 'x') else 'y', g(if (is_x) x else y) });
+            return error.InvalidLogarithm;
+        }
         c.x.add(x);
         c.y.add(y);
         return std.fmt.allocPrint(graph.alloc, "xy_{s}({f},{f})", .{ c.name, g(try c.x.convert(x)), g(try c.y.convert(y)) });
@@ -570,6 +616,7 @@ const Graph = struct {
             if (try graph.expr.control(graph, l, l.peek(), depth, false)) continue;
             const start = l.rest;
             while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
+            if (depth == 0) graph.fault.mark(l.rest);
             try graph.statement(trim(start[0 .. start.len - l.rest.len]));
         }
     }
@@ -577,18 +624,34 @@ const Graph = struct {
         var l = Lexer{ .rest = s };
         const op = keyword(l.take());
         if (op.len == 0) return;
+        graph.parseStatement(s, &l, op) catch |err| {
+            if (err == error.DivisionByZero or err == error.ModuloByZero) {
+                graph.fault.message = if (err == error.DivisionByZero) "division by 0" else "mod division by 0";
+                if (eq(op, "print") and l.rest.len == 0) graph.fault.printed = graph.expr.grap_fallback;
+            }
+            if (l.rest.len != 0 and err != error.InvalidLogarithm) {
+                _ = l.take();
+                graph.fault.mark(l.rest);
+                graph.fault.newline_lookahead = err == error.InvalidStyle or err == error.InvalidTicks or err == error.MissingLabel;
+            } else if (err == error.AxisAsNumber) graph.fault.newline_lookahead = true;
+            const at = graph.fault.offset;
+            if (at < graph.fault.source.len and graph.fault.source[at] == ';') graph.fault.offset += 1;
+            return err;
+        };
+    }
+    fn parseStatement(graph: *Graph, s: Str, l: *Lexer, op: Str) !void {
         if (l.accept("=")) {
-            const v = try graph.val(&l);
+            const v = try graph.val(l);
             try graph.expr.vars.map.put(graph.alloc, op, v);
             return;
         }
         if (eq(op, "print")) {
-            if (try graph.stringValue(&l)) |text| {
+            if (try graph.stringValue(l)) |text| {
                 std.debug.print("\t{s}\n", .{text});
             } else {
-                var expression = graph.expr;
-                expression.allow_nonfinite = true;
-                std.debug.print("\t{f}\n", .{g(try expression.value(&l, 1))});
+                graph.expr.allow_nonfinite = true;
+                defer graph.expr.allow_nonfinite = false;
+                std.debug.print("\t{f}\n", .{g(try graph.val(l))});
             }
             return;
         }
@@ -596,11 +659,11 @@ const Graph = struct {
         if (number(op)) return graph.row(s);
         if (eq(op, "frame")) {
             while (l.peek().len != 0) {
-                if (l.accept("ht") or l.accept("height")) graph.height = try graph.val(&l) else if (l.accept("wid") or l.accept("width")) graph.width = try graph.val(&l) else {
+                if (l.accept("ht") or l.accept("height")) graph.height = try graph.val(l) else if (l.accept("wid") or l.accept("width")) graph.width = try graph.val(l) else {
                     const bit = side(l.peek());
                     if (bit != 0) _ = l.take();
                     if (style(l.peek()) == null) return error.InvalidStyle;
-                    const line_style = try graph.description(&l);
+                    const line_style = try graph.description(l);
                     if (bit == 0) graph.frame = @splat(line_style) else graph.frame[
                         switch (bit) {
                             2 => @as(usize, 0),
@@ -612,7 +675,7 @@ const Graph = struct {
                 }
             }
         } else if (eq(op, "coord")) {
-            var c = try graph.optionalName(&l);
+            var c = try graph.optionalName(l);
             if (l.peek().len == 0) {
                 graph.current = c.name;
                 return;
@@ -630,11 +693,11 @@ const Graph = struct {
                 if (eq(word, "x") or eq(word, "y")) {
                     const axis = if (word[0] == 'x') &c.x else &c.y;
                     _ = l.accept("from");
-                    _ = try graph.optionalName(&l);
-                    const paren = pairParen(&l);
-                    const a = try graph.val(&l);
+                    _ = try graph.optionalName(l);
+                    const paren = pairParen(l);
+                    const a = try graph.val(l);
                     if (!l.accept("to")) _ = l.accept(",");
-                    const b = try graph.val(&l);
+                    const b = try graph.val(l);
                     if (paren) try l.expect(")");
                     axis.low = @min(a, b);
                     axis.high = @max(a, b);
@@ -647,47 +710,53 @@ const Graph = struct {
                     } else return error.InvalidCoordinate;
                 } else if (!eq(word, ",")) return error.InvalidCoordinate;
             }
+            for ([_]Axis{ c.x, c.y }, "xy") |axis, letter| {
+                if (axis.explicit and axis.log and axis.low <= 0) {
+                    graph.fault.message = try std.fmt.allocPrint(graph.alloc, "can't have log of {c} coord {f},{f}", .{ letter, g(axis.low), g(axis.high) });
+                    return error.InvalidLogarithm;
+                }
+            }
         } else if (eq(op, "draw") or eq(op, "new")) {
-            const c = try graph.optionalName(&l);
+            const c = try graph.optionalName(l);
             if (eq(op, "new")) {
                 graph.index = 0;
                 c.started = false;
             }
-            c.marker = try graph.marker(&l);
-            c.series = if (style(l.peek()) != null) try graph.description(&l) else null;
-            if (c.marker == null) c.marker = try graph.marker(&l);
+            c.marker = try graph.marker(l);
+            c.series = if (style(l.peek()) != null) try graph.description(l) else null;
+            if (c.marker == null) c.marker = try graph.marker(l);
         } else if (eq(op, "next")) {
-            const c = try graph.optionalName(&l);
+            const c = try graph.optionalName(l);
             _ = l.accept("at");
-            const xy = try graph.pair(&l);
-            try graph.next(c, xy, if (style(l.peek()) != null) try graph.description(&l) else c.series orelse "");
-        } else if (eq(op, "label")) return graph.axisLabel(&l) else if (eq(op, "ticks") or eq(op, "grid")) return graph.ticks(&l, eq(op, "grid")) else if (eq(op, "line") or eq(op, "arrow")) {
-            var line_style = try graph.description(&l);
+            const xy = try graph.pair(l);
+            try graph.next(c, xy, if (style(l.peek()) != null) try graph.description(l) else c.series orelse "");
+        } else if (eq(op, "label")) return graph.axisLabel(l) else if (eq(op, "ticks") or eq(op, "grid")) return graph.ticks(l, eq(op, "grid")) else if (eq(op, "line") or eq(op, "arrow")) {
+            var line_style = try graph.description(l);
             _ = l.accept("from");
-            const a = try graph.pair(&l);
+            const a = try graph.pair(l);
             try l.expect("to");
-            const b = try graph.pair(&l);
-            if (style(l.peek()) != null) line_style = try graph.description(&l);
+            const b = try graph.pair(l);
+            if (style(l.peek()) != null) line_style = try graph.description(l);
             try graph.body.print("{s} {s} from {s} to {s}\n", .{ op, line_style, a, b });
         } else if (eq(op, "circle")) {
             var radius: f64 = 0;
-            if (l.accept("rad") or l.accept("radius")) radius = try graph.val(&l);
+            if (l.accept("rad") or l.accept("radius")) radius = try graph.val(l);
             _ = l.accept("at");
-            const xy = try graph.pair(&l);
-            if (l.accept("rad") or l.accept("radius")) radius = try graph.val(&l);
+            const xy = try graph.pair(l);
+            if (l.accept("rad") or l.accept("radius")) radius = try graph.val(l);
             if (radius > 0) try graph.body.print("circle rad {f} at {s}\n", .{ g(radius), xy }) else try graph.body.print("\"\\s-3\\(ob\\s0\" at {s}\n", .{xy});
         } else if (eq(op, "plot") or string(op) or eq(op, "sprintf")) {
             if (!eq(op, "plot")) l.rest = s;
             if (string(l.peek()) or eq(l.peek(), "sprintf")) {
-                const text = try graph.textList(&l);
+                const text = try graph.textList(l);
                 try l.expect("at");
-                const xy = try graph.pair(&l);
+                const xy = try graph.pair(l);
                 try graph.body.print("box invis wid 0 ht {d}*textht{s} at {s}\n", .{ text.count, text.content, xy });
             } else {
-                const v = try graph.val(&l);
-                const format = try graph.stringValue(&l);
+                const v = try graph.val(l);
+                const format = try graph.stringValue(l);
                 try l.expect("at");
-                const xy = try graph.pair(&l);
+                const xy = try graph.pair(l);
                 if (format) |fmt| {
                     return graph.body.print("\"{s}\" at {s}\n", .{ try graph.expr.formatted(fmt, v), xy });
                 }
@@ -697,6 +766,9 @@ const Graph = struct {
     }
 };
 const Context = struct {
+    program: Str = "grap",
+    fault: Fault = .{},
+    end_missing: bool = false,
     io: Io,
     alloc: Alloc,
     out: *Writer,
@@ -710,9 +782,10 @@ const Context = struct {
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
             if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
         }
-        const template = Graph{ .previous_quantum = &c.quantum, .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
+        const template = Graph{ .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
         const data = try c.defs.expand(c.io, a, source, 0);
+        c.fault = .{ .source = data };
         var input = Lexer{ .rest = data };
         while (input.peek().len != 0) {
             if (input.accept(";")) continue;
@@ -734,7 +807,7 @@ const Context = struct {
             }
             try graph.parse(&input, 0);
         }
-        try graph.render(c.out, body.written());
+        if (!c.end_missing) try graph.render(c.out, body.written());
     }
     fn process(c: *Context, data: Str, path_name: Str) !void {
         var name = path_name;
@@ -742,6 +815,7 @@ const Context = struct {
         var rest = data;
         var n: usize = 0;
         var drawing: ?Str = null;
+        var first: usize = 0;
         while (rest.len != 0) {
             const before = rest;
             const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
@@ -749,8 +823,20 @@ const Context = struct {
             rest = rest[@min(end + 1, rest.len)..];
             n += 1;
             if (drawing) |source| {
-                if (!std.mem.startsWith(u8, line, ".G2")) continue;
-                try c.picture(source[0 .. source.len - before.len]);
+                if (!std.mem.startsWith(u8, line, ".G2") or end == before.len) continue;
+                c.picture(source[0 .. source.len - before.len]) catch |err| switch (err) {
+                    error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
+                        try c.out.flush();
+                        const resume_at = c.fault.report(c.program, name, first, source);
+                        if (err == error.InvalidLogarithm) return error.GraphFailed;
+                        try c.out.print(".PE\n.lf {d}\n", .{resume_at.line});
+                        n = resume_at.line - 1;
+                        rest = resume_at.rest;
+                        drawing = null;
+                        continue;
+                    },
+                    else => return err,
+                };
                 try c.out.print(".PE\n.lf {d}\n", .{n + 1});
                 drawing = null;
             } else if (std.mem.startsWith(u8, line, ".G1")) {
@@ -762,17 +848,30 @@ const Context = struct {
                     c.lib = null;
                 }
                 c.defs.source = .{ .out = c.out, .file = name, .line = n + 1 };
+                first = n + 1;
                 drawing = rest;
             } else if (!try @import("pic/expand.zig").lineDirective(line, &n, &name, c.out)) try c.out.writeAll(before[0 .. before.len - rest.len]);
         }
-        if (drawing != null) return error.MissingEnd;
+        if (drawing) |source| {
+            c.end_missing = true;
+            defer c.end_missing = false;
+            const complete = if (std.mem.findScalarLast(u8, source, '\n')) |idx| source[0 .. idx + 1] else "";
+            c.picture(complete) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.WriteFailed => return err,
+                else => {},
+            };
+            try c.out.flush();
+            const physical_line = first + std.mem.countScalar(u8, source, '\n');
+            std.debug.print("{s}: end of file inside .G1/.G2 near {s}:{d}\n", .{ c.program, name, physical_line });
+            return error.GraphFailed;
+        }
     }
 };
-pub fn run(io: Io, gpa: Alloc, root: ?Str, args: []const [:0]const u8, out: *Writer) !u8 {
+pub fn run(io: Io, gpa: Alloc, root: ?Str, program: Str, args: []const [:0]const u8, out: *Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var c = Context{ .io = io, .alloc = a, .out = out, .lib = try std.fs.path.join(a, &.{ root orelse ".", "lib", "grap.defines" }) };
+    var c = Context{ .program = program, .io = io, .alloc = a, .out = out, .lib = try std.fs.path.join(a, &.{ root orelse ".", "lib", "grap.defines" }) };
     var files = args;
     while (files.len != 0 and std.mem.startsWith(u8, files[0], "-")) : (files = files[1..]) {
         if (std.mem.startsWith(u8, files[0], "-l")) c.lib = null;
@@ -786,12 +885,12 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, args: []const [:0]const u8, out: *Wri
                     return 1;
                 },
             };
-            try c.process(source, path);
+            c.process(source, path) catch |err| return if (err == error.GraphFailed) 1 else err;
         }
     } else {
         var buf: [8192]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
-        try c.process(try input.interface.allocRemaining(a, .unlimited), "-");
+        c.process(try input.interface.allocRemaining(a, .unlimited), "-") catch |err| return if (err == error.GraphFailed) 1 else err;
     }
     return 0;
 }

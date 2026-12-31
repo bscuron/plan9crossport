@@ -207,6 +207,7 @@ pub const Layout = struct {
     io: ?std.Io = null,
     grap: bool = false,
     allow_nonfinite: bool = false,
+    grap_fallback: ?f64 = null,
     a: Alloc,
     vars: *Variables,
     objects: std.ArrayList(Object) = .empty,
@@ -296,6 +297,10 @@ pub const Layout = struct {
         if (!quoted(text)) return error.MissingLabel;
         return text[1 .. text.len - 1];
     }
+    fn isFunction(name: Str) bool {
+        for ([_]Str{ "sin", "cos", "sqrt", "atan2", "log", "exp", "int", "max", "min" }) |builtin| if (eq(name, builtin)) return true;
+        return false;
+    }
     fn boolean(condition: bool) f64 {
         return if (condition) 1 else 0;
     }
@@ -336,6 +341,9 @@ pub const Layout = struct {
                 // grap normalizes by RAND_MAX. pic retains the original
                 // 15-bit divisor and casts the host rand() result to float.
                 v = if (self.grap) @as(f64, @floatFromInt(bits)) / 2147483647.0 else @as(f32, @floatFromInt(bits)) / 32767.0;
+            } else if (self.grap and !self.vars.map.contains(w) and !isFunction(w)) {
+                if (eq(w, "x") or eq(w, "y")) return error.AxisAsNumber;
+                return error.UndefinedVariable;
             } else if (l.accept("(")) {
                 const x = try self.value(l, 1);
                 const y = if (l.accept(",")) try self.value(l, 1) else 0;
@@ -348,6 +356,10 @@ pub const Layout = struct {
             if (prec < min) break;
             const op = l.take();
             const rhs = try self.value(l, if (op[0] == '^') prec else prec + 1);
+            if (self.grap and ((op[0] == '/' and rhs == 0) or (op[0] == '%' and @trunc(rhs) == 0))) {
+                self.grap_fallback = if (op[0] == '/') v else 0;
+                return if (op[0] == '/') error.DivisionByZero else error.ModuloByZero;
+            }
             v = switch (op[0]) {
                 '|' => boolean(v != 0 or rhs != 0),
                 '&' => boolean(v != 0 and rhs != 0),
@@ -358,7 +370,7 @@ pub const Layout = struct {
                 '+' => v + rhs,
                 '-' => v - rhs,
                 '*' => v * rhs,
-                '/' => if (self.grap and rhs == 0) return error.DivisionByZero else v / rhs,
+                '/' => v / rhs,
                 '%' => if (@trunc(rhs) == 0) return error.DivisionByZero else @rem(@trunc(v), @trunc(rhs)),
                 '^' => std.math.pow(f64, v, rhs),
                 else => unreachable,
