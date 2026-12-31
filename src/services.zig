@@ -99,3 +99,63 @@ test "exportfs clear tree handshake requires OK before sending protocol" {
     try handshake(&in, &out, "/data");
     try t.expectEqualStrings("/dataimpo nofilter clear\n", out.buffered());
 }
+
+pub fn srv(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args) !u8 {
+    var args = argv;
+    var debug = false;
+    var noauth = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..]) |flag| switch (flag) {
+            'D' => debug = true,
+            'n' => noauth = true,
+            'a', 'k', 'A' => return error.AuthenticationUnsupported,
+            else => return error.Usage,
+        };
+    }
+    if (args.len < 1 or args.len > 2) return error.Usage;
+    const r = Remote{ .addr = args[0], .service = args[args.len - 1], .debug = debug, .noauth = noauth };
+    return r.share(io, a, user, env);
+}
+
+fn localAddress(io: Io, a: Alloc, user: Str, env: *const Env, ns: ?Str, name: Str) !Str {
+    if (!post.validName(name)) return error.BadServiceName;
+    const dir = try @import("namespace.zig").getns(io, a, user, ns orelse env.get("NAMESPACE"), env.get("DISPLAY"));
+    defer a.free(dir);
+    if (dir.len == 0) return error.NamespaceNotSet;
+    return std.fmt.allocPrint(a, "unix!{s}/{s}", .{ dir, name });
+}
+
+fn available(io: Io, user: Str, addr: Str) !bool {
+    var session: client.Session = undefined;
+    session.connect(io, addr, user, "", false) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer session.close(io);
+    _ = try session.client.call(.{ .kind = .Tstat, .fid = 1 });
+    return true;
+}
+
+pub fn fs9(io: Io, a: Alloc, user: Str, env: *const Env, args: Args) !u8 {
+    if (args.len != 1) return error.Usage;
+    const name = args[0];
+    const addr = try localAddress(io, a, user, env, null, name);
+    defer a.free(addr);
+    if (try available(io, user, addr)) return 0;
+    const sources = eq(name, "sources");
+    const r = Remote{ .addr = if (sources) "9p.io" else name, .service = name, .noauth = sources };
+    return r.share(io, a, user, env);
+}
+
+test "local service names stay inside their namespace" {
+    const t = std.testing;
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    const addr = try localAddress(t.io, t.allocator, "u", &env, "/ns", "host!564");
+    defer t.allocator.free(addr);
+    try t.expectEqualStrings("unix!/ns/host!564", addr);
+    try t.expectError(error.BadServiceName, localAddress(t.io, t.allocator, "u", &env, "/ns", "../out"));
+}
