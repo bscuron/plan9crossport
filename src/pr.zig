@@ -289,7 +289,16 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
     const body = o.length - o.margin;
     const display_rows = (body +| (o.spacing - 1)) / o.spacing;
     const max_rows = if (down) body / o.spacing else display_rows;
-    if (max_rows == 0) return inputs[0].hasData();
+    // mustopen peeks one rune. Buffered columns undo that with Bungetc,
+    // which pushes back just the final byte of the first rune. The next
+    // decode sees a lone continuation byte, or EOF if it was the last byte.
+    if (down) {
+        const reader = &inputs[0].reader.interface;
+        const lead = reader.peekByte() catch |err| if (err == error.EndOfStream) return false else return err;
+        const bytes = reader.peek(utf.required(lead)) catch |err| if (err == error.EndOfStream) return false else return err;
+        reader.toss(utf.decode(bytes).?.width - 1);
+        if (max_rows == 0) return true;
+    }
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var page: usize = 0;
@@ -355,7 +364,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
             }
         }
         const rows = if (down) @min(cols[0].len, display_rows) else (count + o.columns - 1) / o.columns;
-        if (rows == 0) return true;
+        if (rows == 0) break;
         page += 1;
         if (page < o.first) {
             line += if (o.mode == .across) count else rows;
@@ -415,7 +424,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
     if (o.pad and page % 2 == 1 and page >= o.first) {
         if (o.feed) try out.writeByte(12) else try out.splatByteAll('\n', o.length);
     }
-    return page != 0;
+    return down or page != 0;
 }
 
 fn fatal(out: *Io.Writer, message: Str) !u8 {
