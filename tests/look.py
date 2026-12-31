@@ -46,3 +46,26 @@ with tempfile.TemporaryDirectory() as directory:
     check(b"00000000\n00004096\n00009999\n00010000\n", "-i", dictionary)
     check(b"first\n" + b"x" * 50 + b"\n00000000\n", "-i", dictionary)
     check(b"", "missing", dictionary.with_name("absent"))
+
+    # Both reference query arrays have room for 49 runes and a terminator.
+    for rune in ("a", "界"):
+        key = rune * 49
+        dictionary.write_bytes((key + "\n").encode())
+        check(b"", "-x", key, dictionary)
+        check((key + "\n").encode(), "-i", dictionary)
+        check((key + rune + "\n").encode(), "-i", dictionary)
+
+    # The C torune has no argv bounds check. Exercise longer keys only
+    # against the safe implementation, keeping dictionary lines <4000 runes.
+    for args, word, expected in (
+        (["-x", "界" * 50], "界" * 50, True),
+        (["-x", "a" * 3999], "a" * 3999, True),
+        (["a" * 4001], "a" * 3999, False),
+        (["-d", "a" + "-" * 5000 + "b"], "ab", True),
+        (["-t:", "ab:" + "x" * 5000], "ab", True),
+    ):
+        line = (word + "\n").encode()
+        dictionary.write_bytes(line)
+        for command in ((nine, "look"), (nine.with_name("look"),)):
+            p = subprocess.run([*command, *args, dictionary], capture_output=True, timeout=10)
+            assert (p.returncode, p.stdout, p.stderr) == (int(not expected), line if expected else b"", b"")

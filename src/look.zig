@@ -80,11 +80,9 @@ const Dictionary = struct {
         if (d.file) |f| try f.seekTo(offset) else d.reader.seek = @intCast(offset);
     }
 
-    fn lookup(d: Dictionary, o: Options, raw: Key, out: *Io.Writer) !bool {
+    fn lookup(d: Dictionary, o: Options, raw: Key, key: Key, out: *Io.Writer) !bool {
         var entry_buf: [4000]u21 = undefined;
         var word_buf: [4000]u21 = undefined;
-        var key_buf: [4000]u21 = undefined;
-        const key = o.canonical(raw, &key_buf);
         var lo: u64 = 0;
         var hi = d.size;
         while (lo < hi) {
@@ -149,12 +147,18 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
         };
     }
     if (args.len == 0) o.interactive = true;
-    var raw: [4000]u21 = undefined;
+    // torune in look.c has no bounds check on command-line arguments.
+    // Size both copies from the UTF-8 byte count. A long query can still
+    // have a short canonical form after -d filtering or a -t separator.
+    const capacity = if (o.interactive) 50 else args[0].len;
+    const raw = try alloc.alloc(u21, capacity);
+    defer alloc.free(raw);
+    const key_buf = try alloc.alloc(u21, capacity);
+    defer alloc.free(key_buf);
     var n: usize = 0;
     if (!o.interactive) {
         var bytes: []const u8 = args[0];
         while (utf.decode(bytes)) |c| {
-            if (n == raw.len) return 1;
             raw[n] = c.value;
             n += 1;
             bytes = bytes[c.width..];
@@ -183,11 +187,11 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
         d.reader = &file_reader.interface;
         d.size = try file_reader.getSize();
     }
-    if (!o.interactive) return @intFromBool(!try d.lookup(o, raw[0..n], out));
+    if (!o.interactive) return @intFromBool(!try d.lookup(o, raw[0..n], o.canonical(raw[0..n], key_buf), out));
     var stdin_buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &stdin_buf);
-    while (try readWord(&input.interface, raw[0..50])) |query| {
-        _ = try d.lookup(o, query, out);
+    while (try readWord(&input.interface, raw)) |query| {
+        _ = try d.lookup(o, query, o.canonical(query, key_buf), out);
         try out.flush();
     }
     return 0;
@@ -198,7 +202,10 @@ test "look folds dictionary keys, handles numeric signs, and finds repeated pref
     const d = Dictionary{ .reader = &reader, .size = reader.end };
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try std.testing.expect(try d.lookup(.{ .directory = true, .fold = true }, &.{ 'A', 'B' }, &out));
+    const fold = Options{ .directory = true, .fold = true };
+    const raw: Key = &.{ 'A', 'B' };
+    var key_buf: [2]u21 = undefined;
+    try std.testing.expect(try d.lookup(fold, raw, fold.canonical(raw, &key_buf), &out));
     try std.testing.expectEqualStrings("a-b\nabacus\n", out.buffered());
     const o = Options{ .numeric = true };
     try std.testing.expectEqual(.lt, o.compare(&.{ '-', '2' }, &.{ '-', '1' }));
