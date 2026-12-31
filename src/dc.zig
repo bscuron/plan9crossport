@@ -89,6 +89,26 @@ fn writeBlock(a: Allocator, out: *Io.Writer, n: Number) !void {
     if (n.scale != 0) try out.writeByte(@intCast(n.scale));
 }
 
+// dc's readc pops exhausted macro blocks while scanning a token. Only
+// the outer command loop stops at the end of the current block.
+const Input = struct {
+    reader: *Io.Reader,
+    parent: ?*const Input = null,
+    depth: usize = 0,
+
+    fn source(in: *const Input) *Io.Reader {
+        var frame = in;
+        while (frame.reader.bufferedLen() == 0) {
+            frame = frame.parent orelse break;
+        }
+        return frame.reader;
+    }
+
+    fn takeByte(in: *const Input) !u8 {
+        return in.source().takeByte();
+    }
+};
+
 const Stack = std.ArrayList(Value);
 pub const Machine = struct {
     io: Io,
@@ -152,24 +172,24 @@ pub const Machine = struct {
         }
     }
 
-    fn number(m: *Machine, a: Allocator, in: *Io.Reader, c: u8) !void {
+    fn number(m: *Machine, a: Allocator, in: *const Input, c: u8) !void {
         var s: std.ArrayList(u8) = .empty;
         try s.append(a, c);
         var dot = c == '.';
-        while (in.peekByte()) |b| {
+        while (in.source().peekByte()) |b| {
             if (b == '\\') {
-                in.toss(1);
+                in.source().toss(1);
                 _ = try in.takeByte();
                 continue;
             }
             if (b == '.' and !dot) dot = true else if (!(std.ascii.isDigit(b) or (b >= 'A' and b <= 'F'))) break;
             try s.append(a, b);
-            in.toss(1);
+            in.source().toss(1);
         } else |err| if (err != error.EndOfStream) return err;
         try m.push(.{ .number = try Number.parse(a, s.items, m.input_base) });
     }
 
-    fn string(m: *Machine, a: Allocator, in: *Io.Reader) !void {
+    fn string(m: *Machine, a: Allocator, in: *const Input) !void {
         var depth: usize = 0;
         var s: std.ArrayList(u8) = .empty;
         while (true) {
@@ -183,7 +203,7 @@ pub const Machine = struct {
         try m.push(.{ .text = s.items });
     }
 
-    fn register(m: *Machine, a: Allocator, cmd: u8, in: *Io.Reader) !void {
+    fn register(m: *Machine, a: Allocator, cmd: u8, in: *const Input) !void {
         // Validate operands before consuming the register name. On failure
         // the next input byte remains a command.
         if ((cmd == 's' or cmd == 'S') and m.stack.items.len == 0)
@@ -234,7 +254,7 @@ pub const Machine = struct {
         }
     }
 
-    fn registerKey(in: *Io.Reader) !u8 {
+    fn registerKey(in: *const Input) !u8 {
         const c = try in.takeByte();
         if (c != '<') return c;
         var n: u8 = 0;
@@ -246,11 +266,12 @@ pub const Machine = struct {
         }
     }
 
-    fn macro(m: *Machine, value: Value, depth: usize, caller: *Io.Reader) anyerror!void {
+    fn macro(m: *Machine, value: Value, caller: *const Input, tail: bool) anyerror!void {
+        const depth = caller.depth;
         if (value != .text) return;
         // A final conditional call is dc's loop instruction. Reuse its frame
         // so a bc while loop can run for more than the maximum nesting depth.
-        if (depth != 0 and caller.bufferedLen() == 0) {
+        if (tail and depth != 0 and caller.reader.bufferedLen() == 0) {
             m.tail_call = try m.gpa.dupe(u8, value.text);
             return;
         }
@@ -260,7 +281,7 @@ pub const Machine = struct {
         defer if (owned) |s| m.gpa.free(s);
         while (true) {
             var reader = Io.Reader.fixed(source);
-            try m.execute(&reader, depth + 1);
+            try m.execute(&reader, caller);
             const next = m.tail_call orelse return;
             m.tail_call = null;
             if (owned) |s| m.gpa.free(s);
@@ -271,7 +292,7 @@ pub const Machine = struct {
 
     pub fn program(m: *Machine, code: Str) !void {
         var reader = Io.Reader.fixed(code);
-        try m.execute(&reader, 0);
+        try m.execute(&reader, null);
     }
 
     // The input file and stdin form one stream, even in the middle of
@@ -306,14 +327,14 @@ pub const Machine = struct {
             .interface = .{ .buffer = &buf, .vtable = &.{ .stream = FileThenStdin.stream }, .seek = 0, .end = 0 },
         };
         defer m.stdin = input.stdin;
-        try m.execute(&input.interface, 0);
+        try m.execute(&input.interface, null);
     }
 
-    fn question(m: *Machine, a: Allocator, in: *Io.Reader, depth: usize) !void {
+    fn question(m: *Machine, a: Allocator, in: *const Input) !void {
         var line: std.ArrayList(u8) = .empty;
         while (try m.stdin.peekByte() == '!') {
             m.stdin.toss(1);
-            try m.command(a, m.stdin, '!', depth);
+            try m.command(a, &.{ .reader = m.stdin, .depth = in.depth }, '!');
         }
         try line.append(a, try m.stdin.takeByte());
         while (true) {
@@ -322,10 +343,10 @@ pub const Machine = struct {
             try line.append(a, c);
             if (c == '\\') try line.append(a, try m.stdin.takeByte());
         }
-        try m.macro(.{ .text = line.items }, depth, in);
+        try m.macro(.{ .text = line.items }, in, false);
     }
 
-    fn command(m: *Machine, a: Allocator, in: *Io.Reader, cmd: u8, depth: usize) anyerror!void {
+    fn command(m: *Machine, a: Allocator, in: *const Input, cmd: u8) anyerror!void {
         switch (cmd) {
             ' ', '\n' => {},
             '0'...'9', 'A'...'F', '.', '_' => try m.number(a, in, cmd),
@@ -391,8 +412,8 @@ pub const Machine = struct {
             },
             's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, in),
             '[' => try m.string(a, in),
-            'x' => try m.macro(try m.pop(a), depth, in),
-            '?' => try m.question(a, in, depth),
+            'x' => try m.macro(try m.pop(a), in, true),
+            '?' => try m.question(a, in),
             'q' => m.quit = 2,
             'Q' => {
                 // Q consumes the first byte of a block of at most two
@@ -412,12 +433,12 @@ pub const Machine = struct {
                     },
                     .array => return m.out.writeAll("Q?\n"),
                 };
-                m.quit = @min(count, depth);
+                m.quit = @min(count, in.depth);
                 for (m.quit..count) |_| try m.out.writeAll("readstk?\n");
             },
             '<', '>', '=', '!' => {
-                if (cmd == '!' and std.mem.findScalar(u8, "<>=", try in.peekByte()) == null) {
-                    const line = try in.takeDelimiter('\n') orelse "";
+                if (cmd == '!' and std.mem.findScalar(u8, "<>=", try in.reader.peekByte()) == null) {
+                    const line = try in.reader.takeDelimiter('\n') orelse "";
                     const code = try a.dupeSentinel(u8, line, 0);
                     _ = @import("rc.zig").run(m.io, m.gpa, m.env, &.{ "-c", code }, m.out) catch |err| {
                         std.debug.print("dc: rc: {s}\n", .{@errorName(err)});
@@ -435,20 +456,22 @@ pub const Machine = struct {
                 };
                 if (pass != (cmd == '!')) {
                     const v = m.registers[key].getLastOrNull() orelse return;
-                    try m.macro(try v.clone(a), depth, in);
+                    try m.macro(try v.clone(a), in, true);
                 }
             },
             else => try m.out.print("{o} is unimplemented\n", .{cmd}),
         }
     }
 
-    fn execute(m: *Machine, in: *Io.Reader, depth: usize) !void {
+    fn execute(m: *Machine, in: *Io.Reader, parent: ?*const Input) !void {
+        const depth = if (parent) |caller| caller.depth + 1 else 0;
+        const frame = Input{ .reader = in, .parent = parent, .depth = depth };
         while (m.quit == 0) {
             try m.out.flush();
             const cmd = in.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
             var scratch = std.heap.ArenaAllocator.init(m.gpa);
             defer scratch.deinit();
-            m.command(scratch.allocator(), in, cmd, depth) catch |err| switch (err) {
+            m.command(scratch.allocator(), &frame, cmd) catch |err| switch (err) {
                 error.EndOfStream => break,
                 error.Empty => try m.out.writeAll("stack empty\n"),
                 error.ExpectedNumber => try m.out.writeAll("expected number\n"),
@@ -487,7 +510,7 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: []
         var file_buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &file_buf);
         try m.executeFile(&reader.interface);
-    } else try m.execute(&stdin.interface, 0);
+    } else try m.execute(&stdin.interface, null);
     return 0;
 }
 
@@ -498,7 +521,7 @@ test "dc registers, factorial macro, precision and conversions" {
     defer out.deinit();
     var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
     defer m.deinit();
-    try m.execute(&in, 0);
+    try m.execute(&in, null);
     try std.testing.expectEqualStrings("1\n2\n6\n24\n120\n720\n5040\n40320\n362880\n3628800\n1.4142\n.3333\nff\n", out.written());
 }
 
@@ -509,7 +532,7 @@ test "dc extended register numbers, tail calls and rc commands" {
     defer out.deinit();
     var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
     defer m.deinit();
-    try m.execute(&in, 0);
+    try m.execute(&in, null);
     try std.testing.expectEqualStrings("200\ndone\n!\n", out.written());
 }
 
@@ -520,7 +543,7 @@ test "dc signed radices, zero-padded digits and fractional separators" {
     defer out.deinit();
     var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
     defer m.deinit();
-    try m.execute(&in, 0);
+    try m.execute(&in, null);
     try std.testing.expectEqualStrings(" -1 00\n 01 00 01\n- -1 00 -1 00 -1 01\n 01.-1 -1 \n.-01 -01 \n 01.07 11 \ndddd\n-2\n-1\n-2.5\n-1.75\n", out.written());
 }
 
@@ -531,7 +554,7 @@ test "dc raw byte blocks use base-100 digits and a scale byte" {
     defer out.deinit();
     var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
     defer m.deinit();
-    try m.execute(&in, 0);
+    try m.execute(&in, null);
     try std.testing.expectEqualStrings("66\n2\n.000000000000000000000000000000000000000000000000000000000000000065\n1.00000000000000000000000000000000000000000000000049\n-1\n-2\n6\no\x00\nabcd\n#-\x17\x01\x03!6Lb\x01\x02\x17[N8\"\x0cYC-\x17\x01", out.written());
 }
 
@@ -554,7 +577,18 @@ test "dc validates register operands before reading keys and unwinds available m
     defer out.deinit();
     var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
     defer m.deinit();
-    try m.execute(&in, 0);
+    try m.execute(&in, null);
     try std.testing.expectEqualStrings("stack empty\n-3\nsave:args\n3\nsave: args\n4\nneg index\n5\nindex too big\n6\n" ++
         "Q?\n2\nneg Q\n3\nQ?\n4\nreadstk?\n3\nreadstk?\n5\n", out.written());
+}
+
+test "dc scans numbers and register names across nested macro and prompt boundaries" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("[12]x3p [[1]x2]x3p [[1]x]x3p [1.]x34p [4s]xa la p 3sa[[l]x]xap 3sa[[l]xa]xp 3sa[l<9]x7>p\n?12\n34p\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, null);
+    try std.testing.expectEqualStrings("123\n123\n13\n1.34\n4\n3\n3\n3\n1234\n", out.written());
 }

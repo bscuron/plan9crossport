@@ -493,6 +493,8 @@ printf '[AB]Xp[AB]Zp[AB]p[12]1+p[]Xp[]Zp[echo]Zp[echo]Xp[abcd]p _65P12.345P_1234
 compare dc
 printf '3-fcs3pcS4pc_1;5pc2048:6pc\n100Q2p _1Q3p _2Q4p [2Q2p]x3p [[3Q2p]x4p]x5p\n' > "$tmp/input"
 compare dc
+printf '[12]x3p [[1]x2]x3p [[1]x]x3p [1.]x34p [4s]xa la p 3sa[[l]x]xap 3sa[[l]xa]xp 3sa[l<9]x7>p\n?12\n34p\n' > "$tmp/input"
+compare dc
 printf '?p 1' > "$tmp/lines"
 printf '12\\\n34\n23p?45\\\n67p\n?89p' > "$tmp/input"
 compare dc -d "$tmp/lines"
