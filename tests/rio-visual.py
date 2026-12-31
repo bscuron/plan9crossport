@@ -209,15 +209,24 @@ def exercise(screen, rio, env, wine):
     check_outline(shaping, 115, 145, 430, 515)
     shaped = screen.snapshot("07-reshaped")
     check_frame(shaped, 115, 145, 430, 515, True)
+    # Open New from the first terminal. Both corners of the new sweep
+    # lie over that same client so mouse capture must survive the drag.
+    screen.drag(3, 320, 310, 0, -18)
+    nested = screen.drag(3, 170, 235, 315, 270, "08-nested-sweep")
+    check_outline(nested, 170, 235, 315, 270)
+    time.sleep(1)
+    inside = screen.snapshot("08-nested")
+    check_frame(inside, 170, 235, 315, 270, True)
+    check_frame(inside, 115, 145, 430, 515, False)
     # Start a GUI app independently of rio, then verify that rio releases it.
     note = sp.Popen([wine, "notepad"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     time.sleep(1)
-    managed = screen.snapshot("08-notepad")
-    check(note.poll() is None and managed.data != shaped.data, "Notepad failed to appear")
+    managed = screen.snapshot("09-notepad")
+    check(note.poll() is None and managed.data != inside.data, "Notepad failed to appear")
     sp.run([wine, str(rio), "exit"], cwd=cwd, env=env, timeout=10, check=True)
     check(proc.wait(timeout=10) == 0, "rio exit failed")
     time.sleep(.5)
-    restored = screen.snapshot("09-restored")
+    restored = screen.snapshot("10-restored")
     check(note.poll() is None and restored.data != managed.data, "External window lost on exit")
 
 
