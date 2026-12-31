@@ -537,9 +537,14 @@ const View = struct {
     selected: usize = 0,
     warning: Str = "",
     closing: bool = false,
-    const row_text = "Newcol Putall Next Exit";
+    prompt: Prompt = .none,
+    entry: Buffer = .empty,
+    cursor: usize = 0,
+
+    const Prompt = enum { none, open, put, name };
+    const row_text = "Newcol Putall Next Exit Open";
     const col_text = "New Cut Paste Snarf Undo Redo Delcol";
-    const file_text = " Del Put Get Font | Snarf";
+    const file_text = " Del Put Get Font | Snarf Name";
     const gutter = 16;
     const Band = enum { row, column, file };
 
@@ -561,6 +566,7 @@ const View = struct {
             v.selected = i;
             break;
         };
+        v.prompt = .none;
         v.focus = id;
         v.columns[v.selected] = id;
         v.anchor = null;
@@ -623,6 +629,28 @@ const View = struct {
         var f = try Frame.init(v.host.a, v.font, rect);
         defer f.deinit();
         f.maxtab = v.host.tabs[0];
+        if (band == .row and v.prompt != .none) {
+            const label = switch (v.prompt) {
+                .open => "Open ",
+                .put => "Put ",
+                .name => "Name ",
+                .none => unreachable,
+            };
+            try f.insert(0, label);
+            var start = v.cursor;
+            var room = draw.Dx(rect) - try v.font.stringWidth(label) - 4;
+            while (start != 0) {
+                const before = previous(v.entry.items, start);
+                room -= try v.font.stringWidth(v.entry.items[before..start]);
+                if (room < 0) break;
+                start = before;
+            }
+            const pos = f.count() + runes(v.entry.items[start..v.cursor]);
+            try f.insert(f.count(), v.entry.items[start..]);
+            f.select(pos, pos);
+            try f.redraw(v.target, .{ .back = 0xeaffffff }, true);
+            return;
+        }
         if (band == .file and w.name_len != 0) {
             var name: Str = w.tag.items[0..w.name_len];
             const limit = draw.Dx(rect) - try v.font.stringWidth(file_text);
@@ -668,6 +696,8 @@ const View = struct {
     fn execute(v: *View, w: *Window, cmd: Str) !void {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
+        if (eq(cmd, "Open")) return v.key(15);
+        if (eq(cmd, "Name")) return v.requestPath(.name, w.tag.items[0..w.name_len]);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "Putall")) {
             for (v.host.windows.items) |other| if (!other.deleted and other.dirty) {
@@ -769,9 +799,103 @@ const View = struct {
         const line = text[next..];
         return next + advance(line[0 .. std.mem.findScalar(u8, line, '\n') orelse line.len], 0, column);
     }
+    fn requestPath(v: *View, prompt: Prompt, name: Str) !void {
+        v.entry.clearRetainingCapacity();
+        try v.entry.appendSlice(v.host.a, name);
+        v.cursor = name.len;
+        v.prompt = prompt;
+    }
+    fn submitPath(v: *View, w: *Window) !void {
+        const h = v.host;
+        if (v.entry.items.len == 0) return error.BadName;
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        const path = try std.fs.path.resolve(h.a, &.{ cwd, v.entry.items });
+        defer h.a.free(path);
+        switch (v.prompt) {
+            .none => unreachable,
+            .open => {
+                for (h.windows.items) |other| {
+                    if (other.deleted) continue;
+                    const existing = other.tag.items[0..other.name_len];
+                    if (eq(existing, path) or (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) return v.activate(other.id);
+                }
+                const opened = try h.create(path);
+                errdefer {
+                    _ = h.windows.pop();
+                    opened.deinit(h.a);
+                }
+                try opened.getFile(h);
+                v.activate(opened.id);
+            },
+            .name => try w.rename(h.a, path),
+            .put => {
+                if (w.name_len != 0) return error.FileChanged;
+                try w.rename(h.a, path);
+                errdefer w.rename(h.a, "") catch unreachable;
+                try w.putFile(h);
+            },
+        }
+    }
+    fn editPath(v: *View, w: *Window, k: u32) !void {
+        const text = v.entry.items;
+        var buf: [4]u8 = undefined;
+        var writer = Io.Writer.fixed(&buf);
+        const insert: Str = switch (k) {
+            27 => {
+                v.prompt = .none;
+                return;
+            },
+            10, 13 => {
+                v.submitPath(w) catch |err| {
+                    v.warning = @errorName(err);
+                };
+                v.prompt = .none;
+                return;
+            },
+            21 => {
+                v.entry.clearRetainingCapacity();
+                v.cursor = 0;
+                return;
+            },
+            0xf011 => {
+                v.cursor = previous(text, v.cursor);
+                return;
+            },
+            0xf012 => {
+                v.cursor = advance(text, v.cursor, 1);
+                return;
+            },
+            0xf00d => {
+                v.cursor = 0;
+                return;
+            },
+            0xf018 => {
+                v.cursor = text.len;
+                return;
+            },
+            8, 127 => {
+                const lo = if (k == 8) previous(text, v.cursor) else v.cursor;
+                const hi = if (k == 127) advance(text, v.cursor, 1) else v.cursor;
+                try v.entry.replaceRange(v.host.a, lo, hi - lo, "");
+                v.cursor = lo;
+                return;
+            },
+            22, 0xf100 + 'v' => v.clip.read(v.host.a) catch return,
+            32...126, 0xa0...0xefff, 0x10000...0x10ffff => blk: {
+                try @import("utf.zig").write(&writer, @intCast(k));
+                break :blk writer.buffered();
+            },
+            else => return,
+        };
+        if (std.mem.indexOfAny(u8, insert, "\x00\r\n") != null) return;
+        try v.entry.insertSlice(v.host.a, v.cursor, insert);
+        v.cursor += insert.len;
+    }
     fn key(v: *View, k: u32) !void {
         const w = try v.current();
         v.warning = "";
+        if (v.prompt != .none) return v.editPath(w, k);
         const text = w.body.items;
         var where = w.dot;
         var buf: [4]u8 = undefined;
@@ -794,8 +918,9 @@ const View = struct {
                 if (data.len != 0) try w.replace(v.host, where, data);
             },
             25, 26, 0xf100 + 'z' => try w.history(v.host, k == 25),
+            15, 0xf100 + 'o' => return v.requestPath(.open, ""),
             19, 0xf100 + 's' => {
-                v.warning = "";
+                if (w.name_len == 0) return v.requestPath(.put, "");
                 w.putFile(v.host) catch |err| {
                     v.warning = @errorName(err);
                     std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
@@ -848,6 +973,7 @@ const View = struct {
     fn mouse(v: *View, m: XWindow.Mouse) !void {
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
+        if (pressed != 0) v.prompt = .none;
         if (m.buttons & 1 == 0) v.anchor = null;
         const x: usize = @intCast(@max(0, m.x));
         const i = @min(v.visible() - 1, x * v.visible() / @as(usize, @intCast(@max(1, v.target.r.max.x))));
@@ -914,6 +1040,7 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     defer x.close();
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
     defer view.target.deinit();
+    defer view.entry.deinit(a);
     view.clip.attach(io, env, &x);
     defer view.clip.deinit(a);
     if (h.windows.items.len == 0) _ = try h.create("");
@@ -991,6 +1118,7 @@ test "Acme Unicode movement, forward delete, clip and branching undo" {
     defer font.deinit();
     var view = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
     defer view.target.deinit();
+    defer view.entry.deinit(a);
     defer view.clip.deinit(a);
     try w.replace(&h, zero, "ab\nλ🚀\nZ");
     try view.key(0xf00e);
@@ -1045,4 +1173,53 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.paint();
     try t.expectEqual(1, v.visible());
     try t.expectEqual(2, v.ncol);
+}
+
+test "Acme path entry edits Unicode, cancels, protects existing files and focuses unsaved windows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "tmp ψ.txt";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "initial" });
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, file });
+    defer a.free(path);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 180, 120), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    try v.key('A');
+    try v.key(19);
+    try v.key('ψ');
+    try v.key(0xf011);
+    try v.key('λ');
+    try t.expectEqualStrings("λψ", v.entry.items);
+    try v.key(127);
+    try t.expectEqualStrings("λ", v.entry.items);
+    try v.key(27);
+    try t.expectEqualStrings("A", w.body.items);
+    try v.key(19);
+    try v.clip.write(a, path);
+    try v.key(22);
+    try v.paint();
+    try v.key(10);
+    try t.expect(v.warning.len > 0);
+    try t.expect(w.dirty and w.name_len == 0);
+    try v.key(15);
+    try v.key(22);
+    try v.key(10);
+    const opened = try v.current();
+    try t.expectEqualStrings("initial", opened.body.items);
+    try v.key('!');
+    v.activate(w.id);
+    try v.key(15);
+    try v.key(22);
+    try v.key(10);
+    try t.expectEqual(opened.id, v.focus);
+    try t.expectEqualStrings("!initial", opened.body.items);
 }

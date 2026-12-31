@@ -164,10 +164,21 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     // Save once, replace the entire buffer, undo, redo and undo again,
     // then append Unicode input and save a second time.
     for ([_]u16{ '!', 19, 1, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    const new_file = "new α.txt";
+    const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
+    defer t.allocator.free(path);
+    const units = try std.unicode.wtf8ToWtf16LeAlloc(t.allocator, path);
+    defer t.allocator.free(units);
+    for ([_]u16{ 14, 'n', 'e', 'w', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
+    try t.expect(PostMessageW(h, 0x102, 13, 0) != 0);
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
-    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 20000));
     try t.expect((try editor.wait(io)).success());
     const saved = try tmp.dir.readFileAlloc(io, file, t.allocator, .limited(100));
     defer t.allocator.free(saved);
     try t.expectEqualStrings("old! λ🚀", saved);
+    const created = try tmp.dir.readFileAlloc(io, new_file, t.allocator, .limited(100));
+    defer t.allocator.free(created);
+    try t.expectEqualStrings("new", created);
 }
