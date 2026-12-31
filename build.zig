@@ -14,6 +14,7 @@ pub fn build(b: *std.Build) void {
     });
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     b.installArtifact(exe);
+    b.installDirectory(.{ .source_dir = b.path("face"), .install_dir = .prefix, .install_subdir = "face" });
     b.installDirectory(.{ .source_dir = b.path("mail"), .install_dir = .prefix, .install_subdir = "mail" });
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("src/upas/classify.re"), .prefix, "mail/lib/classify.re").step);
     b.installDirectory(.{ .source_dir = b.path("tmac"), .install_dir = .prefix, .install_subdir = "tmac" });
