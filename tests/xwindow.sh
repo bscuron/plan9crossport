@@ -155,6 +155,21 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     XEvent e={0};
                     e.xkey.type=KeyPress;
                     e.xkey.window=w;
+                    if(acme && !strcmp(argv[1],"compose")){
+                        // Compose a lower-case a via Alt and X0061.
+                        e.xkey.keycode=XKeysymToKeycode(d,0xffe9);
+                        XSendEvent(d,w,False,KeyPressMask,&e);
+                        e.xkey.type=KeyRelease;
+                        XSendEvent(d,w,False,KeyReleaseMask,&e);
+                        e.xkey.type=KeyPress;
+                        for(const char *p="x0061"; *p; p++){
+                            e.xkey.state=*p=='x'?ShiftMask:0;
+                            e.xkey.keycode=XKeysymToKeycode(d,*p);
+                            XSendEvent(d,w,False,KeyPressMask,&e);
+                        }
+                        XSync(d,False);
+                        return 0;
+                    }
                     e.xkey.keycode=XKeysymToKeycode(d,'a');
                     if(argc<4) XSendEvent(d,w,False,KeyPressMask,&e);
                     if(acme && !strcmp(argv[1],"type")){ XSync(d,False); return 0; }
@@ -310,7 +325,7 @@ with tempfile.TemporaryDirectory() as root:
         assert edited==tag+"z",edited
         assert subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])==b""
         subprocess.run([sys.argv[1],"9p","write","acme/1/tag"],input=b" Font ",check=True)
-        subprocess.run([sys.argv[2],"type"],check=True)
+        subprocess.run([sys.argv[2],"compose"],check=True)
         for _ in range(100):
             tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
             if " Undo Put |" in tag: break

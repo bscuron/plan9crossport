@@ -10,11 +10,11 @@ fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
 
 
 @contextmanager
-def acme(prefix, options, names):
+def acme(prefix, options, names, body=None):
     with fixture["private_display"](prefix) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
         for name in {*names, "two"}:
-            (cwd / name).write_text("Zerox\ntwo\n" + "a\n" * 50)
+            (cwd / name).write_bytes((body or "Zerox\ntwo\n" + "a\n" * 50).encode())
         cmd = [prefix / "bin/acme", "-f", "/lib/font/bit/lucsans/unicode.8.font"]
         editor = sp.Popen([*cmd, *options, *names], cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
@@ -73,7 +73,32 @@ def main(prefix):
 
     with acme(prefix, ["-W", "800x600", "-c1"], [f"file{i}" for i in range(20)]) as (_, wait):
         wait("crowded", lambda im: len(tags(im)) == 20)
-    print("Acme default geometry, separators, column and file splits, and crowded tags passed")
+    body = "    first one      two      \nA\r\nA\n" + "λλλλ\n"*33 + "aaaa\n"*36
+    with acme(prefix, ["-W", "800x600", "-c1"], ["body"], body) as (screen, wait):
+        wait("thumb", lambda im: im.color(5, 338) == "ffffea" and im.color(5, 339) == "99994c")
+        wait("caret", lambda im: all(im.color(16, y) == "000000" for y in range(50, 65))
+             and im.color(15, 50) == im.color(17, 50) == "000000")
+        wait("crlf", lambda im: any(im.color(30, y) == "000000" for y in range(65, 80))
+             and all(im.color(30, y) == "ffffea" for y in range(80, 95)))
+        for row, primary in [(50, "eeee9e"), (0, "9eeeee"), (17, "9eeeee"), (34, "9eeeee")]:
+            screen.move(40, row+5)
+            screen.button(1, True)
+            screen.move(70, row+5)
+            screen.button(1, False)
+            wait(f"select-{row}", lambda im: im.color(50, row) == primary)
+            for button, overlay in [(2, "aa0000"), (3, "006600")]:
+                screen.move(100, row+5)
+                screen.button(button, True)
+                screen.move(140, row+5)
+                wait(f"sweep-{row}-{button}", lambda im: im.color(50, row) == primary
+                     and im.color(120, row) == overlay)
+                # Cancel each sweep without executing its contents.
+                screen.button(5-button, True)
+                screen.button(button, False)
+                screen.button(5-button, False)
+                wait(f"cancel-{row}-{button}", lambda im: im.color(50, row) == primary
+                     and im.color(120, row) != overlay)
+    print("Acme geometry, separators, split positions, crowded tags, scroll thumb and selections passed")
 
 
 if __name__ == "__main__":

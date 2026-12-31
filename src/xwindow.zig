@@ -25,7 +25,9 @@ hold_atom: u32,
 limit: usize,
 min_keycode: u8 = 8,
 max_keycode: u8 = 255,
-keys: [256][2]u32,
+keys: [256][6]u32,
+level3: u16,
+num_lock: u16,
 editor_keys: bool,
 alt_down: bool,
 width: u16,
@@ -163,7 +165,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     const first = setup[26];
     const last = setup[27];
     if (first == 0 or first > last) return error.InvalidKeyboard;
-    @memset(&w.keys, .{ 0, 0 });
+    @memset(&w.keys, @splat(0));
     try out.writeAll(&.{ 101, 0, 2, 0, first, last - first + 1, 0, 0 });
     try out.flush();
     const mapping = try r.take(32);
@@ -172,8 +174,25 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     for (w.keys[first .. @as(usize, last) + 1]) |*pair| {
         for (0..per) |j| {
             const sym = try r.takeInt(u32, .little);
-            if (j < 2) pair[j] = sym;
+            if (j < pair.len) pair[j] = sym;
         }
+    }
+    // Modifier assignments vary between X servers and keyboard layouts.
+    // Resolve Num Lock and the level-three selector before mapping the window.
+    try w.request(119, 0, &.{}, "");
+    try out.flush();
+    const modifiers = try r.take(32);
+    const slots = modifiers[1];
+    if (modifiers[0] != 1 or u32le(modifiers[4..]) != 2 * @as(u32, slots)) return error.InvalidKeyboard;
+    w.level3 = 0;
+    w.num_lock = 0;
+    for (0..8) |index| {
+        const mask = @as(u16, 1) << @intCast(index);
+        for (try r.take(slots)) |code| switch (w.keys[code][0]) {
+            0xfe03, 0xff7e => w.level3 |= mask,
+            0xff7f => w.num_lock |= mask,
+            else => {},
+        };
     }
     // Resolve the 9term property before selecting events, while a synchronous
     // reply cannot consume pending mouse or keyboard input.
@@ -279,23 +298,35 @@ fn key(sym: u32, ctrl: bool) ?u32 {
         0x20...0x7e => if (ctrl) sym & 31 else sym,
         0xa0...0xff => sym,
         0x1000100...0x110ffff => sym - 0x1000000,
+        0xffaa...0xffab, 0xffad...0xffb9 => sym & 0x7f,
+        0xff80 => ' ',
         0xff08 => 8,
         0xff09 => 9,
         0xff0d, 0xff8d => 10,
         0xff1b => 27,
         0xffff => keyboard.Kdel,
-        0xff50 => keyboard.Khome,
-        0xff51 => keyboard.Kleft,
-        0xff52 => keyboard.Kup,
-        0xff53 => keyboard.Kright,
-        0xff54 => keyboard.Kdown,
-        0xff55 => keyboard.Kpgup,
-        0xff56 => keyboard.Kpgdown,
-        0xff57 => keyboard.Kend,
-        0xff63 => keyboard.Kins,
+        0xff50, 0xff95 => keyboard.Khome,
+        0xff51, 0xff96 => keyboard.Kleft,
+        0xff52, 0xff97 => keyboard.Kup,
+        0xff53, 0xff98 => keyboard.Kright,
+        0xff54, 0xff99 => keyboard.Kdown,
+        0xff55, 0xff9a => keyboard.Kpgup,
+        0xff56, 0xff9b => keyboard.Kpgdown,
+        0xff57, 0xff9c => keyboard.Kend,
+        0xff63, 0xff9e => keyboard.Kins,
         0xffbe...0xffc9 => sym - 0xffbe + keyboard.KF + 1,
-        else => null,
+        else => @import("xkeysym.zig").unicode(sym),
     };
+}
+fn symbol(map: [6]u32, shift: bool, caps_lock: bool, num_lock: bool, level3: bool) u32 {
+    // XKB core mappings duplicate the base pair for a second group
+    // before the third and fourth levels of the first group.
+    const base: usize = if (!level3) 0 else if (map[4] != 0) 4 else if (map[2] != 0) 2 else 0;
+    const lo = map[base];
+    const hi = map[base + 1];
+    const caps = caps_lock and lo >= 'a' and lo <= 'z';
+    const numeric = num_lock and hi >= 0xff80 and hi <= 0xffbd;
+    return if ((shift != (caps or numeric)) and hi != 0) hi else lo;
 }
 pub fn ready(w: *Window, stdin_ready: bool) !bool {
     if (w.input.interface.bufferedLen() != 0) return true;
@@ -320,10 +351,7 @@ pub fn event(w: *Window) !Event {
         // request can report BadMatch while the view is still hidden.
         0 => if (msg[1] != 8 or msg[10] != 42) return error.XRequestFailed,
         2, 3 => {
-            const pair = w.keys[msg[1]];
-            const caps = state & 2 != 0 and pair[0] >= 'a' and pair[0] <= 'z';
-            const shifted = (state & 1 != 0) != caps;
-            const sym = if (shifted and pair[1] != 0) pair[1] else pair[0];
+            const sym = symbol(w.keys[msg[1]], state & 1 != 0, state & 2 != 0, state & w.num_lock != 0, state & w.level3 != 0);
             if (w.editor_keys) {
                 const held = state & (7 << 8) != 0;
                 switch (sym) {
@@ -369,4 +397,14 @@ test "X11 key translation" {
     try std.testing.expectEqual(@as(?u32, 3), key('c', true));
     try std.testing.expectEqual(@as(?u32, 0xf011), key(0xff51, false));
     try std.testing.expectEqual(@as(?u32, 'λ'), key(0x10003bb, false));
+}
+
+test "legacy X11 Cyrillic, Greek, AltGr and Num Lock keypad keys" {
+    const t = std.testing;
+    try t.expectEqual(@as(?u32, 'й'), key(0x06ca, false));
+    try t.expectEqual(@as(?u32, 'λ'), key(0x07eb, false));
+    try t.expectEqual(@as(u32, '@'), symbol(.{ 'q', 'Q', 'q', 'Q', '@', 0x07d9 }, false, false, false, true));
+    const keypad = [6]u32{ 0xff9c, 0xffb1, 0xff9c, 0xffb1, 0, 0 };
+    try t.expectEqual(@as(?u32, '1'), key(symbol(keypad, false, false, true, false), false));
+    try t.expectEqual(@as(?u32, keyboard.Kend), key(symbol(keypad, true, false, true, false), false));
 }

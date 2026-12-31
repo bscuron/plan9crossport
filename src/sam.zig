@@ -39,6 +39,7 @@ fn endLine(s: Str, i: usize) usize {
 }
 const Parser = struct {
     s: Str,
+    strict_addr: bool = false,
     fn peek(p: Parser) u8 {
         return if (p.s.len == 0) 0 else p.s[0];
     }
@@ -48,6 +49,7 @@ const Parser = struct {
         return ch;
     }
     fn skip(p: *Parser) void {
+        if (p.strict_addr) return;
         p.s = std.mem.trimStart(u8, p.s, " \t");
     }
     fn noAddress(cmd: u8, rest: Parser) bool {
@@ -1140,6 +1142,43 @@ pub fn editBuffer(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: S
 pub fn resolveAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
     return resolveAddressWithin(gpa, text, dot, expression, null);
 }
+// The Acme addr file takes the entire write literally. Unlike a sam
+// command it can contain several separators. Keep the outermost start
+// and the last end, updating the relative base at each semicolon.
+pub fn resolveAddrWrite(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range) !Range {
+    if (expression.len == 0) return dot;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var unused = Io.Writer.fixed(&.{});
+    var e = Editor{ .a = arena.allocator(), .scratch = gpa, .text = text, .dot = dot, .limit = limit, .acme_address = true, .out = &unused };
+    var p = Parser{ .s = expression, .strict_addr = true };
+    var base = dot;
+    var start: ?usize = null;
+    while (true) {
+        const part = try e.simple(&p, base);
+        if (p.s.len == 0) {
+            const end = if (part) |r| r.end else text.len;
+            const begin = start orelse if (part) |r| r.start else return error.BadAddress;
+            if (begin > end) return error.Address;
+            return span(begin, end);
+        }
+        const sep = p.take();
+        if (sep != ',' and sep != ';') return error.BadAddress;
+        if (start == null) start = if (part) |r| r.start else 0;
+        if (sep == ';') base = part orelse base;
+    }
+}
+
+test "Acme addr writes preserve spaces in regexes and reject trailing command text" {
+    const t = std.testing;
+    const body = "a b\nc\nd\n";
+    const dot = span(1, 2);
+    try t.expectEqual(dot, try resolveAddrWrite(t.allocator, body, dot, "", null));
+    try t.expectEqual(span(0, 8), try resolveAddrWrite(t.allocator, body, dot, "1,2,3", null));
+    try t.expectEqual(span(0, 3), try resolveAddrWrite(t.allocator, body, dot, "/a b/", null));
+    for ([_]Str{ "1\n", "1 ", " 1", "bad" }) |expr| try t.expectError(error.BadAddress, resolveAddrWrite(t.allocator, body, dot, expr, null));
+}
+
 pub fn resolveAddressWithin(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range) !Range {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
