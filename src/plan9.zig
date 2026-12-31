@@ -54,6 +54,7 @@ test {
     _ = @import("vnfs.zig");
     _ = @import("fossilsrv.zig");
     _ = @import("fossilcheck.zig");
+    _ = @import("fossilwrite.zig");
     _ = fossil;
     _ = nfs3;
     _ = @import("disknfs.zig");
