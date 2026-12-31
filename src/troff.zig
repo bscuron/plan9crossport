@@ -63,7 +63,9 @@ const Font = struct {
         }
     }
 };
+const Raster = @import("raster.zig").Raster;
 const Device = struct {
+    raster: ?*Raster = null,
     a: Allocator,
     out: *Io.Writer,
     mode: Mode,
@@ -132,6 +134,7 @@ const Device = struct {
             try d.out.print("V{d}\n", .{if (d.active) d.page_len else @as(i64, 0)});
             if (final) try d.out.writeAll("x stop\n");
         } else if (d.active and d.mode == .terminal) try repeat(d.out, '\n', d.page_len - d.y) else if (d.active and d.mode == .ascii) try d.out.writeByte('\n');
+        d.raster = null; // troff2png takes the first page only.
         d.active = false;
         d.page += 1;
         d.y = 0;
@@ -170,6 +173,7 @@ const Device = struct {
         if (typeset) try w.print("H{d}\n", .{d.offset});
         d.y += spacing;
         d.ascii_space = false;
+        var x = d.offset;
         var motion = indent;
         if (d.mode == .terminal) motion += d.offset;
         for (glyphs, 0..) |g, i| {
@@ -179,6 +183,10 @@ const Device = struct {
                 try d.plain(g);
                 motion = 0;
                 continue;
+            }
+            if (d.raster) |r| {
+                x += motion;
+                try r.glyph(g.code, face_names[g.style.face - 1], g.style.size, x, d.y);
             }
             if (g.word) try w.writeByte('w');
             if (g.style.face != d.current.face) try w.print("f{d}\n", .{g.style.face});
@@ -722,10 +730,13 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     } else try f.finish();
 }
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, nroff: bool) !u8 {
+    return render(io, alloc, env, argv, out, nroff, null);
+}
+pub fn render(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, nroff: bool, raster: ?*Raster) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .mode = if (nroff) .terminal else .device } };
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .raster = raster, .mode = if (nroff) .terminal else .device } };
     var args = argv;
     var packages: std.ArrayList(Str) = .empty;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {

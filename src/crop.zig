@@ -19,7 +19,7 @@ fn color(args: *Args) !u32 {
     for (0..3) |_| value = (value << 8) | @as(u32, @intCast((try integer(args)) & 255));
     return (value << 8) | 255;
 }
-fn bounds(im: mem.Image, blank: u32) !draw.Rectangle {
+pub fn bounds(im: mem.Image, blank: u32) !draw.Rectangle {
     var r = draw.Rpt(im.r.max, im.r.min);
     var y = im.r.min.y;
     while (y < im.r.max.y) : (y += 1) {

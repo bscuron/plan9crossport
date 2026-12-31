@@ -102,6 +102,7 @@ pub const Command = enum {
     lex,
     yacc,
     auxpm,
+    troff2png,
     grep,
     g,
     wc,

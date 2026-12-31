@@ -187,6 +187,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .lex => return @import("lex.zig").run(io, alloc, args, out),
         .yacc => return @import("yacc.zig").run(io, alloc, args, out),
         .auxpm => return @import("auxpm.zig").run(io, alloc, args, out),
+        .troff2png => return @import("troff2png.zig").run(io, alloc, env, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {
