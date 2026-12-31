@@ -65,3 +65,12 @@ with tempfile.TemporaryDirectory() as tmp:
             arg = op + "λ" * count + ("/" if op == "s/a/" else "")
             check("-f", pattern, "-e", arg, data=b"")
         check("-f", pattern, "-e", "s/a/" + "\\n" * 2499 + "x" * (count - 4998) + "/", data=b"")
+
+    # dosub warns on the 8192nd output rune, including in the untouched
+    # suffix. A global substitution checks every intermediate result.
+    for n in (8191, 8192):
+        check("s/a/λ/", data=b"a" * n + b"\n")
+        check("s/(a)/\\1&/", data=b"a" * (n - 1) + b"\n")
+        check("s/z/Z/g", data=b"b" * (n - 2) + b"zz\n")
+        check("s/z/ZZ/g", data=b"b" * (n - 4) + b"zz\n")
+        check("s/λ/🐈/", data=("λ" * n + "\n").encode())
