@@ -1,6 +1,16 @@
 // Plan 9 rune I/O. See LICENSE.utf for the upstream UTF notice.
 const std = @import("std");
 const Io = std.Io;
+const properties = @import("runetype.zig");
+pub const tolowerrune = properties.tolowerrune;
+pub const toupperrune = properties.toupperrune;
+pub const totitlerune = properties.totitlerune;
+pub const isalpharune = properties.isalpharune;
+pub const isspacerune = properties.isspacerune;
+pub const isupperrune = properties.isupperrune;
+pub const islowerrune = properties.islowerrune;
+pub const istitlerune = properties.istitlerune;
+
 pub const Rune = struct { value: u21, width: u3 };
 pub const max = 0x10ffff;
 const bad = Rune{ .value = 0xfffd, .width = 1 };

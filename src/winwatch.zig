@@ -5,6 +5,7 @@ const Window = if (native) @import("win32window.zig") else @import("xwindow.zig"
 const Win = @import("winclients.zig");
 const Id = if (native) usize else u32;
 const Str = []const u8;
+const utf = @import("utf.zig");
 const d = @import("draw.zig");
 const Image = @import("memdraw.zig").Image;
 const Font = @import("font.zig").Font;
@@ -16,9 +17,18 @@ const Item = struct {
     r: d.Rectangle = undefined,
     fn less(sort: bool, l: Item, r: Item) bool {
         if (!sort) return l.frame < r.frame;
-        const n = @min(l.label.len, r.label.len);
-        const cmp = std.ascii.orderIgnoreCase(l.label[0..n], r.label[0..n]);
-        return if (cmp == .eq) l.label.len > r.label.len else cmp == .lt;
+        var left = l.label;
+        var right = r.label;
+        while (utf.decode(left)) |a| {
+            const b = utf.decode(right) orelse return true;
+            const x = utf.tolowerrune(a.value);
+            const y = utf.tolowerrune(b.value);
+            if (x != y) return x < y;
+            left = left[a.width..];
+            right = right[b.width..];
+        }
+        // The reference orders a prefix after longer matching labels.
+        return false;
     }
     fn hit(items: []const Item, m: Window.Mouse) ?Id {
         for (items) |item| if (d.ptinrect(d.Pt(m.x, m.y), item.r)) return item.id;
@@ -53,7 +63,7 @@ fn render(items: []Item, im: Image, font: *Font) !void {
         }
         var text = item.label;
         x = r.min.x + 2;
-        while (@import("utf.zig").decode(text)) |rune| {
+        while (utf.decode(text)) |rune| {
             if (x >= r.max.x) break;
             text = text[rune.width..];
             const glyph = try font.glyph(rune.value) orelse continue;
@@ -168,4 +178,12 @@ test "window list fills columns vertically and sorts label prefixes last" {
     try std.testing.expectEqual(2, items[0].id);
     try std.testing.expectEqual(105, items[2].r.min.x);
     try std.testing.expectEqual(20, items[1].r.min.y);
+}
+
+test "winwatch compares Unicode case-insensitive labels by rune" {
+    const a = Item{ .id = 1, .frame = 1, .label = "Ωμέγα" };
+    const b = Item{ .id = 2, .frame = 2, .label = "ω" };
+    const c = Item{ .id = 3, .frame = 3, .label = "Ω" };
+    try std.testing.expect(Item.less(true, a, b));
+    try std.testing.expect(!Item.less(true, b, c) and !Item.less(true, c, b));
 }
