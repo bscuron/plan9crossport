@@ -343,7 +343,7 @@ const Formatter = struct {
         for (keys, vals) |k, v| if (eq(k, key)) return v;
         return f.regs.get(key) orelse 0;
     }
-    fn expand(f: *Formatter, input: Str, depth: u8) !Str {
+    fn expand(f: *Formatter, input: Str, depth: u8, copy: bool) !Str {
         if (depth > 32) return error.StringRecursion;
         if (std.mem.findScalar(u8, input, '\\') == null) return input;
         var s = input;
@@ -373,7 +373,7 @@ const Formatter = struct {
                 },
                 '*' => {
                     const key = name(&s);
-                    if (f.strings.get(key)) |v| try w.writeAll(try f.expand(v, depth + 1));
+                    if (f.strings.get(key)) |v| try w.writeAll(try f.expand(v, depth + 1, copy));
                 },
                 '$' => {
                     if (s.len == 0) break;
@@ -381,7 +381,7 @@ const Formatter = struct {
                     s = s[1..];
                     if (i != 0 and i <= f.params.len) try w.writeAll(f.params[i - 1]);
                 },
-                '\\' => try w.writeByte('\\'),
+                '\\' => try w.writeAll(if (copy) "\\" else "\\\\"),
                 else => try w.writeAll(&.{ '\\', c }),
             }
         }
@@ -947,7 +947,7 @@ const Formatter = struct {
                 if (starts(raw, ".am")) try body.writer.writeAll(f.macros.get(key) orelse "");
                 while (lines.next()) |part| {
                     if (eq(part, stop)) break;
-                    if (!ignore) try body.writer.print("{s}\n", .{try f.expand(part, 0)});
+                    if (!ignore) try body.writer.print("{s}\n", .{try f.expand(part, 0, true)});
                 }
                 if (!ignore) {
                     _ = f.saved.remove(key);
@@ -956,7 +956,7 @@ const Formatter = struct {
                 continue;
             }
             if (raw.len == 0 or (raw[0] != '.' and raw[0] != 39)) try f.pageStart();
-            const expanded = try f.expand(raw, 0);
+            const expanded = try f.expand(raw, 0, starts(raw, ".ds ") or starts(raw, ".as "));
             if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded) else {
                 try f.text(expanded);
                 if (f.input_left > 0) {
@@ -1004,7 +1004,12 @@ const Formatter = struct {
 };
 pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer, mode: Mode, compact: bool) !void {
     const terminal = mode == .terminal;
-    const page = try @import("manmacros.zig").Page.parse(a, input, terminal or mode == .ascii);
+    // Resolve the installation root before measuring manual labels and tabs.
+    const source = if (terminal and std.mem.find(u8, input, "\\*9") != null)
+        try std.mem.replaceOwned(u8, a, input, "\\*9", root)
+    else
+        input;
+    const page = try @import("manmacros.zig").Page.parse(a, source, terminal or mode == .ascii);
     var body = Io.Writer.Allocating.init(a);
     var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = if (terminal) &body.writer else out, .mode = mode } };
     try f.init();
