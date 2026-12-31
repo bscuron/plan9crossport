@@ -6,17 +6,31 @@ const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const List = std.ArrayList(u8);
 
+fn reject(comptime format: []const u8, args: anytype) error{Reported} {
+    std.debug.print("sort: " ++ format ++ "\n", args);
+    return error.Reported;
+}
+
 const Flags = packed struct {
-    reverse: bool = false,
+    // Preserve the original option bit positions for diagnostics.
+    right: bool = false,
+    left: bool = false,
     directory: bool = false,
     fold: bool = false,
-    numeric: bool = false,
     exponent: bool = false,
-    month: bool = false,
     ascii: bool = false,
+    month: bool = false,
+    numeric: bool = false,
+    reverse: bool = false,
     spaces: bool = false,
-    left: bool = false,
-    right: bool = false,
+
+    fn validate(f: Flags) !void {
+        const numbers = f.numeric or f.exponent;
+        const text = f.directory or f.fold or f.ascii or f.spaces;
+        if ((numbers and (text or f.month)) or (text and f.month) or
+            (f.reverse and f.spaces and !f.directory and !f.fold and !f.ascii))
+            return reject("illegal combination of flags: {x}", .{@as(u10, @bitCast(f))});
+    }
 
     fn set(f: *Flags, c: u8, end: bool) !void {
         switch (c) {
@@ -153,20 +167,22 @@ const Position = struct {
         if (rest.len > 0 and std.ascii.isDigit(rest[0])) {
             pos.field = try number(&rest);
             if (posix) {
-                if (pos.field == 0) return error.InvalidField;
+                if (pos.field == 0) return reject("field offset must be positive", .{});
                 pos.field -= 1;
             }
         }
         if (rest.len != 0 and rest[0] == '.') {
             rest = rest[1..];
-            pos.char = try number(&rest);
-            if (posix and !end) {
-                if (pos.char == 0) return error.InvalidField;
-                pos.char -= 1;
+            if (rest.len != 0 and std.ascii.isDigit(rest[0])) {
+                pos.char = try number(&rest);
+                if (posix and !end) {
+                    if (pos.char == 0) return reject("character offset must be positive", .{});
+                    pos.char -= 1;
+                }
             }
         }
         if (end and posix and pos.char == 0) pos.field +|= 1;
-        for (rest) |c| try flags.set(c, end);
+        for (rest) |c| flags.set(c, end) catch return reject("unknown option: field.{c}", .{c});
         return pos;
     }
 
@@ -219,6 +235,11 @@ const Options = struct {
     tmp: Str,
     limit: usize = 500000,
 
+    fn newField(o: *Options, a: Allocator) !void {
+        if (o.fields.items.len >= 19) return reject("too many fields specified", .{});
+        try o.fields.append(a, .{});
+    }
+
     fn parse(o: *Options, a: Allocator, argv: Args) !void {
         var args = argv;
         var plus = false;
@@ -237,7 +258,8 @@ const Options = struct {
             }
             if (arg[0] == '+' or std.ascii.isDigit(arg[1]) or arg[1] == '.') {
                 const end = arg[0] == '-';
-                if (!end or !plus) try o.fields.append(a, .{});
+                if (!end and !std.ascii.isDigit(arg[1]) and arg[1] != '.') return reject("unknown option: +{c}", .{arg[1]});
+                if (!end or !plus) try o.newField(a);
                 const field = &o.fields.items[o.fields.items.len - 1];
                 const pos = try Position.parse(arg[1..], false, end, &field.flags);
                 if (end) field.end = pos else field.start = pos;
@@ -255,7 +277,7 @@ const Options = struct {
                     'v' => o.verbose = true,
                     'T', 'o', 'l', 'k', 't' => {
                         const value = if (flags.len == 0) blk: {
-                            if (args.len == 0) return error.InvalidOption;
+                            if (args.len == 0) break;
                             const v = args[0];
                             args = args[1..];
                             break :blk v;
@@ -270,34 +292,41 @@ const Options = struct {
                             'o' => o.output = value,
                             'l' => o.limit = @max(1, try std.fmt.parseInt(usize, value, 10)),
                             't' => {
-                                const r = utf.decode(value) orelse return error.InvalidOption;
-                                if (r.value == '\n') return error.InvalidOption;
+                                const r = utf.decode(value) orelse continue;
+                                if (r.value == '\n') {
+                                    std.debug.print("aw come on, rob\n", .{});
+                                    return error.Reported;
+                                }
                                 o.sep = value[0..r.width];
                             },
                             'k' => {
-                                var field = Field{};
+                                try o.newField(a);
+                                const field = &o.fields.items[o.fields.items.len - 1];
                                 var it = std.mem.splitScalar(u8, value, ',');
                                 field.start = try Position.parse(it.next().?, true, false, &field.flags);
-                                if (it.next()) |end| field.end = try Position.parse(end, true, true, &field.flags);
-                                try o.fields.append(a, field);
+                                if (it.index != null) field.end = try Position.parse(it.rest(), true, true, &field.flags);
                                 plus = false;
                             },
                             else => unreachable,
                         }
                     },
                     else => {
+                        if (std.mem.findScalar(u8, "Mbdfginrw", c) == null) return reject("unknown option: -{c}", .{c});
                         if (o.fields.items.len > 0) std.debug.print("sort: global field set after -k\n", .{});
                         try o.flags.set(c, true);
                     },
                 }
             }
         }
+        try o.flags.validate();
         for (o.fields.items) |*field| {
             if (std.meta.eql(field.flags, Flags{})) {
                 field.flags = o.flags;
                 field.flags.left = o.flags.right;
             }
+            try field.flags.validate();
         }
+        if (o.check and o.files.items.len > 1) return reject("-c can have at most one input file", .{});
         if (o.files.items.len == 0) try o.files.append(a, "-");
     }
 
@@ -468,6 +497,7 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
     var opts = Options{ .tmp = tmp };
     opts.parse(arena.allocator(), args) catch |err| {
         if (err == error.OutOfMemory) return err;
+        if (err == error.Reported) return 1;
         std.debug.print("sort: invalid option or field\n", .{});
         return 1;
     };
@@ -477,7 +507,7 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
     for (opts.files.items) |path| {
         const stdin = std.mem.eql(u8, path, "-");
         const file = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-            std.debug.print("sort: open {s}: {s}\n", .{ path, @errorName(err) });
+            std.debug.print("sort: open {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
             return 1;
         };
         defer if (!stdin) file.close(io);
@@ -489,7 +519,10 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
     }
     if (opts.check) return 0;
     if (opts.output) |path| {
-        const file = try Io.Dir.cwd().createFile(io, path, .{});
+        const file = Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
+            std.debug.print("sort: create {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
+            return 1;
+        };
         defer file.close(io);
         var writer = file.writerStreaming(io, &buf);
         try sorter.output(&writer.interface);

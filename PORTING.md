@@ -236,7 +236,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sleep.c` | 1 | Partial |
 | `src/cmd/smugfs` | 16 | Partial (offline JSON paths, image settings, names, resolution URLs and 1000-entry metadata LRU with selective invalidation via plan9.smugfs. Original compact display checked on synthetic records. Stable indentation replaces undefined closing whitespace. Numeric formatting, malformed data behavior, download cache, 9P and service integration pending) |
 | `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. XQuartz to macOS pasteboard transfer. Windows and macOS execution, INCR and large transfers pending) |
-| `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
+| `src/cmd/sort.c` | 1 | Partial (flag combinations, key offsets, field limits, option and path diagnostics compared with plan9port. Verbose output and temporary merge grouping differ) |
 | `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial (line counts, folded patterns, captured filenames, empty expressions, parser and path diagnostics compared) |
 | `src/cmd/srv.c` | 1 | Partial (foreground service, -D and -n, local Unix openfd translation tested with ramfs. Preauthentication pending) |
