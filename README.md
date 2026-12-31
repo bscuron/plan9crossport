@@ -136,7 +136,7 @@ are separate processes and require an installation of their own.
 | `news` | Read or list bulletins and track the last visit in `$HOME/lib/newstime` |
 | `tref` | Resolve troff reference labels and report missing definitions |
 | `mk` | Evaluate mkfiles with includes, variables, virtual targets, pattern rules and `-n` dry runs. Recipes use sh on Unix and the bundled rc on Windows. |
-| `9ar`, `9c` | Invoke the native archive and compilation tools with Plan 9 options |
+| `9ar`, `9c`, `9l` | Invoke the native archiver, compiler and linker with Plan 9 options |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |

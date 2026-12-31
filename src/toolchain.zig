@@ -72,5 +72,95 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, cmd: @import("command.zig").Comm
         return execute(io, env, argv.items);
     }
     const cfg = try Config.load(a, io, env);
+    if (cmd == .@"9l") return link(a, io, env, cfg, args);
     return compile(a, io, env, cfg, args);
+}
+
+// Read only named autolib markers from object symbol tables. Libraries
+// precede their dependencies on a static linker's command line.
+const Link = struct {
+    a: Alloc,
+    io: Io,
+    paths: List = .empty,
+    order: List = .empty,
+    frameworks: List = .empty,
+    visited: std.StringHashMapUnmanaged(void) = .empty,
+    fn dep(l: *Link, name: Str) anyerror!void {
+        if (l.visited.contains(name)) return;
+        try l.visited.put(l.a, name, {});
+        for (l.paths.items) |path| {
+            const lib = try std.fmt.allocPrint(l.a, "{s}/lib{s}.a", .{ path, name });
+            Io.Dir.cwd().access(l.io, lib, .{}) catch continue;
+            try l.scan(lib, false);
+        }
+        if (std.mem.eql(u8, name, "memdraw") or std.mem.eql(u8, name, "memlayer") or std.mem.eql(u8, name, "frame")) try l.dep("draw");
+        try l.order.append(l.a, name);
+    }
+    fn scan(l: *Link, file: Str, direct: bool) anyerror!void {
+        const result = std.process.run(l.a, l.io, .{ .argv = &.{ "nm", file } }) catch |err| {
+            if (err == error.FileNotFound and os == .windows) return;
+            return err;
+        };
+        var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+        while (lines.next()) |line| {
+            const lib = std.mem.cutScalarLast(u8, line, ' ') orelse continue;
+            const symbol = std.mem.trimStart(u8, lib[1], "_");
+            const framework = std.mem.startsWith(u8, symbol, "p9l_autoframework_");
+            const prefix: Str = if (framework) "p9l_autoframework_" else "p9l_autolib_";
+            if (!std.mem.startsWith(u8, symbol, prefix)) continue;
+            const name = std.mem.sliceTo(symbol[prefix.len..], ':');
+            if (name.len == 0) continue;
+            for (name) |c| {
+                if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-') break;
+            } else {
+                if (framework) {
+                    for (l.frameworks.items) |prev| {
+                        if (std.mem.eql(u8, prev, name)) break;
+                    } else try l.frameworks.append(l.a, name);
+                } else if (direct or (!std.mem.eql(u8, name, "thread") and !std.mem.eql(u8, name, "draw"))) try l.dep(name);
+            }
+        }
+    }
+};
+fn link(a: Alloc, io: Io, env: *const Env, cfg: Config, argv: Args) !u8 {
+    if (argv.len == 0) return 1;
+    const auto = !std.mem.eql(u8, argv[0], "-l");
+    const verbose = std.mem.eql(u8, argv[0], "-v");
+    const args = if (!auto or verbose) argv[1..] else argv;
+    var cmd: List = .empty;
+    try words(a, &cmd, cfg.cc);
+    try words(a, &cmd, cfg.flags);
+    var l = Link{ .a = a, .io = io };
+    const lib = try std.fs.path.join(a, &.{ cfg.root, "lib" });
+    try l.paths.append(a, lib);
+    try cmd.append(a, try std.fmt.allocPrint(a, "-L{s}", .{lib}));
+    for (args) |arg| {
+        try cmd.append(a, arg);
+        if (std.mem.startsWith(u8, arg, "-L") and arg.len > 2) try l.paths.append(a, arg[2..]);
+    }
+    if (auto) {
+        for (args) |arg| {
+            if (std.mem.endsWith(u8, arg, ".o") or std.mem.endsWith(u8, arg, ".a")) try l.scan(arg, true);
+        }
+        var i = l.order.items.len;
+        while (i > 0) {
+            i -= 1;
+            try cmd.append(a, try std.fmt.allocPrint(a, "-l{s}", .{l.order.items[i]}));
+        }
+        try cmd.append(a, "-l9");
+        if (l.visited.contains("thread")) try words(a, &cmd, "-lthread -l9");
+        if (l.visited.contains("sec")) try words(a, &cmd, "-lsec -l9");
+    }
+    try words(a, &cmd, switch (os) {
+        .linux => "-lm -lutil -lresolv -lpthread",
+        .macos => "-lresolv",
+        .windows => "",
+        else => "-lm -lutil",
+    });
+    for (l.frameworks.items) |name| try cmd.appendSlice(a, &.{ "-framework", name });
+    if (verbose) {
+        const line = try std.mem.join(a, " ", cmd.items);
+        try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}\n", .{line}));
+    }
+    return execute(io, env, cmd.items);
 }

@@ -48,7 +48,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
 | `bin/9c` | 1 | Partial (GNU and Clang drivers, diagnostic filtering and legacy hosts pending) |
 | `bin/9fs` | 1 | Pending |
-| `bin/9l` | 1 | Pending |
+| `bin/9l` | 1 | Partial (autolib dependencies, framework flags and explicit linking, X11 paths and platform diagnostics pending) |
 | `bin/B` | 1 | Pending |
 | `bin/E` | 1 | Pending |
 | `bin/Getdir` | 1 | Pending |
