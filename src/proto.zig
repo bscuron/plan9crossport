@@ -61,6 +61,7 @@ const Builder = struct {
     env: ?*const std.process.Environ.Map,
     passwd: Str = "",
     groups: Str = "",
+    mkfs: bool = false,
 
     fn field(b: *Builder, text: Str) !Str {
         if (text.len == 0 or text[0] != '$') return text;
@@ -100,7 +101,7 @@ const Builder = struct {
         defer dir.close(b.io);
         var it = dir.iterate();
         while (try it.next(b.io)) |file| {
-            if (file.kind == .directory and !recurse) continue;
+            if (file.kind == .directory and !recurse and !b.mkfs) continue;
             const name = try b.alloc.dupe(u8, file.name);
             const source = try std.fs.path.join(b.alloc, &.{ path, name });
             const entry = try b.child(parent, name, source, attrs, true) orelse continue;
@@ -110,7 +111,17 @@ const Builder = struct {
 };
 
 pub fn rdproto(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str) !*Entry {
-    var b: Builder = .{ .io = io, .alloc = arena, .env = env, .root = root };
+    return parse(io, arena, env, root, prototype, false);
+}
+
+// disk/mkfs prefixes only absolute source overrides with -s, and includes
+// immediate subdirectory entries when expanding a non-recursive wildcard.
+pub fn mkfsProto(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str) !*Entry {
+    return parse(io, arena, env, root, prototype, true);
+}
+
+fn parse(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str, mkfs: bool) !*Entry {
+    var b: Builder = .{ .io = io, .alloc = arena, .env = env, .root = root, .mkfs = mkfs };
     if (@import("builtin").os.tag != .windows) {
         b.passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", arena, .limited(1 << 24)) catch "";
         b.groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", arena, .limited(1 << 24)) catch "";
@@ -144,7 +155,7 @@ pub fn rdproto(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, r
         const old = tokens.next() orelse "-";
         const wild = name.len == 1 and (name[0] == '+' or name[0] == '*');
         const path = if (wild) parent.path else try std.fs.path.join(arena, &.{ parent.path, name });
-        const source = if (std.mem.eql(u8, old, "-")) try std.fs.path.join(arena, &.{ root, path }) else if (std.fs.path.isAbsolute(old)) old else try std.fs.path.join(arena, &.{ root, old });
+        const source = if (std.mem.eql(u8, old, "-")) try std.fs.path.join(arena, &.{ root, path }) else if (mkfs) (if (old.len != 0 and old[0] == '/') try std.fs.path.join(arena, &.{ root, old[1..] }) else old) else if (std.fs.path.isAbsolute(old)) old else try std.fs.path.join(arena, &.{ root, old });
         if (wild) {
             try b.tree(parent.entry, source, attrs, name[0] == '+', depth);
             continue;

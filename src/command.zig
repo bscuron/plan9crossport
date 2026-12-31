@@ -80,6 +80,8 @@ pub const Command = enum {
     tapfs,
     tpfs,
     @"9660srv",
+    mkfs,
+    mkext,
     mk9660,
     unzip,
     zip,

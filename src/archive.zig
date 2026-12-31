@@ -17,11 +17,16 @@ pub fn validPath(path: Str) bool {
 pub const Destination = struct {
     dir: Io.Dir,
     owned: bool = false,
+    created: bool = false,
     file: ?Io.File.Atomic = null,
 
     pub fn open(io: Io, path: Str, directory: bool, perms: Io.File.Permissions, keep: bool) !Destination {
+        return openAt(io, .cwd(), path, directory, perms, keep);
+    }
+
+    pub fn openAt(io: Io, root: Io.Dir, path: Str, directory: bool, perms: Io.File.Permissions, keep: bool) !Destination {
         if (!validPath(path)) return error.UnsafeArchivePath;
-        var dest: Destination = .{ .dir = .cwd() };
+        var dest: Destination = .{ .dir = root };
         errdefer dest.close(io);
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         while (parts.next()) |part| {
@@ -33,7 +38,9 @@ pub const Destination = struct {
                 }
                 dest.file = try dest.dir.createFileAtomic(io, part, .{ .permissions = perms, .replace = !keep });
             } else {
-                dest.dir.createDir(io, part, if (last) perms else .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+                if (dest.dir.createDir(io, part, if (last) perms else .default_dir)) {
+                    if (last) dest.created = true;
+                } else |err| if (err != error.PathAlreadyExists) return err;
                 const next = try dest.dir.openDir(io, part, .{ .follow_symlinks = false });
                 if (dest.owned) dest.dir.close(io);
                 dest.dir = next;
