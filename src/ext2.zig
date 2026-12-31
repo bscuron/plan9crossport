@@ -11,6 +11,7 @@ fn long(bytes: Str) u32 {
 }
 
 pub const Driver = struct {
+    order: std.builtin.Endian = .little,
     disk: Disk,
     block_size: u32,
     blocks: u32,

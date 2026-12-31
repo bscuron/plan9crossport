@@ -303,8 +303,8 @@ are separate processes and require an installation of their own.
 | `fossil/last image` | Print the last archived VAC score |
 | `fossil/view [-a] image-or-vac-score` | Browse Fossil and VAC blocks, labels and metadata |
 | `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
-| `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
-| `vbackup [-DfiVnv] [-w workers] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
+| `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS (UFS1 or UFS2 in either byte order) or HFS+ image over read-only NFSv3 |
+| `vbackup [-DfiVnv] [-w workers] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS (UFS1 or UFS2 in either byte order) or HFS+ image to Venti and print its mount record |
 | `vcat [-z] score` | Restore an image to stdout, leaving free blocks sparse in regular files unless given `-z` |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vmqsv] [-a archive] [-b size] [-d archive] [-e pattern] [-x rules] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
