@@ -7,6 +7,9 @@ const Str = []const u8;
 pub const Options = struct {
     literal: bool = false,
     dot_newline: bool = false,
+    // grep(1) accepts a literal leading dash and limits complements to
+    // the Basic Multilingual Plane, unlike regexp(7) callers.
+    grep: bool = false,
 };
 
 pub const Span = struct { start: usize, end: usize };
@@ -89,12 +92,13 @@ const Parser = struct {
         const negated = p.take('^');
         const start = p.re.ranges.items.len;
         while (!p.take(']')) {
-            if (p.take('-')) return error.InvalidPattern;
+            if (!p.re.options.grep and p.take('-')) return error.InvalidPattern;
             const lo = try p.rune();
             var hi = lo;
             if (p.take('-')) {
-                if (p.take(']')) return error.InvalidPattern;
-                hi = try p.rune();
+                if (p.rest.len != 0 and p.rest[0] == ']') {
+                    if (!p.re.options.grep) return error.InvalidPattern;
+                } else hi = try p.rune();
             }
             try p.re.ranges.append(p.re.alloc, .{ .lo = lo, .hi = hi });
         }
@@ -184,7 +188,7 @@ pub const Regex = struct {
     }
 
     fn contains(re: *const Regex, class: Class, c: u21) bool {
-        if (class.negated and c == '\n') return false;
+        if (class.negated and (c == '\n' or (re.options.grep and c > 0xffff))) return false;
         for (re.ranges.items[class.start..class.end]) |r| {
             if (r.lo <= c and c <= r.hi) return !class.negated;
         }
@@ -271,7 +275,7 @@ fn Workspace(comptime groups: usize) type {
                                 if (rune == null) break;
                                 const matches = switch (inst.op) {
                                     .char => |ch| c == ch,
-                                    .dot => re.options.dot_newline or c != '\n',
+                                    .dot => (re.options.dot_newline or c != '\n') and (!re.options.grep or c <= 0xffff),
                                     .class => |cl| re.contains(cl, c),
                                     else => unreachable,
                                 };
@@ -400,7 +404,7 @@ pub const Matcher = struct {
                             if (rune == null) break;
                             const ok = switch (inst.op) {
                                 .char => |ch| c == ch,
-                                .dot => m.re.options.dot_newline or c != '\n',
+                                .dot => (m.re.options.dot_newline or c != '\n') and (!m.re.options.grep or c <= 0xffff),
                                 .class => |cl| m.re.contains(cl, c),
                                 else => unreachable,
                             };

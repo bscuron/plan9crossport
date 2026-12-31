@@ -48,3 +48,8 @@ PY
 compare -F ':[ ]+' '/abc|abbc/{n+=match($2,/[0-9]+/);m+=RLENGTH;t+=gsub(/b+/,"#",$1)} END{print NR,n,m,t}'
 
 python3 tests/awk-tools.py
+compare 'BEGIN{s="A-B\t";print match(s,/[-AB]+/),RLENGTH,match(s,/[^-]+/),RLENGTH;print match(s,/\x41/),RLENGTH,match(s,/[]/),RLENGTH}'
+compare 'BEGIN{s="A-B\t";print match(s,/[A-Z-]+/),RLENGTH,match(s,/\t/),RLENGTH;print match(s,/\101/),RLENGTH,match(s,/()/),RLENGTH}'
+compare 'BEGIN{s="abc";print split(s,t,/./),t[1],t[2];print split(s,t,"."),t[1]; print split(s,t,//),t[1]}'
+compare 'BEGIN{print split("x  y",t,/ /),t[2];print split("",t,/ /);print split("",t," ")}'
+compare 'BEGIN{print "\x41!", "\x0042c", "\101";print match("a.b",/\x2e/),RLENGTH}'

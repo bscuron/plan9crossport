@@ -74,6 +74,12 @@ pub fn decode(a: Allocator, s: Str) !Str {
                     n = n *% 8 +% (s[i] - '0');
                 }
                 c = n;
+            } else if (c == 'x' and i + 1 < s.len and std.ascii.isHex(s[i + 1])) {
+                c = 0;
+                while (i + 1 < s.len and std.ascii.isHex(s[i + 1])) {
+                    i += 1;
+                    c = c *% 16 +% (std.fmt.charToDigit(s[i], 16) catch unreachable);
+                }
             } else c = switch (c) {
                 't' => '\t',
                 'b' => 8,
@@ -396,4 +402,70 @@ test "safe validation rejects unreachable operations before execution" {
     for ([_]Str{ "BEGIN { if(0) print 1 > f }", "function unused() { c | getline x }", "END { system(cmd) }" }) |source|
         try std.testing.expectError(error.UnsafeCommand, parseChecked(arena.allocator(), source, &v));
     _ = try parseChecked(arena.allocator(), "BEGIN{print (3>1)}", &v);
+}
+
+/// Convert awk's regexp literals and dynamic strings to regexp(7) syntax.
+/// Quoted octal and hexadecimal values stay literal even for metacharacters.
+pub fn regexSource(a: Allocator, input: Str) !Str {
+    if (input.len == 0) return "[]*";
+    if (std.mem.findAny(u8, input, "[\\(") == null) return input;
+    var result = std.Io.Writer.Allocating.init(a);
+    const w = &result.writer;
+    var s = input;
+    var class = false;
+    var first = false;
+    while (s.len > 0) {
+        const c = s[0];
+        s = s[1..];
+        if (c == '\\' and s.len > 0) {
+            first = false;
+            const escaped = s[0];
+            s = s[1..];
+            switch (escaped) {
+                't' => try w.writeByte('\t'),
+                'n' => try w.writeByte('\n'),
+                'r' => try w.writeByte('\r'),
+                'b' => try w.writeByte(8),
+                'f' => try w.writeByte(12),
+                '0'...'7' => {
+                    var n: u8 = escaped - '0';
+                    for (0..2) |_| {
+                        if (s.len == 0 or s[0] < '0' or s[0] > '7') break;
+                        n = n *% 8 +% (s[0] - '0');
+                        s = s[1..];
+                    }
+                    try w.writeAll(&.{ '\\', n });
+                },
+                'x' => {
+                    var n: u21 = 0;
+                    for (0..4) |_| {
+                        if (s.len == 0) break;
+                        const digit = std.fmt.charToDigit(s[0], 16) catch break;
+                        n = n * 16 + digit;
+                        s = s[1..];
+                    }
+                    try w.writeByte('\\');
+                    try @import("utf.zig").write(w, n);
+                },
+                else => try w.writeAll(&.{ '\\', escaped }),
+            }
+        } else if (!class and (c == '(' or c == '[') and s.len > 0 and ((c == '(' and s[0] == ')') or (c == '[' and s[0] == ']'))) {
+            try w.writeAll("[]*");
+            s = s[1..];
+        } else if (!class and c == '[') {
+            class = true;
+            first = true;
+            try w.writeByte(c);
+            if (s.len > 0 and s[0] == '^') {
+                try w.writeByte('^');
+                s = s[1..];
+            }
+        } else {
+            if (class and c == '-' and (first or (s.len > 0 and s[0] == ']'))) try w.writeByte('\\');
+            if (c == ']') class = false;
+            first = false;
+            try w.writeByte(c);
+        }
+    }
+    return result.written();
 }
