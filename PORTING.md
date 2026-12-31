@@ -159,7 +159,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dict` | 28 | Pending |
 | `src/cmd/diff` | 6 | Partial |
 | `src/cmd/disk` | 3 | Pending |
-| `src/cmd/draw` | 13 | Partial (mc fixed-width text only, terminal sizing and other draw commands pending) |
+| `src/cmd/draw` | 13 | Partial (mc fixed-width text and crop, sub-byte alignment may differ, terminal sizing and other draw commands pending) |
 | `src/cmd/du.c` | 1 | Partial (directory identity uses the host inode without device number) |
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, error and shell behavior differ) |

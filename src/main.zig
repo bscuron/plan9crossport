@@ -154,6 +154,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .du => return @import("du.zig").run(io, alloc, args, out),
         .ls => return @import("ls.zig").run(io, alloc, env.get("timezone"), args, out),
         .mc, .lc => return @import("columns.zig").run(io, alloc, env.get("timezone"), cmd == .lc, args, out),
+        .crop => return @import("crop.zig").run(io, alloc, args, out),
         .nobs => {
             const sed_args = try alloc.alloc([:0]const u8, args.len + 1);
             defer alloc.free(sed_args);

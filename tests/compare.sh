@@ -471,3 +471,10 @@ A hy\-phen isn't ABC test@example.com \(hidden\) word % ignored
 TEX
 compare delatex
 compare delatex "$tmp/input" "$tmp/input"
+
+printf '%11s %11d %11d %11d %11d ' k8 0 0 6 4 > "$tmp/input"
+printf 'abcdefabcdefabcxyzabcxyz' >> "$tmp/input"
+compare crop -i 1
+compare crop -r -1 -1 9 7 -b 255 255 255
+"$nine" crop -t 1 1 < "$tmp/input" > "$tmp/lines"
+compare crop -x 1 "$tmp/lines"
