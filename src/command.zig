@@ -6,6 +6,7 @@ pub const Command = enum {
     lookman,
     getflags,
     ramfs,
+    rc,
     @"9p",
     date,
     calendar,

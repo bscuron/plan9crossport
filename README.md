@@ -27,6 +27,7 @@ are separate processes and require an installation of their own.
 
 | Command | Behavior |
 | --- | --- |
+| `rc [-c command] [script] [arg ...]` | Run batch commands with lists, functions, conditionals, loops, pipelines and file redirection |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
 | `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
 | `man [-w] [section ...] name ...` | Find indexed pages. Prints source until troff is available, or paths with `-w` |

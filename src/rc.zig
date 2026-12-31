@@ -1,0 +1,433 @@
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Words = []const Str;
+const Alloc = std.mem.Allocator;
+const Env = std.process.Environ.Map;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn is(s: Str, choices: Words) bool {
+    for (choices) |word| if (eq(s, word)) return true;
+    return false;
+}
+
+fn tokens(a: Alloc, script: Str) !Words {
+    var list: std.ArrayList(Str) = .empty;
+    var i: usize = 0;
+    while (i < script.len) {
+        const start = i;
+        const c = script[i];
+        i += 1;
+        switch (c) {
+            ' ', '\t', '\r' => continue,
+            '#' => {
+                while (i < script.len and script[i] != '\n') i += 1;
+                continue;
+            },
+            '\n' => {
+                try list.append(a, ";");
+                continue;
+            },
+            ';', '{', '}', '(', ')', '<' => {},
+            '&', '|', '>' => if (i < script.len and script[i] == c) {
+                i += 1;
+            },
+            else => {
+                var quoted = false;
+                i = start;
+                while (i < script.len) : (i += 1) {
+                    const k = script[i];
+                    if (k == '\'') quoted = !quoted;
+                    if (!quoted and std.mem.findScalar(u8, " \t\r\n;{}()<>|&", k) != null) break;
+                }
+                if (quoted) return error.UnclosedQuote;
+            },
+        }
+        try list.append(a, script[start..i]);
+    }
+    return list.items;
+}
+
+fn closing(words: Words) !usize {
+    var depth: usize = 0;
+    for (words, 0..) |w, i| {
+        if (is(w, &.{ "(", "{" })) depth += 1;
+        if (is(w, &.{ ")", "}" })) {
+            if (depth == 0) return error.Syntax;
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return error.UnclosedGroup;
+}
+
+fn separator(words: Words, delimiters: Words) !usize {
+    var i: usize = 0;
+    while (i < words.len) : (i += 1) {
+        if (is(words[i], delimiters)) break;
+        if (is(words[i], &.{ "(", "{" })) i += try closing(words[i..]);
+    }
+    return i;
+}
+
+fn concat(a: Alloc, left: Words, right: Words) !Words {
+    if (left.len == 0 or right.len == 0) return &.{};
+    if (left.len != 1 and right.len != 1 and left.len != right.len) return error.ListLength;
+    const result = try a.alloc(Str, @max(left.len, right.len));
+    for (result, 0..) |*word, i| word.* = try std.mem.concat(a, u8, &.{ left[i % left.len], right[i % right.len] });
+    return result;
+}
+
+const Shell = struct {
+    io: Io,
+    a: Alloc,
+    env: Env,
+    out: *Io.Writer,
+    vars: std.StringHashMapUnmanaged(Words) = .empty,
+    functions: std.StringHashMapUnmanaged(Words) = .empty,
+    status: u8 = 0,
+    exiting: bool = false,
+    last_if: bool = false,
+    depth: usize = 0,
+
+    fn one(sh: *Shell, s: Str) !Words {
+        const v = try sh.a.alloc(Str, 1);
+        v[0] = s;
+        return v;
+    }
+
+    fn get(sh: *Shell, name: Str) !Words {
+        if (eq(name, "status")) return sh.one(if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status}));
+        if (std.fmt.parseInt(usize, name, 10)) |i| {
+            if (i > 0) {
+                const args = sh.vars.get("*") orelse return &.{};
+                return if (i > args.len) &.{} else args[i - 1 .. i];
+            }
+        } else |_| {}
+        if (sh.vars.get(name)) |v| return v;
+        if (Env.validateKeyForFetch(name)) if (sh.env.get(name)) |v| return sh.one(try sh.a.dupe(u8, v));
+        return &.{};
+    }
+
+    fn expand(sh: *Shell, s: Str) !Words {
+        var result: Words = &.{""};
+        var i: usize = 0;
+        while (i < s.len) {
+            const start = i;
+            switch (s[i]) {
+                '^' => {
+                    i += 1;
+                    continue;
+                },
+                '\'' => {
+                    i += 1;
+                    var literal: std.ArrayList(u8) = .empty;
+                    while (i < s.len) {
+                        const c = s[i];
+                        i += 1;
+                        if (c == '\'') {
+                            if (i == s.len or s[i] != '\'') break;
+                            i += 1;
+                        }
+                        try literal.append(sh.a, c);
+                    }
+                    result = try concat(sh.a, result, &.{literal.items});
+                },
+                '$' => {
+                    i += 1;
+                    const mod = if (i < s.len) s[i] else 0;
+                    if (mod == '#' or mod == '"') i += 1;
+                    const first = i;
+                    while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_' or s[i] == '*')) i += 1;
+                    const values = try sh.get(s[first..i]);
+                    const v = if (mod == '#') try sh.one(try std.fmt.allocPrint(sh.a, "{d}", .{values.len})) else if (mod == '"') try sh.one(try std.mem.join(sh.a, " ", values)) else values;
+                    result = try concat(sh.a, result, v);
+                },
+                else => {
+                    while (i < s.len and std.mem.findScalar(u8, "^'$", s[i]) == null) i += 1;
+                    result = try concat(sh.a, result, &.{s[start..i]});
+                },
+            }
+        }
+        return result;
+    }
+
+    fn expandAll(sh: *Shell, words: Words) !Words {
+        var list: std.ArrayList(Str) = .empty;
+        var i: usize = 0;
+        while (i < words.len) : (i += 1) {
+            const w = words[i];
+            if (eq(w, "(")) {
+                const end = i + try closing(words[i..]);
+                try list.appendSlice(sh.a, try sh.expandAll(words[i + 1 .. end]));
+                i = end;
+                continue;
+            }
+            const v = try sh.expand(w);
+            if (w.len > 0 and w[0] == '$' and i + 1 < words.len and eq(words[i + 1], "(")) {
+                const end = i + 1 + try closing(words[i + 1 ..]);
+                for (try sh.expandAll(words[i + 2 .. end])) |index| {
+                    const n = try std.fmt.parseInt(usize, index, 10);
+                    if (n > 0 and n <= v.len) try list.append(sh.a, v[n - 1]);
+                }
+                i = end;
+            } else try list.appendSlice(sh.a, v);
+        }
+        return list.items;
+    }
+
+    fn eval(sh: *Shell, words: Words) anyerror!void {
+        if (sh.depth >= 128) return error.RecursionLimit;
+        sh.depth += 1;
+        defer sh.depth -= 1;
+        var rest = words;
+        while (rest.len != 0 and !sh.exiting) {
+            const end = try separator(rest, &.{";"});
+            if (end != 0) try sh.chain(rest[0..end]);
+            rest = rest[@min(end + 1, rest.len)..];
+        }
+    }
+
+    fn chain(sh: *Shell, words: Words) anyerror!void {
+        var rest = words;
+        var run_it = true;
+        while (rest.len != 0 and !sh.exiting) {
+            const end = try separator(rest, &.{ "&&", "||" });
+            if (run_it) try sh.command(rest[0..end]);
+            if (end == rest.len) break;
+            run_it = (sh.status == 0) == eq(rest[end], "&&");
+            rest = rest[end + 1 ..];
+        }
+    }
+
+    fn command(sh: *Shell, words: Words) anyerror!void {
+        if (words.len == 0) return;
+        const cmd = words[0];
+        if (eq(cmd, "!")) {
+            try sh.command(words[1..]);
+            sh.status = @intFromBool(sh.status == 0);
+            return;
+        }
+        if (eq(cmd, "{")) {
+            const end = try closing(words);
+            if (end + 1 != words.len) return error.Syntax;
+            return sh.eval(words[1..end]);
+        }
+        if (eq(cmd, "fn") and words.len >= 4 and eq(words[2], "{")) {
+            const end = 2 + try closing(words[2..]);
+            try sh.functions.put(sh.a, words[1], words[3..end]);
+            sh.status = 0;
+            return;
+        }
+        if (eq(cmd, "if") and words.len > 1 and eq(words[1], "not")) {
+            if (!sh.last_if) try sh.eval(words[2..]);
+            return;
+        }
+        if (words.len > 1 and eq(words[1], "(") and is(cmd, &.{ "if", "for", "while" })) {
+            const end = 1 + try closing(words[1..]);
+            const body = words[end + 1 ..];
+            const cond = words[2..end];
+            if (eq(cmd, "for")) {
+                if (cond.len == 0) return error.Syntax;
+                const items = if (cond.len == 1) try sh.get("*") else if (eq(cond[1], "in")) try sh.expandAll(cond[2..]) else return error.Syntax;
+                const old = try sh.get(cond[0]);
+                for (items) |item| {
+                    try sh.vars.put(sh.a, cond[0], try sh.one(item));
+                    try sh.eval(body);
+                    if (sh.exiting) break;
+                }
+                try sh.vars.put(sh.a, cond[0], old);
+                return;
+            }
+            while (!sh.exiting) {
+                try sh.eval(cond);
+                const yes = sh.status == 0;
+                if (yes) try sh.eval(body);
+                if (eq(cmd, "if")) {
+                    sh.last_if = yes;
+                    break;
+                }
+                if (!yes) break;
+            }
+            return;
+        }
+        if (std.mem.cutScalar(u8, cmd, '=')) |pair| {
+            if (pair[0].len == 0) return error.Syntax;
+            var n: usize = 1;
+            const value = if (pair[1].len == 0 and words.len > 1 and eq(words[1], "(")) blk: {
+                n = 2 + try closing(words[1..]);
+                break :blk try sh.expandAll(words[2 .. n - 1]);
+            } else try sh.expand(pair[1]);
+            const old = try sh.get(pair[0]);
+            try sh.vars.put(sh.a, pair[0], value);
+            sh.status = 0;
+            if (n < words.len) {
+                try sh.eval(words[n..]);
+                try sh.vars.put(sh.a, pair[0], old);
+            }
+            return;
+        }
+        if (try separator(words, &.{ "|", "<", ">", ">>" }) != words.len) return sh.pipeline(words);
+        const args = try sh.expandAll(words);
+        if (args.len == 0) return;
+        if (sh.functions.get(args[0])) |body| {
+            const old = try sh.get("*");
+            try sh.vars.put(sh.a, "*", args[1..]);
+            try sh.eval(body);
+            try sh.vars.put(sh.a, "*", old);
+            return;
+        }
+        if (eq(args[0], "echo")) {
+            const no_newline = args.len > 1 and eq(args[1], "-n");
+            for (args[if (no_newline) @as(usize, 2) else 1..], 0..) |arg, i| {
+                if (i != 0) try sh.out.writeByte(' ');
+                try sh.out.writeAll(arg);
+            }
+            if (!no_newline) try sh.out.writeByte('\n');
+            sh.status = 0;
+        } else if (eq(args[0], "exit")) {
+            sh.exiting = true;
+            if (args.len > 1) sh.status = if (args[1].len == 0) 0 else std.fmt.parseInt(u8, args[1], 10) catch 1;
+        } else if (eq(args[0], "~")) {
+            sh.status = 1;
+            if (args.len > 1) for (args[2..]) |pattern| {
+                if (glob(pattern, args[1])) {
+                    sh.status = 0;
+                    break;
+                }
+            };
+        } else if (eq(args[0], "eval")) {
+            try sh.eval(try tokens(sh.a, try std.mem.join(sh.a, " ", args[1..])));
+        } else if (eq(args[0], ".") and args.len >= 2) {
+            const source = try Io.Dir.cwd().readFileAlloc(sh.io, args[1], sh.a, .unlimited);
+            try sh.eval(try tokens(sh.a, source));
+        } else try sh.pipeline(words);
+    }
+
+    fn pipeline(sh: *Shell, words: Words) !void {
+        try sh.out.flush();
+        var it = sh.vars.iterator();
+        while (it.next()) |entry| {
+            if (Env.validateKeyForPut(entry.key_ptr.*)) try sh.env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
+        }
+        var children: std.ArrayList(std.process.Child) = .empty;
+        defer for (children.items) |*child| child.kill(sh.io);
+        var rest = words;
+        while (rest.len > 0) {
+            const end = try separator(rest, &.{"|"});
+            const more = end < rest.len;
+            var argv: std.ArrayList(Str) = .empty;
+            var input: ?Io.File = null;
+            defer if (input) |f| f.close(sh.io);
+            var output: ?Io.File = null;
+            defer if (output) |f| f.close(sh.io);
+            var i: usize = 0;
+            while (i < end) : (i += 1) {
+                const word = rest[i];
+                if (is(word, &.{ "<", ">", ">>" })) {
+                    i += 1;
+                    if (i >= end) return error.Syntax;
+                    const paths = try sh.expand(rest[i]);
+                    if (paths.len != 1) return error.BadRedirect;
+                    if (eq(word, "<")) {
+                        if (input != null) return error.BadRedirect;
+                        input = try Io.Dir.cwd().openFile(sh.io, paths[0], .{});
+                    } else {
+                        if (output != null) return error.BadRedirect;
+                        const append = eq(word, ">>");
+                        output = try Io.Dir.cwd().createFile(sh.io, paths[0], .{ .truncate = !append });
+                        if (append) try sh.io.vtable.fileSeekTo(sh.io.userdata, output.?, try output.?.length(sh.io));
+                    }
+                } else try argv.appendSlice(sh.a, try sh.expand(word));
+            }
+            if (argv.items.len == 0) return error.Syntax;
+            const previous = children.getLastOrNull();
+            const pipe = if (previous) |p| p.stdout else null;
+            const child = std.process.spawn(sh.io, .{
+                .argv = argv.items,
+                .environ_map = &sh.env,
+                .stdin = if (input orelse pipe) |f| .{ .file = f } else .inherit,
+                .stdout = if (output) |f| .{ .file = f } else if (more) .pipe else .inherit,
+            }) catch |err| {
+                std.debug.print("{s}: {s}\n", .{ argv.items[0], @errorName(err) });
+                sh.status = 1;
+                return;
+            };
+            if (pipe) |f| {
+                f.close(sh.io);
+                children.items[children.items.len - 1].stdout = null;
+            }
+            try children.append(sh.a, child);
+            rest = rest[@min(end + 1, rest.len)..];
+        }
+        sh.status = 0;
+        for (children.items) |*child| {
+            const term = try child.wait(sh.io);
+            if (!term.success()) sh.status = switch (term) {
+                .exited => |code| code,
+                else => 1,
+            };
+        }
+    }
+};
+
+fn glob(pattern: Str, s: Str) bool {
+    var p: usize = 0;
+    var i: usize = 0;
+    var star: ?usize = null;
+    var mark: usize = 0;
+    while (i < s.len) {
+        if (p < pattern.len and pattern[p] == '*') {
+            p += 1;
+            star = p;
+            mark = i;
+        } else if (p < pattern.len and (pattern[p] == '?' or pattern[p] == s[i])) {
+            i += 1;
+            p += 1;
+        } else if (star) |restart| {
+            mark += 1;
+            i = mark;
+            p = restart;
+        } else return false;
+    }
+    return std.mem.trimStart(u8, pattern[p..], "*").len == 0;
+}
+
+pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sh = Shell{ .a = a, .io = io, .env = Env.init(a), .out = out };
+    try sh.env.putAll(env);
+    var args = argv;
+    var source: Str = undefined;
+    var name: Str = "rc";
+    if (args.len >= 2 and eq(args[0], "-c")) {
+        source = args[1];
+        args = args[2..];
+    } else if (args.len > 0) {
+        name = args[0];
+        source = try Io.Dir.cwd().readFileAlloc(io, name, a, .unlimited);
+        args = args[1..];
+    } else {
+        var buf: [4096]u8 = undefined;
+        var input = Io.File.stdin().readerStreaming(io, &buf);
+        source = try input.interface.allocRemaining(a, .unlimited);
+    }
+    const positional = try a.alloc(Str, args.len);
+    for (args, 0..) |arg, i| positional[i] = arg;
+    try sh.vars.put(a, "*", positional);
+    try sh.vars.put(a, "0", try sh.one(name));
+    try sh.eval(try tokens(a, source));
+    return sh.status;
+}
+
+test "rc lists, quotes, control flow, functions and positional arguments" {
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const code = "x=(a b); fn show { echo $1^'!' }; for(i in $x) show $i; if (~ $2 b*) echo $#x $x(2) 'it''s'";
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &Env.init(std.testing.allocator), &.{ "-c", code, "a", "bee" }, &out));
+    try std.testing.expectEqualStrings("a!\nb!\n2 b it's\n", out.buffered());
+}

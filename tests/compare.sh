@@ -43,6 +43,12 @@ compare echo
     compare soelim "$tmp/created"
     rm -f "$tmp/created"
 )
+compare rc -c 'echo hello | cat'
+compare rc -c 'x=(a b); echo $x $#x $x(2)'
+compare rc -c 'fn f { echo $1 }; for(i in a b) f $i'
+compare rc -c 'if (~ a a) echo yes; if not echo no'
+compare rc -c 'echo hello > $1; echo there >> $1; cat < $1' "$tmp/lines"
+compare rc -c 'exit 2'
 compare zerotrunc
 compare read
 compare read -m
