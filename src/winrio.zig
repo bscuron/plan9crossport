@@ -218,6 +218,7 @@ const Client = struct {
     pid: u32,
     thread: u32,
     desktop: u8,
+    activation: u64 = 0,
     hidden: bool = false,
     hold: bool = false,
     hwnd: ?HWND = null,
@@ -356,6 +357,7 @@ const Manager = struct {
     select: ?usize = null,
     picked: ?HWND = null,
     adopt_pid: ?u32 = null,
+    activation: u64 = 0,
     last_focus: [12]?HWND = @splat(null),
     history: @import("riohidden.zig").History(HWND) = .{},
     hidden: std.ArrayList(HWND) = .empty,
@@ -402,6 +404,12 @@ const Manager = struct {
         if (m.current == h) return;
         const last = m.current;
         m.current = h;
+        if (h) |winh| {
+            if (m.client(winh)) |c| {
+                m.activation += 1;
+                c.activation = m.activation;
+            }
+        }
         for (m.clients.items) |c| if (c.hwnd == last or c.hwnd == h) {
             c.repaint();
         };
@@ -501,6 +509,9 @@ const Manager = struct {
         defer m.busy = false;
         var i: usize = 0;
         const foreground = GetForegroundWindow();
+        // Windows may already have activated a different window on close.
+        // Restore rio's focus history before recording that transition.
+        const lost = if (m.current) |h| if (m.client(h)) |c| !c.live() or c.window() == null else true else false;
         while (i < m.clients.items.len) {
             const c = &m.clients.items[i];
             if (!c.live() or (c.hwnd != null and c.window() == null)) {
@@ -525,10 +536,11 @@ const Manager = struct {
                 c.syncFrame();
                 // The original keeps the old frame active while selecting
                 // and dragging. Commit the focus change on release.
-                if (c.hwnd == foreground and m.drag == null and m.select == null and !ui.sweeping()) m.update(c.hwnd);
+                if (!lost and c.hwnd == foreground and m.drag == null and m.select == null and !ui.sweeping()) m.update(c.hwnd);
             }
             i += 1;
         }
+        if (lost) m.fallback();
         _ = EnumWindows(discover, 0);
     }
     fn deinit(m: *Manager) void {
@@ -540,6 +552,16 @@ const Manager = struct {
         m.clients.deinit(m.a);
         m.hidden.deinit(m.a);
         _ = CloseHandle(m.job);
+    }
+    fn fallback(m: *Manager) void {
+        var latest: u64 = 0;
+        var previous: ?HWND = null;
+        for (m.clients.items) |c| {
+            if (c.activation <= latest or !c.visible(m.desktop) or c.frames[0] == null) continue;
+            previous = c.window() orelse continue;
+            latest = c.activation;
+        }
+        if (previous) |h| m.focus(h) else m.update(null);
     }
     fn next(m: *Manager) void {
         const list = m.clients.items;
@@ -640,7 +662,7 @@ const Manager = struct {
                     if (!m.history.push(h)) return;
                     c.hidden = true;
                     c.show(false);
-                    m.next();
+                    m.fallback();
                 } else {
                     m.select = id;
                     captureForeground(host);
@@ -778,7 +800,7 @@ const Manager = struct {
                         if (!m.history.push(h)) return true;
                         c.hidden = true;
                         c.show(false);
-                        if (m.current == h) m.next();
+                        if (m.current == h) m.fallback();
                     }
                 }
                 return true;

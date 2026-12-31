@@ -68,12 +68,15 @@ def exercise(manager, stop):
             a = run("./probe", "100", output=open(cwd/"a", "w"))
             b = run("./probe", "500", "delete", output=open(cwd/"b", "w"))
             wa, wb = [(cwd/file).read_text().splitlines()[0] for file in ("a", "b")]
+            if stop == "history":
+                c = run("./probe", "900", output=open(cwd / "c", "w"))
+                wc = (cwd / "c").read_text().splitlines()[0]
             rio = run(manager, "-virtuals", "2")
             time.sleep(.5)
             assert rio.poll() is None
             initial = state(wa)
             print("initial", initial, state(wb), flush=True)
-            if stop == "focus":
+            if stop in ("focus", "history", "no-prior"):
                 def focus():
                     window, revert = C.c_ulong(), C.c_int()
                     s.x.XGetInputFocus(s.display, C.byref(window), C.byref(revert))
@@ -86,6 +89,30 @@ def exercise(manager, stop):
                             s.xt.XTestFakeKeyEvent(s.display, code, down, C.c_ulong(15))
                     s.x.XSync(s.display, 0)
                     time.sleep(.25)
+                if stop == "history":
+                    s.click(1, 170, 310)
+                    s.click(1, 600, 310)
+                    s.click(1, 1010, 310)
+                    check(focus() == wc, "Expected third client to have focus")
+                    alt_tab(True)
+                    alt_tab(True)
+                    check(focus() == wc, "Lowering clients changed keyboard focus")
+                    for offset, x, hidden, previous in [(4, 1010, wc, wb), (0, 600, wb, wa)]:
+                        menu(offset)
+                        s.click(3, x, 310)
+                        time.sleep(.25)
+                        check(not state(hidden)[-1], "Hide did not unmap the selected client")
+                        check(focus() == previous, "Hide reverted by stacking order instead of focus")
+                    return
+                if stop == "no-prior":
+                    s.click(1, 170, 310)
+                    check(focus() == wa, "First client did not gain focus")
+                    menu(4)
+                    s.click(3, 170, 310)
+                    time.sleep(.25)
+                    check(not state(wa)[-1] and focus() not in (wa, wb),
+                          "Hide activated a client that never received focus")
+                    return
                 print("focus",wa,wb,focus(),flush=True)
                 s.click(1,170,310)
                 s.click(1,170,310)
@@ -161,6 +188,6 @@ def exercise(manager, stop):
                     p.wait(timeout=5)
 
 
-for action in sys.argv[2:] or ["focus", "delete", "restart", "term", "kill"]:
+for action in sys.argv[2:] or ["focus", "history", "no-prior", "delete", "restart", "term", "kill"]:
     exercise(str(Path(sys.argv[1]).resolve()), action)
     print(action, "passed", flush=True)

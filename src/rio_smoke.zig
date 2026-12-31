@@ -258,6 +258,21 @@ pub fn main(init: std.process.Init) !void {
         if (GetForegroundWindow() == second) break;
         Sleep(50);
     } else return error.UnexpectedFocus;
+    const newest = try newClient(w, title, second);
+    // Give rio time to discover the HWND after native activation.
+    Sleep(450);
+    try expectFocus(newest, "third client");
+    if (PostMessageW(w, 0x111, 5, @bitCast(@intFromPtr(newest))) == 0) return error.PostFailed;
+    try expectFocus(second, "Hide restores prior focus");
+    try send(w, 6);
+    try expectFocus(newest, "first hidden client");
+    if (PostMessageW(w, 0x111, 4, @bitCast(@intFromPtr(newest))) == 0) return error.PostFailed;
+    for (0..100) |_| {
+        if (IsWindow(newest) == 0) break;
+        Sleep(50);
+    } else return error.DeleteFailed;
+    try expectFocus(second, "Delete restores prior focus");
+    std.debug.print("three-client focus history passed\n", .{});
     // A focus change while this request is queued must never close an
     // unrelated application. Require the expected HWND in the manager too.
     if (PostMessageW(w, 0x111, 4, @bitCast(@intFromPtr(second))) == 0) return error.PostFailed;
@@ -322,7 +337,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("delete and exit restore passed\n", .{});
 
     // One desktop has no button 2 popup except for Shift-Control.
-    var blit = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ args[1], "-nostalgia", "-debug" } });
+    var blit = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ args[1], "-nostalgia", "-debug", "-font", "nonexistent-font-for-rio" } });
     defer if (blit.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = blit.wait(init.io) catch {};

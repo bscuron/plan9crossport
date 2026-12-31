@@ -21,6 +21,7 @@ const Client = struct {
     border: u16,
     hints: Drag.Hints = .{},
     outer: ?X.Rect = null,
+    activation: u64 = 0,
     hidden: bool = false,
     hold: bool = false,
     unmaps: usize = 0,
@@ -67,6 +68,7 @@ const Manager = struct {
     atoms: Atoms,
     clients: std.ArrayList(Client) = .empty,
     focused: u32 = 0,
+    activation: u64 = 0,
     cascade: i32 = 0,
     desktop: u8 = 0,
     count: u8,
@@ -300,8 +302,9 @@ const Manager = struct {
             m.focused = id;
             if (id != 0) {
                 try m.select(id, true);
-                // The most recently active visible client regains focus on Hide.
                 if (m.find(id)) |i| {
+                    m.activation += 1;
+                    m.clients.items[i].activation = m.activation;
                     const client = m.clients.orderedRemove(i);
                     m.clients.appendAssumeCapacity(client);
                 }
@@ -312,8 +315,7 @@ const Manager = struct {
         try m.w.request(42, 1, &.{ if (id == 0) m.w.id + 32 else id, 0 }, "");
     }
     fn shuffle(m: *Manager, reverse: bool) !void {
-        // Clients are stored in increasing activation order. Shift-Alt-Tab
-        // lowers the top client without transferring keyboard focus.
+        // Shift-Alt-Tab changes stacking order independently of focus.
         const list = m.clients.items;
         if (reverse) {
             var i = list.len;
@@ -331,13 +333,15 @@ const Manager = struct {
         }
     }
     fn fallback(m: *Manager) !void {
-        var i = m.clients.items.len;
-        while (i > 0) {
-            i -= 1;
-            const c = m.clients.items[i];
-            if (c.visible(m.desktop)) return m.focus(c.id, false);
+        // Like client.c nofocus, skip clients that never held the focus.
+        var previous: u32 = 0;
+        var latest: u64 = 0;
+        for (m.clients.items) |c| {
+            if (c.activation <= latest or !c.visible(m.desktop)) continue;
+            previous = c.id;
+            latest = c.activation;
         }
-        try m.focus(0, false);
+        try m.focus(previous, false);
     }
     fn show(m: *Manager, c: *Client, visible: bool) !void {
         const state = m.atoms.state;
@@ -458,10 +462,7 @@ const Manager = struct {
             try m.w.request(12, 0, &.{ id, 16, c.border }, "");
             try m.w.request(19, 0, &.{ id, m.atoms.state }, "");
         }
-        if (m.focused == id) {
-            m.focused = 0;
-            try m.fallback();
-        }
+        if (m.focused == id) try m.fallback();
     }
     fn configure(m: *Manager, msg: Str) !void {
         const id = X.word(msg, 8);

@@ -164,3 +164,10 @@ hidden-window restoration passed on both managers.
   manager, and exited with status 1 after SIGTERM. The port now
   matches those messages and statuses in tests/rio-tools.py. The
   system message after "can't open display" depends on the OS.
+* Focus history. In tests/rio-clients.py, focus A, B, C, lower two
+  windows with Shift-Alt-Tab and hide C. The reference restored B
+  and Zig restored A. Hiding the only previously focused window
+  activated an untouched client only in Zig. Both X11 probes now
+  agree. In Wine the Windows manager also restored A after hiding
+  C. The three-client test now checks B after both Hide and Delete
+  and verifies that a missing menu font still permits startup.
