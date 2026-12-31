@@ -104,6 +104,7 @@ are separate processes and require an installation of their own.
 | `hoc [file ...] [-e expression]` | Evaluate floating point expressions, functions and control flow |
 | `dc [file]` | Run a reverse Polish desk calculator with decimal scales, registers and macros |
 | `bc [-cls] [file ...]` | Compile arithmetic expressions, loops and functions to dc or execute them with the math library |
+| `map projection [parameters] [-f features ...] [options]` | Select map feature files using MAPDIR |
 | `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
 | `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
