@@ -504,7 +504,6 @@ const Grid = struct {
     tab: usize,
     cw: i32,
     lh: i32,
-    rio: bool = false,
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
     fn layout(g: *Grid, t: *Text) !void {
@@ -536,11 +535,8 @@ const Grid = struct {
         return lines.len != 0 and lines[g.first] <= at and
             (g.first + g.rows >= lines.len or at < lines[g.first + g.rows]);
     }
-    fn inset(g: *const Grid) i32 {
-        return if (g.rio) 1 else 4;
-    }
     fn hit(g: *Grid, t: *Text, p: d.Point) usize {
-        const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - g.inset()), g.lh)));
+        const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - 1), g.lh)));
         if (y >= g.lines.items.len) return t.len();
         var i = g.lines.items[y];
         const end = if (y + 1 < g.lines.items.len) g.lines.items[y + 1] else t.len();
@@ -571,11 +567,6 @@ const Grid = struct {
     fn scrollbar(g: *const Grid, t: *Text, im: mem.Image) void {
         const h: usize = @intCast(im.r.max.y);
         const lines = g.lines.items;
-        if (!g.rio) {
-            box(im, d.Rect(2, 0, 12, im.r.max.y), 0x99994c);
-            box(im, d.Rect(2, @intCast(g.first * h / lines.len), 12, @intCast(@min(h, (g.first + g.rows) * h / lines.len + 1))), 0xffffff);
-            return;
-        }
         if (h <= 2) return;
         const track = h - 2;
         const total = t.len();
@@ -613,7 +604,6 @@ const Grid = struct {
     }
     fn caret(g: *const Grid, im: mem.Image, x: i32, y: i32, hold: bool) void {
         const ink: u32 = if (hold) 0x0000ff else 0;
-        if (!g.rio) return box(im, d.Rect(x - 1, y, x + 1, y + g.lh), ink);
         const bottom = y + g.lh;
         box(im, d.Rect(x, y, x + 1, bottom), ink);
         box(im, d.Rect(x - 1, y, x + 2, y + 3), ink);
@@ -621,14 +611,14 @@ const Grid = struct {
     }
     fn render(g: *Grid, t: *Text, font: *Font, im: mem.Image) !void {
         try g.layout(t);
-        im.fill(if (g.rio) 0xffffffff else 0xffffeaff);
+        im.fill(0xffffffff);
         const lines = g.lines.items;
         g.scrollbar(t, im);
         const top = @min(t.anchor, t.end);
         const bottom = @max(t.anchor, t.end);
         const cursor = t.cursor;
         for (g.first..@min(lines.len, g.first + g.rows)) |row| {
-            const y = g.inset() + @as(i32, @intCast(row - g.first)) * g.lh;
+            const y = 1 + @as(i32, @intCast(row - g.first)) * g.lh;
             const end = if (row + 1 < lines.len) lines[row + 1] else t.len();
             var col: usize = 0;
             var x: i32 = left;
@@ -637,7 +627,7 @@ const Grid = struct {
                 const step = if (c == '\t') g.tab - col % g.tab else 1;
                 col += step;
                 const w = g.cw * @as(i32, @intCast(step));
-                if (i >= top and i < bottom) box(im, d.Rect(x, y, if (g.rio and c == '\n') im.r.max.x - 1 else x + w, y + g.lh), if (g.rio) 0xcccccc else 0xeeee9e);
+                if (i >= top and i < bottom) box(im, d.Rect(x, y, if (c == '\n') im.r.max.x - 1 else x + w, y + g.lh), 0xcccccc);
                 if (i == cursor and top == bottom) g.caret(im, x, y, t.hold);
                 if (c != '\n' and c != '\t') if (try font.glyph(c)) |glyph| glyph.render(im, d.Pt(x, y), im.r, if (t.hold) 0x0000ffff else 0x000000ff);
                 x += w;
@@ -806,7 +796,6 @@ fn loadFont(io: Io, a: Alloc, env: *const Env, self: Str) !Font {
     if (env.get("font")) |path| if (path.len > 0) return Font.open(io, a, path);
     const bin = std.fs.path.dirname(self) orelse ".";
     const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
-    if (!rioMode(env)) return Font.openAt(io, a, root, "#9/font/pelm/unicode.9.font");
     // libdraw's *default* embeds lucm/latin1.9 at 15 pixels with ascent
     // 13. Keep those metrics and the installed Unicode fallback ranges.
     var font = try Font.openAt(io, a, root, "#9/font/lucm/unicode.9.font");
@@ -862,11 +851,23 @@ fn snapshot(clients: *Io.Group, stream: Io.net.Stream, io: Io, t: *Text, g: *Gri
     errdefer t.a.free(data);
     try clients.concurrent(io, sendSnapshot, .{ io, t.a, stream, data });
 }
+// 9term reports the whole display height and subtracts the scrollbar
+// and its two borders for the terminal size. The text frame also leaves
+// a four-pixel gap before the first glyph.
+fn ptySize(size: Size, cw: i32, lh: i32) pty.Size {
+    return .{
+        .rows = @intCast(@max(1, @divTrunc(@as(i32, size.h), lh))),
+        .cols = @intCast(@max(1, @divTrunc(@as(i32, size.w) - 14, cw))),
+        .width = size.w,
+        .height = size.h,
+    };
+}
+
 pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8 {
     if (!pty.supported) return error.DisplayUnavailable;
     var env = try environment.clone(a);
     defer env.deinit();
-    var size = Size{ .w = 740, .h = 440 };
+    var requested: ?Size = null;
     var login = false;
     var cooked = false;
     var scroll = false;
@@ -887,7 +888,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     i += 1;
                     break :blk args[i - 1];
                 };
-                if (c == 'f') try env.put("font", v) else size = try Size.parse(v);
+                if (c == 'f') try env.put("font", v) else requested = try Size.parse(v);
                 break;
             },
             else => return error.Usage,
@@ -895,14 +896,14 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     }
     var font = try loadFont(io, a, &env, self);
     defer font.deinit();
-    const rio = rioMode(&env);
-    const pad: i32 = if (rio) 1 else 4;
+    var size = requested orelse try @import("window.zig").initialSize(io, a, &env);
+    const pad = 1;
     const cw = @max(1, try font.runeWidth('0'));
     if (size.w < left + pad + cw or size.h < font.height + 2 * pad) return error.SmallWindow;
     const cols: u16 = @intCast(@divTrunc(@as(i32, size.w) - left - pad, cw));
     var rows: u16 = @intCast(@divTrunc(@as(i32, size.h) - 2 * pad, font.height));
     const tab = std.fmt.parseInt(u16, env.get("tabstop") orelse env.get("TABSTOP") orelse "4", 10) catch 4;
-    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height, .rio = rio };
+    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height };
     defer grid.lines.deinit(a);
     var text = Text{ .a = a, .columns = cols };
     defer text.deinit();
@@ -911,7 +912,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var win: Window = undefined;
     try win.openResizable(io, a, &env, "9term", size.w, size.h);
     defer win.close();
-    if (windows and rio) win.rio_pointers = true;
+    if (windows and rioMode(&env)) win.rio_pointers = true;
     try win.setCursor(cursors.bigarrow);
     var editor = Editor{ .io = io, .env = &env, .cook = cooked, .scroll = scroll };
     editor.clip.attach(io, &env, &win);
@@ -936,7 +937,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         defer a.free(address);
         try env.put("text9term", address);
     } else try env.put("text9term", "");
-    const dimensions = pty.Size{ .cols = cols, .rows = rows, .width = size.w, .height = size.h };
+    const dimensions = ptySize(size, cw, font.height);
     var session = try pty.Session.startShell(io, a, &env, self, "9term", args[i..], dimensions, login);
     defer session.deinit();
     // An rc connected to ordinary pipes has no console driver to echo
@@ -1038,7 +1039,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     grid.rows = rows;
                     grid.cols = columns;
                     text.columns = columns;
-                    try session.resize(.{ .rows = rows, .cols = columns, .width = size.w, .height = size.h });
+                    try session.resize(ptySize(size, cw, font.height));
                     dirty = true;
                 }
             },
@@ -1076,7 +1077,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 const pressed = mapped & ~buttons;
                 buttons = mapped;
                 const pos = d.Pt(m.x, m.y);
-                if (grid.rio and m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
+                if (m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
                     scrolling = .{ .button = pressed };
                 }
                 if (scrolling) |*hold| {
@@ -1122,10 +1123,6 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 if (pressed & 24 != 0) {
                     const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
                     if (pressed & 8 != 0) text.top -|= step else text.top +|= step;
-                } else if (m.x < left and !grid.rio) {
-                    const y: usize = @intCast(std.math.clamp(m.y, 0, size.h));
-                    const n = rows * y / size.h;
-                    if (buttons & 1 != 0) text.top -|= n else if (buttons & 4 != 0) text.top +|= n else if (buttons & 2 != 0) text.top = grid.lines.items.len * y / size.h;
                 } else if (buttons & 1 != 0) {
                     selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
                 } else if (pressed & 2 != 0) {
@@ -1287,19 +1284,18 @@ test "terminal selection search, cut, paste, partial line submission and send" {
     try t.expectEqualStrings("one two\nthreeone\n", out.written());
 }
 
-test "rio terminal uses Lucida bitmap, white page, I-beam caret and rune scroll bar" {
+test "default terminal uses Lucida bitmap, white page, I-beam caret and rune scroll bar" {
     const t = std.testing;
     const a = t.allocator;
     var env = Env.init(a);
     defer env.deinit();
-    try env.put("PLAN9_RIO", "1");
     try env.put("PLAN9", "src");
     var font = try loadFont(t.io, a, &env, "9term");
     defer font.deinit();
     try t.expectEqual(15, font.height);
     try t.expectEqual(13, font.ascent);
     const cw = try font.runeWidth('0');
-    var grid = Grid{ .a = a, .rows = 2, .cols = 18, .tab = 4, .cw = cw, .lh = font.height, .rio = rioMode(&env) };
+    var grid = Grid{ .a = a, .rows = 2, .cols = 18, .tab = 4, .cw = cw, .lh = font.height };
     defer grid.lines.deinit(a);
     var text = Text{ .a = a };
     defer text.deinit();
@@ -1329,7 +1325,7 @@ test "9term only follows visible host output, leaving space after the last row" 
     const t = std.testing;
     var text = Text{ .a = t.allocator };
     defer text.deinit();
-    var grid = Grid{ .a = t.allocator, .rows = 29, .cols = 80, .tab = 8, .cw = 9, .lh = 15, .rio = true };
+    var grid = Grid{ .a = t.allocator, .rows = 29, .cols = 80, .tab = 8, .cw = 9, .lh = 15 };
     defer grid.lines.deinit(t.allocator);
     for (0..150) |_| try text.receive("line 0000\n");
     try grid.layout(&text);
