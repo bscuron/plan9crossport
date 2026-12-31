@@ -36,10 +36,11 @@ fn childOf(pid: u32, parent: u32) bool {
     if (win.ntdll.NtQueryInformationProcess(proc, .BasicInformation, &info, @sizeOf(@TypeOf(info)), null) != .SUCCESS) return false;
     return info.InheritedFromUniqueProcessId == parent;
 }
-fn find(parent: u32, terminal: bool) !HWND {
+fn find(process: win.HANDLE, terminal: bool) !HWND {
+    const parent = GetProcessId(process);
     const class: Wide = if (terminal) wide("Plan9ZigFramebuffer") else wide("Plan9Rio");
     const title: Wide = if (terminal) wide("9term") else wide("rio");
-    for (0..200) |_| {
+    for (0..400) |_| {
         var after: ?HWND = null;
         while (FindWindowExW(null, after, class, title)) |w| {
             after = w;
@@ -47,7 +48,11 @@ fn find(parent: u32, terminal: bool) !HWND {
             const pid = owner(w);
             if (if (terminal) childOf(pid, parent) else pid == parent) return w;
         }
-        Sleep(50);
+        switch (WaitForSingleObject(process, 50)) {
+            0 => return error.RioExitedBeforeReady,
+            258 => continue, // WAIT_TIMEOUT
+            else => return error.WaitFailed,
+        }
     }
     return if (terminal) error.NoDefaultTerminal else error.NoRio;
 }
@@ -60,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
         _ = rio.wait(init.io) catch {};
     };
     const pid = GetProcessId(rio.id.?);
-    const manager = try find(pid, false);
+    const manager = try find(rio.id.?, false);
     // Exercise the actual button-3 menu and sweep handlers. Posting to
     // the manager confines test input to our own window on hosted CI.
     try mouse(manager, 0x204, 150, 100);
@@ -68,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
     try mouse(manager, 0x204, 40, 60);
     try mouse(manager, 0x200, 340, 240);
     try mouse(manager, 0x205, 540, 380);
-    const term = try find(pid, true);
+    const term = try find(rio.id.?, true);
     const client = owner(term);
     defer if (owner(term) == client) {
         _ = PostMessageW(term, 0x10, 0, 0);
