@@ -143,7 +143,7 @@ class Screen:
                     data.append(alpha)
             # Win32 pads 16px cursors to the system cursor size. Compare
             # visible pixels relative to the hotspot, ignoring empty margins.
-            if name in ("aim", "box", "target"):
+            if name in ("aim", "box", "target") or name.startswith("border-"):
                 visible = [f"{x-cur.xhot} {y-cur.yhot} {cur.pixels[y*w+x]:08x}\n"
                            for y in range(h) for x in range(w) if cur.pixels[y*w+x] >> 24]
                 check(visible, f"Empty {name} cursor")
@@ -289,6 +289,15 @@ def check_frame(shot, x, y, w, h, active):
               f"Wrong frame color at {x + dx},{y + dy}")
 
 
+def border_cursors(screen, x, y, w, h):
+    for name, dx, dy in (("n", w//2, 2), ("ne", w-12, 2), ("e", w-2, h//2),
+                         ("se", w-2, h-12), ("s", w//2, h-2), ("sw", 12, h-2),
+                         ("w", 2, h//2), ("nw", 2, 12)):
+        screen.move(x + dx, y + dy)
+        screen.pointer("border-" + name)
+    screen.move(x + 200, y + 180)
+
+
 def desktops(screen, first, background):
     # The middle-button menu and wheel switch only on the background.
     screen.move(855, 150)
@@ -365,6 +374,7 @@ def exercise(screen, rio, env, wine, font):
             screen.escape()
             check_frame(screen.snapshot("hold-off"), x, y, 570, 410, True)
             desktops(screen, shot, desktop)
+            border_cursors(screen, x, y, 570, 410)
     check_frame(shot, 40, 90, 570, 410, False)
     screen.move(245, 280)
     check(screen.pointer("inactive") == arrow, "Hover cursor changed on inactive terminal")
