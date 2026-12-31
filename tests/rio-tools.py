@@ -24,7 +24,28 @@ def exercise(root):
         def shove(*args):
             return sp.check_output([root / "bin/xshove", *args], env=env, cwd=cwd, timeout=5)
 
+        def diagnostic(*args):
+            p = sp.run([root / "bin/rio", *args], env=env, cwd=cwd,
+                       capture_output=True, timeout=4)
+            return p.returncode, p.stderr
+
         try:
+            usage = b"usage: rio [-grey] [-font fname] [-s] [-term prog] [-version] [-virtuals num] [exit|restart]\n"
+            for args in [["-unknown"], ["-term"], ["-font"], ["-virtuals"],
+                         ["exit", "restart"], ["exit", "-grey"]]:
+                assert diagnostic(*args) == (1, usage), args
+            assert diagnostic("exit", "exit") == (0, b"")
+            badfont = sp.Popen([root / "bin/rio", "-font", "nonexistent-font-for-rio"],
+                               cwd=cwd, env=env, stderr=sp.PIPE)
+            procs.append(badfont)
+            time.sleep(.8)
+            assert badfont.poll() is None
+            assert diagnostic() == (1, b"rio: it looks like there's already a window manager running;  rio not started\n")
+            badfont.terminate()
+            assert badfont.communicate(timeout=4)[1] == (
+                b"rio: warning: can't load font nonexistent-font-for-rio\nrio: exiting on signal\n")
+            assert badfont.returncode == 1
+
             start("xmessage", "-name", "alpha", "-geometry", "200x110+100+60", "one")
             assert b"101,61,301,171 " in shove()
             launcher = cwd / "rio"

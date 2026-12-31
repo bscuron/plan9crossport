@@ -50,7 +50,7 @@ manager=$!
 sleep 1
 kill -0 "$manager"
 if timeout 3 "$nine" rio 2>"$tmp/actual"; then exit 1; fi
-grep -q ManagerAlreadyRunning "$tmp/actual"
+grep -q 'already a window manager running' "$tmp/actual"
 xprop -root _NET_NUMBER_OF_DESKTOPS | grep -q '= 3'
 "$nine" xshove alpha 200x110@100,60
 sleep 1

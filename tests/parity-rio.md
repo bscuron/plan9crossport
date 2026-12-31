@@ -154,3 +154,13 @@ hidden-window restoration passed on both managers.
   Releasing button 2 closed the popup. The -debug output identified
   the Win32 press, release and exit messages. Cursor image comparisons
   were made on X11 only.
+
+### Additional comparisons
+
+* Diagnostics. In the installed reference, missing arguments and
+  conflicting actions printed one rio usage line. Zig had printed
+  every command name. The reference accepted repeated exit requests,
+  warned on a missing font and kept running, reported a second
+  manager, and exited with status 1 after SIGTERM. The port now
+  matches those messages and statuses in tests/rio-tools.py. The
+  system message after "can't open display" depends on the OS.

@@ -709,6 +709,18 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
 }
 
 pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, argv: []const [:0]const u8, direct: bool) !u8 {
+    return runManager(io, a, env, self, argv, direct) catch |err| {
+        switch (err) {
+            error.Usage => std.debug.print("usage: rio [-grey] [-font fname] [-s] [-term prog] [-version] [-virtuals num] [exit|restart]\n", .{}),
+            error.ManagerAlreadyRunning => std.debug.print("rio: it looks like there's already a window manager running;  rio not started\n", .{}),
+            error.BadFont => std.debug.print("rio: warning: can't find a font\n", .{}),
+            else => return err,
+        }
+        return 1;
+    };
+}
+
+fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, argv: []const [:0]const u8, direct: bool) anyerror!u8 {
     const args = if (direct) argv else argv[1..];
     var count: u8 = 1;
     var grey = false;
@@ -722,6 +734,10 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str,
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (action) |cmd| {
+            if (eq(arg, @tagName(cmd))) continue;
+            return error.Usage;
+        }
         if (eq(arg, "-help") or eq(arg, "--help")) {
             std.debug.print("usage: rio [-s] [-grey] [-debug] [-nostalgia] [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
             if (@import("builtin").os.tag == .windows) std.debug.print("rio manages regular windows on this desktop, including already open applications.\n" ++
@@ -754,7 +770,6 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str,
         } else if (eq(arg, "-live") and @import("builtin").os.tag == .windows) {
             live_resize = true;
         } else if (eq(arg, "-grey")) grey = true else if (eq(arg, "-s")) scrolling = true else if (eq(arg, "exit") or eq(arg, "restart")) {
-            if (action != null) return error.Usage;
             action = if (eq(arg, "exit")) .exit else .restart;
         } else return error.Usage;
     }
@@ -762,7 +777,19 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str,
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var conn: Window = undefined;
-    try conn.openHidden(io, a, env);
+    conn.openHidden(io, a, env) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        const reason = switch (err) {
+            error.FileNotFound, error.ConnectionRefused, error.Overflow => "Connection refused",
+            error.NoDisplay, error.NotLocal, error.InvalidCharacter => switch (@import("builtin").os.tag) {
+                .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
+                else => "Success",
+            },
+            else => @errorName(err),
+        };
+        std.debug.print("rio: can't open display: {s}\n\n", .{reason});
+        return 1;
+    };
     var connected = true;
     defer if (connected) conn.close();
     const q = X.Query{ .w = &conn, .a = arena.allocator() };
@@ -793,13 +820,17 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str,
             errdefer screen.events.close();
             try screen.queries.openScreen(io, a, env, n);
             errdefer screen.queries.close();
-            screen.manager = .{ .history = &history, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), font) };
+            screen.manager = .{ .history = &history, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font) };
             screen.manager.debug = debug;
             if (nostalgia) screen.manager.frame.thickness = 3;
             try screen.manager.start();
             started += 1;
         }
-        if (try dispatch(screens, &arena) == .exit) return 0;
+        if (try dispatch(screens, &arena) == .exit) {
+            if (!stop_requested.load(.monotonic)) return 0;
+            std.debug.print("rio: exiting on signal\n", .{});
+            return 1;
+        }
         for (screens) |*screen| screen.manager.restarting = true;
     }
     // Release every selection and root event mask before the new

@@ -1010,9 +1010,13 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
         if (PostMessageW(hwnd, 0x111, id, 0) == 0) return error.SendCommand;
         return 0;
     }
-    if (FindWindowW(class_name, title) != null) return error.AlreadyRunning;
+    if (FindWindowW(class_name, title) != null) return error.ManagerAlreadyRunning;
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
-    try ui.loadMenuFont(io, a, font);
+    ui.loadMenuFont(io, a, font) catch |err| {
+        if (font == null or err == error.OutOfMemory) return err;
+        std.debug.print("rio: warning: can't load font {s}\n", .{font.?});
+        try ui.loadMenuFont(io, a, null);
+    };
     defer ui.releaseMenuFont();
     defer border_cursors.releaseBorders();
     defer ui.releasePointers();
