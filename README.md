@@ -1109,5 +1109,5 @@ Run `9 acidtypes [-v] [-p prefix] executable...` to print Acid definitions
 for structures, unions, enumerations and typed variables. The prefix applies
 to anonymous types. The reader uses embedded, uncompressed DWARF in 32-bit
 and 64-bit ELF files of either byte order. It supports common DWARF 2–5
-C type records. STABS, split debug files, dynamic member locations and
+C type records and legacy ELF STABS (including continued descriptors,nfile-local type numbers and function scopes). Split debug files, dynamic member locations and
 disambiguating conflicting definitions across compilation units remain open.

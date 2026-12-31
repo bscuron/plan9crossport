@@ -12,7 +12,6 @@ import tempfile
 
 def dwarf_fixture(order, name=b"Box"):
     # Small ELF32 with a struct Box containing a signed 4-byte member x.
-    names = b"\0.shstrtab\0.debug_info\0.debug_abbrev\0"
     abbrev = bytes.fromhex(
         "01 11 01 00 00 "  # compilation unit
         "02 24 00 0b 0b 3e 0b 00 00 "  # base type, size and encoding
@@ -20,12 +19,28 @@ def dwarf_fixture(order, name=b"Box"):
         "04 0d 00 03 08 49 11 38 0b 00 00 00")  # member
     entries = b"\x01\x02\x04\x05\x03" + name + b"\0\x04\x04x\0\x0c\0\0\0"
     info = struct.pack(order + "IHIB", 7 + len(entries), 4, 0, 4) + entries
+    return elf_fixture(order, b".debug_info", info, b".debug_abbrev", abbrev)
+
+
+def stabs_fixture(order):
+    strings = b"\0"
+    records = b""
+    for tag, text in [(128, b"int:t(0,1)=r(0,1);-2147483648;2147483647;"),
+                      (128, b"Pt:T(0,2)=s8x:(0,1),0,32;\\"),
+                      (128, b"y:(0,1),32,32;;"), (32, b"pt:G(0,2)")]:
+        records += struct.pack(order + "IBBHI", len(strings), tag, 0, 0, 0)
+        strings += text + b"\0"
+    return elf_fixture(order, b".stab", records, b".stabstr", strings)
+
+
+def elf_fixture(order, first, data1, second, data2):
+    names = b"\0.shstrtab\0" + first + b"\0" + second + b"\0"
     ident = b"\x7fELF\x01" + bytes([1 if order == "<" else 2, 1]) + bytes(9)
     header = ident + struct.pack(order + "HHIIIIIHHHHHH", 1, 3, 1, 0, 0, 52, 0, 52, 0, 0, 40, 4, 1)
     sections = bytes(40)
     data = b""
-    for name, kind, payload in [(b".shstrtab", 3, names), (b".debug_info", 1, info),
-                                (b".debug_abbrev", 1, abbrev)]:
+    for name, kind, payload in [(b".shstrtab", 3, names), (first, 1, data1),
+                                (second, 1, data2)]:
         sections += struct.pack(order + "10I", names.index(name), kind, 0, 0,
                                 52 + 160 + len(data), len(payload), 0, 0, 1, 0)
         data += payload
@@ -64,6 +79,10 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
             b"\t'D' 0 x;\n};\n\ndefn struct_Box(addr) { indent_struct_Box(addr, \"\"); }\n"
             b"defn indent_struct_Box(addr, indent) {\n\tcomplex struct_Box addr;\n"
             b'\tprint(indent, "x\t", addr.x, "\\n");\n};\n\n'))
+        (cwd / "stabs.o").write_bytes(stabs_fixture(order))
+        result = run(nine, ["acidtypes", "stabs.o"], output=None)
+        if b"'D' 32 y;" not in result.stdout or not result.stdout.endswith(b"complex Pt pt;\n"):
+            raise RuntimeError(f"Unexpected STABS definitions {result.stdout!r}")
     (cwd / "anon.o").write_bytes(dwarf_fixture("<", b""))
     result = run(nine, ["acidtypes", "-p", "test", "anon.o"], output=None)
     if b"sizeoftest_2_ = 4;" not in result.stdout:
