@@ -636,3 +636,14 @@ cmp src/index-test.txt "$tmp/got"
 printf '... Rx 3 first\n... Rx 5 second\nText\n.Rf first   punctuation\n.Rf unknown\n.Rf second\n' > "$tmp/input"
 compare tref
 compare tref inputfile=sample "$tmp/input"
+cat > "$tmp/created" <<'MK'
+O = one.o two.o
+all:V: ${O:%.o=%.p9obj}
+	echo build $target $prereq $newprereq
+%.p9obj:Q:
+	echo making $stem $target
+MK
+compare mk -n -f "$tmp/created"
+compare mk -f "$tmp/created" O=three.o all
+compare mk -f "$tmp/created" README.md
+compare mk -f "$tmp/created" absent-target

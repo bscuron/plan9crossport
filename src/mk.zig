@@ -6,11 +6,10 @@ const Env = std.process.Environ.Map;
 const Words = std.ArrayList(Str);
 const Alloc = std.mem.Allocator;
 const Dir = Io.Dir;
-const eq = struct {
-    fn same(a: Str, b: Str) bool {
-        return std.mem.eql(u8, a, b);
-    }
-}.same;
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
 fn trim(s: Str) Str {
     return std.mem.trim(u8, s, " \t\r");
 }
@@ -47,6 +46,7 @@ const Rule = struct {
         return find(r.attrs, c) != null;
     }
 };
+const State = struct { time: i64, rebuilt: bool = false };
 const Mk = struct {
     a: Alloc,
     io: Io,
@@ -57,6 +57,85 @@ const Mk = struct {
     default: []const Str = &.{},
     dry: bool = false,
     force: bool = false,
+    done: std.StringHashMapUnmanaged(State) = .empty,
+    visiting: std.StringHashMapUnmanaged(void) = .empty,
+    executions: usize = 0,
+    fn make(m: *Mk, name: Str) anyerror!State {
+        if (m.done.get(name)) |state| return state;
+        if (m.visiting.contains(name) or m.visiting.count() > 256) return error.DependencyCycle;
+        try m.visiting.put(m.a, name, {});
+        defer _ = m.visiting.remove(name);
+        var state = State{ .time = if (Dir.cwd().statFile(m.io, name, .{})) |st| st.mtime.toSeconds() else |_| -1 };
+        var chosen: ?Rule = null;
+        var part: Str = "";
+        var deps: Words = .empty;
+        var newer: Words = .empty;
+        var virtual = false;
+        var found = false;
+        for ([_]bool{ false, true }) |meta| {
+            if (meta and chosen != null) break;
+            for (m.rules.items) |rule| {
+                for (rule.targets) |pattern| {
+                    if ((std.mem.findAny(u8, pattern, "%&") != null) != meta) continue;
+                    const matched = stem(pattern, name) orelse continue;
+                    if (meta and chosen != null) continue;
+                    found = true;
+                    virtual = virtual or rule.has('V');
+                    if (rule.recipe.items.len != 0) {
+                        chosen = rule;
+                        part = matched;
+                    }
+                    for (rule.deps) |dep| {
+                        const file = if (meta) try subst(m.a, dep, matched) else dep;
+                        for (deps.items) |prev| {
+                            if (eq(prev, file)) break;
+                        } else try deps.append(m.a, file);
+                    }
+                    break;
+                }
+            }
+        }
+        if (!found and state.time < 0) {
+            std.debug.print("mk: don't know how to make '{s}' in {s}\n", .{ name, try std.process.currentPathAlloc(m.io, m.a) });
+            return error.MissingTarget;
+        }
+        for (deps.items) |dep| {
+            const child = try m.make(dep);
+            if (child.rebuilt or child.time > state.time or virtual or m.force) try newer.append(m.a, dep);
+        }
+        if (found and (virtual or m.force or state.time < 0 or newer.items.len != 0)) {
+            state.rebuilt = true;
+            if (chosen) |rule| {
+                try m.env.put("target", name);
+                try m.env.put("stem", part);
+                try m.env.put("prereq", try std.mem.join(m.a, " ", deps.items));
+                try m.env.put("newprereq", try std.mem.join(m.a, " ", newer.items));
+                try m.env.put("alltarget", try subst(m.a, try std.mem.join(m.a, " ", rule.targets), part));
+                try m.env.put("nproc", "0");
+                try m.env.put("newmember", "");
+                const script = try std.mem.join(m.a, "\n", rule.recipe.items);
+                if (m.dry or !rule.has('Q')) {
+                    try m.out.print("{s}\n", .{try m.expand(script, true)});
+                    try m.out.flush();
+                }
+                m.executions += 1;
+                if (!m.dry) {
+                    const status = if (@import("builtin").os.tag == .windows) try @import("rc.zig").run(m.io, m.a, &m.env, &.{ "-c", try m.a.dupeSentinel(u8, script, 0) }, m.out) else blk: {
+                        var proc = try std.process.spawn(m.io, .{ .argv = &.{ "sh", if (rule.has('E')) "-c" else "-ec", script }, .environ_map = &m.env });
+                        defer proc.kill(m.io);
+                        break :blk switch (try proc.wait(m.io)) {
+                            .exited => |code| code,
+                            else => @as(u8, 1),
+                        };
+                    };
+                    if (status != 0) return error.RecipeFailed;
+                }
+            }
+        }
+        try m.done.put(m.a, name, state);
+        return state;
+    }
+
     fn value(m: *Mk, expr: Str) !Str {
         const pair = std.mem.cutScalar(u8, expr, ':') orelse return m.env.get(expr) orelse "";
         const pat = std.mem.cutScalar(u8, pair[1], '=') orelse return error.BadSubstitution;
@@ -168,4 +247,63 @@ test "mk variable pattern substitution and rules" {
     try std.testing.expectEqualStrings("b.c", m.rules.items[0].deps[1]);
     try std.testing.expectEqualStrings("echo a.o b.o", try m.expand(m.rules.items[0].recipe.items[0], true));
     try std.testing.expect(stem("&.c", "abc.def.c") == null);
+}
+fn usage() u8 {
+    std.debug.print("Usage: mk [-f file] [-n] [-a] [-e] [-t] [-k] [-i] [-d[egp]] [targets ...]\n", .{});
+    return 1;
+}
+pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = Mk{ .a = a, .io = io, .env = Env.init(a), .out = out };
+    try m.env.putAll(env);
+    var files: Words = .empty;
+    var names: Words = .empty;
+    var args = argv;
+    while (args.len != 0 and args[0].len >= 2 and args[0][0] == '-') {
+        const flag = args[0][1];
+        args = args[1..];
+        switch (flag) {
+            'n' => m.dry = true,
+            'a' => m.force = true,
+            's' => {},
+            'f' => {
+                if (args.len == 0) return usage();
+                try files.append(a, args[0]);
+                args = args[1..];
+            },
+            else => return usage(),
+        }
+    }
+    for (args) |arg| {
+        if (std.mem.cutScalar(u8, arg, '=')) |pair| {
+            try m.env.put(pair[0], pair[1]);
+            try m.fixed.put(a, pair[0], {});
+        } else try names.append(a, arg);
+    }
+    const implicit = files.items.len == 0;
+    if (implicit) try files.append(a, "mkfile");
+    for (files.items) |file| {
+        const data = Dir.cwd().readFileAlloc(io, file, a, .unlimited) catch |err| {
+            if (implicit and err == error.FileNotFound) continue;
+            std.debug.print("open {s}: {s}\n", .{ file, @import("metadata.zig").errorText(err) });
+            return 1;
+        };
+        try m.parse(data, 0);
+    }
+    const targets = if (names.items.len != 0) names.items else m.default;
+    if (targets.len == 0) {
+        std.debug.print("mk: nothing to mk\n", .{});
+        return 1;
+    }
+    for (targets) |target| {
+        const before = m.executions;
+        _ = m.make(target) catch |err| {
+            if (err != error.MissingTarget) std.debug.print("mk: {s}: {s}\n", .{ target, @errorName(err) });
+            return 1;
+        };
+        if (before == m.executions) try out.print("mk: '{s}' is up to date\n", .{target});
+    }
+    return 0;
 }
