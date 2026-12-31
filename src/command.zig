@@ -50,6 +50,7 @@ pub const Command = enum {
     fsize,
     read,
     uniq,
+    tr,
     zerotrunc,
     sleep,
 };

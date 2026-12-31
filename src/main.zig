@@ -102,6 +102,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
         .read => return @import("lines.zig").read(io, args, out),
         .uniq => return @import("lines.zig").uniq(io, args, out),
+        .tr => return @import("tr.zig").run(io, alloc, args, out),
         .zerotrunc => {
             var buf: [4096]u8 = undefined;
             var input = Io.File.stdin().readerStreaming(io, &buf);

@@ -281,3 +281,10 @@ compare sort -M
 printf '1e3\n3.4\n-23\n0\n.123\n0.003\n' > "$tmp/input"
 compare sort -g
 compare sort -n
+printf 'aabbbcλλ日本\n' > "$tmp/input"
+compare tr 'a-c' 'A-C'
+compare tr -d 'a-c'
+compare tr -ds 'b' 'acλ'
+compare tr -cs 'a-c' '\012'
+compare tr -s 'a-c\x03bb' 'XY'
+compare tr -cd '日λ'
