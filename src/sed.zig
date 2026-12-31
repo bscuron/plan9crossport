@@ -549,7 +549,7 @@ test "sed ranges, branches, backreferences and transliteration" {
     defer arena.deinit();
     var p = Program{ .io = std.testing.io, .a = arena.allocator(), .gpa = a };
     defer p.deinit();
-    try p.parse("1,3{ s/(a+)(b)/\\2-\\1/g; t done; d; }; :done; y/b/B/");
+    try p.parse("1,3{ s/(a+)(b)/\\2-\\1/g; t done\nd\n}\n:done\ny/b/B/");
     try p.resolve();
     try std.testing.expectEqual(4, p.code.items[2].target);
     var buf: [128]u8 = undefined;

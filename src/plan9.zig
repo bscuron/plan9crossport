@@ -7,6 +7,7 @@ pub const ndb = @import("ndb.zig");
 pub const regexp = @import("regexp.zig");
 pub const string = @import("string.zig");
 pub const memdraw = @import("memdraw.zig");
+pub const memlayer = @import("memlayer.zig");
 pub const draw = @import("draw.zig");
 pub const font = @import("font.zig");
 pub const frame = @import("frame.zig");
@@ -46,6 +47,7 @@ test {
     _ = font;
     _ = frame;
     _ = memdraw;
+    _ = memlayer;
     _ = string;
     _ = regexp;
     _ = complete;
