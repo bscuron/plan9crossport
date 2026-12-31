@@ -404,7 +404,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             action = if (eq(arg, "exit")) .exit else .restart;
         } else return error.Usage;
     }
-    if (@import("builtin").os.tag == .windows) return error.NoDisplay;
+    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, term, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var conn: Window = undefined;
