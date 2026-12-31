@@ -371,6 +371,9 @@ compare astro -dl -c 2 -C .25
 printf 'intro\n.PS\nA: box "start"; arrow; circle fill\n.PE\n.PS\narc; spline right 1 then up 1\n.PE\n' > "$tmp/input"
 compare pic
 compare svgpic
+printf '.PS\ndefine sym @circle rad $1 at $2@\nsym(.1,(1,2))\nfor i=1 to 3 do {box wid i/4}\n.PE\n' > "$tmp/input"
+compare pic
+compare svgpic
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
