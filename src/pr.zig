@@ -1,0 +1,359 @@
+const std = @import("std");
+const utf = @import("utf.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+const Args = []const [:0]const u8;
+
+fn number(s: *Str, default: usize) usize {
+    var n: usize = 0;
+    while (s.len != 0 and std.ascii.isDigit(s.*[0])) {
+        n = n *| 10 +| (s.*[0] - '0');
+        s.* = s.*[1..];
+    }
+    return if (n == 0) default else n;
+}
+
+fn character(s: *Str, default: u8) u8 {
+    if (s.len == 0 or std.ascii.isDigit(s.*[0])) return default;
+    const c = s.*[0];
+    s.* = s.*[1..];
+    return c;
+}
+
+const Options = struct {
+    files: std.ArrayList(Str) = .empty,
+    length: usize = 66,
+    width: usize = 0,
+    margin: usize = 10,
+    spacing: usize = 1,
+    offset: usize = 0,
+    columns: usize = 1,
+    balance: bool = false,
+    mode: enum { down, across, merge } = .down,
+    first: usize = 1,
+    heading: ?Str = null,
+    pad: bool = false,
+    feed: bool = false,
+    separator: ?u8 = null,
+    num: usize = 0,
+    num_sep: u8 = '\t',
+    expand: usize = 0,
+    expand_char: u8 = '\t',
+    compress: usize = 0,
+    compress_char: u8 = '\t',
+
+    fn parse(o: *Options, a: Allocator, argv: Args) !void {
+        var args = argv;
+        while (args.len > 0) {
+            var arg: Str = args[0];
+            args = args[1..];
+            if (arg.len == 0 or (arg[0] != '-' and arg[0] != '+') or arg.len == 1) {
+                try o.files.append(a, arg);
+                continue;
+            }
+            if (arg[0] == '-') arg = arg[1..];
+            while (arg.len > 0) {
+                const c = std.ascii.toLower(arg[0]);
+                if (std.ascii.isDigit(c)) {
+                    o.columns = number(&arg, 1);
+                    continue;
+                }
+                arg = arg[1..];
+                switch (c) {
+                    '+' => o.first = number(&arg, 1),
+                    'd' => o.spacing = 2,
+                    'e' => {
+                        o.expand_char = character(&arg, '\t');
+                        o.expand = number(&arg, 8);
+                    },
+                    'i' => {
+                        o.compress_char = character(&arg, '\t');
+                        o.compress = number(&arg, 8);
+                    },
+                    'h' => {
+                        if (args.len == 0) return error.BadOption;
+                        o.heading = args[0];
+                        args = args[1..];
+                    },
+                    'f' => o.feed = true,
+                    'l' => o.length = number(&arg, 66),
+                    'w' => o.width = number(&arg, 0),
+                    'o' => o.offset = number(&arg, 0),
+                    'a' => o.mode = .across,
+                    'm' => o.mode = .merge,
+                    'p' => o.pad = true,
+                    't' => o.margin = 0,
+                    'b' => o.balance = true,
+                    's' => {
+                        o.separator = if (arg.len > 0) arg[0] else '\t';
+                        if (arg.len > 0) arg = arg[1..];
+                    },
+                    'n' => {
+                        o.num_sep = character(&arg, '\t');
+                        o.num = number(&arg, 5);
+                        o.balance = true;
+                    },
+                    else => return error.BadOption,
+                }
+            }
+        }
+        if (o.files.items.len == 0) try o.files.append(a, "");
+        if (o.mode == .merge) {
+            o.columns = o.files.items.len;
+            if (o.columns > 9) return error.TooManyFiles;
+        }
+        if (o.length <= o.margin) o.margin = 0;
+        if (o.columns > 1 and o.expand == 0) o.expand = 8;
+        if (o.width == 0) o.width = if (o.columns > 1 and o.separator == null) 72 else 512;
+        o.width -|= if (o.mode == .merge) o.num else o.num *| o.columns;
+        o.width = (o.width -| (o.columns - 1)) / o.columns;
+        if (o.width == 0) return error.TooNarrow;
+    }
+};
+
+const Record = struct {
+    text: []const u21,
+    end: enum { newline, feed, eof } = .newline,
+};
+
+const Input = struct {
+    file: Io.File,
+    name: Str,
+    reader: Io.File.Reader,
+    eof: bool = false,
+
+    fn next(in: *Input, a: Allocator, o: *const Options) !?Record {
+        var text: std.ArrayList(u21) = .empty;
+        while (!in.eof) {
+            const c = (try utf.read(&in.reader.interface)) orelse {
+                in.eof = true;
+                break;
+            };
+            if (c.value == '\n' or c.value == 12) return .{ .text = text.items, .end = if (c.value == 12 and o.columns == 1) .feed else .newline };
+            try text.append(a, c.value);
+        }
+        if (text.items.len == 0) return null;
+        return .{ .text = text.items, .end = .eof };
+    }
+};
+
+const Row = struct {
+    o: *const Options,
+    w: *Io.Writer,
+    pending: usize,
+    pos: usize = 0,
+
+    fn flush(row: *Row) !void {
+        const tab = row.o.compress;
+        while (row.pending > 0) {
+            const n = if (tab != 0) tab - row.pos % tab else 0;
+            if (n > 0 and row.pending > 1 and row.pending >= n) {
+                try row.w.writeByte(row.o.compress_char);
+                row.pos += n;
+                row.pending -= n;
+            } else {
+                try row.w.writeByte(' ');
+                row.pos += 1;
+                row.pending -= 1;
+            }
+        }
+    }
+
+    fn numberLabel(row: *Row, n: usize) !void {
+        try row.flush();
+        var buf: [32]u8 = undefined;
+        const s = try std.fmt.bufPrint(&buf, "{d}", .{n});
+        try row.w.splatByteAll(' ', row.o.num -| s.len);
+        try row.w.writeAll(s);
+        try row.w.writeByte(row.o.num_sep);
+        row.pos += row.o.num + @as(usize, @intFromBool(row.o.num_sep >= 32));
+    }
+
+    fn cell(row: *Row, text: []const u21) !usize {
+        var col: usize = 0;
+        for (text) |c| {
+            if (c == ' ' or (row.o.expand != 0 and c == row.o.expand_char)) {
+                const n = if (row.o.expand != 0 and c == row.o.expand_char) row.o.expand - col % row.o.expand else 1;
+                col +|= n;
+                row.pending +|= n;
+                continue;
+            }
+            if (c == 8 or c == 27) {
+                if (c == 8 and col == 0) continue;
+                col -|= 1;
+                if (c == 8 and row.pending != 0) {
+                    row.pending -= 1;
+                    continue;
+                }
+            } else if (c == '\r') {
+                row.pending = 0;
+                row.pos = 0;
+                col = 0;
+            } else if (c >= 32) col +|= 1;
+            if (col > row.o.width) continue;
+            try row.flush();
+            try utf.write(row.w, c);
+            if (c >= 32) row.pos += 1 else if (c == 8 or c == 27) row.pos -|= 1;
+        }
+        return col;
+    }
+};
+
+fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: []Input, out: *Io.Writer) !bool {
+    const down = o.mode == .down and o.columns > 1;
+    const body = o.length - o.margin;
+    const max_rows = @max(1, if (down) body / o.spacing else (body +| o.spacing - 1) / o.spacing);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var page: usize = 0;
+    var line: usize = 1;
+    var date_buf: [128]u8 = undefined;
+    var date = Io.Writer.fixed(&date_buf);
+    if (o.margin != 0) {
+        const seconds = if (inputs.len == 1 and inputs[0].name.len != 0)
+            (try inputs[0].file.stat(io)).mtime.toSeconds()
+        else
+            Io.Timestamp.now(io, .real).toSeconds();
+        try @import("calendar.zig").writeDate(io, zone, seconds, &date);
+    }
+    while (true) {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        var records: std.ArrayList(Record) = .empty;
+        var forced = false;
+        if (o.mode == .merge) {
+            for (0..max_rows) |_| {
+                const before = records.items.len;
+                var any = false;
+                for (inputs) |*in| {
+                    const data = try in.next(a, o);
+                    if (data != null) any = true;
+                    try records.append(a, data orelse .{ .text = &.{} });
+                }
+                if (!any) {
+                    records.items.len = before;
+                    break;
+                }
+            }
+        } else {
+            while (records.items.len < max_rows *| o.columns) {
+                const data = try inputs[0].next(a, o) orelse break;
+                if (down and o.balance and data.end == .eof) break;
+                try records.append(a, data);
+                if (data.end == .feed) {
+                    forced = true;
+                    break;
+                }
+            }
+        }
+        const count = records.items.len;
+        if (count == 0) break;
+        page += 1;
+        const rows = if (down and !o.balance) @min(count, max_rows) else (count + o.columns - 1) / o.columns;
+        if (page < o.first) {
+            line += if (o.mode == .across) count else rows;
+            continue;
+        }
+        if (o.margin != 0) {
+            const title = o.heading orelse if (inputs.len == 1) inputs[0].name else "";
+            const stamp = date.buffered();
+            try out.writeAll("\n\n");
+            var header = Row{ .w = out, .o = o, .pending = o.offset };
+            try header.flush();
+            try out.print("{s} {s}  {s} Page {d}\n\n\n", .{ stamp[4..16], stamp[stamp.len - 5 .. stamp.len - 1], title, page });
+        }
+        var printed: usize = o.margin / 2;
+        for (0..rows) |i| {
+            var row = Row{ .o = o, .w = out, .pending = o.offset };
+            var width: usize = 0;
+            var unterminated = false;
+            var first = true;
+            for (0..o.columns) |col| {
+                const index = if (!down) i * o.columns + col else if (o.balance) col * (count / o.columns) + @min(col, count % o.columns) + i else col * max_rows + i;
+                if (index >= count) break;
+                if (down and o.balance and i >= count / o.columns and col >= count % o.columns) break;
+                const data = records.items[index];
+                if (!first) {
+                    if (o.separator) |c| {
+                        try row.flush();
+                        try out.writeByte(c);
+                    } else row.pending += @max(1, o.width + 1 -| width);
+                }
+                if (o.num != 0 and (first or o.mode == .across)) {
+                    try row.numberLabel(line);
+                    line += 1;
+                }
+                first = false;
+                width = try row.cell(data.text);
+                unterminated = data.end == .eof;
+                if (data.end == .feed) break;
+            }
+            if (forced and i == rows - 1 or unterminated) break;
+            const n = @min(o.spacing, o.length - o.margin / 2 - printed);
+            try out.splatByteAll('\n', n);
+            printed += n;
+        }
+        if (o.margin != 0 or forced or printed >= o.length) {
+            if (o.feed) try out.writeByte(12) else try out.splatByteAll('\n', o.length - printed);
+        }
+    }
+    if (o.pad and page % 2 == 1 and page >= o.first) {
+        if (o.feed) try out.writeByte(12) else try out.splatByteAll('\n', o.length);
+    }
+    return page != 0;
+}
+
+pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u8 {
+    var o = Options{};
+    defer o.files.deinit(alloc);
+    o.parse(alloc, args) catch |err| {
+        const msg: Str = switch (err) {
+            error.TooNarrow => "width too small",
+            error.TooManyFiles => "too many files",
+            error.OutOfMemory => return err,
+            else => "bad option",
+        };
+        std.debug.print("pr: {s}", .{msg});
+        return 1;
+    };
+    const group = if (o.mode == .merge) o.columns else 1;
+    var readers: [9]Input = undefined;
+    var buffers: [9][8192]u8 = undefined;
+    var status: u8 = 0;
+    var start: usize = 0;
+    while (start < o.files.items.len) : (start += group) {
+        var opened: usize = 0;
+        defer for (readers[0..opened]) |in| {
+            if (in.name.len != 0) in.file.close(io);
+        };
+        for (o.files.items[start..][0..group], 0..) |name, i| {
+            const f = if (name.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, name, .{}) catch {
+                std.debug.print("pr: can't open {s}\n\n", .{name});
+                status = 1;
+                break;
+            };
+            readers[i] = .{ .file = f, .name = name, .reader = f.readerStreaming(io, &buffers[i]) };
+            opened += 1;
+        }
+        if (opened != group) continue;
+        if (!try printPages(io, alloc, zone, &o, readers[0..group], out) and o.mode != .merge) {
+            std.debug.print("pr: {s} -- empty file\n\n", .{readers[0].name});
+            status = 1;
+        }
+    }
+    return status;
+}
+
+test "pr balances columns and expands custom tabs" {
+    var o = Options{};
+    defer o.files.deinit(std.testing.allocator);
+    try o.parse(std.testing.allocator, &.{ "-t2b", "-e:4", "-w15" });
+    try std.testing.expect(o.balance);
+    try std.testing.expectEqual(7, o.width);
+    var buf: [64]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var row = Row{ .o = &o, .w = &w, .pending = 0 };
+    _ = try row.cell(&.{ 'a', ':', 'b' });
+    try std.testing.expectEqualStrings("a   b", w.buffered());
+}

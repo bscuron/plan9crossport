@@ -254,3 +254,12 @@ compare sort -M
 printf '1e3\n3.4\n-23\n0\n.123\n0.003\n' > "$tmp/input"
 compare sort -g
 compare sort -n
+
+printf 'a\nb\nc\nd\ne\n' > "$tmp/input"
+printf 'A\nB\nC\n' > "$tmp/created"
+compare pr -t -2b
+compare pr -t -a2 -s:
+compare pr -t -n:2 -o3
+compare pr -l12 -h title "$tmp/input"
+compare pr -t -l3 -2 -s:
+compare pr -tm "$tmp/input" "$tmp/created"

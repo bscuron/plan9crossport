@@ -216,7 +216,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/plot` | 38 | Pending |
 | `src/cmd/plumb` | 7 | Pending |
 | `src/cmd/postscript` | 86 | Pending |
-| `src/cmd/pr.c` | 1 | Pending |
+| `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Pending |
 | `src/cmd/ramfs.c` | 1 | Partial |

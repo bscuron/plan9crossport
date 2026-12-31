@@ -190,6 +190,14 @@ pub fn date(io: Io, zone_path: ?Str, argv: Args, out: *Io.Writer) !u8 {
         return 0;
     }
     const zone: Zone = if (gmt) .{} else Zone.local(io, zone_path, now);
+    return formatDate(now, zone, out);
+}
+
+pub fn writeDate(io: Io, zone_path: ?Str, now: i64, out: *Io.Writer) !void {
+    _ = try formatDate(now, Zone.local(io, zone_path, now), out);
+}
+
+fn formatDate(now: i64, zone: Zone, out: *Io.Writer) !u8 {
     const civil = Civil.fromSeconds(now, zone);
     // lib9's asctime emits only 19xx or 20xx, even for post-2099 dates.
     const year = @as(i64, if (civil.year >= 2000) 2000 else 1900) + @mod(civil.year, 100);
