@@ -76,7 +76,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XSync(d,False);
                 return 0;
             }
-            if(argc>1 && !strcmp(argv[1],"run") && s && !strcmp(s,"acme")){
+            if(argc>1 && (!strcmp(argv[1],"run") || !strcmp(argv[1],"filter")) && s && !strcmp(s,"acme")){
                 XEvent e={0};
                 e.xkey.type=KeyPress;
                 e.xkey.window=w;
@@ -84,7 +84,9 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 e.xkey.keycode=XKeysymToKeycode(d,'r');
                 XSendEvent(d,w,False,KeyPressMask,&e);
                 e.xkey.state=0;
-                for(const char *p="echo ready\n";*p;p++){
+                const char *script=!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
+                for(const char *p=script;*p;p++){
+                    e.xkey.state=(*p=='|')?ShiftMask:0;
                     e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p);
                     XSendEvent(d,w,False,KeyPressMask,&e);
                 }
@@ -217,6 +219,17 @@ with tempfile.TemporaryDirectory() as root:
         assert result,index
         output=subprocess.check_output([sys.argv[1],"9p","read","acme/"+result+"/body"])
         assert output==b"ready\n",output
+        # Drive a real selection pipe through the command entry field.
+        # Supply enough input to fill the child process's pipe buffer.
+        data=b"abc\n"*50000
+        for leaf,part in (("addr",b","),("data",data),("addr",b","),("ctl",b"dot=addr\nshow\n")):
+            subprocess.run([sys.argv[1],"9p","write",path+leaf],input=part,check=True)
+        subprocess.run([sys.argv[2],"filter"],check=True)
+        for _ in range(150):
+            output=subprocess.check_output([sys.argv[1],"9p","read",path+"body"])
+            if output.strip()==b"200000": break
+            time.sleep(.03)
+        assert output.strip()==b"200000",output[:40]
     finally:
         p.terminate()
         p.wait()

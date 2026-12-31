@@ -348,6 +348,11 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   command and its arguments in the body and middle-click the selection.
   Press Enter to run it with rc in the file’s directory. Output appears
   in `+Errors`. Commands inherit `winid`, `samfile` and `acmeaddr`.
+  Prefix a command with `>` to send the selection, `<` to replace the
+  selection with command output, or `|` for both. For example, `|sort`
+  sorts the selected lines. If the file changes during a filter or the
+  command fails, output goes to `+Errors` and the selection stays intact.
+  Each command can capture up to 4 MiB each of standard output and errors.
 - **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
   `Font` to switch the current file between them.
 
