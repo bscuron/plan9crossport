@@ -32,6 +32,65 @@ pub const Fields = struct {
     }
 };
 
+// upas/fs exposes bare addresses separated by spaces. Mail uses commas
+// between the same addresses in headers and reply drafts.
+pub fn addresses(a: Alloc, raw: Str, separator: Str) !Str {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var begin: usize = 0;
+    var quoted = false;
+    var escaped = false;
+    var angle = false;
+    var comment: usize = 0;
+    var done = false;
+    for (raw) |c| {
+        if (c == '\r' or c == '\n') continue;
+        if (escaped) {
+            escaped = false;
+            if (comment == 0 and !done) try out.append(a, c);
+            continue;
+        }
+        if (c == '\\') {
+            escaped = true;
+            if (comment == 0 and !done) try out.append(a, c);
+            continue;
+        }
+        if (comment != 0) {
+            if (c == '(') comment += 1;
+            if (c == ')') comment -= 1;
+            continue;
+        }
+        if (c == '"') quoted = !quoted;
+        if (!quoted) switch (c) {
+            '(' => {
+                comment = 1;
+                continue;
+            },
+            '<' => {
+                angle = true;
+                out.shrinkRetainingCapacity(begin);
+                continue;
+            },
+            '>' => {
+                angle = false;
+                done = true;
+                continue;
+            },
+            ' ', '\t' => continue,
+            ',' => if (!angle) {
+                if (out.items.len > begin) try out.appendSlice(a, separator);
+                begin = out.items.len;
+                done = false;
+                continue;
+            },
+            else => {},
+        };
+        if (!done) try out.append(a, c);
+    }
+    if (out.items.len > 0 and begin == out.items.len) out.shrinkRetainingCapacity(begin - separator.len);
+    return out.toOwnedSlice(a);
+}
+
 fn trim(s: Str) Str {
     return std.mem.trim(u8, s, " \t\r\n");
 }
@@ -113,8 +172,10 @@ pub const Message = struct {
     remote_id: ?usize = null,
     raw: Str,
     rawbody: Str = "",
+    raw_subject: Str = "",
     unixheader: Str = "",
     header: Str = "",
+    mime_part: bool = false,
     body: Str = "",
     mime: Str = "text/plain",
     filename: Str = "",
@@ -124,10 +185,13 @@ pub const Message = struct {
         return m.fields.get(name) orelse "";
     }
     pub fn parse(a: Alloc, input: Str, depth: usize) anyerror!Message {
+        return parsePart(a, input, depth, false);
+    }
+    fn parsePart(a: Alloc, input: Str, depth: usize, mime_part: bool) anyerror!Message {
         if (depth > 32) return error.MimeNesting;
-        var m = Message{ .raw = input };
+        var m = Message{ .raw = input, .mime_part = mime_part };
         var rest = input;
-        if (std.mem.startsWith(u8, rest, "From ")) {
+        if (depth == 0 and std.mem.startsWith(u8, rest, "From ")) {
             const n = std.mem.findScalar(u8, rest, '\n') orelse return error.InvalidMailbox;
             m.unixheader = rest[0 .. n + 1];
             rest = rest[n + 1 ..];
@@ -150,7 +214,10 @@ pub const Message = struct {
                 val = try std.mem.concat(a, u8, &.{ val, " ", trim(rest[0..e]) });
                 rest = rest[@min(e + 1, rest.len)..];
             }
-            if (!m.fields.contains(key)) try m.fields.put(a, key, try words(a, val));
+            if ((!mime_part or std.mem.startsWith(u8, key, "content-") or eq(key, "mime-version")) and !m.fields.contains(key)) {
+                if (eq(key, "subject")) m.raw_subject = val;
+                try m.fields.put(a, key, try words(a, val));
+            }
             m.header = start[0 .. start.len - rest.len];
         }
         const content = m.field("content-type");
@@ -160,7 +227,18 @@ pub const Message = struct {
         m.rawbody = rest;
         m.body = try decode(a, rest, m.field("content-transfer-encoding"), false);
         if (std.mem.startsWith(u8, m.mime, "text/")) m.body = try charset(a, m.body, parameter(content, "charset"));
-        if (eq(m.mime, "message/rfc822") and m.body.len != 0) try m.parts.append(a, try parse(a, m.body, depth + 1));
+        if (eq(m.mime, "message/rfc822") and m.body.len != 0) {
+            const inner = try parsePart(a, m.body, depth + 1, false);
+            try m.parts.append(a, inner);
+            // An attached letter has complete RFC headers of its own.
+            // Match upas/fs by exposing its metadata on a bare wrapper.
+            if (!m.fields.contains("reply-to") and !m.fields.contains("from") and !m.fields.contains("sender")) {
+                for ([_]Str{ "from", "to", "date", "sender", "reply-to", "subject" }) |key| {
+                    if (inner.fields.get(key)) |value| try m.fields.put(a, key, value);
+                }
+                if (inner.fields.contains("subject")) m.raw_subject = inner.raw_subject;
+            }
+        }
         const boundary = parameter(content, "boundary");
         if (std.mem.startsWith(u8, m.mime, "multipart/") and boundary.len != 0) {
             const marker = try std.mem.concat(a, u8, &.{ "--", boundary });
@@ -176,14 +254,22 @@ pub const Message = struct {
                             var bytes = m.body[from..pos];
                             if (std.mem.endsWith(u8, bytes, "\n")) bytes = bytes[0 .. bytes.len - 1];
                             if (std.mem.endsWith(u8, bytes, "\r")) bytes = bytes[0 .. bytes.len - 1];
-                            try m.parts.append(a, try parse(a, bytes, depth + 1));
+                            try m.parts.append(a, try parsePart(a, bytes, depth + 1, true));
                         }
-                        if (suffix.len != 0) break;
-                        first = end + 1;
+                        if (suffix.len != 0) {
+                            first = null;
+                            break;
+                        }
+                        first = @min(end + 1, m.body.len);
                     }
                 }
                 pos = end + 1;
             }
+            // Preserve the last part of an interrupted delivery when the
+            // closing boundary is missing.
+            if (first) |from| if (from < m.body.len) {
+                try m.parts.append(a, try parsePart(a, m.body[from..], depth + 1, true));
+            };
         }
         return m;
     }
@@ -233,4 +319,13 @@ test "MIME text transfer and character set decoding" {
     defer arena.deinit();
     const m = try Message.parse(arena.allocator(), "Content-Type: text/plain; charset=windows-1252\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=80 10", 0);
     try std.testing.expectEqualStrings("€ 10", m.body);
+}
+
+test "mailbox addresses keep quoted local parts and strip display names and comments" {
+    const t = std.testing;
+    const list = try addresses(t.allocator,
+        \\"Name, First" <first@example.invalid>, (nested (comment)) "x,y"@example.invalid, <third@example.invalid>, ,
+    , ", ");
+    defer t.allocator.free(list);
+    try t.expectEqualStrings("first@example.invalid, \"x,y\"@example.invalid, third@example.invalid", list);
 }

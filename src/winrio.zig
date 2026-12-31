@@ -347,7 +347,6 @@ const Client = struct {
 const Manager = struct {
     a: Alloc,
     term: Str,
-    extensions: bool,
     sweep_new: bool,
     shell_command: bool,
     env: std.process.Environ.WindowsBlock,
@@ -965,16 +964,6 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             if (delta > 0 and m.desktop > 0) m.switchTo(m.desktop - 1);
             if (delta < 0 and m.desktop + 1 < m.count) m.switchTo(m.desktop + 1);
         },
-        0x100 => if (m.extensions) switch (w) {
-            'N' => m.command(hwnd, 1, 0),
-            'T' => m.command(hwnd, 2, 0),
-            9 => m.command(hwnd, 3, 0),
-            'H' => m.command(hwnd, 5, 0),
-            'R' => m.command(hwnd, 6, 0),
-            'Q' => m.command(hwnd, 7, 0),
-            0x70...0x7b => m.command(hwnd, w - 0x70 + 101, 0),
-            else => return DefWindowProcW(hwnd, msg, w, l),
-        } else return DefWindowProcW(hwnd, msg, w, l),
         else => return DefWindowProcW(hwnd, msg, w, l),
     }
     return 0;
@@ -1070,7 +1059,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .extensions = std.mem.eql(u8, env.get("PLAN9PORT_EXTENSIONS") orelse "", "1"), .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = command, .sweep_new = if (term) |arg| terminalCommand(arg) else true, .shell_command = shell, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    var manager = Manager{ .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = command, .sweep_new = if (term) |arg| terminalCommand(arg) else true, .shell_command = shell, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     defer manager.deinit();
     active = &manager;
     defer active = null;

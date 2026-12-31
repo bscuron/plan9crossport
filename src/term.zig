@@ -45,7 +45,9 @@ const Text = struct {
     end: usize = 0,
     hold: bool = false,
     local_echo: bool = false,
-    scroll: usize = 0,
+    // Top display row, independent of the last fully populated page.
+    top: usize = 0,
+    show: ?usize = null,
     escape: enum { none, esc, csi, osc, osc_end } = .none,
     cr: bool = false,
     csi_count: ?u16 = 0,
@@ -292,10 +294,8 @@ const Text = struct {
         t.anchor = at;
         t.end = at + target.len;
         t.cursor = t.end;
+        t.show = at;
         try g.layout(t);
-        var row: usize = 0;
-        while (row + 1 < g.lines.items.len and g.lines.items[row + 1] <= at) row += 1;
-        if (row < g.first or row >= g.first + g.rows) t.scroll = (g.lines.items.len -| g.rows) -| (row -| g.rows / 3);
     }
     fn commitLines(t: *Text, session: anytype) !void {
         const n = (std.mem.lastIndexOfScalar(u21, t.input.items, '\n') orelse return) + 1;
@@ -351,19 +351,19 @@ const Text = struct {
         }
         switch (k) {
             0xf00d => {
-                t.scroll = std.math.maxInt(usize);
+                t.top = 0;
                 return;
             },
             0xf018 => {
-                t.scroll = 0;
+                t.show = t.len();
                 return;
             },
             0xf00e, 0xf00f => {
-                t.scroll +|= @max(1, rows * (if (k == 0xf00e) @as(usize, 1) else 2) / 3);
+                t.top -|= @max(1, rows * (if (k == 0xf00e) @as(usize, 1) else 2) / 3);
                 return;
             },
             0x80, 0xf013 => {
-                t.scroll -|= @max(1, rows * (if (k == 0x80) @as(usize, 1) else 2) / 3);
+                t.top +|= @max(1, rows * (if (k == 0x80) @as(usize, 1) else 2) / 3);
                 return;
             },
             1, 5, 0xf011, 0xf012 => {
@@ -383,7 +383,7 @@ const Text = struct {
                 }
                 t.anchor = 0;
                 t.end = 0;
-                if (t.cursor >= t.output.items.len) t.scroll = 0;
+                t.show = t.cursor;
                 return;
             },
             27 => {
@@ -403,7 +403,7 @@ const Text = struct {
         }
         t.cut();
         const history = t.cursor < t.output.items.len;
-        if (!history) t.scroll = 0;
+        defer t.show = t.cursor;
         const stop = if (history) 0 else t.output.items.len;
         switch (k) {
             4 => {
@@ -463,6 +463,37 @@ const Selection = struct {
         s.start = null;
     }
 };
+// wscroll keeps the gesture until release, including while the
+// pointer is outside the track. Never sleep in the PTY event loop.
+const Scroll = struct {
+    button: u32,
+    y: ?i32 = null,
+    due: i64 = 0,
+
+    fn move(s: *Scroll, p: d.Point, height: i32, now: i64) bool {
+        if (p.x < 2 or p.x >= 12) {
+            s.y = null;
+            return false;
+        }
+        const y = std.math.clamp(p.y, 2, @max(2, height - 2));
+        const previous = s.y;
+        s.y = y;
+        if (previous == y) return false;
+        if (s.button == 2) return true;
+        if (previous == null) {
+            s.due = now + 300;
+        } else {
+            if (@abs(previous.? - y) <= 2 or s.due > now + 100) return false;
+            s.due = now + 100;
+        }
+        return true;
+    }
+    fn delay(s: Scroll, now: i64) i32 {
+        if (s.y == null or s.button == 2) return -1;
+        return @intCast(std.math.clamp(s.due - now, 0, 300));
+    }
+};
+
 const Grid = struct {
     a: Alloc,
     rows: usize,
@@ -485,9 +516,22 @@ const Grid = struct {
                 x = 0;
             }
         }
-        const max = g.lines.items.len -| g.rows;
-        t.scroll = @min(t.scroll, max);
-        g.first = max - t.scroll;
+        g.first = @min(t.top, g.lines.items.len - 1);
+        if (t.show) |at| {
+            t.show = null;
+            if (!g.visible(at)) {
+                var row = g.lines.items.len - 1;
+                while (row != 0 and g.lines.items[row] > at) row -= 1;
+                // wshow leaves one fifth of the frame for new text.
+                g.first = row -| (4 * g.rows / 5);
+            }
+        }
+        t.top = g.first;
+    }
+    fn visible(g: *const Grid, at: usize) bool {
+        const lines = g.lines.items;
+        return lines.len != 0 and lines[g.first] <= at and
+            (g.first + g.rows >= lines.len or at < lines[g.first + g.rows]);
     }
     fn inset(g: *const Grid) i32 {
         return if (g.rio) 1 else 4;
@@ -548,19 +592,20 @@ const Grid = struct {
         const dy: usize = @intCast(std.math.clamp(y - 2, 0, @max(0, height - 4)));
         const n = dy / @as(usize, @intCast(g.lh));
         if (buttons & 1 != 0) {
-            t.scroll +|= n;
+            t.top -|= n;
         } else if (buttons & 4 != 0) {
-            t.scroll -|= n;
+            t.top +|= n;
         } else if (buttons & 2 != 0) {
-            const target = t.len() * dy / span;
+            const offset = @min(dy, span -| 2);
+            const target = if (t.len() > 1024 * 1024) (((t.len() >> 10) * offset / span) << 10) else t.len() * offset / span;
             const lines = g.lines.items;
             var lo: usize = 0;
             var hi = lines.len;
             while (lo < hi) {
                 const mid = lo + (hi - lo) / 2;
-                if (lines[mid] < target) lo = mid + 1 else hi = mid;
+                if (lines[mid] <= target) lo = mid + 1 else hi = mid;
             }
-            t.scroll = (lines.len -| g.rows) -| lo;
+            t.top = if (target == 0) 0 else lo;
         }
     }
     fn caret(g: *const Grid, im: mem.Image, x: i32, y: i32, hold: bool) void {
@@ -599,34 +644,77 @@ const Grid = struct {
     }
 };
 const Action = enum { cut, paste, snarf, plumb, look, send, scroll, cook };
+// The 9term menu uses libdraw's menuhit spacing and last-hit placement.
 const Menu = struct {
     r: d.Rectangle,
+    text: d.Rectangle,
     selected: ?Action,
     row: i32,
-    fn open(im: mem.Image, g: *Grid, p: d.Point) Menu {
-        const row = g.lh + 4;
-        const width = g.cw * 9 + 12;
-        const x = std.math.clamp(p.x - @divTrunc(width, 2), 0, @max(0, d.Dx(im.r) - width));
-        const y = std.math.clamp(p.y - @divTrunc(row, 2), 0, @max(0, d.Dy(im.r) - row * 8));
-        var menu = Menu{ .r = d.Rect(x, y, x + width, y + row * 8), .row = row, .selected = null };
-        menu.select(p);
-        return menu;
+    first: i32,
+    count: i32,
+    const items = 8;
+    const bg = 0xeaffea;
+    const border = 0x88cc88;
+    const high = 0x448844;
+
+    fn labels(cook: bool, scroll: bool) [items]Str {
+        return .{ "cut", "paste", "snarf", "plumb", "look", "send", if (scroll) "noscroll" else "scroll", if (cook) "nocook" else "cook" };
+    }
+    fn open(im: mem.Image, font: *Font, p: d.Point, last: Action, cook: bool, scroll: bool) !Menu {
+        const row = font.height + 2;
+        const count = std.math.clamp(@divTrunc(d.Dy(im.r) - 10, row), 1, items);
+        const first = std.math.clamp(@as(i32, @backingInt(last)) - @divTrunc(count, 2), 0, items - count);
+        var width: i32 = 0;
+        for (labels(cook, scroll)) |label| width = @max(width, try font.stringWidth(label));
+        const gap: i32 = if (count < items) 18 else 0;
+        const w = width + gap + 8;
+        const h = row * count + 8;
+        const x = std.math.clamp(p.x - @divTrunc(w, 2), 0, @max(0, d.Dx(im.r) - w));
+        const y = std.math.clamp(p.y - 4 - (@as(i32, @backingInt(last)) - first) * row - @divTrunc(font.height, 2), 0, @max(0, d.Dy(im.r) - h));
+        const r = d.Rect(x, y, x + w, y + h);
+        var text = d.insetrect(r, 4);
+        text.min.x += gap;
+        return .{ .r = r, .text = text, .row = row, .first = first, .count = count, .selected = last };
+    }
+    fn center(m: Menu) d.Point {
+        const index = @as(i32, @backingInt(m.selected.?)) - m.first;
+        return d.Pt(m.text.min.x + @divTrunc(d.Dx(m.text), 2), m.text.min.y + index * m.row + @divTrunc(m.row, 2));
+    }
+    fn track(m: Menu) d.Rectangle {
+        var r = d.insetrect(m.r, 2);
+        r.max.x = r.min.x + 14;
+        return r;
     }
     fn select(m: *Menu, p: d.Point) void {
-        m.selected = if (d.ptinrect(p, m.r)) @fromBackingInt(@intCast(@divTrunc(p.y - m.r.min.y, m.row))) else null;
+        m.selected = null;
+        if (d.ptinrect(p, m.text)) {
+            m.selected = @fromBackingInt(@intCast(m.first + @divTrunc(p.y - m.text.min.y, m.row)));
+        } else if (m.count < items and d.ptinrect(p, m.track())) {
+            const r = m.track();
+            m.first = std.math.clamp(@divTrunc((p.y - r.min.y) * items, d.Dy(r)) - @divTrunc(m.count, 2), 0, items - m.count);
+        }
     }
     fn draw(m: Menu, font: *Font, im: mem.Image, cook: bool, scroll: bool) !void {
-        Grid.box(im, d.insetrect(m.r, -1), 0x004c4c);
-        Grid.box(im, m.r, 0xeaffff);
-        const entries = [_]Str{ "cut", "paste", "snarf", "plumb", "look", "send", if (scroll) "noscroll" else "scroll", if (cook) "nocook" else "cook" };
-        for (entries, 0..) |label, i| {
-            const y = m.r.min.y + @as(i32, @intCast(i)) * m.row;
+        Grid.box(im, m.r, border);
+        Grid.box(im, d.insetrect(m.r, 2), bg);
+        if (m.count < items) {
+            const r = m.track();
+            var thumb = r;
+            thumb.min.y += @divTrunc(d.Dy(r) * m.first, items);
+            thumb.max.y = r.min.y + @divTrunc(d.Dy(r) * (m.first + m.count), items);
+            Grid.box(im, thumb, border);
+            Grid.box(im, d.insetrect(thumb, 1), high);
+        }
+        for (labels(cook, scroll), 0..) |label, i| {
+            const index = @as(i32, @intCast(i)) - m.first;
+            if (index < 0 or index >= m.count) continue;
+            const y = m.text.min.y + index * m.row;
             const selected = m.selected == @as(Action, @fromBackingInt(@intCast(i)));
-            if (selected) Grid.box(im, d.Rect(m.r.min.x, y, m.r.max.x, y + m.row), 0x006666);
-            var x = m.r.min.x + 5;
+            if (selected) Grid.box(im, d.Rect(m.text.min.x - 2, y - 2, m.text.max.x + 2, y + m.row + 2), high);
+            var x = @divTrunc(m.text.min.x + m.text.max.x - try font.stringWidth(label), 2);
             for (label) |ch| {
                 const glyph = try font.glyph(ch) orelse continue;
-                glyph.render(im, d.Pt(x, y + 2), m.r, if (selected) 0xffffffff else 0xff);
+                glyph.render(im, d.Pt(x, y), m.r, if (selected) 0xeaffeaff else 0xff);
                 x += glyph.advance;
             }
         }
@@ -671,7 +759,7 @@ const Editor = struct {
             .cook => e.cook = !e.cook,
             .scroll => {
                 e.scroll = !e.scroll;
-                if (e.scroll) t.scroll = 0;
+                if (e.scroll) t.show = t.len();
             },
             .send, .paste => {
                 const send = act == .send;
@@ -700,7 +788,7 @@ const Editor = struct {
                     if (t.cursor < t.output.items.len) return;
                     if (!t.hold) try t.commitLines(session);
                 }
-                t.scroll = 0;
+                t.show = t.len();
             },
         }
     }
@@ -820,6 +908,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     editor.clip.attach(io, &env, &win);
     defer editor.clip.deinit(a);
     var menu: ?Menu = null;
+    var last: Action = .cut;
     var namebuf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&namebuf, "9term-text.{d}", .{std.Thread.getCurrentId()});
     var service: ?post.Service = listenText(io, a, &env, name) catch null;
@@ -848,6 +937,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var primary: u32 = 0;
     var chord = false;
     var selection: Selection = .{};
+    var scrolling: ?Scroll = null;
     var dirty = true;
     var hold_frame = false;
     defer if (@hasDecl(Window, "setHold") and hold_frame) win.setHold(false) catch {};
@@ -863,6 +953,17 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             try win.present(screen);
             dirty = false;
         }
+        const timeout = if (scrolling) |*hold| blk: {
+            const now = Io.Timestamp.now(io, .awake).toMilliseconds();
+            const delay = hold.delay(now);
+            if (delay == 0) {
+                grid.scrollAt(&text, hold.y.?, size.h, hold.button);
+                hold.due = now + 100;
+                dirty = true;
+                break :blk 0;
+            }
+            break :blk delay;
+        } else -1;
         var keyboard = false;
         var output = false;
         var capture = false;
@@ -885,7 +986,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 .{ .fd = if (service) |s| s.listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 },
             };
             const buffered = win.input.interface.bufferedLen() > 0;
-            _ = try std.posix.poll(&fds, if (buffered) 0 else -1);
+            _ = try std.posix.poll(&fds, if (buffered) 0 else timeout);
             keyboard = buffered or fds[0].revents != 0;
             output = fds[1].revents != 0;
             capture = fds[2].revents != 0;
@@ -894,12 +995,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             var buf: [8192]u8 = undefined;
             const n = try session.read(&buf);
             if (n == 0) return 0;
-            const lines = grid.lines.items.len;
+            const follow = editor.scroll and grid.visible(text.output.items.len);
             try text.receive(buf[0..n]);
-            if (editor.scroll) text.scroll = 0 else if (text.scroll != 0) {
-                try grid.layout(&text);
-                text.scroll += grid.lines.items.len -| lines;
-            }
+            if (follow) text.show = text.output.items.len;
             if (text.relabel) {
                 try win.label(text.title.items);
                 text.relabel = false;
@@ -969,10 +1067,30 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 const pressed = mapped & ~buttons;
                 buttons = mapped;
                 const pos = d.Pt(m.x, m.y);
+                if (grid.rio and m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
+                    scrolling = .{ .button = pressed };
+                }
+                if (scrolling) |*hold| {
+                    if (buttons & hold.button == 0) {
+                        scrolling = null;
+                        chord = buttons != 0;
+                    } else {
+                        if (hold.move(pos, size.h, Io.Timestamp.now(io, .awake).toMilliseconds())) {
+                            if (dirty) try grid.layout(&text);
+                            grid.scrollAt(&text, hold.y.?, size.h, hold.button);
+                            dirty = true;
+                        }
+                        if (hold.y) |y| {
+                            if (m.x != 7 or m.y != y) win.warp(d.Pt(7, y));
+                        }
+                    }
+                    continue;
+                }
                 if (menu) |*popup| {
                     popup.select(pos);
                     if (buttons != 2) {
                         if (buttons == 0) if (popup.selected) |act| {
+                            last = act;
                             editor.action(act, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
                         };
                         menu = null;
@@ -994,16 +1112,17 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 if (chord) continue;
                 if (pressed & 24 != 0) {
                     const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
-                    if (pressed & 8 != 0) text.scroll +|= step else text.scroll -|= step;
-                } else if (m.x < left and grid.rio) {
-                    grid.scrollAt(&text, m.y, size.h, buttons);
-                } else if (m.x < left) {
+                    if (pressed & 8 != 0) text.top -|= step else text.top +|= step;
+                } else if (m.x < left and !grid.rio) {
                     const y: usize = @intCast(std.math.clamp(m.y, 0, size.h));
                     const n = rows * y / size.h;
-                    if (buttons & 1 != 0) text.scroll +|= n else if (buttons & 4 != 0) text.scroll -|= n else if (buttons & 2 != 0) text.scroll = grid.lines.items.len * (size.h - y) / size.h;
+                    if (buttons & 1 != 0) text.top -|= n else if (buttons & 4 != 0) text.top +|= n else if (buttons & 2 != 0) text.top = grid.lines.items.len * y / size.h;
                 } else if (buttons & 1 != 0) {
                     selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
-                } else if (pressed & 2 != 0) menu = Menu.open(screen, &grid, pos);
+                } else if (pressed & 2 != 0) {
+                    menu = try Menu.open(screen, &font, pos, last, editor.cook, editor.scroll);
+                    win.warp(menu.?.center());
+                }
                 dirty = true;
             },
         };
@@ -1079,6 +1198,7 @@ test "queued 9term snapshots accept independently of the window pump" {
     var text = Text{ .a = a };
     defer text.deinit();
     try text.receive("first\nnext\nlast");
+    text.show = text.len();
     var grid = Grid{ .a = a, .rows = 2, .cols = 80, .tab = 8, .cw = 8, .lh = 12 };
     defer grid.lines.deinit(a);
     try grid.layout(&text);
@@ -1178,6 +1298,7 @@ test "rio terminal uses Lucida bitmap, white page, I-beam caret and rune scroll 
     try t.expectEqual(0xffffff, im.pixel(d.Pt(left + 1, 5)));
     try t.expectEqual(0, im.pixel(d.Pt(left - 1, 15)));
     try text.receive("long first line\nx\ny\nz");
+    text.show = text.len();
     try grid.render(&text, &font, im);
     try t.expectEqual(0x999999, im.pixel(d.Pt(5, 20)));
     try t.expectEqual(0xffffff, im.pixel(d.Pt(5, 30)));
@@ -1187,6 +1308,77 @@ test "rio terminal uses Lucida bitmap, white page, I-beam caret and rune scroll 
     try grid.render(&text, &font, im);
     try t.expectEqual(0, grid.first);
     try t.expectEqual(0xcccccc, im.pixel(d.Pt(left, 1)));
+}
+
+test "9term only follows visible host output, leaving space after the last row" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 29, .cols = 80, .tab = 8, .cw = 9, .lh = 15, .rio = true };
+    defer grid.lines.deinit(t.allocator);
+    for (0..150) |_| try text.receive("line 0000\n");
+    try grid.layout(&text);
+    try t.expectEqual(0, grid.first);
+    try t.expect(!grid.visible(text.output.items.len));
+    text.show = text.output.items.len;
+    try grid.layout(&text);
+    try t.expectEqual(127, grid.first);
+    try t.expect(grid.visible(text.output.items.len));
+    grid.scrollAt(&text, 150, 440, 2);
+    try grid.layout(&text);
+    try t.expectEqual(51, grid.first);
+    try t.expect(!grid.visible(text.output.items.len));
+    for (0..150) |_| try text.receive("line 0000\n");
+    try grid.layout(&text);
+    try t.expectEqual(51, grid.first);
+    grid.scrollAt(&text, 436, 440, 2);
+    try grid.layout(&text);
+    try t.expectEqual(299, grid.first);
+    try t.expect(grid.visible(text.output.items.len));
+}
+
+test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
+    const t = std.testing;
+    var s = Scroll{ .button = 1 };
+    try t.expect(s.move(d.Pt(3, 150), 440, 0));
+    try t.expect(!s.move(d.Pt(7, 150), 440, 5));
+    try t.expectEqual(100, s.delay(200));
+    try t.expect(!s.move(d.Pt(7, 151), 440, 210));
+    try t.expectEqual(0, s.delay(300));
+    try t.expect(s.move(d.Pt(7, 200), 440, 310));
+    try t.expectEqual(100, s.delay(310));
+    try t.expect(!s.move(d.Pt(40, 200), 440, 330));
+    try t.expectEqual(-1, s.delay(600));
+    s = .{ .button = 2 };
+    try t.expect(s.move(d.Pt(5, 1), 440, 650));
+    try t.expectEqual(2, s.y.?);
+    try t.expect(s.move(d.Pt(8, 441), 440, 660));
+    try t.expectEqual(438, s.y.?);
+    try t.expectEqual(-1, s.delay(1000));
+}
+
+test "9term menu remembers an action and scrolls in a short window" {
+    const t = std.testing;
+    var font = try Font.openAt(t.io, t.allocator, "src", "#9/font/lucm/unicode.9.font");
+    defer font.deinit();
+    font.height = 15;
+    var im = try mem.Image.init(t.allocator, d.Rect(0, 0, 200, 80), d.XRGB32);
+    defer im.deinit();
+    var menu = try Menu.open(im, &font, d.Pt(120, 40), .snarf, true, true);
+    try t.expectEqual(4, menu.count);
+    try t.expectEqual(0, menu.first);
+    menu.select(menu.center());
+    try t.expectEqual(Action.snarf, menu.selected.?);
+    const track = menu.track();
+    menu.select(d.Pt(track.min.x, track.max.y - 1));
+    try t.expectEqual(4, menu.first);
+    try t.expect(menu.selected == null);
+    menu.select(d.Pt(menu.text.min.x, menu.text.max.y - 1));
+    try t.expectEqual(Action.cook, menu.selected.?);
+    try menu.draw(&font, im, true, true);
+    try t.expectEqual(Menu.high, im.pixel(d.Pt(menu.text.min.x, menu.text.max.y)));
+    menu.select(d.Pt(0, 0));
+    try t.expect(menu.selected == null);
 }
 
 test "9term cooked line navigation and erasure respect held line boundaries" {

@@ -266,3 +266,25 @@ and limits destinations to existing regular sibling mboxes. Unlike Save,
 it will not create a file. The named test also closes and reopens an
 alias externally before Mail exits. The server rejects the stale close
 with MailboxChanged and leaves the replacement open.
+
+For a synthetic message with From, Sender, two To addresses and a CC,
+installed Mail displayed the bare addresses. With no Reply-To, Reply
+used Sender. Dragging button 2 over Reply all produced a separate To
+line for From and another for both To addresses, then CC. The quote
+case verifies this with commas in display names and a trailing comment.
+The pinned fs.c and mbox.c also use bare addresses in per-header files
+and notification sender attributes, with spaces between addresses.
+Their replyto file falls back to From before Sender. The subject file
+preserves the encoded header value while info and header decode it.
+
+The pinned mbox.c distinguishes MIME-part headers from the full headers
+of an attached RFC 822 letter. tests/acme-mailfs.sh checks the two
+header namespaces, promotion of the letter's From and Subject to a
+bare wrapper, and retention of the last part of a truncated delivery.
+The private plumb UI case also still renders the expected mixed body.
+
+The pinned mailplumb implementation prints the sender, subject and byte
+count when -b is set, independently of the plumber. The private service
+test captures stdout and checks exactly one line for a new message,
+excluding the initial load and deletion. A stdio 9P server reserves
+stdout for protocol frames, so its biff output goes to stderr.

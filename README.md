@@ -200,7 +200,7 @@ are separate processes and require an installation of their own.
 | `lpdaemon` | Receive a single Plan 9 or BSD line-printer connection on standard input and output for a local generic queue |
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
-| Image viewing | Enable the graphical backend for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
+| Image viewing | Enable the graphical backend for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q then Enter to exit. Image decoders display by default when no conversion flags are supplied. |
 | `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post, text2post, DVI v2 with optional VF virtual fonts, TFM widths and resolution-specific PK bitmaps (e.g. cmr10.300pk) from TEXFONTS and simple unencrypted PDF inputs as an ordered stream of Plan 9 images. In a graphical window use button 2 for image operations, button 3 for pages or a number and Enter to jump. After selecting zoom in, drag with button 2. Zerox opens a copy in another window |
 | `proof [-dt] [-F fontdir] [-M map] [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with vector graphics and Plan 9 bitmap fonts. Use -F for the font directory and -M for a different map filename. Input can remain open during preview. The pinned implementation accepts -t with its timer disabled. In a window, type a page number, m.7, x1, y1 or /2 and press Enter. Button 1 pans and button 3 opens the menu |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
@@ -235,7 +235,7 @@ are separate processes and require an installation of their own.
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
 | `9term [-aclsw] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. Use -l for a login shell (on Windows, configure SHELL with a shell accepting -i -l). Use -w for the rio font and layout. rio -s starts 9term with automatic scrolling. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Click in previous output to edit the transcript locally. Click at the end to resume typing input for the child. Ctrl-A and Ctrl-E move to the start and end of the input line. Ctrl-U erases back to the line start and Ctrl-W erases a word. Ctrl-F or Insert completes filenames. The mouse wheel scrolls one line by default. Set `mousescrollsize` to a line count or a percentage such as `50%` for half a page. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
-| `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q to exit |
+| `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q then Enter to exit. To export, type `> topng > paint_drawing.png` in the purple Cmd box and press Enter. Escape clears the text, then dismisses an empty box |
 | `ico [-dm] [-W size] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) or build an indexed icon collection. With graphics enabled, right-click for write image or write mask and right-click a thumbnail to save it. Scroll to view more icons |
 | `jpg [-39cdefFJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures, paired fields and concatenated field movies, with YCbCr or RGB dithering. Use -F for streaming field pairs. Space pauses or resumes playback and n advances one frame while paused |
 | `yuv` | Convert 8-bit or 10-bit PAL and NTSC Abekas frames |
@@ -335,15 +335,6 @@ reverse the left and right scrollbar buttons. Use `-a` for
 automatic indentation. Enter inserts LF. Control characters such as
 Ctrl-C and Delete insert their bytes as in plan9port.
 
-Set `PLAN9PORT_EXTENSIONS=1` before launching Acme to enable the optional
-Ctrl-B/C/X/V and Ctrl-Z/Y shortcuts, forward deletion, CRLF-aware typing
-and paste, and sam marks in Edit. This also enables Ctrl-O/N/P/S for
-files and Ctrl-L/G/R for Look, Edit and Run. It enables the Open, Run,
-Next and Name commands, the bare Edit prompt, Shift-click gestures,
-scrolling during left-button selection and clicking empty column space
-to create a window. On Windows the same setting
-enables Rio's extra desktop keys, including Q to exit.
-
 - **Layout.** Middle-click `Newcol` to split the editor or `New` to stack
   another file in a column. Middle-click `Sort` to order that column
   by file name. Middle-click `Zerox` for a second view of the same file.
@@ -392,8 +383,7 @@ enables Rio's extra desktop keys, including Q to exit.
   warning in `+Errors` before repeating Put. Reading a file removes NUL
   bytes and replaces invalid UTF-8. Put writes the converted text.
   Interactive `Get` clears the buffer if the file is missing. Use `Undo`
-  to recover the previous text before closing the window. With
-  `PLAN9PORT_EXTENSIONS=1`, a missing file leaves the buffer intact.
+  to recover the previous text before closing the window.
 - **Text.** Double-click a word, a line boundary or inside paired brackets
   to select text. Right-click a word to look it up or drag with the right
   button to look up a phrase highlighted in green. Hold Shift to search
@@ -422,23 +412,19 @@ enables Rio's extra desktop keys, including Q to exit.
   `Edit B one two` opens named files relative to the current window.
   `Edit D one two` closes their windows. Use `Edit B <command` or
   `Edit D <command` to read a list of names from a local command.
-  With extensions enabled, middle-click `Edit` for a prompt. Enter runs the command and Escape cancels.
   `Edit f` reports the name and status. Use `Edit f newname` to rename
   a file and `Edit b name` to switch files. `Edit u2` undoes two changes
   and `Edit u-2` redoes them. `Edit e file` loads a file, `Edit 2r file`
   replaces line two with its contents and `Edit 2w copy` writes just line
   two to the named file, overwriting its contents if it exists.
-- **Run.** With extensions enabled, middle-click `Run` to open the command entry field. Press Enter to run it
-  with rc in the file’s directory. You can also select a command and its
-  arguments in the body and middle-click to run it directly. Output appears
+- **Run.** Select a command and its arguments in the body and middle-click to run it directly. Output appears
   in `+Errors`. Window commands get `winid` and `samfile`. An argument chord also sets `acmeaddr`.
   Prefix a command with `>` to send the selection, `<` to replace the
   selection with command output, or `|` for both. For example, `|sort`
   sorts the selected lines. Direct `|` and `<` filters cut the selection and
   insert output as it arrives. A failed command can leave partial or empty
   output. Use `Undo` to restore the original selection. Editing the file
-  during the filter redirects later output to `+Errors`. With
-  `PLAN9PORT_EXTENSIONS=1`, filters wait for success before replacing text.
+  during the filter redirects later output to `+Errors`.
 - **Sessions.** Middle-click `Dump` to replace `$HOME/acme.dump`, or
   execute `Dump session` to choose a path. POSIX hangup also saves the
   default dump. Reload with `acme -l session`. The editor reloads clean files
@@ -1114,7 +1100,8 @@ into the disposable Wine session and passes its filename to rio.
 For Acme, run `python3 tests/acme-mouse.py zig-out` or
 `python3 tests/acme-mouse.py zig-out/windows --wine`. Add `--output DIR`
 to retain screenshots. The test starts Paint from interactive rc,
-checks that the shell remains usable, then exercises Acme scrolling,
+checks that the shell remains usable, verifies the Cmd popup and a PNG
+export, then exercises Acme scrolling,
 right-click searches, middle-button execution, column dragging and Delcol.
 
 Both Rio scripts use private 1280×800 Xvfb sessions and verify

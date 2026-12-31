@@ -130,25 +130,6 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XSync(d,False);
                 return 0;
             }
-            if(argc>1 && (!strcmp(argv[1],"run") || !strcmp(argv[1],"filter") || !strcmp(argv[1],"addressed") || !strcmp(argv[1],"openlist") || !strcmp(argv[1],"closelist")) && s && !strcmp(s,"acme")){
-                XEvent e={0};
-                e.xkey.type=KeyPress;
-                e.xkey.window=w;
-                e.xkey.state=ControlMask;
-                int openlist=!strcmp(argv[1],"openlist"), closelist=!strcmp(argv[1],"closelist");
-                int edit=openlist || closelist || !strcmp(argv[1],"addressed");
-                e.xkey.keycode=XKeysymToKeycode(d,edit?'g':'r');
-                XSendEvent(d,w,False,KeyPressMask,&e);
-                e.xkey.state=0;
-                const char *script=openlist?"B <echo collected\n":closelist?"D <echo collected\n":edit?"1|wc -c\n":!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
-                for(const char *p=script;*p;p++){
-                    e.xkey.state=(*p=='|' || *p=='<' || *p=='B' || *p=='D')?ShiftMask:0;
-                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p=='<'?',':*p);
-                    XSendEvent(d,w,False,KeyPressMask,&e);
-                }
-                XSync(d,False);
-                return 0;
-            }
             if(!faces && s && !strcmp(s,acme?"acme":"Zig test")){
                 XImage *im=XGetImage(d,w,0,0,10,10,AllPlanes,ZPixmap);
                 if(acme || (XGetPixel(im,5,5)==0xff0000 && XGetPixel(im,1,1)==0x0000ff)){
@@ -184,10 +165,10 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     if(acme && !strcmp(argv[1],"sweep")){
                         XEvent drag=e;
                         drag.xmotion.type=MotionNotify;
-                        drag.xmotion.x=350;
+                        drag.xmotion.x=argc>=5?atoi(argv[4]):350;
                         drag.xmotion.state=Button2Mask;
                         XSendEvent(d,w,False,PointerMotionMask,&drag);
-                        e.xbutton.x=350;
+                        e.xbutton.x=drag.xmotion.x;
                     }
                     if(acme){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
                     if(reverse){
@@ -304,7 +285,7 @@ with tempfile.TemporaryDirectory() as root:
     scratch=root+"/sample"
     open(scratch,"w").close()
     # Use click focus so that 9P show and mouse movement cannot redirect typing.
-    p=subprocess.Popen([sys.argv[1],"acme","-c1","-abrW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch],env=dict(os.environ, PLAN9PORT_EXTENSIONS="1"))
+    p=subprocess.Popen([sys.argv[1],"acme","-c1","-abrW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch])
     try:
         for _ in range(100):
             if os.path.exists(root+"/acme"): break
@@ -397,9 +378,17 @@ with tempfile.TemporaryDirectory() as root:
             if body==lines[:-5]+b"a": break
             time.sleep(.02)
         assert body==lines[:-5]+b"a",body[-40:]
-        # Exercise the explicit Run prompt via keyboard. Inspect the
-        # result from the private 9P service, as an Acme client would.
-        subprocess.run([sys.argv[2],"run"],check=True)
+        # Write a command to the target's tag, then sweep it with
+        # button 2. The fixed tag font is 9 pixels wide. The second
+        # tag follows one 24-pixel body line in the first file.
+        def execute_tag(owner, y, command):
+            subprocess.run([sys.argv[1],"9p","write",owner+"ctl"],input=b"cleartag\n",check=True)
+            subprocess.run([sys.argv[1],"9p","write",owner+"tag"],input=b" "+command.encode(),check=True)
+            tag=subprocess.check_output([sys.argv[1],"9p","read",owner+"tag"]).decode()
+            assert tag.endswith(" "+command),tag
+            start=16+9*(len(tag)-len(command))
+            subprocess.run([sys.argv[2],"sweep",str(start),str(y),str(start+9*len(command))],check=True)
+        execute_tag(path,80,"echo ready")
         for _ in range(200):
             index=subprocess.check_output([sys.argv[1],"9p","read","acme/index"])
             result=next((r.split()[0].decode() for r in index.splitlines() if b"+Errors" in r),None)
@@ -411,12 +400,12 @@ with tempfile.TemporaryDirectory() as root:
         # Creating +Errors takes click-to-type focus. Return to the client.
         subprocess.run([sys.argv[2],"focus","20","120"],check=True)
         time.sleep(.2)
-        # Drive a real selection pipe through the command entry field.
+        # Drive a real selection pipe from the file tag.
         # Supply enough input to fill the child process's pipe buffer.
         data=b"abc\n"*50000
         for leaf,part in (("addr",b","),("data",data),("addr",b","),("ctl",b"dot=addr\nshow\n")):
             subprocess.run([sys.argv[1],"9p","write",path+leaf],input=part,check=True)
-        subprocess.run([sys.argv[2],"filter"],check=True)
+        execute_tag(path,80,"|wc -c")
         for _ in range(150):
             output=subprocess.check_output([sys.argv[1],"9p","read",path+"body"])
             if output.strip()==b"200000": break
@@ -425,7 +414,7 @@ with tempfile.TemporaryDirectory() as root:
         # Confirm a top-level Edit filter and replace only the first line.
         for leaf,part in (("addr",b","),("data","λ\ntail".encode()),("addr",b"$"),("ctl",b"dot=addr\nshow\n")):
             subprocess.run([sys.argv[1],"9p","write",path+leaf],input=part,check=True)
-        subprocess.run([sys.argv[2],"addressed"],check=True)
+        execute_tag(path,80,"Edit 1|wc -c")
         for _ in range(150):
             output=subprocess.check_output([sys.argv[1],"9p","read",path+"body"])
             if output.strip()==b"3\ntail": break
@@ -452,12 +441,12 @@ with tempfile.TemporaryDirectory() as root:
         subprocess.run([sys.argv[1],"9p","write",peer+"body"],input=b"shared",check=True)
         subprocess.run([sys.argv[1],"9p","write",peer+"ctl"],input=b"del\n",check=True)
         assert subprocess.check_output([sys.argv[1],"9p","read",path+"body"])==output+b"shared"
-        # Exercise the Edit prompt, process capture and root file list together.
+        # Exercise Edit, process capture and the root file list together.
         with open(root+"/collected","wb") as f: f.write(b"opened")
         subprocess.run([sys.argv[1],"9p","write","acme/1/ctl"],input=b"show\n",check=True)
         before=windows()
         subprocess.run([sys.argv[2],"focus","20","72"],check=True)
-        subprocess.run([sys.argv[2],"openlist"],check=True)
+        execute_tag("acme/1/",39,"Edit B <echo collected")
         for _ in range(150):
             added=windows()-before
             if added: break
@@ -465,7 +454,7 @@ with tempfile.TemporaryDirectory() as root:
         assert len(added)==1,subprocess.check_output([sys.argv[1],"9p","read","acme/index"])
         opened="acme/"+added.pop()+"/body"
         assert subprocess.check_output([sys.argv[1],"9p","read",opened])==b"opened"
-        subprocess.run([sys.argv[2],"closelist"],check=True)
+        execute_tag("acme/1/",39,"Edit D <echo collected")
         for _ in range(150):
             if windows()==before: break
             time.sleep(.02)

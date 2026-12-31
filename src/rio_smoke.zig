@@ -216,7 +216,6 @@ pub fn main(init: std.process.Init) !void {
     if (GetWindowRect(first, &before) == 0) return error.NoIndependentWindow;
     var env = try init.environ_map.clone(a);
     defer env.deinit();
-    _ = env.swapRemove("PLAN9PORT_EXTENSIONS");
     try env.put("PLAN9_RIO_TEST_CLIENT_PID", try std.fmt.allocPrint(a, "{d}", .{owner_pid}));
     var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ args[1], "-virtuals", "2", "-term", command } });
     defer if (rio.id) |id| {
@@ -337,9 +336,13 @@ pub fn main(init: std.process.Init) !void {
         Sleep(50);
     }
     std.debug.print("Shift-Delete fixture exit code {d}\n", .{code});
-    if (PostMessageW(w, 0x100, 'Q', 0) == 0) return error.PostFailed;
+    // Plain keys on the background are not rio commands.
+    for ([_]usize{ 'H', 'Q', 0x71 }) |key| {
+        if (PostMessageW(w, 0x100, key, 0) == 0) return error.PostFailed;
+    }
     Sleep(350);
     if (IsWindow(w) == 0) return error.PlainQExitedRio;
+    if (IsWindowVisible(first) == 0) return error.DesktopKeyHidClient;
     if (code != 1 or IsWindow(first) == 0) return error.ShiftDeleteFailed;
     std.debug.print("Shift-Delete and desktop key handling passed\n", .{});
     // A destroyed HWND can be reused. Only inspect the surviving client,

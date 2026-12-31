@@ -45,6 +45,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         screen.click(3, 21, top + 6)
         wait_for(lambda: "Mail/mbox/2/" in read("index"), "message open")
         wait_for(lambda: "sample 2" in read("3/body"), "message body")
+        check("From: joe@example.invalid\n" in read("3/body"), "display name leaked")
+        check("To: test@example.invalid, next@example.invalid\nCC: copy@example.invalid\n"
+              in read("3/body"), "quoted addresses or comments")
         # Write appends rawunix and a newline to an existing mailbox.
         stored = cwd / "stored"
         stored.write_bytes(b"")
@@ -70,10 +73,15 @@ with fixture["private_display"](root) as (screen, env, cwd):
                     and shot.color(775, y-1) != "eaffff"]
             screen.click(2, 20 + read("3/tag").index("Q")*9, tags[2]+7)
             wait_for(lambda: "Mail/mbox/QReply1" in read("index"), "missing quoted reply")
-            expected = "To: joe@example.invalid\nSubject: Re: Demo 2\n\n" + "> sample\n" * n
+            expected = "To: relay@example.invalid\nSubject: Re: Demo 2\n\n" + "> sample\n" * n
             wait_for(lambda: read("4/body") == expected, "quoted text or draft reuse")
         check(read("index").count("QReply") == 1, "extra draft")
-        print("Mail selected text quote and draft reuse passed")
+        screen.drag(2, 16 + read("3/tag").index("Reply")*9, tags[2]+7, 81, 0)
+        wait_for(lambda: "Mail/mbox/Replyall2" in read("index"), "Reply all")
+        all_body = ("To: joe@example.invalid\nTo: test@example.invalid, next@example.invalid\n"
+                    "CC: copy@example.invalid\nSubject: Re: Demo 2\nInclude: Mail/mbox/2/raw\n\n")
+        wait_for(lambda: read("5/body") == all_body, "Reply all included the relay or lost recipients")
+        print("Mail selected text quote, draft reuse and Reply all passed")
 
     def test_multi():
         start("9", "Mail")
@@ -158,7 +166,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
         def notice(kind, number, raw):
             check(select.select([reader.stdout], [], [], 22)[0], f"no {kind} notice")
             frame = reader.stdout.read1(4096).decode()
-            attrs = ("filetype=mail sender='New User <joe@example.invalid>' "
+            attrs = ("filetype=mail sender=joe@example.invalid "
                      f"length={len(raw)} mailtype={kind} date='Mon Jan 02 01:02:03 UTC 2006' "
                      f"digest={hashlib.sha1(raw).hexdigest()}")
             check(frame == f"mailfs\nseemail\n/mail/fs\ntext\n{attrs}\n15\n/mail/fs/mbox/{number}",
@@ -289,6 +297,13 @@ with fixture["private_display"](root) as (screen, env, cwd):
             "From joe Mon Jan 02 01:02:03 UTC 2006\n"
             "From: New User <joe@example.invalid>\nTo: test@example.invalid\n"
             f"Subject: Demo {i}\n\nsample {i}\n" for i in (1, 2)))
+        if len(sys.argv) > 2 and sys.argv[2] == "quote":
+            file = cwd / "inbox"
+            file.write_text(file.read_text().replace(
+                "New User <joe@example.invalid>\nTo: test@example.invalid",
+                '"User, New" <joe@example.invalid>\nSender: relay@example.invalid\n'
+                'To: "User, Other" <test@example.invalid>, next@example.invalid (other)\n'
+                'Cc: copy@example.invalid'))
         if len(sys.argv) > 2 and sys.argv[2] == "multi":
             file = cwd / "inbox"
             file.write_text(file.read_text().replace("Subject: Demo", "Subject: " + "é" * 90 + "Demo"))

@@ -10,7 +10,6 @@ root = Path(sys.argv[1]).resolve()
 b = root / "bin"
 with fixture["private_display"](root) as (screen, env, cwd):
     env.update(PLAN9_DISPLAY="x11", acmeshell="/bin/sh")
-    env.pop("PLAN9PORT_EXTENSIONS", None)
     (cwd / "file").write_bytes(b"initial\n|./filter\nUndo\n")
     helper = cwd / "filter"
     helper.write_text("""#!/bin/sh

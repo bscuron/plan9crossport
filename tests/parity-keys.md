@@ -84,7 +84,7 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   /usr/include/ar.h. Pointing objtype to a temporary architecture
   directory resolved a unique `mytest.h` there. With no system
   `9p.h`, clicking the 9 in `<9p.h>` expanded just `9p`. All three
-  event traces now match. Windows and extension mode retain the
+  event traces now match. Windows retains the
   installation's include directory.
 - **KEY-32** With a regular file named `notdir`, clicking the word
   component of `notdir/word` selected `word` in both editors after the
@@ -174,8 +174,6 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   CRLF file. At the start of the body, Ctrl-C, Delete and Enter inserted
   bytes 03, 7f and 0a upstream. The port used the clipboard shortcut,
   deleted the first letter and inserted CRLF. The default now inserts these three bytes.
-  Set `PLAN9PORT_EXTENSIONS=1` to retain the extra shortcuts, forward
-  deletion and CRLF typing. The prompt test enables this explicitly.
 - **KEY-38** In a directory containing `file01` through `file24` both
   editors returned the same three rows of eight tab-separated names
   in a single 800-pixel column using `lucm/unicode.9.font`. Earlier
@@ -263,31 +261,27 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   desktop was unavailable. See [the mouse checks](parity-mouse.md)
   for the simulated Objective-C events.
 
-### Optional mouse and command extensions
+### Mouse and command behavior
 
 - **MOUSE-22** Button 1 held from (17,55) to (17,85) selected the first
   two lines. Scrolling down one notch while holding the button, moving
   to (17,115), then releasing kept those two lines selected upstream.
   The port previously selected five. It now ends the sweep on the
-  wheel event. Set `PLAN9PORT_EXTENSIONS=1` to keep extending it.
+  wheel event.
 - **MOUSE-30** Tested an empty second column at 800×600. A click or
   sweep entirely inside it with button 1, 2 or 3 opened no windows
   upstream. Holding button 2 there, moving into the first column over
   `Open` and releasing ran the local fixture program. Sweeping from
   the beginning of `Name` into the blank column and releasing also
   ran that word. The equivalent button 1 sweep selected the text up to
-  the end of the line. The port now matches all these cases. With
-  `PLAN9PORT_EXTENSIONS=1` pressing in an empty column creates a window.
+  the end of the line. The port now matches all these cases.
 - **MOUSE-31, CMD-37** The private fixture supplied four harmless shell
   scripts in PATH named `Open`, `Name`, `Next` and `Run`. Each appended
   its own name to a temporary file. Both editors ran them in order
   using button 2. Clicking `Edit` alone then typing `xyz` inserted
   those letters into the body. Holding Shift during a button 1 sweep
   or button 2 click neither selected text nor ran the program. Shift
-  with button 3 still searches backwards. With `PLAN9PORT_EXTENSIONS=1`
-  the four names are editor commands, bare `Edit` opens a prompt and
-  Shift with buttons 1 and 2 behaves like the unmodified buttons.
-  The unit test exercises both modes with the same button sequences.
+  with button 3 still searches backwards.
 
 ### CMD-24 graphical close
 
@@ -319,8 +313,7 @@ suite](acme-layout.py) checks these cases.
 At 800×600 running sleep moved the rightmost row text pixel from x=211
 to 251 on both builds. The command name disappeared when sleep exited.
 Running false or clicking Edit left this row unchanged. Neither a
-Running label nor a prompt appeared in the default mode. See MOUSE-31
-for optional prompts.
+Running label nor a prompt appeared during the test.
 
 Using /bin/sh for acmeshell on both builds, sweep the commands
 `echo hello`, `false`, `echo problem >&2; exit 3` and `|false` on

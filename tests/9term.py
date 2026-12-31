@@ -18,6 +18,64 @@ def control(screen, letter):
     screen.x.XSync(screen.display, 0)
 
 
+def scrollbar(screen):
+    def thumb(label):
+        im = screen.snapshot(label)
+        return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
+
+    screen.move(3, 150)
+    screen.button(2, True)
+    try:
+        check(screen.pointer_state()[:2] == (7, 150), "Scrollbar did not center the pointer")
+        check(thumb("absolute") == 149, "Incorrect absolute scrollbar position")
+        screen.move(150, 320)
+        check(thumb("outside") == 149, "Scrolling continued outside the track")
+        screen.move(8, 230)
+        check(thumb("resume") == 231, "Scrollbar did not resume on reentry")
+        screen.move(7, 436)
+        check(thumb("bottom") == 437, "Last page could not scroll beyond a full frame")
+        screen.move(7, 230)
+    finally:
+        screen.button(2, False)
+
+    for button in (1, 3):
+        screen.move(3, 92)
+        screen.button(button, True)
+        try:
+            start = thumb("press")
+            time.sleep(.45)
+            end = thumb("hold")
+            check(end < start if button == 1 else end > start, "Scrollbar did not repeat")
+        finally:
+            screen.button(button, False)
+        stop = thumb("stop")
+        time.sleep(.2)
+        check(thumb("after-release") == stop, "Scrollbar kept repeating after release")
+
+
+def menu(screen):
+    # Remember Snarf, then reopen at the bottom right. The item under
+    # the pointer should remain Snarf as the whole menu moves inward.
+    for label, x, y, left, top, cursor in (
+            ("first", 340, 190, 300, 179, (340, 191)),
+            ("again", 340, 190, 300, 145, (340, 191)),
+            ("edge", 730, 432, 660, 296, (700, 342))):
+        screen.move(x, y)
+        screen.button(2, True)
+        try:
+            im = screen.snapshot("menu-" + label)
+            check(screen.pointer_state()[:2] == cursor, "Incorrect menu pointer " + label)
+            check(im.color(left, top) == im.color(left+79, top+143) == "88cc88",
+                  "Incorrect menu outline " + label)
+            check(im.color(left+2, cursor[1]-10) == im.color(left+77, cursor[1]+10) == "448844",
+                  "Incorrect menu highlight " + label)
+            check(im.color(left+2, cursor[1]+11) == "eaffea", "Incorrect menu fill " + label)
+            if label == "first":
+                screen.move(x, y+34)
+        finally:
+            screen.button(2, False)
+
+
 def edit(screen, cwd):
     # Double click just after the opening guillemet, then nudge the mouse
     # before releasing. The outer delimiters must not be highlighted.
@@ -98,6 +156,10 @@ def exercise(prefix, setting, expected):
             check(start != sample(after, 0), "Wheel failed to scroll")
             check(start == sample(after, expected), f"Expected {expected} rows with {setting or 'default'}")
             check(start == sample(back, 0), "Wheel failed to return to starting row")
+            if not setting:
+                menu(screen)
+            if setting == "4":
+                scrollbar(screen)
             screen.type("done\n")
             proc.wait(timeout=5)
             print(f"{prefix} wheel {setting or 'default'} passed")
