@@ -34,3 +34,21 @@ printf '%s' "$session" | "$PLAN9/bin/rc" -i >"$tmp/ref" 2>"$tmp/referr"
 printf '%s' "$session" | "$bin/9" rc -i >"$tmp/out" 2>"$tmp/err"
 cmp "$tmp/ref" "$tmp/out"
 cmp "$tmp/referr" "$tmp/err"
+script='path=(/bin /usr/bin)
+. $PLAN9/bin/9.rc
+echo $path
+. $PLAN9/bin/u.rc
+echo $path
+echo $*
+if(~ a a)
+    echo match
+for(i in a b)
+    echo $i'
+"$PLAN9/bin/rc" -c "$script" arg >"$tmp/ref"
+"$bin/9" rc -c "$script" arg >"$tmp/out"
+cmp "$tmp/ref" "$tmp/out"
+script='. ./lib/profile a b; echo $*'
+echo 'echo $#* $0 $*' > "$HOME/lib/profile"
+"$PLAN9/bin/rc" -c "$script" outer >"$tmp/ref"
+"$bin/rc" -c "$script" outer >"$tmp/out"
+cmp "$tmp/ref" "$tmp/out"

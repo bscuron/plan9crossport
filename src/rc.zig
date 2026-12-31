@@ -14,6 +14,24 @@ fn is(s: Str, choices: Words) bool {
     return false;
 }
 
+fn awaitsBody(words: Words) bool {
+    if (words.len == 0) return false;
+    const last = words[words.len - 1];
+    if (is(last, &.{ "|", "&&", "||" })) return true;
+    if (!eq(last, ")")) return false;
+    var i = words.len;
+    var depth: usize = 0;
+    while (i != 0) {
+        i -= 1;
+        if (eq(words[i], ")")) depth += 1;
+        if (eq(words[i], "(")) {
+            depth -= 1;
+            if (depth == 0) return i > 0 and is(words[i - 1], &.{ "if", "while", "for" });
+        }
+    }
+    return false;
+}
+
 fn tokens(a: Alloc, script: Str) !Words {
     var list: std.ArrayList(Str) = .empty;
     var i: usize = 0;
@@ -28,6 +46,7 @@ fn tokens(a: Alloc, script: Str) !Words {
                 continue;
             },
             '\n' => {
+                if (awaitsBody(list.items)) continue;
                 try list.append(a, ";");
                 continue;
             },
@@ -328,7 +347,7 @@ const Shell = struct {
             try sh.vars.put(sh.a, "*", old[@min(old.len, n)..]);
             sh.status = 0;
         } else if (eq(args[0], "cd")) {
-            const path = if (args.len > 1) args[1] else if (sh.vars.get("home")) |h| h[0] else return error.NoHome;
+            const path = if (args.len > 1) args[1] else if (sh.vars.get("home")) |h| if (h.len != 0) h[0] else return error.NoHome else return error.NoHome;
             const dest = try std.fs.path.resolve(sh.a, &.{ sh.cwd, path });
             var dir = Io.Dir.cwd().openDir(sh.io, dest, .{}) catch {
                 std.debug.print("cd: can't cd {s}\n", .{path});
@@ -353,9 +372,53 @@ const Shell = struct {
         } else if (eq(args[0], "eval")) {
             try sh.eval(try tokens(sh.a, try std.mem.join(sh.a, " ", args[1..])));
         } else if (eq(args[0], ".") and args.len >= 2) {
-            const source = try Io.Dir.cwd().readFileAlloc(sh.io, try std.fs.path.resolve(sh.a, &.{ sh.cwd, args[1] }), sh.a, .unlimited);
-            try sh.eval(try tokens(sh.a, source));
+            try sh.sourceFile(args[1], args[2..]);
+        } else if (eq(args[0], "exec") and args.len > 1) {
+            try sh.pipeline(words[1..], args[1..]);
+            sh.exiting = true;
         } else try sh.pipeline(words, args);
+    }
+
+    fn sourceFile(sh: *Shell, name: Str, params: Words) anyerror!void {
+        const old = try sh.get("*");
+        const zero = try sh.get("0");
+        try sh.vars.put(sh.a, "*", params);
+        try sh.vars.put(sh.a, "0", try sh.one(name));
+        defer {
+            sh.vars.getPtr("*").?.* = old;
+            sh.vars.getPtr("0").?.* = zero;
+        }
+        const root = (try sh.get("PLAN9"));
+        const plan = if (root.len != 0) root[0] else if (sh.bin) |dir| std.fs.path.dirname(dir) orelse "." else ".";
+        const planbin = try std.fs.path.join(sh.a, &.{ plan, "bin" });
+        const parent = std.fs.path.dirname(name);
+        const basename = std.fs.path.basename(name);
+        if (is(basename, &.{ "9.rc", "u.rc" }) and (parent == null or eq(parent.?, planbin) or eq(parent.?, sh.bin orelse ""))) {
+            const unix = eq(basename, "u.rc");
+            if (!unix and root.len == 0) try sh.vars.put(sh.a, "PLAN9", try sh.one(plan));
+            const before = try sh.get("path");
+            var updated: std.ArrayList(Str) = .empty;
+            if (!unix and (before.len == 0 or !eq(before[0], planbin))) try updated.append(sh.a, planbin);
+            for (before) |dir| if (!unix or !eq(dir, planbin)) try updated.append(sh.a, dir);
+            if (unix) try updated.append(sh.a, planbin);
+            try sh.vars.put(sh.a, "path", updated.items);
+            sh.status = 0;
+            if (params.len != 0) {
+                try sh.pipeline(&.{"exec"}, params);
+                sh.exiting = true;
+            }
+            return;
+        }
+        const dirs: Words = if (parent == null) try sh.get("path") else &.{"."};
+        for (dirs) |dir| {
+            const path = try std.fs.path.resolve(sh.a, &.{ sh.cwd, dir, name });
+            const body = Io.Dir.cwd().readFileAlloc(sh.io, path, sh.a, .unlimited) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => return err,
+            };
+            return sh.eval(try tokens(sh.a, body));
+        }
+        return error.FileNotFound;
     }
 
     fn pipeline(sh: *Shell, words: Words, expanded: ?Words) anyerror!void {
@@ -481,7 +544,7 @@ fn interactive(sh: *Shell) !void {
             if (is(word, &.{ "(", "{" })) depth += 1;
             if (is(word, &.{ ")", "}" })) depth -= 1;
         }
-        if (!eof and (depth > 0 or (words.len > 0 and is(words[words.len - 1], &.{ "|", "&&", "||" })))) {
+        if (!eof and (depth > 0 or awaitsBody(words))) {
             try source.writer.writeByte(if (depth > 0) '\n' else ' ');
             continue;
         }
