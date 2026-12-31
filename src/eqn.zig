@@ -135,6 +135,50 @@ const Box = struct {
         try w.print(".as {d} \"{s}\\*({d}\n", .{ b.id, pad(spacing[b.right][r.left]), r.id });
         b.right = r.right;
     }
+    const Accent = enum { vec, dyad, hat, tilde, dot, dotdot, utilde, bar, highbar, lowbar, under };
+
+    fn measured(w: *Io.Writer, id: usize, scale: f64) !void {
+        const points: i32 = @intFromFloat(@round(scale * 10) - 10);
+        try w.print(".nr {d} 0\\w'\\s{s}{d}\\*({d}'\n", .{ id, if (points >= 0) @as(Str, "+") else "", points, id });
+    }
+    fn accent(b: *Box, kind: Accent, scale: f64, ctx: *Context) !void {
+        const w = ctx.out;
+        const mark = b.id + 1;
+        const offset = mark + 1;
+        try measured(w, b.id, scale);
+        try w.print(".nr 10 {d}m\n", .{rounded(@max(0, (b.height - b.base - 1) / scale))});
+        try w.writeAll(switch (kind) {
+            .highbar => ".nr 10 \\n(10+0.25m\n",
+            .lowbar => ".nr 10 0\n",
+            else => ".if \\n(ct>1 .nr 10 \\n(10+0.25m\n",
+        });
+        try w.print(".nr {d} 0.025m\n.if \\n(ct>1 .nr {d} 0.05m\n.ds {d} ", .{ offset, offset, mark });
+        switch (kind) {
+            .under => try w.print("\\v'-0.1m'\\l'\\n({d}u-0.05m\\(ul'\\h'0.05m'\\v'0.1m'\n", .{b.id}),
+            .bar, .lowbar, .highbar => try w.print("\\v'-0.68m'\\h'0.05m'\\l'\\n({d}u-0.1m'\\h'0.05m'\\v'0.68m'\n", .{b.id}),
+            else => {
+                const def = switch (kind) {
+                    .vec => "\\f1\\v'-.5m'\\s-3\\(->\\s0\\v'.5m'\\fP",
+                    .dyad => "\\f1\\v'-.5m'\\s-3\\z\\(<-\\|\\(->\\s0\\v'.5m'\\fP",
+                    .hat => "\\f1\\v'-.05m'\\s+1^\\s0\\v'.05m'\\fP",
+                    .tilde => "\\f1\\v'-.05m'\\s+1~\\s0\\v'.05m'\\fP",
+                    .dot => "\\f1\\v'-.67m'.\\v'.67m'\\fP",
+                    .dotdot => "\\f1\\v'-.67m'..\\v'.67m'\\fP",
+                    .utilde => "\\f1\\v'1.0m'\\s+2~\\s-2\\v'-1.0m'\\fP",
+                    else => unreachable,
+                };
+                const key = try std.fmt.allocPrint(ctx.a, "{s}_def", .{@tagName(kind)});
+                try w.print("{s}\n", .{ctx.defs.get(key) orelse def});
+            },
+        }
+        if (kind == .under or kind == .utilde) {
+            try w.print(".nr {d} 0\n.nr 10 0-{s}{d}m\n.if \\n(ct%2=1 .nr 10 0\\n(10-{s}m\n", .{ offset, if (kind == .under) @as(Str, ".1m-") else "", rounded(b.base / scale), if (kind == .under) @as(Str, ".1") else "0.1" });
+        } else b.height += 0.25 * scale;
+        try measured(w, mark, scale);
+        if (b.left != 2 and b.left != 8 and b.left != 9) try w.print(".nr {d} 0\n", .{offset});
+        try w.print(".as {d} \\h'-\\n({d}u-\\n({d}u/2u+\\n({d}u'\\v'0-\\n(10u'\\*({d}\\v'\\n(10u'\\h'-\\n({d}u+\\n({d}u/2u-\\n({d}u'\n", .{ b.id, b.id, mark, offset, mark, mark, b.id, offset });
+    }
+
     fn width(b: Box, w: *Io.Writer) !void {
         try w.print(".nr {d} 0\\w'\\s+0\\*({d}'\n", .{ b.id, b.id });
     }
@@ -267,6 +311,16 @@ const Parser = struct {
         if (eq(word, "{")) {
             b = try p.sequence(id, level + 1, font, scale);
             if (!eq(try p.take(), "}")) return error.MissingBrace;
+        } else if (eq(word, "up") or eq(word, "down") or eq(word, "back") or eq(word, "fwd")) {
+            const n = std.fmt.parseInt(i32, try p.take(), 10) catch 0;
+            b = try p.unit(id, level + 1, font, 3, scale);
+            const distance = rounded(@as(f64, @floatFromInt(n)) * scale / 100);
+            if (eq(word, "back") or eq(word, "fwd")) {
+                try w.print(".ds {d} \\h'{s}{d}m'\\*({d}\n", .{ b.id, if (eq(word, "back")) @as(Str, "-") else "", distance, b.id });
+            } else {
+                const dy = if (eq(word, "up")) -distance else distance;
+                try w.print(".ds {d} \\v'{d}m'\\*({d}\\v'{d}m'\n", .{ b.id, dy, b.id, -dy });
+            }
         } else if (eq(word, "sqrt")) {
             b = try p.unit(id, level + 1, font, 2, scale);
             b.height = 1.15 * @floor(10.5 * b.height / scale + 0.99) * scale / 10;
@@ -285,7 +339,10 @@ const Parser = struct {
         } else try text(w, &b, word, font);
         while (p.tokens.len > 0) {
             const op = p.peek();
-            if (eq(op, "over") and prec < 2) {
+            if (std.meta.stringToEnum(Box.Accent, op)) |mark| {
+                _ = try p.take();
+                try b.accent(mark, scale, p.ctx);
+            } else if (eq(op, "over") and prec < 2) {
                 _ = try p.take();
                 const right = try p.unit(id + 1, level + 1, font, 2, scale);
                 try b.over(right, w);

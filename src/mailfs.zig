@@ -139,12 +139,74 @@ fn notice(a: Alloc, out: *Io.Writer, mount: Str, name: Str, m: *const mailbox.Me
 
 const Fields = mailbox.Fields;
 
+// upas/fs -l uses lib9's existing #9/log/fs file, or a diagnostic
+// stream when unavailable. Never create a system log from a 9P write.
+const Log = struct {
+    path: ?Str = null,
+    host: Str,
+    mutex: Io.Mutex = .init,
+
+    fn append(log: *Log, io: Io, bytes: Str) !void {
+        const path = log.path orelse return error.NoLog;
+        const cwd = Io.Dir.cwd();
+        const stat = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file or stat.nlink != 1) return error.NoLog;
+        const file = try cwd.openFile(io, path, .{ .mode = .write_only, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true });
+        defer file.close(io);
+        const now = try file.stat(io);
+        if (now.inode != stat.inode or now.nlink != 1 or now.kind != .file) return error.NoLog;
+        try file.writePositionalAll(io, bytes, now.size);
+    }
+
+    fn report(log: *Log, s: *Store, view: *Snapshot, removed: ?[]const usize) void {
+        if (log.path) |path| if (std.mem.eql(u8, path, s.path)) return;
+        const calendar = @import("calendar.zig");
+        const now = calendar.Civil.localTime(s.io, null, Io.Timestamp.now(s.io, .real).toSeconds());
+        const pid = switch (@import("builtin").os.tag) {
+            .windows => std.os.windows.GetCurrentProcessId(),
+            .linux => std.os.linux.getpid(),
+            else => std.c.getpid(),
+        };
+        var line: [256]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&line, "{s} {s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2} {s}.{d}: ", .{ log.host, calendar.months[now.month - 1][0..3], now.day, now.time.getHoursIntoDay(), now.time.getMinutesIntoHour(), now.time.getSecondsIntoMinute(), s.user, pid }) catch return;
+        var batch = Io.Writer.Allocating.init(s.a);
+        defer batch.deinit();
+        const out = &batch.writer;
+        if (removed == null) {
+            out.print("{s}reading '{s}'\n", .{ prefix, s.path }) catch return;
+        }
+        if (removed) |ids| {
+            for (s.current.?.messages) |*m| {
+                if (std.mem.findScalar(usize, ids, m.remote_id.?) != null) message(s, out, prefix, "deleting", m) catch return;
+            }
+            out.print("{s}writing new mbox\n", .{prefix}) catch return;
+        }
+        for (view.messages) |*m| {
+            const action: Str = if (removed != null) "writing" else if (s.current != null and m.remote_id.? < s.current.?.next) "duplicate" else "new";
+            message(s, out, prefix, action, m) catch return;
+        }
+        out.print("{s}{s}\n", .{ prefix, if (removed != null) @as(Str, "wrote new mbox") else "mbox read" }) catch return;
+        log.mutex.lock(s.io) catch return;
+        defer log.mutex.unlock(s.io);
+        log.append(s.io, batch.written()) catch std.debug.print("{s}", .{batch.written()});
+    }
+
+    fn message(s: *Store, out: *Io.Writer, prefix: Str, action: Str, m: *const mailbox.Message) !void {
+        const from = try mailbox.addresses(s.a, m.field("from"), " ");
+        defer s.a.free(from);
+        var digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(m.raw, &digest, .{});
+        try out.print("{s}{s} msg from {s} digest {x}\n", .{ prefix, action, if (from.len == 0) @as(Str, "?") else from, digest });
+    }
+};
+
 const Store = struct {
     io: Io,
     a: Alloc,
     path: Str,
     user: Str,
     debug: bool,
+    logger: ?*Log = null,
     mutex: Io.Mutex = .init,
     current: ?*Snapshot = null,
     stamp: ?Io.File.Stat = null,
@@ -283,7 +345,9 @@ const Store = struct {
         errdefer s.stamp = null;
         s.stamp = after;
         if (s.current) |old| if (std.mem.eql(u8, old.bytes, bytes)) return;
-        s.publish(try s.build(bytes, &.{}));
+        const view = try s.build(bytes, &.{});
+        if (s.logger) |logger| logger.report(s, view, null);
+        s.publish(view);
     }
     const Update = union(enum) { replace: Str, save, write };
     fn write(s: *Store, path: Str, update: Update, content: Str) !void {
@@ -375,6 +439,7 @@ const Store = struct {
         const view = try s.build(remaining.written(), removed.items);
         errdefer view.release(s.a);
         try s.write(s.path, .{ .replace = current.bytes }, view.bytes);
+        if (s.logger) |logger| logger.report(s, view, removed.items);
         s.publish(view);
     }
     fn number(raw: Str) !usize {
@@ -410,6 +475,7 @@ const Registry = struct {
     debug: bool,
     plumber: ?Str = null,
     biff: ?*Biff = null,
+    logger: ?*Log = null,
     mutex: Io.Mutex = .init,
     stores: std.ArrayList(*Store) = .empty,
 
@@ -429,7 +495,7 @@ const Registry = struct {
             errdefer r.a.destroy(store);
             const owned = try r.a.dupe(u8, path);
             errdefer r.a.free(owned);
-            store.* = .{ .mount = r.mount, .io = r.io, .a = r.a, .path = owned, .user = r.user, .debug = r.debug, .name = try r.a.dupe(u8, name) };
+            store.* = .{ .logger = r.logger, .mount = r.mount, .io = r.io, .a = r.a, .path = owned, .user = r.user, .debug = r.debug, .name = try r.a.dupe(u8, name) };
         }
         errdefer store.close();
         try store.refresh();
@@ -547,6 +613,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var service: ?Str = null;
     var plumbing = true;
     var biffing = false;
+    var logging = false;
     var mount: Str = "/mail/fs";
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -558,6 +625,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
                 if (i >= args.len) return error.Usage;
                 if (flag == 'f') path = args[i] else if (flag == 'm') mount = args[i] else service = args[i];
             },
+            'l' => logging = true,
             'b' => biffing = true,
             's' => service = "upasfs",
             'd' => debug = true,
@@ -574,6 +642,13 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var errout: Io.File.Writer = .initStreaming(.stderr(), io, &.{});
     var biff = Biff{ .out = if (service == null) &errout.interface else out };
     if (biffing) registry.biff = &biff;
+    var log = Log{ .host = env.get("sysname") orelse env.get("HOSTNAME") orelse env.get("COMPUTERNAME") orelse "gnot" };
+    if (logging) {
+        if (env.get("PLAN9")) |root| if (std.fs.path.isAbsolute(root)) {
+            log.path = try std.fs.path.join(a, &.{ root, "log", "fs" });
+        };
+        registry.logger = &log;
+    }
     defer registry.deinit();
     if (service != null and plumbing) {
         const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));

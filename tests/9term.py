@@ -76,6 +76,42 @@ def menu(screen):
             screen.button(2, False)
 
 
+def chords(screen, cwd):
+    # Drag after double-clicking the middle of "watermelon".
+    screen.move(80, 7)
+    for down in (1, 0, 1):
+        screen.xt.XTestFakeButtonEvent(screen.display, 1, down, C.c_ulong(40))
+    screen.x.XSync(screen.display, 0)
+    screen.move(125, 7)
+    screen.move(152, 7)
+    screen.button(1, False)
+    im = screen.snapshot("drag")
+    check([x for x in range(17, 220) if im.color(x, 1) == "cccccc"] == list(range(80, 152)),
+          "Drag did not start inside the word")
+    # Cut "one" out of the transcript, then paste it twice in the input.
+    screen.move(17, 7)
+    screen.button(1, True)
+    screen.move(44, 7)
+    screen.button(2, True)
+    screen.button(2, False)
+    screen.button(1, False)
+    screen.move(17, 22)
+    screen.button(1, True)
+    for i in range(2):
+        screen.button(3, True)
+        screen.button(3, False)
+        im = screen.snapshot(f"paste-{i}")
+        check([x for x in range(17, 100) if im.color(x, 16) == "cccccc"] == list(range(17, 44)),
+              "Repeated paste should leave a single selected copy")
+    screen.button(1, False)
+    screen.type("z\n")
+    for _ in range(50):
+        if (cwd / "typed").exists() and (cwd / "typed").read_bytes() == b"z\n":
+            return
+        time.sleep(.05)
+    raise RuntimeError("Typing did not replace the pasted selection")
+
+
 def edit(screen, cwd):
     # Double click just after the opening guillemet, then nudge the mouse
     # before releasing. The outer delimiters must not be highlighted.
@@ -123,6 +159,8 @@ def exercise(prefix, setting, expected):
         if not setting:
             script = ('echo "p «a «b» c» xx"; read a; read b; '
                       'printf "%s\\n" "$a" "$b" >typed; ')
+        elif setting == "50%":
+            script = 'echo "one watermelon xyz"; read a; printf "%s\\n" "$a" >typed; '
         script += "/bin/cat lines; read done"
         proc = sp.Popen([prefix / "bin/9term", "-cws", "-W", "740x440", "/bin/sh", "-c", script],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
@@ -139,6 +177,9 @@ def exercise(prefix, setting, expected):
             time.sleep(.5)
             if not setting:
                 edit(screen, cwd)
+                time.sleep(.4)
+            elif setting == "50%":
+                chords(screen, cwd)
                 time.sleep(.4)
             # The 15-pixel rio font fits 29 rows. Track two numbered rows
             # through a wheel step, then verify the opposite step undoes it.

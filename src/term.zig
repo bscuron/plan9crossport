@@ -305,9 +305,9 @@ const Text = struct {
         if (t.local_echo) try t.receive(bytes);
         const boundary = t.output.items.len;
         t.input.replaceRangeAssumeCapacity(0, n, &.{});
-        if (t.cursor > boundary) t.cursor = @max(boundary, t.cursor -| n);
-        t.anchor = 0;
-        t.end = 0;
+        for ([_]*usize{ &t.cursor, &t.anchor, &t.end }) |pos| {
+            if (pos.* > boundary) pos.* = @max(boundary, pos.* -| n);
+        }
     }
     fn insertSlice(t: *Text, chars: []const u21) !void {
         const boundary = t.output.items.len;
@@ -438,10 +438,12 @@ const Selection = struct {
     released: u32 = 0,
     start: ?d.Point = null,
     expanded: bool = false,
+    clicked: usize = 0,
 
     fn update(s: *Selection, t: *Text, at: usize, pos: d.Point, time: u32, press: bool) void {
         if (press) {
             s.start = pos;
+            s.clicked = at;
             s.expanded = s.last == at and t.anchor == t.end and time -% s.released < 500;
             s.last = null;
             if (s.expanded) t.doubleClick(at) else {
@@ -451,6 +453,7 @@ const Selection = struct {
         } else {
             const start = s.start orelse return;
             if (s.expanded and @abs(pos.x - start.x) < 3 and @abs(pos.y - start.y) < 3) return;
+            if (s.expanded) t.anchor = @min(s.clicked, t.len());
             s.expanded = false;
             t.end = at;
         }
@@ -767,7 +770,8 @@ const Editor = struct {
                 const data = try e.clip.read(t.a);
                 if (data.len == 0) return;
                 const newline = send and data[data.len - 1] != '\n' and data[data.len - 1] != 4;
-                if (!e.cook and !session.cooked()) {
+                if (!send) t.cut();
+                if (!e.cook and !session.cooked() and (send or (!t.hold and t.cursor == t.len()))) {
                     try session.send(data);
                     if (newline) try session.send("\n");
                 } else {
@@ -775,7 +779,7 @@ const Editor = struct {
                         t.cursor = t.len();
                         t.anchor = 0;
                         t.end = 0;
-                    } else t.cut();
+                    }
                     var runes: Runes = .empty;
                     defer runes.deinit(t.a);
                     var bytes = data;
@@ -784,7 +788,12 @@ const Editor = struct {
                         bytes = bytes[r.width..];
                     }
                     if (newline) try runes.append(t.a, '\n');
+                    const start = t.cursor;
                     try t.insertSlice(runes.items);
+                    if (!send) {
+                        t.anchor = start;
+                        t.end = t.cursor;
+                    }
                     if (t.cursor < t.output.items.len) return;
                     if (!t.hold) try t.commitLines(session);
                 }
@@ -1262,10 +1271,16 @@ test "terminal selection search, cut, paste, partial line submission and send" {
     try editor.action(.cut, &text, &grid, fake);
     try t.expectEqual(8, text.output.items.len);
     try editor.action(.paste, &text, &grid, fake);
+    try t.expectEqual(8, text.anchor);
+    try t.expectEqual(11, text.end);
+    try editor.action(.paste, &text, &grid, fake);
+    try t.expectEqual(11, text.len());
+    text.anchor = text.end;
     try editor.clip.write(a, " two\nthree");
     try editor.action(.paste, &text, &grid, fake);
     try t.expectEqualStrings("one two\n", out.written());
     try t.expectEqual(5, text.input.items.len);
+    try t.expectEqual(5, text.end - text.anchor);
     text.anchor = 0;
     text.end = 3;
     try editor.action(.send, &text, &grid, fake);

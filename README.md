@@ -122,10 +122,10 @@ are separate processes and require an installation of their own.
 | `yacc [-advSl] [-o file] [-s stem] [-D level] grammar` | Build LALR parsing tables and C parser source with typed actions, precedence, error recovery, headers and state reports. |
 | `upas/unesc` | Decode hexadecimal escapes inside encoded mail header words. |
 | `wmail [address]` | Open a mailto URL or invoke the configured MAILER in 9term. |
-| `upas/fs [-dnp] [-f mbox] [-s | -S name]` | Serve a read-only local mbox with numbered MIME parts by 9P on standard I/O or a namespace service. |
+| `upas/fs [-bdlnp] [-f mbox] [-m mount] [-s \| -S name]` | Serve local mboxes and numbered MIME parts over 9P. Support refresh, archiving, checked deletion and local notifications. |
 | `upas/msgcat message` | Display a local message or mailfs rawunix file with decoded headers and MIME text. |
 | `upas/nedmail [-rn] [-f mbox | -s message | -S service]` | Browse local and 9P messages, inspect MIME parts and save selected text or raw messages. |
-| `9 Mail [-s] [-S] [-n service] [mailbox]` | Browse upas/fs in Acme. Button 3 opens a message. Use button 2 for Reply, Save or Delmesg. Put commits marked deletions. Delivery is pending. |
+| `9 Mail [-sS] [-n service] [-o outgoing] [mailbox [alias]]` | Browse a local upas/fs service in Acme. Read messages, compose replies, save copies and mark messages for deletion. |
 | `mail [-rn] [-f mbox]` | Read a mailbox with nedmail. Outbound delivery is pending. |
 | `upas/isspam`, `upas/spam`, `upas/unspam`, `upas/spambox`, `upas/unspambox` | Classify or update existing mail profiles for a message or numbered mailbox. |
 | `upas/msgtok [-D] [-n length] [-r classify.re] [file]` | Tokenize mail using the pinned Upas classifier tables. |
@@ -441,11 +441,29 @@ Ctrl-C and Delete insert their bytes as in plan9port.
 
 ### Acme Mail
 
-`9 Mail` opens numbered messages from the local upas/fs service. It
-supports reply drafts, attachments, archiving and deletion marks. Start
-the plumber first for showmail, seemail and sendmail notifications.
+Start `upas/fs -S mail -f /path/to/mbox` in one terminal. Run Acme and
+`9 Mail` in the same namespace. Start the plumber first for showmail,
+seemail and sendmail notifications. The `-s` option to upas/fs posts
+the service as `upasfs`. Use `9 Mail -n upasfs` to read that service.
+
+An existing name opens a shared mailbox. For another mbox in the same
+directory, use `9 Mail stored archive` to open `stored` under the alias
+`archive`. Mail releases aliases it creates when it exits. Runtime opens
+accept only regular, single-link files beside the configured mailbox.
+Use `upas/fs -n -S mail` to start with no default mailbox and open files
+from `$HOME/mail`.
+
+Button 3 opens the selected message rows. Use button 2 on Reply or
+Reply all to start a draft. Q quotes the selected text and appends
+subsequent quotes to the same draft. Save archives a copy in a sibling
+mbox. Write requires an existing mbox. Delmesg marks messages for
+deletion, UnDelmesg clears a mark and Put commits the marked deletions.
+Use Get to refresh the list after outside changes.
+
 Post requires an absolute path to a local delivery helper in
-`PLAN9_MAIL_MARSHAL`. Without a helper, no mail is sent.
+`PLAN9_MAIL_MARSHAL`. Without a helper, no mail is sent. The `-o` option
+to Mail appends a copy to an existing outgoing file after the helper
+succeeds. To format a draft offline, use `upas/marshal -o draft`.
 
 ### Windows rio
 
