@@ -134,6 +134,21 @@ tarbin=$(cd "$(dirname "$nine")" && pwd)/tar
 (cd "$tmp" && "$tarbin" xzf created)
 cmp README.md "$tmp/README.md"
 rm "$tmp/README.md" "$tmp/created"
+for suffix in tar.Z tbz2 tgz; do
+    archive="$tmp/created.$suffix"
+    "$nine" tar czf "$archive" README.md
+    case "$suffix" in
+        tar.Z) "$ref/zcat" "$archive" > "$tmp/ref" ;;
+        tbz2) "$ref/bunzip2" -c "$archive" > "$tmp/ref" ;;
+        tgz) "$ref/gunzip" -c "$archive" > "$tmp/ref" ;;
+    esac
+    "$ref/tar" tf "$tmp/ref" > "$tmp/err"
+    "$nine" tar tf "$archive" > "$tmp/got"
+    cmp "$tmp/err" "$tmp/got"
+    (cd "$tmp" && "$tarbin" xf "created.$suffix")
+    cmp README.md "$tmp/README.md"
+    rm "$tmp/README.md" "$archive"
+done
 "$ref/bzip2" -c src/main.zig > "$tmp/created"
 compare bunzip2 -c "$tmp/created"
 "$nine" bzip2 -1c src/main.zig > "$tmp/created"
