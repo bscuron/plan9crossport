@@ -194,6 +194,23 @@ int main(int argc,char **argv) {
             button(d,root,target,ButtonRelease,150,80);
             XGetWindowAttributes(d,target,&a);
             if(a.map_state!=IsUnmapped) return 6;
+            /* Hidden windows can be moved between virtual desktops. */
+            e.xbutton.button=5;
+            XSendEvent(d,root,False,ButtonPressMask,&e);
+            XSync(d,False);
+            usleep(100000);
+            selectitem(d,root,5);
+            XGetWindowAttributes(d,target,&a);
+            if(a.map_state!=IsViewable) return 18;
+            selectitem(d,root,4);
+            button(d,root,target,ButtonPress,150,80);
+            button(d,root,target,ButtonRelease,150,80);
+            e.xbutton.button=4;
+            XSendEvent(d,root,False,ButtonPressMask,&e);
+            XSync(d,False);
+            usleep(100000);
+            XGetWindowAttributes(d,target,&a);
+            if(a.map_state!=IsUnmapped) return 19;
             selectitem(d,root,5);
             XGetWindowAttributes(d,target,&a);
             if(a.map_state!=IsViewable) return 7;

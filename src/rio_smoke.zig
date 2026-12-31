@@ -157,6 +157,14 @@ pub fn main(init: std.process.Init) !void {
     try visible(first, second, 1);
     try send(w, 6);
     try visible(first, second, 2);
+    for ([_]usize{ 102, 101 }) |desk| {
+        try send(w, 5);
+        try visible(first, second, if (desk == 102) 1 else 0);
+        try send(w, desk);
+        try visible(first, second, if (desk == 102) 0 else 1);
+        try send(w, 6);
+        try visible(first, second, if (desk == 102) 1 else 2);
+    }
     std.debug.print("hide and restore passed\n", .{});
     try send(w, 102);
     try visible(first, second, 0);

@@ -53,7 +53,10 @@ const Atoms = struct {
     }
 };
 const Result = enum { exit, restart };
+const History = @import("riohidden.zig").History(u32);
 const Manager = struct {
+    history: *History,
+    screens: []Screen,
     a: Alloc,
     w: *Window,
     q: X.Query,
@@ -75,14 +78,15 @@ const Manager = struct {
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
         if (button == 3) {
-            var i = m.clients.items.len;
-            while (i > 0) {
-                i -= 1;
-                const c = m.clients.items[i];
-                if (!c.hidden or c.desktop != m.desktop) continue;
-                var label = m.q.property(c.id, 37) catch continue;
-                if (label.len == 0) label = m.q.property(c.id, 39) catch continue;
-                m.menu.add(if (label.len > 0) std.mem.sliceTo(label, 0) else "unnamed", .restore, c.id);
+            for (m.history.items()) |id| {
+                var label = m.q.property(id, 37) catch continue;
+                if (label.len == 0) label = m.q.property(id, 39) catch continue;
+                if (label.len == 0) {
+                    const class = m.q.property(id, 67) catch continue;
+                    label = if (class.len > 1 and class[0] == 0) class[1..] else class;
+                }
+                const name = std.mem.sliceTo(std.mem.sliceTo(label, 0), ':');
+                m.menu.add(if (name.len > 0) name else "no label", .restore, id);
             }
         }
         try m.menu.open(p.x, p.y);
@@ -127,7 +131,15 @@ const Manager = struct {
             const item = try m.menu.release(button, p.x, p.y) orelse return;
             switch (item.action) {
                 .desktop => try m.changeDesktop(@intCast(item.id)),
-                .restore => if (m.find(item.id)) |i| try m.activate(i),
+                .restore => {
+                    for (m.screens) |*screen| {
+                        const owner = &screen.manager;
+                        if (owner.find(item.id)) |i| {
+                            if (owner.clients.items[i].hidden) try owner.activate(i);
+                            break;
+                        }
+                    }
+                },
                 else => {
                     m.pending = item.action;
                     m.target = 0;
@@ -274,6 +286,7 @@ const Manager = struct {
     fn hide(m: *Manager, i: usize) !void {
         const c = &m.clients.items[i];
         if (!c.visible(m.desktop)) return;
+        if (!m.history.push(c.id)) return;
         c.hidden = true;
         try m.show(c, false);
         if (c.id == m.focused) try m.fallback();
@@ -282,6 +295,7 @@ const Manager = struct {
         const c = &m.clients.items[i];
         if (!c.visible(m.desktop)) {
             c.desktop = m.desktop;
+            m.history.remove(c.id);
             c.hidden = false;
             try m.show(c, true);
         }
@@ -315,6 +329,7 @@ const Manager = struct {
         }
         if (m.target == id) try m.cancel();
         const c = m.clients.orderedRemove(i);
+        m.history.remove(c.id);
         if (unmap) {
             try m.w.request(2, 0, &.{ id, 1 << 11, 0 }, "");
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
@@ -538,6 +553,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     const screens = try a.alloc(Screen, conn.screen_count);
     defer a.free(screens);
     while (true) {
+        var history: History = .{};
         var started: usize = 0;
         defer for (screens[0..started]) |*screen| screen.close();
         for (screens, 0..) |*screen, index| {
@@ -546,7 +562,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             errdefer screen.events.close();
             try screen.queries.openScreen(io, a, env, n);
             errdefer screen.queries.close();
-            screen.manager = .{ .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), font) };
+            screen.manager = .{ .history = &history, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), font) };
             try screen.manager.start();
             started += 1;
         }
