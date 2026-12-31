@@ -8,6 +8,7 @@ const Node = syntax.Node;
 const eq = syntax.eq;
 const oneOf = syntax.oneOf;
 const Format = @import("floatfmt.zig").Format;
+const awkfloat = @import("awkfloat.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
@@ -61,9 +62,10 @@ const Value = struct {
     }
     fn str(v: Value, a: Allocator) !Str {
         if (v.text) |s| return s;
-        if (v.number == @trunc(v.number)) return std.fmt.allocPrint(a, "{d}", .{v.number});
+        const integral = v.number == @trunc(v.number);
+        if (integral and @abs(v.number) <= 0x1p53) return std.fmt.allocPrint(a, "{d}", .{v.number});
         var buf: [600]u8 = undefined;
-        const digits = try (Format{}).render(&buf, @abs(v.number));
+        const digits = try awkfloat.render(.{ .precision = if (integral) 30 else 6 }, &buf, @abs(v.number));
         return std.fmt.allocPrint(a, "{s}{s}", .{ if (v.number < 0) "-" else "", digits });
     }
 };
@@ -508,7 +510,7 @@ const Engine = struct {
     fn floatField(out: *Io.Writer, f: Format, num: f64) !void {
         if (f.precision > 200) return error.InvalidFormat;
         var buf: [600]u8 = undefined;
-        const digits = try f.render(&buf, @abs(num));
+        const digits = try awkfloat.render(f, &buf, @abs(num));
         try fieldText(out, f, sign(f, std.math.signbit(num)), digits, 0);
     }
     fn formatNumber(e: *Engine, fmt: Str, i: *usize, args: []const *Node, j: *usize) anyerror!i32 {
