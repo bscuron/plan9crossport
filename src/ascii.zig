@@ -66,7 +66,8 @@ pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
                     args = args[1..];
                     break :blk arg;
                 };
-                const b = @import("filesystem.zig").number(value, 0);
+                // ascii.c assigns strtoul to an int before checking the base.
+                const b: u32 = @truncate(@import("strtol.zig").number(value, false).value);
                 if (b < 2 or b > 36) return usage(name);
                 base = @intCast(b);
                 break;
@@ -93,7 +94,7 @@ pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
             for (arg) |c| {
                 const digit = std.mem.findScalar(u8, digits[0..base], c) orelse {
                     // lib9 fmt drops an incomplete UTF-8 lead byte here.
-                    const bad = if (c >= 0xc0) "" else &[_]u8{c};
+                    const bad = if (c >= 0x80) "" else &[_]u8{c};
                     std.debug.print("{s}: bad input char {s}\n", .{ name, bad });
                     return 1;
                 };

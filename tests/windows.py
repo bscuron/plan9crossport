@@ -121,6 +121,8 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     ascii_cmd = prefix / "bin" / ("ascii" + ext)
     run(ascii_cmd, ["-n", "é"], output=b"c3\na9\n\n")
     run(nine, ["ascii", "-dt", *map(str, range(256))], output=bytes(range(256)) + b"\n")
+    run(nine, ["ascii", "-b4294967312", "41"], output=b" A \n\n")
+    run(ascii_cmd, ["-b", "-4294967280", "41"], output=b" A \n\n")
     error = run(nine, ["ascii", "-c", "41", "g"], output=b" A \n", status=1)
     if error.stderr.strip() != b"ascii: bad input char g":
         raise RuntimeError(f"Unexpected ascii error {error.stderr!r}")
@@ -190,6 +192,22 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["look", "be", "dictionary"], output=b"berry\n")
     run(nine, ["cat"], raw, output=raw)
     run(nine, ["cat", filename], output=raw)
+    (cwd / "a").write_bytes(b"one two\n")
+    (cwd / "b").write_bytes("λ\n".encode())
+    run(nine, ["cat", "a", "b"], output="one two\nλ\n".encode())
+    failed = run(nine, ["cat", "a", "missing", "b"], status=1, output=b"one two\n")
+    if failed.stderr != b"cat: can't open missing: No such file or directory\n":
+        raise RuntimeError(f"unexpected cat error {failed.stderr!r}")
+    run(nine, ["wc", "-lwrbc"], b"one two\n\x80\xe2\x82", output=b"      1       3      10       2      11\n")
+    run(prefix / "bin" / ("wc" + ext), ["a", "b"],
+        output=b"      1       2       8 a\n      1       1       3 b\n      2       3      11 total\n")
+    failed = run(nine, ["wc", "-b", "a", "missing"], status=1, output=b"      0 a\n      0 total\n")
+    if failed.stderr != b"missing: No such file or directory\n":
+        raise RuntimeError(f"unexpected wc error {failed.stderr!r}")
+    run(nine, ["diff", "a", "b"], status=1, output="1c1\n< one two\n---\n> λ\n".encode())
+    run(nine, ["cal", "2", "2000"],
+        output=(b"   February 2000\n S  M Tu  W Th  F  S\n       1  2  3  4  5\n 6  7  8  9 10 11 12\n"
+                b"13 14 15 16 17 18 19\n20 21 22 23 24 25 26\n27 28 29\n\n"))
     run(nine, ["cleanname", "C:/foo/../bar"], output=b"C:/bar\n")
     run(nine, ["test", "1", "=", "2"], status=1)
     run(nine, ["test", "-s", "."], status=1)

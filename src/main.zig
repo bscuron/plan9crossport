@@ -464,7 +464,29 @@ const Counter = struct {
     }
 };
 
-fn report(out: *Io.Writer, flags: [5]bool, values: [5]u64, name: ?Str) !void {
+// cat uses sysfatal, which formats its path with lib9 %s.
+fn catFailure(io: Io, action: Str, name: Str, err: anyerror) u8 {
+    var buf: [1024]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &buf);
+    const w = &stderr.interface;
+    w.print("cat: {s} ", .{action}) catch return 1;
+    @import("utf.zig").writeFmtString(w, name) catch return 1;
+    w.print(": {s}\n", .{@import("metadata.zig").errorText(err)}) catch return 1;
+    w.flush() catch {};
+    return 1;
+}
+
+// wc prints each report immediately. A failed print does not change
+// the exit status or prevent subsequent input files from being counted.
+fn report(io: Io, flags: [5]bool, values: [5]u64, name: ?Str) void {
+    var buf: [1024]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const out = &stdout.interface;
+    formatCounts(out, flags, values, name) catch return;
+    out.flush() catch {};
+}
+
+fn formatCounts(out: *Io.Writer, flags: [5]bool, values: [5]u64, name: ?Str) !void {
     var first = true;
     for (flags, values) |enabled, value| {
         if (!enabled) continue;
@@ -472,7 +494,10 @@ fn report(out: *Io.Writer, flags: [5]bool, values: [5]u64, name: ?Str) !void {
         try out.print("{d:>7}", .{value});
         first = false;
     }
-    if (name) |n| try out.print(" {s}", .{n});
+    if (name) |n| {
+        try out.writeByte(' ');
+        try @import("utf.zig").writeFmtString(out, n);
+    }
     try out.writeByte('\n');
 }
 
@@ -503,11 +528,14 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
         const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
             const message = @import("metadata.zig").errorText(err);
             if (cmd == .wc) {
-                std.debug.print("{s}: {s}\n", .{ n, message });
+                if (n.len == 0)
+                    std.debug.print("{s}\n", .{message})
+                else
+                    std.debug.print("{s}: {s}\n", .{ n, message });
                 status = 1;
             } else {
+                if (cmd == .cat) return catFailure(io, "can't open", n, err);
                 std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(cmd), n, message });
-                if (cmd == .cat) return 1;
             }
             continue;
         } else Io.File.stdin();
@@ -524,10 +552,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
                     // wc reports the partial counts. The digest tools finish
                     // the bytes read so far, exactly as in their sum routines.
                     const message = @import("metadata.zig").errorText(err);
-                    if (cmd == .cat) {
-                        std.debug.print("cat: error reading {s}: {s}\n", .{ name orelse "<stdin>", message });
-                        return 1;
-                    }
+                    if (cmd == .cat) return catFailure(io, "error reading", name orelse "<stdin>", err);
                     if (cmd == .wc) std.debug.print("{s}: {s}\n", .{ name orelse "<nil>", message });
                     break;
                 },
@@ -535,10 +560,8 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
             const data = buf[0..n];
             switch (cmd) {
                 .wc => count.update(data),
-                .cat => {
-                    try out.writeAll(data);
-                    try out.flush();
-                },
+                .cat => Io.File.stdout().writeStreamingAll(io, data) catch |err|
+                    return catFailure(io, "write error copying", name orelse "<stdin>", err),
                 .md5sum => md5.update(data),
                 .sha1sum => sha.update(data),
                 else => unreachable,
@@ -547,7 +570,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
         switch (cmd) {
             .wc => {
                 count.values[3] += @intFromBool(count.pending != 0);
-                try report(out, flags, count.values, name);
+                report(io, flags, count.values, name);
                 for (&total, count.values) |*t, v| t.* += v;
             },
             .md5sum, .sha1sum => {
@@ -558,7 +581,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
             else => {},
         }
     }
-    if (cmd == .wc and args.len > 1) try report(out, flags, total, "total");
+    if (cmd == .wc and args.len > 1) report(io, flags, total, "total");
     return status;
 }
 
