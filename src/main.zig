@@ -208,6 +208,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .yacc => return @import("yacc.zig").run(io, alloc, args, out),
         .unesc => return @import("mail.zig").unesc(io, alloc, out),
         .wmail => return @import("mail.zig").wmail(io, alloc, env, args),
+        .@"upas/fs" => return @import("mailfs.zig").run(io, alloc, env, user, args, out),
         .msgcat => return @import("mail.zig").msgcat(io, alloc, env, args, out),
         .auxpm => return @import("auxpm.zig").run(io, alloc, args, out),
         .troff2png => return @import("troff2png.zig").run(io, alloc, env, args, out),

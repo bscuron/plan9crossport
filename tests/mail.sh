@@ -45,3 +45,19 @@ grep -q '^One message\.$' "$tmp/result"
 ! grep -q 'other' "$tmp/result"
 "$nine" msgcat - <"$tmp/msg/rawunix" >"$tmp/again"
 cmp "$tmp/result" "$tmp/again"
+(
+    export NAMESPACE="$tmp"
+    "$(dirname "$nine")/upas/fs" -s -f "$tmp/msg/rawunix" &
+    server=$!
+    trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+    i=0
+    while [ ! -S "$tmp/upasfs" ]; do
+        i=$((i + 1))
+        [ "$i" -lt 100 ] || exit 1
+        sleep 0.05
+    done
+    test "$("$nine" 9p read upasfs/mbox/1/subject)" = Hello
+    test "$("$nine" 9p read upasfs/mbox/1/2/body)" = 'One message.'
+    "$nine" upas/msgcat upasfs/mbox/1 > "$tmp/remote"
+    cmp "$tmp/result" "$tmp/remote"
+)

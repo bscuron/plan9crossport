@@ -131,6 +131,7 @@ pub const Command = enum {
     yacc,
     unesc,
     wmail,
+    @"upas/fs",
     msgcat,
     auxpm,
     troff2png,

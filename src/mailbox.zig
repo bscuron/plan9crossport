@@ -76,6 +76,7 @@ pub fn words(a: Alloc, s: Str) !Str {
 }
 pub const Message = struct {
     raw: Str,
+    rawbody: Str = "",
     unixheader: Str = "",
     header: Str = "",
     body: Str = "",
@@ -120,6 +121,7 @@ pub const Message = struct {
         if (content.len > 0) m.mime = try std.ascii.allocLowerString(a, trim(std.mem.sliceTo(content, ';')));
         m.filename = parameter(m.field("content-disposition"), "filename");
         if (m.filename.len == 0) m.filename = parameter(content, "name");
+        m.rawbody = rest;
         m.body = try decode(a, rest, m.field("content-transfer-encoding"), false);
         if (std.mem.startsWith(u8, m.mime, "text/")) m.body = try charset(a, m.body, parameter(content, "charset"));
         const boundary = parameter(content, "boundary");
