@@ -93,6 +93,13 @@ pub const Path = struct {
                 if (depth == 0) try builder.add(a, y, left, pixel(e.x, im.r.max.x));
             }
         }
+        if (output != .clip and p.state.fill_pattern != null) {
+            if (output == .text) {
+                if (p.state.mode >= 4) for (builder.spans.items) |span| try p.saveSpan(span);
+                if (p.state.mode == 1 or p.state.mode == 5 or p.state.mode == 7) return;
+            }
+            return p.pattern(p.state.fill_pattern.?, builder.spans.items);
+        }
         if (output == .clip) {
             if (builder.spans.items.len > p.clip_budget.*) return error.ClipTooComplex;
             p.clip_budget.* -= builder.spans.items.len;
@@ -128,6 +135,7 @@ pub const Path = struct {
             };
             const initial: u32 = if (cs) |space| try space.initial() else 0;
             if (key[0] == 'c') {
+                s.fill_pattern = null;
                 s.fill_space = cs;
                 s.fill = initial;
             } else {
@@ -137,6 +145,14 @@ pub const Path = struct {
             return;
         }
         if (eq(key, "g") or eq(key, "rg") or eq(key, "k") or eq(key, "sc") or eq(key, "scn")) {
+            s.fill_pattern = null;
+            if (eq(key, "scn") and args.len != 0 and pdf.starts(args[args.len - 1], "/")) {
+                const table = p.doc.resolve(pdf.get(p.resources, "/Pattern"));
+                const pattern = pdf.get(table, args[args.len - 1]);
+                if (pattern.len == 0) return error.InvalidPattern;
+                s.fill_pattern = pattern;
+                return;
+            }
             if (key[0] != 's') s.fill_space = .{ .samples = if (key[0] == 'g') 1 else if (key[0] == 'r') 3 else 4 };
             if (s.fill_space) |space| s.fill = try space.shade(args);
             return;
