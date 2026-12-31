@@ -2,6 +2,7 @@
 // BI_RGB DIB uses the same bytes and needs no conversion or vertical flip.
 const std = @import("std");
 const Io = std.Io;
+const keyboard = @import("keyboard.zig");
 const Alloc = std.mem.Allocator;
 const W = @This();
 const win = std.os.windows;
@@ -153,17 +154,17 @@ fn character(self: *W, c: u16) void {
 }
 fn special(k: usize) ?u32 {
     return switch (k) {
-        0x21 => 0xf00f,
-        0x22 => 0xf013,
-        0x23 => 0xf018,
-        0x24 => 0xf00d,
-        0x25 => 0xf011,
-        0x26 => 0xf00e,
-        0x27 => 0xf012,
-        0x28 => 0x80,
-        0x2d => 0xf014,
-        0x2e => 127,
-        0x70...0x7b => @intCast(k - 0x70 + 0xf001),
+        0x21 => keyboard.Kpgup,
+        0x22 => keyboard.Kpgdown,
+        0x23 => keyboard.Kend,
+        0x24 => keyboard.Khome,
+        0x25 => keyboard.Kleft,
+        0x26 => keyboard.Kup,
+        0x27 => keyboard.Kright,
+        0x28 => keyboard.Kdown,
+        0x2d => keyboard.Kins,
+        0x2e => keyboard.Kdel,
+        0x70...0x7b => @intCast(k - 0x70 + keyboard.KF + 1),
         else => null,
     };
 }

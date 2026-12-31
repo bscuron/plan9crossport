@@ -1,0 +1,21 @@
+// Shared Plan 9 key runes. Function keys are KF + 1 through KF + 12.
+pub const KF = 0xf000;
+pub const Khome = 0xf00d;
+pub const Kup = 0xf00e;
+pub const Kpgup = 0xf00f;
+pub const Kprint = 0xf010;
+pub const Kleft = 0xf011;
+pub const Kright = 0xf012;
+pub const Kdown = 0x80;
+pub const Kpgdown = 0xf013;
+pub const Kins = 0xf014;
+pub const Kend = 0xf018;
+pub const Kalt = 0xf015;
+pub const Kshift = 0xf016;
+pub const Kctl = 0xf017;
+pub const Kbs = 0x8;
+pub const Kdel = 0x7f;
+pub const Kesc = 0x1b;
+pub const Keof = 0x4;
+pub const Kcmd = 0xf100;
+pub const Kview = Kdown;

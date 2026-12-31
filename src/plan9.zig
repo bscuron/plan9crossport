@@ -1,4 +1,8 @@
 // Public Zig APIs shared by Plan 9 programs.
+pub const cursor = @import("cursor.zig");
+pub const keyboard = @import("keyboard.zig");
+pub const ar = @import("ar.zig");
+pub const mach = @import("mach.zig");
 pub const mux = @import("mux.zig");
 pub const thread = @import("thread.zig");
 pub const httpd = @import("httpd.zig");
@@ -41,6 +45,10 @@ pub const Session = @import("client.zig").Session;
 pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
+    _ = mach;
+    _ = ar;
+    _ = keyboard;
+    _ = cursor;
     _ = post9p;
     _ = lib9p;
     _ = mux;

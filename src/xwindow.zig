@@ -2,6 +2,7 @@
 // and send whole rows in PutImage requests bounded by the server's limit.
 const std = @import("std");
 const Io = std.Io;
+const keyboard = @import("keyboard.zig");
 const Image = @import("memdraw.zig").Image;
 const Str = []const u8;
 const Window = @This();
@@ -206,17 +207,17 @@ fn key(sym: u32, ctrl: bool) ?u32 {
         0xff09 => 9,
         0xff0d, 0xff8d => 10,
         0xff1b => 27,
-        0xffff => 127,
-        0xff50 => 0xf00d,
-        0xff51 => 0xf011,
-        0xff52 => 0xf00e,
-        0xff53 => 0xf012,
-        0xff54 => 0x80,
-        0xff55 => 0xf00f,
-        0xff56 => 0xf013,
-        0xff57 => 0xf018,
-        0xff63 => 0xf014,
-        0xffbe...0xffc9 => sym - 0xffbe + 0xf001,
+        0xffff => keyboard.Kdel,
+        0xff50 => keyboard.Khome,
+        0xff51 => keyboard.Kleft,
+        0xff52 => keyboard.Kup,
+        0xff53 => keyboard.Kright,
+        0xff54 => keyboard.Kdown,
+        0xff55 => keyboard.Kpgup,
+        0xff56 => keyboard.Kpgdown,
+        0xff57 => keyboard.Kend,
+        0xff63 => keyboard.Kins,
+        0xffbe...0xffc9 => sym - 0xffbe + keyboard.KF + 1,
         else => null,
     };
 }
