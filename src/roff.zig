@@ -190,44 +190,100 @@ test "grap implies pic before tables and equations" {
     try std.testing.expectEqualStrings("grap a | pic  | tbl  | eqn   | troff -ms   \n", out.buffered());
 }
 
+const TrefFields = struct {
+    remaining: ?Str,
+    fs: Str,
+
+    fn next(fields: *TrefFields) ?Str {
+        var text = fields.remaining orelse return null;
+        if (std.mem.eql(u8, fields.fs, " ")) {
+            text = std.mem.trimStart(u8, text, " \t\n");
+            if (text.len == 0) return null;
+            const end = std.mem.findAny(u8, text, " \t\n") orelse text.len;
+            fields.remaining = text[end..];
+            return text[0..end];
+        }
+        if (fields.fs.len == 0) {
+            const rune = utf.decode(text) orelse return null;
+            fields.remaining = text[rune.width..];
+            return text[0..rune.width];
+        }
+        var split = std.mem.splitSequence(u8, text, fields.fs);
+        const field = split.next();
+        fields.remaining = if (split.index != null) split.rest() else null;
+        return field;
+    }
+};
+
 pub fn tref(io: Io, gpa: std.mem.Allocator, args: Args, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var refs: std.StringHashMapUnmanaged(Str) = .empty;
+    const awk = @import("awkparse.zig");
     var source: Str = "";
+    var fs: Str = " ";
+    var ofs: Str = " ";
+    var ors: Str = "\n";
+    var rs: u8 = '\n';
     var first = true;
     var nr: usize = 0;
     try out.writeAll(".nr Rp 1\n");
     var record = Io.Writer.Allocating.init(gpa);
     defer record.deinit();
-    for (0..@max(1, args.len)) |i| {
-        const name: Str = if (args.len > 0) args[i] else "-";
-        if (starts(name, "inputfile=")) {
-            source = name["inputfile=".len..];
+    var used_input = false;
+    var fnr: usize = 0;
+    // The reference awk reports the last executed line of bin/tref
+    // (BEGIN, the Rx rule, or the final print) on an input error.
+    var script_line: usize = 4;
+    for (0..args.len + 1) |i| {
+        if (i == args.len and used_input) break;
+        const name: Str = if (i < args.len) args[i] else "-";
+        if (name.len == 0) continue;
+        if (awk.assignment(name)) |at| {
+            const key = name[0..at];
+            const value = try awk.argument(a, name[at + 1 ..]);
+            if (std.mem.eql(u8, key, "inputfile")) source = value;
+            if (std.mem.eql(u8, key, "OFS")) ofs = value;
+            if (std.mem.eql(u8, key, "ORS")) ors = value;
+            if (std.mem.eql(u8, key, "FS")) fs = value;
+            if (std.mem.eql(u8, key, "RS") and value.len != 0) rs = value[0];
             continue;
         }
+        used_input = true;
         const stdin = std.mem.eql(u8, name, "-");
-        const file = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(io, name, .{});
+        const file = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(io, name, .{}) catch {
+            std.debug.print("awk: can't open file {s}\n", .{name});
+            if (script_line != 4) std.debug.print(" input record {s}:{d}\n", .{ name, fnr });
+            std.debug.print(" source line {d}\n", .{script_line});
+            return 2;
+        };
+        fnr = 0;
         defer if (!stdin) file.close(io);
         var buf: [8192]u8 = undefined;
         var input = file.readerStreaming(io, &buf);
         const r = &input.interface;
         while (true) {
             record.clearRetainingCapacity();
-            const n = try r.streamDelimiterEnding(&record.writer, '\n');
-            if (r.seek != r.end) r.toss(1) else if (n == 0) break;
-            const line = record.written();
-            var words = std.mem.tokenizeAny(u8, line, " \t");
+            _ = r.streamDelimiterEnding(&record.writer, rs) catch |err| switch (err) {
+                error.ReadFailed => break,
+                else => return err,
+            };
+            const line = std.mem.sliceTo(record.written(), 0);
+            if (r.seek != r.end) r.toss(1) else if (line.len == 0) break;
+            fnr += 1;
+            var words = TrefFields{ .remaining = line, .fs = fs };
             const one = words.next() orelse "";
             const two = words.next() orelse "";
             if (!first) nr += 1;
             if (std.mem.eql(u8, one, "...") and std.mem.eql(u8, two, "Rx")) {
+                script_line = 11;
                 const value = words.next() orelse "";
                 const key = words.next() orelse "";
                 try refs.put(a, try a.dupe(u8, key), try a.dupe(u8, value));
                 continue;
             }
+            script_line = 29;
             if (first) {
                 first = false;
                 nr = 1;
@@ -235,14 +291,14 @@ pub fn tref(io: Io, gpa: std.mem.Allocator, args: Args, out: *Io.Writer) !u8 {
             }
             if (std.mem.eql(u8, one, ".Rf")) {
                 if (refs.get(two)) |value| {
-                    try out.print(".Rf {s}", .{value});
-                    while (words.next()) |field| try out.print(" {s}", .{field});
-                    try out.writeByte('\n');
+                    try out.print(".Rf{s}{s}", .{ ofs, value });
+                    while (words.next()) |field| try out.print("{s}{s}", .{ ofs, field });
+                    try out.writeAll(ors);
                     continue;
                 }
                 std.debug.print("tref: {s}:{d}: no ref for {s}\n", .{ source, nr, two });
             }
-            try out.print("{s}\n", .{line});
+            try out.print("{s}{s}", .{ line, ors });
         }
     }
     return 0;
@@ -267,4 +323,16 @@ test "soelim strips NULs and decodes sed input as runes" {
     record.clearRetainingCapacity();
     try std.testing.expect(try sedLine(&in, &record));
     try std.testing.expectEqualStrings("end", record.written());
+}
+
+test "tref literal separators retain empty fields and default whitespace collapses" {
+    var csv = TrefFields{ .remaining = ".Rf,key,,extra,", .fs = "," };
+    for ([_]Str{ ".Rf", "key", "", "extra", "" }) |field| {
+        try std.testing.expectEqualStrings(field, csv.next().?);
+    }
+    try std.testing.expect(csv.next() == null);
+    var words = TrefFields{ .remaining = " \t.Rf  key\t\n", .fs = " " };
+    try std.testing.expectEqualStrings(".Rf", words.next().?);
+    try std.testing.expectEqualStrings("key", words.next().?);
+    try std.testing.expect(words.next() == null);
 }

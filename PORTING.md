@@ -95,7 +95,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/stack` | 1 | Partial (core files, PIDs, matching psu entries, db arguments and command input. Compared with the script using a stand-in debugger. Still needs an external db with process and core commands) |
 | `bin/start` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/stop` | 1 | Partial (prints Unix signal commands for matching processes) |
-| `bin/tref` | 1 | Partial (inputfile assignments and reference substitution) |
+| `bin/tref` | 1 | Partial (reference substitution, assignment-only stdin, inputfile changes, literal separators, NUL truncation and file diagnostics compared. Shell word expansion, regexp FS, paragraph RS and arbitrary awk variable overrides pending) |
 | `bin/troff2png` | 1 | Partial (first page with Times subfonts, PostScript graphics, glyph coverage and exact rasterization pending) |
 | `bin/u` | 1 | Partial (executable and rc sourcing. Sourced aliases honor rc path order, direct invocation still uses the bundled command table) |
 | `bin/u.rc` | 1 | Partial (executable and rc sourcing. Sourced aliases honor rc path order, direct invocation still uses the bundled command table) |
