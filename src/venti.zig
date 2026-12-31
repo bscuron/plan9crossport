@@ -415,7 +415,7 @@ pub const File = struct {
         return buf;
     }
 
-    fn block(f: *File, index: u64) !Str {
+    pub fn blockScore(f: *File, index: u64) !Score {
         var indices: [8]usize = undefined;
         var n = index;
         var depth = f.entry.kind & 7;
@@ -430,7 +430,11 @@ pub const File = struct {
             const ptr = try f.load(depth, link);
             link = ptr[indices[depth - 1] * 20 ..][0..20].*;
         }
-        return f.load(0, link);
+        return link;
+    }
+
+    fn block(f: *File, index: u64) !Str {
+        return f.load(0, try f.blockScore(index));
     }
 
     pub fn readAt(f: *File, offset: u64, buf: []u8) !usize {

@@ -262,7 +262,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Pending |
 | `src/cmd/usage.c` | 1 | Partial |
-| `src/cmd/vac` | 17 | Pending |
+| `src/cmd/vac` | 17 | Partial (metadata versions 7–9 and unvac, including incremental restore) |
 | `src/cmd/vbackup` | 28 | Pending |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile) |
 | `src/cmd/wc.c` | 1 | Partial |

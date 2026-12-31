@@ -165,6 +165,7 @@ are separate processes and require an installation of their own.
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `unvac [-TVcdstv] [-h host] archive [file ...]` | List or restore files from a VAC score or score file |
 | `venti/writefile`, `venti/readfile` | Store stdin as a Venti file and retrieve it by its `file:` score |
 | `venti/root`, `venti/mkroot` | Inspect and create Venti root records |
 | `mntgen [-D] -s service` | Serve temporary, read-only mount point directories while clients hold their fids |
@@ -203,6 +204,12 @@ padding in the fixed-width name and type fields.
 `plan9.venti.writeFile` streams blocks from a reader. `plan9.venti.File`
 supports random access and sequential copies, caching a single block per
 level of the pointer tree.
+
+`plan9.vac.Iterator` reads VAC directories and metadata versions 7 to 9.
+Use `unvac -t` to list, `-tv` for details, `-c` to stream file data to
+stdout, or `-d` to reuse matching local blocks during extraction. Regular
+files are replaced atomically after verification. Special files are skipped.
+The reader accepts Venti block sizes up to 16 MiB and 256 directory levels.
 
 `plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.
