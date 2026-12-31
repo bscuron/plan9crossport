@@ -333,6 +333,11 @@ const Host = struct {
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
     show_window: ?u32 = null,
+    commands: Io.Group = .init,
+    active_commands: usize = 0,
+    command_env: ?*const std.process.Environ.Map = null,
+    command_bin: Str = "",
+    error_window: ?u32 = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
     columns: ?usize = null,
@@ -342,6 +347,7 @@ const Host = struct {
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     fn deinit(h: *Host) void {
+        h.commands.cancel(h.io);
         for (h.windows.items) |w| w.deinit(h.a);
         h.windows.deinit(h.a);
         h.replies.deinit(h.a);
@@ -364,6 +370,22 @@ const Host = struct {
         try h.windows.append(h.a, w);
         h.changed = true;
         return w;
+    }
+    fn output(h: *Host, source: u32, bytes: Str) !void {
+        if (bytes.len == 0) return;
+        const current = if (h.error_window) |id| h.get(id) else null;
+        const w = if (current != null and !current.?.dirty and eq(current.?.tag.items[0..current.?.name_len], "+Errors")) current.? else blk: {
+            const out = try h.create("+Errors");
+            if (h.get(source)) |owner| out.column = owner.column;
+            h.error_window = out.id;
+            break :blk out;
+        };
+        const pos = w.body.items.len;
+        try w.edit(h, .{ .start = pos, .end = pos }, bytes);
+        w.dirty = false;
+        w.saved_revision = w.revision;
+        w.origin = pos;
+        h.changed = true;
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
         var s = Session{ .h = h };
@@ -537,6 +559,67 @@ const Session = struct {
         }
     }
 };
+// Each command owns a snapshot of the source window and environment.
+// No file buffer or mutable GUI state is borrowed by the child process.
+const Command = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    host: *Host,
+    id: u32,
+    env: std.process.Environ.Map = undefined,
+    bin: Str = "",
+    dir: Str = "",
+    text: Str = "",
+    fn free(job: *Command) void {
+        job.arena.deinit();
+        std.heap.page_allocator.destroy(job);
+    }
+    fn start(h: *Host, w: *Window, script: Str) !void {
+        if (h.active_commands >= 16) return error.TooManyCommands;
+        if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
+        const parent = h.command_env orelse return error.NoCommandEnvironment;
+        const job = try std.heap.page_allocator.create(Command);
+        job.* = .{ .host = h, .id = w.id };
+        errdefer job.free();
+        const a = job.arena.allocator();
+        job.env = try parent.clone(a);
+        const name = w.tag.items[0..w.name_len];
+        try job.env.put("winid", w.number);
+        try job.env.put("samfile", name);
+        try job.env.put("%", name);
+        try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.body.items[0..w.dot.start]), runes(w.body.items[0..w.dot.end]) }));
+        const cwd = try std.process.currentPathAlloc(h.io, a);
+        job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+        job.text = try a.dupe(u8, script);
+        job.bin = try a.dupe(u8, h.command_bin);
+        h.active_commands += 1;
+        errdefer h.active_commands -= 1;
+        try h.commands.concurrent(h.io, worker, .{job});
+    }
+    fn capture(job: *Command) !Str {
+        const a = job.arena.allocator();
+        const result = try std.process.run(a, job.host.io, .{
+            .argv = &.{ job.bin, "rc", "-c", job.text },
+            .cwd = .{ .path = job.dir },
+            .environ_map = &job.env,
+            .stdout_limit = .limited(4 * 1024 * 1024),
+            .stderr_limit = .limited(4 * 1024 * 1024),
+        });
+        const status: Str = if (result.term.success()) "" else try std.fmt.allocPrint(a, "acme: {f}\n", .{result.term});
+        return std.mem.concat(a, u8, &.{ result.stdout, result.stderr, status });
+    }
+    fn worker(job: *Command) Io.Cancelable!void {
+        defer job.free();
+        const h = job.host;
+        var buf: [256]u8 = undefined;
+        const bytes = job.capture() catch |err| if (err == error.Canceled) return error.Canceled else std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n";
+        try h.mutex.lock(h.io);
+        defer h.mutex.unlock(h.io);
+        h.active_commands -= 1;
+        h.changed = true;
+        h.output(job.id, bytes) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
+    }
+};
+
 pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     var h = Host{ .io = io, .a = a, .user = user };
     const cwd = try std.process.currentPathAlloc(io, a);
@@ -569,6 +652,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     }
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
+    const runner = try std.fs.path.join(a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
+    defer a.free(runner);
+    h.command_bin = runner;
+    h.command_env = env;
     const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
     var main_font = try Font.openAt(io, a, root, h.fonts[0]);
     defer main_font.deinit();
@@ -676,8 +763,8 @@ const View = struct {
     entry: Buffer = .empty,
     cursor: usize = 0,
 
-    const Prompt = enum { none, open, put, name, look, edit };
-    const row_text = "Newcol Putall Next Exit Open Look Edit";
+    const Prompt = enum { none, open, put, name, look, edit, run };
+    const row_text = "Newcol Putall Next Exit Open Look Edit Run";
     const col_text = "New Cut Paste Snarf Undo Redo Delcol";
     const file_text = " Del Put Get Font | Snarf Name ";
     const gutter = 16;
@@ -847,6 +934,7 @@ const View = struct {
         f.maxtab = v.host.tabs[0];
         if (band == .row and v.prompt != .none) {
             const label = switch (v.prompt) {
+                .run => "Run ",
                 .edit => "Edit ",
                 .look => "Look ",
                 .open => "Open ",
@@ -909,6 +997,7 @@ const View = struct {
             try v.execute(w, commands[lo..hi]);
             return;
         }
+        if (band == .row and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
         if (band == .row and v.warning.len != 0) {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
@@ -919,6 +1008,7 @@ const View = struct {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
         if (eq(cmd, "Open")) return v.key(15);
+        if (eq(cmd, "Run")) return v.key(18);
         if (eq(cmd, "Edit")) return v.key(5);
         if (eq(cmd, "Look")) {
             if (w.dot.start == w.dot.end) return v.key(6);
@@ -1171,7 +1261,14 @@ const View = struct {
             }
             return;
         }
-        if (op != 'L') return v.execute(w, needle);
+        if (op != 'L') {
+            if (external and eq(needle, "Run")) return;
+            if (!external and op == 'X' and w.dot.start == lo and w.dot.end == hi) {
+                const selected = std.mem.trimEnd(u8, needle, "\r\n");
+                if (std.mem.findScalar(u8, selected, ' ') != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.requestEntry(.run, selected);
+            }
+            return v.execute(w, needle);
+        }
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
@@ -1209,14 +1306,11 @@ const View = struct {
         }
         w.dot = result.dot;
         w.origin = backLines(w.body.items, w.dot.start, 1);
-        if (result.output.len != 0) {
-            const output = try h.create("+Errors");
-            output.column = w.column;
-            try output.body.appendSlice(h.a, result.output);
-        }
+        try h.output(w.id, result.output);
     }
     fn submitEntry(v: *View, w: *Window) !void {
         const h = v.host;
+        if (v.prompt == .run) return Command.start(h, w, v.entry.items);
         if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
         if (v.prompt == .edit) return v.editCommand(w, v.entry.items);
         if (v.entry.items.len == 0) return error.BadName;
@@ -1226,7 +1320,7 @@ const View = struct {
         const path = try std.fs.path.resolve(h.a, &.{ cwd, v.entry.items });
         defer h.a.free(path);
         switch (v.prompt) {
-            .none, .look, .edit, .open => unreachable,
+            .none, .look, .edit, .open, .run => unreachable,
             .name => try w.rename(h.a, path),
             .put => {
                 if (w.name_len != 0) return error.FileChanged;
@@ -1375,6 +1469,7 @@ const View = struct {
                 if (data.len != 0) try v.paste(w, where, data);
             },
             25, 26, 0xf100 + 'z' => try w.history(v.host, k == 25),
+            18 => return v.requestEntry(.run, ""),
             5 => return v.requestEntry(.edit, ""),
             6, 0xf100 + 'f' => return v.requestEntry(.look, ""),
             15, 0xf100 + 'o' => return v.requestEntry(.open, ""),
@@ -2198,4 +2293,36 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     try other.write(&h, .ctl, "show\ndelete\n");
     try t.expect(!try v.showRequested());
     try t.expectEqual(first, try v.current());
+}
+
+test "Acme command execution requires an explicit prompt submit and never follows 9P event replies" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.body.appendSlice(a, "echo hello");
+    w.dot = .{ .start = 0, .end = w.body.items.len };
+    try w.write(&h, .event, "MX0 10\n");
+    try v.replay();
+    try t.expectEqual(.none, v.prompt);
+    try v.action(w, 'X', zero, false);
+    try t.expectEqual(.run, v.prompt);
+    try t.expectEqualStrings("echo hello", v.entry.items);
+    try v.key(27);
+    try t.expectEqual(0, h.active_commands);
+    try h.output(w.id, "hello\n");
+    const output = h.get(h.error_window.?).?;
+    try h.output(w.id, "again\n");
+    try t.expectEqualStrings("hello\nagain\n", output.body.items);
+    try t.expect(!output.dirty);
+    try output.replace(&h, zero, "manual ");
+    try h.output(w.id, "third\n");
+    try t.expect(h.error_window.? != output.id);
+    try t.expectEqualStrings("manual hello\nagain\n", output.body.items);
 }

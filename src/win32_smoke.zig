@@ -143,6 +143,15 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 519, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
     } else return error.AcmeDividerDidNotMove;
+    // Send a harmless built-in rc command through the GUI. Its output
+    // should add a third file tag without changing either existing file.
+    for ([_]u16{ 18, 'e', 'c', 'h', 'o', ' ', 'r', 'e', 'a', 'd', 'y', 13 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for (0..200) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 790, 409) == 0 and GetPixel(dc, 790, 410) == 0xffffea) break;
+    } else return error.AcmeMissingCommandOutput;
     try t.expect(SetWindowPos(h, null, 0, 0, 580, 400, 6) != 0);
     // Allow late namespace errors to surface before closing.
     try t.expectEqual(258, WaitForSingleObject(editor.id.?, 500));

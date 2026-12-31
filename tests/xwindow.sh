@@ -76,6 +76,21 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XSync(d,False);
                 return 0;
             }
+            if(argc>1 && !strcmp(argv[1],"run") && s && !strcmp(s,"acme")){
+                XEvent e={0};
+                e.xkey.type=KeyPress;
+                e.xkey.window=w;
+                e.xkey.state=ControlMask;
+                e.xkey.keycode=XKeysymToKeycode(d,'r');
+                XSendEvent(d,w,False,KeyPressMask,&e);
+                e.xkey.state=0;
+                for(const char *p="echo ready\n";*p;p++){
+                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p);
+                    XSendEvent(d,w,False,KeyPressMask,&e);
+                }
+                XSync(d,False);
+                return 0;
+            }
             if(!faces && s && !strcmp(s,acme?"acme":"Zig test")){
                 XImage *im=XGetImage(d,w,0,0,10,10,AllPlanes,ZPixmap);
                 if(acme || (XGetPixel(im,5,5)==0xff0000 && XGetPixel(im,1,1)==0x0000ff)){
@@ -191,6 +206,17 @@ with tempfile.TemporaryDirectory() as root:
             if body==lines[:-5]+b"a": break
             time.sleep(.02)
         assert body==lines[:-5]+b"a",body[-40:]
+        # Only synthetic GUI keystrokes submit the command. Inspect the
+        # result from the private 9P service, as an Acme client would.
+        subprocess.run([sys.argv[2],"run"],check=True)
+        for _ in range(200):
+            index=subprocess.check_output([sys.argv[1],"9p","read","acme/index"])
+            result=next((r.split()[0].decode() for r in index.splitlines() if b"+Errors" in r),None)
+            if result: break
+            time.sleep(.02)
+        assert result,index
+        output=subprocess.check_output([sys.argv[1],"9p","read","acme/"+result+"/body"])
+        assert output==b"ready\n",output
     finally:
         p.terminate()
         p.wait()
