@@ -33,25 +33,33 @@ pub fn relay(io: Io, stream: Io.net.Stream, input: *Io.Reader, output: *Io.Write
         },
     };
 }
-fn address(a: std.mem.Allocator, value: Str) !Str {
-    if (std.mem.startsWith(u8, value, "/")) return std.mem.concat(a, u8, &.{ "unix!", value });
-    if (std.mem.startsWith(u8, value, "unix!")) return value;
-    const text = if (std.mem.startsWith(u8, value, "net!")) value[4..] else value;
-    const pair = std.mem.cutScalarLast(u8, text, '!') orelse return error.InvalidAddress;
-    if (pair[0].len == 0 or pair[1].len == 0) return error.InvalidAddress;
-    for ([_]struct { Str, Str }{ .{ "http", "80" }, .{ "https", "443" }, .{ "ssh", "22" }, .{ "smtp", "25" }, .{ "domain", "53" }, .{ "whois", "43" }, .{ "gopher", "70" }, .{ "finger", "79" }, .{ "imap", "143" }, .{ "imaps", "993" } }) |item| {
-        if (std.mem.eql(u8, pair[1], item[0])) return std.mem.concat(a, u8, &.{ pair[0], "!", item[1] });
+
+const dial = @import("dialparse.zig");
+
+fn connect(io: Io, endpoint: dial.Address) !Io.net.Stream {
+    switch (endpoint) {
+        .unix => |path| {
+            const socket = try Io.net.UnixAddress.init(path);
+            return socket.connect(io);
+        },
+        .tcp, .udp => |ip| {
+            const wildcard = switch (ip) {
+                inline else => |value| std.mem.allEqual(u8, &value.bytes, 0),
+            };
+            if (wildcard) return error.InvalidDialAddress;
+            return ip.connect(io, .{ .mode = if (endpoint == .udp) .dgram else .stream });
+        },
     }
-    return text;
 }
+
 fn usage() u8 {
     std.debug.print("usage: dial [-e] addr\n", .{});
     return 1;
 }
-pub fn run(io: Io, gpa: std.mem.Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, self: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var args = argv;
     var wait = false;
-    while (args.len > 0 and std.mem.startsWith(u8, args[0], "-")) {
+    while (args.len > 0 and args[0].len > 1 and std.mem.startsWith(u8, args[0], "-")) {
         const arg = args[0];
         args = args[1..];
         if (std.mem.eql(u8, arg, "--")) break;
@@ -60,11 +68,15 @@ pub fn run(io: Io, gpa: std.mem.Allocator, argv: []const [:0]const u8, out: *Io.
         } else return usage();
     }
     if (args.len != 1) return usage();
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const endpoint = try address(arena.allocator(), args[0]);
-    const stream = @import("client.zig").dial(io, endpoint) catch |err| {
-        std.debug.print("dial: dial: {s}\n", .{@import("metadata.zig").errorText(err)});
+    const endpoint = dial.parse(io, args[0]) catch |err| {
+        std.debug.print("{s}: dial: ", .{self});
+        dial.report(args[0], err);
+        return 1;
+    };
+    const stream = connect(io, endpoint) catch |err| {
+        std.debug.print("{s}: dial: ", .{self});
+        if (endpoint == .unix) std.debug.print("connect {s}: ", .{endpoint.unix});
+        dial.report(args[0], err);
         return 1;
     };
     defer stream.close(io);
@@ -72,13 +84,4 @@ pub fn run(io: Io, gpa: std.mem.Allocator, argv: []const [:0]const u8, out: *Io.
     var in = Io.File.stdin().readerStreaming(io, &buf);
     try relay(io, stream, &in.interface, out, wait);
     return 0;
-}
-test "dial translates net and Unix forms without changing numeric services" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try t.expectEqualStrings("localhost!80", try address(a, "net!localhost!http"));
-    try t.expectEqualStrings("tcp!::1!99", try address(a, "tcp!::1!99"));
-    try t.expectEqualStrings("unix!/tmp/service", try address(a, "/tmp/service"));
 }
