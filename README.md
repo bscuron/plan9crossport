@@ -47,6 +47,8 @@ are separate processes and require an installation of their own.
 | `du [-asfntuq] [-b blocksize] [file ...]` | Report disk use, byte counts, timestamps or qid paths |
 | `ls [-dlmnpqrstuFQ] [file ...]` | List files with Plan 9 quoting, ordering and metadata |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
+| `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
+| `gunzip [-ctvTD] [file ...]` | Extract or list gzip members with CRC checks |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
