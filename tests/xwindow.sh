@@ -44,6 +44,34 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XFree(c);
                 return 0;
             }
+            if(argc==2 && !strcmp(argv[1],"acmebox") && s && !strcmp(s,"acme")){
+                XEvent e={0};
+                e.xbutton.window=w; e.xbutton.x=5; e.xbutton.y=22;
+                e.xbutton.type=ButtonPress; e.xbutton.button=2;
+                XWarpPointer(d,None,w,0,0,0,0,5,22);
+                XSendEvent(d,w,False,ButtonPressMask,&e);
+                XSync(d,False);
+                for(int held=1;held>=0;held--){
+                    int matched=0;
+                    for(int j=0;j<100&&!matched;j++){
+                        XFixesCursorImage *c=XFixesGetCursorImage(d);
+                        if(c){
+                            int box=c->width==32 && c->height==32 && c->xhot==15 && c->yhot==15 &&
+                                (unsigned)c->pixels[0]==0xffffffff && (unsigned)c->pixels[99]==0xff000000 && !c->pixels[495];
+                            matched=box==held;
+                            XFree(c);
+                        }
+                        if(!matched) usleep(20000);
+                    }
+                    if(!matched) return held?21:22;
+                    if(held){
+                        e.xbutton.type=ButtonRelease; e.xbutton.state=Button2Mask;
+                        XSendEvent(d,w,False,ButtonReleaseMask,&e);
+                        XSync(d,False);
+                    }
+                }
+                return 0;
+            }
             if(faces && s && !strncmp(s,"faces",5)){
                 XEvent e={0};
                 e.xkey.window=w;
@@ -235,6 +263,7 @@ with tempfile.TemporaryDirectory() as root:
         def ctl():
             return subprocess.check_output([sys.argv[1],"9p","read","acme/1/ctl"]).split()[6:8]
         assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
+        subprocess.run([sys.argv[2],"acmebox"],check=True)
         tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
         # Type into both command bars before editing the file tag. No
         # keystrokes from either bar should leak into the file or its tag.
