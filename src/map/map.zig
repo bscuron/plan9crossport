@@ -8,6 +8,7 @@ const Place = coord.Place;
 const Orientation = coord.Orientation;
 const rad = coord.rad;
 const pi: f64 = std.math.pi;
+const conformal = @import("conformal.zig");
 const projections = @import("projection.zig");
 const Projection = projections.Projection;
 const Point = projections.Point;
@@ -84,7 +85,7 @@ const Map = struct {
     files: std.ArrayList(File) = .empty,
     tracks: std.ArrayList(File) = .empty,
     mapdir: Str = "",
-    old: Place = .degrees(0, 0),
+    old: Place = std.mem.zeroes(Place),
     ox: i64 = 32767,
     oy: i64 = 32767,
     vertices: [20]Point = undefined,
@@ -313,25 +314,40 @@ const Map = struct {
         var g = m.orientation.rotate(place);
         if (!within(m.window, g)) return 0;
         var conn = connected;
-        if (m.cut) {
-            var d1 = reduce(g.lon.angle - pi);
-            var d2 = reduce(m.old.lon.angle - pi);
+        var cuts: [3]f64 = .{ pi, 0, 0 };
+        var count: usize = @intFromBool(m.cut);
+        const tetra = m.projection.kind == .tetra;
+        switch (m.projection.kind) {
+            .guyou => count = if (g.lat.cos < 0.7071 or m.old.lat.cos < 0.7071) 2 else 1,
+            .hex => if (g.lat.angle < -fuzz or m.old.lat.angle < -fuzz) {
+                cuts = .{ -pi / 3, pi / 3, pi };
+                count = 3;
+            },
+            .tetra => if (g.lat.sin <= -1.0 / @sqrt(3.0) and m.old.lat.sin <= -1.0 / @sqrt(3.0)) {
+                cuts = .{ 0, pi, 0 };
+                count = 2;
+            },
+            else => {},
+        }
+        for (cuts[0..count]) |seam| {
+            var d1 = reduce(g.lon.angle - seam);
+            var d2 = reduce(m.old.lon.angle - seam);
             const f1 = @abs(d1);
             const f2 = @abs(d2);
             if (f1 < fuzz) {
                 d1 = if (d2 < 0) -fuzz / 2 else fuzz / 2;
-                g.lon = .radians(reduce(pi + d1));
+                g.lon = .radians(reduce(seam + d1));
             }
             if (f2 < fuzz) {
                 d2 = if (d1 < 0) -fuzz / 2 else fuzz / 2;
-                m.old.lon = .radians(reduce(pi + d2));
+                m.old.lon = .radians(reduce(seam + d2));
                 _ = try m.pixel(m.old, limb, 0);
             }
             if (f1 < fuzz and f2 < fuzz and conn != 0) {
                 var drawn: u8 = 0;
                 for (0..2) |_| {
-                    g.lon = .radians(reduce(pi - reduce(g.lon.angle - pi)));
-                    m.old.lon = .radians(reduce(pi - reduce(m.old.lon.angle - pi)));
+                    g.lon = .radians(reduce(seam - reduce(g.lon.angle - seam)));
+                    m.old.lon = .radians(reduce(seam - reduce(m.old.lon.angle - seam)));
                     if (!within(m.limits, m.orientation.inverse().rotate(g))) continue;
                     if (m.project(g, limb) == null or m.project(m.old, limb) == null) continue;
                     _ = try m.pixel(m.old, limb, 0);
@@ -341,7 +357,15 @@ const Map = struct {
                 m.old = g;
                 return drawn;
             }
-            if (f1 <= pi * 2 / 3 and f2 <= pi * 2 / 3 and d1 * d2 < 0) conn = 0;
+            if (!tetra and f1 <= pi * 2 / 3 and f2 <= pi * 2 / 3 and d1 * d2 < 0) {
+                conn = 0;
+                break;
+            }
+        }
+        if (tetra) {
+            const i = conformal.faces(g)[0];
+            const j = conformal.faces(m.old)[0];
+            if (i != j and i != 0 and j != 0) conn = 0;
         }
         m.old = g;
         return m.pixel(g, limb, conn);
@@ -362,6 +386,14 @@ const Map = struct {
         while (x <= end) : (x += step) {
             const previous = conn;
             conn = try m.gridPoint(if (vertical) x else lat0, if (vertical) lon0 else x, invert, conn);
+            if (vertical and (m.projection.kind == .guyou or m.projection.kind == .tetra)) {
+                const tetra = m.projection.kind == .tetra;
+                const seam: f64 = if (tetra) 35.26438968 else 45;
+                for ([_]f64{ -seam, seam }) |edge| if (x < edge and x + step > edge) {
+                    if (tetra) _ = try m.gridPoint(edge - 0.001, lon0, invert, conn);
+                    conn = try m.gridPoint(if (tetra) edge + 0.001 else edge, lon0, invert, if (tetra) 0 else conn);
+                };
+            }
             if (conn == 0 and previous != 0 and step > 0.05) {
                 x -= step;
                 step /= 2;
