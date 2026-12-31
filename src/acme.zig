@@ -101,3 +101,111 @@ test "expanded event reply" {
     try e.reply(&w.writer);
     try std.testing.expectEqualStrings("MX0 2 \n", w.written());
 }
+
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+
+/// Keep ctl open while accessing other files on the same Acme connection.
+/// Session holds internal pointers, so the window must stay at a stable address.
+pub const Window = struct {
+    session: @import("client.zig").Session,
+    id: u32,
+
+    pub fn connect(w: *Window, io: Io, address: Str, user: Str, id: ?u32) !void {
+        try w.session.connect(io, address, user, "", false);
+        errdefer w.close(io);
+        const c = &w.session.client;
+        var path: [32]u8 = undefined;
+        try c.walk(if (id) |n| try std.fmt.bufPrint(&path, "{d}/ctl", .{n}) else "new/ctl");
+        try c.open(2);
+        w.id = id orelse blk: {
+            var fields = std.mem.tokenizeAny(u8, try c.read(0), " \t\n");
+            break :blk try std.fmt.parseInt(u32, fields.next() orelse return error.InvalidWindow, 10);
+        };
+        if (w.id == 0) return error.InvalidWindow;
+        c.fid = 3;
+    }
+    pub fn close(w: *Window, io: Io) void {
+        w.session.close(io);
+    }
+    pub fn ctl(w: *Window, command: Str) !void {
+        const c = &w.session.client;
+        c.fid = 2;
+        defer c.fid = 3;
+        try c.write(0, command);
+    }
+    fn clunk(w: *Window) void {
+        const c = &w.session.client;
+        _ = c.call(.{ .kind = .Tclunk, .fid = c.fid }) catch {};
+    }
+    fn openFile(w: *Window, name: Str, mode: u8) !void {
+        var path: [64]u8 = undefined;
+        const c = &w.session.client;
+        try c.walk(try std.fmt.bufPrint(&path, "{d}/{s}", .{ w.id, name }));
+        errdefer w.clunk();
+        try c.open(mode);
+    }
+    pub fn read(w: *Window, name: Str, out: *Io.Writer) !void {
+        try w.openFile(name, 0);
+        defer w.clunk();
+        var off: u64 = 0;
+        while (true) {
+            const data = try w.session.client.read(off);
+            if (data.len == 0) return;
+            try out.writeAll(data);
+            off += data.len;
+        }
+    }
+    pub fn write(w: *Window, name: Str, data: Str) !void {
+        try w.openFile(name, 1);
+        defer w.clunk();
+        try w.session.client.write(0, data);
+    }
+};
+
+fn filterListing(a: Alloc, listing: Str, out: *Io.Writer) !void {
+    var lines = std.mem.tokenizeScalar(u8, listing, '\n');
+    var filtered = Io.Writer.Allocating.init(a);
+    while (lines.next()) |raw| {
+        const line = if (raw[raw.len - 1] == '*') raw[0 .. raw.len - 1] else raw;
+        const word = std.mem.trimStart(u8, line, "'");
+        if (std.mem.startsWith(u8, word, ".") or std.mem.startsWith(u8, word, "o.") or std.mem.endsWith(u8, line, ".o")) continue;
+        try filtered.writer.print("{s}\n", .{line});
+    }
+    try @import("columns.zig").arrange(a, filtered.written(), out);
+}
+pub fn getdir(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = try std.fmt.parseInt(u32, env.get("winid") orelse return error.InvalidWindow, 10);
+    const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+    var w: Window = undefined;
+    try w.connect(io, try std.fmt.allocPrint(a, "unix!{s}/acme", .{ns}), user, id);
+    defer w.close(io);
+    var tag = Io.Writer.Allocating.init(a);
+    try w.read("tag", &tag.writer);
+    var words = std.mem.tokenizeAny(u8, tag.written(), " \t\n");
+    const dir = words.next() orelse "";
+    if (!std.mem.endsWith(u8, dir, "/")) {
+        std.debug.print("window {s} is not a directory\n", .{dir});
+        return 1;
+    }
+    var ls = Io.Writer.Allocating.init(a);
+    if (try @import("ls.zig").run(io, a, env.get("timezone"), &.{ "-pF", "--", try a.dupeSentinel(u8, dir, 0) }, &ls.writer) != 0) return 1;
+    var body = Io.Writer.Allocating.init(a);
+    try filterListing(a, ls.written(), &body.writer);
+    try w.write("addr", ",");
+    try w.write("data", body.written());
+    try w.write("addr", "#0");
+    try w.ctl("dot=addr");
+    return 0;
+}
+
+test "directory window omits hidden and object files and strips executable marks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var result = Io.Writer.Allocating.init(arena.allocator());
+    try filterListing(arena.allocator(), ".git/\na.o\no.out\nrun*\nsrc/\n", &result.writer);
+    try std.testing.expectEqualStrings("run  src/\n", result.written());
+}

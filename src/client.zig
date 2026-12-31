@@ -36,6 +36,7 @@ pub const Client = struct {
     limit: u32 = capacity,
     unit: u32 = 4096,
     tag: u16 = 0,
+    fid: u32 = 2,
     debug: bool = false,
 
     pub fn call(c: *Client, request: Msg) !Msg {
@@ -68,12 +69,12 @@ pub const Client = struct {
     }
     pub fn walk(c: *Client, path: Str) !void {
         var it = std.mem.tokenizeScalar(u8, path, '/');
-        var t = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2 };
+        var t = Msg{ .kind = .Twalk, .fid = 1, .newfid = c.fid };
         while (it.next()) |part| {
             if (eq(part, ".")) continue;
             if (t.nwalk == p.max_walk) {
                 if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
-                t.fid = 2;
+                t.fid = c.fid;
                 t.nwalk = 0;
             }
             t.names[t.nwalk] = part;
@@ -82,11 +83,11 @@ pub const Client = struct {
         if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
     }
     pub fn open(c: *Client, mode: u8) !void {
-        const r = try c.call(.{ .kind = .Topen, .fid = 2, .mode = mode });
+        const r = try c.call(.{ .kind = .Topen, .fid = c.fid, .mode = mode });
         if (r.iounit != 0) c.unit = @min(c.unit, r.iounit);
     }
     pub fn read(c: *Client, offset: u64) !Str {
-        const r = try c.call(.{ .kind = .Tread, .fid = 2, .offset = offset, .count = c.unit });
+        const r = try c.call(.{ .kind = .Tread, .fid = c.fid, .offset = offset, .count = c.unit });
         if (r.data.len > c.unit) return error.InvalidLength;
         return r.data;
     }
@@ -94,14 +95,14 @@ pub const Client = struct {
         var pos: usize = 0;
         while (true) {
             const data = bytes[pos..][0..@min(bytes.len - pos, c.unit)];
-            const r = try c.call(.{ .kind = .Twrite, .fid = 2, .offset = offset + pos, .data = data });
+            const r = try c.call(.{ .kind = .Twrite, .fid = c.fid, .offset = offset + pos, .data = data });
             if (r.count != data.len) return error.ShortWrite;
             pos += data.len;
             if (pos == bytes.len) break;
         }
     }
     fn stat(c: *Client) !p.Stat {
-        const r = try c.call(.{ .kind = .Tstat, .fid = 2 });
+        const r = try c.call(.{ .kind = .Tstat, .fid = c.fid });
         return p.Stat.decode(r.stat);
     }
 };

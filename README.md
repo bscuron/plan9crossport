@@ -71,6 +71,15 @@ are separate processes and require an installation of their own.
 | `htmlfmt [-a] [-u url] [-c charset] [-l width] [files ...]` | Render HTML as wrapped text with optional URLs |
 | `spell [-abcvx] [-f dictionary] [files ...]` and `sprog [-abcCvx] [-f dictionary]` | Check roff text or one word per line with embedded American and British spelling tables. |
 | `dict [-Dk] [-d dict] [-c command] [word]` and `mkindex -d dict` | Search indexed dictionaries or generate headword offsets under `$dictpath` or `$PLAN9/dict`. Supports simple Russian, Webster, Roget, slang and movie records with partial formatting. |
+| `make.index [files ...]` | Format troff IX records, sort rotated entries and page ranges, and merge optional see.terms references in memory. |
+| `tbl [files ...]` | Translate troff tables with column widths, numeric alignment, fonts, centering, rules, boxes and custom separators. |
+| `eqn [-e] [-dxy] [files ...]` | Generate troff requests for display and inline equations with character spacing, definitions, fractions, radicals and scripts. |
+| `troff [-Na] [-Tutf] [-rname] [-mpackage] [files ...]` and `nroff` | Set paragraphs using UTF device metrics, ASCII or terminal output, simple macros, strings and numeric registers. |
+| `troff2html [-t title] [files ...]` | Read UTF troff device output and generate HTML with font changes, indentation, symbols and manual links. |
+| `htmlroff [-iu] [-m package] [-r register] [files ...]` | Render roff paragraphs, spacing, fonts and character escapes directly to HTML. |
+| `tpic [files ...]` | Translate pic diagrams to TeX graph boxes and drawing specials, sharing pic layout and macros. |
+| `lex [-tvn9] [files ...]` | Generate C scanners with ordered longest matches, named patterns, start conditions and C actions. |
+| `yacc [-advSl] [-o file] [-s stem] [-D level] grammar` | Build LALR parsing tables and C parser source with typed actions, precedence, error recovery, headers and state reports. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
@@ -118,6 +127,7 @@ are separate processes and require an installation of their own.
 | `date [-un] [seconds]` | Print a local time, GMT time, or Unix timestamp |
 | `calendar [-yd] [-p days] [file ...]` | Select reminders for today, tomorrow, and the next working day over weekends |
 | `units [-v] [file]` | Convert dimensional expressions with the embedded units database or a custom file |
+| `plot [options] [files ...]` | Render plot(7) instructions as a compressed Plan 9 image on stdout |
 | `graph [options]` | Generate plot instructions from data, including overlays and logarithmic scales |
 | `hoc [file ...] [-e expression]` | Evaluate floating point expressions, functions and control flow |
 | `dc [file]` | Run a reverse Polish desk calculator with decimal scales, registers and macros |
@@ -125,6 +135,10 @@ are separate processes and require an installation of their own.
 | `map projection [parameters] [-f features ...] [options]` | Select map feature files using MAPDIR |
 | `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
 | `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
+| `psdownload [options] [files ...]` and `psfonts` | Embed fonts named in PostScript document comments |
+| `grap [-l] [files ...]` | Convert .G1 graphs into pic diagrams |
+| `pic [files ...]` and `svgpic [files ...]` | Render .PS diagrams for troff or SVG |
+| `scat [directory]` | Look up planets, query optional .scat catalogs, and write sky charts as Plan 9 images |
 | `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
@@ -133,7 +147,20 @@ are separate processes and require an installation of their own.
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
 | `namespace` | Print the service directory, creating a private display namespace when needed |
 | `plumb` | Send framed messages to the plumber over 9P |
+| `plumber -f` | Route messages over 9P to open ports using the installed rules or a file selected by `-p` |
+| `news` | Read or list bulletins and track the last visit in `$HOME/lib/newstime` |
+| `tref` | Resolve troff reference labels and report missing definitions |
+| `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
+| `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
+| `bmp` | Convert Windows bitmaps with indexed, RGB, bitfield or run-length encoding |
+| `gif`, `togif` | Read GIF images and write single or multi-frame GIFs with transparency |
+| `mk` | Evaluate mkfiles with includes, variables, virtual targets, pattern rules and `-n` dry runs. Recipes use sh on Unix and the bundled rc on Windows. |
+| `9ar`, `9c`, `9l` | Invoke the native archiver, compiler and linker with Plan 9 options |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
+| `B`, `E` | Open paths at an optional line in sam or via plumbing. E waits for the first file to change. |
+| `bundle` | Generate a self-extracting shell archive of text files |
+| `samsave` | Save recovered editor text with a prompt or `-f` |
+| `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |
@@ -144,7 +171,7 @@ are separate processes and require an installation of their own.
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret
 slashes using Plan 9 conventions. Diagnostics and exit codes can differ from
-upstream. Upstream `fsize`, `route` and `mapd` return 1 even on success, and this port preserves that status.
+upstream. Upstream `fsize`, `route`, `scat` and `mapd` return 1 even on success, and this port preserves that status.
 Windows uses inherited permissions and does not enforce `mkdir -m` mode bits.
 See [the source inventory](PORTING.md) for the full remaining scope.
 

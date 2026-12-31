@@ -394,6 +394,29 @@ compare astro -dlsmop
 compare astro -dl -e sun moon
 compare astro -dlo
 compare astro -dl -c 2 -C .25
+printf 'intro\n.PS\nA: box "start"; arrow; circle fill\n.PE\n.PS\narc; spline right 1 then up 1\n.PE\n' > "$tmp/input"
+compare pic
+compare svgpic
+printf '.PS\ndefine sym @circle rad $1 at $2@\nsym(.1,(1,2))\nfor i=1 to 3 do {box wid i/4}\n.PE\n' > "$tmp/input"
+compare pic
+compare svgpic
+printf '.G1\n1 2\n2 4\n.G2\n' > "$tmp/input"
+compare grap -l
+printf '.G1\ncoord x 0,10 y 0,20\nticks off\nlabel left "time"\nlabel bot "day"\ndraw dashed\n0 0\n1 2\n.G2\n' > "$tmp/input"
+compare grap -l
+printf '.G1\nticks off\nfor i=1 to 3 do {next at i,i*i}\n.G2\n' > "$tmp/input"
+compare grap -l
+printf '.G1\nticks off\ncopy thru {next at $1,$2}\n1 2\n2 3\n.G2\n' > "$tmp/input"
+compare grap -l
+(
+    export PLAN9="$(cd "$ref/.." && pwd)"
+    export PATH="$PLAN9/bin:$PATH"
+    printf '%s\n' '%!PS' '%%DocumentFonts: (atend)' 'showpage' '%%DocumentFonts: LuxiMono00' '%%+ LuxiMono01 LuxiMono00' > "$tmp/input"
+    compare psdownload -mfontmap
+    compare psfonts
+    printf '%s\n' 'LuxiMono00 % skip' > "$tmp/lines"
+    compare psdownload -mfontmap -r "$tmp/lines" "$tmp/input" "$tmp/input"
+)
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
@@ -599,6 +622,9 @@ compare crop -x 1 "$tmp/lines"
 compare resample -x 3
 compare resample -a 150%
 compare resample -x 9 -y 7 "$tmp/lines"
+compare toppm
+compare toppm -c Sample "$tmp/lines"
+compare toppm "$tmp/lines"
 
 printf 'abc\200\351\n' > "$tmp/input"
 compare tcs -f windows-1252
@@ -671,3 +697,121 @@ compare awd -bad
     compare dict -d re
     test "$("$nine" mkindex -d re)" = "$(printf '0\tcat\n19\tdog\n')"
 )
+(
+    export PLAN9="$tmp" HOME="$tmp"
+    mkdir "$tmp/news" "$tmp/lib"
+    trap 'rm -f "$tmp/news/"* "$tmp/lib/newstime"; rmdir "$tmp/news" "$tmp/lib"' EXIT
+    printf '\n\nfirst\n\n\nsecond' > "$tmp/news/item"
+    printf 'ignored\n' > "$tmp/news/core"
+    : > "$tmp/news/empty"
+    compare news -a
+    compare news -n
+    compare news item absent
+    compare news -z
+    "$nine" news > "$tmp/got"
+    test -f "$tmp/lib/newstime"
+    "$ref/news" -a > "$tmp/ref"
+    cmp "$tmp/ref" "$tmp/got"
+)
+printf '1\tIX red apple\n2\tIX red apple\n3\tIX %%begin red pear\n7\tIX %%end red pear\nii\tIX [hello]~world\n' > "$tmp/input"
+printf 'apple\tfruit\t%%also\n' > "$tmp/see.terms"
+(
+    launcher=$(cd "$(dirname "$nine")" && pwd)/9
+    cd "$tmp"
+    trap 'rm -f see.terms' EXIT
+    "$launcher" make.index input > got
+)
+cmp src/index-test.txt "$tmp/got"
+printf '... Rx 3 first\n... Rx 5 second\nText\n.Rf first   punctuation\n.Rf unknown\n.Rf second\n' > "$tmp/input"
+compare tref
+compare tref inputfile=sample "$tmp/input"
+printf 'before\n.TS\nl n r.\nx\t4\ta\ny\t12\tworld\n.TE\nafter\n' > "$tmp/input"
+compare tbl
+printf '.TS\nallbox;\nl l.\na\tb\nxx\t12.3\n.TE\n' > "$tmp/input"
+compare tbl
+printf '.TS\ncenter,expand,tab(:);\nlB rI.\na:b\n_\nxx:12.3\n.TE\n' > "$tmp/input"
+compare tbl
+cat > "$tmp/created" <<'MK'
+O = one.o two.o
+all:V: ${O:%.o=%.p9obj}
+	echo build $target $prereq $newprereq
+%.p9obj:Q:
+	echo making $stem $target
+MK
+compare mk -n -f "$tmp/created"
+compare mk -f "$tmp/created" O=three.o all
+compare mk -f "$tmp/created" README.md
+compare mk -f "$tmp/created" absent-target
+(
+    trap 'rm -f "$tmp/hello.c" "$tmp/hello" "$tmp/hello.o" "$tmp/libhello.a"' EXIT
+    printf 'int main(void) {return 0;}\n' > "$tmp/hello.c"
+    compare 9c -o "$tmp/hello.o" "$tmp/hello.c"
+    test -s "$tmp/hello.o"
+    compare 9ar rcs "$tmp/libhello.a" "$tmp/hello.o"
+    compare 9ar t "$tmp/libhello.a"
+    compare 9l -l -o "$tmp/hello" "$tmp/hello.o"
+    test -x "$tmp/hello"
+)
+printf 'before\n.EQ\nx + y = 3\n.EN\nafter\n.EQ\nx over y\n.EN\n.EQ\nsqrt { x sup 2 + y }\n.EN\n' > "$tmp/input"
+compare eqn
+printf 'Inline $x+y$ and $alpha beta$.\n' > "$tmp/input"
+compare eqn '-d$$'
+
+printf 'P3\n# colors\n3 1\n15\n15 0 0  0 15 0  0 0 15\n' > "$tmp/input"
+compare ppm -9
+compare ppm -t
+compare ppm -kc
+printf 'P4\n8 2\n\377\200' > "$tmp/input"
+compare ppm -3
+printf 'P6\n2 1\n255\nabcxyz' > "$tmp/input"
+compare ppm -ce "$tmp/input"
+printf 'Hello world.\nMore text!\n.br\nTest\n' > "$tmp/input"
+compare troff
+compare troff -a
+compare nroff
+printf '.nf\nabc  abc\nHello \\fBbold\\fP and \\fIit\\fP!\n.sp\n.in 2n\n12345\n' > "$tmp/input"
+compare troff
+compare nroff
+printf '.pl 5\n.de XX\nHello \\\\$1.\n..\n.XX reader\n.nr X 4\nValue \\nX\n.sp\nEnd\n' > "$tmp/input"
+compare troff -N
+printf 'P3\n3 2\n255\n255 0 0 0 255 0 0 0 255 10 20 30 40 50 60 70 80 90\n' > "$tmp/input"
+"$nine" ppm -t < "$tmp/input" > "$tmp/lines"
+"$nine" topng -c sample -g 0.5 < "$tmp/lines" > "$tmp/input"
+compare png -9
+compare png -k9
+compare png -t
+compare png -ce
+"$nine" png -t < "$tmp/input" > "$tmp/got"
+cmp "$tmp/lines" "$tmp/got"
+printf 'Hello world.\nMore text!\n.br\nTest\n' | "$ref/troff" > "$tmp/input"
+compare troff2html
+printf '.nf\nHello \\fIit\\fP and \\fBbold\\fP\n.nf\na \\(em b \\(bu\n' | "$ref/troff" > "$tmp/input"
+compare troff2html -t Examples
+printf '\102\115\076\000\000\000\000\000\000\000\066\000\000\000\050\000\000\000\002\000\000\000\001\000\000\000\001\000\030\000\000\000\000\000\010\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\002\003\377\177\000\000\000' > "$tmp/input"
+compare bmp -3
+compare bmp -9
+compare bmp -kc
+"$ref/togif" -t 1 "$tmp/lines" > "$tmp/input"
+compare gif -t
+compare gif -9
+compare gif -k9
+compare togif -c comment -t 0 -d 100 "$tmp/lines"
+compare togif -l 2 "$tmp/lines" -d 100 "$tmp/lines"
+printf 'Hello world.\nMore text!\n.br\nTest\n' > "$tmp/input"
+compare htmlroff
+printf '.ce\nTitle\nHello \\fIitalics\\fP <&> café\n.sp\n.nf\nA  B\n' > "$tmp/input"
+compare htmlroff
+compare htmlroff -u
+printf 'before\n.PS\nbox "Hello"; arrow; circle "World"\n.PE\nafter\n' > "$tmp/input"
+compare tpic
+printf '.PS\nellipse fill\n.PE\n.PS\nspline right then down\n.PE\n' > "$tmp/input"
+compare tpic
+
+compare B
+compare B +20
+
+printf 'one\n\n-二\n' > "$tmp/input"
+compare bundle
+compare bundle "$tmp/input" "$tmp/lines"
+compare samsave "$tmp/created" -f
+cmp "$tmp/input" "$tmp/created"

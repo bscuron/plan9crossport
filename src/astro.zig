@@ -67,6 +67,12 @@ fn sidereal(out: *Io.Writer, m: *model.Model, d: f64) !void {
     try out.print(" {d:>4.0}", .{m.elev / 3.28084});
 }
 pub fn run(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+    var buf: [4096]u8 = undefined;
+    var stdin = Io.File.stdin().readerStreaming(io, &buf);
+    return runWithInput(io, alloc, env, argv, &stdin.interface, out);
+}
+
+pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, argv: Args, input: *Io.Reader, out: *Io.Writer) !u8 {
     var args = argv;
     var flags: [256]bool = @splat(false);
     var periods: usize = 1;
@@ -117,22 +123,21 @@ pub fn run(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map
     var tzbuf: [65536]u8 = undefined;
     if (flags['k']) clock.tz = Io.Dir.cwd().readFile(io, env.get("timezone") orelse "/etc/localtime", &tzbuf) catch "";
     var buf: [4096]u8 = undefined;
-    var input = Io.File.stdin().readerStreaming(io, &buf);
     var day = @as(f64, @floatFromInt(Io.Timestamp.now(io, .real).toSeconds())) / 86400 + 25567.5;
     if (flags['d']) {
         std.debug.print("year mo da hr min\n", .{});
-        day = clock.day(read(5, &input.interface));
+        day = clock.day(read(5, input));
     }
     if (flags['j']) try out.print("jday = {d:.4}\n", .{day});
     var m = model.Model{ .occult = flags['o'], .deltat = @min(day * 0.001704, 32.184), .comet_epoch = clock.day(.{ 2002, 3, 18.9784, 0, 0 }) };
     if (flags['t']) {
         std.debug.print("ΔT (sec) ({d:.3})\n", .{m.deltat});
-        m.deltat = read(1, &input.interface)[0];
+        m.deltat = read(1, input)[0];
     }
     const root = env.get("PLAN9");
     const location = if (flags['l']) blk: {
         std.debug.print("nlat wlong elev\n", .{});
-        break :blk read(3, &input.interface);
+        break :blk read(3, input);
     } else blk: {
         const file = try std.fs.path.join(alloc, &.{ root orelse ".", "sky", "here" });
         defer alloc.free(file);

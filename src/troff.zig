@@ -1,0 +1,772 @@
+// Shared line formatter for troff's UTF device, nroff and ASCII output.
+const std = @import("std");
+const utf = @import("utf.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+const Mode = enum { device, terminal, ascii };
+const face_names = [_]Str{ "R", "I", "B", "BI", "CW", "H", "HI", "HB", "S1", "S" };
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn starts(a: Str, b: Str) bool {
+    return std.mem.startsWith(u8, a, b);
+}
+fn trim(s: Str) Str {
+    return std.mem.trimStart(u8, s, " \t");
+}
+fn takeWord(s: *Str) Str {
+    s.* = trim(s.*);
+    const end = std.mem.findAny(u8, s.*, " \t") orelse s.len;
+    const word = s.*[0..end];
+    s.* = trim(s.*[end..]);
+    return word;
+}
+fn name(s: *Str) Str {
+    if (s.len == 0) return "";
+    var len: usize = 1;
+    if (s.*[0] == '(') {
+        s.* = s.*[1..];
+        len = @min(s.len, 2);
+    }
+    const result = s.*[0..len];
+    s.* = s.*[len..];
+    return result;
+}
+fn repeat(w: *Io.Writer, c: u8, n: i64) !void {
+    for (0..@as(usize, @intCast(std.math.clamp(n, 0, 100000)))) |_| try w.writeByte(c);
+}
+const Style = struct { face: usize = 1, size: i64 = 10 };
+const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false };
+const Font = struct {
+    widths: std.StringHashMapUnmanaged(i64) = .empty,
+    space: i64 = 25,
+    fn load(f: *Font, a: Allocator, input: Str) !void {
+        var lines = std.mem.tokenizeScalar(u8, input, '\n');
+        var charset = false;
+        var width: i64 = 0;
+        while (lines.next()) |line| {
+            var fields = std.mem.tokenizeAny(u8, line, " \t");
+            const key = fields.next() orelse continue;
+            if (eq(key, "charset")) {
+                charset = true;
+                continue;
+            }
+            const wid = fields.next() orelse continue;
+            if (!charset) {
+                if (eq(key, "spacewidth")) f.space = std.fmt.parseInt(i64, wid, 10) catch 25;
+                continue;
+            }
+            if (eq(key, "---")) continue;
+            if (!eq(wid, "\"")) width = std.fmt.parseInt(i64, wid, 10) catch continue;
+            try f.widths.put(a, key, width);
+        }
+    }
+};
+const Device = struct {
+    a: Allocator,
+    out: *Io.Writer,
+    mode: Mode,
+    fonts: [face_names.len]Font = @splat(.{}),
+    terminal_map: std.StringHashMapUnmanaged(Str) = .empty,
+    page: i64 = 1,
+    page_len: i64 = 7920,
+    offset: i64 = 720,
+    y: i64 = 0,
+    active: bool = false,
+    current: Style = .{},
+    ascii_space: bool = false,
+    fn begin(d: *Device) !void {
+        if (d.mode == .terminal) {
+            d.page_len = 66;
+            d.offset = 0;
+            var lines = std.mem.tokenizeScalar(u8, @embedFile("troff/term/tab.utf"), '\n');
+            var active = false;
+            while (lines.next()) |line| {
+                if (eq(line, "charset")) {
+                    active = true;
+                    continue;
+                }
+                if (!active) continue;
+                var rest = line;
+                const key = takeWord(&rest);
+                _ = takeWord(&rest);
+                if (rest.len != 0) try d.terminal_map.put(d.a, key, rest);
+            }
+        } else if (d.mode == .device) try d.out.writeAll("x T utf\nx res 720 1 1\nx init\n");
+    }
+    fn metrics(d: *Device, style: Style) !*Font {
+        const f = &d.fonts[style.face - 1];
+        if (f.widths.count() == 0) {
+            inline for (face_names, 1..) |face, i| if (i == style.face) {
+                try f.load(d.a, @embedFile("troff/font/devutf/" ++ face));
+            };
+        }
+        return f;
+    }
+    fn width(d: *Device, style: Style, code: Str, special: bool) !i64 {
+        if (d.mode == .terminal) {
+            if (special) {
+                const str = d.terminal_map.get(code) orelse return 1;
+                return @intCast(std.unicode.utf8CountCodepoints(str) catch 1);
+            }
+            return 1;
+        }
+        const f = try d.metrics(style);
+        const base = if (eq(code, " ")) f.space else f.widths.get(code) orelse (try d.metrics(.{})).widths.get(code) orelse 50;
+        return @divTrunc(base * style.size + 5, 10);
+    }
+    fn startPage(d: *Device, size: i64) !void {
+        if (d.active) return;
+        d.active = true;
+        if (d.mode != .device) return;
+        if (d.page == 1) try d.out.writeAll("V0\n");
+        try d.out.print("p{d}\n", .{d.page});
+        for (face_names, 1..) |face, i| try d.out.print("x font {d} {s}\n", .{ i, face });
+        d.current = .{ .size = size };
+        try d.out.print("s{d}\nf1\n", .{size});
+    }
+    fn pageEnd(d: *Device, final: bool) !void {
+        if (d.mode == .device) {
+            if (final) try d.out.writeAll("x trailer\n");
+            try d.out.print("V{d}\n", .{if (d.active) d.page_len else @as(i64, 0)});
+            if (final) try d.out.writeAll("x stop\n");
+        } else if (d.active and d.mode == .terminal) try repeat(d.out, '\n', d.page_len - d.y) else if (d.active and d.mode == .ascii) try d.out.writeByte('\n');
+        d.active = false;
+        d.page += 1;
+        d.y = 0;
+        d.ascii_space = false;
+    }
+    fn space(d: *Device, n: i64, size: i64) !void {
+        if (n <= 0) return;
+        try d.startPage(size);
+        if (d.mode == .terminal) try repeat(d.out, '\n', @min(n, d.page_len - d.y));
+        if (d.mode == .ascii and !d.ascii_space) {
+            try d.out.writeByte('\n');
+            d.ascii_space = true;
+        }
+        d.y += n;
+    }
+    fn plain(d: *Device, g: Glyph) !void {
+        const w = d.out;
+        if (d.mode == .ascii) {
+            if (!g.special) try w.writeAll(g.code) else if (eq(g.code, "hy") or eq(g.code, "\\-")) try w.writeByte('-') else try w.print("\\({s}", .{g.code});
+            return;
+        }
+        const text = if (g.special) d.terminal_map.get(g.code) orelse g.code else g.code;
+        if (g.style.face == 2 or g.style.face == 4) try w.writeAll("_\x08");
+        try w.writeAll(text);
+        if (g.style.face == 3 or g.style.face == 4) for (0..3) |_| {
+            try w.writeByte(8);
+            try w.writeAll(text);
+        };
+    }
+    fn outputLine(d: *Device, glyphs: []const Glyph, indent: i64, spacing: i64) !void {
+        if (glyphs.len == 0) return;
+        if (d.y >= d.page_len) try d.pageEnd(false);
+        try d.startPage(glyphs[0].style.size);
+        const w = d.out;
+        const typeset = d.mode == .device;
+        if (typeset) try w.print("H{d}\n", .{d.offset});
+        d.y += spacing;
+        d.ascii_space = false;
+        var motion = indent;
+        if (d.mode == .terminal) motion += d.offset;
+        for (glyphs, 0..) |g, i| {
+            motion += g.gap;
+            if (!typeset) {
+                if (d.mode == .terminal) try repeat(w, ' ', motion) else if (motion != 0) try w.writeByte(' ');
+                try d.plain(g);
+                motion = 0;
+                continue;
+            }
+            if (g.word) try w.writeByte('w');
+            if (g.style.face != d.current.face) try w.print("f{d}\n", .{g.style.face});
+            if (g.style.size != d.current.size) try w.print("s{d}\n", .{g.style.size});
+            d.current = g.style;
+            if (i == 0) try w.print("V{d}\n", .{d.y});
+            if (motion > 0 and motion < 100 and g.code.len == 1 and !g.special) {
+                try w.print("{d:0>2}{s}", .{ @as(u8, @intCast(motion)), g.code });
+            } else {
+                if (motion != 0) try w.print("h{d}", .{motion});
+                try w.print("{c}{s}\n", .{ if (g.special) @as(u8, 'C') else 'c', g.code });
+            }
+            motion = g.width;
+        }
+        if (typeset) try w.print("n{d} 0\n", .{spacing}) else {
+            try w.writeByte('\n');
+            if (d.mode == .terminal) try repeat(w, '\n', spacing - 1);
+        }
+    }
+};
+const Adjust = enum { both, left, right, center };
+const Formatter = struct {
+    d: Device,
+    io: Io,
+    root: Str,
+    style: Style = .{},
+    prev: Style = .{},
+    fill: bool = true,
+    adjust: Adjust = .both,
+    spacing: i64 = 120,
+    length: i64 = 4680,
+    indent: i64 = 0,
+    temp: ?i64 = null,
+    center: i64 = 0,
+    pending: i64 = 0,
+    continued: bool = false,
+    position: i64 = 0,
+    line: std.ArrayList(Glyph) = .empty,
+    word: std.ArrayList(Glyph) = .empty,
+    regs: std.StringHashMapUnmanaged(i64) = .empty,
+    strings: std.StringHashMapUnmanaged(Str) = .empty,
+    macros: std.StringHashMapUnmanaged(Str) = .empty,
+    params: []const Str = &.{},
+    tabs: [32]i64 = @splat(0),
+    last_condition: bool = false,
+    stopped: bool = false,
+    fuel: usize = 1000000,
+    html: ?@import("htmlroff.zig").Renderer = null,
+    fn terminal(f: *Formatter) bool {
+        return f.d.mode == .terminal;
+    }
+    fn init(f: *Formatter) !void {
+        if (f.terminal()) {
+            f.spacing = 1;
+            f.length = 65;
+        }
+        for (&f.tabs, 1..) |*tab, i| tab.* = @as(i64, @intCast(i)) * (if (f.terminal()) @as(i64, 8) else 360);
+        try f.d.begin();
+    }
+    fn unit(f: *Formatter, c: u8, vertical: bool) f64 {
+        if (f.terminal()) return switch (c) {
+            'i' => if (vertical) 6 else 10,
+            'c' => if (vertical) 2.36 else 3.94,
+            'P' => if (vertical) 1 else 1.67,
+            else => 1,
+        };
+        return switch (c) {
+            'i' => 720,
+            'c' => 720.0 / 2.54,
+            'P' => 120,
+            'p' => 10,
+            'm' => @floatFromInt(f.style.size * 10),
+            'n' => @floatFromInt(f.style.size * 5),
+            'v' => @floatFromInt(f.spacing),
+            else => 1,
+        };
+    }
+    fn value(f: *Formatter, arg: Str, default: u8) i64 {
+        var s = arg;
+        var total: i64 = 0;
+        var op: u8 = '+';
+        while (s.len != 0) {
+            if (std.mem.findScalar(u8, "+-*/%", s[0]) != null) {
+                op = s[0];
+                s = s[1..];
+            }
+            var n: usize = 0;
+            while (n < s.len and (s[n] == '.' or std.ascii.isDigit(s[n]))) n += 1;
+            if (n == 0) break;
+            const amt = std.fmt.parseFloat(f64, s[0..n]) catch break;
+            if (!std.math.isFinite(amt)) break;
+            s = s[n..];
+            var units = default;
+            if (s.len != 0 and std.mem.findScalar(u8, "icPpmnvu", s[0]) != null) {
+                units = s[0];
+                s = s[1..];
+            }
+            const val: i64 = @intFromFloat(@round(std.math.clamp(amt * f.unit(units, default == 'v'), -1e8, 1e8)));
+            total = std.math.clamp(switch (op) {
+                '-' => total - val,
+                '*' => total * val,
+                '/' => if (val == 0) 0 else @divTrunc(total, val),
+                '%' => if (val == 0) 0 else @rem(total, val),
+                else => total + val,
+            }, -100000000, 100000000);
+        }
+        return total;
+    }
+    fn relative(f: *Formatter, arg: Str, units: u8, initial: i64) i64 {
+        const n = f.value(arg, units);
+        return if (starts(arg, "+") or starts(arg, "-")) initial +| n else n;
+    }
+    fn register(f: *Formatter, key: Str) i64 {
+        const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".d", ".$" };
+        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.spacing, f.length, f.indent, f.d.offset, f.d.page_len, @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page, f.d.y, f.d.y, @intCast(f.params.len) };
+        for (keys, vals) |k, v| if (eq(k, key)) return v;
+        return f.regs.get(key) orelse 0;
+    }
+    fn expand(f: *Formatter, input: Str, depth: u8) !Str {
+        if (depth > 32) return error.StringRecursion;
+        if (std.mem.findScalar(u8, input, '\\') == null) return input;
+        var s = input;
+        var result = Io.Writer.Allocating.init(f.d.a);
+        const w = &result.writer;
+        while (s.len > 0) {
+            if (result.written().len > 1024 * 1024) return error.ExpansionTooLarge;
+            if (s[0] != '\\' or s.len < 2) {
+                try w.writeByte(s[0]);
+                s = s[1..];
+                continue;
+            }
+            const c = s[1];
+            s = s[2..];
+            switch (c) {
+                '"' => break,
+                'n' => {
+                    var increment: i64 = 0;
+                    if (s.len > 0 and (s[0] == '-' or s[0] == '+')) {
+                        increment = if (s[0] == '+') 1 else -1;
+                        s = s[1..];
+                    }
+                    const key = name(&s);
+                    const val = f.register(key) +| increment;
+                    if (increment != 0) try f.regs.put(f.d.a, key, val);
+                    try w.print("{d}", .{val});
+                },
+                '*' => {
+                    const key = name(&s);
+                    if (f.strings.get(key)) |v| try w.writeAll(try f.expand(v, depth + 1));
+                },
+                '$' => {
+                    if (s.len == 0) break;
+                    const i = s[0] -| '0';
+                    s = s[1..];
+                    if (i != 0 and i <= f.params.len) try w.writeAll(f.params[i - 1]);
+                },
+                '\\' => try w.writeByte('\\'),
+                else => try w.writeAll(&.{ '\\', c }),
+            }
+        }
+        return result.written();
+    }
+    pub fn font(f: *Formatter, face: Str) void {
+        var next = f.prev.face;
+        if (face.len != 0 and !eq(face, "P")) {
+            next = std.fmt.parseInt(usize, face, 10) catch for (face_names, 1..) |item, i| {
+                if (eq(item, face)) break i;
+            } else return;
+            if (next == 0 or next > face_names.len) return;
+        }
+        f.prev.face = f.style.face;
+        f.style.face = next;
+    }
+    pub fn size(f: *Formatter, sz: Str) void {
+        if (f.terminal()) return;
+        const next = if (sz.len == 0 or eq(sz, "0")) f.prev.size else f.relative(sz, 'u', f.style.size);
+        f.prev.size = f.style.size;
+        f.style.size = std.math.clamp(next, 4, 160);
+    }
+    fn flush(f: *Formatter, justify: bool) !void {
+        if (f.line.items.len == 0) return;
+        var left = f.temp orelse f.indent;
+        const extra = @max(0, f.length - left - f.position);
+        if (f.center > 0 or f.adjust == .center) left += @divTrunc(extra, 2) else if (f.adjust == .right) left += extra else if (justify and f.adjust == .both) {
+            var count: i64 = 0;
+            for (f.line.items) |g| if (g.word) {
+                count += 1;
+            };
+            if (count > 0) {
+                var rem = @rem(extra, count);
+                for (f.line.items) |*g| if (g.word) {
+                    const bonus = rem > 0;
+                    g.gap += @divTrunc(extra, count) + @as(i64, @intFromBool(bonus));
+                    if (bonus) rem -= 1;
+                };
+            }
+        }
+        try f.d.outputLine(f.line.items, left, f.spacing);
+        f.temp = null;
+        f.position = 0;
+        f.pending = 0;
+        f.line.clearRetainingCapacity();
+    }
+    fn appendWord(f: *Formatter) !void {
+        if (f.word.items.len == 0) return;
+        var width: i64 = 0;
+        for (f.word.items) |g| width += g.width + g.gap;
+        if (f.fill and f.center == 0 and f.line.items.len > 0 and (f.temp orelse f.indent) + f.position + f.pending + width > f.length) try f.flush(true);
+        f.word.items[0].word = f.position > 0 and f.pending != 0;
+        f.word.items[0].gap += f.pending;
+        try f.line.appendSlice(f.d.a, f.word.items);
+        f.word.clearRetainingCapacity();
+        f.position += width + f.pending;
+        f.pending = 0;
+    }
+    fn add(f: *Formatter, code: Str, special: bool) !void {
+        try f.word.append(f.d.a, .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special) });
+    }
+    fn text(f: *Formatter, input: Str) !void {
+        var s = input;
+        if (s.len == 0) {
+            try f.appendWord();
+            try f.flush(false);
+            try f.d.space(f.spacing, f.style.size);
+            f.pending = 0;
+            return;
+        }
+        if (f.fill and !f.continued and s[0] == ' ') try f.flush(false);
+        f.continued = false;
+        while (s.len != 0) {
+            if (s[0] == ' ' or s[0] == '\t') {
+                try f.appendWord();
+                if (s[0] == ' ') f.pending += try f.d.width(f.style, " ", false) else {
+                    for (f.tabs) |t| if (t > f.position + f.pending) {
+                        f.pending = t - f.position;
+                        break;
+                    };
+                }
+                s = s[1..];
+                continue;
+            }
+            if (s[0] == '\\' and s.len > 1) {
+                const literal = s[1..2];
+                const c = s[1];
+                s = s[2..];
+                switch (c) {
+                    'f' => f.font(name(&s)),
+                    's' => {
+                        var n: usize = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) 1 else 0;
+                        if (n < s.len and std.ascii.isDigit(s[n])) n += 1;
+                        if (n == 1 and s[0] >= '1' and s[0] <= '3' and n < s.len and std.ascii.isDigit(s[n])) n += 1;
+                        f.size(s[0..n]);
+                        s = s[n..];
+                    },
+                    '(' => {
+                        const n = @min(2, s.len);
+                        try f.add(s[0..n], true);
+                        s = s[n..];
+                    },
+                    '-' => try f.add("\\-", true),
+                    'e', '\\' => try f.add("\\", false),
+                    'c' => {
+                        f.continued = true;
+                        return;
+                    },
+                    '&', '%', '{', '}', '/', 'u', 'd' => {},
+                    ' ', '0', '|', '^' => {
+                        try f.appendWord();
+                        f.pending += switch (c) {
+                            ' ' => try f.d.width(f.style, " ", false),
+                            '0' => try f.d.width(f.style, "0", false),
+                            '|' => if (f.terminal()) @as(i64, 0) else @divTrunc(f.style.size * 10, 6),
+                            else => if (f.terminal()) @as(i64, 0) else @divTrunc(f.style.size * 10, 12),
+                        };
+                    },
+                    'h', 'v', 'x' => {
+                        if (s.len == 0) break;
+                        const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse break;
+                        if (c == 'h') {
+                            try f.appendWord();
+                            f.pending += f.value(s[1 .. stop + 1], 'm');
+                        }
+                        s = s[stop + 2 ..];
+                    },
+                    else => try f.add(literal, false),
+                }
+                continue;
+            }
+            const rune = utf.decode(s).?;
+            try f.add(s[0..rune.width], false);
+            s = s[rune.width..];
+        }
+        try f.appendWord();
+        if (!f.fill or f.center > 0) {
+            try f.flush(false);
+            if (f.center > 0) f.center -= 1;
+        } else {
+            const sentence = std.mem.trimEnd(u8, input, "\")]*'");
+            f.pending = (try f.d.width(f.style, " ", false)) * (if (sentence.len > 0 and std.mem.findScalar(u8, ".!?", sentence[sentence.len - 1]) != null) @as(i64, 2) else 1);
+        }
+    }
+    fn setString(f: *Formatter, key: Str, v: Str, append: bool) !void {
+        const str = if (starts(v, "\"")) v[1..] else v;
+        const strval = if (append) try std.mem.concat(f.d.a, u8, &.{ f.strings.get(key) orelse "", str }) else str;
+        try f.strings.put(f.d.a, key, strval);
+    }
+    fn condition(f: *Formatter, rest: *Str) bool {
+        var key = takeWord(rest);
+        const invert = starts(key, "!");
+        if (invert) key = key[1..];
+        const yes = if (eq(key, "n")) f.terminal() else if (eq(key, "t")) !f.terminal() else if (eq(key, "o")) @mod(f.d.page, 2) != 0 else if (eq(key, "e")) @mod(f.d.page, 2) == 0 else if (std.mem.findAny(u8, key, "=<>")) |i| blk: {
+            const l = f.value(key[0..i], 'u');
+            const r = f.value(key[i + 1 ..], 'u');
+            break :blk switch (key[i]) {
+                '=' => l == r,
+                '>' => l > r,
+                else => l < r,
+            };
+        } else f.value(key, 'u') > 0;
+        return yes != invert;
+    }
+    fn invoke(f: *Formatter, body: Str, arguments: Str, depth: u8) anyerror!void {
+        var params: [9]Str = undefined;
+        var count: usize = 0;
+        var args = trim(arguments);
+        while (args.len != 0 and count < params.len) : (count += 1) {
+            if (args[0] == '"') {
+                args = args[1..];
+                const n = std.mem.findScalar(u8, args, '"') orelse args.len;
+                params[count] = args[0..n];
+                args = trim(args[@min(n + 1, args.len)..]);
+            } else params[count] = takeWord(&args);
+        }
+        const old = f.params;
+        defer f.params = old;
+        f.params = params[0..count];
+        try f.process(body, depth + 1);
+    }
+    fn request(f: *Formatter, line_input: Str, depth: u8) anyerror!void {
+        var line_text = line_input[1..];
+        const cmd = takeWord(&line_text);
+        if (cmd.len == 0) return;
+        if (f.macros.get(cmd)) |body| return f.invoke(body, line_text, depth);
+        if (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")) {
+            const yes = if (eq(cmd, "el")) !f.last_condition else f.condition(&line_text);
+            if (eq(cmd, "ie")) f.last_condition = yes;
+            if (yes and line_text.len > 0) try f.process(line_text, depth + 1);
+            return;
+        }
+        if (eq(cmd, "tm")) {
+            std.debug.print("{s}\n", .{line_text});
+            return;
+        }
+        if (eq(cmd, "ex")) {
+            f.stopped = true;
+            return;
+        }
+        if (eq(cmd, "so") or eq(cmd, "mso")) {
+            const path = if (eq(cmd, "so")) line_text else try std.fs.path.join(f.d.a, &.{ f.root, "tmac", line_text });
+            return f.file(path, depth + 1);
+        }
+        const arg = takeWord(&line_text);
+        if (eq(cmd, "ds") or eq(cmd, "as")) return f.setString(arg, line_text, eq(cmd, "as"));
+        if (eq(cmd, "nr")) {
+            const val = takeWord(&line_text);
+            try f.regs.put(f.d.a, arg, f.relative(val, 'u', f.register(arg)));
+            return;
+        }
+        if (eq(cmd, "rr")) {
+            _ = f.regs.remove(arg);
+            return;
+        }
+        if (eq(cmd, "rm")) {
+            _ = f.macros.remove(arg);
+            _ = f.strings.remove(arg);
+            return;
+        }
+        if (eq(cmd, "rn")) {
+            const key = takeWord(&line_text);
+            if (f.strings.get(arg)) |v| {
+                try f.strings.put(f.d.a, key, v);
+                _ = f.strings.remove(arg);
+            }
+            if (f.macros.get(arg)) |v| {
+                try f.macros.put(f.d.a, key, v);
+                _ = f.macros.remove(arg);
+            }
+            return;
+        }
+        if (eq(cmd, "ft")) {
+            f.font(arg);
+            return;
+        }
+        if (eq(cmd, "ps")) {
+            f.size(arg);
+            return;
+        }
+        if (eq(cmd, "vs")) {
+            if (!f.terminal()) f.spacing = std.math.clamp(f.relative(arg, 'p', f.spacing), 1, 100000);
+            return;
+        }
+        if (eq(cmd, "pl")) {
+            f.d.page_len = std.math.clamp(f.relative(arg, 'v', f.d.page_len), 1, 1000000);
+            return;
+        }
+        if (eq(cmd, "po")) {
+            f.d.offset = std.math.clamp(f.relative(arg, 'm', f.d.offset), 0, 1000000);
+            return;
+        }
+        if (eq(cmd, "ll")) {
+            f.length = std.math.clamp(f.relative(arg, 'm', f.length), 1, 1000000);
+            return;
+        }
+        if (eq(cmd, "na")) {
+            f.adjust = .left;
+            return;
+        }
+        if (eq(cmd, "ad")) {
+            f.adjust = if (eq(arg, "r")) .right else if (eq(arg, "c")) .center else if (eq(arg, "l")) .left else .both;
+            return;
+        }
+        if (eq(cmd, "ta")) {
+            var v = arg;
+            var last: i64 = 0;
+            for (&f.tabs) |*tab| {
+                tab.* = f.relative(v, 'm', last);
+                last = tab.*;
+                v = takeWord(&line_text);
+            }
+            return;
+        }
+        const breaking = [_]Str{ "br", "sp", "bp", "in", "ti", "ce", "fi", "nf", "ne" };
+        for (breaking) |key| {
+            if (eq(cmd, key)) break;
+        } else return;
+        if (f.html) |*html| {
+            if (eq(cmd, "sp")) return html.space(if (arg.len == 0) f.spacing else f.value(arg, 'v'));
+            if (eq(cmd, "bp")) return html.space(360);
+            if (eq(cmd, "ne")) return;
+            if (!eq(cmd, "ce")) try html.close();
+        }
+        if (line_input[0] == '.') {
+            try f.appendWord();
+            try f.flush(false);
+        }
+        if (eq(cmd, "sp")) {
+            try f.d.space(if (arg.len == 0) f.spacing else f.value(arg, 'v'), f.style.size);
+            return;
+        }
+        if (eq(cmd, "bp") or (eq(cmd, "ne") and f.d.y + f.value(arg, 'v') > f.d.page_len)) {
+            try f.d.startPage(f.style.size);
+            try f.d.pageEnd(false);
+            if (eq(cmd, "bp") and arg.len != 0) f.d.page = f.value(arg, 'u');
+            return;
+        }
+        if (eq(cmd, "in")) f.indent = std.math.clamp(f.relative(arg, 'm', f.indent), 0, 1000000);
+        if (eq(cmd, "ti")) f.temp = std.math.clamp(f.relative(arg, 'm', f.indent), 0, 1000000);
+        if (eq(cmd, "ce")) f.center = if (arg.len == 0) 1 else f.value(arg, 'u');
+        if (eq(cmd, "fi")) f.fill = true;
+        if (eq(cmd, "nf")) f.fill = false;
+    }
+    fn process(f: *Formatter, input: Str, depth: u8) anyerror!void {
+        if (depth > 64) return error.MacroRecursion;
+        var lines = std.mem.splitScalar(u8, input, '\n');
+        while (lines.next()) |raw| {
+            if (f.stopped or (raw.len == 0 and lines.index == null)) break;
+            if (f.fuel == 0) return error.ExpansionTooLarge;
+            f.fuel -= 1;
+            if (starts(raw, ".\\\"") or starts(raw, "\\\"")) continue;
+            if (starts(raw, ".de ") or starts(raw, ".am ") or starts(raw, ".ig")) {
+                var rest = trim(raw[3..]);
+                const ignore = starts(raw, ".ig");
+                const key = if (ignore) "" else takeWord(&rest);
+                const stop = if (rest.len == 0) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
+                var body = Io.Writer.Allocating.init(f.d.a);
+                if (starts(raw, ".am")) try body.writer.writeAll(f.macros.get(key) orelse "");
+                while (lines.next()) |part| {
+                    if (eq(part, stop)) break;
+                    if (!ignore) try body.writer.print("{s}\n", .{try f.expand(part, 0)});
+                }
+                if (!ignore) try f.macros.put(f.d.a, key, body.written());
+                continue;
+            }
+            const expanded = try f.expand(raw, 0);
+            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded) else try f.text(expanded);
+        }
+    }
+    fn file(f: *Formatter, path: Str, depth: u8) !void {
+        const input = if (eq(path, "-")) blk: {
+            var buf: [8192]u8 = undefined;
+            var r = Io.File.stdin().readerStreaming(f.io, &buf);
+            break :blk try r.interface.allocRemaining(f.d.a, .unlimited);
+        } else try Io.Dir.cwd().readFileAlloc(f.io, path, f.d.a, .unlimited);
+        try f.process(input, depth);
+    }
+    fn finish(f: *Formatter) !void {
+        try f.appendWord();
+        try f.flush(false);
+        try f.d.pageEnd(true);
+    }
+};
+pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, nroff: bool) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse ".", .d = .{ .a = a, .out = out, .mode = if (nroff) .terminal else .device } };
+    var args = argv;
+    var packages: std.ArrayList(Str) = .empty;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        switch (arg[1]) {
+            'N' => f.d.mode = .terminal,
+            'a' => if (f.d.mode != .terminal) {
+                f.d.mode = .ascii;
+            },
+            'T' => if (!eq(arg[2..], "utf")) return error.UnsupportedDevice,
+            'r' => {
+                if (arg.len < 4) return error.Usage;
+                try f.regs.put(a, arg[2..3], f.value(arg[3..], 'u'));
+            },
+            'm' => try packages.append(a, try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, arg[2..] })),
+            'n' => f.d.page = try std.fmt.parseInt(i64, arg[2..], 10),
+            else => return error.Usage,
+        }
+    }
+    try f.init();
+    for (packages.items) |path| try f.file(path, 0);
+    if (args.len == 0) try f.file("-", 0) else for (args) |path| {
+        try f.file(path, 0);
+    }
+    try f.finish();
+    return 0;
+}
+test "terminal formatter macro arguments, register expansion and paragraph spacing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var f = Formatter{ .io = std.testing.io, .root = ".", .d = .{ .a = a, .out = &out.writer, .mode = .terminal } };
+    try f.init();
+    try f.process(".pl 5\n.de XX\nHello \\\\$1.\n..\n.XX reader\n.nr X 4\nValue \\nX\n.sp\nEnd\n", 0);
+    try f.finish();
+    try std.testing.expectEqualStrings("Hello reader.  Value 4\n\nEnd\n\n\n", out.written());
+}
+
+pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse ".", .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .out = out } };
+    var args = argv;
+    var stdin = false;
+    try f.init();
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..], 2..) |flag, n| switch (flag) {
+            'i' => stdin = true,
+            'u' => f.html.?.unicode = true,
+            'v' => {},
+            'm', 'r' => {
+                const param: Str = if (n < arg.len) arg[n..] else if (args.len != 0) blk: {
+                    const v = args[0];
+                    args = args[1..];
+                    break :blk v;
+                } else return error.Usage;
+                if (flag == 'm') try f.file(try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, param }), 0) else if (param.len > 0) try f.regs.put(a, param[0..1], f.value(param[1..], 'u'));
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    for (args) |path| try f.file(path, 0);
+    if (args.len == 0 or stdin) try f.file("-", 0);
+    try f.html.?.space(360);
+    try out.writeByte(10);
+    return 0;
+}
+
+test "HTML renderer shares roff strings and escapes Unicode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var f = Formatter{ .io = std.testing.io, .root = ".", .d = .{ .a = a, .out = &w.writer, .mode = .ascii }, .html = .{ .out = &w.writer } };
+    try f.process(".ds X café\n\\*X & test\n", 0);
+    try std.testing.expect(std.mem.find(u8, w.written(), "caf&eacute; &amp; test") != null);
+}

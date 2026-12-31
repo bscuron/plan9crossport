@@ -1,0 +1,561 @@
+//! Buffer plot instructions until grap can emit the axis transforms and ticks.
+const std = @import("std");
+const Io = std.Io;
+const Writer = Io.Writer;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+const pic = @import("pic/layout.zig");
+const Lexer = pic.Lexer;
+const eq = pic.eq;
+const Format = @import("floatfmt.zig").Format;
+const G = struct {
+    v: f64,
+    pub fn format(self: G, w: *Writer) !void {
+        var buf: [600]u8 = undefined;
+        if (std.math.signbit(self.v)) try w.writeByte('-');
+        try w.writeAll((Format{}).render(&buf, @abs(self.v)) catch return error.WriteFailed);
+    }
+};
+fn g(v: f64) G {
+    return .{ .v = v };
+}
+fn f(n: usize) f64 {
+    return @floatFromInt(n);
+}
+fn trim(s: Str) Str {
+    return std.mem.trim(u8, s, " \t\r");
+}
+fn number(s: Str) bool {
+    return s.len != 0 and (std.ascii.isDigit(s[0]) or s[0] == '.' or s[0] == '-' or s[0] == '+');
+}
+fn string(s: Str) bool {
+    return s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"';
+}
+fn side(s: Str) u8 {
+    if (eq(s, "bot") or eq(s, "bottom")) return 1;
+    if (eq(s, "top")) return 2;
+    if (eq(s, "left")) return 4;
+    if (eq(s, "right")) return 8;
+    return 0;
+}
+fn style(s: Str) ?Str {
+    if (eq(s, "solid")) return "";
+    if (eq(s, "dashed") or eq(s, "dash")) return "dashed";
+    if (eq(s, "dotted") or eq(s, "dot")) return "dotted";
+    if (eq(s, "invis")) return "invis";
+    return null;
+}
+const Axis = struct {
+    low: f64 = 1e30,
+    high: f64 = -1e30,
+    explicit: bool = false,
+    log: bool = false,
+    min: f64 = 0,
+    max: f64 = 0,
+    q: f64 = 0,
+    tmin: f64 = 0,
+    tmax: f64 = 0,
+    decades: bool = false,
+    fn add(a: *Axis, v: f64) void {
+        if (!a.explicit) {
+            a.low = @min(a.low, v);
+            a.high = @max(a.high, v);
+        }
+    }
+    fn convert(a: Axis, v: f64) !f64 {
+        if (!a.log) return v;
+        if (v <= 0) return error.InvalidLogarithm;
+        return @log10(v);
+    }
+    fn calculate(a: *Axis, margin: f64) !void {
+        a.min = try a.convert(a.low);
+        a.max = try a.convert(a.high);
+        const dx = (a.max - a.min) * margin;
+        if (!a.explicit) {
+            a.min -= dx;
+            a.max += dx;
+        }
+        a.low = if (a.log) std.math.pow(f64, 10, a.min) else a.min;
+        a.high = if (a.log) std.math.pow(f64, 10, a.max) else a.max;
+        a.tmin = a.low;
+        a.tmax = a.high;
+        const diff = a.high - a.low;
+        if (diff <= 0) return;
+        if (!std.math.isFinite(diff)) return error.InvalidRange;
+        var r: f64 = 1;
+        var s: f64 = 1;
+        if (a.log and a.high / a.low >= 5) {
+            a.decades = true;
+            while (a.low * s < 1 and s < 1e300) s *= 10;
+            const lo = a.low * s;
+            const hi = a.high * s;
+            while (r * 10 < lo) r *= 10;
+            a.q = r / s;
+            if (!a.explicit and hi / lo < 100) {
+                var t: f64 = 1;
+                while (t < hi) t *= 10;
+                if (lo >= 5 * r) r *= 5 else if (lo >= 2 * r) r *= 2;
+                if (hi * 5 <= t) t /= 5 else if (hi * 2 <= t) t /= 2;
+                a.tmin = r / s;
+                a.tmax = t / s;
+            }
+        } else {
+            while (diff * s < 10 and s < 1e300) s *= 10;
+            const d = diff * s;
+            while (10 * r < d) r *= 10;
+            if (r > d / 3) r /= 2 else if (r <= d / 6) r *= 2;
+            a.q = r / s;
+        }
+    }
+    fn macro(a: Axis, out: *Writer, p: Str, width: f64) !void {
+        if (a.max <= a.min) return out.print("{f}", .{g(width / 2)});
+        try out.print("(({s})-({f}))*{f}", .{ p, g(a.min), g(width / (a.max - a.min)) });
+    }
+};
+const Tick = struct { v: f64, label: ?Str = null };
+const Graph = struct {
+    alloc: Alloc,
+    expr: pic.Layout,
+    body: *Writer,
+    x: Axis = .{},
+    y: Axis = .{},
+    width: f64 = 3,
+    height: f64 = 2,
+    margin: f64 = 0.07,
+    data: bool = false,
+    code: bool = false,
+    auto: u8 = 5,
+    inside: u8 = 0,
+    index: usize = 0,
+    frame: [4]?Str = @splat(null),
+    series: ?Str = null,
+    marker: ?Str = null,
+    started: bool = false,
+    name: Str = "Graph",
+    placement: Str = "",
+    coord: Str = "gg",
+    fn val(graph: *Graph, l: *Lexer) !f64 {
+        return graph.expr.value(l, 1);
+    }
+    fn point(graph: *Graph, x: f64, y: f64) !Str {
+        graph.data = true;
+        graph.x.add(x);
+        graph.y.add(y);
+        return std.fmt.allocPrint(graph.alloc, "xy_{s}({f},{f})", .{ graph.coord, g(try graph.x.convert(x)), g(try graph.y.convert(y)) });
+    }
+    fn pair(graph: *Graph, l: *Lexer) !Str {
+        const paren = l.accept("(");
+        const x = try graph.val(l);
+        _ = l.accept(",");
+        const y = try graph.val(l);
+        if (paren) try l.expect(")");
+        return graph.point(x, y);
+    }
+    fn next(graph: *Graph, xy: Str, desc: Str) !void {
+        if (!graph.started) {
+            try graph.body.print("L{s}: {s}\n", .{ graph.coord, xy });
+            graph.started = true;
+        } else try graph.body.print("line {s} from L{s} to {s}; L{s}: Here\n", .{ desc, graph.coord, xy, graph.coord });
+        if (graph.marker) |mark| try graph.body.print("{s} at {s}\n", .{ mark, xy });
+    }
+    fn row(graph: *Graph, s: Str) !void {
+        var values = std.mem.tokenizeAny(u8, s, " ,\t");
+        const first = try std.fmt.parseFloat(f64, values.next() orelse return);
+        const second = values.next();
+        if (second == null) graph.index += 1;
+        const x = if (second == null) f(graph.index) else first;
+        var y = if (second) |v| try std.fmt.parseFloat(f64, v) else first;
+        while (true) {
+            if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidNumber;
+            const xy = try graph.point(x, y);
+            if (graph.series) |desc| try graph.next(xy, desc) else try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ graph.marker orelse "\"\\(bu\"", xy });
+            y = try std.fmt.parseFloat(f64, values.next() orelse break);
+        }
+    }
+    fn tick(graph: *Graph, out: *Writer, sides: u8, inward: u8, grid: bool, desc: Str, t: Tick, inside: bool, labels: bool) !void {
+        var buf: [1000]u8 = undefined;
+        const label = if (t.label) |str| str else try std.fmt.bufPrint(&buf, "{s}{f}", .{ if (t.v < 0) "\\" else "", g(t.v) });
+        for ([_]u8{ 1, 2, 4, 8 }, 0..) |bit, i| {
+            if (sides & bit == 0) continue;
+            const horizontal = i < 2;
+            const v = try (if (horizontal) graph.x else graph.y).convert(t.v);
+            const reverse = grid or inward & bit != 0;
+            const dirs = [_]Str{ "down", "up", "left", "right" };
+            const dir = dirs[if (reverse) i ^ 1 else i];
+            const len: Str = if (!grid) "ticklen" else if (horizontal) "frameht" else "framewid";
+            try out.print("\tline {s} {s} {s} from ", .{ desc, dir, len });
+            if (horizontal) try out.print("(x_{s}({f}),{s})\n", .{ graph.coord, g(v), if (i == 0) "0" else "frameht" }) else try out.print("({s},y_{s}({f}))\n", .{ if (i == 2) "0" else "framewid", graph.coord, g(v) });
+            if (!labels or (t.label == null and grid)) continue;
+            const end: Str = if (inside) "start" else "end";
+            const width = f(label.len) / 7.5 + @as(f64, if (inside) 0 else 0.1);
+            switch (i) {
+                0, 1 => try out.print("\tbox invis \"{s}\" ht {s} wid 0 with .{s} at last line.{s}\n", .{ label, if (i == 0) ".25" else ".2", if (i == 0) "n" else "s", end }),
+                2 => try out.print("\t\"{s} \" wid {d:.2} rjust at last line.{s}\n", .{ label, width, end }),
+                else => try out.print("\t\" {s}\" wid {d:.2} ljust at last line.{s}\n", .{ label, width, end }),
+            }
+        }
+    }
+    fn automatic(graph: *Graph, out: *Writer, a: Axis, mask: u8) !void {
+        const sides = graph.auto & mask;
+        if (sides == 0 or a.high < a.low) return;
+        try out.print("Ticks_{s}:\n\tticklen = 0.1\n", .{graph.coord});
+        if (a.high == a.low or a.q <= 0) return graph.tick(out, sides, graph.inside, false, "", .{ .v = a.low }, false, true);
+        if (a.decades) {
+            var x = a.q;
+            while (x < a.high) : (x *= 10) for ([_]f64{ 1, 2, 5 }) |factor| {
+                if (factor > 1 and a.high / a.low > 100) continue;
+                if (x * factor >= a.low and x * factor <= a.high) try graph.tick(out, sides, graph.inside, false, "", .{ .v = x * factor }, false, true);
+            };
+        } else {
+            var x = @ceil((a.tmin - a.q / 100) / a.q) * a.q;
+            const end = @floor((a.tmax + a.q / 100) / a.q) * a.q + a.q / 2;
+            while (x <= end) : (x += a.q) {
+                try graph.tick(out, sides, graph.inside, false, "", .{ .v = x }, false, true);
+                if (x + a.q == x) break;
+            }
+        }
+    }
+    fn render(graph: *Graph, out: *Writer, text: Str) !void {
+        if (!graph.code) return;
+        try out.print("{s}: [\n", .{graph.name});
+        const coord = graph.coord;
+        if (graph.data) {
+            try out.print("\t# {s} {f} .. {f}, {f} .. {f}\n", .{ coord, g(graph.x.low), g(graph.x.high), g(graph.y.low), g(graph.y.high) });
+            try graph.x.calculate(graph.margin);
+            try graph.y.calculate(graph.margin);
+            try out.print("define xy_{s} @ \t", .{coord});
+            try graph.x.macro(out, "$1", graph.width);
+            try out.writeAll(", ");
+            try graph.y.macro(out, "$2", graph.height);
+            try out.print(" @\ndefine x_{s} @ \t", .{coord});
+            try graph.x.macro(out, "$1", graph.width);
+            try out.print(" @\ndefine y_{s} @ \t", .{coord});
+            try graph.y.macro(out, "$1", graph.height);
+            try out.writeAll(" @\n");
+        }
+        try out.print("\tframeht = {f}\n\tframewid = {f}\nFrame:\tbox ht frameht wid framewid with .sw at 0,0 ", .{ g(graph.height), g(graph.width) });
+        if (graph.frame[0] == null and graph.frame[1] == null and graph.frame[2] == null and graph.frame[3] == null) try out.writeByte('\n') else {
+            try out.writeAll("invis\n");
+            for ([_]Str{ "nw to Frame.ne", "sw to Frame.se", "sw to Frame.nw", "se to Frame.ne" }, graph.frame) |edge, desc| {
+                try out.print("\tline from Frame.{s}", .{edge});
+                if (desc) |style_str| try out.print(" {s}", .{style_str});
+                try out.writeByte('\n');
+            }
+        }
+        if (graph.auto != 0 and graph.data) {
+            const x = graph.x;
+            const y = graph.y;
+            try out.print("Autoticks:\t# x {f}..{f}, y {f}..{f};   xt {f},{f}, yt {f},{f}, xq,xm = {f},0, yq,ym = {f},0\n", .{ g(x.low), g(x.high), g(y.low), g(y.high), g(x.tmin), g(x.tmax), g(y.tmin), g(y.tmax), g(x.q), g(y.q) });
+            try graph.automatic(out, x, 3);
+            try graph.automatic(out, y, 12);
+        }
+        try out.print("{s}\n] {s}\n", .{ text, graph.placement });
+    }
+    fn description(graph: *Graph, l: *Lexer) !Str {
+        const s = style(l.peek()) orelse return "";
+        _ = l.take();
+        if (number(l.peek())) return std.fmt.allocPrint(graph.alloc, "{s} {f}", .{ s, g(try graph.val(l)) });
+        return s;
+    }
+    fn axisLabel(graph: *Graph, l: *Lexer) !void {
+        const bit = side(l.peek());
+        if (bit != 0) _ = l.take();
+        var width: usize = 0;
+        var n: usize = 0;
+        var shift = pic.P{};
+        var text = Writer.Allocating.init(graph.alloc);
+        while (l.peek().len != 0) {
+            const s = l.take();
+            if (string(s)) {
+                width = @max(width, s.len - 2);
+                n += 1;
+                try text.writer.print(" {s}", .{s});
+            } else if (eq(s, "left")) shift.x -= try graph.val(l) else if (eq(s, "right")) shift.x += try graph.val(l) else if (eq(s, "up")) shift.y += try graph.val(l) else if (eq(s, "down")) shift.y -= try graph.val(l);
+        }
+        try graph.body.writeAll("\ttextht = 0.166667\n");
+        if (bit >= 4) try graph.body.print("\ttextwid = {f}\n", .{g(f(width) / 15)});
+        try graph.body.print("Label:\tbox invis wid 0 ht {d}*textht{s}", .{ n, text.written() });
+        try graph.body.writeAll(switch (bit) {
+            4 => " wid textwid with .e at Frame.w - (0.2,0)",
+            8 => " wid textwid with .w at Frame.e + (0.2,0)",
+            2 => " with .s at Frame.n + (0,2 * textht)",
+            else => " with .n at Frame.s - (0,2 * textht)",
+        });
+        if (shift.x != 0 or shift.y != 0) try graph.body.print(" + ({f},{f})", .{ g(shift.x), g(shift.y) });
+        try graph.body.writeByte('\n');
+    }
+    fn ticks(graph: *Graph, l: *Lexer, grid: bool) !void {
+        var sides: u8 = 0;
+        var inward = grid;
+        var length: f64 = 0.1;
+        var line_style: Str = "";
+        var list: std.ArrayList(Tick) = .empty;
+        while (l.peek().len != 0) {
+            const word = l.peek();
+            if (side(word) != 0) {
+                sides |= side(l.take());
+                continue;
+            }
+            if (style(word) != null) {
+                line_style = try graph.description(l);
+                continue;
+            }
+            if (l.accept("off")) {
+                graph.auto &= ~@as(u8, if (sides == 0) 15 else sides);
+                return;
+            }
+            if (eq(word, "in") or eq(word, "out")) {
+                inward = eq(l.take(), "in");
+                if (number(l.peek())) length = try graph.val(l);
+                continue;
+            }
+            if (l.accept("from")) {
+                var x = try graph.val(l);
+                try l.expect("to");
+                const end = try graph.val(l);
+                const has_by = l.accept("by");
+                const multiply = has_by and l.accept("*");
+                const step = if (has_by) try graph.val(l) else 1;
+                while (x <= end + 0.001 * step) {
+                    if (list.items.len >= 200) return error.TooManyTicks;
+                    try list.append(graph.alloc, .{ .v = x });
+                    const next_x = if (multiply) x * step else x + step;
+                    if (next_x <= x) break;
+                    x = next_x;
+                }
+                break;
+            }
+            if (l.accept("at")) {
+                while (l.peek().len != 0) {
+                    const v = try graph.val(l);
+                    const tag = if (string(l.peek())) l.take() else "";
+                    try list.append(graph.alloc, .{ .v = v, .label = if (tag.len == 0) null else tag[1 .. tag.len - 1] });
+                    if (!l.accept(",")) break;
+                }
+                continue;
+            }
+            return error.InvalidTicks;
+        }
+        if (sides == 0) sides = 1;
+        if (sides & 3 != 0) graph.auto &= ~@as(u8, 3);
+        if (sides & 12 != 0) graph.auto &= ~@as(u8, 12);
+        if (list.items.len == 0) {
+            graph.auto |= sides;
+            if (inward) graph.inside |= sides;
+            return;
+        }
+        if (grid) try graph.body.print("Grid_{s}:\n", .{graph.coord}) else try graph.body.print("Ticks_{s}:\n\tticklen = {f}\n", .{ graph.coord, g(length) });
+        for (list.items) |t| {
+            if (sides & 3 != 0) graph.x.add(t.v);
+            if (sides & 12 != 0) graph.y.add(t.v);
+            try graph.tick(graph.body, sides, if (inward) sides else 0, grid, line_style, t, inward, true);
+        }
+        graph.data = true;
+    }
+    pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64) !void {
+        try graph.body.print("# for {s} from {f} to {f} by {c} {f} \n", .{ key, g(from), g(to), op, g(by) });
+    }
+    pub fn parse(graph: *Graph, l: *Lexer, depth: usize) anyerror!void {
+        if (depth > 40) return error.TooDeep;
+        while (l.peek().len != 0) {
+            if (l.accept(";")) continue;
+            if (eq(l.peek(), "graph") and depth == 0) return;
+            if (try graph.expr.control(graph, l, l.peek(), depth, false)) continue;
+            const start = l.rest;
+            while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
+            try graph.statement(trim(start[0 .. start.len - l.rest.len]));
+        }
+    }
+    fn statement(graph: *Graph, s: Str) !void {
+        var l = Lexer{ .rest = s };
+        const op = l.take();
+        if (op.len == 0) return;
+        graph.code = true;
+        if (number(op)) return graph.row(s);
+        if (l.accept("=")) {
+            const v = try graph.val(&l);
+            try graph.expr.vars.map.put(graph.alloc, op, v);
+            if (eq(op, "margin")) graph.margin = v else if (eq(op, "frameht")) graph.height = v else if (eq(op, "framewid")) graph.width = v;
+            return;
+        }
+        if (eq(op, "frame")) {
+            while (l.peek().len != 0) {
+                if (l.accept("ht") or l.accept("height")) graph.height = try graph.val(&l) else if (l.accept("wid") or l.accept("width")) graph.width = try graph.val(&l) else {
+                    const bit = side(l.peek());
+                    if (bit != 0) _ = l.take();
+                    if (style(l.peek()) == null) return error.InvalidStyle;
+                    const line_style = try graph.description(&l);
+                    if (bit == 0) graph.frame = @splat(line_style) else graph.frame[
+                        switch (bit) {
+                            2 => @as(usize, 0),
+                            1 => 1,
+                            4 => 2,
+                            else => 3,
+                        }
+                    ] = line_style;
+                }
+            }
+        } else if (eq(op, "coord")) {
+            graph.data = true;
+            graph.index = 0;
+            while (l.peek().len != 0) {
+                const word = l.take();
+                if (eq(word, "x") or eq(word, "y")) {
+                    const axis = if (word[0] == 'x') &graph.x else &graph.y;
+                    const a = try graph.val(&l);
+                    _ = l.accept(",");
+                    const b = try graph.val(&l);
+                    axis.low = @min(a, b);
+                    axis.high = @max(a, b);
+                    axis.explicit = true;
+                    graph.margin = 0;
+                } else if (eq(word, "log")) {
+                    if (l.accept("x")) graph.x.log = true else if (l.accept("y")) graph.y.log = true else {
+                        graph.x.log = true;
+                        graph.y.log = true;
+                    }
+                } else if (std.ascii.isUpper(word[0])) graph.coord = word else if (!eq(word, ",")) return error.InvalidCoordinate;
+            }
+        } else if (eq(op, "draw") or eq(op, "new")) {
+            if (eq(op, "new")) {
+                graph.index = 0;
+                graph.started = false;
+            }
+            if (l.peek().len != 0 and std.ascii.isUpper(l.peek()[0])) graph.coord = l.take();
+            graph.series = if (style(l.peek()) != null) try graph.description(&l) else null;
+            graph.marker = if (string(l.peek())) l.take() else null;
+        } else if (eq(op, "next")) {
+            if (l.peek().len != 0 and std.ascii.isUpper(l.peek()[0])) graph.coord = l.take();
+            _ = l.accept("at");
+            const xy = try graph.pair(&l);
+            try graph.next(xy, if (style(l.peek()) != null) try graph.description(&l) else graph.series orelse "");
+        } else if (eq(op, "label")) return graph.axisLabel(&l) else if (eq(op, "ticks") or eq(op, "grid")) return graph.ticks(&l, eq(op, "grid")) else if (eq(op, "line") or eq(op, "arrow")) {
+            var line_style = try graph.description(&l);
+            _ = l.accept("from");
+            const a = try graph.pair(&l);
+            try l.expect("to");
+            const b = try graph.pair(&l);
+            if (style(l.peek()) != null) line_style = try graph.description(&l);
+            try graph.body.print("{s} {s} from {s} to {s}\n", .{ op, line_style, a, b });
+        } else if (eq(op, "circle")) {
+            var radius: f64 = 0;
+            if (l.accept("rad") or l.accept("radius")) radius = try graph.val(&l);
+            _ = l.accept("at");
+            const xy = try graph.pair(&l);
+            if (l.accept("rad") or l.accept("radius")) radius = try graph.val(&l);
+            if (radius > 0) try graph.body.print("circle rad {f} at {s}\n", .{ g(radius), xy }) else try graph.body.print("\"\\s-3\\(ob\\s0\" at {s}\n", .{xy});
+        } else if (eq(op, "pic")) try graph.body.print("{s}\n", .{trim(l.rest)}) else if (eq(op, "plot") or string(op)) {
+            if (string(op)) l.rest = s;
+            if (string(l.peek())) {
+                const text = l.take();
+                try l.expect("at");
+                const xy = try graph.pair(&l);
+                try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ text, xy });
+            } else {
+                const v = try graph.val(&l);
+                const format = if (string(l.peek())) l.take() else "";
+                try l.expect("at");
+                const xy = try graph.pair(&l);
+                if (format.len > 0) {
+                    var buffer = Writer.Allocating.init(graph.alloc);
+                    const fmt = try Format.parse(format[1 .. format.len - 1]);
+                    try fmt.print(&buffer.writer, v, false);
+                    return graph.body.print("\"{s}\" at {s}\n", .{ std.mem.trimEnd(u8, buffer.written(), "\n"), xy });
+                }
+                try graph.body.print("\"{s}{f}\" at {s}\n", .{ if (v < 0) "\\" else "", g(v), xy });
+            }
+        } else return error.UnknownStatement;
+    }
+};
+const Context = struct {
+    io: Io,
+    alloc: Alloc,
+    out: *Writer,
+    lib: ?Str,
+    vars: pic.Variables = .{},
+    defs: @import("pic/expand.zig").Definitions = .{},
+    fn picture(c: *Context, source: Str) !void {
+        const a = c.alloc;
+        var body = Writer.Allocating.init(a);
+        const template = Graph{ .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars } };
+        var graph = template;
+        const data = try c.defs.expand(c.io, a, source, 0);
+        var input = Lexer{ .rest = data };
+        while (input.peek().len != 0) {
+            if (input.accept(";")) continue;
+            if (input.accept("graph")) {
+                try graph.render(c.out, body.written());
+                body.clearRetainingCapacity();
+                graph = template;
+                graph.name = input.take();
+                const start = input.rest;
+                while (input.peek().len != 0 and !eq(input.peek(), ";")) _ = input.take();
+                graph.placement = start[0 .. start.len - input.rest.len];
+                continue;
+            }
+            try graph.parse(&input, 0);
+        }
+        try graph.render(c.out, body.written());
+    }
+    fn process(c: *Context, data: Str, name: Str) !void {
+        try c.out.print(".lf 1 {s}\n", .{name});
+        var rest = data;
+        var n: usize = 0;
+        var drawing: ?Str = null;
+        while (rest.len != 0) {
+            const before = rest;
+            const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+            const line = rest[0..end];
+            rest = rest[@min(end + 1, rest.len)..];
+            n += 1;
+            if (drawing) |source| {
+                if (!std.mem.startsWith(u8, line, ".G2")) continue;
+                try c.picture(source[0 .. source.len - before.len]);
+                try c.out.print(".PE\n.lf {d}\n", .{n + 1});
+                drawing = null;
+            } else if (std.mem.startsWith(u8, line, ".G1")) {
+                try c.out.print(".PS{s}\nscale = 1\n.lf {d}\n", .{ line[3..], n + 1 });
+                if (c.lib) |lib| {
+                    const source = Io.Dir.cwd().readFileAlloc(c.io, lib, c.alloc, .unlimited) catch @embedFile("data/grap.defines");
+                    _ = try c.defs.expand(c.io, c.alloc, source, 0);
+                    try c.out.print(".lf 1 {s}\n.lf {d} {s}\n", .{ lib, n, name });
+                    c.lib = null;
+                }
+                drawing = rest;
+            } else try c.out.writeAll(before[0 .. before.len - rest.len]);
+        }
+        if (drawing != null) return error.MissingEnd;
+    }
+};
+pub fn run(io: Io, gpa: Alloc, root: ?Str, args: []const [:0]const u8, out: *Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = Context{ .io = io, .alloc = a, .out = out, .lib = try std.fs.path.join(a, &.{ root orelse ".", "lib", "grap.defines" }) };
+    var files = false;
+    for (args) |arg| {
+        if (eq(arg, "-l")) {
+            c.lib = null;
+            continue;
+        }
+        if (arg.len > 0 and arg[0] == '-') continue;
+        files = true;
+        try c.process(try Io.Dir.cwd().readFileAlloc(io, arg, a, .unlimited), arg);
+    }
+    if (!files) {
+        var buf: [8192]u8 = undefined;
+        var input = Io.File.stdin().readerStreaming(io, &buf);
+        try c.process(try input.interface.allocRemaining(a, .unlimited), "-");
+    }
+    return 0;
+}
+test "grap numeric series and ticks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    var c = Context{ .io = std.testing.io, .alloc = a, .out = &out.writer, .lib = null };
+    try c.process(".G1\n1 2\n2 4\n.G2\n", "-");
+    try std.testing.expect(std.mem.find(u8, out.written(), "define xy_gg @ \t(($1)-(0.93))*2.63158, (($2)-(1.86))*0.877193 @") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "box invis wid 0 ht 1*textht \"\\(bu\" at xy_gg(2,4)\n\n] \n.PE\n.lf 5\n"));
+}

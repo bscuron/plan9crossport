@@ -1,0 +1,463 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+// Character spacing classes and predefined names from Plan 9 eqn.
+const spacing = [_][11]u8{
+    .{ 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 0 },
+    .{ 1, 0, 1, 1, 1, 1, 1, 2, 2, 2, 0 },
+    .{ 1, 1, 0, 1, 1, 1, 1, 3, 2, 1, 0 },
+    .{ 1, 1, 1, 0, 1, 1, 1, 2, 2, 2, 0 },
+    .{ 1, 1, 1, 1, 1, 2, 1, 2, 3, 3, 0 },
+    .{ 2, 2, 2, 1, 1, 1, 1, 2, 3, 3, 0 },
+    .{ 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 0 },
+    .{ 2, 2, 2, 2, 2, 2, 3, 2, 3, 2, 0 },
+    .{ 3, 3, 1, 2, 2, 3, 2, 3, 0, 1, 1 },
+    .{ 1, 1, 1, 1, 1, 1, 1, 2, 2, 0, 0 },
+    .{ 4, 4, 4, 4, 4, 4, 4, 4, 5, 4, 1 },
+};
+const names = [_]struct { Str, Str }{
+    .{ ">=", "\\(>=" },
+    .{ "<=", "\\(<=" },
+    .{ "==", "\\(==" },
+    .{ "!=", "\\(!=" },
+    .{ "+-", "\\(+-" },
+    .{ "->", "\\(->" },
+    .{ "<-", "\\(<-" },
+    .{ "inf", "\\(if" },
+    .{ "infinity", "\\(if" },
+    .{ "partial", "\\(pd" },
+    .{ "half", "\\f1\\(12\\fP" },
+    .{ "prime", "\\f1\\v'.5m'\\s+3\\(fm\\s-3\\v'-.5m'\\fP" },
+    .{ "dollar", "\\f1$\\fP" },
+    .{ "nothing", "" },
+    .{ "times", "\\(mu" },
+    .{ "del", "\\(gr" },
+    .{ "grad", "\\(gr" },
+    .{ "approx", "\\v'-.2m'\\z\\(ap\\v'.25m'\\(ap\\v'-.05m'" },
+    .{ "cdot", "\\v'-.3m'.\\v'.3m'" },
+    .{ "...", "\\v'-.25m'\\ .\\ .\\ .\\ \\v'.25m'" },
+    .{ ",...,", "\\f1,\\fP\\ .\\ .\\ .\\ \\f1,\\fP\\|" },
+    .{ "alpha", "α" },
+    .{ "ALPHA", "Α" },
+    .{ "beta", "β" },
+    .{ "BETA", "Β" },
+    .{ "gamma", "γ" },
+    .{ "GAMMA", "Γ" },
+    .{ "delta", "δ" },
+    .{ "DELTA", "Δ" },
+    .{ "epsilon", "ε" },
+    .{ "EPSILON", "Ε" },
+    .{ "omega", "ω" },
+    .{ "OMEGA", "Ω" },
+    .{ "lambda", "λ" },
+    .{ "LAMBDA", "Λ" },
+    .{ "mu", "μ" },
+    .{ "MU", "Μ" },
+    .{ "nu", "ν" },
+    .{ "NU", "Ν" },
+    .{ "theta", "θ" },
+    .{ "THETA", "Θ" },
+    .{ "phi", "φ" },
+    .{ "PHI", "Φ" },
+    .{ "pi", "π" },
+    .{ "PI", "Π" },
+    .{ "sigma", "σ" },
+    .{ "SIGMA", "Σ" },
+    .{ "xi", "ξ" },
+    .{ "XI", "Ξ" },
+    .{ "zeta", "ζ" },
+    .{ "ZETA", "Ζ" },
+    .{ "iota", "ι" },
+    .{ "IOTA", "Ι" },
+    .{ "eta", "η" },
+    .{ "ETA", "Η" },
+    .{ "kappa", "κ" },
+    .{ "KAPPA", "Κ" },
+    .{ "rho", "ρ" },
+    .{ "RHO", "Ρ" },
+    .{ "tau", "τ" },
+    .{ "TAU", "Τ" },
+    .{ "omicron", "ο" },
+    .{ "OMICRON", "Ο" },
+    .{ "upsilon", "υ" },
+    .{ "UPSILON", "Υ" },
+    .{ "psi", "ψ" },
+    .{ "PSI", "Ψ" },
+    .{ "chi", "χ" },
+    .{ "CHI", "Χ" },
+    .{ "and", "\\f1and\\fP" },
+    .{ "for", "\\f1for\\fP" },
+    .{ "if", "\\f1if\\fP" },
+    .{ "Re", "\\f1Re\\fP" },
+    .{ "Im", "\\f1Im\\fP" },
+    .{ "sin", "\\f1sin\\fP" },
+    .{ "cos", "\\f1cos\\fP" },
+    .{ "tan", "\\f1tan\\fP" },
+    .{ "arc", "\\f1arc\\fP" },
+    .{ "sinh", "\\f1sinh\\fP" },
+    .{ "coth", "\\f1coth\\fP" },
+    .{ "tanh", "\\f1tanh\\fP" },
+    .{ "cosh", "\\f1cosh\\fP" },
+    .{ "lim", "\\f1lim\\fP" },
+    .{ "log", "\\f1log\\fP" },
+    .{ "ln", "\\f1ln\\fP" },
+    .{ "max", "\\f1max\\fP" },
+    .{ "min", "\\f1min\\fP" },
+    .{ "exp", "\\f1exp\\fP" },
+    .{ "det", "\\f1det\\fP" },
+};
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn starts(a: Str, b: Str) bool {
+    return std.mem.startsWith(u8, a, b);
+}
+fn has(s: Str, c: u8) bool {
+    return std.mem.findScalar(u8, s, c) != null;
+}
+fn pad(n: u8) Str {
+    return ([_]Str{ "", "\\^", "\\|", "\\|\\^", "\\|\\|", "\\|\\|\\^" })[n];
+}
+fn rounded(n: f64) f64 {
+    return if (@abs(n) < 0.0000005) 0 else @round(n * 1000000) / 1000000;
+}
+const Box = struct {
+    id: usize,
+    height: f64,
+    base: f64 = 0,
+    left: u8 = 0,
+    right: u8 = 0,
+    fn combine(b: *Box, r: Box, w: *Io.Writer) !void {
+        const base = @max(b.base, r.base);
+        b.height = base + @max(b.height - b.base, r.height - r.base);
+        b.base = base;
+        try w.print(".as {d} \"{s}\\*({d}\n", .{ b.id, pad(spacing[b.right][r.left]), r.id });
+        b.right = r.right;
+    }
+    fn width(b: Box, w: *Io.Writer) !void {
+        try w.print(".nr {d} 0\\w'\\s+0\\*({d}'\n", .{ b.id, b.id });
+    }
+    fn over(b: *Box, r: Box, w: *Io.Writer) !void {
+        const tmp = r.id + 1;
+        try b.width(w);
+        try r.width(w);
+        try w.print(".nr {d} \\n({d}\n.if \\n({d}>\\n({d} .nr {d} \\n({d}\n.nr {d} \\n({d}+0.5m\n", .{ tmp, b.id, r.id, tmp, tmp, r.id, tmp, tmp });
+        const down = rounded(r.height - r.base - 0.3);
+        const up = rounded(0.6 + b.base);
+        try w.print(".ds {d} \\v'{d}m'\\h'\\n({d}u-\\n({d}u/2u'\\*({d}\\v'{d}m'\\\n", .{ b.id, down, tmp, r.id, r.id, -down });
+        try w.print("\\h'-\\n({d}u-\\n({d}u/2u'\\v'{d}m'\\*({d}\\v'{d}m'\\\n", .{ r.id, b.id, -up, b.id, up });
+        try w.print("\\h'-\\n({d}u-\\n({d}u/2u+0.1m'\\v'-0.3m'\\l'\\n({d}u-0.2m'\\h'0.1m'\\v'0.3m'\n", .{ tmp, b.id, tmp });
+        b.base = r.height - 0.3;
+        b.height += r.height + 0.3;
+    }
+    fn shift(b: *Box, r: Box, sup: bool, w: *Io.Writer) !void {
+        const top = b.height - b.base;
+        const shift_by = rounded(if (sup) -0.4 * top - r.base else b.base + 0.2);
+        const gap = if (sup and b.right == 8) @as(u8, 4) else if (sup and b.right != 2 and b.right != 9) @max(1, spacing[b.right][r.left]) else @max(2, spacing[b.right][r.left]);
+        try w.print(".as {d} \\v'{d}m'\\s-3{s}\\*({d}\\s+3\\^\\v'{d}m'\n", .{ b.id, shift_by, pad(gap), r.id, -shift_by });
+        if (sup) {
+            b.height += @max(0, r.height - 0.6 * top);
+            b.right = r.right;
+        } else {
+            b.base = shift_by + r.base;
+            b.height = @max(top + b.base, r.height);
+            b.right = 0;
+        }
+    }
+};
+fn class(c: u8, font: u8) u8 {
+    if (std.ascii.isDigit(c)) return 3;
+    if (std.ascii.isAlphabetic(c)) return if (font != '2') 1 else switch (c) {
+        'f' => 8,
+        'j' => 9,
+        else => 2,
+    };
+    return switch (c) {
+        '(', '[' => 4,
+        ')', ']' => 5,
+        '/' => 6,
+        '=', '+', '-', '>', '<' => 7,
+        '|' => 10,
+        else => 0,
+    };
+}
+fn setFont(w: *Io.Writer, prev: *u8, font: u8) !void {
+    if (prev.* == font) return;
+    if (prev.* != 0) try w.writeAll("\\fP");
+    try w.print("\\f{c}", .{font});
+    prev.* = font;
+}
+fn text(w: *Io.Writer, b: *Box, token: Str, font: u8) !void {
+    for ([_]Str{ "sum", "prod", "union", "inter" }, [_]Str{ "*S", "*P", "cu", "ca" }) |op, code| {
+        if (eq(token, op)) {
+            b.height += 0.3;
+            b.base = 0.3;
+            return w.print(".ds {d} \\|\\v'.3m'\\s+5\\({s}\\s-5\\v'-.3m'\\|\n", .{ b.id, code });
+        }
+    }
+    if (eq(token, "int")) {
+        b.height = 1.61;
+        b.base = 0.3;
+        return w.print(".ds {d} \\v'.1m'\\s+4\\(is\\s-4\\v'-.1m'\n", .{b.id});
+    }
+    try w.print(".ds {d} \"", .{b.id});
+    if (starts(token, "\"")) {
+        if (std.mem.find(u8, token, "\\f") != null) return w.print("{s}\n", .{token[1..]});
+        return w.print("\\f{c}{s}\\fP\n", .{ font, token[1..] });
+    }
+    if (eq(token, "~")) return w.writeAll("\\ \n");
+    if (eq(token, "^")) return w.writeAll("\\|\n");
+    if (eq(token, "\t")) return w.writeAll("\\t\n");
+    for (names) |name| if (eq(token, name[0])) return w.print("{s}\n", .{name[1]});
+    var prev: u8 = 0;
+    var i: usize = 0;
+    while (i < token.len) {
+        const c = token[i];
+        const kind = class(c, font);
+        if (i == 0) b.left = kind else if (c != '.') {
+            const shim = pad(spacing[b.right][kind]);
+            if (shim.len > 0) {
+                try setFont(w, &prev, font);
+                try w.writeAll(shim);
+            }
+        }
+        b.right = kind;
+        const roman = std.ascii.isDigit(c) or has(":;!%?()[],", c) or (c == '.' and prev == '1');
+        try setFont(w, &prev, if (roman and font == '2') '1' else font);
+        i += 1;
+        if (i < token.len and ((has("<>", c) and token[i] == '=') or (c == '<' and token[i] == '-') or (c == '-' and token[i] == '>'))) {
+            try w.print("\\({c}{c}", .{ c, token[i] });
+            i += 1;
+            continue;
+        }
+        switch (c) {
+            '=' => try w.writeAll("\\(eq"),
+            '+' => try w.writeAll("\\(pl"),
+            '-' => try w.writeAll("\\(mi"),
+            '\'' => try w.writeAll("\\(fm"),
+            '|' => try w.writeAll("\\v'.17m'\\z|\\v'-.17m'\\|"),
+            else => {
+                const n: usize = if (c == '\\' and i < token.len and token[i] == '(') 4 else @import("utf.zig").decode(token[i - 1 ..]).?.width;
+                const end = @min(token.len, i - 1 + n);
+                try w.writeAll(token[i - 1 .. end]);
+                i = end;
+            },
+        }
+    }
+    try w.writeAll("\\fP\n");
+}
+const Parser = struct {
+    ctx: *Context,
+    tokens: []const Str,
+    fn peek(p: *Parser) Str {
+        return if (p.tokens.len == 0) "" else p.tokens[0];
+    }
+    fn take(p: *Parser) !Str {
+        if (p.tokens.len == 0) return error.ExpectedExpression;
+        const word = p.tokens[0];
+        p.tokens = p.tokens[1..];
+        return word;
+    }
+    fn unit(p: *Parser, id: usize, level: u8, font: u8, prec: u8, scale: f64) anyerror!Box {
+        if (level >= 64 or id >= 98) return error.ExpressionTooDeep;
+        const word = try p.take();
+        var b = Box{ .id = id, .height = scale };
+        const w = p.ctx.out;
+        if (eq(word, "{")) {
+            b = try p.sequence(id, level + 1, font, scale);
+            if (!eq(try p.take(), "}")) return error.MissingBrace;
+        } else if (eq(word, "sqrt")) {
+            b = try p.unit(id, level + 1, font, 2, scale);
+            b.height = 1.15 * @floor(10.5 * b.height / scale + 0.99) * scale / 10;
+            try w.print(".as {d} \\|\n", .{id});
+            try b.width(w);
+            if (!p.ctx.radical) try w.writeAll(".af 10 01\n");
+            p.ctx.radical = true;
+            try w.print(".nr 10 {d:.3}u*\\n(.su/10\n", .{9.2 * b.height});
+            try w.print(".ds {d} \\v'{d}m'\\s(\\n(10\\(sr\\l'\\n({d}u\\(rn'\\s0\\v'{d}m'\\h'-\\n({d}u'\\^\\*({d}\n", .{ id, rounded(b.base), id, rounded(-b.base), id, id });
+        } else if (eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
+            b = try p.unit(id, level + 1, if (word[0] == 'b') '3' else if (word[0] == 'r') '1' else '2', 3, scale);
+        } else try text(w, &b, word, font);
+        while (p.tokens.len > 0) {
+            const op = p.peek();
+            if (eq(op, "over") and prec < 2) {
+                _ = try p.take();
+                const right = try p.unit(id + 1, level + 1, font, 2, scale);
+                try b.over(right, w);
+            } else if ((eq(op, "sub") or eq(op, "sup")) and prec < 3) {
+                _ = try p.take();
+                const right = try p.unit(id + 1, level + 1, font, 3, @max(0.4, scale - 0.3));
+                try b.shift(right, eq(op, "sup"), w);
+            } else break;
+        }
+        return b;
+    }
+    fn sequence(p: *Parser, id: usize, level: u8, font: u8, scale: f64) anyerror!Box {
+        var b = try p.unit(id, level, font, 0, scale);
+        while (p.tokens.len > 0 and !eq(p.peek(), "}")) {
+            const right = try p.unit(id + 1, level, font, 0, scale);
+            try b.combine(right, p.ctx.out);
+        }
+        return b;
+    }
+};
+const Context = struct {
+    a: Allocator,
+    out: *Io.Writer,
+    radical: bool = false,
+    delim: Str = "",
+    suppress: bool = false,
+    defs: std.StringHashMapUnmanaged(Str) = .empty,
+    fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Str)) anyerror!void {
+        if (depth > 24 or tokens.items.len > 100000) return error.DefinitionTooDeep;
+        var s = input;
+        while (s.len > 0) {
+            if (has(" \n\r", s[0])) {
+                s = s[1..];
+                continue;
+            }
+            if (has("{}~^\t", s[0])) {
+                try tokens.append(ctx.a, s[0..1]);
+                s = s[1..];
+                continue;
+            }
+            if (s[0] == '"') {
+                var i: usize = 1;
+                while (i < s.len and s[i] != '"') : (i += 1) if (s[i] == '\\' and i + 1 < s.len) {
+                    i += 1;
+                };
+                try tokens.append(ctx.a, s[0..i]);
+                s = s[@min(i + 1, s.len)..];
+                continue;
+            }
+            const end = std.mem.findAny(u8, s, "{}~^\t \n\r\"") orelse s.len;
+            const token = s[0..end];
+            s = s[end..];
+            if (eq(token, "delim")) {
+                s = std.mem.trimStart(u8, s, " \t\n");
+                if (starts(s, "off")) {
+                    ctx.delim = "";
+                    s = s[3..];
+                } else if (s.len >= 2) {
+                    ctx.delim = s[0..2];
+                    s = s[2..];
+                } else return error.BadDelimiter;
+            } else if (eq(token, "define") or eq(token, "tdefine") or eq(token, "ndefine")) {
+                s = std.mem.trimStart(u8, s, " \t\n");
+                const n = std.mem.findAny(u8, s, " \t\n") orelse return error.BadDefinition;
+                const key = s[0..n];
+                s = std.mem.trimStart(u8, s[n..], " \t\n");
+                if (s.len == 0) return error.BadDefinition;
+                const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse return error.BadDefinition;
+                if (!eq(token, "ndefine")) try ctx.defs.put(ctx.a, key, s[1 .. stop + 1]);
+                s = s[stop + 2 ..];
+            } else if (ctx.defs.get(token)) |definition| try ctx.lex(definition, depth + 1, tokens) else try tokens.append(ctx.a, token);
+        }
+    }
+    fn emit(ctx: *Context, input: Str, id: usize) !bool {
+        var tokens: std.ArrayList(Str) = .empty;
+        try ctx.lex(input, 0, &tokens);
+        if (tokens.items.len == 0) return false;
+        var parser = Parser{ .ctx = ctx, .tokens = tokens.items };
+        const b = try parser.sequence(id, 0, '2', 1);
+        if (parser.tokens.len > 0) return error.UnbalancedBraces;
+        const up = rounded(b.height - b.base - 1.2);
+        const down = rounded(b.base - 0.2);
+        const w = ctx.out;
+        if (up > 0.01 or down > 0.01) {
+            try w.print(".ds {d} ", .{id});
+            if (up > 0.01) try w.print("\\x'0-{d}m'", .{up});
+            try w.print("\\*({d}", .{id});
+            if (down > 0.01) try w.print("\\x'{d}m'", .{down});
+            try w.writeByte('\n');
+        }
+        if (id == 11) {
+            try w.print(".if {d}m>\\n(.v .ne {d}m\n.rn 11 10\n", .{ rounded(b.height), rounded(b.height) });
+            if (!ctx.suppress) try w.writeAll("\\&\\*(10\n");
+        }
+        return true;
+    }
+    fn process(ctx: *Context, file: Str, input: Str) !void {
+        const w = ctx.out;
+        try w.print(".lf 1 {s}\n", .{file});
+        var lines = std.mem.splitScalar(u8, input, '\n');
+        var n: usize = 0;
+        while (lines.next()) |line| {
+            if (lines.index == null and line.len == 0) break;
+            n += 1;
+            if (starts(line, ".EQ")) {
+                try w.print("{s}\n", .{line});
+                var expression = Io.Writer.Allocating.init(ctx.a);
+                while (lines.next()) |part| {
+                    n += 1;
+                    if (starts(part, ".EN")) {
+                        _ = try ctx.emit(expression.written(), 11);
+                        try w.print("{s}\n.lf {d}\n", .{ part, n + 1 });
+                        break;
+                    }
+                    try expression.writer.print("{s}\n", .{part});
+                } else return error.MissingEquationEnd;
+            } else if (ctx.delim.len == 2 and has(line, ctx.delim[0])) {
+                try w.writeAll(".rm 11 \n");
+                var rest = line;
+                while (std.mem.findScalar(u8, rest, ctx.delim[0])) |i| {
+                    if (i != 0) try w.print(".as 11 \"{s}\n", .{rest[0..i]});
+                    rest = rest[i + 1 ..];
+                    const stop = std.mem.findScalar(u8, rest, ctx.delim[1]) orelse return error.UnclosedEquation;
+                    if (try ctx.emit(rest[0..stop], 12)) try w.print(".as 11 \\*(12\n.lf {d}\n", .{n});
+                    rest = rest[stop + 1 ..];
+                    if (ctx.delim.len != 2) break;
+                }
+                if (rest.len > 0) try w.print(".as 11 \"{s}\n", .{rest});
+                try w.print("\\*(11\n.lf {d}\n", .{n + 1});
+            } else {
+                if (starts(line, ".lf ")) {
+                    var fields = std.mem.tokenizeAny(u8, line[4..], " \t");
+                    if (fields.next()) |num| n = std.fmt.parseInt(usize, num, 10) catch n;
+                }
+                try w.print("{s}\n", .{line});
+            }
+        }
+    }
+};
+pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = Context{ .a = a, .out = out };
+    var args = argv;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        switch (arg[1]) {
+            'e' => ctx.suppress = true,
+            'd' => {
+                if (arg.len != 4) return error.Usage;
+                ctx.delim = arg[2..4];
+            },
+            'T' => {},
+            else => return error.Usage,
+        }
+    }
+    const paths: []const [:0]const u8 = if (args.len == 0) &.{"-"} else args;
+    for (paths) |path| {
+        const input = if (eq(path, "-")) blk: {
+            var buf: [8192]u8 = undefined;
+            var reader = Io.File.stdin().readerStreaming(io, &buf);
+            break :blk try reader.interface.allocRemaining(a, .unlimited);
+        } else try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+        try ctx.process(path, input);
+    }
+    return 0;
+}
+test "equation operators, definitions and recursion limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var ctx = Context{ .a = a, .out = &w.writer };
+    try ctx.process("-", ".EQ\ndefine halfx / x over 2 /\nhalfx + y sup 3\n.EN\n");
+    try std.testing.expect(std.mem.find(u8, w.written(), ".nr 13 \\n(11") != null);
+    try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define xx /xx/ xx", 11));
+}
