@@ -579,6 +579,13 @@ compare mapd guyou -m -g -b -t -
 compare mapd square -m -g -b -t -
 compare mapd hex -m -g 30 -b
 compare mapd tetra -m -g 30 -b
+compare mapd tetra -m -b 90 0 -90 0 -g 30
+compare mapd orthographic -m -b -10 -10 40 40 -g 30 -t -
+compare mapd perspective 2 -m -p 0 0 30 -g 30
+compare mapd mercator -m -b -l -20 20 140 -140 -g 10
+printf '0 165\n0 175\n0 -180\n0 -175\n0 -165\n0 0\n' > "$tmp/input"
+compare mapd mercator -m -b -l -20 20 140 220 -g 10 -t -
+compare mapd rectangular 0 -m -b -l -20 20 -220 -140 -g 10 -t -
 printf '2024 4 8 0 0\n40 74 0\n' > "$tmp/input"
 compare astro -dl
 compare astro -djpl
