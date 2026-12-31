@@ -21,8 +21,13 @@ def check(example, *options):
 
 
 examples = [
+    'int a[]={1,2,3};\n',
+    'int a[][2]={{1,2},{3,4}};\n',
+    'struct S {int x;int y;};\nstruct S a[]={{1,2},{3,4}};\n',
+    'char *x[]={"a","b","c",0};\n',
     'unsigned long x;char *p;long long *f(int a, int b){return a*b;}\n',
     'int main(int argc,char **argv){return 0;}\n',
+    'void f(){int a[]={1,2};if(a[0])x++;else y--;}\n',
     'void f(){if(a)if(b)x++;else y--;else z--;}\n',
     'void f(){for(i=0;i<n;i++)x+=a[i];}\n',
     'void f(){do{x++;}while(x<5);}\n',
@@ -36,11 +41,14 @@ examples = [
     'void f(){int *p;x=*p;y=&x;z=(int)-x;return -x;}\n',
     'void f(){if(a&&b||c)z=1;else if(y)z=2;else z=3;}\n',
     'void f(){\n#ifdef OK\nx=1;\n#endif\ny=2;\n}\n',
+    'typedef struct A{int a;char *s;}A;\n',
     'struct Node {struct Node *next;char *text;};\n',
+    'enum {A=1,B,C};\n',
     'void f(){if(x){y();}else if(z){a();}else{b();}}\n',
     'void f(){x = a + b + c + d + e + f + g + h + i + j + k;}\n',
     'int f(){\n\t/* first\n\t * second */\n\tx=1;\n}\n',
     'int f(){x++;/* comment */}\n',
+    'static int pairs[][2] = {\n{1, 2},\n{3, 4},\n};\n',
     '#include <u.h>\nint f(int a,int b){if(a){x=1;y=2;}else{x=3;}return a+b;}\nvoid g(){puts("};");return;}\n',
 ]
 
@@ -48,3 +56,8 @@ for source in examples:
     check(source)
     check(source, "-s")
     check(source, "-j")
+    check(source, "-s", "-l40")
+
+nested = "void f(){if(a){if(b){if(c){if(d){x++;}}}}}\n"
+check(nested, "-l40")
+check(nested, "-s", "-l", "40")

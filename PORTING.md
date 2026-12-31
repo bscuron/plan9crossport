@@ -141,10 +141,10 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (matches Brdline limits, embedded NUL handling, numeric prefixes and missing-file diagnostics. Timezone limitations as for date) |
 | `src/cmd/cat.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
-| `src/cmd/cb` | 5 | Partial (initializer nesting, comments, whitespace and long-line wrapping may differ) |
+| `src/cmd/cb` | 5 | Partial (strict and joined layout, nested control flow, array initializers, labels, comments, long operators and folding compared with plan9port. Deep initializers, typedefs and whitespace edge cases remain) |
 | `src/cmd/cleanname.c` | 1 | Partial |
 | `src/cmd/cmp.c` | 1 | Partial |
-| `src/cmd/col.c` | 1 | Partial |
+| `src/cmd/col.c` | 1 | Partial (reverse and half feeds, 128-line history, tab stops and legacy single-byte overstrikes compared with plan9port. Non-ASCII overstrikes can produce invalid UTF-8 as in the reference. Zig grows past the original 800-byte line limit) |
 | `src/cmd/comm.c` | 1 | Partial |
 | `src/cmd/compress` | 2 | Implemented compress, uncompress and zcat with interactive overwrite, atomic output, timestamps and best-effort Unix ownership |
 | `src/cmd/core.c` | 1 | Partial (ELF core summaries, Linux NT_PRPSINFO, COREDIR and newest-first listings. Other formats and non-core diagnostics pending) |
