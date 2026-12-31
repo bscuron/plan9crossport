@@ -341,6 +341,52 @@ def thumb_top(im):
     return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
 
 
+def erase(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        script = ("stty -echo; while [ ! -f trigger ]; do sleep .1; done; "
+                  "wintext >seen")
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "108x47", "/bin/sh", "-c",
+                         record_listener + script + wait_for_done], cwd=cwd, env=env,
+                        stdin=sp.DEVNULL)
+        try:
+            time.sleep(.8)
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+
+            def thumb(stage, expected):
+                time.sleep(.2)
+                top = thumb_top(screen.snapshot("erase-" + stage))
+                check(top == expected, f"Unexpected scrollbar after {stage}, got {top}")
+
+            screen.type("abcdefghij" * 3 + "abcdefg")
+            thumb("wrapped", 38)
+            control(screen, "h")
+            thumb("backspace", 38)
+            control(screen, "u")
+            thumb("line", 38)
+            screen.escape()
+            thumb("hold", 38)
+            (cwd / "trigger").touch()
+            for _ in range(50):
+                if (cwd / "seen").exists() and (cwd / "seen").read_bytes():
+                    break
+                time.sleep(.1)
+            check((cwd / "seen").read_bytes() == b"abcdefghij" * 3 + b"a", "Ctrl-U crossed the frame origin")
+            control(screen, "e")
+            thumb("motion", 44)
+            screen.type("xy")
+            thumb("typed", 43)
+            control(screen, "w")
+            thumb("word", 43)
+            screen.type("z")
+            thumb("again", 44)
+        finally:
+            (cwd / "trigger").touch()
+            finish(proc, cwd)
+
+
 def scrollbar(screen):
     def thumb(label):
         return thumb_top(screen.snapshot(label))
@@ -602,6 +648,7 @@ if __name__ == "__main__":
         held_input(root)
         held_input(root, raw_send=True)
         cooked_input(root)
+        erase(root)
         plumbing(root)
         raw_input(root)
         raw_input(root, custom_interrupt=True)
