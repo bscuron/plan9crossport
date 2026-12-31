@@ -1,5 +1,5 @@
 // bzip2 block encoder. Cyclic suffixes are sorted by doubling prefix
-// lengths. A block uses one frequency model duplicated for both groups.
+// lengths. Adaptive Huffman tables encode groups of 50 symbols.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -94,9 +94,9 @@ fn least(weights: []const u32) usize {
     return result;
 }
 
-fn lengthsFor(symbols: []const u16, lengths: []u8) void {
-    var freq: [258]u32 = @splat(1);
-    for (symbols) |sym| freq[sym] += 1;
+fn lengthsFor(counts: []const u32, lengths: []u8) void {
+    var freq: [258]u32 = undefined;
+    for (counts, 0..) |n, i| freq[i] = @max(n, 1);
     var parent: [515]usize = undefined;
     var weights: [515]u32 = undefined;
     while (true) {
@@ -120,7 +120,108 @@ fn lengthsFor(symbols: []const u16, lengths: []u8) void {
             max = @max(max, len.*);
         }
         if (max <= 20) return;
-        for (&freq) |*w| w.* = 1 + w.* / 2;
+        for (freq[0..lengths.len]) |*w| w.* = 1 + w.* / 2;
+    }
+}
+
+const Model = struct {
+    lengths: [258]u8 = @splat(15),
+    codes: [258]u32 = undefined,
+    frequency: [258]u32 = @splat(0),
+
+    fn emit(m: *Model, b: *Bits, alphabet: usize) !void {
+        const lengths = m.lengths[0..alphabet];
+        var width = lengths[0];
+        try b.put(5, width);
+        for (lengths) |w| {
+            while (width < w) : (width += 1) try b.put(2, 2);
+            while (width > w) : (width -= 1) try b.put(2, 3);
+            try b.put(1, 0);
+        }
+        var code: u32 = 0;
+        for (1..21) |bits| {
+            code <<= 1;
+            for (lengths, 0..) |w, i| if (w == bits) {
+                m.codes[i] = code;
+                code += 1;
+            };
+        }
+    }
+};
+
+fn modelCount(n: usize) usize {
+    return switch (n) {
+        0...199 => 2,
+        200...599 => 3,
+        600...1199 => 4,
+        1200...2399 => 5,
+        else => 6,
+    };
+}
+
+// Split the initial alphabet into ranges of roughly equal weight. Each
+// refinement assigns a group of 50 symbols to its cheapest Huffman table,
+// then rebuilds the tables from the symbols they have been assigned.
+fn train(models: []Model, selectors: []u8, symbols: []const u16, alphabet: usize) void {
+    var counts: [258]usize = @splat(0);
+    for (symbols) |symbol| counts[symbol] += 1;
+    var first: usize = 0;
+    var remaining = symbols.len;
+    for (0..models.len) |i| {
+        const left = models.len - i;
+        const target = remaining / left;
+        var end = first;
+        var weight: usize = 0;
+        while (end < alphabet and weight < target) : (end += 1) weight += counts[end];
+        if (end > first + 1 and left > 1 and i % 2 == 1) {
+            end -= 1;
+            weight -= counts[end];
+        }
+        @memset(models[left - 1].lengths[first..end], 0);
+        remaining -= weight;
+        first = end;
+    }
+    for (0..4) |_| {
+        for (models) |*m| @memset(m.frequency[0..alphabet], 0);
+        for (selectors, 0..) |*selector, i| {
+            const chunk = symbols[i * 50 .. @min(symbols.len, i * 50 + 50)];
+            var best: usize = 0;
+            var cost: usize = std.math.maxInt(usize);
+            for (models, 0..) |*m, j| {
+                var total: usize = 0;
+                for (chunk) |symbol| total += m.lengths[symbol];
+                if (total < cost) {
+                    cost = total;
+                    best = j;
+                }
+            }
+            selector.* = @intCast(best);
+            for (chunk) |symbol| models[best].frequency[symbol] += 1;
+        }
+        for (models) |*m| lengthsFor(m.frequency[0..alphabet], m.lengths[0..alphabet]);
+    }
+}
+
+fn encodeSymbols(alloc: Allocator, b: *Bits, symbols: []const u16, alphabet: usize) !void {
+    var storage: [6]Model = @splat(.{});
+    const models = storage[0..modelCount(symbols.len)];
+    const selectors = try alloc.alloc(u8, (symbols.len + 49) / 50);
+    defer alloc.free(selectors);
+    train(models, selectors, symbols, alphabet);
+    try b.put(3, models.len);
+    try b.put(15, selectors.len);
+    var order = [_]u8{ 0, 1, 2, 3, 4, 5 };
+    for (selectors) |sel| {
+        const index = std.mem.findScalar(u8, &order, sel).?;
+        for (0..index) |_| try b.put(1, 1);
+        try b.put(1, 0);
+        @memmove(order[1 .. index + 1], order[0..index]);
+        order[0] = sel;
+    }
+    for (models) |*m| try m.emit(b, alphabet);
+    for (symbols, 0..) |sym, i| {
+        const m = &models[selectors[i / 50]];
+        try b.put(@intCast(m.lengths[sym]), m.codes[sym]);
     }
 }
 
@@ -165,31 +266,7 @@ fn writeBlock(alloc: Allocator, b: *Bits, block: []const u8, crc: u32) !void {
     zeroes(symbols, &len, pending);
     symbols[len] = @intCast(n + 1);
     len += 1;
-    var lengths: [258]u8 = undefined;
-    lengthsFor(symbols[0..len], lengths[0 .. n + 2]);
-    const selectors = (len + 49) / 50;
-    try b.put(3, 2);
-    try b.put(15, selectors);
-    for (0..selectors) |_| try b.put(1, 0);
-    for (0..2) |_| {
-        var width = lengths[0];
-        try b.put(5, width);
-        for (lengths[0 .. n + 2]) |w| {
-            while (width < w) : (width += 1) try b.put(2, 2);
-            while (width > w) : (width -= 1) try b.put(2, 3);
-            try b.put(1, 0);
-        }
-    }
-    var codes: [258]u32 = undefined;
-    var code: u32 = 0;
-    for (1..21) |width| {
-        code <<= 1;
-        for (lengths[0 .. n + 2], 0..) |w, i| if (w == width) {
-            codes[i] = code;
-            code += 1;
-        };
-    }
-    for (symbols[0..len]) |sym| try b.put(@intCast(lengths[sym]), codes[sym]);
+    try encodeSymbols(alloc, b, symbols[0..len], n + 2);
 }
 
 pub fn encode(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: u8) !void {
@@ -230,4 +307,14 @@ pub fn encode(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: u8) !voi
     try b.put(48, 0x177245385090);
     try b.put(32, combined);
     if (b.len != 0) try b.put(8 - b.len, 0);
+}
+
+test "bzip2 chooses different tables as symbol distributions change" {
+    var symbols: [400]u16 = undefined;
+    for (&symbols, 0..) |*symbol, i| symbol.* = @intCast((i / 50) % 2);
+    var selectors: [8]u8 = undefined;
+    var models: [3]Model = @splat(.{});
+    train(&models, &selectors, &symbols, 3);
+    try std.testing.expect(selectors[0] != selectors[1]);
+    for (selectors, 0..) |value, i| try std.testing.expectEqual(selectors[i % 2], value);
 }
