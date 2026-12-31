@@ -216,7 +216,11 @@ const Compiler = struct {
         defer p.depth -= 1;
         const pre = try p.increment();
         var left = try p.primary();
-        if (pre) |op| left = .{ .code = try p.join(&.{ left.code, op, "d", left.store orelse return error.Syntax }) } else if (try p.increment()) |op| left = .{ .code = try p.join(&.{ left.code, "d", op, left.store orelse return error.Syntax }) };
+        if (pre) |op| {
+            left = .{ .code = try p.join(&.{ left.code, op, "d", left.store orelse return error.Syntax }) };
+        } else if (left.store) |dest| {
+            if (try p.increment()) |op| left = .{ .code = try p.join(&.{ left.code, "d", op, dest }) };
+        }
         while (precedence(p.token) >= min) {
             const op = try p.take();
             const level = precedence(op);
@@ -633,7 +637,7 @@ test "bc stacked assignments, quoted delimiters and lexical quit" {
 
 test "bc syntax recovery retains same-line expressions and counts accepted newlines" {
     const t = std.testing;
-    var input = Io.Reader.fixed("1<2\nabc\n3+\n1+*4\n1.2.3\n1 && 2\nx=+1\n1\r\n12\n");
+    var input = Io.Reader.fixed("1<2\nabc\n3+\n1+*4\n1.2.3\n1 && 2\nx=+1\n1\r\n12\n2++3\n");
     var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
     var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
@@ -660,6 +664,8 @@ test "bc syntax recovery retains same-line expressions and counts accepted newli
         \\c[syntax error:7, <nil>]pc
         \\
         \\ 12 ps.
+        \\c[syntax error:9, <nil>]pc
+        \\ 3 ps.
         \\
     , out.written());
 }
