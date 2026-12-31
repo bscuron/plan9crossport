@@ -250,7 +250,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tcs` | 45 | Partial (all named character sets recognized, JIS detection, TUNE combinations, malformed inputs and diagnostics differ) |
 | `src/cmd/tee.c` | 1 | Partial |
 | `src/cmd/test.c` | 1 | Partial |
-| `src/cmd/time.c` | 1 | Partial (uses host search path. Win32 process CPU counters verified under Wine. Signal behavior pending) |
+| `src/cmd/time.c` | 1 | Partial (uses host search path. Win32 process CPU counters verified under Wine. POSIX signal names match Plan 9 wait. Parent tolerates Ctrl-C while waiting. Core dump suffix pending) |
 | `src/cmd/touch.c` | 1 | Partial |
 | `src/cmd/tpic` | 21 | Partial (TeX layout backend, labels, shapes, milliinch scaling, dashed strokes, dotted discs, .ps pen changes and zero-extent coordinates. Advanced pic syntax pending) |
 | `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
