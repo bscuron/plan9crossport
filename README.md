@@ -367,7 +367,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   and dumpdir controls. This port skips those records on load. The
   original Acme may execute them, so only load trusted sessions there.
 - **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
-  `Font` to switch the current file between them.
+  `Font` to switch the current file between them. To choose another
+  font for one window, write `font /mnt/font/Fixed/24/font` to its
+  `ctl` file. `font fix` and `font var` return to the configured pair.
 
 ### Windows rio
 

@@ -62,6 +62,7 @@ const Dump = @import("acmedump.zig");
 const Window = struct {
     name_len: usize = 0,
     fixed: bool = false,
+    custom: ?*CustomFont = null,
     frame_width: ?i32 = null,
     crlf: bool = false,
     stamp: ?Stamp = null,
@@ -93,6 +94,7 @@ const Window = struct {
     nomark: bool = false,
     join_next: bool = false,
 
+    const CustomFont = struct { face: Font, name: Str, tab: i32 };
     const Change = struct {
         at: usize,
         continued: bool = false,
@@ -155,6 +157,43 @@ const Window = struct {
             if (if (redo) w.revision == w.changes.items.len or !w.changes.items[w.revision].continued else !c.continued) break;
         }
     }
+    fn clearFont(w: *Window, a: Alloc) void {
+        if (w.custom) |custom| {
+            custom.face.deinit();
+            a.destroy(custom);
+            w.custom = null;
+        }
+    }
+    fn fontName(w: *Window, h: *Host) Str {
+        return if (w.custom) |custom| custom.name else h.fonts[@intFromBool(w.fixed)];
+    }
+    fn tabWidth(w: *Window, h: *Host) i32 {
+        return if (w.custom) |custom| custom.tab else h.tabs[@intFromBool(w.fixed)];
+    }
+    fn setFont(w: *Window, h: *Host, request: Str) !void {
+        if (request.len == 0 or std.mem.indexOfAny(u8, request, "\x00\r\n") != null) return error.BadFont;
+        const fix = std.mem.startsWith(u8, request, "fix ");
+        const variable = std.mem.startsWith(u8, request, "var ");
+        const font_path = if (fix or variable) request[4..] else request;
+        if (eq(font_path, "fix") or eq(font_path, "var") or eq(font_path, h.fonts[0]) or eq(font_path, h.fonts[1])) {
+            w.fixed = eq(font_path, "fix") or eq(font_path, h.fonts[1]);
+            w.clearFont(h.a);
+            return;
+        }
+        if (eq(font_path, w.fontName(h))) return;
+        // Resolve and measure before changing the current face. Keep a
+        // stable address for the font arena and its lazily loaded subfonts.
+        const custom = try h.a.create(CustomFont);
+        errdefer h.a.destroy(custom);
+        custom.face = try Font.openAt(h.io, h.a, h.root, font_path);
+        errdefer custom.face.deinit();
+        if (custom.face.height > 290) return error.FontTooLarge;
+        custom.tab = try h.measureTab(&custom.face);
+        custom.name = try custom.face.arena.allocator().dupe(u8, font_path);
+        w.clearFont(h.a);
+        w.custom = custom;
+        w.fixed = !variable;
+    }
     fn clearDump(w: *Window, a: Alloc) void {
         if (w.dump_command) |text| a.free(text);
         if (w.dump_dir) |dir| a.free(dir);
@@ -163,6 +202,7 @@ const Window = struct {
     }
     fn deinit(w: *Window, a: Alloc) void {
         w.clearDump(a);
+        w.clearFont(a);
         w.resetHistory(a);
         w.changes.deinit(a);
         w.tag.deinit(a);
@@ -288,7 +328,7 @@ const Window = struct {
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
-        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), h.fonts[@intFromBool(w.fixed)], @as(u32, @intCast(h.tabs[@intFromBool(w.fixed)])), @intFromBool(w.revision != 0), @intFromBool(w.revision < w.changes.items.len) });
+        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), w.fontName(h), @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.revision != 0), @intFromBool(w.revision < w.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -311,8 +351,7 @@ const Window = struct {
                 const menu = if (eq(line, "menu")) View.menu else " Del Snarf |";
                 try w.tag.replaceRange(h.a, w.name_len, w.bar() - w.name_len, menu);
             } else if (std.mem.startsWith(u8, line, "font ")) {
-                const face = line[5..];
-                if (eq(face, "fix") or eq(face, h.fonts[1])) w.fixed = true else if (eq(face, "var") or eq(face, h.fonts[0])) w.fixed = false else return error.BadFont;
+                try w.setFont(h, line[5..]);
             } else if (std.mem.startsWith(u8, line, "dump ") or std.mem.startsWith(u8, line, "dumpdir ")) {
                 const directory = line[4] == 'd';
                 const text = line[if (directory) @as(usize, 8) else 5..];
@@ -332,6 +371,7 @@ const Window = struct {
                 h.logWindow(w, "del");
                 w.deleted = true;
                 w.clearDump(h.a);
+                w.clearFont(h.a);
                 w.resetHistory(h.a);
                 w.body.clearAndFree(h.a);
                 w.tag.clearAndFree(h.a);
@@ -425,6 +465,8 @@ const Host = struct {
     a: Alloc,
     user: Str,
     fonts: [2]Str = .{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" },
+    root: Str = "src",
+    tabstop: u16 = 4,
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
     show_window: ?u32 = null,
@@ -447,6 +489,9 @@ const Host = struct {
     log_entries: [256]?Str = @splat(null),
     log_end: u64 = 0,
     log_readers: usize = 0,
+    fn measureTab(h: *Host, face: *Font) !i32 {
+        return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
+    }
     fn clearLog(h: *Host) void {
         for (&h.log_entries) |*slot| {
             if (slot.*) |text| h.a.free(text);
@@ -509,7 +554,10 @@ const Host = struct {
             w.dump_id = record.id;
             w.column = record.column;
             w.dump_top = record.percent;
-            w.fixed = record.font.len != 0;
+            if (record.font.len != 0) w.setFont(h, record.font) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                w.fixed = true;
+            };
             if (mark < record.tag.len) {
                 w.tag.shrinkRetainingCapacity(w.name_len);
                 for (record.tag[mark..]) |c| try w.tag.append(h.a, if (c == 0xff) '\n' else c);
@@ -1053,10 +1101,6 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     }
     const state = if (load_file) |file| try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) else null;
     defer if (state) |data| a.free(data);
-    if (state) |data| {
-        if (rest.len != 0) return error.Usage;
-        try h.load(data);
-    }
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
     const runner = try std.fs.path.join(a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
@@ -1064,12 +1108,17 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     h.command_bin = runner;
     h.command_env = env;
     const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
+    h.root = root;
+    h.tabstop = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
+    if (state) |data| {
+        if (rest.len != 0) return error.Usage;
+        try h.load(data);
+    }
     var main_font = try Font.openAt(io, a, root, h.fonts[0]);
     defer main_font.deinit();
     var alt_font = try Font.openAt(io, a, root, h.fonts[1]);
     defer alt_font.deinit();
-    const tabs = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
-    for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = @max(1, try face.runeWidth('0')) *| @as(i32, if (tabs == 0) 4 else tabs);
+    for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = try h.measureTab(face);
     const display = env.get("PLAN9_DISPLAY") orelse "";
     const graphical = (@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env);
     for (rest) |arg| {
@@ -1256,7 +1305,7 @@ const View = struct {
                 const body = w.body.items;
                 try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ kind, i, if (stored) ordinal else if (external) 0 else w.id, if (external) 0 else runes(body[0..w.dot.start]), if (external) 0 else runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
                 if (stored) try out.print("{d:>11} ", .{runes(body)});
-                if (w.fixed) try out.writeAll(h.fonts[1]);
+                if (w.fixed or w.custom != null) try out.writeAll(w.fontName(h));
                 try out.writeByte('\n');
                 try w.ctl(h, out, false);
                 for (w.tag.items) |c| try out.writeByte(if (c == '\n') 0xff else c);
@@ -1550,7 +1599,7 @@ const View = struct {
         if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
             v.warning = @errorName(err);
         };
-        if (eq(cmd, "Font")) w.fixed = !w.fixed;
+        if (eq(cmd, "Font")) return w.setFont(v.host, if (w.fixed) "var" else "fix");
         if (eq(cmd, "Del")) {
             w.control(v.host, "del") catch |err| {
                 v.warning = @errorName(err);
@@ -1578,9 +1627,12 @@ const View = struct {
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
         return rect;
     }
+    fn bodyFont(v: *View, w: *Window) *Font {
+        return if (w.custom) |custom| &custom.face else if (w.fixed) v.alternate else v.font;
+    }
     fn bodyFrame(v: *View, w: *Window, rect: draw.Rectangle) !Frame {
-        var f = try Frame.init(v.host.a, if (w.fixed) v.alternate else v.font, rect);
-        f.maxtab = v.host.tabs[@intFromBool(w.fixed)];
+        var f = try Frame.init(v.host.a, v.bodyFont(w), rect);
+        f.maxtab = w.tabWidth(v.host);
         f.join_crlf = true;
         errdefer f.deinit();
         const text = w.body.items;
@@ -1947,7 +1999,7 @@ const View = struct {
     }
     fn scroll(v: *View, w: *Window, down: bool, amount: ?usize) !void {
         const rect = v.bodyArea(@min(v.selected, v.visible() - 1), w);
-        const height = if (w.fixed) v.alternate.height else v.font.height;
+        const height = v.bodyFont(w).height;
         const rows: usize = @intCast(@divTrunc(draw.Dy(rect), height));
         const lines = @min(rows, amount orelse @max(1, rows * 2 / 3));
         if (lines == 0) return;
@@ -2178,7 +2230,7 @@ const View = struct {
                 w.origin = @min(text.len, y * text.len / @as(usize, @intCast(@max(1, draw.Dy(r)))));
                 while (w.origin > 0 and text[w.origin - 1] != '\n') w.origin -= 1;
             } else {
-                const n = y / @as(usize, @intCast(if (w.fixed) v.alternate.height else v.font.height));
+                const n = y / @as(usize, @intCast(v.bodyFont(w).height));
                 try v.scroll(w, (pressed & 4 != 0) != v.host.reverse_scroll, n);
             }
             return;
@@ -2897,7 +2949,10 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     const original = try v.newWindow();
     try original.replace(&h, zero, "λΨ\r\nαβ");
     original.dot = .{ .start = 2, .end = 4 };
-    original.fixed = true;
+    try original.control(&h, "font /mnt/font/Fixed/24/font");
+    try t.expectEqualStrings("/mnt/font/Fixed/24/font", original.fontName(&h));
+    try t.expectError(error.FileNotFound, original.control(&h, "font does-not-exist.font"));
+    try t.expectEqualStrings("/mnt/font/Fixed/24/font", original.fontName(&h));
     try original.write(&h, .tag, "Other\nLines");
     try v.split();
     const second = try v.current();
@@ -2933,6 +2988,11 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try t.expectEqualStrings(original.tag.items, loaded.tag.items);
     try t.expectEqual(original.dot, loaded.dot);
     try t.expect(loaded.fixed and loaded.dirty and loaded.crlf);
+    try t.expectEqualStrings(original.fontName(&h), loaded.fontName(&restored));
+    try t.expectEqual(original.tabWidth(&h), loaded.tabWidth(&restored));
+    try t.expect(v.bodyFont(loaded) != v.alternate);
+    try v.execute(loaded, "Font");
+    try t.expectEqual(v.font, v.bodyFont(loaded));
     try t.expectEqualStrings("updated", restored.get(2).?.body.items);
     try t.expectEqualStrings(file, try restored.get(2).?.path());
 }
