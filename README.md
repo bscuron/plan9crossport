@@ -389,6 +389,11 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   `Edit D one two` closes their windows. Use `Edit B <command` or
   `Edit D <command` to read a list of names from a local command.
   Press Enter in the Edit prompt to run it.
+  `Edit f` reports the name and status. Use `Edit f newname` to rename
+  a file and `Edit b name` to switch files. `Edit u2` undoes two changes
+  and `Edit u-2` redoes them. `Edit e file` loads a file, `Edit 2r file`
+  replaces line two with its contents and `Edit 2w copy` writes just line
+  two to a new file. Exports refuse to overwrite an existing file.
 - **Run.** Ctrl-R opens the command entry field. You can also select a
   command and its arguments in the body and middle-click the selection.
   Press Enter to run it with rc in the file’s directory. Output appears

@@ -1105,21 +1105,24 @@ test "sam nested changes use the original coordinates" {
     try std.testing.expectEqualStrings("ax\ny\nax\n", e.text);
 }
 
-/// Split a top-level addressed filter from a command explicitly submitted
-/// by the editor user. Process execution stays outside the sam evaluator.
-pub fn addressedFilter(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str) !?struct { where: Range, command: Str } {
-    if (std.mem.indexOfAny(u8, script, "<>|") == null) return null;
+/// Extract top-level I/O only for an explicit editor prompt. The caller
+/// retains control of file identity, overwrite checks and child processes.
+pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str) !?struct { where: Range, command: Str } {
+    if (std.mem.indexOfAny(u8, script, "<>|erw") == null) return null;
     if (dot.start > dot.end or dot.end > text.len) return error.Address;
     var unused = Io.Writer.fixed(&.{});
     var e = Editor{ .a = arena, .scratch = scratch, .text = text, .dot = dot, .out = &unused };
     var p = Parser{ .s = script };
     p.skip();
-    const where = try e.address(&p, dot) orelse dot;
+    const address = try e.address(&p, dot);
     p.skip();
-    return switch (p.peek()) {
-        '<', '>', '|' => .{ .where = where, .command = p.s },
-        else => null,
+    const where = switch (p.peek()) {
+        '<', '>', '|', 'r' => address orelse dot,
+        'w' => address orelse span(0, text.len),
+        'e' => if (address != null) return error.NoAddress else span(0, text.len),
+        else => return null,
     };
+    return .{ .where = where, .command = p.s };
 }
 
 /// Execute a single sam command on the caller's text. The result borrows
