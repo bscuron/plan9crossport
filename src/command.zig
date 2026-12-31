@@ -99,6 +99,7 @@ pub const Command = enum {
     tpic,
     lex,
     yacc,
+    auxpm,
     grep,
     g,
     wc,
