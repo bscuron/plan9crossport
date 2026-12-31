@@ -70,6 +70,7 @@ pub const Command = enum {
     mkindex,
     @"make.index",
     tbl,
+    eqn,
     grep,
     g,
     wc,

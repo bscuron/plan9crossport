@@ -661,3 +661,7 @@ compare mk -f "$tmp/created" absent-target
     compare 9ar rcs "$tmp/libhello.a" "$tmp/hello.o"
     compare 9ar t "$tmp/libhello.a"
 )
+printf 'before\n.EQ\nx + y = 3\n.EN\nafter\n.EQ\nx over y\n.EN\n.EQ\nsqrt { x sup 2 + y }\n.EN\n' > "$tmp/input"
+compare eqn
+printf 'Inline $x+y$ and $alpha beta$.\n' > "$tmp/input"
+compare eqn '-d$$'
