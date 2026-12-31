@@ -273,7 +273,9 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) !u
     defer if (file) |f| f.close(io);
     var buf: [8192]u8 = undefined;
     var fw: Io.File.Writer = undefined;
-    if (file) |f| fw = f.writerStreaming(io, &buf);
+    // A Windows positional header patch also moves the synchronous file
+    // cursor. Keep the next record offset in the writer for named archives.
+    if (file) |f| fw = f.writer(io, &buf);
     var a: Archive = .{ .io = io, .alloc = arena.allocator(), .options = opts, .out = if (file != null) &fw.interface else out, .file = file };
     if (file) |f| a.archive_id = Identity.init(f.handle, (try f.stat(io)).inode);
     for (opts.files) |path| try a.add(path, 0);
@@ -499,7 +501,7 @@ test "ZIP64 descriptors and seekable size patches round-trip through stream extr
         const output = try tmp.dir.createFile(t.io, "output", .{ .read = true });
         defer output.close(t.io);
         var buf: [8192]u8 = undefined;
-        var w = output.writerStreaming(t.io, &buf);
+        var w = if (stream) output.writerStreaming(t.io, &buf) else output.writer(t.io, &buf);
         var m = Member{ .name = "input", .offset = 0, .dir = false, .readonly = false, .wide = true, .date = .{ .time = 0, .date = 0 } };
         var a = Archive{ .io = t.io, .alloc = t.allocator, .options = .{}, .out = &w.interface, .file = if (stream) null else output };
         defer a.members.deinit(t.allocator);
@@ -529,7 +531,7 @@ test "ZIP64 entry count uses locator at the 16-bit sentinel" {
     const output = try tmp.dir.createFile(t.io, "many", .{ .read = true });
     defer output.close(t.io);
     var buf: [8192]u8 = undefined;
-    var w = output.writerStreaming(t.io, &buf);
+    var w = output.writer(t.io, &buf);
     var a = Archive{ .io = t.io, .alloc = t.allocator, .options = .{}, .out = &w.interface, .file = output };
     defer a.members.deinit(t.allocator);
     const dir = Member{ .name = "d/", .offset = 0, .dir = true, .readonly = false, .date = .{ .time = 0, .date = 0 } };
