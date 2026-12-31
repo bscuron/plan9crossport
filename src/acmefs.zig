@@ -847,7 +847,13 @@ const Window = struct {
             } else if (eq(line, "mark") or eq(line, "nomark")) {
                 w.nomark = eq(line, "nomark");
                 w.join_next = false;
-            } else if (std.mem.startsWith(u8, line, "name ")) try w.changeName(h, line[5..]) else return error.BadControl;
+            } else if (std.mem.startsWith(u8, line, "name ")) {
+                // A name supplied by a 9P client is a label. Mail/mbox/
+                // and similar names do not indicate a directory listing.
+                const directory = w.isdir;
+                try w.changeName(h, line[5..]);
+                w.isdir = directory;
+            } else return error.BadControl;
         }
     }
     fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
