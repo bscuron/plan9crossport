@@ -318,15 +318,7 @@ const Session = struct {
                 try s.functions.put(s.a, name, .{ .names = names.items, .body = body[0 .. body.len - p.rest.len - 1] });
                 continue;
             }
-            const first = p.peek();
-            p.silent = false;
-            const result = try p.expr(1, 0, true);
-            if (p.peek().len != 0 and !p.eat(";")) return error.ExpectedSemicolon;
-            const fn_call = result.data == .none or s.functions.contains(first);
-            if (!p.silent and !fn_call and !eq(first, "findsrc") and !eq(first, "file") and !(result.data == .list and result.data.list.len == 0)) {
-                try result.show(s.w, false);
-                try s.w.writeByte('\n');
-            }
+            if (try p.execute(true, 0) != null) return error.ReturnOutsideFunction;
         }
     }
 };
@@ -385,20 +377,78 @@ const Parser = struct {
         defer frame.locals.deinit(p.s.a);
         for (f.names, args) |key, v| try frame.locals.put(p.s.a, key, v);
         while (frame.peek().len != 0) {
-            if (frame.eat(";")) continue;
-            if (frame.eat("local")) {
-                while (true) {
-                    const key = token(&frame.rest);
-                    if (key.len == 0) return error.Syntax;
-                    try frame.locals.put(p.s.a, key, .{});
-                    if (!frame.eat(",")) break;
-                }
-            } else if (frame.eat("return")) {
-                return frame.expr(1, 0, true);
-            } else _ = try frame.expr(1, 0, true);
-            try frame.expect(";");
+            if (try frame.execute(true, 0)) |result| return result;
         }
         return .{};
+    }
+    // Revisit the source of a loop on each iteration. In skipped branches
+    // consume the same grammar without evaluating expressions or assignments.
+    fn execute(p: *Parser, active: bool, depth: u8) anyerror!?Value {
+        if (depth > 64) return error.TooDeep;
+        if (p.eat(";")) return null;
+        if (depth != 0 and p.eat("{")) {
+            while (!p.eat("}")) {
+                if (try p.execute(active, depth + 1)) |result| return result;
+            }
+            return null;
+        }
+        if (p.eat("if")) {
+            const condition = try p.expr(1, 0, active);
+            try p.expect("then");
+            if (try p.execute(active and condition.truth(), depth + 1)) |result| return result;
+            if (p.eat("else")) return p.execute(active and !condition.truth(), depth + 1);
+            return null;
+        }
+        if (p.eat("while")) {
+            const start = p.rest;
+            while (true) {
+                p.rest = start;
+                const condition = try p.expr(1, 0, active);
+                try p.expect("do");
+                const run_body = active and condition.truth();
+                if (try p.execute(run_body, depth + 1)) |result| return result;
+                if (!run_body) return null;
+            }
+        }
+        if (p.eat("loop")) {
+            const lo = try p.expr(1, 0, active);
+            try p.expect(",");
+            const hi = try p.expr(1, 0, active);
+            try p.expect("do");
+            var i: i64 = if (active) try lo.number() else 1;
+            const end: i64 = if (active) try hi.number() else 0;
+            const start = p.rest;
+            while (true) {
+                p.rest = start;
+                if (try p.execute(i <= end, depth + 1)) |result| return result;
+                if (i >= end) break;
+                i += 1;
+            }
+            return null;
+        }
+        if (p.eat("local")) {
+            while (true) {
+                const key = token(&p.rest);
+                if (key.len == 0 or !identifier(key[0])) return error.Syntax;
+                if (active) try p.locals.put(p.s.a, key, .{});
+                if (!p.eat(",")) break;
+            }
+            _ = p.eat(";");
+            return null;
+        }
+        const ret = p.eat("return");
+        const first = p.peek();
+        p.silent = false;
+        const result = try p.expr(1, 0, active);
+        if (p.peek().len != 0 and !p.eat(";")) return error.ExpectedSemicolon;
+        if (!active) return null;
+        if (ret) return result;
+        const fn_call = result.data == .none or p.s.functions.contains(first);
+        if (p.s.depth == 0 and !p.silent and !fn_call and !eq(first, "findsrc") and !eq(first, "file") and !(result.data == .list and result.data.list.len == 0)) {
+            try result.show(p.s.w, false);
+            try p.s.w.writeByte('\n');
+        }
+        return null;
     }
     fn primary(p: *Parser, word: Str, depth: u16, active: bool) anyerror!Value {
         if (word.len == 0) return error.MissingExpression;
@@ -597,4 +647,15 @@ test "Acid function arguments and locals shadow global variables" {
     try s.statement("x=7;defn sq(x){local y; y=x*x; return y;}");
     try s.statement("print(sq(5),x)");
     try std.testing.expectEqualStrings("0x000000190x00000007\n", w.written());
+}
+
+test "Acid stops at return, skips inactive branches and includes both loop endpoints" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var s: Session = .{ .a = a, .w = &w.writer };
+    try s.statement("defn f(n){if n<=1 then return 1; return n*f(n-1);}");
+    try s.statement("i=0;while i<3 do {i=i+1;} loop 2,4 do i=i+1; if 0 then unknown(); else print(f(i));");
+    try std.testing.expectEqualStrings("0x000002d0\n", w.written());
 }

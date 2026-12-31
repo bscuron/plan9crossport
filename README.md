@@ -1128,4 +1128,5 @@ the return value. The `-l file` option reads definitions from a local file.
 `source()` shows the search path and loaded files, `addsrcdir("src")`
 prepends a directory and `print(findsrc("acid.zig")[0])` prints its first line.
 `-m` chooses the architecture directory in that path. Debugging a running
-target, the complete module set and full control flow remain unimplemented.
+target and the complete module set remain unimplemented. Branches,
+`while` and inclusive `loop` statements work in functions and at the prompt.
