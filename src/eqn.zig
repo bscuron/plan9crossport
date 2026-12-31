@@ -120,7 +120,12 @@ fn pad(n: u8) Str {
     return ([_]Str{ "", "\\^", "\\|", "\\|\\^", "\\|\\|", "\\|\\|\\^" })[n];
 }
 fn rounded(n: f64) f64 {
-    return if (@abs(n) < 0.0000005) 0 else @round(n * 1000000) / 1000000;
+    // eqn emits six significant digits for troff dimensions.
+    if (@abs(n) < 0.0000005) return 0;
+    var factor: f64 = 1000000;
+    while (@abs(n) * factor >= 1000000) factor /= 10;
+    while (@abs(n) * factor < 100000) factor *= 10;
+    return @round(n * factor) / factor;
 }
 const Box = struct {
     id: usize,
@@ -500,6 +505,9 @@ const Parser = struct {
         } else if (eq(word, "{")) {
             b = try p.sequence(id, level + 1, font, scale);
             if (!eq(try p.take(), "}")) return error.MissingBrace;
+        } else if (eq(word, "fat")) {
+            b = try p.unit(id, level + 1, font, 4, scale);
+            try w.print(".ds {d} \\*({d}\\h'-\\w'\\*({d}'u+0.05m'\\*({d}\n", .{ b.id, b.id, b.id, b.id });
         } else if (eq(word, "up") or eq(word, "down") or eq(word, "back") or eq(word, "fwd")) {
             const n = std.fmt.parseInt(i32, try p.take(), 10) catch 0;
             b = try p.unit(id, level + 1, font, 4, scale);
@@ -551,11 +559,17 @@ const Parser = struct {
                 const small = @max(0.4, rounded(scale - 0.3));
                 const sup = eq(op, "sup");
                 const right = try p.unit(try p.reserve(), level + 1, font, if (sup) 2 else 3, small);
-                if (!sup and eq(p.peek(), "sup")) {
+                const upper = if (!sup and eq(p.peek(), "sup")) blk: {
                     _ = try p.take();
-                    const upper = try p.unit(try p.reserve(), level + 1, font, 2, small);
-                    try b.paired(right, upper, p, scale, small);
-                    p.release(upper);
+                    break :blk try p.unit(try p.reserve(), level + 1, font, 2, small);
+                } else null;
+                if (eq(word, "int")) {
+                    if (!sup) try w.print(".ds {d} \\h'-0.4m'\\v'0.2m'\\*({d}\\v'-0.2m'\n", .{ right.id, right.id });
+                    if (if (sup) right else upper) |hi| try w.print(".ds {d} \\v'-0.1m'\\h'0.05m'\\*({d}\\v'0.1m'\n", .{ hi.id, hi.id });
+                }
+                if (upper) |hi| {
+                    try b.paired(right, hi, p, scale, small);
+                    p.release(hi);
                 } else try b.shift(right, sup, w, scale, small);
                 p.release(right);
             } else break;
