@@ -1795,7 +1795,7 @@ const View = struct {
                     break;
                 };
                 const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.top);
-                if (stop > w.dump_top) w.weight = @intFromFloat(@max(1, 10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(2 * v.top)))));
+                if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.top))))));
             } else w.column = if (start_directory or std.mem.endsWith(u8, w.tag.items[0..w.name_len], "/guide")) v.ncol - 1 else @min(i / 8, v.ncol - 1);
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
@@ -1874,8 +1874,8 @@ const View = struct {
                 return s;
             }
         }
-        // Reserve room for at least one body line below every file tag.
-        const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - v.bodyTop(i), 2 * v.top)))));
+        // Fit a tag per window and leave room for one body line in the column.
+        const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - v.bodyTop(i) - v.top, v.top)))));
         for (v.host.order.items) |w| {
             if (w.deleted or w.column != col) continue;
             if (s.len < capacity) {
@@ -1900,14 +1900,34 @@ const View = struct {
             if (member == w) index = j;
             weights[j] = member.weight;
         }
+        if (s.len > 1) {
+            // Keep complete tags visible. If a share cannot fit even one
+            // line, return those pixels to the active pane. A zero weight
+            // records a deliberately packed tag across focus changes.
+            const spare = height - v.top * @as(i32, @intCast(s.len));
+            var total: i64 = 0;
+            for (weights[0..s.len]) |weight| total += weight;
+            if (total == 0) {
+                weights[s.active] = 1;
+            } else {
+                var reclaimed: i32 = 0;
+                for (s.windows[0..s.len], 0..) |member, j| {
+                    if (@as(i64, weights[j]) * spare < total * (v.bodyFont(member).height + @as(i32, @intFromBool(j + 1 < s.len)))) {
+                        reclaimed += weights[j];
+                        weights[j] = 0;
+                    }
+                }
+                weights[s.active] += reclaimed;
+            }
+        }
         if (s.len > 1 and s.windows[s.active].zoom == .tags) {
             const spare = height - v.top * @as(i32, @intCast(s.len));
             r.min.y = y + v.top * @as(i32, @intCast(index)) + if (index > s.active) spare else 0;
             r.max.y = r.min.y + v.top + if (index == s.active) spare else 0;
             return r;
         }
-        r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, 2 * v.top));
-        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, 2 * v.top) - 1;
+        r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, v.top));
+        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, v.top) - 1;
         return r;
     }
     fn fileHeight(v: *View, w: *Window) i32 {
@@ -3320,6 +3340,9 @@ const View = struct {
         return true;
     }
     fn reveal(v: *View, w: *Window) !void {
+        const i = @min(v.selected, v.visible() - 1);
+        if (w.id == v.focus and draw.Dy(v.bodyArea(i, w)) < v.bodyFont(w).height)
+            v.growFile(i, w, 1);
         if (w.dot.start < w.origin) w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
         defer frame.deinit();
@@ -3424,24 +3447,24 @@ const View = struct {
         v.warp = draw.Pt(origin.x + 6, origin.y + @divTrunc(v.font.height, 2));
     }
     // Freeze the current pixel heights before changing one divider. A
-    // window's weight measures its spare space beyond its tag and one line.
+    // window's weight measures the space beyond one tag line.
     fn measureStack(v: *View, i: usize, s: Stack) void {
         var weights: [16]i32 = undefined;
         for (s.windows[0..s.len], 0..) |member, j| {
             const r = v.slot(i, member);
-            weights[j] = @max(1, (draw.Dy(r) + @as(i32, @intFromBool(j + 1 < s.len)) - 2 * v.top) * 10);
+            weights[j] = @max(0, (draw.Dy(r) + @as(i32, @intFromBool(j + 1 < s.len)) - v.top) * 10);
         }
         for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
     }
     fn divideFiles(v: *View, upper: *Window, lower: *Window, start: i32, end: i32, y: i32) void {
-        const minimum = 2 * v.top;
+        const minimum = v.top;
         const body = start + v.fileHeight(upper);
         const line = v.bodyFont(upper).height;
         var divider = y;
         if (divider > body) divider -= @mod(divider - body, line);
         const boundary_y = std.math.clamp(divider + 1, start + minimum, @max(start + minimum, end - minimum));
-        upper.weight = @max(1, (boundary_y - start - minimum) * 10);
-        lower.weight = @max(1, (end - boundary_y - minimum) * 10);
+        upper.weight = @max(0, (boundary_y - start - minimum) * 10);
+        lower.weight = @max(0, (end - boundary_y - minimum) * 10);
     }
     fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
         // Closing a window gives its height to the next one, or the
@@ -3449,7 +3472,7 @@ const View = struct {
         v.measureStack(from, s);
         if (s.len > 1) {
             const neighbour = s.windows[if (s.active + 1 < s.len) s.active + 1 else s.active - 1];
-            neighbour.weight += w.weight + 20 * v.top;
+            neighbour.weight += w.weight + 10 * v.top;
             v.columns[w.column] = neighbour.id;
         } else v.columns[w.column] = 0;
         w.column = v.ncol; // omit it from the destination stack until the divider
@@ -3499,6 +3522,7 @@ const View = struct {
             return;
         }
         if (button == 2) {
+            for (s.windows[0..s.len]) |member| member.weight = if (member == w) 1000 else 0;
             w.zoom = .tags;
             return;
         }
@@ -3515,10 +3539,14 @@ const View = struct {
                 if (j >= s.len) continue;
                 const donor = s.windows[j];
                 const unit = 10 * v.bodyFont(donor).height;
-                const available = @divTrunc(donor.weight - 1, unit);
-                const take = @min(want, @divTrunc(available + 1, 2));
-                donor.weight -= take * unit;
-                w.weight += take * unit;
+                const available = @divTrunc(donor.weight - 10 * @as(i32, @intFromBool(j + 1 < s.len)), unit);
+                if (available == 0) continue;
+                const take = @min(want, @max(1, @divTrunc(available, 2)));
+                // colgrow can take the final line. Return the unused
+                // fraction of a line to the growing pane as well.
+                const left = if (take == available) 0 else (available - take) * unit + 10;
+                w.weight += donor.weight - left;
+                donor.weight = left;
                 want -= take;
             }
         }
@@ -4438,7 +4466,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     defer h.deinit();
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 250, 95), draw.XRGB32), .top = font.height + 1 };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 250, 4 * (font.height + 1) + 4), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const first = try v.newWindow();
     const other = try h.create("sheet");
@@ -5149,6 +5177,43 @@ test "Acme square clicks grow, pack to tags and fill one column" {
             else => try t.expectEqualSlices(*Window, &.{ last, middle, first }, v.stack(0).windows[0..3]),
         }
     }
+}
+
+test "Acme crowded columns can grow a tag by taking the final line from a neighbour" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    const top = font.height + 1;
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 8 * top + 6), draw.XRGB32), .top = top };
+    defer v.target.deinit();
+    const panes = [_]*Window{ try v.newWindow(), try v.newWindow(), try v.newWindow(), try v.newWindow() };
+    try v.paint();
+    try t.expectEqual(4, v.stack(0).len);
+    // Upstream colgrow: pack the first pane, click the second twice.
+    // The first click leaves one line above, the second only its tag.
+    for ([_]u32{ 2, 1, 1 }, [_]usize{ 0, 1, 1 }, [_]usize{ 1, 2, 1 }) |button, index, expected| {
+        const y = v.slot(0, panes[index]).min.y + 5;
+        for ([_]u32{ button, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = 5, .y = y, .time = 1 });
+        try v.paint();
+        var bodies: usize = 0;
+        for (panes) |file| {
+            const size = draw.Dy(v.bodyArea(0, file));
+            if (size > 0) {
+                try t.expect(size >= font.height);
+                bodies += 1;
+            }
+        }
+        try t.expectEqual(expected, bodies);
+        try t.expect(draw.Dy(v.bodyArea(0, panes[index])) >= font.height);
+    }
+    try t.expectEqual(0, draw.Dy(v.bodyArea(0, panes[0])));
+    try t.expectEqual(panes[1].id, v.focus);
+    try panes[0].write(&h, .ctl, "show");
+    try t.expect(try v.showRequested());
+    try t.expect(draw.Dy(v.bodyArea(0, panes[0])) >= font.height);
 }
 
 test "Acme event text is included up to 256 runes" {
