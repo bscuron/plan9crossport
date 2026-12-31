@@ -921,12 +921,11 @@ fn drainText(io: Io, requests: *Requests) void {
     requests.close(io);
     while (requests.getOneUncancelable(io)) |stream| stream.close(io) else |_| {}
 }
-fn snapshot(clients: *Io.Group, stream: Io.net.Stream, io: Io, t: *Text, g: *Grid) !void {
+fn snapshot(clients: *Io.Group, stream: Io.net.Stream, io: Io, t: *Text) !void {
     errdefer stream.close(io);
-    // Copy before sending so the editor can continue while the reader drains.
-    const begin = g.lines.items[g.first];
-    const stop = if (g.first + g.rows < g.lines.items.len) g.lines.items[g.first + g.rows] else t.len();
-    const data = try t.encode(begin, stop);
+    // textproc exposes the whole transcript, including queued input.
+    // Copy before sending so editing can continue while the reader drains.
+    const data = try t.encode(0, t.len());
     errdefer t.a.free(data);
     try clients.concurrent(io, sendSnapshot, .{ io, t.a, stream, data });
 }
@@ -1100,15 +1099,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         if (windows) {
             var waiting: [1]Io.net.Stream = undefined;
             if (try requests.get(io, &waiting, 0) != 0) {
-                if (dirty) grid.layout(&text) catch |err| {
-                    waiting[0].close(io);
-                    return err;
-                };
-                try snapshot(&clients, waiting[0], io, &text, &grid);
+                try snapshot(&clients, waiting[0], io, &text);
             }
         } else if (capture) {
-            if (dirty) try grid.layout(&text);
-            try snapshot(&clients, try service.?.listener.accept(io), io, &text, &grid);
+            try snapshot(&clients, try service.?.listener.accept(io), io, &text);
         }
         if (keyboard) switch (try win.event()) {
             .ignored => {
@@ -1301,10 +1295,12 @@ test "queued 9term snapshots accept independently of the window pump" {
     var grid = Grid{ .a = a, .rows = 2, .cols = 80, .tab = 8, .cw = 8, .lh = 12 };
     defer grid.lines.deinit(a);
     try grid.layout(&text);
-    try snapshot(&group, try requests.getOne(io), io, &text, &grid);
+    try t.expectEqual(1, grid.first);
+    try text.insert('!');
+    try snapshot(&group, try requests.getOne(io), io, &text);
     var bytes: [32]u8 = undefined;
     var r = reader.reader(io, &bytes);
-    try t.expectEqualStrings("next\nlast", try r.interface.take(9));
+    try t.expectEqualStrings("first\nnext\nlast!", try r.interface.take(16));
 }
 test "9term OSC directories and hold, completion and nested double clicks" {
     const t = std.testing;

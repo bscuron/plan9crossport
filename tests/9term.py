@@ -35,6 +35,32 @@ def defaults(prefix):
             proc.wait(timeout=5)
 
 
+def transcript(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        lines = b"".join(b"line %03d\n" % i for i in range(72))
+        (cwd / "lines").write_bytes(lines + b"\x1b];work/-host\x07")
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         "cat lines; sleep 1; wintext >seen && touch ready; read done"],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            for _ in range(80):
+                if (cwd / "ready").exists():
+                    break
+                time.sleep(.1)
+            check((cwd / "seen").read_bytes() == lines, "wintext lost scrollback or included title data")
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            title = C.c_char_p()
+            check(screen.x.XFetchName(screen.display, window, C.byref(title)), "Missing title")
+            try:
+                check(title.value == b"work/-host", f"Unexpected 9term title {title.value!r}")
+            finally:
+                screen.x.XFree(title)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 def plumbing(prefix):
     with private_display(prefix) as (screen, env, cwd):
         children = []
@@ -391,6 +417,7 @@ if __name__ == "__main__":
         prefixes.append(Path(os.environ["PLAN9"]).resolve())
     for root in prefixes:
         defaults(root)
+        transcript(root)
         plumbing(root)
         raw_input(root)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
