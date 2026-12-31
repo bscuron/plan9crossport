@@ -1097,6 +1097,7 @@ const View = struct {
     prompt: Prompt = .none,
     entry: Buffer = .empty,
     cursor: usize = 0,
+    tagging: bool = false,
 
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
     const row_text = "Newcol Putall Next Exit Open Look Edit Run Dump";
@@ -1128,6 +1129,7 @@ const View = struct {
         const w = v.host.get(id) orelse return;
         v.selected = w.column;
         v.prompt = .none;
+        v.tagging = false;
         v.focus = id;
         v.columns[v.selected] = id;
         v.anchor = null;
@@ -1384,6 +1386,16 @@ const View = struct {
         if (hit) |point| {
             if (!draw.ptinrect(point, rect)) return;
             const offset = f.charOfPoint(point);
+            if (band == .file and v.buttons & 1 != 0) {
+                if (offset < begin) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
+                const at = w.name_len + advance(commands, 0, offset - begin);
+                const base = w.bar();
+                if (at >= base) {
+                    v.tagging = true;
+                    v.cursor = at - base;
+                }
+                return;
+            }
             if (offset < begin or offset >= f.count() or offset >= begin + commands.len) return;
             if (band == .file) {
                 const at = w.name_len + advance(commands, 0, offset - begin);
@@ -1401,7 +1413,14 @@ const View = struct {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
         }
-        try f.redraw(v.target, .{ .back = 0xeaffffff }, false);
+        const caret = band == .file and v.tagging and w.id == v.focus;
+        if (caret) {
+            const base = w.bar();
+            v.clampTag(w.tag.items[base..]);
+            const pos = begin + runes(w.tag.items[w.name_len .. base + v.cursor]);
+            f.select(pos, pos);
+        }
+        try f.redraw(v.target, .{ .back = 0xeaffffff }, caret);
     }
     fn execute(v: *View, w: *Window, cmd: Str) !void {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
@@ -1530,7 +1549,7 @@ const View = struct {
                 var f = try v.bodyFrame(w, body);
                 defer f.deinit();
                 const end = advance(w.body.items, w.origin, f.count());
-                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w == active and w.dot.start >= w.origin and w.dot.start <= end);
+                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w == active and !v.tagging and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
                 const total = @max(1, w.body.items.len);
@@ -1558,6 +1577,7 @@ const View = struct {
         v.entry.clearRetainingCapacity();
         try v.entry.appendSlice(v.host.a, name);
         v.cursor = name.len;
+        v.tagging = false;
         v.prompt = prompt;
     }
     fn openPath(v: *View, path: Str) !void {
@@ -1732,8 +1752,35 @@ const View = struct {
             },
         }
     }
+    fn clampTag(v: *View, suffix: Str) void {
+        // A 9P client can change the tag between keystrokes.
+        v.cursor = @min(suffix.len, v.cursor);
+        while (v.cursor != 0 and v.cursor < suffix.len and suffix[v.cursor] & 0xc0 == 0x80) v.cursor -= 1;
+    }
+    fn changeEntry(v: *View, w: *Window, lo: usize, hi: usize, insert: Str) !void {
+        const h = v.host;
+        if (v.tagging) {
+            const base = w.bar();
+            const queued = w.events.items.len;
+            errdefer w.events.shrinkRetainingCapacity(queued);
+            if (w.readers != 0) {
+                const q0 = runes(w.tag.items[0 .. base + lo]);
+                if (hi != lo) try w.notify(h, 'K', 'd', q0, q0 + runes(w.tag.items[base + lo .. base + hi]), "");
+                if (insert.len != 0) try w.notify(h, 'K', 'i', q0, q0 + runes(insert), insert);
+            }
+            try w.tag.replaceRange(h.a, base + lo, hi - lo, insert);
+        } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
+        v.cursor = lo + insert.len;
+    }
     fn editEntry(v: *View, w: *Window, k: u32) !void {
-        const text = v.entry.items;
+        const text = if (v.tagging) w.tag.items[w.bar()..] else v.entry.items;
+        if (v.tagging) {
+            v.clampTag(text);
+            if (k == 27 or k == 10 or k == 13) {
+                v.tagging = false;
+                return;
+            }
+        }
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         const insert: Str = switch (k) {
@@ -1749,11 +1796,7 @@ const View = struct {
                 v.prompt = .none;
                 return;
             },
-            21 => {
-                v.entry.clearRetainingCapacity();
-                v.cursor = 0;
-                return;
-            },
+            21 => return v.changeEntry(w, 0, text.len, ""),
             0xf011 => {
                 v.cursor = previous(text, v.cursor);
                 return;
@@ -1773,9 +1816,7 @@ const View = struct {
             8, 127 => {
                 const lo = if (k == 8) previous(text, v.cursor) else v.cursor;
                 const hi = if (k == 127) advance(text, v.cursor, 1) else v.cursor;
-                try v.entry.replaceRange(v.host.a, lo, hi - lo, "");
-                v.cursor = lo;
-                return;
+                return v.changeEntry(w, lo, hi, "");
             },
             22, 0xf100 + 'v' => v.clip.read(v.host.a) catch return,
             32...126, 0xa0...0xefff, 0x10000...0x10ffff => blk: {
@@ -1785,8 +1826,7 @@ const View = struct {
             else => return,
         };
         if (std.mem.indexOfAny(u8, insert, "\x00\r\n") != null) return;
-        try v.entry.insertSlice(v.host.a, v.cursor, insert);
-        v.cursor += insert.len;
+        try v.changeEntry(w, v.cursor, v.cursor, insert);
     }
     fn cursorLeft(text: Str, pos: usize) usize {
         return if (pos >= 2 and eq(text[pos - 2 .. pos], "\r\n")) pos - 2 else previous(text, pos);
@@ -1848,7 +1888,7 @@ const View = struct {
         v.last_click = null;
         const w = try v.current();
         v.warning = "";
-        if (v.prompt != .none) return v.editEntry(w, k);
+        if (v.prompt != .none or v.tagging) return v.editEntry(w, k);
         const text = w.body.items;
         var where = w.dot;
         var buf: [4]u8 = undefined;
@@ -2016,7 +2056,10 @@ const View = struct {
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
-        if (pressed != 0) v.prompt = .none;
+        if (pressed != 0) {
+            v.prompt = .none;
+            v.tagging = false;
+        }
         if (m.buttons & 1 == 0) v.anchor = null;
         if (v.drag != null) return v.dragTag(m);
         if (m.buttons == 0) v.chord = false;
@@ -2046,7 +2089,7 @@ const View = struct {
             const rect = v.area(i, band, w);
             if (band != .row and pressed & 1 != 0 and m.x < rect.min.x + 12) {
                 v.drag = .{ .band = band, .id = w.id, .offset = if (band == .column) m.x - rect.min.x else m.y - rect.min.y };
-            } else if (pressed & 2 != 0) {
+            } else if (pressed & 2 != 0 or (band == .file and pressed & 1 != 0)) {
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
             }
             return;
@@ -2943,4 +2986,34 @@ test "Acme limit=addr scopes forward and backward searches to the open address" 
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 2 }, h.io);
     try w.write(&h, .addr, "/λ/");
     try t.expectEqual(Range{ .start = 5, .end = 7 }, w.addr);
+}
+
+test "Acme file tag accepts live Unicode edits, events and middle-clicks without changing body" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try h.create("λ");
+    const y = 2 * v.top + 3;
+    const x = View.gutter + try font.stringWidth(w.tag.items) + 1;
+    try v.mouse(.{ .buttons = 1, .x = x + 20, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = x + 20, .y = y, .time = 2 });
+    try t.expect(v.tagging);
+    w.readers = 1;
+    try v.key('ψ');
+    try v.paint();
+    try v.key(8);
+    try t.expect(std.mem.startsWith(u8, w.events.items, "Ki"));
+    try t.expect(std.mem.find(u8, w.events.items, "\nKd") != null);
+    w.readers = 0;
+    for ("Font") |c| try v.key(c);
+    try t.expectEqualStrings("λ" ++ View.file_text ++ "Font", w.tag.items);
+    try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 3 });
+    try t.expect(!v.tagging and w.fixed and !w.dirty);
+    try t.expectEqualStrings("", w.body.items);
 }
