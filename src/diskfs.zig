@@ -3,6 +3,12 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+pub const Ext2 = @import("ext2.zig").Ext2;
+pub const User = @import("unixfs.zig").User;
+pub const Handle = @import("unixfs.zig").Handle;
+test {
+    _ = Ext2;
+}
 
 pub const Disk = struct {
     io: Io,
