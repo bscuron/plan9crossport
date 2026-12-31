@@ -217,3 +217,11 @@ restored both on a single Undo. The old port opened +Errors. The new
 port runs each filter with its own winid and directory, checks that
 both inputs are still current and applies the results together.
 `tests/acme-edit.py` drives both cases with button 2 and verifies Redo.
+
+With a two-line file and a one-line second file,
+`Edit X/file|second/ 1w` wrote only the first line of each to disk.
+Only the longer document was dirty and its tag had no Put word.
+In a fresh session `Edit X/file|second/ e source` loaded and renamed
+both documents, opened +Errors for the duplicate name, and showed Undo
+and Put with both dirty bits clear. The reference and Zig index entries
+and file bytes matched in the two private runs.

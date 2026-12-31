@@ -4587,38 +4587,39 @@ const View = struct {
         }
         // Collect the operands per file. Addresses in each file refer to
         // its original contents, even when an earlier read changes length.
-        var reads = false;
-        var processes: usize = 0;
-        var other: ?usize = null;
+        var first: ?usize = null;
+        var count: usize = 0;
         for (buffers, 0..) |f, i| {
             if (f.nested.op == 0) continue;
-            if (f.nested.op == 'r') {
-                reads = true;
-            } else {
-                if (std.mem.findScalar(u8, "<>|", f.nested.op) != null) processes += 1;
-                if (other) |prev| if (buffers[prev].nested.op != f.nested.op or !eq(buffers[prev].nested.arg, f.nested.arg) or processes == 0) return error.MixedCommands;
-                other = i;
-            }
+            if (first) |prev| {
+                const old = buffers[prev].nested;
+                if (old.op != f.nested.op or !eq(old.arg, f.nested.arg)) return error.MixedCommands;
+            } else first = i;
+            count += 1;
         }
-        if (other) |i| {
-            if (reads) return error.MixedCommands;
-            if (processes > 1) return Command.launchBatch(h, windows.items, buffers);
+        if (first) |i| {
             const nested = buffers[i].nested;
             const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
-            const ranges = nested.ranges.items;
-            const win = windows.items[i];
-            if (nested.op == 'e' or nested.op == 'w') {
-                for (ranges) |r| try v.editFileIO(win, r, cmd);
-                return;
+            switch (nested.op) {
+                'w' => {
+                    for (windows.items, buffers) |win, f| {
+                        for (f.nested.ranges.items) |r| try v.editFileIO(win, r, cmd);
+                    }
+                    return;
+                },
+                'e' => return v.reloadEdit(a, windows.items, buffers),
+                'r' => {},
+                else => {
+                    if (count > 1) return Command.launchBatch(h, windows.items, buffers);
+                    const ranges = nested.ranges.items;
+                    return Command.launchRanges(h, windows.items[i], cmd, ranges[0], null, null, .window, ranges, null);
+                },
             }
-            return Command.launchRanges(h, win, cmd, ranges[0], null, null, .window, ranges, null);
-        }
-        if (reads) {
             for (windows.items, buffers) |win, *f| {
                 if (f.nested.op != 'r') continue;
                 const ranges = f.nested.ranges.items;
                 const arg = f.nested.arg;
-                if (buffers.len == 1 and ranges.len == 1) {
+                if (count == 1 and ranges.len == 1) {
                     return v.editFileIO(win, ranges[0], try std.mem.concat(a, u8, &.{ "r ", arg }));
                 }
                 const path = if (arg.len == 0) try win.path() else try v.editPath(win, a, arg);
@@ -4709,6 +4710,33 @@ const View = struct {
         if (w.doc.generation != c.generation) return error.SelectionChanged;
         try v.editFiles(w, c.op, c.bytes.items);
     }
+    fn reloadEdit(v: *View, arena: Alloc, windows: []const *Window, buffers: []const @import("sam.zig").AcmeFile) !void {
+        const h = v.host;
+        const Input = struct { win: *Window, path: Str, file: Window.FileText };
+        var inputs: std.ArrayList(Input) = .empty;
+        try inputs.ensureTotalCapacity(arena, windows.len);
+        defer for (inputs.items) |input| h.a.free(input.file.text);
+        var clean = true;
+        for (windows, buffers) |win, f| {
+            if (f.nested.op == 'e' and !try win.canDiscard(h)) clean = false;
+        }
+        if (!clean) return;
+        for (windows, buffers) |win, f| {
+            if (f.nested.op != 'e') continue;
+            const arg = f.nested.arg;
+            const path = if (arg.len == 0) try arena.dupe(u8, try win.path()) else try v.editPath(win, arena, arg);
+            const info = try Io.Dir.cwd().statFile(h.io, path, .{});
+            if (info.kind != .file) return error.NotRegularFile;
+            inputs.appendAssumeCapacity(.{ .win = win, .path = path, .file = try Window.readText(h, path) });
+        }
+        h.edit_serial += 1;
+        for (inputs.items) |input| {
+            const win = input.win;
+            const before = win.doc.revision;
+            try v.applyFile(win, .{ .start = 0, .end = win.doc.body.items.len }, 'e', input.path, input.file);
+            for (win.doc.changes.items[before..win.doc.revision]) |*change| change.edit_group = h.edit_serial;
+        }
+    }
     fn editFileIO(v: *View, w: *Window, where: Range, cmd: Str) !void {
         const h = v.host;
         const op = cmd[0];
@@ -4729,7 +4757,9 @@ const View = struct {
                 w.doc.stamp = .init(stamp, w.doc.body.items[where.start..where.end]);
                 w.doc.dirty = !whole;
                 w.doc.warned = false;
-                w.doc.saved_revision = if (whole) w.doc.revision else null;
+                // A partial write sets the dirty bit but doesn't advance
+                // putseq, which independently controls the Put tag word.
+                if (whole) w.doc.saved_revision = w.doc.revision;
                 h.logWindow(w, "put");
             }
             return;
@@ -4740,11 +4770,24 @@ const View = struct {
         const info = try Io.Dir.cwd().statFile(h.io, path, .{});
         if (info.kind != .file) return error.NotRegularFile;
         const file = try Window.readText(h, path);
+        defer h.a.free(file.text);
+        try v.applyFile(w, where, op, path, file);
+    }
+    fn applyFile(v: *View, w: *Window, where: Range, op: u8, path: Str, file: Window.FileText) !void {
+        const h = v.host;
+        const same = eq(w.tag.items[0..w.name_len], path);
+        const whole = where.start == 0 and where.end == w.doc.body.items.len;
         const contents = file.text;
-        defer h.a.free(contents);
         const n = contents.len;
         const rename = !same and (op == 'e' or w.name_len == 0);
-        if (rename) try w.changeName(h, path);
+        if (rename) {
+            for (h.windows.items) |other| {
+                if (other.deleted or other.doc == w.doc or !eq(path, other.tag.items[0..other.name_len])) continue;
+                try h.warn("warning: duplicate file name \"{s}\"\n", .{path});
+                break;
+            }
+            try w.changeName(h, path);
+        }
         w.join_next = rename;
         defer w.join_next = false;
         try w.replaceFrom(h, where, contents, 'K');
@@ -4756,7 +4799,9 @@ const View = struct {
             w.doc.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
             w.doc.dirty = file.converted;
             w.doc.warned = false;
-            w.doc.saved_revision = if (w.doc.dirty) null else w.doc.revision;
+            // Edit e updates the file stamp and clears dirty without
+            // recording a Put at the new undo sequence.
+            if (op != 'e') w.doc.saved_revision = if (w.doc.dirty) null else w.doc.revision;
             h.logWindow(w, "get");
         }
     }
@@ -8699,6 +8744,8 @@ test "Acme Edit e r w resolve local addresses and check file identity before sav
     try v.submitEntry(w);
     try t.expectEqualStrings("λ\r\n", w.doc.body.items);
     try t.expect(!w.doc.dirty and w.doc.crlf);
+    try w.syncMenu(&h);
+    try t.expect(std.mem.find(u8, w.tag.items, "Undo Put") != null);
     try v.editCommand(w, "u");
     try t.expectEqualStrings(path, try w.path());
     try t.expect(!w.doc.crlf);
@@ -9443,6 +9490,19 @@ test "Acme X reads each document's relative file before applying any changes" {
     try y.history(&h, false);
     try t.expectEqualStrings("one\nend", x.doc.body.items);
     try t.expectEqualStrings("two\nend", y.doc.body.items);
+    try v.editCommand(x, "X/first|second/ 1w exported");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("one\n", try tmp.dir.readFile(t.io, "exported", &buf));
+    try t.expectEqualStrings("two\n", try tmp.dir.readFile(t.io, "sub/exported", &buf));
+    try v.editCommand(x, "X/first|second/ e source");
+    try t.expectEqualStrings("abc\n", x.doc.body.items);
+    try t.expectEqualStrings("λ\n", y.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings(path, try x.path());
+    try t.expectEqualStrings(second, try y.path());
+    try t.expectEqualStrings("two\nend", y.doc.body.items);
+    try y.history(&h, true);
+    try t.expectEqualStrings("abc\n", x.doc.body.items);
 }
 
 test "Acme Get repositions each view and named Get and Put preserve the original file identity" {
