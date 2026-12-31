@@ -154,7 +154,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
-| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching and strings. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Native macOS and Windows text clipboards. Resize, window stacking and macOS and Windows runtime testing pending) |
+| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching strings and ellipses. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Native macOS and Windows text clipboards. Resize, window stacking and macOS and Windows runtime testing pending) |
 | `src/cmd/dial.c` | 1 | Partial (TCP and Unix full-duplex transfer, -e and common service names. UDP and address diagnostics pending) |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
@@ -290,7 +290,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libhttpd` | 20 | Partial (request and response streams, escapes, queries, content matching, redirects and dates. Legacy Hio, header negotiation and diagnostics pending) |
 | `src/libip` | 25 | Partial (IP and Ethernet parsing, masks, protocol sums. Interface APIs and legacy syntax pending) |
 | `src/libmach` | 74 | Pending |
-| `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Vector primitives pending) |
+| `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Filled and outlined ellipses. Lines, polygons and arcs pending) |
 | `src/libmemlayer` | 13 | Partial (saved backgrounds, stacking, origin changes, hit testing and repaint. Refresh callbacks pending) |
 | `src/libmp` | 38 | Pending |
 | `src/libmux` | 6 | Partial (synchronous and polled tagged RPCs, cancellation and EOF. Dedicated I/O workers pending) |

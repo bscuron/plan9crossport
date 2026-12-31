@@ -255,6 +255,22 @@ pub const Device = struct {
                     if (n > 11) return error.BadOperator;
                     d.op = @fromBackingInt(@intCast(n));
                 },
+                'e', 'E' => {
+                    const dst = try d.image(try number(&r));
+                    const src = try d.image(try number(&r));
+                    const center = try point(&r);
+                    const a = try r.takeInt(i32, .little);
+                    const b = try r.takeInt(i32, .little);
+                    const t = try r.takeInt(i32, .little);
+                    if (t < 0) return error.InvalidEllipse;
+                    const sp = try point(&r);
+                    const alpha = try number(&r);
+                    const sweep = try r.takeInt(i32, .little);
+                    const op = d.op;
+                    d.op = .SoverD;
+                    if (alpha >> 31 != 0 and @abs(sweep) < 360) return error.UnsupportedArc;
+                    try mem.memellipse(dst.*, center, a, b, if (cmd == 'E') -1 else t, src.*, sp, op);
+                },
                 'd' => {
                     const dst = try d.image(try number(&r));
                     const src = try d.image(try number(&r));
