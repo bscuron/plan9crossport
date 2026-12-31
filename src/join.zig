@@ -2,7 +2,14 @@ const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 const Args = []const [:0]const u8;
-const Field = struct { side: usize, index: usize };
+const atoi = @import("strtol.zig").atoi;
+const Field = struct { side: usize, number: i32 };
+
+// join.c decrements the field numbers after parsing. Treat nonpositive
+// numbers as missing fields instead of indexing before the field array.
+fn fieldIndex(n: i32) usize {
+    return if (n > 0) @intCast(n - 1) else std.math.maxInt(usize);
+}
 
 const Options = struct {
     key: [2]usize = .{ 0, 0 },
@@ -12,25 +19,17 @@ const Options = struct {
     list: [200]?Field = undefined,
     count: usize = 0,
 
-    fn number(s: Str) !usize {
-        var n: usize = 0;
-        for (s) |c| {
-            if (!std.ascii.isDigit(c)) break;
-            n = n *| 10 +| (c - '0');
-        }
-        if (n == 0) return error.InvalidFields;
-        return n - 1;
-    }
-
-    fn append(o: *Options, value: Str) !usize {
+    fn append(o: *Options, value: Str, compact: bool) !usize {
         if (value.len == 0) return error.InvalidFields;
         if (value[0] == '0') {
             o.list[o.count] = null;
             o.count += 1;
             return 1;
         }
-        if (value.len < 3 or value[1] != '.' or (value[0] != '1' and value[0] != '2')) return error.InvalidFields;
-        o.list[o.count] = .{ .side = value[0] - '1', .index = try number(value[2..]) };
+        if (value.len < 2 or value[1] != '.' or (value[0] != '1' and value[0] != '2')) return error.InvalidFields;
+        // Only the comma/attached syntax checks the first character.
+        if (compact and (value.len < 3 or !std.ascii.isDigit(value[2]))) return error.InvalidFields;
+        o.list[o.count] = .{ .side = value[0] - '1', .number = atoi(value[2..]) };
         o.count += 1;
         // oparse reads the full index with atoi but advances by one digit.
         return 3;
@@ -52,7 +51,7 @@ const Options = struct {
                     o.count = 0;
                     if (arg.len == 2 and (args.len == 0 or std.mem.findScalar(u8, args.*[0], ',') == null)) {
                         while (args.len > 0 and o.count < o.list.len) {
-                            _ = o.append(args.*[0]) catch break;
+                            _ = o.append(args.*[0], false) catch break;
                             args.* = args.*[1..];
                         }
                         continue;
@@ -60,7 +59,7 @@ const Options = struct {
                 },
                 'j' => {
                     if (args.len == 0) continue;
-                    const field = try number(args.*[0]);
+                    const field = fieldIndex(atoi(args.*[0]));
                     args.* = args.*[1..];
                     if (arg.len > 2 and (arg[2] == '1' or arg[2] == '2')) {
                         o.key[arg[2] - '1'] = field;
@@ -83,7 +82,7 @@ const Options = struct {
                     if (value.len == 0 or (value[0] != '1' and value[0] != '2')) return incomplete('a');
                     o.extra[value[0] - '1'] = true;
                 },
-                '1', '2' => o.key[arg[1] - '1'] = try number(value),
+                '1', '2' => o.key[arg[1] - '1'] = fieldIndex(atoi(value)),
                 't' => {
                     if (value.len == 0) return error.Usage;
                     o.separator = value;
@@ -92,7 +91,7 @@ const Options = struct {
                 'o' => {
                     var rest = value;
                     while (rest.len > 0 and o.count < o.list.len) {
-                        rest = rest[try o.append(rest)..];
+                        rest = rest[try o.append(rest, true)..];
                         if (std.mem.startsWith(u8, rest, ",")) rest = rest[1..];
                     }
                 },
@@ -100,7 +99,7 @@ const Options = struct {
             }
         }
         for (o.list[0..o.count]) |item| {
-            if (item) |field| if (field.index >= 100) return error.FieldTooBig;
+            if (item) |field| if (field.number > 100) return error.FieldTooBig;
         }
         if (args.len != 2) return error.Usage;
         return o;
@@ -162,7 +161,8 @@ fn emit(out: *Io.Writer, o: *const Options, inputs: *const [2]Input, skip: ?usiz
             if (i != 0) try out.writeAll(separator);
             if (item) |field| {
                 const in = &inputs[field.side];
-                const value = if (skip != field.side and field.index < in.count) in.fields[field.index] else "";
+                const index = fieldIndex(field.number);
+                const value = if (skip != field.side and index < in.count) in.fields[index] else "";
                 try out.writeAll(if (value.len == 0) o.empty else value);
             } else try out.writeAll(key);
         }

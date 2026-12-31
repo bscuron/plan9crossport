@@ -62,3 +62,31 @@ with tempfile.TemporaryDirectory() as tmp:
     right.write_bytes(b"A start\n")
     check("-", right, data=b"A one\nB two\nC three")
     check("-a1", "-", right, data=b"A one\nB two\nC three")
+
+    # lib9 atoi uses base zero and narrows to int. The compact -o parser
+    # requires a leading digit but advances only one digit at a time.
+    left.write_bytes(b"a b c d e f g key i j\n")
+    right.write_bytes(b"x y z p q r s key t u\n")
+    for number in ("010", "0x8", "  +8", "8more", "4294967304"):
+        check("-j", number, left, right)
+        check("-1", number, "-2" + number, left, right)
+        check("-j1", number, "-j2", number, "-o", "1." + number, "2.2", left, right)
+    check("-j", "8", "-o1.10,2.1", left, right)
+    check("-j", "8", "-o", "1.100", "2.99", "-eNA", left, right)
+    check("-o", "1.0x65", left, right)
+    check("-o", "1.+1,2.1", left, right)
+    check("-o1.", left, right)
+    # Let later options replace earlier invalid indexes before use.
+    check("-j", "0", "-j", "8", left, right)
+    check("-1bad", "-1", "8", "-28", left, right)
+    check("-o", "1.", "2.bad", "-o0", left, right)
+    check("-j", "bad", "missing", right)
+    check("-1", "0")
+
+    # Invalid subscripts can dereference uninitialized pointers in C.
+    # Verify the port's missing-field fallback without invoking C.
+    for cmd in ((nine, "join"), (nine.with_name("join"),)):
+        result = subprocess.run([*cmd, "-j", "0", "-eNA", "-o", "1.0", "2.-1",
+                                 "1.1", "2.1", left, right], cwd=tmp,
+                                capture_output=True, timeout=10, check=True)
+        assert (result.stdout, result.stderr) == (b"NA NA a x\n", b"")
