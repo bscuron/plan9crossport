@@ -330,3 +330,15 @@ At 266 dpi the reference caret used a two-pixel stem and six-pixel
 caps. Zig previously used a one-pixel stem and three-pixel caps at all
 resolutions. The layout test checks a leading s at 192 and 266 dpi,
 including explicit geometry where devdraw ignores the Xft resource.
+
+### VIS-04, VIS-16, VIS-17 and VIS-21 crowded columns
+
+Opened 4, 5, 6, 8 and 20 long files in reverse name order at
+800×600 with one column, then executed Sort from the first file.
+Five files initially started at y=34,322,460,523,540 in the old port
+and y=34,322,445,493,556 in the reference. A short landing pane needs
+to grow before the next split. The initial and sorted positions and
+the pointer now match for all five counts. The layout suite checks all
+20 tag positions and the 9P index order. With two Zerox operations
+followed by opening another file and executing New twice, the final
+six tags now start at y=34,172,310,448,511,528 in both editors.

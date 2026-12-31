@@ -258,7 +258,8 @@ def main(prefix):
         wait("newcol", lambda im: im.color(480, 21) == im.color(672, 21) == "8888cc"
              and im.color(673, 38) == "8888cc")
 
-    with acme(prefix, ["-W", "800x600", "-c1"], ["one"]) as (screen, wait, _):
+    body = "Zerox\ntwo\nNew\n" + "a\n"*50
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"], body) as (screen, wait, _):
         wait("separators", lambda im: all(im.color(710, y) == "000000" for y in (15, 16, 32, 33))
              and im.color(710, 49) == im.color(5, 49) == "8888cc")
         screen.click(2, 28, 55)
@@ -267,6 +268,10 @@ def main(prefix):
         wait("zerox-again", lambda im: tags(im) == [34, 322, 460])
         screen.click(3, 24, 72)
         wait("opened", lambda im: tags(im) == [34, 172, 322, 460])
+        screen.click(2, 24, 86)
+        wait("new", lambda im: tags(im) == [34, 172, 322, 460, 538])
+        screen.click(2, 24, 86)
+        wait("new-again", lambda im: tags(im) == [34, 172, 310, 448, 511, 528])
 
     with acme(prefix, ["-W", "800x600", "-c2"], ["one"]) as (screen, wait, _):
         screen.click(2, 28, 55)
@@ -283,8 +288,12 @@ def main(prefix):
             wait(f"resize-{width}", lambda im: tags(im, height) == [34, y1, y2]
                  and im.color(col-1, 18) == "000000" and im.color(col, 18) == "8888cc")
 
-    with acme(prefix, ["-W", "800x600", "-c1"], [f"file{i}" for i in range(20)]) as (_, wait, _):
-        wait("crowded", lambda im: len(tags(im)) == 20)
+    names = [f"z{i:02d}" for i in range(20, 0, -1)]
+    with acme(prefix, ["-W", "800x600", "-c1"], names, "Sort\n" + "a\n"*60) as (screen, wait, ninep):
+        positions("crowded", {0: [34, *range(232, 522, 17), 569]}, (15, 587), list(range(1, 21)))
+        screen.click(2, 20, 55)
+        wait("sorted", lambda im: tags(im) == [34, 67, *range(115, 405, 17)])
+        assert [int(line.split()[0]) for line in ninep("index").splitlines()] == list(range(20, 0, -1))
     body = "    first one      two      \nA\r\nA\n" + "λλλλ\n"*33 + "aaaa\n"*36
     with acme(prefix, ["-W", "800x600", "-c1"], ["body"], body) as (screen, wait, _):
         wait("thumb", lambda im: im.color(5, 338) == "ffffea" and im.color(5, 339) == "99994c")
