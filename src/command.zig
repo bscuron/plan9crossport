@@ -30,6 +30,7 @@ pub const Command = enum {
     ssam,
     plumber,
     acmeevent,
+    acme,
     adict,
     wintext,
     devdraw,
