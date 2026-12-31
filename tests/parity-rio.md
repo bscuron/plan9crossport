@@ -108,7 +108,9 @@ hidden-window restoration passed on both managers.
   port. A client with a one-pixel native border at (100,60) had content
   at (101,61) before management, (100,60) while managed, (100,60)
   after restart and (101,61) after exit. Both now match these positions.
-  The Zig manager still restarts its event loop in-process.
+  Replacing the private test launcher while the manager runs confirms
+  that both execute the replacement on restart. The old Zig event loop
+  continued running the old binary and never created the marker file.
 * RIO-34 to 37. Run `python3 tests/rio-tools.py PREFIX` to repeat the
   restart, xshove and winwatch checks. The reference on a 1280×800
   display opened winwatch at 900×600 in eaffff. It added a newly
