@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 def dwarf_fixture(order, name=b"Box"):
@@ -109,6 +110,15 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     raw = bytes(range(256)) * 257 + b"\x1a\x00\r\n"
     filename = "Plan 9 α 日本語.txt"
     (cwd / filename).write_bytes(raw)
+    # A second entry and the directory must follow the payload after patching
+    # each local header, even when a positional write moves the OS file cursor.
+    (cwd / "first.bin").write_bytes(raw)
+    (cwd / "second.bin").write_bytes(raw[::-1])
+    run(nine, ["zip", "-f", "test.zip", "first.bin", "second.bin"])
+    with zipfile.ZipFile(cwd / "test.zip") as archive:
+        if archive.read("first.bin") != raw or archive.read("second.bin") != raw[::-1]:
+            raise RuntimeError("zip -f did not preserve both files")
+    run(nine, ["unzip", "-tf", "test.zip"], output=b"first.bin\nsecond.bin\n")
     run(nine, ["echo", "hello world", "α", "🚀"], output="hello world α 🚀\n".encode())
     run(nine, ["cat"], raw, output=raw)
     run(nine, ["cat", filename], output=raw)
