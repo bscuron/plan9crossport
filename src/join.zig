@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 const Args = []const [:0]const u8;
+const utf = @import("utf.zig");
+const line_size = 1023;
 const atoi = @import("strtol.zig").atoi;
 const Field = struct { side: usize, number: i32 };
 
@@ -83,10 +85,7 @@ const Options = struct {
                     o.extra[value[0] - '1'] = true;
                 },
                 '1', '2' => o.key[arg[1] - '1'] = fieldIndex(atoi(value)),
-                't' => {
-                    if (value.len == 0) return error.Usage;
-                    o.separator = value;
-                },
+                't' => o.separator = value,
                 'e' => o.empty = value,
                 'o' => {
                     var rest = value;
@@ -106,7 +105,18 @@ const Options = struct {
     }
 };
 
+// strtorune converts each malformed byte to Runeerror, even at the
+// end of a chunk. The encoded keys must compare equal after conversion.
+fn writeRunes(out: *Io.Writer, bytes: Str) !void {
+    var rest = bytes;
+    while (utf.decode(rest)) |r| {
+        try utf.write(out, r.value);
+        rest = rest[r.width..];
+    }
+}
+
 const Input = struct {
+    decoded: [line_size * 3]u8 = undefined,
     reader: Io.File.Reader,
     start: u64 = 0,
     fields: [99]Str = undefined,
@@ -123,9 +133,18 @@ const Input = struct {
             error.StreamTooLong => reader.take(reader.bufferedLen()) catch unreachable,
             else => return err,
         };
-        if (line[line.len - 1] != '\n') in.truncated = true;
-        var rest: Str = std.mem.sliceTo(std.mem.trimEnd(u8, line, "\n"), 0);
-        const sep = if (o.separator) |s| s[0..@import("utf.zig").decode(s).?.width] else " ";
+        const text = std.mem.sliceTo(line, 0);
+        if (!std.mem.endsWith(u8, text, "\n")) in.truncated = true;
+        var rest: Str = std.mem.trimEnd(u8, text, "\n");
+        if (!std.unicode.utf8ValidateSlice(rest)) {
+            var writer = Io.Writer.fixed(&in.decoded);
+            try writeRunes(&writer, rest);
+            rest = writer.buffered();
+        }
+        // Split on the first rune but retain the entire original string
+        // for printing. An empty -t argument denotes the NUL rune.
+        var buf: [utf.UTFmax]u8 = undefined;
+        const sep = if (utf.decode(o.separator orelse " ")) |r| buf[0..utf.runetochar(&buf, r.value)] else "\x00";
         const spaces = if (o.separator == null) " \t" else " ";
         while (in.count < in.fields.len) {
             if (sep[0] == ' ') rest = std.mem.trimStart(u8, rest, spaces);
@@ -163,7 +182,7 @@ fn emit(out: *Io.Writer, o: *const Options, inputs: *const [2]Input, skip: ?usiz
                 const in = &inputs[field.side];
                 const index = fieldIndex(field.number);
                 const value = if (skip != field.side and index < in.count) in.fields[index] else "";
-                try out.writeAll(if (value.len == 0) o.empty else value);
+                if (value.len == 0) try writeRunes(out, o.empty) else try out.writeAll(value);
             } else try out.writeAll(key);
         }
     }
@@ -187,7 +206,7 @@ fn join(inputs: *[2]Input, inner: usize, o: *const Options, out: *Io.Writer) !vo
         }
         // Replay just the matching run on the seekable input for duplicate keys.
         const start = b.start;
-        var key_buf: [1024]u8 = undefined;
+        var key_buf: [line_size * 3]u8 = undefined;
         const key = key_buf[0..a.key().len];
         @memcpy(key, a.key());
         while (true) {
@@ -218,7 +237,7 @@ pub fn run(io: Io, argv: Args, out: *Io.Writer) !u8 {
         }
         return 1;
     };
-    var buffers: [2][1023]u8 = undefined;
+    var buffers: [2][line_size]u8 = undefined;
     var inputs: [2]Input = undefined;
     var opened: [2]?Io.File = .{ null, null };
     defer for (opened) |file| {

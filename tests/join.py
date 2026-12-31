@@ -90,3 +90,21 @@ with tempfile.TemporaryDirectory() as tmp:
                                  "1.1", "2.1", left, right], cwd=tmp,
                                 capture_output=True, timeout=10, check=True)
         assert (result.stdout, result.stderr) == (b"NA NA a x\n", b"")
+
+    for data in (b"A\x00B\n", b"\x00\n", b"\x80\xe2\x82\n", b"A\xffB\n",
+                 "A☃B\n".encode(), b"A B\n"):
+        left.write_bytes(data)
+        right.write_bytes(data)
+        for separator in (None, "", "☃", "☃tail", "�", b"\xff"):
+            check(*([] if separator is None else ["-t", separator]), left, right)
+    left.write_bytes(b"\xff left\n")
+    right.write_bytes("� right\n".encode())
+    check(left, right)
+    check("-e", b"\xe2\x82", "-o", "1.3", "2.3", left, right)
+
+    # Replacing every byte can exceed the C output buffer.
+    left.write_bytes(b"\xff" * 1022 + b"\n")
+    for cmd in ((nine, "join"), (nine.with_name("join"),)):
+        result = subprocess.run([*cmd, left, left], cwd=tmp, capture_output=True,
+                                timeout=10, check=True)
+        assert (result.stdout, result.stderr) == ("�".encode() * 1022 + b"\n", b"")
