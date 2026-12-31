@@ -419,7 +419,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             try w.getFile(&h);
         }
     }
-    if (@import("window.zig").enabled(env)) {
+    // Explorer launches acme.exe without a shell or a display variable.
+    // An explicit offscreen selection still runs the 9P service alone.
+    const display = env.get("PLAN9_DISPLAY") orelse "";
+    if ((@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env)) {
         try interactive(&h, env, &main_font, &alt_font);
         return 0;
     }
@@ -631,10 +634,13 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 3, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
     defer view.target.deinit();
     if (h.windows.items.len == 0) _ = try h.create("");
-    // Windows does not have a per-display namespace by default.
-    if (@import("builtin").os.tag == .windows and env.get("NAMESPACE") == null)
+    // Try the same namespace lookup as the 9P client. A Windows desktop
+    // can still edit files without a namespace or Unix socket support.
+    var listener = post.listen(io, a, h.user, env, "acme") catch |err| {
+        if (@import("builtin").os.tag != .windows or err == error.OutOfMemory or err == error.Canceled) return err;
+        if (err != error.NamespaceNotSet) std.debug.print("acme: 9P service unavailable: {s}\n", .{@errorName(err)});
         return editLoop(h, &view, &x);
-    var listener = try post.listen(io, a, h.user, env, "acme");
+    };
     defer listener.deinit(io);
     var worker = try io.concurrent(service, .{ &listener, h });
     defer worker.cancel(io) catch {};
