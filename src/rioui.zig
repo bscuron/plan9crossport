@@ -93,12 +93,12 @@ extern "gdi32" fn SetPixelV(HDC, i32, i32, u32) callconv(.winapi) i32;
 const Subfont = @import("font.zig").Subfont;
 threadlocal var menu_font: Subfont = undefined;
 pub fn loadMenuFont(a: std.mem.Allocator) !void {
-    menu_font = try Subfont.load(a, @embedFile("font/fixed/9x15B.0000"));
+    menu_font = try Subfont.load(a, @embedFile("font/lucm/latin1.9"));
 }
 pub fn releaseMenuFont() void {
     menu_font.bits.deinit();
 }
-// Use the same 9x15bold glyphs as the X11 fallback. Native DrawText
+// Use the bundled Lucida bitmap matching the installed X11 rio. Native DrawText
 // handles labels outside this Latin-1 bitmap.
 fn bitmapLabel(dc: HDC, label: []const u16, top: i32, color: u32) bool {
     for (label) |ch| if (ch > 255) return false;

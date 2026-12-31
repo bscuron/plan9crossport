@@ -775,8 +775,27 @@ This uses its own authenticated Xvfb display and temporary Wine prefix.
 It captures the background, the right-button menu, two 9term windows
 created by sweeping rectangles, border moves and resizes, an independent
 Notepad window and the desktop after rio exits. The test types an rc list
-assignment and checks the redirected output from each terminal. Inspect
-the PNG files for visual regressions.
+assignment and checks the redirected output from each terminal.
+
+To compare the Windows build to an installed X11 plan9port, set `PLAN9`
+to its installation root. Use a fresh output directory for each run.
+
+```sh
+python3 tests/rio-reference.py zig-out/reference
+python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
+python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
+```
+
+Open `zig-out/rio.html` for side-by-side and difference views of 15 stages.
+The report includes the RGB mismatch count and bounding box at each step.
+Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
+the result. Both scripts use private 1280×800 Xvfb sessions and verify
+interactive rc output. The reference script runs the installed rio with
+`-term '9term -w rc -i'` and records xshove coordinates in `geometry.json`.
+It opens New from the background because X11 9term handles button three
+itself. The Windows test also opens New in terminal text. Hardware pointers
+are excluded from these images. The Win32 smoke test checks the cursor
+handle separately.
 
 For command tests alone run `python3 tests/windows.py zig-out/windows`.
 To exercise the same files on a Windows desktop, copy the installation
