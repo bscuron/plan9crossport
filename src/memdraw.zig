@@ -210,3 +210,102 @@ test "compressed blocks allow overlapping references but stay inside a row" {
     try std.testing.expectEqualStrings("aaaaaaaa", &data);
     try std.testing.expectError(error.ScanlineOverrun, unpack(&data, 4, &.{ 8, 0 }, false));
 }
+
+const Compressor = struct {
+    const none = std.math.maxInt(usize);
+    heads: [512]usize = @splat(none),
+    chain: [1024]usize = undefined,
+
+    fn hash(data: []const u8, pos: usize) usize {
+        if (data.len - pos < 3) return 0;
+        return ((@as(usize, data[pos]) << 6) ^ (@as(usize, data[pos + 1]) << 3) ^ data[pos + 2]) & 511;
+    }
+    fn literal(w: *Io.Writer, s: []const u8) !void {
+        if (s.len == 0) return;
+        try w.writeByte(@intCast(127 + s.len));
+        try w.writeAll(s);
+    }
+    fn row(c: *Compressor, data: []const u8, begin: usize, end: usize, w: *Io.Writer) !void {
+        var pos = begin;
+        var start = pos;
+        while (pos < end) {
+            var best: usize = 0;
+            var distance: usize = 0;
+            var candidate = c.heads[hash(data, pos)];
+            const max_len = @min(34, end - pos);
+            while (candidate != none and pos - candidate <= 1024) : (candidate = c.chain[candidate % 1024]) {
+                var n: usize = 0;
+                while (n < max_len and data[candidate + n] == data[pos + n]) n += 1;
+                if (n > best) {
+                    best = n;
+                    distance = pos - candidate - 1;
+                    if (n == max_len) break;
+                }
+            }
+            if (best < 3) {
+                if (pos - start == 128) {
+                    try literal(w, data[start..pos]);
+                    start = pos;
+                }
+                best = 1;
+            } else {
+                try literal(w, data[start..pos]);
+                try w.writeByte(@intCast(((best - 3) << 2) | (distance >> 8)));
+                try w.writeByte(@truncate(distance));
+                start = pos + best;
+            }
+            for (pos..pos + best) |index| {
+                const h = hash(data, index);
+                c.chain[index % 1024] = c.heads[h];
+                c.heads[h] = index;
+            }
+            pos += best;
+        }
+        try literal(w, data[start..end]);
+    }
+};
+
+pub fn writememimage(im: Image, out: *Io.Writer) !void {
+    var buf: [8]u8 = undefined;
+    const desc = draw.chantostr(&buf, im.chan) orelse return error.InvalidChannel;
+    try out.print("compressed\n{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ desc, im.r.min.x, im.r.min.y, im.r.max.x, im.r.max.y });
+    const limit = @max(6000, 2 * im.stride);
+    var block = Io.Writer.Allocating.init(im.a);
+    defer block.deinit();
+    var offset: usize = 0;
+    var y = im.r.min.y;
+    while (offset < im.data.len) {
+        var c = Compressor{};
+        block.clearRetainingCapacity();
+        while (offset < im.data.len) {
+            const used = block.writer.end;
+            try c.row(im.data, offset, offset + im.stride, &block.writer);
+            if (block.writer.end > limit) {
+                block.writer.end = used;
+                break;
+            }
+            y += 1;
+            offset += im.stride;
+        }
+        if (block.writer.end == 0) return error.ScanlineOverrun;
+        try out.print("{d:>11} {d:>11} ", .{ y, block.writer.end });
+        try out.writeAll(block.written());
+    }
+}
+
+test "compressed image round trip across dictionary and block boundaries" {
+    const a = std.testing.allocator;
+    var im = try Image.init(a, draw.Rect(-1, 7, 302, 19), draw.RGBA32);
+    defer im.deinit();
+    var rng = std.Random.DefaultPrng.init(9876);
+    rng.random().bytes(im.data);
+    @memset(im.data[0..1500], 0);
+    var data = Io.Writer.Allocating.init(a);
+    defer data.deinit();
+    try writememimage(im, &data.writer);
+    var in = Io.Reader.fixed(data.written());
+    var result = try readmemimage(a, &in);
+    defer result.deinit();
+    try std.testing.expectEqual(im.r, result.r);
+    try std.testing.expectEqualSlices(u8, im.data, result.data);
+}
