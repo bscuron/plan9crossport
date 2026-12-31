@@ -204,6 +204,12 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     failed = run(nine, ["wc", "-b", "a", "missing"], status=1, output=b"      0 a\n      0 total\n")
     if failed.stderr != b"missing: No such file or directory\n":
         raise RuntimeError(f"unexpected wc error {failed.stderr!r}")
+    run(nine, ["du", "-n", "a"], output=b"8\ta\n")
+    run(nine, ["ls", "-p", "b", "a"], output=b"a\nb\n")
+    run(nine, ["date", "-n", "0x10"], output=b"16\n")
+    run(nine, ["date", "-u", "--", "-1"], output=b"Wed Dec 31 23:59:59 GMT 1969\n")
+    run(nine, ["date", "-u", "--", "-5059651971"], output=b"Fri Sep  1 05:07:09 GMT 19 9\n")
+    run(nine, ["date", "-u", "951782400"], output=b"Tue Feb 29 00:00:00 GMT 2000\n")
     run(nine, ["diff", "a", "b"], status=1, output="1c1\n< one two\n---\n> λ\n".encode())
     run(nine, ["cal", "2", "2000"],
         output=(b"   February 2000\n S  M Tu  W Th  F  S\n       1  2  3  4  5\n 6  7  8  9 10 11 12\n"
