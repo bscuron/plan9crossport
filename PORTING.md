@@ -22,7 +22,13 @@ The table groups all 7,459 tracked paths by command source, command subtree,
 library, script or distribution directory. A directory can produce several
 programs. File counts measure source scope only.
 
-**Partial** means part of the group has a Zig implementation and behavioral tests.
+**Ported** means every component in the group is implemented or adapted and
+integrated into the distribution. Behavior matches the reference, and native
+tests pass on every supported target where the component applies.
+
+**Partial** means the group has a Zig implementation and behavioral tests,
+but some functionality, integration or target verification remains open.
+
 **Pending** includes data, manuals and build machinery that still need review
 for inclusion or adaptation. Retain data formats and user-facing syntax.
 The new Zig build and launcher do not implement all functions of upstream bin/9.
