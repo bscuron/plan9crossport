@@ -269,7 +269,13 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) !u
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const cwd = Io.Dir.cwd();
-    const file = if (opts.archive) |path| try cwd.createFile(io, path, .{ .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o664) }) else null;
+    // Self-exclusion queries FileAllInformation on the newly created handle.
+    // On native Windows GENERIC_WRITE alone lacks FILE_READ_ATTRIBUTES.
+    const windows = @import("builtin").os.tag == .windows;
+    const file = if (opts.archive) |path| try cwd.createFile(io, path, .{
+        .read = windows,
+        .permissions = if (windows) .default_file else .fromMode(0o664),
+    }) else null;
     defer if (file) |f| f.close(io);
     var buf: [8192]u8 = undefined;
     var fw: Io.File.Writer = undefined;
