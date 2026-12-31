@@ -56,3 +56,9 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
 - **KEY-18** Native AppKit command dispatch could not be reproduced on
   this OpenBSD host. Native macOS shortcut changes are deferred. macOS
   compilation checks alone do not establish runtime behavior.
+- **KEY-19** Set the private Xvfb keymap before launching each editor.
+  With `setxkbmap -layout ru`, the physical Q key with and without Shift
+  produced `йЙ`. With `-layout de`, Q, Shift-Q and AltGr-Q produced
+  `qQ@`. After toggling Num Lock, keypad 1, plus and 2 appended `1+2`.
+  The port originally returned no Russian or keypad characters and a
+  plain `q` for AltGr-Q. Both layouts now match the reference editor.
