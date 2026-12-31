@@ -654,12 +654,14 @@ compare mk -f "$tmp/created" O=three.o all
 compare mk -f "$tmp/created" README.md
 compare mk -f "$tmp/created" absent-target
 (
-    trap 'rm -f "$tmp/hello.c" "$tmp/hello.o" "$tmp/libhello.a"' EXIT
+    trap 'rm -f "$tmp/hello.c" "$tmp/hello" "$tmp/hello.o" "$tmp/libhello.a"' EXIT
     printf 'int main(void) {return 0;}\n' > "$tmp/hello.c"
     compare 9c -o "$tmp/hello.o" "$tmp/hello.c"
     test -s "$tmp/hello.o"
     compare 9ar rcs "$tmp/libhello.a" "$tmp/hello.o"
     compare 9ar t "$tmp/libhello.a"
+    compare 9l -l -o "$tmp/hello" "$tmp/hello.o"
+    test -x "$tmp/hello"
 )
 printf 'before\n.EQ\nx + y = 3\n.EN\nafter\n.EQ\nx over y\n.EN\n.EQ\nsqrt { x sup 2 + y }\n.EN\n' > "$tmp/input"
 compare eqn
