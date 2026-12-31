@@ -355,15 +355,15 @@ const Map = struct {
         return t;
     }
 
-    fn sample(m: *const Map, lat: f64, lon: f64, purpose: enum { survey, vertex, position }) ?Point {
+    fn sample(m: *const Map, lat: f64, lon: f64, purpose: enum { vertex, position }) ?Point {
         const g = m.orientation.rotate(.degrees(lat, lon));
-        if (purpose != .position and !(purpose == .survey and m.custom_survey) and !m.rwindow.contains(g)) {
+        if (purpose == .vertex and !m.rwindow.contains(g)) {
             // normproj returns -1 without modifying the input vertex.
-            return if (purpose == .vertex) .{ .x = lat, .y = lon } else null;
+            return .{ .x = lat, .y = lon };
         }
         // Only the survey checks the requested sheet. A vertex or position
         // on the opposite sheet still has valid projected coordinates.
-        return m.project(g, purpose != .survey);
+        return m.project(g, true);
     }
 
     fn prepare(m: *Map) !void {
@@ -373,12 +373,19 @@ const Map = struct {
         var ymax: f64 = -100;
         if (m.vertex_count == 0) {
             const step = @max(m.dlat, m.dlon);
+            var previous: ?Point = .{ .x = 0, .y = 0 };
             var lat = m.survey[0];
             while (lat < m.survey[1] + step - fuzz) : (lat += step) {
                 lat = @min(lat, m.survey[1]);
                 var lon = m.survey[2];
                 while (lon < m.survey[3] + step - fuzz) : (lon += step) {
-                    const t = m.sample(lat, lon + if (lon < m.survey[3]) @as(f64, fuzz) else -fuzz, .survey) orelse continue;
+                    const g = m.orientation.rotate(.degrees(lat, lon + if (lon < m.survey[3]) @as(f64, fuzz) else -fuzz));
+                    // normproj signals the opposite sheet outside the
+                    // window and leaves its last coordinates unchanged.
+                    const outside = !m.custom_survey and !m.rwindow.contains(g);
+                    if (!outside) previous = m.project(g, true);
+                    const t = previous orelse continue;
+                    if ((outside or t.back) != m.reverse_sheet) continue;
                     xmin = @min(xmin, t.x);
                     xmax = @max(xmax, t.x);
                     ymin = @min(ymin, t.y);
@@ -712,25 +719,56 @@ const Map = struct {
         if (pending) |place| _ = try m.plot(place, conn, false);
     }
 
+    // Installed mapd probes each ten-degree patch at twice the grid
+    // spacing before seeking to it, including for custom survey bounds.
+    fn seeable(m: *const Map, i: i32, j: i32) bool {
+        const step = 2 * m.grid[2];
+        // For an extremely fine grid, sampling the entire patch costs
+        // more than decoding it. Leave clipping to plot in that case.
+        if (step < 0.01) return true;
+        const south: f64 = @floatFromInt(i * 10);
+        const west: f64 = @floatFromInt(j * 10);
+        var lat = south;
+        while (lat <= south + 10) : (lat += step) {
+            var lon = west;
+            while (lon <= west + 10) : (lon += step) {
+                const g = m.orientation.rotate(.degrees(lat, lon));
+                if (!m.rwindow.contains(g)) {
+                    if (m.reverse_sheet) return true;
+                } else if (m.project(g, false) != null) return true;
+            }
+        }
+        return false;
+    }
+
     fn data(m: *Map, file: File) !void {
         const cwd = Io.Dir.cwd();
-        const name = if (std.fs.path.isAbsolute(file.name) or (cwd.access(m.io, file.name, .{}) catch null) != null) file.name else try std.fs.path.join(m.a, &.{ m.mapdir, file.name });
-        const index = try std.mem.concat(m.a, u8, &.{ name, ".x" });
+        // A local map needs its matching .x. If either is missing, use
+        // both files from MAPDIR to avoid mixing distinct data sets.
+        const local_index = try std.mem.concat(m.a, u8, &.{ file.name, ".x" });
+        const local = std.fs.path.isAbsolute(file.name) or
+            ((cwd.access(m.io, file.name, .{}) catch null) != null and (cwd.access(m.io, local_index, .{}) catch null) != null);
+        const name = if (local) file.name else try std.fs.path.join(m.a, &.{ m.mapdir, file.name });
+        const index = if (local) local_index else try std.fs.path.join(m.a, &.{ m.mapdir, local_index });
         try m.out.print("co {s}\npe {s}\n", .{ file.color, file.style });
         const directory = cwd.readFileAlloc(m.io, index, m.a, .unlimited) catch {
             std.debug.print("\r\ncan't find map index {s}\n", .{index});
             return error.Missing;
         };
-        const bytes = cwd.readFileAlloc(m.io, name, m.a, .unlimited) catch {
+        const mapfile = cwd.openFile(m.io, name, .{}) catch {
             std.debug.print("\r\ncan't find map data {s}\n", .{name});
             return error.Missing;
         };
-        var offsets: [18][36]usize = @splat(@splat(1));
+        defer mapfile.close(m.io);
+        var buf: [8192]u8 = undefined;
+        var reader = mapfile.reader(m.io, &buf);
+        const input = &reader.interface;
+        var offsets: [18][36]u64 = @splat(@splat(1));
         var words = std.mem.tokenizeAny(u8, directory, " \n\t\r");
         while (words.next()) |word| {
             const i = try std.fmt.parseInt(i32, word, 10);
             const j = try std.fmt.parseInt(i32, words.next() orelse return error.Argument, 10);
-            const offset = try std.fmt.parseInt(usize, words.next() orelse return error.Argument, 10);
+            const offset = try std.fmt.parseInt(u64, words.next() orelse return error.Argument, 10);
             if (i < -9 or i >= 9 or j < -18 or j >= 18) return error.Argument;
             offsets[@intCast(i + 9)][@intCast(j + 18)] = offset;
         }
@@ -740,9 +778,10 @@ const Map = struct {
             while (@as(f64, @floatFromInt(lon * 10)) < m.limits[3]) : (lon += 1) {
                 const j = @mod(lon + 18, 36) - 18;
                 const pos = offsets[@intCast(lat + 9)][@intCast(j + 18)];
-                if (pos % 2 != 0 or pos >= bytes.len) continue;
-                var input = Io.Reader.fixed(bytes[pos..]);
-                while (input.bufferedLen() >= 4) {
+                if (pos % 2 != 0 or !m.seeable(lat, lon)) continue;
+                try reader.seekTo(pos);
+                while (true) {
+                    input.fill(4) catch |err| if (err == error.EndOfStream) break else return err;
                     if (try input.takeByteSigned() != lat or try input.takeByteSigned() != j) break;
                     const count = try input.takeInt(i16, .little);
                     var x: i32 = 0;

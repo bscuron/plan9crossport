@@ -166,26 +166,36 @@ const Database = struct {
     last_name: Str = "",
 
     fn lookup(db: *Database, name: Str, p: *Parser) !?Unit {
+        if (db.units.get(name)) |u| return if (u.dim[0] != 0) u else null;
+
+        // lookup in units.y interns even undefined names. Only the first
+        // lookup strips prefixes and plurals from the lexer's last symbol.
+        const a = db.aliases.allocator();
+        const slot = try db.units.getOrPut(a, try a.dupe(u8, name));
+        slot.value_ptr.* = .{ .value = 0 };
         var key = name;
         var factor: Unit = .{};
-        outer: while (key.len != 0) {
-            if (db.units.get(key)) |u| {
-                if (name.len == key.len) return u;
-                // Like lookup in units.y, keep the resolved unit, including
-                // its fallback value if fmul diagnosed an out-of-range prefix.
-                const unit = try u.product(factor, false, p);
-                const a = db.aliases.allocator();
-                try db.units.put(a, try a.dupe(u8, name), unit);
-                return unit;
-            }
+        while (key.len != 0) {
             for (prefixes) |prefix| {
                 if (std.mem.startsWith(u8, key, prefix[0])) {
                     key = key[prefix[0].len..];
                     factor = try factor.product(.{ .value = prefix[1] }, false, p);
-                    continue :outer;
+                    break;
                 }
+            } else {
+                // A one-rune name followed by s (for example ms) is not
+                // a plural, regardless of its encoded byte length.
+                if (key[key.len - 1] != 's' or prefixRunes(key, 2).len == key.len) break;
+                key = key[0 .. key.len - 1];
             }
-            if (key.len > 2 and key[key.len - 1] == 's') key = key[0 .. key.len - 1] else break;
+            p.last_name = key;
+            if (factor.value == 0) break;
+            if (db.units.get(key)) |u| {
+                if (u.dim[0] == 0) break;
+                const unit = try u.product(factor, false, p);
+                slot.value_ptr.* = unit;
+                return unit;
+            }
         }
         return null;
     }
@@ -202,6 +212,7 @@ const Database = struct {
             var parser = Parser.init(db, line, n, out, &errors, db.last_name);
             defer db.last_name = parser.last_name;
             const name = if (parser.rest.len == 0 or std.ascii.isDigit(parser.rest[0])) "" else parser.name();
+            if (name.len != 0) _ = try db.lookup(name, &parser);
             parser.space();
             if (name.len == 0 or parser.rest.len == 0) {
                 try parser.issue(error.Syntax);
@@ -225,7 +236,7 @@ const Database = struct {
             }
             unit.dim[0] = 1;
             const previous = try db.units.fetchPut(db.aliases.allocator(), name, unit);
-            if (previous != null) {
+            if (previous != null and previous.?.value.dim[0] != 0) {
                 try parser.diagnostic(error.Redefinition, name);
             } else if (verbose) {
                 try out.print("{s}\t", .{name});
@@ -294,7 +305,7 @@ const Parser = struct {
                 const key = p.name();
                 if (key.len == 0) return error.Syntax;
                 if (try p.db.lookup(key, p)) |unit| break :blk unit;
-                try p.issue(error.Undefined);
+                try p.diagnostic(error.Undefined, key);
                 break :blk Unit{};
             },
         };
@@ -354,7 +365,7 @@ const Parser = struct {
         switch (err) {
             error.Redefinition => try out.print("redefinition of {s}\n", .{name_}),
             error.TooManyDimensions => try out.writeAll("too many dimensions\n"),
-            error.Undefined => try out.print("undefined {s}\n", .{p.last_name}),
+            error.Undefined => try out.print("undefined {s}\n", .{name_}),
             error.InvalidAdd => try out.writeAll("add must be like units\n"),
             error.InvalidSub => try out.writeAll("sub must be like units\n"),
             error.DivZero => try out.writeAll("division by zero\n"),
@@ -513,4 +524,19 @@ test "units caches resolved prefixes and repeats overflow diagnostics for powers
     try std.testing.expect(std.mem.find(u8, out.written(), "\t* 1 / m^97\n\t/ 1 m^97\n") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "overflow in divide\n") != null);
     try std.testing.expectEqual(6, std.mem.count(u8, out.written(), "2: 2^1000000000\n\toverflow in multiply\n"));
+}
+
+test "units resolves aliases on definition and remembers lookups including failed names" {
+    const gpa = std.testing.allocator;
+    var db: Database = .{ .aliases = std.heap.ArenaAllocator.init(gpa) };
+    defer db.aliases.deinit();
+    var out = Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try db.load("m #\nkilom 2 m\nΩ #\n", true, &out.writer);
+    var in = Io.Reader.fixed("millim +\nmillim +\nΩs\nkilom\nm\n");
+    try interact(&db, &in, &out.writer);
+    try std.testing.expectEqualStrings("m\t#\n2: kilom 2 m\n\tredefinition of kilom\nΩ\t#\n" ++
+        "you have: 0: millim +\n\tsyntax error, last name: m\n" ++
+        "you have: 0: millim +\n\tsyntax error, last name: millim\n" ++
+        "you have: 0: Ωs\n\tundefined Ωs\nyou have: you want: \t* 2\n\t/ 0.5\nyou have: \n", out.written());
 }
