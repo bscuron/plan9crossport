@@ -53,6 +53,7 @@ const Text = struct {
     conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
+    visible_start: usize = 0,
     back_lines: ?usize = null,
     origin: ?usize = null,
     dropped: usize = 0,
@@ -496,12 +497,14 @@ const Text = struct {
         }
         t.cut();
         const history = t.cursor < t.output.items.len;
-        if ((k == 8 or k == 21 or k == 23) and t.cursor == t.output.items.len) return;
+        // Erase keys stop at both the host boundary and the first
+        // displayed rune, including when a long line wraps offscreen.
+        const stop = @max(t.visible_start, if (history) 0 else t.output.items.len);
+        if ((k == 8 or k == 21 or k == 23) and t.cursor <= stop) return;
         defer {
             t.show = t.cursor;
             t.last_input = t.cursor;
         }
-        const stop = if (history) 0 else t.output.items.len;
         switch (k) {
             8 => if (t.cursor > stop) t.erase(t.cursor - 1, t.cursor),
             21, 23 => {
@@ -546,20 +549,23 @@ const Selection = struct {
     }
     // frselect scrolls one more row for each font height past the frame,
     // then waits 100 ms. Keep processing PTY output between scrolls.
-    fn scroll(s: *Selection, t: *Text, g: *Grid, now: i64) i32 {
+    fn scroll(s: *Selection, t: *Text, g: *Grid, now: i64) !i32 {
         const pos = s.outside orelse return -1;
         if (s.due > now) return @intCast(s.due - now);
         const bottom = 1 + @as(i32, @intCast(g.rows)) * g.lh;
+        const previous = g.lines.items[g.first];
         if (pos.y < 1) {
-            t.top -|= @intCast(1 + @divTrunc(1 - pos.y, g.lh));
+            const count: usize = @intCast(1 + @divTrunc(1 - pos.y, g.lh));
+            try g.setOrigin(t, t.back(previous, count));
         } else if (pos.y > bottom and !g.visible(t.len())) {
-            t.top += @intCast(1 + @divTrunc(pos.y - bottom, g.lh));
+            const rows: usize = @intCast(1 + @divTrunc(pos.y - bottom, g.lh));
+            g.first = @min(g.first + rows, g.lines.items.len - 1);
         }
-        if (t.top == g.first) {
+        if (g.lines.items[g.first] == previous) {
             s.outside = null;
             return -1;
         }
-        g.first = @min(t.top, g.lines.items.len - 1);
+        t.top = g.first;
         s.update(t, g.hit(t, pos), pos, 0, false);
         s.due = now + 100;
         return 0;
@@ -672,6 +678,7 @@ const Grid = struct {
             }
         }
         t.top = g.first;
+        t.visible_start = g.lines.items[g.first];
     }
     fn setOrigin(g: *Grid, t: *Text, start: usize) !void {
         // Most origins already fall on existing line boundaries.
@@ -1152,7 +1159,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             }
             break :blk delay;
         } else if (selection.outside != null) blk: {
-            const delay = selection.scroll(&text, &grid, Io.Timestamp.now(io, .awake).toMilliseconds());
+            const delay = try selection.scroll(&text, &grid, Io.Timestamp.now(io, .awake).toMilliseconds());
             if (delay == 0) dirty = true;
             break :blk delay;
         } else -1;
@@ -1624,19 +1631,19 @@ test "9term selection tracks whole glyphs and repeats across frame edges" {
     selection.update(&text, grid.hit(&text, p), p, 0, true);
     try t.expectEqual(4, text.anchor);
     selection.track(&grid, d.Pt(50, 77));
-    try t.expectEqual(0, selection.scroll(&text, &grid, 100));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 100));
     try t.expectEqual(2, text.top);
     try t.expectEqual(24, text.end);
-    try t.expectEqual(50, selection.scroll(&text, &grid, 150));
-    try t.expectEqual(0, selection.scroll(&text, &grid, 200));
+    try t.expectEqual(50, try selection.scroll(&text, &grid, 150));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 200));
     try t.expectEqual(4, text.top);
     selection.track(&grid, d.Pt(left, 0));
-    try t.expectEqual(0, selection.scroll(&text, &grid, 300));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 300));
     try t.expectEqual(3, text.top);
     try t.expectEqual(12, text.end);
     try t.expectEqual(4, text.anchor);
     selection.release(&text, 0);
-    try t.expectEqual(-1, selection.scroll(&text, &grid, 400));
+    try t.expectEqual(-1, try selection.scroll(&text, &grid, 400));
 }
 
 test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
@@ -1885,4 +1892,35 @@ test "9term counts logical lines upwards and frame rows downwards" {
     try text.receive(&@as([512]u8, @splat('b')));
     try t.expectEqual(text.len() - 128, text.back(text.len(), 1));
     try t.expectEqual(text.len() - 256, text.nextLine(text.len() - 512));
+}
+
+test "9term erase keys and drag scrolling respect a partial line at the top" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator, .hold = true };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 3, .cols = 10, .tab = 4, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    const session = struct {
+        fn send(_: @This(), _: Str) !void {
+            return error.UnexpectedInput;
+        }
+        fn cooked(_: @This()) bool {
+            return false;
+        }
+    }{};
+    for ("abcdefghijabcdefghijabcdefghijabcdefg") |ch| {
+        try text.key(session, ch, true, grid.rows);
+        try grid.layout(&text);
+    }
+    try t.expectEqual(31, text.visible_start);
+    for ([_]u32{ 21, 8, 23 }) |keycode| {
+        try text.key(session, keycode, true, grid.rows);
+        try grid.layout(&text);
+        try t.expectEqual(31, text.len());
+    }
+    var selection: Selection = .{};
+    selection.update(&text, 31, d.Pt(left, 6), 100, true);
+    selection.track(&grid, d.Pt(left, 0));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 200));
+    try t.expectEqual(0, text.top);
 }
