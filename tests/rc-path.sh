@@ -26,3 +26,19 @@ do
     "$bin/9" rc -c "$script" >out
     cmp ref out || { echo "$script"; cat ref out; exit 1; }
 done
+for script in \
+    'cdpath=(missing .); cd two; /bin/pwd' \
+    'cdpath=(missing one); cd .; /bin/pwd' \
+    'cdpath=(missing); cd /; /bin/pwd' \
+    'home=two; cdpath=(missing); cd; /bin/pwd' \
+    'home=(); cd; echo $status' \
+    'cd one two; echo $status' \
+    'cd nonexistent; echo $status' \
+    'fn cd {builtin cd $1}; cd one; /bin/pwd' \
+    'fn cd {echo overridden}; cd; fn cd; cd one; /bin/pwd' \
+    'builtin; echo $status'
+do
+    "$PLAN9/bin/rc" -c "$script" >ref 2>&1
+    "$bin/rc" -c "$script" >out 2>&1
+    cmp ref out || { echo "$script"; cat ref out; exit 1; }
+done

@@ -309,6 +309,42 @@ const Shell = struct {
         if (matched) try sh.eval(arm.?[0 .. arm.?.len - statements.len]);
     }
 
+    fn changeDirectory(sh: *Shell, args: Words) !void {
+        sh.status = 1;
+        sh.pipe_status = "can't cd";
+        if (args.len > 1) {
+            std.debug.print("Usage: cd [directory]\n", .{});
+            return;
+        }
+        const name = if (args.len == 1) args[0] else blk: {
+            const home = try sh.get("home");
+            if (home.len == 0) {
+                std.debug.print("Can't cd -- $home empty\n", .{});
+                return;
+            }
+            break :blk home[0];
+        };
+        const search = try sh.get("cdpath");
+        const dirs: Words = if (args.len == 0 or search.len == 0 or std.fs.path.isAbsolute(name)) &.{""} else search;
+        var last: anyerror = error.FileNotFound;
+        for (dirs) |dir| {
+            const candidate = if (dir.len == 0) name else try std.mem.concat(sh.a, u8, &.{ dir, "/", name });
+            const full = try std.fs.path.resolve(sh.a, &.{ sh.cwd, candidate });
+            var dest = Io.Dir.cwd().openDir(sh.io, full, .{}) catch |err| {
+                last = err;
+                continue;
+            };
+            dest.close(sh.io);
+            sh.cwd = full;
+            try sh.env.put("PWD", full);
+            if (dir.len > 0 and !eq(dir, ".")) std.debug.print("{s}\n", .{candidate});
+            sh.status = 0;
+            sh.pipe_status = null;
+            return;
+        }
+        std.debug.print("Can't cd {s}: {s}\n", .{ name, @import("metadata.zig").errorText(last) });
+    }
+
     fn command(sh: *Shell, words: Words) anyerror!void {
         if (words.len == 0) return;
         const cmd = words[0];
@@ -321,6 +357,11 @@ const Shell = struct {
             const end = try closing(words);
             if (end + 1 != words.len) return error.Syntax;
             return sh.eval(words[1..end]);
+        }
+        if (eq(cmd, "fn") and words.len == 2) {
+            _ = sh.functions.remove(words[1]);
+            sh.status = 0;
+            return;
         }
         if (eq(cmd, "fn") and words.len >= 4 and eq(words[2], "{")) {
             const end = 2 + try closing(words[2..]);
@@ -407,7 +448,7 @@ const Shell = struct {
         defer if (sh.check_errors and sh.status != 0) {
             sh.exiting = true;
         };
-        const args = try sh.expandAll(words);
+        var args = try sh.expandAll(words);
         sh.pipe_status = null;
         if (args.len == 0) return;
         if (sh.functions.get(args[0])) |body| {
@@ -416,6 +457,15 @@ const Shell = struct {
             try sh.eval(body);
             try sh.vars.put(sh.a, "*", old);
             return;
+        }
+        if (eq(args[0], "builtin")) {
+            if (args.len == 1) {
+                std.debug.print("builtin: empty argument list\n", .{});
+                sh.status = 1;
+                sh.pipe_status = "empty arg list";
+                return;
+            }
+            args = args[1..];
         }
         if (eq(args[0], "flag") and args.len == 2 and args[1].len == 1) {
             sh.status = @intFromBool(!sh.flags[args[1][0]]);
@@ -433,17 +483,7 @@ const Shell = struct {
             try sh.vars.put(sh.a, "*", old[@min(old.len, n)..]);
             sh.status = 0;
         } else if (eq(args[0], "cd")) {
-            const path = if (args.len > 1) args[1] else if (sh.vars.get("home")) |h| if (h.len != 0) h[0] else return error.NoHome else return error.NoHome;
-            const dest = try std.fs.path.resolve(sh.a, &.{ sh.cwd, path });
-            var dir = Io.Dir.cwd().openDir(sh.io, dest, .{}) catch {
-                std.debug.print("cd: can't cd {s}\n", .{path});
-                sh.status = 1;
-                return;
-            };
-            dir.close(sh.io);
-            sh.cwd = dest;
-            try sh.env.put("PWD", dest);
-            sh.status = 0;
+            try sh.changeDirectory(args[1..]);
         } else if (eq(args[0], "exit")) {
             sh.exiting = true;
             if (args.len > 1) sh.status = if (args[1].len == 0) 0 else std.fmt.parseInt(u8, args[1], 10) catch 1;
