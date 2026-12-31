@@ -24,6 +24,7 @@ use the `.exe` suffix.
 | `cat [file ...]` | Copy bytes in order |
 | `read [-m] [-n nlines] [file ...]` | Read one line by default, with status 1 on an empty read |
 | `uniq [-cdu] [-fields] [+bytes] [file]` | Filter adjacent matching newline-terminated records |
+| `zerotrunc` | Copy standard input up to the first zero byte |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
 | `md5sum [file ...]` | Print an MD5 checksum per input |
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |

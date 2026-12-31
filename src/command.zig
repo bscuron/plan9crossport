@@ -17,5 +17,6 @@ pub const Command = enum {
     fsize,
     read,
     uniq,
+    zerotrunc,
     sleep,
 };

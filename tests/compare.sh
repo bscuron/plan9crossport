@@ -18,6 +18,7 @@ compare() {
 }
 compare echo -n a '' b
 compare echo
+compare zerotrunc
 compare read
 compare read -m
 compare read -n2 "$tmp/input" "$tmp/input"

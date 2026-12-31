@@ -268,7 +268,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Pending |
 | `src/cmd/yacc.c` | 1 | Pending |
-| `src/cmd/zerotrunc.c` | 1 | Pending |
+| `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial |
 | `src/lib9p` | 15 | Pending |
 | `src/lib9pclient` | 20 | Partial |
