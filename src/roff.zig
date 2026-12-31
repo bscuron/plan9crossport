@@ -130,3 +130,61 @@ test "grap implies pic before tables and equations" {
     try f.print(&out, "a", false, "", 0);
     try std.testing.expectEqualStrings("grap a | pic  | tbl  | eqn   | troff -ms   \n", out.buffered());
 }
+
+pub fn tref(io: Io, gpa: std.mem.Allocator, args: Args, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var refs: std.StringHashMapUnmanaged(Str) = .empty;
+    var source: Str = "";
+    var first = true;
+    var nr: usize = 0;
+    try out.writeAll(".nr Rp 1\n");
+    var record = Io.Writer.Allocating.init(gpa);
+    defer record.deinit();
+    for (0..@max(1, args.len)) |i| {
+        const name: Str = if (args.len > 0) args[i] else "-";
+        if (starts(name, "inputfile=")) {
+            source = name["inputfile=".len..];
+            continue;
+        }
+        const stdin = std.mem.eql(u8, name, "-");
+        const file = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(io, name, .{});
+        defer if (!stdin) file.close(io);
+        var buf: [8192]u8 = undefined;
+        var input = file.readerStreaming(io, &buf);
+        const r = &input.interface;
+        while (true) {
+            record.clearRetainingCapacity();
+            const n = try r.streamDelimiterEnding(&record.writer, '\n');
+            if (r.seek != r.end) r.toss(1) else if (n == 0) break;
+            const line = record.written();
+            var words = std.mem.tokenizeAny(u8, line, " \t");
+            const one = words.next() orelse "";
+            const two = words.next() orelse "";
+            if (!first) nr += 1;
+            if (std.mem.eql(u8, one, "...") and std.mem.eql(u8, two, "Rx")) {
+                const value = words.next() orelse "";
+                const key = words.next() orelse "";
+                try refs.put(a, try a.dupe(u8, key), try a.dupe(u8, value));
+                continue;
+            }
+            if (first) {
+                first = false;
+                nr = 1;
+                try out.print(".lf 1 {s}\n", .{source});
+            }
+            if (std.mem.eql(u8, one, ".Rf")) {
+                if (refs.get(two)) |value| {
+                    try out.print(".Rf {s}", .{value});
+                    while (words.next()) |field| try out.print(" {s}", .{field});
+                    try out.writeByte('\n');
+                    continue;
+                }
+                std.debug.print("tref: {s}:{d}: no ref for {s}\n", .{ source, nr, two });
+            }
+            try out.print("{s}\n", .{line});
+        }
+    }
+    return 0;
+}

@@ -6,6 +6,7 @@ pub const Command = enum {
     man,
     news,
     soelim,
+    tref,
     doctype,
     lookman,
     getflags,

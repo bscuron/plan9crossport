@@ -633,3 +633,6 @@ printf 'apple\tfruit\t%%also\n' > "$tmp/see.terms"
     "$launcher" make.index input > got
 )
 cmp src/index-test.txt "$tmp/got"
+printf '... Rx 3 first\n... Rx 5 second\nText\n.Rf first   punctuation\n.Rf unknown\n.Rf second\n' > "$tmp/input"
+compare tref
+compare tref inputfile=sample "$tmp/input"

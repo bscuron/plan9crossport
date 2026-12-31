@@ -132,6 +132,7 @@ are separate processes and require an installation of their own.
 | `namespace` | Print the service directory, creating a private display namespace when needed |
 | `plumb` | Send framed messages to the plumber over 9P |
 | `news` | Read or list bulletins and track the last visit in `$HOME/lib/newstime` |
+| `tref` | Resolve troff reference labels and report missing definitions |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
