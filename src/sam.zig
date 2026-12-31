@@ -682,6 +682,7 @@ const Terminal = struct {
     line: std.ArrayList(u8) = .empty,
     typing: ?std.ArrayList(u8) = null,
     command_focus: bool = true,
+    clip: @import("clipboard.zig") = .{},
     warned: bool = false,
     origin: usize = 0,
     anchor: ?usize = null,
@@ -703,6 +704,7 @@ const Terminal = struct {
     fn body(t: *Terminal, e: *Editor) !Frame {
         var f = try Frame.init(t.menu.scratch, t.font, draw.Rect(14, top, @max(14, t.image.r.max.x), @max(top, t.image.r.max.y)));
         errdefer f.deinit();
+        f.join_crlf = true;
         t.origin = @min(t.origin, e.text.len);
         const rest = e.text[t.origin..];
         const columns: usize = @intCast(@max(1, @divTrunc(t.image.r.max.x, try t.font.runeWidth('0'))));
@@ -786,47 +788,125 @@ const Terminal = struct {
             if (check.full and check.p0 == check.count()) t.origin = e.dot.start;
         }
     }
+    fn replace(t: *Terminal, e: *Editor, d: Range, bytes: Str) !void {
+        if (d.start == d.end and bytes.len == 0) return;
+        if (t.typing == null) {
+            var copy: std.ArrayList(u8) = .empty;
+            try copy.appendSlice(e.a, e.text);
+            try e.history.append(e.a, .{ .text = e.text, .dot = e.dot });
+            t.typing = copy;
+        }
+        try t.typing.?.replaceRange(e.a, d.start, d.end - d.start, bytes);
+        e.text = t.typing.?.items;
+        const pos = d.start + bytes.len;
+        e.dot = span(pos, pos);
+        for ([_]*usize{ &e.mark.start, &e.mark.end }) |p| {
+            if (p.* >= d.start) p.* = pos + (p.* -| d.end);
+        }
+        if (t.origin > d.start) t.origin = d.start;
+        t.warned = false;
+    }
+    fn lineStart(text: Str, pos: usize) usize {
+        return if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
+    }
+    fn vertical(text: Str, pos: usize, down: bool) usize {
+        const start = lineStart(text, pos);
+        const column = runeCount(text[start..pos]);
+        const target = if (down) endLine(text, pos) else if (start == 0) return 0 else lineStart(text, start - 1);
+        const line = std.mem.trimEnd(u8, text[target..endLine(text, target)], "\r\n");
+        return target + offset(line, column);
+    }
+    fn previous(text: Str, pos: usize) usize {
+        return if (std.mem.endsWith(u8, text[0..pos], "\r\n")) pos - 2 else back(text, pos);
+    }
+    fn forward(text: Str, pos: usize) usize {
+        return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else @min(text.len, next(text, pos));
+    }
+    fn insert(t: *Terminal, e: *Editor, bytes: Str) !void {
+        if (std.mem.findScalar(u8, bytes, '\n') == null) return t.replace(e, e.dot, bytes);
+        const newline = std.mem.findScalar(u8, e.text, '\n') orelse 0;
+        if (newline == 0 or e.text[newline - 1] != '\r') return t.replace(e, e.dot, bytes);
+        var converted: std.ArrayList(u8) = .empty;
+        defer converted.deinit(t.menu.scratch);
+        for (bytes, 0..) |c, i| {
+            if (c == '\n' and (i == 0 or bytes[i - 1] != '\r')) try converted.append(t.menu.scratch, '\r');
+            try converted.append(t.menu.scratch, c);
+        }
+        try t.replace(e, e.dot, converted.items);
+    }
     fn key(t: *Terminal, k: u32) !bool {
-        if (k == 27) {
+        const kb = @import("keyboard.zig");
+        if (k == kb.Kesc) {
             t.command_focus = !t.command_focus;
             t.typing = null;
             return true;
         }
-        if (t.command_focus and k == 10) return t.execute();
-        if (!t.command_focus and (k == 0xf011 or k == 0xf012)) {
-            const e = t.menu.current orelse return true;
-            t.typing = null;
-            const p = if (k == 0xf011) back(e.text, e.dot.start) else @min(e.text.len, next(e.text, e.dot.end));
-            e.dot = span(p, p);
-            try t.reveal(e);
-            return true;
-        }
-        const erase = k == 8 or k == 127;
         var buf: [4]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
-        if (!erase) {
-            if (k != 9 and k != 10 and (k < 32 or (k >= 0xf000 and k <= 0xf1ff) or k > 0x10ffff)) return true;
+        if (k == 9 or k == 10 or (k >= 32 and k < 127) or (k >= 0xa0 and k < 0xf000) or (k >= 0xf200 and k <= 0x10ffff)) {
             try @import("utf.zig").write(&w, @intCast(k));
         }
         if (t.command_focus) {
-            if (erase) t.line.shrinkRetainingCapacity(back(t.line.items, t.line.items.len)) else try t.line.appendSlice(t.menu.a, w.buffered());
-        } else if (t.menu.current) |e| {
-            if (t.typing == null) {
-                var copy: std.ArrayList(u8) = .empty;
-                try copy.appendSlice(e.a, e.text);
-                try e.history.append(e.a, .{ .text = e.text, .dot = e.dot });
-                t.typing = copy;
+            switch (k) {
+                10, 13 => return t.execute(),
+                21 => t.line.clearRetainingCapacity(),
+                kb.Kbs, kb.Kdel => t.line.shrinkRetainingCapacity(back(t.line.items, t.line.items.len)),
+                else => try t.line.appendSlice(t.menu.a, w.buffered()),
             }
-            var d = e.dot;
-            if (erase and d.start == d.end) d.start = back(e.text, d.start);
-            try t.typing.?.replaceRange(e.a, d.start, d.end - d.start, w.buffered());
-            e.text = t.typing.?.items;
-            const p = d.start + w.buffered().len;
-            e.dot = span(p, p);
-            e.mark = span(@min(e.mark.start, e.text.len), @min(e.mark.end, e.text.len));
-            t.warned = false;
-            try t.reveal(e);
+            return true;
         }
+        const e = t.menu.current orelse return true;
+        const text = e.text;
+        var d = e.dot;
+        if (w.buffered().len != 0) {
+            try t.insert(e, w.buffered());
+        } else switch (k) {
+            kb.Kbs, kb.Kdel => {
+                if (d.start == d.end) {
+                    if (k == kb.Kbs) d.start = previous(text, d.start) else d.end = forward(text, d.end);
+                }
+                try t.replace(e, d, "");
+            },
+            1, kb.Kcmd + 'a' => {
+                t.typing = null;
+                e.dot = span(0, text.len);
+            },
+            3, 24, kb.Kcmd + 'c', kb.Kcmd + 'x' => {
+                if (d.start == d.end) return true;
+                t.typing = null;
+                t.clip.write(t.menu.scratch, text[d.start..d.end]) catch return true;
+                if (k == 24 or k == kb.Kcmd + 'x') try t.replace(e, d, "");
+                t.typing = null;
+            },
+            22, kb.Kcmd + 'v' => {
+                const data = t.clip.read(t.menu.scratch) catch return true;
+                t.typing = null;
+                if (data.len != 0) try t.insert(e, data);
+                t.typing = null;
+            },
+            26, kb.Kcmd + 'z', 19, kb.Kcmd + 's' => {
+                t.typing = null;
+                e.command(if (k == 26 or k == kb.Kcmd + 'z') "u" else "w") catch |err| try t.log.writer.print("?{s}\n", .{@errorName(err)});
+            },
+            kb.Kpgup, kb.Kpgdown => {
+                t.typing = null;
+                for (0..t.rows()) |_| t.origin = if (k == kb.Kpgdown) endLine(text, t.origin) else lineStart(text, t.origin -| 1);
+                return true;
+            },
+            kb.Kleft, kb.Kright, kb.Khome, kb.Kend, kb.Kup, kb.Kdown => {
+                t.typing = null;
+                const pos = switch (k) {
+                    kb.Kleft => if (d.start != d.end) d.start else previous(text, d.start),
+                    kb.Kright => if (d.start != d.end) d.end else forward(text, d.end),
+                    kb.Khome => @as(usize, 0),
+                    kb.Kend => text.len,
+                    else => vertical(text, d.start, k == kb.Kdown),
+                };
+                e.dot = span(pos, pos);
+            },
+            else => return true,
+        }
+        try t.reveal(e);
         return true;
     }
     fn mouse(t: *Terminal, m: X.Mouse) !void {
@@ -883,6 +963,8 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
     menu.load(menu.current.?);
     var t = Terminal{ .menu = &menu, .font = &font, .log = &log, .image = try Terminal.Image.init(gpa, Terminal.draw.Rect(0, 0, 800, 600), Terminal.draw.XRGB32) };
     defer t.image.deinit();
+    t.clip.attach(io, env, &x);
+    defer t.clip.deinit(gpa);
     while (true) {
         try t.paint();
         try x.present(t.image);
@@ -950,4 +1032,31 @@ test "sam resize clips tiny panes and reveals a Unicode caret after long-line wr
     try t.expect(term.origin != 0 and term.origin % 2 == 0);
     try t.expect(f.p0 < f.count());
     try t.expectEqual(e.dot.start, term.origin + Terminal.offset(e.text[term.origin..], f.p0));
+}
+
+test "sam keyboard editing and headless clipboard preserve Unicode and CRLF" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var font = try Terminal.Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env }, .out = &log.writer };
+    const e = try menu.add("");
+    menu.current = e;
+    e.text = "αb\r\nλc";
+    e.saved = e.text;
+    var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 320, 225), Terminal.draw.XRGB32) };
+    defer term.image.deinit();
+    defer term.clip.deinit(t.allocator);
+    const kb = @import("keyboard.zig");
+    for ([_]u32{ 27, kb.Kright, kb.Kdown, kb.Kdel, 10, '🚀' }) |k| _ = try term.key(k);
+    try t.expectEqualStrings("αb\r\nλ\r\n🚀", e.text);
+    for ([_]u32{ 26, 1, 24, 22 }) |k| _ = try term.key(k);
+    try t.expectEqualStrings("αb\r\nλc", e.text);
+    try t.expect(!e.dirty());
+    for ([_]u32{ kb.Khome, kb.Kright, kb.Kright, kb.Kdel }) |k| _ = try term.key(k);
+    try t.expectEqualStrings("αbλc", e.text);
 }
