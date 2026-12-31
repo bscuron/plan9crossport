@@ -221,6 +221,12 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
     try t.expect(PostMessageW(h, 0x102, 13, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, new_file, "new", "new file path entry");
+    // Open the same C:\... file by a sam line address. Apply a single
+    // selection-local substitution and Put the new file a second time.
+    try t.expect(PostMessageW(h, 0x102, 15, 0) != 0);
+    for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
+    for ([_]u16{ ':', '1', 13, 5, 's', '/', 'n', '/', 'N', '/', 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try expectAcmeSave(editor.id.?, tmp.dir, new_file, "New", "addressed open and sam Edit");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     if (WaitForSingleObject(editor.id.?, 10000) != 0) return error.AcmeDidNotCloseAfterAllSaves;
     try t.expect((try editor.wait(io)).success());
@@ -229,7 +235,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expectEqualStrings("old! λ🚀", saved);
     const created = try tmp.dir.readFileAlloc(io, new_file, t.allocator, .limited(100));
     defer t.allocator.free(created);
-    try t.expectEqualStrings("new", created);
+    try t.expectEqualStrings("New", created);
 }
 
 test "Acme button 3 opens a Unicode directory entry in a private folder" {

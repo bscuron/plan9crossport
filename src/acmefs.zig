@@ -1075,6 +1075,36 @@ const View = struct {
         opened.column = v.selected;
         v.activate(opened.id);
     }
+    fn addressSeparator(raw: Str) ?usize {
+        // Do not interpret the drive prefix of C:\file or C:/file as
+        // an address. A second colon can still introduce a sam address.
+        const drive = raw.len >= 3 and std.ascii.isAlphabetic(raw[0]) and raw[1] == ':' and (raw[2] == '\\' or raw[2] == '/');
+        const start: usize = if (drive) 3 else 0;
+        const i = start + (std.mem.findScalar(u8, raw[start..], ':') orelse return null);
+        if (i + 1 == raw.len or std.mem.findScalar(u8, "0123456789#.,;$+-/", raw[i + 1]) == null) return null;
+        return i;
+    }
+    fn openReference(v: *View, raw: Str, base: Str, literal: bool) !void {
+        const h = v.host;
+        const separator = if (literal) null else addressSeparator(raw);
+        // On POSIX, a literal file name containing ':' has priority.
+        if (separator == null or @import("builtin").os.tag != .windows) {
+            const path = try std.fs.path.resolve(h.a, &.{ base, raw });
+            defer h.a.free(path);
+            if (v.openPath(path)) |_| return else |err| {
+                if (separator == null or (err != error.FileNotFound and err != error.NotDir)) return err;
+            }
+        }
+        const sep = separator.?;
+        if (sep != 0) {
+            const path = try std.fs.path.resolve(h.a, &.{ base, raw[0..sep] });
+            defer h.a.free(path);
+            try v.openPath(path);
+        }
+        const target = try v.current();
+        target.dot = try @import("sam.zig").resolveAddress(h.a, target.body.items, target.dot, raw[sep + 1 ..]);
+        target.origin = backLines(target.body.items, target.dot.start, 1);
+    }
     fn replay(v: *View) !void {
         const replies = &v.host.replies;
         defer replies.clearRetainingCapacity();
@@ -1132,9 +1162,9 @@ const View = struct {
         defer h.a.free(cwd);
         const name = w.tag.items[0..w.name_len];
         const base = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
-        const path = try std.fs.path.resolve(h.a, &.{ cwd, base, needle });
-        defer h.a.free(path);
-        v.openPath(path) catch |err| {
+        const dir = try std.fs.path.resolve(h.a, &.{ cwd, base });
+        defer h.a.free(dir);
+        v.openReference(needle, dir, w.isdir) catch |err| {
             if (w.isdir or err != error.FileNotFound) return err;
             try search(w, needle, hi);
         };
@@ -1177,11 +1207,11 @@ const View = struct {
         if (v.entry.items.len == 0) return error.BadName;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
+        if (v.prompt == .open) return v.openReference(v.entry.items, cwd, false);
         const path = try std.fs.path.resolve(h.a, &.{ cwd, v.entry.items });
         defer h.a.free(path);
         switch (v.prompt) {
-            .none, .look, .edit => unreachable,
-            .open => try v.openPath(path),
+            .none, .look, .edit, .open => unreachable,
             .name => try w.rename(h.a, path),
             .put => {
                 if (w.name_len != 0) return error.FileChanged;
@@ -2077,4 +2107,33 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     try t.expectEqualStrings("αλΩ\nλΩ\n", w.body.items);
     try v.editCommand(w, "2p");
     try t.expectEqualStrings("λΩ\n", h.windows.items[1].body.items);
+}
+
+test "Acme source references distinguish Windows volumes and select sam addresses in unsaved buffers" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    try t.expect(View.addressSeparator("C:/folder/file") == null);
+    try t.expectEqual("D:\\my docs\\file".len, View.addressSeparator("D:\\my docs\\file:5").?);
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const source = try std.fs.path.join(a, &.{ cwd, "source.zig" });
+    defer a.free(source);
+    const target = try h.create(source);
+    try target.replace(&h, zero, "αβ\nγδ\n");
+    const log = try v.newWindow();
+    try log.replace(&h, zero, "source.zig:2");
+    try v.look(log, 2);
+    try t.expectEqual(target.id, v.focus);
+    try t.expectEqualStrings("γδ\n", target.body.items[target.dot.start..target.dot.end]);
+    try v.openReference(":#1,#2", cwd, false);
+    try t.expectEqualStrings("β", target.body.items[target.dot.start..target.dot.end]);
+    try v.openReference("source.zig:/δ/", cwd, false);
+    try t.expectEqualStrings("δ", target.body.items[target.dot.start..target.dot.end]);
+    try t.expect(target.dirty);
 }
