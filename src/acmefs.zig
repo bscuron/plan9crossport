@@ -2891,8 +2891,19 @@ const View = struct {
             const w = (if (v.selection_owner) |id| v.host.get(id) else fallback) orelse return null;
             return .{ .id = w.id, .dot = if (v.selection_tag) w.tag_dot else w.dot, .generation = Sweep.version(w, v.selection_tag), .tag = v.selection_tag, .header = null };
         }
-        const Value = struct { text: Str, location: Str };
-        fn resolve(arg: Argument, h: *Host) !Value {
+        const Value = struct {
+            text: Str,
+            location: Str,
+            path: ?Str = null,
+
+            fn deinit(value: Value, a: Alloc) void {
+                a.free(value.location);
+                if (value.path) |path| a.free(path);
+            }
+        };
+        fn resolve(arg: Argument, v: *View) !Value {
+            const h = v.host;
+            var owner: ?*Window = null;
             var name: Str = "";
             const text = if (arg.header) |i| blk: {
                 const state = &h.headers[i];
@@ -2902,19 +2913,25 @@ const View = struct {
             } else blk: {
                 const w = h.get(arg.id) orelse return error.SelectionChanged;
                 if (Sweep.version(w, arg.tag) != arg.generation or !std.meta.eql(arg.dot, if (arg.tag) w.tag_dot else w.dot)) return error.SelectionChanged;
+                owner = w;
                 if (!arg.tag) name = w.tag.items[0..w.name_len];
                 break :blk if (arg.tag) w.tag.items else w.doc.body.items;
             };
-            var r = arg.dot;
-            if (r.start == r.end) {
-                while (r.start > 0 and word(text[r.start - 1])) r.start -= 1;
-                while (r.end < text.len and word(text[r.end])) r.end += 1;
-            }
+            // getarg uses the full source range for $acmeaddr. The
+            // argument itself omits the address of a resolved file.
+            const point = arg.dot.start == arg.dot.end;
+            var r = if (point) lookupRange(text, arg.dot.start, true) else arg.dot;
+            const token = text[r.start..r.end];
+            const include = r.start > 0 and r.end < text.len and text[r.start - 1] == '<' and text[r.end] == '>';
+            const end = addressSeparator(token) orelse token.len;
+            const path = try v.resolvedPath(owner, token[0..end], include);
+            errdefer if (path) |resolved| h.a.free(resolved);
+            if (point and path == null and end != 0) r = lookupRange(text, arg.dot.start, false);
             const value = text[r.start..r.end];
-            if (name.len == 0) return .{ .text = value, .location = "" };
             const q0 = runes(text[0..r.start]);
             const q1 = q0 + runes(value);
-            return .{ .text = value, .location = if (q0 == q1) try std.fmt.allocPrint(h.a, "{s}:#{d}", .{ name, q0 }) else try std.fmt.allocPrint(h.a, "{s}:#{d},#{d}", .{ name, q0, q1 }) };
+            const location = if (name.len == 0) "" else if (q0 == q1) try std.fmt.allocPrint(h.a, "{s}:#{d}", .{ name, q0 }) else try std.fmt.allocPrint(h.a, "{s}:#{d},#{d}", .{ name, q0, q1 });
+            return .{ .text = value, .location = location, .path = path };
         }
     };
     const Sweep = struct {
@@ -4175,11 +4192,11 @@ const View = struct {
                 if (w.doc.generation != click.generation or Sweep.version(w, true) != click.tag_version or click.command.end > text.len) continue;
                 const needle = text[click.command.start..click.command.end];
                 if (click.argument) |argument| {
-                    const src = argument.resolve(v.host) catch |err| switch (err) {
+                    const src = argument.resolve(v) catch |err| switch (err) {
                         error.SelectionChanged => continue,
                         else => return err,
                     };
-                    defer v.host.a.free(src.location);
+                    defer src.deinit(v.host.a);
                     try v.executeArgument(w, needle, src);
                 } else if (std.mem.findScalar(u8, needle, 0) == null) try v.selectedCommand(w, needle);
                 continue;
@@ -4207,16 +4224,26 @@ const View = struct {
     // Expanded events keep the source coordinates but carry the full
     // filename as seen by the remote client, followed by any address.
     fn eventFilename(v: *View, w: *Window, needle: Str, literal: bool, include: bool) !?Str {
-        const a = v.host.a;
         const end = if (literal) needle.len else addressSeparator(needle) orelse needle.len;
-        if (end == 0) return null;
-        const name = needle[0..end];
+        const path = try v.resolvedPath(w, needle[0..end], include) orelse return null;
+        if (end == needle.len) return path;
+        defer v.host.a.free(path);
+        return try std.mem.concat(v.host.a, u8, &.{ path, needle[end..] });
+    }
+    fn resolvedPath(v: *View, w: ?*Window, name: Str, include: bool) !?Str {
+        const a = v.host.a;
+        if (name.len == 0) return null;
         if (std.mem.findAny(u8, name, "\x00\n\r") != null) return null;
-        const inc = if (include) try v.includePath(w, name) else null;
-        const path = inc orelse try v.editPath(w, a, name);
-        defer a.free(path);
-        if (inc == null and !try v.lookupExists(path)) return null;
-        return try std.mem.concat(a, u8, &.{ path, needle[end..] });
+        const inc = if (include and w != null) try v.includePath(w.?, name) else null;
+        const path = inc orelse if (w) |owner| try v.editPath(owner, a, name) else blk: {
+            const cwd = try std.process.currentPathAlloc(v.host.io, a);
+            defer a.free(cwd);
+            break :blk try std.fs.path.resolve(a, &.{ cwd, name });
+        };
+        errdefer a.free(path);
+        if (inc != null or try v.lookupExists(path)) return path;
+        a.free(path);
+        return null;
     }
     fn look(v: *View, w: *Window, pos: usize) !void {
         try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
@@ -4228,7 +4255,8 @@ const View = struct {
         return v.commandArgument(w, needle, src, .window);
     }
     fn commandArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value, context: Command.Context) !void {
-        const argtext = src.text;
+        const cmd = commandWord(needle);
+        const argtext = if (eq(cmd, "Look") or eq(cmd, "Kill")) src.text else src.path orelse src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
         var line = Io.Writer.Allocating.init(v.host.a);
         defer line.deinit();
@@ -4330,9 +4358,9 @@ const View = struct {
         if (hi == lo) return;
         const needle = text[lo..hi];
         const bracketed = !w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
-        const source = if (argument) |arg| try arg.resolve(v.host) else null;
-        defer if (source) |src| v.host.a.free(src.location);
-        const argtext = if (source) |src| src.text else "";
+        const source = if (argument) |arg| try arg.resolve(v) else null;
+        defer if (source) |src| src.deinit(v.host.a);
+        const argtext = if (source) |src| src.path orelse src.text else "";
         if (!external and w.readers != 0) {
             if (argtext.len > 256) return error.ArgumentTooLong;
             // Publish a chord as one group. A partial event would leave the
@@ -5923,8 +5951,8 @@ const View = struct {
         for ([_]Str{ "Del", "Delete", "Get", "Put", "Font", "ID", "Incl", "Look", "Send", "Tab", "Undo", "Redo" }) |name| if (eq(command, name)) return;
         const owner = if (eq(command, "New") or eq(command, "Local")) null else if (eq(command, "Edit")) selected else v.host.get(v.focus);
         if (argument) |arg| {
-            const src = try arg.resolve(v.host);
-            defer v.host.a.free(src.location);
+            const src = try arg.resolve(v);
+            defer src.deinit(v.host.a);
             return v.commandArgument(owner, needle, src, .header);
         }
         if (!v.builtin(command)) {
@@ -9559,18 +9587,50 @@ test "Acme 2-1 expands an empty body dot and passes tag selections without an ad
     try w.rename(a, "file");
     try w.write(&h, .body, "λ word def");
     w.dot = .{ .start = 4, .end = 4 };
-    const body = try View.Argument.capture(&v, w).?.resolve(&h);
-    defer a.free(body.location);
+    const body = try View.Argument.capture(&v, w).?.resolve(&v);
+    defer body.deinit(a);
     try t.expectEqualStrings("word", body.text);
     try t.expectEqualStrings("file:#2,#6", body.location);
     v.selection_tag = true;
     w.tag_dot = .{ .start = 1, .end = 4 };
     const tag = View.Argument.capture(&v, w).?;
-    const value = try tag.resolve(&h);
+    const value = try tag.resolve(&v);
+    defer value.deinit(a);
     try t.expectEqualStrings("ile", value.text);
     try t.expectEqualStrings("", value.location);
     w.tag_dot = zero;
-    try t.expectError(error.SelectionChanged, tag.resolve(&h));
+    try t.expectError(error.SelectionChanged, tag.resolve(&v));
+}
+
+test "Acme 2-1 passes resolved filenames with addresses in the original rune range" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create("one");
+    try w.doc.body.appendSlice(a, "Undo\n./two:10\n./missing.txt\n");
+    const path = try v.editPath(w, a, "two");
+    defer a.free(path);
+    _ = try h.create(path);
+    w.readers = 1;
+    for ([_]Range{ .{ .start = 8, .end = 8 }, .{ .start = 5, .end = 13 } }) |r| {
+        w.dot = r;
+        try v.actionWithArg(w, 'X', .{ .start = 1, .end = 1 }, false, View.Argument.capture(&v, w));
+        const expected = try std.fmt.allocPrint(a, "MX0 0 0 {d} {s}\nMX0 0 0 10 one:#5,#13\n", .{ runes(path), path });
+        defer a.free(expected);
+        try t.expect(std.mem.endsWith(u8, w.events.items, expected));
+        w.events.clearRetainingCapacity();
+    }
+    w.dot = .{ .start = 17, .end = 17 };
+    const missing = try View.Argument.capture(&v, w).?.resolve(&v);
+    defer missing.deinit(a);
+    try t.expect(missing.path == null);
+    try t.expectEqualStrings("missing", missing.text);
+    try t.expectEqualStrings("one:#16,#23", missing.location);
 }
 
 test "Acme direct filters retain failed output, split UTF-8 and undo the whole replacement" {
