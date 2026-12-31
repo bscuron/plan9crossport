@@ -363,7 +363,10 @@ directory. This publishes any preceding edits and starts a new epoch.
 The source defaults to `/active`. The default destination is
 `/snapshot/YYYY/MMDD/hhmm`, with numbered suffixes as needed.
 Each new epoch needs space for a full copy of the active tree.
-Older epochs remain on disk.
+Older epochs remain on disk. Use `snapclean minutes` to expire snapshots
+under `/snapshot`. Cleanup respects the oldest retained snapshot, including
+those outside `/snapshot`, and releases closed blocks below the new low
+epoch. Omitting the age preserves all snapshots.
 
 Writes require local data without shared or archived blocks. Allow free
 space for modified data, directories and pointer trees and keep file

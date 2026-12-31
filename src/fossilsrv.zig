@@ -48,7 +48,7 @@ const Settings = struct {
             o.volume = volume;
             break :blk words.next() orelse return;
         } else first;
-        if (eq(cmd, "snap") or eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
+        if (eq(cmd, "snapclean") or eq(cmd, "snap") or eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
             if (!o.opened or o.readonly) return error.ReadOnly;
             try o.edits.append(o.a, .{ .op = cmd, .args = words.rest(), .zone = o.zone });
             return;
