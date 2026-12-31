@@ -73,7 +73,7 @@ are separate processes and require an installation of their own.
 | `p [-lines] [file ...]` | Page text on the controlling terminal, with q and !command |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
 | `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
-| `man [-ntw] [section ...] name ...` | Format indexed pages for the terminal, emit troff device output with `-t`, or list source paths with `-w` |
+| `man [-hnpPtw] [section ...] name ...` | Format manual pages for the terminal, preview in the browser, proof or page, emit troff device output with `-t`, or list source paths with `-w` |
 | `soelim [file ...]` | Expand troff .so and .nx requests |
 | `doctype [-n] [file ...]` | Detect troff preprocessors and print a pipeline |
 | `lookman key ...` | Search manual keywords by prefix, intersecting results. Retains upstream status 1 |
@@ -760,6 +760,7 @@ for every installed manual page, run `python3 tests/manual-pages.py --report`.
 Add `--compact` to compare `man -n` section lookup and preprocessing.
 This reports formatting differences and reference crashes separately. Omit
 `--report` for a strict comparison or specify pages such as `echo.1 9p.3`.
+Run `sh tests/manual-preview.sh` to verify offscreen previews and local HTML.
 
 Use `zig build check -Dtarget=x86_64-windows` to compile the commands
 and tests for a foreign target without running them. To install cross-builds

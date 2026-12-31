@@ -61,25 +61,75 @@ fn look(a: Allocator, io: Io, root: Str, args: Args, out: *Io.Writer) !u8 {
     return 1;
 }
 
-pub fn run(io: Io, alloc: Allocator, configured: ?Str, search: bool, argv: Args, out: *Io.Writer) !u8 {
+const View = enum { terminal, typeset, paths, proof, page, html };
+const Env = std.process.Environ.Map;
+fn preview(io: Io, a: Allocator, env: *const Env, root: Str, path: Str, view: View, out: *Io.Writer) !u8 {
+    const cwd = Io.Dir.cwd();
+    if (view == .html) {
+        const ext = std.fs.path.extension(path);
+        const existing = try std.fmt.allocPrintSentinel(a, "{s}.html", .{path[0 .. path.len - ext.len]}, 0);
+        if (cwd.access(io, existing, .{})) |_| {
+            return @import("desktop.zig").web(io, a, env, &.{existing});
+        } else |_| {}
+    }
+    const input = try cwd.readFileAlloc(io, path, a, .unlimited);
+    var device = Io.Writer.Allocating.init(a);
+    try @import("troff.zig").formatManual(io, a, root, input, &device.writer, .device, false);
+    switch (view) {
+        .proof => return @import("proof.zig").show(io, a, env, device.written(), out),
+        .page => {
+            var ps = Io.Writer.Allocating.init(a);
+            try @import("tr2post.zig").convertInput(io, a, root, &.{}, device.written(), &ps.writer);
+            const interactive = @import("imageview.zig").enabled(env);
+            var pages = Io.Writer.Allocating.init(a);
+            try @import("postscript/dpost.zig").render(a, ps.written(), 100, if (interactive) &pages.writer else out);
+            if (interactive) try @import("pageview.zig").run(io, a, env, "page", pages.written(), &.{});
+            return 0;
+        },
+        .html => {
+            // Keep the generated page available for asynchronous browsers.
+            const dir = env.get("TMPDIR") orelse env.get("TEMP") orelse if (@import("builtin").os.tag == .windows) "." else "/tmp";
+            var random: [16]u8 = undefined;
+            io.random(&random);
+            const name = try std.fmt.allocPrint(a, "man-{x}.html", .{random});
+            const filename = try std.fs.path.joinZ(a, &.{ dir, name });
+            {
+                const file = try cwd.createFile(io, filename, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+                errdefer cwd.deleteFile(io, filename) catch {};
+                defer file.close(io);
+                var buffer: [8192]u8 = undefined;
+                var writer = file.writerStreaming(io, &buffer);
+                try @import("troff2html.zig").convertInput(a, device.written(), &writer.interface);
+                try writer.interface.flush();
+            }
+            return @import("desktop.zig").web(io, a, env, &.{filename});
+        },
+        else => unreachable,
+    }
+}
+
+pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const root = configured orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
+    const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
     if (search) return look(a, io, root, argv, out);
     var args = argv;
     var sections: [10]bool = @splat(false);
     var specified = false;
-    var paths = false;
-    var mode: @import("troff.zig").Mode = .terminal;
+    var view: View = .terminal;
     while (args.len != 0) {
         const arg = args[0];
-        if (std.mem.eql(u8, arg, "-w")) paths = true else if (std.mem.eql(u8, arg, "-n")) {
-            paths = false;
-            mode = .terminal;
+        if (std.mem.eql(u8, arg, "-w")) view = .paths else if (std.mem.eql(u8, arg, "-n")) {
+            view = .terminal;
         } else if (std.mem.eql(u8, arg, "-t")) {
-            paths = false;
-            mode = .device;
+            view = .typeset;
+        } else if (std.mem.eql(u8, arg, "-p")) {
+            view = .proof;
+        } else if (std.mem.eql(u8, arg, "-P")) {
+            view = .page;
+        } else if (std.mem.eql(u8, arg, "-h")) {
+            view = .html;
         } else if (arg.len == 1 and std.mem.findScalar(u8, "134789", arg[0]) != null) {
             sections[arg[0] - '0'] = true;
             specified = true;
@@ -124,10 +174,16 @@ pub fn run(io: Io, alloc: Allocator, configured: ?Str, search: bool, argv: Args,
     }
     std.mem.sort(Str, pages.keys(), {}, order);
     for (pages.keys()) |page| {
-        if (paths) try out.print("{s}\n", .{page}) else {
+        if (view == .paths) try out.print("{s}\n", .{page}) else {
             var per_page = std.heap.ArenaAllocator.init(alloc);
             defer per_page.deinit();
             const pa = per_page.allocator();
+            if (view == .proof or view == .page or view == .html) {
+                const status = try preview(io, pa, env, root, page, view, out);
+                if (status != 0) return status;
+                continue;
+            }
+            const mode: @import("troff.zig").Mode = if (view == .terminal) .terminal else .device;
             const source = try Io.Dir.cwd().readFileAlloc(io, page, pa, .unlimited);
             const prepared = if (mode == .terminal) try @import("tbl.zig").terminalManual(pa, source) else source;
             try @import("troff.zig").formatManual(io, pa, root, prepared, out, mode, true);

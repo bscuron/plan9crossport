@@ -467,10 +467,20 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         } else try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
         try r.process(input);
     }
-    try r.header(out, title);
-    try out.writeAll(body.written());
-    try out.writeAll("<td width=20>\n<tr height=20><td>\n</table>\n<!-- TRAILER -->\n</body></html>\n");
+    try finish(&r, out, title, body.written());
     return 0;
+}
+pub fn convertInput(a: Allocator, input: Str, out: *Io.Writer) !void {
+    var body = Io.Writer.Allocating.init(a);
+    defer body.deinit();
+    var r = Renderer{ .a = a, .w = &body.writer };
+    try r.process(input);
+    try finish(&r, out, "Plan 9 man page", body.written());
+}
+fn finish(r: *Renderer, out: *Io.Writer, title: Str, body: Str) !void {
+    try r.header(out, title);
+    try out.writeAll(body);
+    try out.writeAll("<td width=20>\n<tr height=20><td>\n</table>\n<!-- TRAILER -->\n</body></html>\n");
 }
 test "compact motions, mounted fonts and HTML entities" {
     var buf: [512]u8 = undefined;

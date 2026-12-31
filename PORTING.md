@@ -66,7 +66,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/lc` | 1 | Partial |
 | `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
-| `bin/man` | 1 | Partial (indexed paths, terminal pages and troff output. Preview modes and advanced macro layout pending) |
+| `bin/man` | 1 | Partial (section and index lookup, terminal pages, troff output, HTML, proof and page preview. Full typesetter layout and equation preprocessing pending) |
 | `bin/mount` | 1 | Partial (Linux kernel 9P routing and FUSE fallback, no live mounts tested) |
 | `bin/nobs` | 1 | Partial |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
