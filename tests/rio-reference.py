@@ -131,6 +131,22 @@ def exercise(screen, env, cwd, manager, clients):
         sp.run([rio, "exit"], env=env, cwd=cwd, timeout=5, check=True)
         check(proc.wait(timeout=5) == 0, "X11 rio exit failed")
         capture("reference-restored")
+        if clients:
+            # The manager must leave all three terminals usable. Quit their
+            # shells normally before shutting down our private display.
+            remaining = measurements["reference-restored"]
+            check(len(remaining) == 3, "rio exit lost a terminal")
+            for line in remaining:
+                window = C.c_ulong(int(line.split()[0], 16))
+                screen.x.XSetInputFocus(screen.display, window, 1, 0)
+                screen.x.XSync(screen.display, 0)
+                screen.type("exit\n")
+            for _ in range(50):
+                if not sp.check_output([original.with_name("xshove")], env=env, cwd=cwd, timeout=5):
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("A terminal did not exit after rio released it")
     finally:
         if proc.poll() is None:
             proc.terminate()
