@@ -14,6 +14,7 @@ pub fn build(b: *std.Build) void {
     });
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     b.installArtifact(exe);
+    b.installDirectory(.{ .source_dir = b.path("mail"), .install_dir = .prefix, .install_subdir = "mail" });
     b.installDirectory(.{ .source_dir = b.path("tmac"), .install_dir = .prefix, .install_subdir = "tmac" });
     b.installDirectory(.{ .source_dir = b.path("src/font"), .install_dir = .prefix, .install_subdir = "font" });
     b.installDirectory(.{ .source_dir = b.path("ndb"), .install_dir = .prefix, .install_subdir = "ndb" });
