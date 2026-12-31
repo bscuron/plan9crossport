@@ -58,7 +58,7 @@ pub const Fonts = struct {
         var fs: Fonts = .{ .io = io, .a = a, .root = root };
         var lines = std.mem.tokenizeScalar(u8, @embedFile("../troff/font/devutf/DESC"), '\n');
         while (lines.next()) |line| {
-            var fields = std.mem.tokenizeAny(u8, line, " \t");
+            var fields = std.mem.tokenizeAny(u8, line, " \t\r");
             if (!eq(fields.next() orelse continue, "fonts")) continue;
             _ = fields.next();
             for (1..fs.mounted.len) |pos| {
