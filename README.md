@@ -209,6 +209,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `venti/venti -r [-sd] [-a address] [-c config]` | Serve reads from Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
@@ -247,6 +248,14 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 `plan9.venti.Session` dials a TCP or Unix socket and negotiates version
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
+`venti/venti -r` runs in the foreground, reading `venti.conf` by default.
+Specify each regular partition file with an `arenas path` line and choose
+a listener with `addr address` or `-a`. Without either it listens on all
+IPv4 interfaces on port 17034. Use a private Unix socket or loopback
+address for local access. The server scans the clump log on startup
+to build an in-memory index and verifies each block on read. It does not
+use external index sections, Bloom filters or an HTTP interface.
+
 `venti/fmtarenas` overwrites the target file’s arena layout. It preserves
 the first 256 KiB. The default is version 5 with 8192-byte blocks. Version
 4 clears the arena region unless `-Z` is specified. Use an existing,
