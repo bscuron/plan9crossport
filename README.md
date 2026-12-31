@@ -481,6 +481,8 @@ popups and windows at higher privilege levels may be skipped.nThe background cov
 and gaps between displays clear. Menus stay on the monitor where you
 clicked. Tiling arranges windows independently on each monitor. Use `-grey`
 for the original staggered black and white dot pattern.
+With `rio -debug`, changing focus prints the window class, style flags, owner
+status and whether Rio manages the window. Window titles are omitted.
 
 Hold the right mouse button on the background and release over a menu item.
 A plain right-click in 9term text leaves the terminal unobscured.

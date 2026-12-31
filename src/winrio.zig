@@ -163,6 +163,8 @@ const Saved = struct {
 
 const caption = 0x00c00000;
 const thick_frame = 0x00040000;
+const system_menu = 0x00080000;
+const min_max_boxes = 0x00030000;
 const app_window = 0x00040000;
 const tool_window = 0x80;
 const no_activate = 0x08000000;
@@ -176,13 +178,14 @@ fn applicationWindow(style: u32, ex: u32, owned: bool, owner_visible: bool) bool
     const resizable = style & thick_frame != 0;
     if (owned and !app and (owner_visible or !resizable)) return false;
     if (ex & topmost != 0 and !app) return false;
-    return app or resizable or style & caption == caption or style & 0x00030000 != 0;
+    return app or resizable or style & caption == caption or style & (system_menu | min_max_boxes) != 0;
 }
 
 test "Win32 application windows can draw their own captions" {
     const expect = std.testing.expect;
     try expect(applicationWindow(0x80cf0000, 0, false, false));
     try expect(applicationWindow(0x80040000, 0, false, false));
+    try expect(applicationWindow(0x80080000, 0, false, false));
     try expect(applicationWindow(0x80040000, 0, true, false));
     try expect(applicationWindow(0x80000000, app_window, true, true));
     try expect(!applicationWindow(0x80000000, 0, false, false));
@@ -429,6 +432,8 @@ const Manager = struct {
     select: ?usize = null,
     picked: ?HWND = null,
     adopt_pid: ?u32 = null,
+    debug: bool = false,
+    last_report: ?HWND = null,
     activation: u64 = 0,
     last_focus: [12]?HWND = @splat(null),
     history: @import("riohidden.zig").History(HWND) = .{},
@@ -621,6 +626,21 @@ const Manager = struct {
         }
         if (lost) m.fallback();
         _ = EnumWindows(discover, 0);
+        if (m.debug and m.last_report != foreground) {
+            m.last_report = foreground;
+            if (foreground) |h| {
+                // Class and style bits identify unusual frames without
+                // recording browser tab titles or document names.
+                var name: [256]u16 = undefined;
+                const len = GetClassNameW(h, &name, name.len);
+                if (len <= 0) return;
+                const client_window = m.client(h);
+                const managed = if (client_window) |c| c.frames[0] != null else false;
+                std.debug.print("rio: foreground class={f} style=0x{x} ex=0x{x} owned={} managed={}\n", .{
+                    std.unicode.fmtUtf16Le(name[0..@intCast(len)]), GetWindowLongW(h, -16), GetWindowLongW(h, -20), GetWindow(h, 4) != null, managed,
+                });
+            }
+        }
     }
     fn deinit(m: *Manager) void {
         for (m.clients.items) |*c| {
@@ -1138,7 +1158,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = command, .sweep_new = if (term) |arg| terminalCommand(arg) else true, .shell_command = shell, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    var manager = Manager{ .debug = debug, .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = command, .sweep_new = if (term) |arg| terminalCommand(arg) else true, .shell_command = shell, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     defer manager.deinit();
     active = &manager;
     defer active = null;
