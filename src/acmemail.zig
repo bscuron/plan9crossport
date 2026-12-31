@@ -371,7 +371,7 @@ const App = struct {
         var w: acme.Window = undefined;
         try app.window(&w, a, name, if (marked) "Q Reply all UnDelmesg Save " else "Q Reply all Delmesg Save ", content.written());
         defer w.close(app.io);
-        try app.serve(&w, m, false);
+        try app.serve(&w, m, null);
     }
     fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str) !void {
         const number = app.next.fetchAdd(1, .monotonic);
@@ -413,17 +413,58 @@ const App = struct {
             try w.write("addr", "$");
             try w.ctl("dot=addr\nshow\n");
         }
-        try app.group.concurrent(app.io, handleDraft, .{ app, w });
+        const owned = try app.allocator.dupe(u8, name);
+        errdefer app.allocator.free(owned);
+        const info = Draft{ .name = owned, .reply = if (m) |msg| msg.remote_id else null };
+        try app.group.concurrent(app.io, handleDraft, .{ app, w, info });
     }
-    fn handleDraft(app: *App, w: *acme.Window) Io.Cancelable!void {
+    const Draft = struct { name: Str, reply: ?usize };
+    fn handleDraft(app: *App, w: *acme.Window, info: Draft) Io.Cancelable!void {
+        defer app.allocator.free(info.name);
         defer app.allocator.destroy(w);
         defer w.close(app.io);
-        app.serve(w, null, true) catch |err| {
+        app.serve(w, null, info) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             std.debug.print("Mail: {s}\n", .{@errorName(err)});
         };
     }
-    fn serve(app: *App, w: *acme.Window, m: ?*const Message, composing: bool) anyerror!void {
+    fn post(app: *App, w: *acme.Window, draft_info: Draft) !void {
+        var arena = std.heap.ArenaAllocator.init(app.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var snapshot = Io.Writer.Allocating.init(a);
+        try w.read("body", &snapshot.writer);
+        const source = if (draft_info.reply) |id| try std.fmt.allocPrint(a, "{s}{d}/", .{ app.name, id }) else null;
+        @import("mailpost.zig").run(app.io, a, app.env, source, snapshot.written()) catch |err| {
+            const why: Str = switch (err) {
+                error.Canceled => return error.Canceled,
+                error.DeliveryUnavailable => "delivery is unavailable",
+                error.IncompleteHeaders => "missing blank line after headers",
+                error.NoRecipients => "no recipients",
+                error.InvalidHeader => "invalid header",
+                else => "marshal failed",
+            };
+            return w.write("errors", try std.fmt.allocPrint(a, "Mail: {s}. Draft kept open.\n", .{why}));
+        };
+        var current = Io.Writer.Allocating.init(a);
+        try w.read("body", &current.writer);
+        if (eq(current.written(), snapshot.written())) {
+            // The original winname prefixes relative draft names with the
+            // mailbox path, even when they already include that path.
+            try w.ctl(try std.fmt.allocPrint(a, "name {s}{s}-R\nclean\n", .{ app.name, draft_info.name }));
+        } else try w.write("errors", "Mail: draft changed during Post. New edits kept.\n");
+        const id = draft_info.reply orelse return;
+        try app.mutex.lock(app.io);
+        defer app.mutex.unlock(app.io);
+        if (stateById(app.states, id) == null) return;
+        const text = try app.boxText(a, "body");
+        const r = row(text, id) orelse return;
+        try app.change(text, r.first_end, r.first_end, "\t[replied]");
+        for (app.states) |item| if (item.marked) return;
+        try app.box.ctl("clean\n");
+    }
+    fn serve(app: *App, w: *acme.Window, m: ?*const Message, info: ?Draft) anyerror!void {
+        const composing = info != null;
         var events = try acme.Events.open(w);
         defer events.close();
         if (composing) {
@@ -432,8 +473,8 @@ const App = struct {
         }
         while (try events.next()) |e| {
             if (e.original.origin != 'M') continue;
-            try app.mutex.lock(app.io);
-            defer app.mutex.unlock(app.io);
+            if (!composing) try app.mutex.lock(app.io);
+            defer if (!composing) app.mutex.unlock(app.io);
             const text = std.mem.trim(u8, e.target().text.bytes(), " \t\r\n");
             const op = e.original.op;
             if (!composing and m == null and op == 'L') {
@@ -455,7 +496,7 @@ const App = struct {
                 }
                 if (composing) {
                     if (eq(text, "Post")) {
-                        try w.write("errors", "Mail: delivery is unavailable. Draft kept open.\n");
+                        try app.post(w, info.?);
                     } else try events.reply(&e);
                     continue;
                 }
@@ -547,6 +588,6 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
     try app.box.connect(io, app.address, user, w.id);
     defer app.box.close(io);
     defer app.group.cancel(io);
-    try app.serve(&w, null, false);
+    try app.serve(&w, null, null);
     return 0;
 }

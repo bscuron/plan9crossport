@@ -53,9 +53,10 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   button 1 down and tap Control. The selection was cut immediately.
   Release, hold button 1 at the end of the tag, and tap Alt. The cut
   lines appeared in the tag. Releasing button 1 ran no command.
-- **KEY-18** Native AppKit command dispatch could not be reproduced on
-  this OpenBSD host. Native macOS shortcut changes are deferred. macOS
-  compilation checks alone do not establish runtime behavior.
+- **KEY-18** Compiling the command modifier conversion from
+  mac-screen.m with z and Command gave 0xf17a and adding Shift gave
+  0xf15a. The Cocoa queue previously dropped both. A unit test now
+  checks both values. Physical AppKit dispatch still needs a Mac.
 - **KEY-19** Set the private Xvfb keymap before launching each editor.
   With `setxkbmap -layout ru`, the physical Q key with and without Shift
   produced `йЙ`. With `-layout de`, Q, Shift-Q and AltGr-Q produced
@@ -218,3 +219,20 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   cursor comparison under VIS-15 in [the layout checks](parity-layout.md).
 - **FS-26** Kept the port's protection against overwriting concurrent
   edits in wrsel. The selection pipe and wrsel unit tests exercise this.
+
+### Layout box checks
+
+- **MOUSE-23, MOUSE-24, MOUSE-25** Ran the same Xvfb gestures with
+  plan9port and the port using the Lucida Sans 8 font at 800×600.
+  Before the change three long files began at y=34,222,411 in the port
+  and y=34,322,460 in plan9port. Opening them in sequence now splits
+  the previous last body. Two button 1 clicks on the middle box move
+  its neighbours to the same boundaries in both builds, first
+  34,307,524 and then 34,247,554. Button 2 leaves the last tag at
+  y=585, flush with the bottom. Button 3 keeps the pane maximized
+  through a body click. The next button 1 box click restores all tags.
+  [The shared layout test](acme-layout.py) also checks the initial pointer,
+  9P index order, reorder in both directions, a button 3 flick, dropping
+  at a chosen height, the column limits at x=94 and 580 and moving a
+  populated column with buttons 2 and 3. The column gestures already
+  agreed in the original comparison.
