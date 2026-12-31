@@ -181,7 +181,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .bzip2, .bunzip2 => return @import("bzip2.zig").run(io, alloc, cmd == .bunzip2, args, out),
         .zip => return @import("zip.zig").run(io, alloc, env.get("timezone"), args, out),
         .unzip => return @import("zip.zig").unzip(io, alloc, env.get("timezone"), args, out),
-        .tarfs, .cpiofs, .tapfs, .tpfs => return @import("tapefs.zig").run(io, alloc, cmd, user, env, args, out),
+        .zipfs, .tarfs, .cpiofs, .tapfs, .tpfs => return @import("tapefs.zig").run(io, alloc, cmd, user, env, args, out),
         .@"9660srv" => return @import("isosrv.zig").run(io, alloc, user, env, args, out),
         .mk9660, .dump9660 => return @import("iso9660.zig").run(io, alloc, env, cmd == .mk9660, args),
         .tail => return @import("tail.zig").run(io, alloc, args, out),

@@ -56,7 +56,11 @@ const Node = struct {
 };
 
 const Fid = struct { id: u32, user: Str, index: usize, mode: ?u8 = null };
-pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64 };
+pub const ImageReader = struct {
+    context: *anyopaque,
+    read: *const fn (*anyopaque, u64, []u8) anyerror!void,
+};
+pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64, reader: ?ImageReader = null };
 pub const Image = struct {
     allocator: Alloc,
     debug: bool = false,
@@ -315,8 +319,10 @@ const Server = struct {
                 const count = @min(t.count, s.limit - 11, n.stat.length -| t.offset);
                 if (count == 0) return null;
                 const buf = s.scratch[0..count];
-                const off = image.entries[f.index].offset + t.offset;
-                image.disk.read(off, buf) catch return "I/O error";
+                const entry = image.entries[f.index];
+                if (entry.reader) |reader| {
+                    reader.read(reader.context, t.offset, buf) catch return "I/O error";
+                } else image.disk.read(entry.offset + t.offset, buf) catch return "I/O error";
                 r.data = buf;
                 return null;
             },

@@ -71,6 +71,7 @@ pub const Command = enum {
     tee,
     tail,
     dump9660,
+    zipfs,
     tarfs,
     cpiofs,
     tapfs,
