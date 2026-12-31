@@ -208,6 +208,19 @@ const Device = struct {
     }
 };
 const Adjust = enum { both, left, right, center };
+const SavedLine = struct {
+    glyphs: []const Glyph,
+    indent: i64,
+    spacing: i64,
+};
+const Diversion = struct {
+    parent: ?*Diversion,
+    key: Str,
+    lines: std.ArrayList(SavedLine) = .empty,
+    height: i64 = 0,
+    width: i64 = 0,
+};
+
 const Formatter = struct {
     d: Device,
     io: Io,
@@ -229,6 +242,8 @@ const Formatter = struct {
     regs: std.StringHashMapUnmanaged(i64) = .empty,
     strings: std.StringHashMapUnmanaged(Str) = .empty,
     macros: std.StringHashMapUnmanaged(Str) = .empty,
+    diversion: ?*Diversion = null,
+    saved: std.StringHashMapUnmanaged([]const SavedLine) = .empty,
     params: []const Str = &.{},
     tabs: [32]i64 = @splat(0),
     last_condition: bool = false,
@@ -303,6 +318,7 @@ const Formatter = struct {
         return if (starts(arg, "+") or starts(arg, "-")) initial +| n else n;
     }
     fn register(f: *Formatter, key: Str) i64 {
+        if (eq(key, ".d")) if (f.diversion) |div| return div.height * (if (f.terminal()) @as(i64, 40) else 1);
         const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".d", ".$" };
         const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.spacing, f.length, f.indent, f.d.offset, f.d.page_len, @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page, f.d.y, f.d.y, @intCast(f.params.len) };
         for (keys, vals) |k, v| if (eq(k, key)) return v;
@@ -369,6 +385,55 @@ const Formatter = struct {
         f.prev.size = f.style.size;
         f.style.size = std.math.clamp(next, 4, 160);
     }
+    fn divert(f: *Formatter, key: Str, append: bool) !void {
+        if (key.len == 0) {
+            const div = f.diversion orelse return;
+            f.diversion = div.parent;
+            try f.saved.put(f.d.a, div.key, div.lines.items);
+            _ = f.macros.remove(div.key);
+            // tab.utf uses 240 basic units per inch (6 lines or 10 columns).
+            try f.regs.put(f.d.a, "dn", if (f.terminal()) 40 * div.height else div.height);
+            try f.regs.put(f.d.a, "dl", if (f.terminal()) 24 * div.width else div.width);
+            return;
+        }
+        const div = try f.d.a.create(Diversion);
+        div.* = .{ .parent = f.diversion, .key = key };
+        if (append) if (f.saved.get(key)) |old| try div.lines.appendSlice(f.d.a, old);
+        f.diversion = div;
+    }
+
+    fn output(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
+        if (f.diversion) |div| {
+            var width = left;
+            for (glyphs) |g| width += g.gap + g.width;
+            div.width = @max(div.width, width);
+            div.height += spacing;
+            try div.lines.append(f.d.a, .{ .glyphs = try f.d.a.dupe(Glyph, glyphs), .indent = left, .spacing = spacing });
+        } else if (glyphs.len == 0) {
+            try f.d.space(spacing, f.style.size);
+        } else try f.d.outputLine(glyphs, left, spacing);
+    }
+
+    fn replay(f: *Formatter, lines: []const SavedLine) !void {
+        for (lines) |line| {
+            if (f.fuel == 0) return error.ExpansionTooLarge;
+            f.fuel -= 1;
+            if (!f.fill or line.glyphs.len == 0) {
+                try f.appendWord();
+                try f.flush(false);
+                try f.output(line.glyphs, if (line.glyphs.len == 0) 0 else line.indent + f.indent, line.spacing);
+                continue;
+            }
+            f.pending += line.indent;
+            for (line.glyphs) |g| {
+                if (g.word) try f.appendWord();
+                try f.word.append(f.d.a, g);
+            }
+            try f.appendWord();
+            f.pending = try f.d.width(f.style, " ", false);
+        }
+    }
+
     fn flush(f: *Formatter, justify: bool) !void {
         if (f.line.items.len == 0) return;
         var left = f.temp orelse f.indent;
@@ -387,7 +452,7 @@ const Formatter = struct {
                 };
             }
         }
-        try f.d.outputLine(f.line.items, left, f.spacing);
+        try f.output(f.line.items, left, f.spacing);
         f.temp = null;
         f.position = 0;
         f.pending = 0;
@@ -413,7 +478,7 @@ const Formatter = struct {
         if (s.len == 0) {
             try f.appendWord();
             try f.flush(false);
-            try f.d.space(f.spacing, f.style.size);
+            try f.output(&.{}, 0, f.spacing);
             f.pending = 0;
             return;
         }
@@ -532,6 +597,7 @@ const Formatter = struct {
         var line_text = line_input[1..];
         const cmd = takeWord(&line_text);
         if (cmd.len == 0) return;
+        if (f.saved.get(cmd)) |lines| return f.replay(lines);
         if (f.macros.get(cmd)) |body| return f.invoke(body, line_text, depth);
         if (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")) {
             const yes = if (eq(cmd, "el")) !f.last_condition else f.condition(&line_text);
@@ -552,6 +618,7 @@ const Formatter = struct {
             return f.file(path, depth + 1);
         }
         const arg = takeWord(&line_text);
+        if (eq(cmd, "di") or eq(cmd, "da")) return f.divert(arg, eq(cmd, "da"));
         if (eq(cmd, "ds") or eq(cmd, "as")) return f.setString(arg, line_text, eq(cmd, "as"));
         if (eq(cmd, "nr")) {
             const val = takeWord(&line_text);
@@ -565,10 +632,15 @@ const Formatter = struct {
         if (eq(cmd, "rm")) {
             _ = f.macros.remove(arg);
             _ = f.strings.remove(arg);
+            _ = f.saved.remove(arg);
             return;
         }
         if (eq(cmd, "rn")) {
             const key = takeWord(&line_text);
+            if (f.saved.get(arg)) |v| {
+                try f.saved.put(f.d.a, key, v);
+                _ = f.saved.remove(arg);
+            }
             if (f.strings.get(arg)) |v| {
                 try f.strings.put(f.d.a, key, v);
                 _ = f.strings.remove(arg);
@@ -636,7 +708,8 @@ const Formatter = struct {
             try f.flush(false);
         }
         if (eq(cmd, "sp")) {
-            try f.d.space(if (arg.len == 0) f.spacing else f.value(arg, 'v'), f.style.size);
+            const amount = if (arg.len == 0) f.spacing else f.value(arg, 'v');
+            if (amount > 0) try f.output(&.{}, 0, amount);
             return;
         }
         if (eq(cmd, "bp") or (eq(cmd, "ne") and f.d.y + f.value(arg, 'v') > f.d.page_len)) {
@@ -670,7 +743,10 @@ const Formatter = struct {
                     if (eq(part, stop)) break;
                     if (!ignore) try body.writer.print("{s}\n", .{try f.expand(part, 0)});
                 }
-                if (!ignore) try f.macros.put(f.d.a, key, body.written());
+                if (!ignore) {
+                    _ = f.saved.remove(key);
+                    try f.macros.put(f.d.a, key, body.written());
+                }
                 continue;
             }
             const expanded = try f.expand(raw, 0);
