@@ -247,7 +247,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tapefs` | 13 | Pending |
 | `src/cmd/tar.c` | 1 | Partial (gzip only, no link extraction, extraction always relative and rejects parent traversal, large archives pending) |
 | `src/cmd/tbl` | 24 | Pending |
-| `src/cmd/tcs` | 45 | Pending |
+| `src/cmd/tcs` | 45 | Partial (all named character sets recognized, JIS detection, TUNE combinations, malformed inputs and diagnostics differ) |
 | `src/cmd/tee.c` | 1 | Partial |
 | `src/cmd/test.c` | 1 | Partial |
 | `src/cmd/time.c` | 1 | Partial (uses host search path, Windows CPU counters and signal behavior pending) |

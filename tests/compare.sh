@@ -480,3 +480,15 @@ CSOURCE
 compare cb
 compare cb -s
 compare cb -j "$tmp/input"
+
+printf 'abc\200\351\n' > "$tmp/input"
+compare tcs -f windows-1252
+compare tcs -f iso-8859-1 -t html
+compare tcs -l
+compare tcs -lv
+printf 'café 日本語 中文\n' > "$tmp/input"
+for charset in unicode-be unicode-le utf1 big5 ujis jis-kanji ms-kanji gb2312 euc-k ascii html; do
+    compare tcs -s -t "$charset"
+done
+printf '&eacute; &amp; &#x65e5; &#26412;\n' > "$tmp/input"
+compare tcs -f html
