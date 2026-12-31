@@ -117,7 +117,7 @@ pub fn encode(channel: u32, color: u32) u32 {
             2 => b,
             3 => (156763 * r + 307758 * g + 59769 * b) >> 19,
             4 => color & 255,
-            5 => draw.rgb2cmap(@intCast(r), @intCast(g), @intCast(b)),
+            5 => draw.rgb2cmap(@intCast((r >> 4) * 17), @intCast((g >> 4) * 17), @intCast((b >> 4) * 17)),
             else => 0,
         };
         v |= (byte >> (8 - n)) << @intCast(shift);

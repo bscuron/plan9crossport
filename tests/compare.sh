@@ -499,6 +499,9 @@ compare crop -i 1
 compare crop -r -1 -1 9 7 -b 255 255 255
 "$nine" crop -t 1 1 < "$tmp/input" > "$tmp/lines"
 compare crop -x 1 "$tmp/lines"
+compare resample -x 3
+compare resample -a 150%
+compare resample -x 9 -y 7 "$tmp/lines"
 
 printf 'abc\200\351\n' > "$tmp/input"
 compare tcs -f windows-1252
