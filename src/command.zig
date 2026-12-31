@@ -46,6 +46,11 @@ pub const Command = enum {
     p,
     @"9p",
     @"9fs",
+    @"venti/read",
+    @"venti/write",
+    @"venti/sync",
+    @"venti/root",
+    @"venti/mkroot",
     mntgen,
     srv,
     import,
@@ -201,7 +206,27 @@ pub fn lookup(name: []const u8) ?Command {
         for (aliases) |path| {
             if (std.mem.eql(u8, path, name)) return std.meta.stringToEnum(Command, std.fs.path.basename(name));
         }
-        return null;
     }
     return std.meta.stringToEnum(Command, name);
+}
+
+/// A nested executable can have the same basename as a top-level command.
+pub fn lookupExecutable(path: []const u8, name: []const u8) ?Command {
+    const std = @import("std");
+    if (std.fs.path.dirname(path)) |dir| {
+        const parent = std.fs.path.basename(dir);
+        for (std.meta.fieldNames(Command)) |key| {
+            const parts = std.mem.cutScalar(u8, key, '/') orelse continue;
+            if (std.mem.eql(u8, parts[0], parent) and std.mem.eql(u8, parts[1], name)) return lookup(key);
+        }
+    }
+    return lookup(name);
+}
+
+test "nested Venti command does not shadow read" {
+    const t = @import("std").testing;
+    try t.expectEqual(Command.@"venti/read", lookupExecutable("bin/venti/read", "read").?);
+    try t.expectEqual(Command.read, lookupExecutable("bin/read", "read").?);
+    try t.expectEqual(Command.@"venti/read", lookup("venti/read").?);
+    try t.expectEqual(Command.mkfs, lookup("disk/mkfs").?);
 }
