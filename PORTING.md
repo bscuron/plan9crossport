@@ -149,7 +149,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/cat.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/cb` | 5 | Partial (strict and joined layout, nested control flow, array initializers, labels, comments, long operators and folding compared with plan9port. Deep initializers, typedefs and whitespace edge cases remain) |
 | `src/cmd/cleanname.c` | 1 | Partial (relative paths, attached -d arguments, option termination and usage compared on OpenBSD) |
-| `src/cmd/cmp.c` | 1 | Partial |
+| `src/cmd/cmp.c` | 1 | Partial (signed offset parsing, offset overflow, failed reads, status flags, EOF and line numbers across blocks compared on OpenBSD) |
 | `src/cmd/col.c` | 1 | Partial (reverse and half feeds, 128-line history, tab stops and legacy single-byte overstrikes compared with plan9port. Non-ASCII overstrikes can produce invalid UTF-8 as in the reference. Zig grows past the original 800-byte line limit) |
 | `src/cmd/comm.c` | 1 | Partial (column selection, repeated flags, stdin, 2048-byte chunks, NULs, malformed UTF-8 and directory reads compared on OpenBSD) |
 | `src/cmd/compress` | 2 | Implemented compress, uncompress and zcat with interactive overwrite, atomic output, timestamps and best-effort Unix ownership |
