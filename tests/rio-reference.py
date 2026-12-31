@@ -118,6 +118,7 @@ def exercise(screen, env, cwd, manager, clients):
         capture("06-middle-resized", second, first)
         screen.drag(3, 950, 100, 0, -16)
         screen.pointer("target")
+        visual["reshape_checks"](screen)
         screen.click(3, 320, 310)
         first = (115, 145, 430, 515)
         check_outline(screen.drag(3, *first, "07-reshaping"), *first)

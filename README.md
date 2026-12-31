@@ -1147,7 +1147,7 @@ python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
 python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
 ```
 
-Open `zig-out/rio.html` for side-by-side and difference views of 28 stages.
+Open `zig-out/rio.html` for side-by-side and difference views of 35 stages.
 The report includes the RGB mismatch count and bounding box at each step.
 Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
 the result. To compare with the same X11 Lucida Typewriter Bold font,

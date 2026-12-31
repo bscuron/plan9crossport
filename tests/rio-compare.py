@@ -68,6 +68,17 @@ def main():
                      ("06-menu-moving", "Menu Move"), ("06-middle-resizing", "Button 2 resize")])
     pointers.extend(("border-" + side, "Border " + side.upper())
                     for side in ("n", "ne", "e", "se", "s", "sw", "w", "nw"))
+    stages = list(STAGES)
+    # Keep older captures readable. A new reference requires all seven
+    # matching snapshots and hotspot-relative cursor samples.
+    if (args.x11 / "reshape-pick-abort.png").is_file():
+        index = stages.index("07-reshaping")
+        stages[index:index] = ["reshape-" + name for name in (
+            "pick-abort", "cancelling", "cancelled", "reverse", "reversed",
+            "restoring", "restored")]
+        pointers.extend(("reshape-" + name, "Reshape " + name) for name in (
+            "target", "pick-abort", "aim", "abort-box", "sweep-abort", "box",
+            "reverse", "released"))
     for key, name in pointers:
         filename = f"cursor-{key}.txt"
         reference = args.x11 / filename
@@ -98,7 +109,7 @@ def main():
     if cursors:
         blocks.append('<h2>Windows hover cursors under Wine</h2><aside>' + "".join(cursors) + '</aside>')
     total = changed = 0
-    for stage in STAGES:
+    for stage in stages:
         a, b = (capture(folder / (stage + ".png")) for folder in (args.x11, args.wine))
         n, bounds = compare(a, b)
         total += n
@@ -108,7 +119,7 @@ def main():
         blocks.append(f"""<section class="{'different' if n else 'same'}"><h2>{html.escape(stage)}</h2><p>{summary}</p>
         <div><img alt="Installed X11 rio" src="data:image/png;base64,{a[3]}">
         <img alt="{candidate}" src="data:image/png;base64,{b[3]}"></div></section>""")
-    overview = (f"{len(STAGES)-changed} of {len(STAGES)} stages match exactly. "
+    overview = (f"{len(stages)-changed} of {len(stages)} stages match exactly. "
                 f"{total:,} differing pixels across {changed} stages.")
     print(overview)
     args.report.write_text("""<!doctype html><meta charset=utf-8><title>rio desktop comparison</title>
@@ -133,7 +144,7 @@ def main():
     if args.exact and pointer_differences:
         raise SystemExit("Different cursor pixels or hotspot for " + ", ".join(pointer_differences))
     if args.exact and total:
-        raise SystemExit(f"{total} differing pixels across {len(STAGES)} stages")
+        raise SystemExit(f"{total} differing pixels across {len(stages)} stages")
 
 
 if __name__ == "__main__":
