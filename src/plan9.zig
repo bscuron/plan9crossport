@@ -17,6 +17,7 @@ pub const avl = @import("avl.zig");
 pub const complete = @import("complete.zig");
 pub const diskfs = @import("diskfs.zig");
 pub const disk = @import("disk.zig");
+pub const vac = @import("vac.zig");
 pub const venti = @import("venti.zig");
 pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
@@ -38,6 +39,7 @@ test {
     _ = ndb;
     _ = diskfs;
     _ = disk;
+    _ = vac;
     _ = venti;
     _ = flate;
     _ = avl;

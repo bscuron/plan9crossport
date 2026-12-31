@@ -356,6 +356,11 @@ test "calendar date boundaries, abbreviations, and year matching" {
     try std.testing.expect(reminder("Feb 29  1996", day, true));
 }
 
+pub fn archiveTime(out: *Io.Writer, tz: Str, seconds: i64) !void {
+    const c = Civil.fromSeconds(seconds, Zone.lookup(tz, seconds));
+    try out.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, @intCast(c.year)), c.month, c.day, c.time.getHoursIntoDay(), c.time.getMinutesIntoHour() });
+}
+
 pub fn fileTime(out: *Io.Writer, tz: Str, now: i64, seconds: i64) !void {
     const civil = Civil.fromSeconds(seconds, Zone.lookup(tz, seconds));
     try out.print("{s} {d:>2} ", .{ months[civil.month - 1][0..3], civil.day });
