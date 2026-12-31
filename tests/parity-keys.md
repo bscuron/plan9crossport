@@ -250,5 +250,31 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   `pumpkin `. Typing `zeb` Insert next yielded `pumpkin zebra/`.
   This used XTest and the actual X11 Insert keysym.
 - **MOUSE-05** Skipped native touchpad testing. A private macOS AppKit
-  desktop was unavailable. **MOUSE-22, MOUSE-30, MOUSE-31** describe
-  port-specific additions. No reference equivalence asserted for those.
+  desktop was unavailable. See [the mouse checks](parity-mouse.md)
+  for the simulated Objective-C events.
+
+### Optional mouse and command extensions
+
+- **MOUSE-22** Button 1 held from (17,55) to (17,85) selected the first
+  two lines. Scrolling down one notch while holding the button, moving
+  to (17,115), then releasing kept those two lines selected upstream.
+  The port previously selected five. It now ends the sweep on the
+  wheel event. Set `PLAN9PORT_EXTENSIONS=1` to keep extending it.
+- **MOUSE-30** Tested an empty second column at 800×600. A click or
+  sweep entirely inside it with button 1, 2 or 3 opened no windows
+  upstream. Holding button 2 there, moving into the first column over
+  `Open` and releasing ran the local fixture program. Sweeping from
+  the beginning of `Name` into the blank column and releasing also
+  ran that word. The equivalent button 1 sweep selected the text up to
+  the end of the line. The port now matches all these cases. With
+  `PLAN9PORT_EXTENSIONS=1` pressing in an empty column creates a window.
+- **MOUSE-31, CMD-37** The private fixture supplied four harmless shell
+  scripts in PATH named `Open`, `Name`, `Next` and `Run`. Each appended
+  its own name to a temporary file. Both editors ran them in order
+  using button 2. Clicking `Edit` alone then typing `xyz` inserted
+  those letters into the body. Holding Shift during a button 1 sweep
+  or button 2 click neither selected text nor ran the program. Shift
+  with button 3 still searches backwards. With `PLAN9PORT_EXTENSIONS=1`
+  the four names are editor commands, bare `Edit` opens a prompt and
+  Shift with buttons 1 and 2 behaves like the unmodified buttons.
+  The unit test exercises both modes with the same button sequences.

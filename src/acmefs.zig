@@ -2629,6 +2629,7 @@ const View = struct {
     buttons: u32 = 0,
     primary_map: ?u32 = null,
     shift: bool = false,
+    empty_press: bool = false,
     clip: @import("clipboard.zig") = .{},
 
     // Remember the active file in each column, even when a resize hides it.
@@ -3363,8 +3364,9 @@ const View = struct {
             v.warning = @errorName(err);
         };
     }
-    fn builtin(text: Str) bool {
-        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo Load Local", ' ');
+    fn builtin(v: *const View, text: Str) bool {
+        if (v.host.extensions and (eq(text, "Name") or eq(text, "Next") or eq(text, "Run") or eq(text, "Open"))) return true;
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Edit Put Get Undo Redo Load Local", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
@@ -3404,14 +3406,14 @@ const View = struct {
         const w = owner orelse {
             if (eq(cmd, "Exit")) {
                 v.closing = true;
-            } else if (!builtin(cmd)) {
+            } else if (!v.builtin(cmd)) {
                 Command.start(v.host, null, text, null, null) catch |err| {
                     v.warning = @errorName(err);
                 };
             }
             return;
         };
-        if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
+        if (arg.len == 0 and v.builtin(cmd)) return v.execute(w, cmd);
         if (eq(cmd, "Get") or eq(cmd, "Put")) {
             const h = v.host;
             if (w.isdir) return;
@@ -3452,12 +3454,12 @@ const View = struct {
             } else if (arg.len >= 2) w.indent = eq(arg, "on");
             return;
         }
-        if (eq(cmd, "Run")) return v.requestEntry(.run, arg);
+        if (v.host.extensions and eq(cmd, "Run")) return v.requestEntry(.run, arg);
         if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
         if (eq(cmd, "Look")) return v.lookCommand(w, arg);
-        if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
+        if (v.host.extensions and eq(cmd, "Open")) return v.requestEntry(.open, arg);
         if (eq(cmd, "Font")) return w.fontCommand(v.host, arg);
-        if (builtin(cmd)) return v.execute(w, cmd);
+        if (v.builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
     }
     fn sendSelection(v: *View, w: *Window) !void {
@@ -3496,7 +3498,10 @@ const View = struct {
         if (eq(cmd, "Open")) return v.key(15);
         if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), "");
         if (eq(cmd, "Run")) return v.key(18);
-        if (eq(cmd, "Edit")) return v.requestEntry(.edit, "");
+        if (eq(cmd, "Edit")) {
+            if (v.host.extensions) try v.requestEntry(.edit, "");
+            return;
+        }
         if (eq(cmd, "Look")) return v.lookCommand(w, w.doc.body.items[w.dot.start..w.dot.end]);
         if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
         if (eq(cmd, "Newcol")) return v.split();
@@ -3956,7 +3961,7 @@ const View = struct {
             if (script.len != 0) try Command.launch(v.host, w, script, null, null, if (src.location.len == 0) null else src.location, .local);
             return;
         }
-        if (builtin(commandWord(needle))) {
+        if (v.builtin(commandWord(needle))) {
             try line.writer.writeAll(argtext);
             return v.selectedCommand(w, line.written());
         }
@@ -4062,7 +4067,7 @@ const View = struct {
             if (lookup) {
                 if (filename != null) flags |= 5 else if (addressSeparator(needle) == 0) flags |= 1;
             } else {
-                if (builtin(commandWord(needle))) flags |= 1;
+                if (v.builtin(commandWord(needle))) flags |= 1;
             }
             const expanded = lo != where.start or hi != where.end;
             const start = runes(text[0..where.start]);
@@ -4102,7 +4107,7 @@ const View = struct {
                 const line = std.mem.trim(u8, needle, " \t\r\n");
                 if (line.len > 4 and eq(commandWord(line), "Edit"))
                     return v.evaluateEdit(w, std.mem.trimStart(u8, line[4..], " \t\r\n"), false);
-                if (!builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
+                if (!v.builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
             const selected = std.mem.trim(u8, needle, " \t\r\n");
@@ -5581,7 +5586,7 @@ const View = struct {
             defer v.host.a.free(src.location);
             return v.commandArgument(owner, needle, src, .header);
         }
-        if (!builtin(command)) {
+        if (!v.builtin(command)) {
             if (owner != null) try v.requestEntry(.run, needle);
             defer v.prompt = .none;
             Command.launch(v.host, owner, needle, null, null, null, .header) catch |err| {
@@ -5742,6 +5747,7 @@ const View = struct {
             v.warp = null;
             v.anchor = null;
             v.buttons = 0;
+            v.empty_press = false;
             v.primary_map = null;
             v.chord = false;
             v.chord_op = 0;
@@ -5768,7 +5774,13 @@ const View = struct {
             if (v.primary_map == null) v.primary_map = m.primary;
             m.buttons = (m.buttons & ~@as(u32, 1)) | v.primary_map.?;
         } else v.primary_map = null;
-        const pressed = m.buttons & ~v.buttons;
+        // devdraw shifts the button bits. Only a shifted button 3
+        // has an Acme action (reverse lookup).
+        if (!v.host.extensions and m.shift) m.buttons &= ~@as(u32, 3);
+        // A button held over empty space can start a gesture on entering
+        // a Text. A release while still over empty space does nothing.
+        const pressed = if (v.empty_press) m.buttons else m.buttons & ~v.buttons;
+        v.empty_press = false;
         v.click_time = if (pressed == 1) m.time else null;
         if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
@@ -5796,7 +5808,15 @@ const View = struct {
         } else if (m.buttons & 1 != 0 and pressed & 6 != 0 and (v.anchor != null or v.tagging)) {
             return v.mouseChord(if (pressed & 2 != 0) 2 else 4);
         } else if (v.chord_op != 0) return;
-        if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
+        if (pressed & 24 != 0) {
+            // A wheel changes the button mask, ending frselect. Ignore
+            // subsequent motion until release, while still allowing chords.
+            if (!v.host.extensions and m.buttons & 1 != 0) {
+                v.chord = true;
+                return;
+            }
+            return v.wheel(m, pressed & 8 == 0);
+        }
         if (pressed != 0) {
             v.prompt = .none;
             v.tagging = false;
@@ -5840,6 +5860,12 @@ const View = struct {
                     const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
                     return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
+                }
+                if (m.y >= v.bodyTop(i) and pressed & 7 != 0) {
+                    if (v.host.extensions) {
+                        v.selected = v.columnAt(i);
+                        _ = try v.newWindow();
+                    } else v.empty_press = true;
                 }
                 return;
             }
@@ -6666,6 +6692,10 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     try v.execute(w, "Look");
     try t.expectEqual(2, w.dot.start);
     try v.execute(w, "Edit");
+    try t.expectEqual(.none, v.prompt);
+    h.extensions = true;
+    try v.execute(w, "Edit");
+    try t.expectEqual(.edit, v.prompt);
     try v.clip.write(a, ",s/λ/μ/g");
     try v.key(22);
     try v.key(10);
@@ -8677,7 +8707,56 @@ test "Acme B2 expands execution characters, respects selection endpoints and rec
     try t.expectEqualStrings("|λ/ab_cd-1+@.x", command[word_range.start..word_range.end]);
     const selected = Range{ .start = 0, .end = 8 };
     try t.expectEqual(selected, View.executionRange(command, selected, .{ .start = 8, .end = 8 }));
-    try t.expect(View.builtin(View.commandWord(" \tEdit 1s/x/y/")));
+}
+
+test "Acme optional mouse gestures and extra command names require extensions" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    for (0..80) |_| try w.doc.body.appendSlice(a, "Edit\n");
+    v.initialLayout(false);
+    const y = v.bodyArea(0, w).min.y + 2;
+    // A sweep in empty space does nothing. Entering text with B2
+    // already down begins a sweep that executes only on release.
+    for ([_]u32{ 1, 2, 4 }) |button| {
+        try v.mouse(.{ .x = 600, .y = y, .buttons = button, .time = 1 });
+        try v.mouse(.{ .x = 580, .y = y, .buttons = 0, .time = 2 });
+        try t.expectEqual(1, h.windows.items.len);
+    }
+    try v.mouse(.{ .x = 600, .y = y, .buttons = 2, .time = 3 });
+    try v.mouse(.{ .x = 22, .y = y, .buttons = 2, .time = 4 });
+    try t.expect(v.sweep != null);
+    try v.mouse(.{ .x = 22, .y = y, .buttons = 0, .time = 5 });
+    try t.expect(v.sweep == null);
+    try t.expectEqual(.none, v.prompt);
+    for ([_]bool{ false, true }) |extensions| {
+        h.extensions = extensions;
+        for ([_]Str{ "Open", "Run", "Name", "Next" }) |cmd| try t.expectEqual(extensions, v.builtin(cmd));
+        w.dot = zero;
+        for ([_]u32{ 1, 1, 0 }, [_]i32{ 0, 1, 1 }) |buttons, line| {
+            try v.mouse(.{ .x = 16, .y = y + line * font.height, .buttons = buttons, .time = 1010, .shift = true });
+        }
+        try t.expectEqual(@as(usize, if (extensions) 5 else 0), w.dot.end);
+        for ([_]u32{ 2, 0 }) |buttons| try v.mouse(.{ .x = 22, .y = y + 2 * font.height, .buttons = buttons, .time = 1200, .shift = true });
+        try t.expectEqual(extensions, v.prompt == .edit);
+        v.prompt = .none;
+        for ([_]u32{ 1, 1, 17, 1, 1, 0 }, [_]i32{ 0, 2, 2, 2, 4, 4 }) |buttons, line| {
+            try v.mouse(.{ .x = 16, .y = y + line * font.height, .buttons = buttons, .time = 2100 });
+        }
+        try t.expectEqual(@as(usize, if (extensions) 25 else 10), w.dot.end);
+        try t.expectEqual(@as(usize, if (extensions) 5 else 0), w.origin);
+    }
+    for ([_]u32{ 1, 0 }) |buttons| try v.mouse(.{ .x = 600, .y = y, .buttons = buttons, .time = 3000 });
+    try t.expectEqual(2, h.windows.items.len);
+    try t.expectEqual(1, (try v.current()).column);
+    try t.expect(v.builtin(View.commandWord(" \tEdit 1s/x/y/")));
 }
 
 test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire only on B2 release" {
