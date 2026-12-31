@@ -161,6 +161,7 @@ pub const Command = enum {
     addhash,
     bayes,
     dblook,
+    faces,
     auxpm,
     troff2png,
     grep,
