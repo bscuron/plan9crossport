@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const utf = @import("utf.zig");
 const regexp = @import("regexp.zig");
 const Env = std.process.Environ.Map;
+const line_size = 4096; // LBSIZE in ed.c, in runes
 
 fn take(s: *Str, c: u8) bool {
     if (s.len == 0 or s.*[0] != c) return false;
@@ -125,28 +126,79 @@ const Editor = struct {
         e.dot = last;
     }
 
-    fn readFile(e: *Editor, path: Str, after: usize) !void {
-        const text = try Io.Dir.cwd().readFileAlloc(e.io, path, e.a, .unlimited);
-        if (text.len > 0 and text[text.len - 1] != '\n') try e.out.writeAll("'\\n' appended\n");
+    // Bgetrune pushes back excess bytes after malformed input. getchr
+    // consumes all bytes read to satisfy fullrune, even on a bad lead.
+    fn readRune(reader: *Io.Reader, file: bool) !?utf.Rune {
+        if (file) return utf.read(reader) catch null;
+        const lead = reader.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
+        const bytes = reader.take(utf.required(lead)) catch |err| if (err == error.EndOfStream) return null else return err;
+        return utf.decode(bytes);
+    }
+
+    fn inputLines(e: *Editor, reader: *Io.Reader, start: usize, remove: usize, file: bool) !void {
         var new: std.ArrayList(Line) = .empty;
-        var rest = text;
         var total: usize = 0;
-        while (rest.len > 0) {
-            const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-            const raw = rest[0..end];
-            try new.append(e.a, e.make(std.mem.sliceTo(raw, 0)));
-            total += runes(raw) + 1;
-            rest = rest[@min(end + 1, rest.len)..];
+        var overflow = false;
+        const limit: usize = if (file) line_size else line_size - 2;
+        while (true) {
+            var line = Io.Writer.Allocating.init(e.a);
+            var n: usize = 0;
+            while (try readRune(reader, file)) |r| {
+                if (r.value == '\n') break;
+                if (!file and r.value == 0) continue;
+                n += 1;
+                // gety reserves two spare runes and checks after storing.
+                // getfile checks before storing the terminating newline.
+                if (n >= limit) {
+                    overflow = true;
+                    if (file) {
+                        if (n > limit) break;
+                    } else {
+                        _ = reader.discardDelimiterInclusive('\n') catch |err| switch (err) {
+                            error.EndOfStream => 0,
+                            else => return err,
+                        };
+                        break;
+                    }
+                } else try utf.write(&line.writer, r.value);
+            } else {
+                if (!file or n == 0) break;
+                try e.out.writeAll("'\\n' appended\n");
+            }
+            if (overflow) break;
+            const text = line.written();
+            if (!file and std.mem.eql(u8, text, ".")) break;
+            try new.append(e.a, e.make(std.mem.sliceTo(text, 0)));
+            total += n + 1;
         }
-        e.changed = e.lines.items.len != 0;
-        try e.lines.insertSlice(e.a, after, new.items);
-        e.dot = after + new.items.len;
-        if (e.verbose) try e.out.print("{d}\n", .{total});
+        const had_lines = e.lines.items.len != 0;
+        try e.lines.replaceRange(e.a, start, remove, new.items);
+        e.dot = start + new.items.len;
+        if (remove > 0 or new.items.len > 0) e.changed = true;
+        if (overflow) return error.LineTooLong;
+        if (file) {
+            e.changed = had_lines;
+            if (e.verbose) try e.out.print("{d}\n", .{total});
+        }
+    }
+
+    fn readFile(e: *Editor, path: Str, after: usize) !void {
+        const f = Io.Dir.cwd().openFile(e.io, path, .{}) catch {
+            e.failed_path = path;
+            return error.OpenFailed;
+        };
+        defer f.close(e.io);
+        var buf: [8192]u8 = undefined;
+        var reader = f.readerStreaming(e.io, &buf);
+        try e.inputLines(&reader.interface, after, 0, true);
     }
 
     fn writeFile(e: *Editor, path: Str, first: usize, last: usize, append: bool) !void {
         const pipe = std.mem.eql(u8, path, "/dev/stdout");
-        const f = if (pipe) Io.File.stdout() else try Io.Dir.cwd().createFile(e.io, path, .{ .truncate = !append });
+        const f = if (pipe) Io.File.stdout() else Io.Dir.cwd().createFile(e.io, path, .{ .truncate = !append }) catch {
+            e.failed_path = path;
+            return error.OpenFailed;
+        };
         defer if (!pipe) f.close(e.io);
         var buf: [8192]u8 = undefined;
         var writer = f.writerStreaming(e.io, &buf);
@@ -296,14 +348,7 @@ const Editor = struct {
             'a', 'i', 'c' => {
                 if (op == 'i' and given and first == 0) return error.Address;
                 const start = if (op == 'a') last else if (op == 'i') last -| 1 else first -| 1;
-                var new: std.ArrayList(Line) = .empty;
-                while (try readLine(e.a, input)) |line| {
-                    if (std.mem.eql(u8, line, ".")) break;
-                    try new.append(e.a, e.make(line));
-                }
-                try e.lines.replaceRange(e.a, start, if (op == 'c') last - start else 0, new.items);
-                e.dot = start + new.items.len;
-                e.changed = true;
+                try e.inputLines(input, start, if (op == 'c') last - start else 0, false);
             },
             'd' => {
                 try e.lines.replaceRange(e.a, first - 1, last - first + 1, &.{});
@@ -389,6 +434,15 @@ const Editor = struct {
                 } else 0;
                 if (s.len > 0 and s[0] != ' ') return error.Syntax;
                 const path = if (s.len == 0) e.saved else std.mem.trimStart(u8, s, " ");
+                if (s.len != 0) {
+                    if (path.len == 0 or std.mem.findScalar(u8, path, ' ') != null) return error.Syntax;
+                    // filename() tests the byte offset before encoding each rune.
+                    var pos: usize = 0;
+                    while (utf.decode(path[pos..])) |r| {
+                        if (pos >= 122) return error.Syntax;
+                        pos += r.width;
+                    }
+                }
                 if (path.len == 0 and op != 'f') return error.NoFile;
                 if (e.saved.len == 0 or op == 'e' or op == 'E' or op == 'f') e.saved = path;
                 if (op == 'f') return e.out.print("{s}\n", .{path});
@@ -401,11 +455,7 @@ const Editor = struct {
                 if (op == 'w' or op == 'W') {
                     try e.writeFile(path, first, last, op == 'W');
                     if (quit_mode != 0) try e.quit(quit_mode == 'Q');
-                } else e.readFile(path, last) catch |err| {
-                    if (err == error.OutOfMemory or err == error.WriteFailed) return err;
-                    e.failed_path = path;
-                    return error.OpenFailed;
-                };
+                } else try e.readFile(path, last);
                 return;
             },
             'q', 'Q' => return e.quit(op == 'Q'),
@@ -477,11 +527,13 @@ pub fn run(io: Io, gpa: Allocator, env: *const Env, argv: []const [:0]const u8, 
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
     e.seekable = if (Io.File.stdin().stat(io)) |st| st.kind == .file else |_| false;
-    if (e.out != out) try e.command("a", &input.interface, false) else if (args.len > 0) {
-        e.saved = args[0];
-        e.readFile(e.saved, 0) catch {
-            try e.out.print("?{s}\n", .{e.saved});
-            if (e.seekable) return 0;
+    if (e.out != out or args.len > 0) {
+        if (e.out == out) e.saved = args[0][0..@min(args[0].len, 127)];
+        e.command(if (e.out != out) "a" else "r", &input.interface, false) catch |err| {
+            if (err == error.WriteFailed or err == error.OutOfMemory) return err;
+            try e.out.print("?{s}\n", .{e.failed_path});
+            e.failed_path = "";
+            if (e.seekable) input.interface = Io.Reader.fixed("");
         };
     }
     try e.execute(&input.interface);
