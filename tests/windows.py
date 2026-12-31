@@ -87,6 +87,8 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     result = run(nine, ["acidtypes", "-p", "test", "anon.o"], output=None)
     if b"sizeoftest_2_ = 4;" not in result.stdout:
         raise RuntimeError(f"Incorrect anonymous type number {result.stdout!r}")
+    run(nine, ["acid"], b"x=2\ndefn sq(n){return n*n;}\nprint(sq(x+3))\n",
+        output=b"acid; acid; acid; 0x00000019\nacid; \n")
     ascii_cmd = prefix / "bin" / ("ascii" + ext)
     run(ascii_cmd, ["-n", "é"], output=b"c3\na9\n\n")
     run(nine, ["ascii", "-dt", *map(str, range(256))], output=bytes(range(256)) + b"\n")
