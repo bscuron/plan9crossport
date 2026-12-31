@@ -14,6 +14,52 @@ const Record = struct {
     mtime: u32,
     offset: u64,
     size: u64,
+    reader: ?server.ImageReader = null,
+};
+
+// The cache owns one uncompressed DEFLATE member, shared by clients.
+// Stored members are read directly from their contiguous disk extents.
+const ZipCache = struct {
+    a: Allocator,
+    disk: Disk,
+    mutex: Io.Mutex = .init,
+    last: ?*Member = null,
+    data: []u8 = &.{},
+
+    fn deinit(c: *ZipCache) void {
+        c.a.free(c.data);
+    }
+
+    const Member = struct {
+        cache: *ZipCache,
+        start: u64,
+        size: usize,
+        crc: u32,
+
+        fn read(context: *anyopaque, off: u64, out: []u8) anyerror!void {
+            const m: *Member = @ptrCast(@alignCast(context));
+            const cache = m.cache;
+            const io = cache.disk.io;
+            try cache.mutex.lock(io);
+            defer cache.mutex.unlock(io);
+            if (cache.last != m) {
+                cache.deinit();
+                cache.last = null;
+                cache.data = &.{};
+                const bytes = try cache.a.alloc(u8, m.size);
+                errdefer cache.a.free(bytes);
+                var buffer: [8192]u8 = undefined;
+                var reader = cache.disk.source.file.reader(io, &buffer);
+                try reader.seekTo(m.start);
+                var writer = Io.Writer.fixed(bytes);
+                const stats = try @import("flate.zig").inflate(cache.a, &reader.interface, &writer);
+                if (stats.size != m.size or stats.crc != m.crc) return error.BadChecksum;
+                cache.data = bytes;
+                cache.last = m;
+            }
+            @memcpy(out, cache.data[@intCast(off)..][0..out.len]);
+        }
+    };
 };
 
 const Tree = struct {
@@ -31,7 +77,7 @@ const Tree = struct {
     fn add(tree: *Tree, path: Str, r: Record) !void {
         var rest = std.mem.trim(u8, path, "/");
         var parent: usize = 0;
-        if (r.offset > tree.disk.size or r.size > tree.disk.size - r.offset) return error.BadRecord;
+        if (r.reader == null and (r.offset > tree.disk.size or r.size > tree.disk.size - r.offset)) return error.BadRecord;
         while (rest.len > 0) {
             const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
             const name = rest[0..end];
@@ -58,7 +104,7 @@ const Tree = struct {
             const idx = result.value_ptr.*;
             const uid = try account(tree.a, tree.passwd, r.uid);
             const gid = try account(tree.a, tree.group, r.gid);
-            tree.entries.items[idx] = .{ .parent = parent, .offset = if (dir) 0 else r.offset, .stat = .{
+            tree.entries.items[idx] = .{ .parent = parent, .offset = if (dir) 0 else r.offset, .reader = if (dir) null else r.reader, .stat = .{
                 .mode = mode,
                 .name = try tree.a.dupe(u8, name),
                 .uid = uid,
@@ -73,6 +119,41 @@ const Tree = struct {
         }
     }
 
+    fn zip(tree: *Tree, cache: *ZipCache, zone: ?Str) !void {
+        var buf: [8192]u8 = undefined;
+        const io = tree.disk.io;
+        var file = tree.disk.source.file.reader(io, &buf);
+        var it = try std.zip.Iterator.init(&file);
+        while (try it.next()) |entry| {
+            if (entry.flags.encrypted) return error.UnsupportedZip;
+            try file.seekTo(entry.file_offset);
+            const header = try file.interface.takeStruct(std.zip.LocalFileHeader, .little);
+            if (!std.mem.eql(u8, &header.signature, &std.zip.local_file_header_sig) or header.flags.encrypted or header.compression_method != entry.compression_method) return error.BadHeader;
+            const start = entry.file_offset + @sizeOf(std.zip.LocalFileHeader) + header.filename_len + header.extra_len;
+            if (start > tree.disk.size or entry.compressed_size > tree.disk.size - start) return error.BadRecord;
+            var namebuf: [4096]u8 = undefined;
+            const name = try entry.getFilename(&file, &namebuf, .{ .allow_backslashes = true });
+            const time = @import("calendar.zig").DosTime{ .time = entry.last_modification_time, .date = entry.last_modification_date };
+            var info = Record{
+                .uid = 0,
+                .gid = 0,
+                .mode = if (std.mem.endsWith(u8, name, "/")) directory | 0o755 else 0o644,
+                .mtime = @truncate(@as(u64, @bitCast(time.seconds(io, zone)))),
+                .offset = start,
+                .size = entry.uncompressed_size,
+            };
+            switch (entry.compression_method) {
+                .store => if (entry.compressed_size != entry.uncompressed_size) return error.BadRecord,
+                .deflate => {
+                    const member = try tree.a.create(ZipCache.Member);
+                    member.* = .{ .cache = cache, .start = start, .size = std.math.cast(usize, entry.uncompressed_size) orelse return error.FileTooLarge, .crc = entry.crc32 };
+                    info.reader = .{ .context = member, .read = ZipCache.Member.read };
+                },
+                else => return error.UnsupportedCompression,
+            }
+            try tree.add(name, info);
+        }
+    }
     fn tar(tree: *Tree) !void {
         var h: [512]u8 = undefined;
         var pos: u64 = 0;
@@ -215,7 +296,10 @@ pub fn run(io: Io, alloc: Allocator, cmd: Command, user: Str, env: *const std.pr
     defer disk.close();
     var tree = Tree{ .disk = disk, .a = a, .passwd = passwd, .group = groups };
     try tree.root(user, @intCast(Io.Timestamp.now(io, .real).toSeconds()));
+    var cache = ZipCache{ .a = alloc, .disk = disk };
+    defer cache.deinit();
     switch (cmd) {
+        .zipfs => try tree.zip(&cache, env.get("timezone")),
         .tarfs => try tree.tar(),
         .cpiofs => try tree.cpio(),
         .tapfs, .tpfs => {

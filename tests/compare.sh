@@ -209,6 +209,10 @@ printf '070707000000000001100644000007000011000001000000000000000010000120000000
 "$nine" cpiofs -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 rm "$tmp/created"
+(cd "$tmp/cdsrc" && "$(dirname "$tarbin")/zip" -f "$tmp/created" hello.txt)
+"$nine" zipfs -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
+test "$(tail -c 10 "$tmp/isorep")" = 'image test'
+rm "$tmp/created"
 mv "$tmp/cdsrc/hello.txt" "$tmp/cdsrc/Boot.bin"
 "$ref/dump9660" -Mcb Boot.bin -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref" 2>"$tmp/referr"
 "$nine" mk9660 -cb Boot.bin -s "$tmp/cdsrc" "$tmp/got" 2>"$tmp/err"
