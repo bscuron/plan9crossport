@@ -47,3 +47,32 @@ printf 'more\n' | "$bin/9p" write acme/1/body
 if printf get | "$bin/9p" write acme/1/ctl 2>/dev/null; then exit 1; fi
 printf put | "$bin/9p" write acme/1/ctl
 "$bin/9p" read acme/1/body | cmp - "$NAMESPACE/new file"
+
+# Feed acme -l records in the upstream rows.c format. The unsaved body
+# ends without a newline, immediately followed by a clean file record.
+(
+    NAMESPACE="$NAMESPACE/load"
+    mkdir "$NAMESPACE"
+    printf 'on disk\n' >"$NAMESPACE/clean"
+    {
+        printf '%s\n\n\n%11.7f %11.7f\n' "$NAMESPACE" 0 50
+        printf 'w Newcol Exit\nc%11d New Delcol\n' 0
+        printf 'F%11d %11d %11d %11d %11.7f %11d \n' 0 0 1 2 10 3
+        printf '%11d %11d %11d %11d %11d  Del | \n' 1 7 3 0 1
+        printf 'αβγ'
+        printf 'f%11d %11d %11d %11d %11.7f \n' 1 2 0 0 10
+        printf '%11d %11d %11d %11d %11d clean Del | \n' 2 12 8 0 0
+    } >"$NAMESPACE/acme.dump"
+    PLAN9_DISPLAY=offscreen "$bin/acme" -l "$NAMESPACE/acme.dump" &
+    reload=$!
+    trap 'kill "$reload" 2>/dev/null || :; wait "$reload" 2>/dev/null || :' EXIT
+    n=0
+    while ! test -S "$NAMESPACE/acme"; do
+        n=$((n+1))
+        test "$n" -lt 100
+        sleep .05
+    done
+    test "$("$bin/9p" read acme/1/rdsel)" = β
+    test "$("$bin/9p" read acme/1/body)" = αβγ
+    test "$("$bin/9p" read acme/2/body)" = "on disk"
+)

@@ -49,6 +49,7 @@ const Node = struct {
     }
 };
 const Stamp = @import("metadata.zig").Stamp;
+const Dump = @import("acmedump.zig");
 const Window = struct {
     name_len: usize = 0,
     fixed: bool = false,
@@ -65,6 +66,8 @@ const Window = struct {
     isdir: bool = false,
     column: usize = 0,
     weight: i32 = 1000,
+    dump_id: ?usize = null,
+    dump_top: f64 = 0,
     deleted: bool = false,
     readers: usize = 0,
     origin: usize = 0,
@@ -345,6 +348,7 @@ const Host = struct {
     autoindent: bool = false,
     reverse_scroll: bool = false,
     columns: ?usize = null,
+    dump_starts: ?[8]f64 = null,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
     windows: std.ArrayList(*Window) = .empty,
     replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
@@ -374,6 +378,67 @@ const Host = struct {
         try h.windows.append(h.a, w);
         h.changed = true;
         return w;
+    }
+    fn load(h: *Host, bytes: Str) !void {
+        var state = try Dump.parse(bytes);
+        h.columns = state.columns;
+        h.dump_starts = state.starts;
+        for (state.fonts, 0..) |name, i| if (name.len != 0) {
+            h.fonts[i] = name;
+        };
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        while (try state.next()) |record| {
+            const mark = std.mem.find(u8, record.tag, " Del ") orelse std.mem.findScalar(u8, record.tag, ' ') orelse record.tag.len;
+            const raw = record.tag[0..mark];
+            const path = if (raw.len == 0 or std.fs.path.isAbsolute(raw) or raw[0] == '+') null else try std.fs.path.resolve(h.a, &.{ cwd, state.cwd, raw });
+            defer if (path) |s| h.a.free(s);
+            const name = if (path != null and std.mem.endsWith(u8, raw, "/")) try std.mem.concat(h.a, u8, &.{ path.?, "/" }) else null;
+            defer if (name) |s| h.a.free(s);
+            const w = try h.create(name orelse path orelse raw);
+            w.dump_id = record.id;
+            w.column = record.column;
+            w.dump_top = record.percent;
+            w.fixed = record.font.len != 0;
+            if (mark < record.tag.len) {
+                w.tag.shrinkRetainingCapacity(w.name_len);
+                for (record.tag[mark..]) |c| try w.tag.append(h.a, if (c == 0xff) '\n' else c);
+            }
+            if (record.body) |body| {
+                try w.body.appendSlice(h.a, body);
+                w.crlf = if (std.mem.findScalar(u8, body, '\n')) |i| i != 0 and body[i - 1] == '\r' else false;
+                // Dirty bodies in the original format have no saved stamp.
+                // Preserve the snapshot without authorizing a blind overwrite.
+                w.dirty = true;
+                w.saved_revision = null;
+            } else if (record.clone) {
+                for (h.windows.items[0 .. h.windows.items.len - 1]) |source| {
+                    if (source.dump_id != record.id) continue;
+                    try w.body.appendSlice(h.a, source.body.items);
+                    w.stamp = source.stamp;
+                    w.dirty = source.dirty;
+                    w.crlf = source.crlf;
+                    w.saved_revision = source.saved_revision;
+                    break;
+                } else return error.InvalidDump;
+            } else if (w.name_len != 0 and w.tag.items[0] != '+') {
+                if (!w.isdir) {
+                    const info = Io.Dir.cwd().statFile(h.io, try w.path(), .{}) catch |err| switch (err) {
+                        error.FileNotFound => continue,
+                        else => return err,
+                    };
+                    if (info.kind != .file) return error.NotRegularFile;
+                }
+                w.getFile(h) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+            }
+            if (record.start <= record.end and record.end <= runes(w.body.items)) {
+                w.dot = .{ .start = advance(w.body.items, 0, record.start), .end = advance(w.body.items, 0, record.end) };
+                w.origin = View.backLines(w.body.items, w.dot.start, 2);
+            }
+        }
     }
     fn output(h: *Host, source: u32, bytes: Str) !void {
         if (bytes.len == 0) return;
@@ -682,6 +747,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
     defer h.deinit();
+    var load_file: ?Str = null;
     var rest = args;
     while (rest.len > 0 and rest[0].len > 1 and rest[0][0] == '-') {
         const arg = rest[0];
@@ -690,10 +756,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         for (arg[1..], 2..) |flag, next| switch (flag) {
             'a' => h.autoindent = true,
             'r' => h.reverse_scroll = true,
-            'c', 'W', 'f', 'F' => {
+            'c', 'W', 'f', 'F', 'l' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
                 switch (flag) {
                     'f', 'F' => h.fonts[@intFromBool(flag == 'F')] = value,
+                    'l' => load_file = value,
                     'W' => h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage,
                     'c' => {
                         const count = std.fmt.parseInt(usize, value, 10) catch return error.Usage;
@@ -706,6 +773,12 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             },
             else => return error.Usage,
         };
+    }
+    const state = if (load_file) |file| try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) else null;
+    defer if (state) |data| a.free(data);
+    if (state) |data| {
+        if (rest.len != 0) return error.Usage;
+        try h.load(data);
     }
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
@@ -745,7 +818,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     // Explorer launches acme.exe without a shell or a display variable.
     // An explicit offscreen selection still runs the 9P service alone.
     if (graphical) {
-        if (rest.len == 0) {
+        const start_directory = h.windows.items.len == 0;
+        if (start_directory) {
             const name = try std.fmt.allocPrint(a, "{s}/", .{std.mem.trimEnd(u8, cwd, "/")});
             defer a.free(name);
             const dir = try h.create(name);
@@ -755,7 +829,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
                 try dir.rename(a, "");
             };
         }
-        try interactive(&h, env, &main_font, &alt_font, rest.len == 0);
+        try interactive(&h, env, &main_font, &alt_font, start_directory);
         return 0;
     }
     try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
@@ -820,8 +894,8 @@ const View = struct {
     entry: Buffer = .empty,
     cursor: usize = 0,
 
-    const Prompt = enum { none, open, put, name, look, edit, run };
-    const row_text = "Newcol Putall Next Exit Open Look Edit Run";
+    const Prompt = enum { none, open, put, name, look, edit, run, dump };
+    const row_text = "Newcol Putall Next Exit Open Look Edit Run Dump";
     const col_text = "New Cut Paste Snarf Undo Redo Delcol";
     const file_text = " Del Put Get Font | Snarf Name ";
     const gutter = 16;
@@ -872,12 +946,74 @@ const View = struct {
         v.ncol += 1;
         _ = try v.newWindow();
     }
+    fn percent(pos: i32, total: i32) f64 {
+        return 100 * @as(f64, @floatFromInt(pos)) / @as(f64, @floatFromInt(@max(1, total)));
+    }
+    fn writeDump(v: *View, out: *Io.Writer) !void {
+        const h = v.host;
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        try out.print("{s}\n{s}\n{s}\n", .{ cwd, h.fonts[0], h.fonts[1] });
+        const width = draw.Dx(v.target.r);
+        const height = draw.Dy(v.target.r) - v.top;
+        for (0..v.ncol) |i| {
+            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 200), 160);
+            try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 200)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
+        }
+        try out.writeAll("w " ++ row_text ++ "\n");
+        for (0..v.ncol) |i| try out.print("c{d:>11} " ++ col_text ++ "\n", .{i});
+        for (0..v.ncol) |i| {
+            var ordinal: usize = 0;
+            for (h.windows.items) |w| {
+                if (w.deleted or w.column != i or w.readers != 0) continue;
+                const stored = w.dirty or (!w.isdir and w.stamp == null);
+                const position = if (i < v.visible() and v.columnAt(i) == i) percent(v.slot(i, w).min.y - v.top, height) else 0;
+                const body = w.body.items;
+                try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ if (stored) @as(u8, 'F') else 'f', i, if (stored) ordinal else w.id, runes(body[0..w.dot.start]), runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
+                if (stored) try out.print("{d:>11} ", .{runes(body)});
+                if (w.fixed) try out.writeAll(h.fonts[1]);
+                try out.writeByte('\n');
+                try w.ctl(h, out, false);
+                for (w.tag.items) |c| try out.writeByte(if (c == '\n') 0xff else c);
+                try out.writeByte('\n');
+                if (stored) try out.writeAll(body);
+                ordinal += 1;
+            }
+        }
+    }
+    fn saveDump(v: *View, path: Str) !void {
+        if (path.len == 0) return error.BadName;
+        const io = v.host.io;
+        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+        defer dest.deinit(io);
+        var buf: [8192]u8 = undefined;
+        var writer = dest.file.writerStreaming(io, &buf);
+        try v.writeDump(&writer.interface);
+        try writer.interface.flush();
+        try dest.link(io);
+    }
     fn initialLayout(v: *View, start_directory: bool) void {
         const windows = v.host.windows.items;
         const count = v.host.columns orelse @max(2, (windows.len + 7) / 8);
         v.ncol = @min(count, v.columns.len, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
+        if (v.host.dump_starts) |starts| {
+            v.ncol = count;
+            const width: f64 = @floatFromInt(draw.Dx(v.target.r));
+            for (0..v.ncol) |i| {
+                const stop = if (i + 1 < v.ncol) starts[i + 1] else 100;
+                v.widths[i] = @intFromFloat(@max(1, 10 * ((stop - starts[i]) * width / 100 - 160)));
+            }
+        }
         for (windows, 0..) |w, i| {
-            w.column = if (start_directory or std.mem.endsWith(u8, w.tag.items[0..w.name_len], "/guide")) v.ncol - 1 else @min(i / 8, v.ncol - 1);
+            if (w.dump_id != null) {
+                var stop: f64 = 100;
+                for (windows[i + 1 ..]) |other| if (other.column == w.column) {
+                    stop = other.dump_top;
+                    break;
+                };
+                const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.top);
+                if (stop > w.dump_top) w.weight = @intFromFloat(@max(1, 10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(2 * v.top)))));
+            } else w.column = if (start_directory or std.mem.endsWith(u8, w.tag.items[0..w.name_len], "/guide")) v.ncol - 1 else @min(i / 8, v.ncol - 1);
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
         if (windows.len != 0) v.activate(windows[0].id);
@@ -991,6 +1127,7 @@ const View = struct {
         f.maxtab = v.host.tabs[0];
         if (band == .row and v.prompt != .none) {
             const label = switch (v.prompt) {
+                .dump => "Dump ",
                 .run => "Run ",
                 .edit => "Edit ",
                 .look => "Look ",
@@ -1065,6 +1202,7 @@ const View = struct {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
         if (eq(cmd, "Open")) return v.key(15);
+        if (eq(cmd, "Dump")) return v.requestEntry(.dump, "");
         if (eq(cmd, "Run")) return v.key(18);
         if (eq(cmd, "Edit")) return v.key(5);
         if (eq(cmd, "Look")) {
@@ -1367,6 +1505,7 @@ const View = struct {
     }
     fn submitEntry(v: *View, w: *Window) !void {
         const h = v.host;
+        if (v.prompt == .dump) return v.saveDump(v.entry.items);
         if (v.prompt == .run) return Command.start(h, w, v.entry.items);
         if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
         if (v.prompt == .edit) return v.editCommand(w, v.entry.items);
@@ -1377,7 +1516,7 @@ const View = struct {
         const path = try std.fs.path.resolve(h.a, &.{ cwd, v.entry.items });
         defer h.a.free(path);
         switch (v.prompt) {
-            .none, .look, .edit, .open, .run => unreachable,
+            .none, .look, .edit, .open, .run, .dump => unreachable,
             .name => try w.rename(h.a, path),
             .put => {
                 if (w.name_len != 0) return error.FileChanged;
@@ -2409,4 +2548,56 @@ test "Acme selection pipes log one undo step and avoid overwriting concurrent ed
     try job.publish(.{ .out = "bad", .diagnostics = "failed" });
     try t.expectEqualStrings("!first λ last", w.body.items);
     try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.body.items, "badfailed"));
+}
+
+test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and column sizes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const name = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path, "session" });
+    defer a.free(name);
+    const file = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path, "name with space" });
+    defer a.free(file);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "name with space", .data = "saved" });
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
+    defer v.target.deinit();
+    const original = try v.newWindow();
+    try original.replace(&h, zero, "λΨ\r\nαβ");
+    original.dot = .{ .start = 2, .end = 4 };
+    original.fixed = true;
+    try original.write(&h, .tag, "Other\nLines");
+    try v.split();
+    const second = try v.current();
+    try second.rename(a, file);
+    try second.getFile(&h);
+    v.widths[0] = 1500;
+    v.widths[1] = 500;
+    try v.saveDump(name);
+    try t.expectError(error.PathAlreadyExists, v.saveDump(name));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "name with space", .data = "updated" });
+    const state = try tmp.dir.readFileAlloc(t.io, "session", a, .limited(8192));
+    defer a.free(state);
+    var restored = Host{ .io = t.io, .a = a, .user = "test" };
+    defer restored.deinit();
+    try restored.load(state);
+    v.host = &restored;
+    v.columns = @splat(0);
+    v.initialLayout(false);
+    try t.expectEqual(2, restored.windows.items.len);
+    try t.expectEqual(2, v.ncol);
+    try t.expectEqual(520, v.pane(1).min.x);
+    const loaded = restored.get(1).?;
+    try t.expectEqualStrings(original.body.items, loaded.body.items);
+    try t.expectEqualStrings(original.tag.items, loaded.tag.items);
+    try t.expectEqual(original.dot, loaded.dot);
+    try t.expect(loaded.fixed and loaded.dirty and loaded.crlf);
+    try t.expectEqualStrings("updated", restored.get(2).?.body.items);
+    try t.expectEqualStrings(file, try restored.get(2).?.path());
 }

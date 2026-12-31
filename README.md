@@ -255,7 +255,7 @@ are separate processes and require an installation of their own.
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme [-ar] [-c columns] [-W size] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |
+| `acme [-ar] [-l session] [-c columns] [-W size] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |
@@ -355,6 +355,11 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   sorts the selected lines. If the file changes during a filter or the
   command fails, output goes to `+Errors` and the selection stays intact.
   Each command can capture up to 4 MiB each of standard output and errors.
+- **Sessions.** Middle-click `Dump`, enter a new file path, then press
+  Enter. Reload with `acme -l session`. The editor reloads clean files
+  from disk and keeps unsaved text in the session. Save a restored dirty
+  file under a new name to avoid overwriting a newer version on disk.
+  Stored command records are skipped.
 - **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
   `Font` to switch the current file between them.
 
