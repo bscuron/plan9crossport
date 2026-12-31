@@ -300,7 +300,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libsec` | 65 | Pending |
 | `src/libsunrpc` | 17 | Partial (XDR, RPC v2 envelopes, Unix identities, port mappings, read-only NFSv3 and MOUNTv3 dispatch) |
 | `src/libthread` | 25 | Partial (typed buffered and unbuffered channels, alt, reference counts. Scheduler and slave I/O pending) |
-| `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation and cached random reads) |
+| `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation, cached random reads, copy-on-write updates and sparse resizing) |
 | `tmac` | 47 | Partial (packages installed from pinned source. Common man and ms macros built into the formatter) |
 | `troff` | 139 | Installed verbatim (devutf font metrics, charlib and terminal tables. Default devices also embedded) |
 | `unix` | 53 | Partial (notices, manuals and fixurls. Standalone library packaging and make rules pending) |
