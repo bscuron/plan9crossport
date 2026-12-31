@@ -96,6 +96,7 @@ def exercise(screen, env, cwd, manager, clients):
         check_outline(screen.drag(1, 1223, 434, -65, 0, "06-resizing"), *second)
         capture("06-resized", first, second)
         screen.drag(3, 950, 100, 0, 16)
+        screen.pointer("target")
         screen.click(3, 320, 310)
         first = (115, 145, 430, 515)
         check_outline(screen.drag(3, *first, "07-reshaping"), *first)

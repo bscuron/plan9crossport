@@ -55,6 +55,28 @@ def main():
     args = parser.parse_args()
     candidate = "Zig X11 rio" if args.x11_port else "Windows rio under Wine"
     blocks = []
+    pointer_differences = []
+    gestures = []
+    for key, name in (("aim", "New"), ("box", "Drawing"), ("target", "Select window")):
+        filename = f"cursor-{key}.txt"
+        reference = args.x11 / filename
+        if not reference.exists():  # Historical captures only stored desktop pixels.
+            continue
+        result = args.wine / filename
+        match = result.is_file() and reference.read_bytes() == result.read_bytes()
+        status = "identical" if match else "different or missing"
+        if not match:
+            pointer_differences.append(name)
+        print(f"{name} cursor {status}")
+        for side, folder in (("Original", args.x11), ("Zig", args.wine)):
+            png = folder / f"cursor-{key}.png"
+            if png.is_file():
+                data = base64.b64encode(png.read_bytes()).decode()
+                gestures.append(f'<figure><img alt="{name}" src="data:image/png;base64,{data}">'
+                                f'<figcaption>{side} {name}</figcaption></figure>')
+        gestures.append(f"<span>{status}</span>")
+    if gestures:
+        blocks.append("<h2>Gesture cursors</h2><aside>" + "".join(gestures) + "</aside>")
     cursors = []
     for label in ("desktop", "first", "second", "inactive"):
         path = args.wine / f"cursor-{label}.png"
@@ -97,6 +119,8 @@ def main():
     <button aria-pressed="false" onclick="this.setAttribute('aria-pressed',document.body.classList.toggle('only-changes'))">Only changed stages</button>
     Installed X11 rio on the left · """ + candidate + """ on the right</header>
     """ + "".join(blocks), encoding="utf-8")
+    if args.exact and pointer_differences:
+        raise SystemExit("Different cursor pixels or hotspot for " + ", ".join(pointer_differences))
     if args.exact and total:
         raise SystemExit(f"{total} differing pixels across {len(STAGES)} stages")
 
