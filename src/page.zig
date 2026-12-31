@@ -237,3 +237,26 @@ test "text2post magnifies glyphs after translating physical margins" {
     }
     try t.expect(count > 20);
 }
+
+test "tr2post forms rotate, outline and flush a partial last sheet" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = "x T utf\np1\nH720\nV720\nDl 720 0 .\np2\nH720\nV1440\nDl 720 0 .\np3\nH720\nV2160\nDl 720 0 .\n";
+    var post = Io.Writer.Allocating.init(a);
+    try @import("tr2post.zig").convertInput(t.io, a, ".", &.{"-n2"}, data, &post.writer);
+    var images = Io.Writer.Allocating.init(a);
+    try document(a, .{ .ppi = 72 }, post.written(), "forms", &images.writer);
+    var reader = Io.Reader.fixed(images.written());
+    for (0..2) |index| {
+        var image = try mem.readmemimage(a, &reader);
+        defer image.deinit();
+        try t.expectEqual(draw.Rect(0, 0, 612, 792), image.r);
+        try t.expectEqual(0, image.pixel(draw.Pt(300, 396)));
+        try t.expectEqual(0, image.pixel(draw.Pt(53, 200)));
+        try t.expectEqual(0, image.pixel(draw.Pt(if (index == 0) 99 else 191, 720)));
+        try t.expectEqual(@as(u32, if (index == 0) 0 else 255), image.pixel(draw.Pt(145, 320)));
+    }
+    try t.expectEqual(0, reader.bufferedLen());
+}
