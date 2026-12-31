@@ -32,3 +32,16 @@ with tempfile.TemporaryDirectory() as tmp:
             check("-c", "a", stdin=directory)
         finally:
             os.close(directory)
+
+    # Newline is a token and increments the diagnostic counter before
+    # an incomplete expression is rejected. Classes may span lines.
+    check("-f", ".")
+    check("-f", "absent")
+    for data in (b"", b"\n", b"a\nb\n", b"a\n\nb", b"a\n[", b"a\n[\n",
+                 b"[\na\n", b"a\n(\n", b"a\n)\n", b"a\n+\n", b"a\n|\n",
+                 b"a\nb|\n", b"*\n", b"a\0b\n", b"a\n*\nb", b"[x\na]\n",
+                 b"[x\na]\n(\n", b"*[\na\n", b"a\n\n\n|\n"):
+        (Path(tmp) / "patterns").write_bytes(data)
+        check("-f", "patterns")
+        if b"\0" not in data:
+            check("-e", data.decode())
