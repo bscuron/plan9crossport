@@ -10,30 +10,34 @@ pub const Options = struct {
 };
 
 pub const Span = struct { start: usize, end: usize };
-pub const Match = struct {
-    groups: [128]?Span = @splat(null),
+pub const Match = Capture(128);
 
-    pub fn substitute(m: *const Match, input: Str, replacement: Str, out: *std.Io.Writer) !void {
-        var i: usize = 0;
-        while (i < replacement.len) : (i += 1) {
-            const group: usize = switch (replacement[i]) {
-                '&' => 0,
-                '\\' => blk: {
-                    i += 1;
-                    if (i == replacement.len) return;
-                    if (std.ascii.isDigit(replacement[i])) break :blk replacement[i] - '0';
-                    try out.writeByte(replacement[i]);
-                    continue;
-                },
-                else => {
-                    try out.writeByte(replacement[i]);
-                    continue;
-                },
-            };
-            if (m.groups[group]) |s| try out.writeAll(input[s.start..s.end]);
+fn Capture(comptime count: usize) type {
+    return struct {
+        groups: [count]?Span = @splat(null),
+
+        pub fn substitute(m: *const @This(), input: Str, replacement: Str, out: *std.Io.Writer) !void {
+            var i: usize = 0;
+            while (i < replacement.len) : (i += 1) {
+                const group: usize = switch (replacement[i]) {
+                    '&' => 0,
+                    '\\' => blk: {
+                        i += 1;
+                        if (i == replacement.len) return;
+                        if (std.ascii.isDigit(replacement[i])) break :blk replacement[i] - '0';
+                        try out.writeByte(replacement[i]);
+                        continue;
+                    },
+                    else => {
+                        try out.writeByte(replacement[i]);
+                        continue;
+                    },
+                };
+                if (m.groups[group]) |s| try out.writeAll(input[s.start..s.end]);
+            }
         }
-    }
-};
+    };
+}
 
 const Range = struct { lo: u21, hi: u21 };
 const Class = struct { start: usize, end: usize, negated: bool };
@@ -167,7 +171,6 @@ pub fn compile(alloc: Allocator, pattern: Str, options: Options) ParseError!Rege
     return p.re;
 }
 
-const Thread = struct { pc: usize, match: Match };
 pub const Regex = struct {
     alloc: Allocator,
     options: Options,
@@ -190,77 +193,119 @@ pub const Regex = struct {
 
     /// Return byte offsets in the original UTF-8 input, preserving line anchors.
     pub fn find(re: *const Regex, input: Str, start: usize) !?Match {
-        return re.search(u8, input, start);
+        var work: Workspace(128) = .{};
+        defer work.deinit(re.alloc);
+        return work.search(re, u8, input, start);
     }
 
     /// Return rune offsets when searching a decoded buffer.
     pub fn findRunes(re: *const Regex, input: []const u21, start: usize) !?Match {
-        return re.search(u21, input, start);
-    }
-
-    fn search(re: *const Regex, comptime T: type, input: []const T, start: usize) !?Match {
-        const alloc = re.alloc;
-        var current: std.ArrayList(Thread) = .empty;
-        defer current.deinit(alloc);
-        var next: std.ArrayList(Thread) = .empty;
-        defer next.deinit(alloc);
-        const visited = try alloc.alloc(usize, re.code.items.len);
-        defer alloc.free(visited);
-        @memset(visited, std.math.maxInt(usize));
-        var best: ?Match = null;
-        var pos = start;
-        while (pos <= input.len) {
-            const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) utf.decode(input[pos..]) else .{ .value = input[pos], .width = 1 };
-            const c = if (rune) |r| r.value else 0;
-            if (best == null) {
-                var initial = Match{};
-                initial.groups[0] = .{ .start = pos, .end = pos };
-                try current.append(alloc, .{ .pc = re.start, .match = initial });
-            }
-            // Earlier starting positions run first. A second visit to the
-            // same instruction cannot improve its future match.
-            std.mem.reverse(Thread, current.items);
-            while (current.pop()) |thread| {
-                var t = thread;
-                while (visited[t.pc] != pos) {
-                    visited[t.pc] = pos;
-                    const inst = re.code.items[t.pc];
-                    t.pc = inst.next;
-                    switch (inst.op) {
-                        .char, .class, .dot => {
-                            if (rune == null) break;
-                            const matches = switch (inst.op) {
-                                .char => |ch| c == ch,
-                                .dot => re.options.dot_newline or c != '\n',
-                                .class => |cl| re.contains(cl, c),
-                                else => unreachable,
-                            };
-                            if (matches) try next.append(alloc, t);
-                            break;
-                        },
-                        .bol => if (pos != 0 and input[pos - 1] != '\n') break,
-                        .eol => if (rune != null and c != '\n') break,
-                        .jump => {},
-                        .split => |other| try current.append(alloc, .{ .pc = other, .match = t.match }),
-                        .open => |i| t.match.groups[i] = .{ .start = pos, .end = pos },
-                        .close => |i| t.match.groups[i].?.end = pos,
-                        .accept => {
-                            t.match.groups[0].?.end = pos;
-                            const s = t.match.groups[0].?;
-                            if (best == null or s.start < best.?.groups[0].?.start or
-                                (s.start == best.?.groups[0].?.start and pos > best.?.groups[0].?.end)) best = t.match;
-                            break;
-                        },
-                    }
-                }
-            }
-            if (rune == null or (best != null and next.items.len == 0)) break;
-            std.mem.swap(std.ArrayList(Thread), &current, &next);
-            pos += rune.?.width;
-        }
-        return best;
+        var work: Workspace(128) = .{};
+        defer work.deinit(re.alloc);
+        return work.search(re, u21, input, start);
     }
 };
+
+/// Editors need only the whole match and backreferences 1 through 9.
+/// Retain the thread queues for the next substitution or line.
+pub const EditorMatcher = struct {
+    re: Regex,
+    work: Workspace(10) = .{},
+
+    pub fn init(a: Allocator, source: Str, options: Options) !EditorMatcher {
+        return .{ .re = try compile(a, source, options) };
+    }
+    pub fn deinit(m: *EditorMatcher) void {
+        m.work.deinit(m.re.alloc);
+        m.re.deinit();
+    }
+    pub fn find(m: *EditorMatcher, input: Str, start: usize) !?Capture(10) {
+        return m.work.search(&m.re, u8, input, start);
+    }
+};
+
+fn Workspace(comptime groups: usize) type {
+    return struct {
+        const State = Capture(groups);
+        const Thread = struct { pc: usize, match: State };
+        current: std.ArrayList(Thread) = .empty,
+        next: std.ArrayList(Thread) = .empty,
+        visited: []usize = &.{},
+
+        fn deinit(work: *@This(), alloc: Allocator) void {
+            work.current.deinit(alloc);
+            work.next.deinit(alloc);
+            alloc.free(work.visited);
+        }
+
+        fn search(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize) !?State {
+            const alloc = re.alloc;
+            const current = &work.current;
+            const next = &work.next;
+            current.clearRetainingCapacity();
+            next.clearRetainingCapacity();
+            if (work.visited.len == 0) work.visited = try alloc.alloc(usize, re.code.items.len);
+            const visited = work.visited;
+            @memset(visited, std.math.maxInt(usize));
+            var best: ?State = null;
+            var pos = start;
+            while (pos <= input.len) {
+                const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) utf.decode(input[pos..]) else .{ .value = input[pos], .width = 1 };
+                const c = if (rune) |r| r.value else 0;
+                if (best == null) {
+                    var initial = State{};
+                    initial.groups[0] = .{ .start = pos, .end = pos };
+                    try current.append(alloc, .{ .pc = re.start, .match = initial });
+                }
+                // Earlier starting positions run first. A second visit to the
+                // same instruction cannot improve its future match.
+                std.mem.reverse(Thread, current.items);
+                while (current.pop()) |thread| {
+                    var t = thread;
+                    while (visited[t.pc] != pos) {
+                        visited[t.pc] = pos;
+                        const inst = re.code.items[t.pc];
+                        t.pc = inst.next;
+                        switch (inst.op) {
+                            .char, .class, .dot => {
+                                if (rune == null) break;
+                                const matches = switch (inst.op) {
+                                    .char => |ch| c == ch,
+                                    .dot => re.options.dot_newline or c != '\n',
+                                    .class => |cl| re.contains(cl, c),
+                                    else => unreachable,
+                                };
+                                if (matches) try next.append(alloc, t);
+                                break;
+                            },
+                            .bol => if (pos != 0 and input[pos - 1] != '\n') break,
+                            .eol => if (rune != null and c != '\n') break,
+                            .jump => {},
+                            .split => |other| try current.append(alloc, .{ .pc = other, .match = t.match }),
+                            .open => |i| {
+                                if (i < groups) t.match.groups[i] = .{ .start = pos, .end = pos };
+                            },
+                            .close => |i| {
+                                if (i < groups) t.match.groups[i].?.end = pos;
+                            },
+                            .accept => {
+                                t.match.groups[0].?.end = pos;
+                                const s = t.match.groups[0].?;
+                                if (best == null or s.start < best.?.groups[0].?.start or
+                                    (s.start == best.?.groups[0].?.start and pos > best.?.groups[0].?.end)) best = t.match;
+                                break;
+                            },
+                        }
+                    }
+                }
+                if (rune == null or (best != null and next.items.len == 0)) break;
+                std.mem.swap(std.ArrayList(Thread), current, next);
+                pos += rune.?.width;
+            }
+            return best;
+        }
+    };
+}
 
 test "leftmost longest, captures and substitution" {
     var re = try compile(std.testing.allocator, "(ab|a)([0-9]+)?", .{});
@@ -390,5 +435,16 @@ test "span-only execution agrees with capture search after offset and reuse" {
             const expected = try m.re.find(input, i);
             try std.testing.expectEqual(if (expected) |v| v.groups[0] else null, try m.find(input, i));
         }
+    }
+}
+
+test "editor matcher reuses capture threads and ignores groups over nine" {
+    var editor = try EditorMatcher.init(std.testing.allocator, "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)+", .{});
+    defer editor.deinit();
+    for (0..3) |_| {
+        try std.testing.expect(try editor.find("absent", 0) == null);
+        const m = (try editor.find("..abcdefghijj", 0)).?;
+        try std.testing.expectEqual(Span{ .start = 2, .end = 13 }, m.groups[0].?);
+        try std.testing.expectEqual(Span{ .start = 10, .end = 11 }, m.groups[9].?);
     }
 }

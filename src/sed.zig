@@ -11,7 +11,7 @@ const Address = union(enum) {
     none,
     last,
     line: usize,
-    expression: *regexp.Regex,
+    expression: *regexp.EditorMatcher,
 
     fn matches(ad: Address, e: *Editor) !bool {
         return switch (ad) {
@@ -32,7 +32,7 @@ const Command = struct {
     negate: bool = false,
     value: Str = "",
     target: usize = 0,
-    re: ?*regexp.Regex = null,
+    re: ?*regexp.EditorMatcher = null,
     global: bool = false,
     print: u8 = 0,
     file: ?Io.File = null,
@@ -63,7 +63,7 @@ const Program = struct {
     flush: bool = false,
     global: bool = false,
     code: std.ArrayList(Command) = .empty,
-    regexes: std.ArrayList(*regexp.Regex) = .empty,
+    regexes: std.ArrayList(*regexp.EditorMatcher) = .empty,
     files: std.StringHashMapUnmanaged(Io.File) = .empty,
     labels: std.StringHashMapUnmanaged(usize) = .empty,
     blocks: std.ArrayList(usize) = .empty,
@@ -121,11 +121,11 @@ const Program = struct {
         return buf.items;
     }
 
-    fn expression(p: *Program, delim: Str) !*regexp.Regex {
+    fn expression(p: *Program, delim: Str) !*regexp.EditorMatcher {
         const pattern = p.string(delim, true) catch |err| return if (err == error.Syntax) error.TooMuchText else err;
         if (pattern.len == 0) return p.regexes.getLastOrNull() orelse error.NoPreviousExpression;
-        const re = try p.a.create(regexp.Regex);
-        re.* = try regexp.compile(p.gpa, pattern, .{});
+        const re = try p.a.create(regexp.EditorMatcher);
+        re.* = try regexp.EditorMatcher.init(p.gpa, pattern, .{});
         errdefer re.deinit();
         try p.regexes.append(p.a, re);
         return re;
@@ -292,19 +292,26 @@ const Input = struct {
         while (true) {
             if (in.reader == null) {
                 if (!in.stdin and in.files.len == 0) return false;
-                const file = if (in.stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(in.io, in.files[0], .{});
+                const file = if (in.stdin) Io.File.stdin() else Io.Dir.cwd().openFile(in.io, in.files[0], .{}) catch {
+                    std.debug.print("sed: Can't open {s}\n", .{in.files[0]});
+                    return error.CannotOpenInput;
+                };
                 if (!in.stdin) in.files = in.files[1..];
                 in.reader = file.readerStreaming(in.io, &in.buffer);
             }
             const r = &in.reader.?.interface;
             const start = buf.items.len;
+            // The reference reserves 8192 runes for the pattern space.
+            // Consume the rest of an oversized input line without emitting it.
+            var left = @as(usize, 8192) -| (std.unicode.utf8CountCodepoints(buf.items) catch buf.items.len);
             var terminated = false;
             while (try utf.read(r)) |c| {
                 if (c.value == '\n') {
                     terminated = true;
                     break;
                 }
-                if (c.value == 0) continue;
+                if (c.value == 0 or left == 0) continue;
+                left -= 1;
                 var bytes: [4]u8 = undefined;
                 const n = try std.unicode.wtf8Encode(c.value, &bytes);
                 try buf.appendSlice(a, bytes[0..n]);
@@ -397,7 +404,29 @@ const Editor = struct {
         while (try c.re.?.find(text, start)) |m| {
             const span = m.groups[0].?;
             try result.writer.writeAll(text[at..span.start]);
-            try m.substitute(text, c.value, &result.writer);
+            // sed uses \1 through \9 for subexpressions. \0 is literal.
+            var i: usize = 0;
+            while (i < c.value.len) : (i += 1) {
+                const group: usize = switch (c.value[i]) {
+                    '&' => 0,
+                    '\\' => blk: {
+                        i += 1;
+                        if (i == c.value.len) break;
+                        if (c.value[i] >= '1' and c.value[i] <= '9') break :blk c.value[i] - '0';
+                        try result.writer.writeByte(c.value[i]);
+                        continue;
+                    },
+                    else => {
+                        try result.writer.writeByte(c.value[i]);
+                        continue;
+                    },
+                };
+                const sub = m.groups[group] orelse {
+                    std.debug.print("sed: Invalid back reference \\{d}\n", .{group});
+                    return error.InvalidBackreference;
+                };
+                try result.writer.writeAll(text[sub.start..sub.end]);
+            }
             changed = true;
             at = span.end;
             start = at;
@@ -539,7 +568,10 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
     }
     p.resolve() catch |err| return p.diagnose(err);
     var e = Editor{ .p = &p, .input = .{ .io = io, .files = args, .stdin = args.len == 0 }, .w = out };
-    try e.execute();
+    e.execute() catch |err| switch (err) {
+        error.CannotOpenInput, error.InvalidBackreference => return 1,
+        else => return err,
+    };
     return 0;
 }
 
