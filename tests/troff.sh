@@ -53,3 +53,34 @@ print(".di\n.XX")
 PY
 compare troff
 compare nroff
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de HD
+Header \\n%
+..
+.de FT
+Footer \\n%
+..
+.de XX
+Trap
+..
+.de EN
+End
+..
+.wh 0 HD
+.wh -3v FT
+.ch FT -2v
+.nf
+.it 2 XX
+.em EN
+line 1
+line 2
+line 3
+line 4
+line 5
+line 6
+line 7
+line 8
+ROFF
+compare troff
+compare nroff

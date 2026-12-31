@@ -221,6 +221,14 @@ const Diversion = struct {
     width: i64 = 0,
 };
 
+const PageTrap = struct {
+    key: Str,
+    location: i64,
+    fn absolute(t: PageTrap, page_len: i64) i64 {
+        return if (t.location < 0) page_len + t.location else t.location;
+    }
+};
+
 const Formatter = struct {
     d: Device,
     io: Io,
@@ -234,6 +242,12 @@ const Formatter = struct {
     indent: i64 = 0,
     temp: ?i64 = null,
     center: i64 = 0,
+    input_left: i64 = 0,
+    input_macro: Str = "",
+    end_macro: Str = "",
+    traps: std.ArrayList(PageTrap) = .empty,
+    trap_floor: i64 = -1,
+    trap_depth: u8 = 0,
     pending: i64 = 0,
     continued: bool = false,
     position: i64 = 0,
@@ -402,6 +416,67 @@ const Formatter = struct {
         f.diversion = div;
     }
 
+    fn nextTrap(f: *Formatter) ?PageTrap {
+        var nearest: ?PageTrap = null;
+        for (f.traps.items) |t| {
+            const y = t.absolute(f.d.page_len);
+            if (y <= f.trap_floor or y >= f.d.page_len) continue;
+            if (nearest == null or y < nearest.?.absolute(f.d.page_len)) nearest = t;
+        }
+        return nearest;
+    }
+
+    fn fire(f: *Formatter, key: Str) anyerror!void {
+        const body = f.macros.get(key) orelse return;
+        if (f.trap_depth >= 32) return error.MacroRecursion;
+        f.trap_depth += 1;
+        defer f.trap_depth -= 1;
+        try f.invoke(body, "", 0);
+    }
+
+    fn pageTraps(f: *Formatter, finish_page: bool) anyerror!void {
+        if (f.diversion != null or f.html != null) return;
+        while (f.nextTrap()) |t| {
+            if (f.trap_depth >= 32) return error.MacroRecursion;
+            f.trap_depth += 1;
+            defer f.trap_depth -= 1;
+            const y = t.absolute(f.d.page_len);
+            if (y > f.d.y and !finish_page) break;
+            if (y > f.d.y) try f.d.space(y - f.d.y, f.style.size);
+            f.trap_floor = y;
+            // Traps can interrupt a line while its last word is still being
+            // measured. Keep those buffers alive until the macro returns.
+            const line = f.line;
+            const word = f.word;
+            const pending = f.pending;
+            const position = f.position;
+            const temp = f.temp;
+            f.line = .empty;
+            f.word = .empty;
+            f.pending = 0;
+            f.position = 0;
+            f.temp = null;
+            try f.fire(t.key);
+            try f.appendWord();
+            try f.flush(false);
+            f.line = line;
+            f.word = word;
+            f.pending = pending;
+            f.position = position;
+            f.temp = temp;
+        }
+        f.trap_floor = @max(f.trap_floor, f.d.y);
+    }
+
+    fn pageStart(f: *Formatter) !void {
+        if (f.diversion != null or f.html != null) return;
+        if (f.d.y >= f.d.page_len) {
+            try f.d.pageEnd(false);
+            f.trap_floor = -1;
+        }
+        if (f.trap_floor < 0) try f.pageTraps(false);
+    }
+
     fn output(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
         if (f.diversion) |div| {
             var width = left;
@@ -409,9 +484,14 @@ const Formatter = struct {
             div.width = @max(div.width, width);
             div.height += spacing;
             try div.lines.append(f.d.a, .{ .glyphs = try f.d.a.dupe(Glyph, glyphs), .indent = left, .spacing = spacing });
-        } else if (glyphs.len == 0) {
-            try f.d.space(spacing, f.style.size);
+            return;
+        }
+        try f.pageStart();
+        if (glyphs.len == 0) {
+            const limit = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
+            try f.d.space(@min(spacing, limit - f.d.y), f.style.size);
         } else try f.d.outputLine(glyphs, left, spacing);
+        try f.pageTraps(false);
     }
 
     fn replay(f: *Formatter, lines: []const SavedLine) !void {
@@ -618,6 +698,31 @@ const Formatter = struct {
             return f.file(path, depth + 1);
         }
         const arg = takeWord(&line_text);
+        if (eq(cmd, "it")) {
+            f.input_left = f.value(arg, 'u');
+            f.input_macro = takeWord(&line_text);
+            return;
+        }
+        if (eq(cmd, "em")) {
+            f.end_macro = arg;
+            return;
+        }
+        if (eq(cmd, "wh") or eq(cmd, "ch")) {
+            const change = eq(cmd, "ch");
+            const second = takeWord(&line_text);
+            const where = f.value(if (change) second else arg, 'v');
+            const key = if (change) arg else second;
+            for (f.traps.items, 0..) |*t, i| {
+                if (if (change) eq(t.key, key) else t.location == where) {
+                    if (second.len == 0) {
+                        _ = f.traps.orderedRemove(i);
+                    } else t.* = .{ .key = key, .location = where };
+                    return;
+                }
+            }
+            if (!change and key.len > 0) try f.traps.append(f.d.a, .{ .key = key, .location = where });
+            return;
+        }
         if (eq(cmd, "di") or eq(cmd, "da")) return f.divert(arg, eq(cmd, "da"));
         if (eq(cmd, "ds") or eq(cmd, "as")) return f.setString(arg, line_text, eq(cmd, "as"));
         if (eq(cmd, "nr")) {
@@ -704,6 +809,7 @@ const Formatter = struct {
             if (!eq(cmd, "ce")) try html.close();
         }
         if (line_input[0] == '.') {
+            try f.pageStart();
             try f.appendWord();
             try f.flush(false);
         }
@@ -714,7 +820,9 @@ const Formatter = struct {
         }
         if (eq(cmd, "bp") or (eq(cmd, "ne") and f.d.y + f.value(arg, 'v') > f.d.page_len)) {
             try f.d.startPage(f.style.size);
+            try f.pageTraps(true);
             try f.d.pageEnd(false);
+            f.trap_floor = -1;
             if (eq(cmd, "bp") and arg.len != 0) f.d.page = f.value(arg, 'u');
             return;
         }
@@ -749,8 +857,15 @@ const Formatter = struct {
                 }
                 continue;
             }
+            if (raw.len == 0 or (raw[0] != '.' and raw[0] != 39)) try f.pageStart();
             const expanded = try f.expand(raw, 0);
-            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded) else try f.text(expanded);
+            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded) else {
+                try f.text(expanded);
+                if (f.input_left > 0) {
+                    f.input_left -= 1;
+                    if (f.input_left == 0) try f.fire(f.input_macro);
+                }
+            }
         }
     }
     fn file(f: *Formatter, path: Str, depth: u8) !void {
@@ -774,6 +889,7 @@ const Formatter = struct {
         } else try f.process(input, depth);
     }
     fn finish(f: *Formatter) !void {
+        if (f.end_macro.len > 0) try f.fire(f.end_macro);
         try f.appendWord();
         try f.flush(false);
         if (f.terminal() and f.footer.len != 0 and f.d.y < 62) {
@@ -784,6 +900,7 @@ const Formatter = struct {
             f.style = .{};
             try f.text(f.footer);
         }
+        if (f.d.active) try f.pageTraps(true);
         try f.d.pageEnd(true);
     }
 };
