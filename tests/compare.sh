@@ -459,3 +459,12 @@ A hy\-phen isn't ABC test@example.com \(hidden\) word % ignored
 TEX
 compare delatex
 compare delatex "$tmp/input" "$tmp/input"
+
+cat > "$tmp/input" <<'CSOURCE'
+#include <u.h>
+int f(int a,int b){if(a){x=1;y=2;}else{x=3;}return a+b;}
+void g(){puts("};");return;}
+CSOURCE
+compare cb
+compare cb -s
+compare cb -j "$tmp/input"

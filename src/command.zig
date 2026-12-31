@@ -46,6 +46,7 @@ pub const Command = enum {
     ed,
     deroff,
     delatex,
+    cb,
     grep,
     g,
     wc,
