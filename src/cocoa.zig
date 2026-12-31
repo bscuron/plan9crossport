@@ -354,3 +354,52 @@ pub fn documents(a: std.mem.Allocator) ![]const [:0]const u8 {
     if (context.failure) |err| return err;
     return context.paths.items;
 }
+
+/// Plain UTF-8 text for devdraw's snarf requests and XQuartz integration.
+/// Tests use a private pasteboard and leave the user's clipboard alone.
+pub const Pasteboard = struct {
+    o: Objc,
+    board: Id,
+    private: bool,
+    pub fn init(private: bool) !Pasteboard {
+        if (runtime == null) runtime = try Objc.load();
+        const o = runtime.?;
+        const pool = o.pool();
+        defer o.drain(pool);
+        const board = o.msg(Id, o.class("NSPasteboard"), if (private) "pasteboardWithUniqueName" else "generalPasteboard", .{});
+        if (board == nil) return error.NoPasteboard;
+        return .{ .o = o, .board = o.msg(Id, board, "retain", .{}), .private = private };
+    }
+    pub fn deinit(p: Pasteboard) void {
+        const pool = p.o.pool();
+        defer p.o.drain(pool);
+        if (p.private) p.o.msg(void, p.board, "releaseGlobally", .{});
+        p.o.release(p.board);
+    }
+    pub fn read(p: Pasteboard, a: std.mem.Allocator, bytes: *std.ArrayList(u8)) !void {
+        const o = p.o;
+        const pool = o.pool();
+        defer o.drain(pool);
+        const ty = o.string("public.utf8-plain-text");
+        defer o.release(ty);
+        const value = o.msg(Id, p.board, "stringForType:", .{ty});
+        bytes.clearRetainingCapacity();
+        if (value == nil) return;
+        const n = o.msg(usize, value, "lengthOfBytesUsingEncoding:", .{@as(usize, 4)});
+        if (n > 16 * 1024 * 1024) return error.TextTooLarge;
+        const text = o.msg(?[*]const u8, value, "UTF8String", .{}) orelse return error.InvalidText;
+        try bytes.appendSlice(a, text[0..n]);
+    }
+    pub fn write(p: Pasteboard, bytes: Str) !void {
+        const o = p.o;
+        const pool = o.pool();
+        defer o.drain(pool);
+        const ty = o.string("public.utf8-plain-text");
+        defer o.release(ty);
+        const value = o.string(bytes);
+        if (value == nil) return error.InvalidText;
+        defer o.release(value);
+        _ = o.msg(isize, p.board, "clearContents", .{});
+        if (o.msg(u8, p.board, "setString:forType:", .{ value, ty }) == 0) return error.PasteboardWrite;
+    }
+};

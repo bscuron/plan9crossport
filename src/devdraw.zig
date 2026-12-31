@@ -59,6 +59,7 @@ pub const Device = struct {
     screens: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     pending: std.ArrayList(u8) = .empty,
     snarf: std.ArrayList(u8) = .empty,
+    native_pasteboard: bool = false,
     op: mem.Op = .SoverD,
     fonts: std.AutoHashMapUnmanaged(u32, Font) = .empty,
     const Char = struct { rect: Rect = draw.ZR, left: i8 = 0, width: u8 = 0 };
@@ -277,9 +278,21 @@ pub const Device = struct {
                 _ = try string(&r);
                 try d.initScreen(size);
             },
-            16 => try putString(out, d.snarf.items),
+            16 => {
+                if (@import("builtin").os.tag == .macos and d.native_pasteboard) {
+                    const board = try @import("cocoa.zig").Pasteboard.init(false);
+                    defer board.deinit();
+                    try board.read(d.a, &d.snarf);
+                }
+                try putString(out, d.snarf.items);
+            },
             18 => {
                 const data = try string(&r);
+                if (@import("builtin").os.tag == .macos and d.native_pasteboard) {
+                    const board = try @import("cocoa.zig").Pasteboard.init(false);
+                    defer board.deinit();
+                    try board.write(data);
+                }
                 d.snarf.clearRetainingCapacity();
                 try d.snarf.appendSlice(d.a, data);
             },
@@ -400,6 +413,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 const title = try string(&fields);
                 const r = (try device.image(0)).r;
                 try window.open(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
+                if (@import("builtin").os.tag == .macos) device.native_pasteboard = window == .cocoa;
                 active = true;
             }
             if (active and kind == 12) {
