@@ -1,5 +1,6 @@
 """Record original plan9port rio on a private Xvfb using the Windows test gestures."""
 import argparse
+import ctypes as C
 import json
 import os
 from pathlib import Path
@@ -86,17 +87,39 @@ def exercise(screen, env, cwd):
         second = (655, 215, 503, 410)
         check_outline(screen.drag(1, 1223, 434, -65, 0, "06-resizing"), *second)
         capture("06-resized", first, second)
-        screen.drag(3, 950, 100, 0, 18)
+        screen.drag(3, 950, 100, 0, 16)
         screen.click(3, 320, 310)
         first = (115, 145, 430, 515)
         check_outline(screen.drag(3, *first, "07-reshaping"), *first)
-        capture("07-reshaped", second, first)
-        screen.drag(3, 950, 100, 0, -18)
+        shaped = capture("07-reshaped", second, first)
+        screen.drag(3, 950, 100, 0, -16)
         time.sleep(.6)
         third = (170, 235, 315, 270)
         check_outline(screen.drag(3, *third, "08-nested-sweep"), *third)
         time.sleep(.8)
         capture("08-nested", second, first, third)
+        # Upstream uses the icon label for its hidden entry. Give the
+        # new window the same title as Windows instead of a temporary
+        # working directory and the local hostname.
+        old = {line.split()[0] for line in measurements["07-reshaped"]}
+        new = {line.split()[0] for line in measurements["08-nested"]}
+        check(old < new, "Expected a third terminal")
+        window = C.c_ulong(int((new - old).pop(), 16))
+        check(screen.x.XSetIconName(screen.display, window, b"9term"), "Failed to set the test label")
+        screen.x.XSync(screen.display, 0)
+        screen.drag(3, 940, 110, 0, 64)
+        screen.click(3, 315, 351)
+        time.sleep(.4)
+        hidden = capture("09-hidden", second, first)
+        for y in range(235, 505):
+            check(hidden.row(170, y, 315) == shaped.row(170, y, 315), "Stale terminal after Hide")
+        screen.move(950, 132)
+        screen.button(3, True)
+        screen.snapshot("09-restore-menu")
+        screen.move(950, 148)
+        screen.button(3, False)
+        time.sleep(.4)
+        capture("09-visible", second, first, third)
         sp.run([rio, "exit"], env=env, cwd=cwd, timeout=5, check=True)
         check(proc.wait(timeout=5) == 0, "Original rio exit failed")
         capture("reference-restored")
