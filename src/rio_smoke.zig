@@ -101,6 +101,19 @@ fn focus(w: HWND, a: HWND, b: HWND) !void {
     }
     return error.NoFocus;
 }
+fn shove(init: std.process.Init, h: HWND, name: []const u8) !void {
+    const run = @import("xshove.zig").run;
+    const a = init.arena.allocator();
+    var listing = std.Io.Writer.Allocating.init(a);
+    const id = try std.fmt.allocPrintSentinel(a, "{x:0>8}", .{@intFromPtr(h)}, 0);
+    _ = try run(init.io, a, init.environ_map, &.{}, &listing.writer);
+    if (std.mem.indexOf(u8, listing.written(), id) == null or std.mem.indexOf(u8, listing.written(), name) == null) return error.NoListedClient;
+    _ = try run(init.io, a, init.environ_map, &.{ id, "320x170@40,50" }, &listing.writer);
+    _ = try run(init.io, a, init.environ_map, &.{ "-s0", id, "+10,15" }, &listing.writer);
+    var box: Rect = undefined;
+    if (GetWindowRect(h, &box) == 0 or box.left != 50 or box.top != 65 or box.right != 370 or box.bottom != 235) return error.ShoveFailed;
+    std.debug.print("xshove listing, absolute geometry and relative motion passed\n", .{});
+}
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
@@ -119,6 +132,10 @@ pub fn main(init: std.process.Init) !void {
         _ = independent.wait(init.io) catch {};
     }
     const first = try waitForClient(other_title, null);
+    var owner_pid: u32 = 0;
+    _ = GetWindowThreadProcessId(first, &owner_pid);
+    if (owner_pid != GetProcessId(independent.id.?)) return error.NotTestClient;
+    try shove(init, first, other_name);
     var before: Rect = undefined;
     if (GetWindowRect(first, &before) == 0) return error.NoIndependentWindow;
     var rio = try std.process.spawn(init.io, .{ .argv = &.{ args[1], "-virtuals", "2", "-term", command } });

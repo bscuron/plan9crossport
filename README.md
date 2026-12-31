@@ -228,7 +228,7 @@ are separate processes and require an installation of their own.
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
 | `rio [-s] [-grey] [-font name] [-term program] [-virtuals n] [exit or restart]` | Use mouse menus to manage a local X11 display or the Windows desktop and switch virtual desktops, based on David Hogan’s 9wm and Russ Cox’s rio (see LICENSE.rio) |
 | `winwatch [-ns] [-e regexp] [-f font] [-W geometry]` | List live X11 windows by instance or title and right-click to raise a client |
-| `xshove [-s screen] [window rectangle]` | List local X11 clients and adjust matching windows by ID, class or instance |
+| `xshove [-s screen] [window rectangle]` | List local X11 or Windows applications and adjust matching windows by ID, class or instance. Windows uses screen 0, outer window coordinates, and executable names or the first title word for Plan 9 windows |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
 | `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Ctrl-F or Insert completes filenames. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
