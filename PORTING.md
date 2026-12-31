@@ -245,7 +245,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/svgpic` | 18 | Pending |
 | `src/cmd/tail.c` | 1 | Partial (follow and truncation tested on OpenBSD) |
 | `src/cmd/tapefs` | 13 | Pending |
-| `src/cmd/tar.c` | 1 | Partial (gzip only, no link extraction, extraction always relative and rejects parent traversal, large archives and CRC validation pending) |
+| `src/cmd/tar.c` | 1 | Partial (gzip only, no link extraction, extraction always relative and rejects parent traversal, large archives pending) |
 | `src/cmd/tbl` | 24 | Pending |
 | `src/cmd/tcs` | 45 | Pending |
 | `src/cmd/tee.c` | 1 | Partial |
@@ -283,7 +283,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libdisk` | 6 | Pending |
 | `src/libdiskfs` | 18 | Pending |
 | `src/libdraw` | 61 | Pending |
-| `src/libflate` | 14 | Pending |
+| `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Pending |
 | `src/libgeometry` | 7 | Pending |
 | `src/libhtml` | 9 | Pending |

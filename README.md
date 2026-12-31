@@ -115,6 +115,11 @@ to release each reference. `InputStack` follows nested `#include` directives
 relative to the directory passed to its initializer. It reports excessive
 nesting as an error at 32 open files.
 
+The `plan9.flate` module provides raw and zlib DEFLATE streams using Zig
+readers and writers, bounded block operations, CRC tables and Adler-32.
+Stream operations return the uncompressed size and CRC-32. Zig allocators
+and errors replace explicit initialization and numeric return codes.
+
 ## Regular expressions
 
 `plan9.regexp.compile(allocator, pattern, .{})` builds a Plan 9 regular

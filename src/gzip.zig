@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const flate = std.compress.flate;
+const flate = @import("flate.zig");
 const meta = @import("metadata.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -23,27 +23,12 @@ pub fn compress(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, name:
         try out.writeAll(n);
         try out.writeByte(0);
     }
-    const levels = [_]flate.Compress.Options{ .level_1, .level_2, .level_3, .level_4, .level_5, .level_6, .level_7, .level_8, .level_9 };
-    const window = try alloc.alloc(u8, flate.max_window_len);
-    defer alloc.free(window);
-    const encoder = try alloc.create(flate.Compress);
-    defer alloc.destroy(encoder);
-    encoder.* = try flate.Compress.init(out, window, .raw, levels[level - 1]);
-    var hasher: flate.Container.Hasher = .init(.gzip);
-    var buf: [8192]u8 = undefined;
-    while (true) {
-        const n = try in.readSliceShort(&buf);
-        hasher.update(buf[0..n]);
-        try encoder.writer.writeAll(buf[0..n]);
-        if (n < buf.len) break;
-    }
-    try encoder.finish();
-    try hasher.writeFooter(out);
+    const stats = try flate.deflate(alloc, in, out, level);
+    try out.writeInt(u32, stats.crc, .little);
+    try out.writeInt(u32, @truncate(stats.size), .little);
 }
 
 fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: Options, dest: Str, file: ?Io.File) !void {
-    const window = try alloc.alloc(u8, flate.max_window_len);
-    defer alloc.free(window);
     while (true) {
         const first = in.takeByte() catch |err| if (err == error.EndOfStream) return else return err;
         if (first != 0x1f or try in.takeByte() != 0x8b) return error.BadMagic;
@@ -64,20 +49,13 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
         if (flags & 16 != 0) _ = try in.discardDelimiterInclusive(0);
         if (flags & 2 != 0) try in.discardAll(2);
         if (opts.verbose and !opts.table) std.debug.print("extracting {s} to {s}\n", .{ name, dest });
-        var decoder = flate.Decompress.init(in, .raw, window);
-        var hasher: flate.Container.Hasher = .init(.gzip);
-        var buf: [8192]u8 = undefined;
-        while (true) {
-            const n = try decoder.reader.readSliceShort(&buf);
-            hasher.update(buf[0..n]);
-            if (!opts.table) try out.writeAll(buf[0..n]);
-            if (n < buf.len) break;
-        }
-        if (try in.takeInt(u32, .little) != hasher.gzip.crc.final()) return error.BadCrc;
-        if (try in.takeInt(u32, .little) != hasher.gzip.count) return error.BadLength;
+        const stats = try flate.inflate(alloc, in, if (opts.table) null else out);
+        const count: u32 = @truncate(stats.size);
+        if (try in.takeInt(u32, .little) != stats.crc) return error.BadCrc;
+        if (try in.takeInt(u32, .little) != count) return error.BadLength;
         if (opts.table) {
             if (opts.verbose) {
-                try out.print("{s:<32} {d:>10} ", .{ name, hasher.gzip.count });
+                try out.print("{s:<32} {d:>10} ", .{ name, count });
                 var seconds: [16]u8 = undefined;
                 const stamp = try std.fmt.bufPrintSentinel(&seconds, "{d}", .{mtime}, 0);
                 _ = try @import("calendar.zig").date(io, opts.zone, &.{stamp}, out);
