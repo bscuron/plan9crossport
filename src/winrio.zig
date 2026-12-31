@@ -526,7 +526,7 @@ const Manager = struct {
         return null;
     }
     fn begin(m: *Manager, c: *Client, p: Point, resize: bool) void {
-        const h = c.window() orelse return;
+        _ = c.window() orelse return;
         const b = c.box;
         const near_x = resize and (p.x < b.x + 16 or p.x >= b.x + b.w - 16);
         const near_y = resize and (p.y < b.y + 16 or p.y >= b.y + b.h - 16);
@@ -538,7 +538,6 @@ const Manager = struct {
         captureForeground(m.host orelse return);
         _ = SetCapture(m.host orelse return);
         cursor(if (!resize) @as(usize, 32646) else if (!vert) @as(usize, 32644) else if (!horiz) @as(usize, 32645) else if (left == top) @as(usize, 32642) else @as(usize, 32643));
-        m.update(h);
         ui.preview(m.host.?, b.x, b.y, b.w, b.h);
     }
     // Some Wine X11 drivers leave capture set but deliver a fresh press
@@ -749,6 +748,8 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     }
     if (FindWindowW(class_name, title) != null) return error.AlreadyRunning;
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
+    try ui.loadMenuFont(a);
+    defer ui.releaseMenuFont();
     var cls = Class{ .instance = instance, .cursor = LoadCursorW(null, @ptrFromInt(32512)) };
     if (RegisterClassW(&cls) == 0) return error.RegisterClass;
     cls.name = frame_class;
