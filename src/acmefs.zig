@@ -8466,7 +8466,6 @@ test "Acme event menu follows the last reader, data clunk ends nomark and backsp
     try t.expectEqualStrings("zaβ", w.doc.body.items);
 }
 
-
 test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
     const t = std.testing;
     const a = t.allocator;
