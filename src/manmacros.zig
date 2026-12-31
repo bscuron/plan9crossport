@@ -140,6 +140,8 @@ pub const Page = struct {
                 continue;
             }
             if (!starts(line, ".")) {
+                if (heading and line.len == 0) continue;
+                if (line.len > 0 and line[0] == '\t') try w.writeAll(".br\n");
                 try w.print("{s}\n", .{line});
                 heading = false;
                 continue;
@@ -169,7 +171,7 @@ pub const Page = struct {
             }
             if (eq(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
                 width = 5;
-                try w.print(".fi\n.in {d}n\n", .{indent});
+                try w.print(".in {d}n\n", .{indent});
                 if (!heading and paragraph_space) try w.writeAll(".sp\n");
                 heading = true;
                 continue;
@@ -188,6 +190,11 @@ pub const Page = struct {
                     width = widths[level];
                 }
                 try w.print(".in {d}n\n", .{indent});
+                continue;
+            }
+            if (terminal and eq(cmd, "ft")) continue;
+            if (eq(cmd, "ifn") or eq(cmd, "ift")) {
+                if (terminal == eq(cmd, "ifn")) try w.print("{s}\n", .{rest});
                 continue;
             }
             if (eq(cmd, "ns")) {
@@ -283,9 +290,12 @@ pub const Page = struct {
             }
             if (try inlineText(a, cmd, rest, terminal)) |str| {
                 if (terminal and str.len != 0) try w.writeAll(".nh\n");
-                if (str.len != 0) try w.print("\\%\\&{s}{s}\n", .{ str, if (cmd.len == 1 and !eq(cmd, "L")) @as(Str, "\\&") else "" });
-                if (terminal and str.len != 0) try w.writeAll(".hy 14\n");
-                heading = false;
+                if (str.len != 0) {
+                    if (starts(cmd, "B") or starts(cmd, "L") or (cmd.len == 2 and !eq(cmd, "MR") and !eq(cmd, "HR"))) try w.writeAll("\\%");
+                    try w.print("\\&{s}{s}\n", .{ str, if (cmd.len == 1 and !eq(cmd, "L")) @as(Str, "\\&") else "" });
+                    heading = false;
+                }
+                if (terminal) try w.writeAll(".hy 14\n");
                 continue;
             }
             if (heading and eq(cmd, "sp")) continue;
