@@ -16,6 +16,8 @@ All writes and deletes used temporary files.
 | KEY-39, CMD-22 | Set addr to #8,#10 and issue dot=addr. Lengthen the first line on disk and issue Get. Reading rdsel before and after returned the same second-line text, xx. Get nonexistent cleared the reference buffer and marked it dirty. The port preserves the old buffer on open failure pending a decision about data loss. |
 | KEY-40 | Read bytes `41 00 42 ff 43 0a`. The clean body contained `41 42 ef bf bd 43 0a` and +Errors reported NUL bytes elided. An explicit Put wrote these converted bytes. |
 | CMD-20 | Indent on then Put trimmed trailing spaces and tabs in the body and on disk. The reference kept leading spaces and also trimmed the final line without a newline. |
+| KEY-36, CMD-04, FS-07 | Write to acme/cons directly, then write to acme/1/errors and run echo in a file in folder. The console used bare +Errors. The other two outputs shared folder/+Errors. Rightmost placement and include inheritance follow util.c errorwin1. The 9P index does not expose columns, so those two properties have Zig tests rather than a reference measurement. |
+| CMD-07 | Pass inherited acmeaddr to Acme, select and run printenv acmeaddr without an argument chord. The reference reported printenv exited 1. The command environment must omit acmeaddr by default. |
 
 Run the regression tests with `zig test src/acmefs.zig -j1`.
 The Put tests also change the disk file again after the first warning
