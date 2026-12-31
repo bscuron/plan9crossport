@@ -62,6 +62,41 @@ const Input = struct {
         in.chars.replaceRangeAssumeCapacity(0, n, &.{});
     }
 };
+// Acme already displays the text typed into the body. Keep the PTY's
+// normal echo settings for child programs and consume only matching echo.
+const Echo = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    pos: usize = 0,
+    const limit = 1 << 20;
+
+    fn expect(e: *Echo, a: Alloc, data: Str) !void {
+        if (e.pos != 0) {
+            e.bytes.replaceRangeAssumeCapacity(0, e.pos, &.{});
+            e.pos = 0;
+        }
+        if (data.len > limit - e.bytes.items.len) e.bytes.clearRetainingCapacity();
+        if (data.len <= limit) try e.bytes.appendSlice(a, data);
+    }
+    fn cancel(e: *Echo, data: []u8) usize {
+        var i: usize = 0;
+        while (i < data.len and e.pos < e.bytes.items.len) : (i += 1) {
+            const next = e.bytes.items[e.pos];
+            if (data[i] == next) {
+                e.pos += 1;
+            } else if (next == '\n' and data[i] == '\r') {
+                continue;
+            } else if (data[i] == 8) {
+                if (std.mem.startsWith(u8, data[i..], "\x08 \x08")) i += 2;
+            } else {
+                e.pos = e.bytes.items.len;
+                break;
+            }
+        }
+        if (i > 0) std.mem.copyForwards(u8, data, data[i..]);
+        return data.len - i;
+    }
+};
+
 // win labels are directory changes, with an optional /-sysname suffix.
 // Keep control characters out of the line-oriented Acme ctl file.
 fn labelCommand(buf: []u8, dir: Str, name: Str) ?Str {
@@ -83,6 +118,7 @@ const Console = struct {
     name: Str,
     typing: Input,
     cook: bool = true,
+    echo: Echo = .{},
     mutex: Io.Mutex = .init,
 
     fn writeAt(c: *Console, at: usize, bytes: Str) !void {
@@ -104,7 +140,7 @@ const Console = struct {
         c.typing.start += utf.utflen(bytes);
         try c.window.ctl("show\n");
     }
-    fn handle(c: *Console, received: acme.Event, echo: bool, out: *Io.Writer) !void {
+    fn handle(c: *Console, received: acme.Event, echoed: bool, out: *Io.Writer) !void {
         try c.mutex.lock(c.io);
         defer c.mutex.unlock(c.io);
         const in = &c.typing;
@@ -115,7 +151,7 @@ const Console = struct {
             if (e.op == 'D') in.start -|= e.q1 -| e.q0;
             return;
         }
-        const raw = !c.cook and !echo;
+        const raw = !c.cook and !echoed;
         if (e.op == 'D') return in.edit(event, "", raw, out);
         // A burst of key events may already be queued before Acme
         // processes our deletion of the previous raw character.
@@ -183,8 +219,16 @@ fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: 
         }
         var pending = Io.Writer.Allocating.init(console.typing.a);
         defer pending.deinit();
-        try console.handle(event, session.cooked(), &pending.writer);
-        if (pending.written().len != 0) try session.send(pending.written());
+        const echoed = session.cooked();
+        try console.handle(event, echoed, &pending.writer);
+        const data = pending.written();
+        if (data.len == 0) continue;
+        if (@import("builtin").os.tag != .windows and echoed and !std.mem.eql(u8, data, "\x7f")) {
+            try console.mutex.lock(console.io);
+            defer console.mutex.unlock(console.io);
+            try console.echo.expect(console.typing.a, data);
+        }
+        try session.send(data);
     }
 }
 fn output(console: *Console, session: *pty.Session) anyerror!void {
@@ -193,7 +237,11 @@ fn output(console: *Console, session: *pty.Session) anyerror!void {
     while (true) {
         const count = try session.read(buf[n..]);
         if (count == 0) return;
-        n += count;
+        if (@import("builtin").os.tag != .windows) {
+            try console.mutex.lock(console.io);
+            defer console.mutex.unlock(console.io);
+            n += console.echo.cancel(buf[n..][0..count]);
+        } else n += count;
         var end: usize = 0;
         var written: usize = 0;
         while (end < n) {
@@ -282,6 +330,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
     var results: [2]Result = undefined;
     var console = Console{ .io = io, .window = &window, .name = label, .typing = .{ .a = a } };
     defer console.typing.chars.deinit(a);
+    defer console.echo.bytes.deinit(a);
     var tasks = Io.Select(Result).init(io, &results);
     defer tasks.cancelDiscard();
     try tasks.concurrent(.in, input, .{ &events, &session, &console, debug });
@@ -323,4 +372,22 @@ test "Acme win appends its own name to directory labels only when needed" {
     try std.testing.expectEqualStrings("name /tmp/-test\n", labelCommand(&buf, "/tmp", "test").?);
     try std.testing.expect(labelCommand(&buf, "*9term-hold+", "test") == null);
     try std.testing.expect(labelCommand(&buf, "a\nb", "test") == null);
+}
+
+test "win cancels split echo and stops at the first byte of program output" {
+    const t = std.testing;
+    var e: Echo = .{};
+    defer e.bytes.deinit(t.allocator);
+    try e.expect(t.allocator, "aβ\n");
+    var first = "a\xce".*;
+    try t.expectEqual(0, e.cancel(&first));
+    try e.expect(t.allocator, "c\n");
+    var second = "\xb2\r\nc\nreply".*;
+    const n = e.cancel(&second);
+    try t.expectEqualStrings("reply", second[0..n]);
+    try e.expect(t.allocator, "unexpected");
+    var plain = "text".*;
+    try t.expectEqual(plain.len, e.cancel(&plain));
+    var rest = "unexpected".*;
+    try t.expectEqual(rest.len, e.cancel(&rest));
 }

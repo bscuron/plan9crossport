@@ -105,7 +105,7 @@ const PosixSession = struct {
         try ioctl(pair.slave.handle, if (os == .linux) posix.T.IOCSWINSZ else 0x80087467, @intFromPtr(&size));
         var attr = try posix.tcgetattr(pair.slave.handle);
         attr.lflag.ICANON = true;
-        attr.lflag.ECHO = !std.mem.eql(u8, program, "win");
+        attr.lflag.ECHO = true;
         attr.oflag.ONLCR = false;
         if (os != .macos and @hasField(@TypeOf(attr.oflag), "ONOCR")) attr.oflag.ONOCR = true;
         attr.cc[@backingInt(posix.V.ERASE)] = 8;

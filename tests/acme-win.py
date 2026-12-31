@@ -52,7 +52,7 @@ def exercise(prefix, mode="cooked"):
             window = C.c_ulong(int(windows[-1].split()[0], 16))
             screen.x.XSetInputFocus(screen.display, window, 1, 0)
             screen.x.XSync(screen.display, 0)
-            script = (r"printf '\033];work/\007run\n'; while ! test -f trigger; do sleep .1; done; "
+            script = (r"stty echo; printf '\033];work/\007run\n'; while ! test -f trigger; do sleep .1; done; "
                       r"printf '\033];work/-host\007delay\n'; "
                       'while read l; do echo "got-$l"; done')
             if mode == "raw":
@@ -74,6 +74,7 @@ def exercise(prefix, mode="cooked"):
                       if shot.color(500, y) == "ffffea" and shot.color(500, y - 1) != "ffffea")
             if mode == "interrupt":
                 modes = (cwd / "modes").read_bytes()
+                assert b"echo" in modes.split(), modes
                 assert b"intr = ^?" in modes and b"erase = ^H" in modes, modes
                 screen.click(1, 18, 460)
                 screen.type("ab")
