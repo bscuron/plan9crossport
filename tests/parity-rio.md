@@ -130,3 +130,12 @@ hidden-window restoration passed on both managers.
   rules described under RIO-10, 26 and 27. Hidden entries use up to
   255 UTF-16 units, stop at a colon and fall back to class then no label.
   Native icon labels and X11 WM_ICON_NAME are not interchangeable.
+* RIO-W7. Like the App fixture on X11, a nonterminal Windows test
+  client launched with a shell redirection should appear immediately
+  after choosing New. The old controller timed out waiting for it.
+  Windows now runs commands with shell operators through COMSPEC and
+  checks child membership in rio's job before attaching their windows.
+  The Windows controller exercises tiling, movement and Shift-Delete
+  on that child. Windows uses the command name to identify terminal
+  programs because its shared window class does not expose WM_CLASS.
+  Wrappers with arbitrary names may not trigger the terminal sweep.

@@ -165,7 +165,7 @@ pub fn main(init: std.process.Init) !void {
     const name = try std.fmt.allocPrint(a, "rio-smoke-{d}", .{GetCurrentProcessId()});
     const title = try std.unicode.wtf8ToWtf16LeAllocZ(a, name);
     if (FindWindowExW(null, null, client_class, title) != null) return error.TestAlreadyRunning;
-    const command = try std.fmt.allocPrint(a, "\"{s}\" --child {s}", .{ path, name });
+    const command = try std.fmt.allocPrint(a, "\"{s}\" --child {s} >nul", .{ path, name });
     const other_name = try std.fmt.allocPrint(a, "{s}-independent", .{name});
     const other_title = try std.unicode.wtf8ToWtf16LeAllocZ(a, other_name);
     var independent = try std.process.spawn(init.io, .{ .argv = &.{ path, "--child", other_name } });
@@ -191,7 +191,10 @@ pub fn main(init: std.process.Init) !void {
     const w = try manager(GetProcessId(rio.id.?));
     defer cleanup(title);
     std.debug.print("rio started\n", .{});
-    const second = try newClient(w, title, null);
+    // A nonterminal -term command should start directly from New.
+    try mouse(w, 0x204, 210, 220);
+    try mouse(w, 0x205, 210, 220);
+    const second = try waitForClient(title, null);
     var launched_pid: u32 = 0;
     _ = GetWindowThreadProcessId(second, &launched_pid);
     std.debug.print("two clients opened {*}/{d} and {*}/{d}\n", .{ first, owner_pid, second, launched_pid });
