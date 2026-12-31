@@ -40,3 +40,10 @@ with tempfile.TemporaryDirectory() as tmp:
         for ending in ("", "\n"):
             pattern.write_bytes((script + ending).encode())
             check("-f", pattern)
+
+    for script in ("w ", "s/a/A/w ", "s/a/A/pw  "):
+        check(script)
+    for count in (18, 19, 20):
+        for command in ("a\\\nx\n", "r missing\n"):
+            check(command * count)
+            check("a\\\nfirst\n" + command * count)
