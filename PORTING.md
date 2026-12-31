@@ -270,7 +270,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/yacc.c` | 1 | Pending |
 | `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial |
-| `src/lib9p` | 15 | Pending |
+| `src/lib9p` | 15 | Partial (concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
 | `src/libacme` | 2 | Partial (event streams and replies) |
