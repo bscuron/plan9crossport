@@ -1123,7 +1123,7 @@ checks that the shell remains usable, verifies the Cmd popup and a PNG
 export, then exercises Acme scrolling, right-click searches, middle-button
 execution, column dragging and Delcol. Run
 `python3 tests/acme-mouse.py --reference-paint "$PLAN9"` with the original
-installation to recheck the four 900×600 frames on a private display.
+installation to recheck six 900×600 frames including drags across the palette on a private display.
 The reference check stops before submitting the command. The Zig builds
 also submit it and verify the exported PNG in a temporary directory.nAfter clearing the canvas, the test checks that `w` creates an empty file,n`>` sends immediate EOF, and `|` skips the filter.
 
