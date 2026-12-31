@@ -61,6 +61,13 @@ with fixture["private_display"](root) as (screen, env, cwd):
         shot = screen.snapshot("reply")
         y = max(i for i in range(22, 600) if shot.color(560, i) == "ffffea"
                 and shot.color(560, i-1) != "ffffea")
+        # Saving adds a menu annotation but does not remove either message.
+        original = (cwd / "inbox").read_bytes()
+        screen.click(2, 16 + (read("3/tag").index("Save") + 2)*9, y-9)
+        saved = expected.replace("2006 \n", "2006 \t[saved]\n", 1)
+        wait_for(lambda: read("2/body") == saved, "Save did not annotate the mailbox")
+        check((cwd / "stored").read_bytes() == original[original.index(b"From joe", 1):],
+              "Save copied the wrong message")
         screen.click(2, 16 + (read("3/tag").index("Reply") + 2)*9, y-9)
         wait_for(lambda: "Mail/mbox/Reply1" in read("index"), "button 2 Reply")
         wait_for(lambda: read("4/tag") == "Mail/mbox/Reply1 Del Snarf |fmt Look Post Undo",
@@ -68,8 +75,48 @@ with fixture["private_display"](root) as (screen, env, cwd):
         check(read("4/body") == "To: joe@example.invalid\nSubject: Re: Demo 2\n"
               "Include: Mail/mbox/2/raw\n\n", "reply body")
         check(read("4/ctl").split()[4] == "0", "draft starts clean")
+        def write(leaf, data):
+            sp.run([bin_dir / "9p", "write", "acme/" + leaf], input=data,
+                   cwd=cwd, env=env, check=True, timeout=4)
+
+        def bottom(name):
+            time.sleep(.3)
+            shot = screen.snapshot(name)
+            return max(i for i in range(22, 600) if shot.color(700, i) == "ffffea"
+                       and shot.color(700, i-1) != "ffffea")
+
+        def close_window(number, name):
+            y = bottom("close-" + number)
+            screen.click(2, 16 + (read(number + "/tag").index("Del") + 1)*9, y-9)
+            wait_for(lambda: name not in read("index"), "Del did not close " + name)
+
+        close_window("4", "Mail/mbox/Reply1")
+        y = bottom("mark")
+        screen.click(2, 16 + (read("3/tag").index("Delmesg") + 2)*9, y-9)
+        marked = "(deleted)-" + saved
+        wait_for(lambda: read("2/body") == marked and "Mail/mbox/2/" not in read("index"),
+                 "Delmesg did not mark and close the message")
+        check((cwd / "inbox").read_bytes() == original, "Delmesg changed disk before Put")
+        y = bottom("marked")
+        screen.click(3, 16 + len("(deleted)-") * 9 + 3, y+6)
+        wait_for(lambda: "Mail/mbox/2/" in read("index"), "could not reopen marked message")
+        wait_for(lambda: "UnDelmesg" in read("5/tag"), "missing UnDelmesg command")
+        y = bottom("unmark")
+        screen.click(2, 16 + (read("5/tag").index("UnDelmesg") + 2)*9, y-9)
+        wait_for(lambda: read("2/body") == saved, "UnDelmesg did not reverse the mark")
+        close_window("5", "Mail/mbox/2/")
+        write("2/addr", b"#0,#2")
+        write("2/ctl", b"dot=addr")
+        y = bottom("selected")
+        screen.click(2, 16 + (read("2/tag").index("Delmesg") + 2)*9, y-9)
+        wait_for(lambda: read("2/body") == marked, "mailbox Delmesg ignored the selection")
+        screen.click(2, 16 + (read("2/tag").index("Put") + 1)*9, y-9)
+        wait_for(lambda: read("2/body") == expected[expected.index("1/"):], "Put did not update menu")
+        check((cwd / "inbox").read_bytes() == original[:original.index(b"From joe", 1)],
+              "Put did not preserve the other message")
+        check(read("2/ctl").split()[4] == "0", "Put left the mailbox dirty")
         check(mail.poll() is None, "mail reader exited")
-        print("Mail mailbox, button 3 message and button 2 reply match the plan9port fixture")
+        print("Mail open, Save, reply draft, Delmesg, UnDelmesg and Put passed")
     finally:
         for proc in reversed(processes):
             if proc.poll() is None:
