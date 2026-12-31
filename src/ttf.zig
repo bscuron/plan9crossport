@@ -16,6 +16,7 @@ hmtx: Str,
 long_offsets: bool,
 n: u16,
 metrics: u16,
+units: u16,
 up: i32,
 down: i32,
 mapping: Map = .empty,
@@ -29,35 +30,42 @@ fn read(comptime T: type, s: Str, i: usize) !T {
     const bytes = try take(s, i, @sizeOf(T));
     return std.mem.readInt(T, bytes[0..@sizeOf(T)], .big);
 }
-fn table(file: Str, name: *const [4]u8) !Str {
-    const n = try read(u16, file, 4);
+fn table(file: Str, base: usize, name: *const [4]u8) !Str {
+    const n = try read(u16, file, base + 4);
     for (0..n) |i| {
-        const dir = try take(file, 12 + i * 16, 16);
+        const dir = try take(file, base + 12 + i * 16, 16);
         if (std.mem.eql(u8, dir[0..4], name)) return take(file, try read(u32, dir, 8), try read(u32, dir, 12));
     }
     return error.MissingTable;
 }
-pub fn open(io: Io, a: Alloc, path: Str) !Ttf {
+pub fn open(io: Io, a: Alloc, path: Str, index: usize) !Ttf {
     const file = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
-    return parse(a, file);
+    return parse(a, file, index);
 }
-fn parse(a: Alloc, file: Str) !Ttf {
-    const version = try read(u32, file, 0);
+fn parse(a: Alloc, file: Str, index: usize) !Ttf {
+    var base: usize = 0;
+    if (std.mem.startsWith(u8, file, "ttcf")) {
+        if (index >= try read(u32, file, 8)) return error.BadTrueType;
+        base = try read(u32, file, 12 + 4 * index);
+        if (base > file.len) return error.BadTrueType;
+    } else if (index != 0) return error.BadTrueType;
+    const version = try read(u32, file, base);
     if (version != 0x10000 and version != 0x74727565) return error.BadTrueType;
-    const head = try table(file, "head");
-    const hhea = try table(file, "hhea");
+    const head = try table(file, base, "head");
+    const hhea = try table(file, base, "hhea");
     var t = Ttf{
-        .glyf = try table(file, "glyf"),
-        .loca = try table(file, "loca"),
-        .hmtx = try table(file, "hmtx"),
+        .glyf = try table(file, base, "glyf"),
+        .loca = try table(file, base, "loca"),
+        .hmtx = try table(file, base, "hmtx"),
         .long_offsets = try read(i16, head, 50) == 1,
-        .n = try read(u16, try table(file, "maxp"), 4),
+        .n = try read(u16, try table(file, base, "maxp"), 4),
         .metrics = try read(u16, hhea, 34),
+        .units = try read(u16, head, 18),
         .up = try read(i16, hhea, 4),
         .down = try read(i16, hhea, 6),
     };
-    if (t.n == 0 or t.metrics == 0 or t.metrics > t.n or t.up <= 0 or t.down > 0) return error.BadTrueType;
-    const cmap = try table(file, "cmap");
+    if (t.units < 16 or t.units > 16384 or t.n == 0 or t.metrics == 0 or t.metrics > t.n or t.up <= 0 or t.down > 0) return error.BadTrueType;
+    const cmap = try table(file, base, "cmap");
     const n = try read(u16, cmap, 2);
     var bmp: ?Str = null;
     var full: ?Str = null;
@@ -331,10 +339,25 @@ const Path = struct {
         }
     }
 };
+// The reference X11 driver rounds the nominal font metrics using a 1.35
+// factor but renders glyph masks at 96 DPI. The two baselines can differ.
+pub fn metricsAt(t: *const Ttf, points: i32) struct { height: i32, ascent: i32 } {
+    const scale = number(points) / number(t.units);
+    const h: i32 = @intFromFloat(@ceil(@floor(number(t.up - t.down) * 1.35) * scale));
+    const desc: i32 = @intFromFloat(@ceil(number(-t.down) * 1.35 * scale));
+    return .{ .height = h, .ascent = h - desc };
+}
+pub fn pointBlock(t: *const Ttf, a: Alloc, lo: u21, points: i32, aa: bool) !font.Subfont {
+    const scale = number(points) * 96 / (72 * number(t.units));
+    const height: i32 = @intFromFloat(@ceil(number(t.up - t.down) * scale));
+    const desc: i32 = @intFromFloat(@ceil(number(-t.down) * scale));
+    return t.render(a, lo, height, aa, scale, height - desc);
+}
 pub fn block(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool) !font.Subfont {
+    return t.render(a, lo, size, aa, number(size) / number(t.up - t.down), t.ascent(size));
+}
+fn render(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool, scale: f64, base: i32) !font.Subfont {
     if (size <= 0 or size > 255) return error.BadFontSize;
-    const scale = number(size) / number(t.up - t.down);
-    const base = t.ascent(size);
     const table_bytes = try a.alloc(u8, 33 * 6);
     errdefer a.free(table_bytes);
     @memset(table_bytes, 0);
@@ -347,6 +370,7 @@ pub fn block(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool) !font.Subfon
         const code = lo + @as(u21, @intCast(i));
         const id = t.mapping.get(code) orelse if (code == 0) @as(u16, 0) else continue;
         const advance = try read(u16, t.hmtx, @as(usize, @min(id, t.metrics - 1)) * 4);
+        if (advance == 0) continue;
         ch[5] = std.math.lossyCast(u8, @max(1, rounded(scale * number(advance))));
         const g = try t.glyph(id);
         if (g.len == 0) continue;
@@ -363,7 +387,9 @@ pub fn block(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool) !font.Subfon
         width += x1 - x0;
     }
     std.mem.writeInt(u16, table_bytes[192..194], @intCast(width), .little);
-    var im = try mem.Image.init(a, draw.Rect(0, 0, @max(1, width), size), if (aa) draw.GREY8 else draw.GREY1);
+    const step: i32 = if (aa) 4 else 32;
+    const padded = (@max(1, width) + step - 1) & -step;
+    var im = try mem.Image.init(a, draw.Rect(0, 0, padded, size), if (aa) draw.GREY8 else draw.GREY1);
     errdefer im.deinit();
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
@@ -396,7 +422,7 @@ test "DejaVu simple, composite and supplementary glyphs" {
     var arena = std.heap.ArenaAllocator.init(testkit.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const t = open(testkit.io, a, "/usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf") catch |err| if (err == error.FileNotFound) return error.SkipZigTest else return err;
+    const t = open(testkit.io, a, "/usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf", 0) catch |err| if (err == error.FileNotFound) return error.SkipZigTest else return err;
     for ([_]u21{ 'A', 'é', 'λ', '😀' }) |rune| {
         try testkit.expect(t.mapping.contains(rune));
         const sf = try t.block(a, rune / 32 * 32, 35, true);
@@ -434,4 +460,102 @@ test "oppositely wound counters and implied quadratic points" {
     try t.expectEqual(255, im.pixel(draw.Pt(7, 3)));
     try t.expectEqual(0, im.pixel(draw.Pt(1, 1)));
     try t.expect(std.mem.findScalar(u8, im.data, 16) != null or std.mem.findScalar(u8, im.data, 128) != null);
+}
+
+// Read just the SFNT directories and PostScript names while enumerating fonts.
+// Table offsets in a collection are absolute, even when two faces share a table.
+pub const Name = struct { index: usize, name: Str };
+fn readAt(io: Io, file: Io.File, offset: u64, buf: []u8) !void {
+    if (try file.readPositionalAll(io, buf, offset) != buf.len) return error.BadTrueType;
+}
+pub fn names(io: Io, a: Alloc, path: Str) ![]Name {
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var header: [12]u8 = undefined;
+    try readAt(io, file, 0, &header);
+    const collection = std.mem.eql(u8, header[0..4], "ttcf");
+    const count = if (collection) try read(u32, &header, 8) else 1;
+    if (count > 1024) return error.BadTrueType;
+    var result: std.ArrayList(Name) = .empty;
+    for (0..count) |index| {
+        var base: u64 = 0;
+        if (collection) {
+            var offset: [4]u8 = undefined;
+            try readAt(io, file, 12 + 4 * index, &offset);
+            base = try read(u32, &offset, 0);
+            try readAt(io, file, base, &header);
+        }
+        const version = try read(u32, &header, 0);
+        if (version != 0x10000 and version != 0x74727565) continue;
+        var records: [4096]u8 = undefined;
+        const num = try read(u16, &header, 4);
+        if (num > records.len / 16) continue;
+        try readAt(io, file, base + 12, records[0 .. @as(usize, num) * 16]);
+        for (0..num) |i| {
+            const row = records[i * 16 ..][0..16];
+            if (!std.mem.eql(u8, row[0..4], "name")) continue;
+            const off = try read(u32, row, 8);
+            const len = try read(u32, row, 12);
+            if (len > 1024 * 1024) continue;
+            const buf = try std.heap.page_allocator.alloc(u8, len);
+            defer std.heap.page_allocator.free(buf);
+            try readAt(io, file, off, buf);
+            const name = try postscript(a, buf) orelse break;
+            try result.append(a, .{ .name = name, .index = index });
+            break;
+        }
+    }
+    return result.items;
+}
+fn postscript(a: Alloc, bytes: Str) !?Str {
+    const count = try read(u16, bytes, 2);
+    const pool: usize = try read(u16, bytes, 4);
+    for (0..count) |i| {
+        const row = try take(bytes, 6 + i * 12, 12);
+        if (try read(u16, row, 6) != 6) continue;
+        const platform = try read(u16, row, 0);
+        const len = try read(u16, row, 8);
+        const raw = try take(bytes, pool + try read(u16, row, 10), len);
+        if (len == 0 or len > 254) continue;
+        var buf: [254]u8 = undefined;
+        const value = if (platform == 1) raw else blk: {
+            if ((platform != 0 and platform != 3) or len % 2 != 0) continue;
+            for (0..len / 2) |j| {
+                if (raw[j * 2] != 0) break;
+                buf[j] = raw[j * 2 + 1];
+            } else break :blk buf[0 .. len / 2];
+            continue;
+        };
+        if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) continue;
+        for (value) |c| {
+            if (c < 33 or c > 126 or c == '/' or c == '\\') break;
+        } else return try a.dupe(u8, value);
+    }
+    return null;
+}
+test "PostScript name ID 6 in UTF16BE" {
+    const t = std.testing;
+    const got = (try postscript(t.allocator, "\x00\x00\x00\x01\x00\x12\x00\x03\x00\x01\x04\x09\x00\x06\x00\x08\x00\x00\x00F\x00a\x00c\x00e")).?;
+    defer t.allocator.free(got);
+    try t.expectEqualStrings("Face", got);
+}
+
+test "collection offsets and shared TrueType tables" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = Io.Dir.cwd().readFileAlloc(t.io, "/usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf", a, .limited(16 << 20)) catch |err| if (err == error.FileNotFound) return error.SkipZigTest else return err;
+    const collection = try a.alloc(u8, file.len + 20);
+    var header = Io.Writer.fixed(collection[0..20]);
+    try header.writeAll("ttcf");
+    for ([_]u32{ 0x10000, 2, 20, 20 }) |n| try header.writeInt(u32, n, .big);
+    @memcpy(collection[20..], file);
+    for (0..try read(u16, file, 4)) |i| {
+        const pos = 12 + 16 * i + 8;
+        std.mem.writeInt(u32, collection[20 + pos ..][0..4], try read(u32, file, pos) + 20, .big);
+    }
+    const face = try parse(a, collection, 1);
+    try t.expect(face.mapping.contains('λ'));
+    try t.expectError(error.BadTrueType, parse(a, collection, 2));
 }
