@@ -2,6 +2,7 @@
 // data and never executed. Use the installed troff metrics for fallback text.
 const std = @import("std");
 const Raster = @import("raster.zig").Raster;
+const Special = @import("dvispecial.zig");
 const Pk = @import("pk.zig");
 const Metrics = @import("postscript/dpost.zig").Metrics;
 const mem = @import("memdraw.zig");
@@ -113,7 +114,7 @@ const Font = struct {
         const code: u8 = if (n >= 0 and n < 256) @intCast(n) else '?';
         if (f.pk) |pk| {
             if (pk.glyphs[code]) |g| {
-                g.paint(r.image, units(p.h, scale, r.dpi), units(p.v, scale, r.dpi));
+                g.paint(r.image, units(p.h, scale, r.dpi), units(p.v, scale, r.dpi), @intCast(r.ink));
                 return f.metrics.widths[code];
             }
         }
@@ -155,7 +156,7 @@ fn rule(r: *Raster, scale: f64, p: Position, w: i64, h: i64) void {
     var j = rect.min.y;
     while (j < rect.max.y) : (j += 1) {
         const row = r.image.data[@as(usize, @intCast(j)) * r.image.stride ..];
-        @memset(row[@intCast(rect.min.x)..@intCast(rect.max.x)], 0);
+        @memset(row[@intCast(rect.min.x)..@intCast(rect.max.x)], @intCast(r.ink));
     }
 }
 pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !void {
@@ -176,6 +177,9 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
     var pos = Position{};
     var stack: std.ArrayList(Position) = .empty;
     defer stack.deinit(a);
+    if (dpi < 1 or dpi > 9600) return error.InvalidResolution;
+    var specials = Special{ .width = @divTrunc(17 * dpi, 2), .height = 11 * dpi };
+    defer specials.stack.deinit(a);
     var page: ?Raster = null;
     defer if (page) |*r| r.deinit();
     while (true) {
@@ -187,7 +191,14 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
                 try src.discardAll(44);
                 pos = .{};
                 font_id = -1;
-                page = try Raster.init(a, @divTrunc(17 * dpi, 2), 11 * dpi, dpi);
+                const bg = specials.layout(src, dpi) catch |err| switch (err) {
+                    error.EndOfStream => 255,
+                    else => return err,
+                };
+                if (@as(i64, specials.width) * specials.height > 128 * 1024 * 1024) return error.InvalidPageSize;
+                page = try Raster.init(a, specials.width, specials.height, dpi);
+                if (bg != 255) @memset(page.?.image.data, bg);
+                page.?.ink = specials.ink;
                 continue;
             },
             243...246 => {
@@ -241,7 +252,10 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
             },
             171...234 => font_id = op - 171,
             235...238 => font_id = try field(&src, op - 234, false),
-            239...242 => try src.discardAll(@intCast(try field(&src, op - 238, false))),
+            239...242 => {
+                try specials.apply(a, try Special.read(&src, op));
+                r.ink = specials.ink;
+            },
             else => return error.InvalidDviCommand,
         }
     }
@@ -308,4 +322,28 @@ test "DVI reads size-specific PK bitmaps and packet widths in TEXFONTS" {
     for (98..101) |y| for (108..112) |x| {
         try t.expectEqual(if (x == 111) @as(u32, 255) else 0, im.pixel(d.Pt(@intCast(x), @intCast(y))));
     };
+}
+
+fn special(comptime data: Str) [data.len + 2]u8 {
+    return [_]u8{ 239, data.len } ++ data[0..data.len].*;
+}
+test "DVI page layout scans late background and nested color specials" {
+    const t = std.testing;
+    const pre = "\xf7\x02\x00\x03\xe0\x30\x00\x00\x00\x64\x00\x00\x03\xe8\x00";
+    const bop = "\x8b" ++ @as([44]u8, @splat(0));
+    const rect = "\x84\x00\x00\x00\x02\x00\x00\x00\x04";
+    const data = pre ++ bop ++ special("color push rgb 1 0 0") ++ rect ++ special("color push gray .5") ++ rect ++ special("color pop") ++ rect ++ special("color pop") ++ rect ++ special("background gray .8") ++ special("papersize=2in, 38.1mm") ++ "\x8c" ++ bop ++ "\x8c\xf8";
+    var bytes = Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    try render(t.allocator, data, 100, &bytes.writer, null);
+    var reader = Io.Reader.fixed(bytes.written());
+    var first = try mem.readmemimage(t.allocator, &reader);
+    defer first.deinit();
+    try t.expectEqual(d.Rect(0, 0, 200, 150), first.r);
+    try t.expectEqual(204, first.pixel(d.Pt(0, 0)));
+    for ([_]u32{ 76, 128, 76, 0 }, 0..) |ink, i| try t.expectEqual(ink, first.pixel(d.Pt(@intCast(100 + 4 * i), 99)));
+    var second = try mem.readmemimage(t.allocator, &reader);
+    defer second.deinit();
+    try t.expectEqual(first.r, second.r);
+    try t.expectEqual(255, second.pixel(d.Pt(0, 0)));
 }
