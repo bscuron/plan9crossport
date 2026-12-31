@@ -384,6 +384,9 @@ service accepts unauthenticated attach. Mounting and `-p` remain pending.
 `/lib/font/bit/` and `/mnt/font/` names against the given Plan 9 installation.
 For example, `/mnt/font/Fixed/19a/font` generates grayscale subfonts lazily
 without running a separate file server. Use `fontsrv -p .` to list faces.
+A multiplier such as `2*#9/font/fixed/unicode.9x15.font` doubles each pixel.
+`Font.openDpiAt(io, allocator, root, path, true)` selects the second of two
+comma-separated names or doubles the size of a single font.
 
 `plan9.httpd` exposes Zig HTTP server and request streams with helpers
 for parsing queries, matching content types, formatting dates, escaping

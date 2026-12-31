@@ -399,7 +399,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     var alt_font = try Font.openAt(io, a, root, h.fonts[1]);
     defer alt_font.deinit();
     const tabs = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
-    for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = @max(1, try face.runeWidth('0')) * @as(i32, if (tabs == 0) 4 else tabs);
+    for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = @max(1, try face.runeWidth('0')) *| @as(i32, if (tabs == 0) 4 else tabs);
     for (rest) |arg| {
         const path = try std.fs.path.resolve(a, &.{ cwd, arg });
         defer a.free(path);
