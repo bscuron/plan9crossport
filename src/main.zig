@@ -82,6 +82,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .acmeevent => return @import("acme.zig").run(io, out),
         .idiff => return @import("diff.zig").interactive(io, alloc, env, args, out),
         .dial => return @import("dial.zig").run(io, alloc, args, out),
+        .auxstats => return @import("auxstats.zig").run(io, env, args, out),
         .@"9pfuse" => return @import("fuse.zig").run(io, alloc, user, args, out),
         .mount, .unmount, .vmount => return @import("mount.zig").run(io, alloc, user, env, cmd, args, out),
         .mnihongo => return @import("mnihongo.zig").run(io, alloc, env.get("PLAN9"), out),

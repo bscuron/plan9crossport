@@ -133,7 +133,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/astro` | 32 | Partial (positions, events, occultations, local time. Equal-time event order, extreme dates and malformed input may differ. Upstream satellite list is empty) |
 | `src/cmd/auth` | 67 | Pending |
 | `src/cmd/auxclog.c` | 1 | Partial (append timestamped complete lines, retry failed writes. Diagnostics differ) |
-| `src/cmd/auxstats` | 11 | Pending |
+| `src/cmd/auxstats` | 11 | Partial (OpenBSD, Linux and Windows collectors, load only on other BSDs and macOS) |
 | `src/cmd/awk` | 12 | Partial (formatting, regexp edge cases, diagnostics and safe-mode validation differ. Explicit shell commands use the host command interpreter) |
 | `src/cmd/basename.c` | 1 | Partial |
 | `src/cmd/bc.y` | 1 | Partial (array arguments, diagnostics, quoting, comments and input boundaries may differ) |
