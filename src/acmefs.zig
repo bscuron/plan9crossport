@@ -176,6 +176,8 @@ const Window = struct {
     dot: Range = zero,
     last_input: usize = 0,
     isdir: bool = false,
+    dir_names: ?Str = null,
+    dir_layout: ?struct { width: i32, tab: i32, font: *Font } = null,
     column: usize = 0,
     weight: i32 = 1000,
     zoom: enum { normal, full } = .normal,
@@ -307,7 +309,7 @@ const Window = struct {
     }
     fn tabWidth(w: *Window, h: *Host) i32 {
         const base = if (w.custom) |custom| custom.tab else h.tabs[@intFromBool(w.fixed)];
-        const width = w.tabstop orelse return base;
+        const width = w.tabstop orelse if (w.isdir) @min(3, if (h.tabstop == 0) @as(u16, 4) else h.tabstop) else return base;
         return @max(1, @divTrunc(base, @as(i32, if (h.tabstop == 0) 4 else h.tabstop))) *| @as(i32, width);
     }
     fn setFont(w: *Window, h: *Host, request: Str) !void {
@@ -384,6 +386,7 @@ const Window = struct {
         }
     }
     fn deinit(w: *Window, a: Alloc) void {
+        if (w.dir_names) |names| a.free(names);
         for (w.includes.items) |dir| a.free(dir);
         w.endFilter(a);
         w.includes.deinit(a);
@@ -479,6 +482,10 @@ const Window = struct {
         var listing: Buffer = .empty;
         errdefer listing.deinit(h.a);
         for (names.items) |name| try listing.appendSlice(h.a, name);
+        const original = try h.a.dupe(u8, listing.items);
+        if (w.dir_names) |previous_names| h.a.free(previous_names);
+        w.dir_names = original;
+        w.dir_layout = null;
         w.doc.dirty = false;
         w.doc.warned = false;
         w.resetHistory(h.a);
@@ -488,6 +495,59 @@ const Window = struct {
         w.doc.crlf = false;
         w.doc.stamp = null;
         w.doc.resetViews();
+    }
+    fn columnate(w: *Window, h: *Host, font: *Font, width: i32) !void {
+        const names = w.dir_names orelse return;
+        if (!w.isdir or w.doc.dirty or w.doc.changes.items.len != 0) return;
+        const tab = @max(1, w.tabWidth(h));
+        if (w.dir_layout) |last| {
+            if (last.width == width and last.tab == tab and last.font == font) return;
+        }
+        // Keep the sorted snapshot from Get. Resizing rearranges the
+        // displayed entries without reading the directory again.
+        const mint = @max(1, try font.runeWidth('0'));
+        const Entry = struct { name: Str, width: i32 };
+        var entries: std.ArrayList(Entry) = .empty;
+        defer entries.deinit(h.a);
+        var iter = std.mem.tokenizeScalar(u8, names, '\n');
+        var widest: i32 = 1;
+        while (iter.next()) |name| {
+            const pixels = try font.stringWidth(name);
+            try entries.append(h.a, .{ .name = name, .width = pixels });
+            var aligned = pixels;
+            const rem = @mod(aligned, tab);
+            if (rem == 0 or tab - rem < mint) aligned += mint;
+            if (@mod(aligned, tab) != 0) aligned += tab - @mod(aligned, tab);
+            widest = @max(widest, aligned);
+        }
+        const columns: usize = @intCast(@max(1, @divTrunc(width, widest)));
+        const rows = (entries.items.len + columns - 1) / columns;
+        var out: Buffer = .empty;
+        errdefer out.deinit(h.a);
+        for (0..rows) |row| {
+            var j = row;
+            while (j < entries.items.len) : (j += rows) {
+                const entry = entries.items[j];
+                try out.appendSlice(h.a, entry.name);
+                if (j + rows >= entries.items.len) break;
+                var x = entry.width;
+                if (tab - @mod(x, tab) < mint) {
+                    try out.append(h.a, '\t');
+                    x += mint;
+                }
+                while (true) {
+                    try out.append(h.a, '\t');
+                    x += tab - @mod(x, tab);
+                    if (x >= widest) break;
+                }
+            }
+            try out.append(h.a, '\n');
+        }
+        w.doc.body.deinit(h.a);
+        w.doc.body = out;
+        w.doc.generation +%= 1;
+        w.doc.resetViews();
+        w.dir_layout = .{ .width = width, .tab = tab, .font = font };
     }
     fn scratch(w: *Window) bool {
         const name = w.tag.items[0..w.name_len];
@@ -2383,7 +2443,7 @@ const View = struct {
         const end = std.mem.findAny(u8, text, " \t") orelse text.len;
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
-        if (eq(cmd, "Newcol")) return v.addColumn();
+        if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "New")) {
             if (arg.len == 0) {
                 try v.addBuffer();
@@ -2509,7 +2569,7 @@ const View = struct {
             return;
         }
         if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
-        if (eq(cmd, "Newcol")) return v.addColumn();
+        if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "Putall")) {
             // Warnings can add a window. Visit each document just once,
             // so a second view cannot confirm a refused Put in this pass.
@@ -2679,6 +2739,7 @@ const View = struct {
                 var r = v.slot(i, w);
                 const body = v.bodyArea(i, w);
                 w.frame_width = draw.Dx(body);
+                if (w.isdir) try w.columnate(v.host, v.bodyFont(w), draw.Dx(body));
                 if (draw.Dy(body) == 0) continue;
                 r.min.y = body.min.y;
                 v.fill(r, 0xffffea);
@@ -2837,7 +2898,7 @@ const View = struct {
                 lo = selection.start;
                 hi = selection.end;
             } else {
-                const delim: Str = if (w.isdir and lookup and !in_tag) "\n" else " \n\t\r'\"<>()[]";
+                const delim: Str = if (w.isdir and lookup and !in_tag) "\n\t" else " \n\t\r'\"<>()[]";
                 while (lo > 0 and std.mem.findScalar(u8, delim, text[lo - 1]) == null) lo -= 1;
                 while (hi < text.len and std.mem.findScalar(u8, delim, text[hi]) == null) hi += 1;
             }
@@ -4444,7 +4505,7 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.mouse(.{ .buttons = 2, .x = 20, .y = 4, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 2 });
     try t.expectEqual(2, v.ncol);
-    try t.expectEqual(0, v.stack(1).len);
+    try t.expectEqual(1, v.stack(1).len);
     try v.mouse(.{ .buttons = 2, .x = 500, .y = v.top + 2, .time = 3 });
     try v.mouse(.{ .buttons = 0, .x = 500, .y = v.top + 2, .time = 4 });
     try v.key('B');
@@ -4571,6 +4632,38 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try t.expect((try v.current()).doc.body.items.len == 0);
 }
 
+test "Acme directory columns use the font width, preserve spaces and reflow the same snapshot" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    h.tabs[0] = try h.measureTab(&font);
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 420, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Str{ "000", "abc", "def", "ghi", "jkl", "mno", "pqr", "stu", "vwx", "y z", ".hidden", "a.o" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = name });
+    try tmp.dir.createDir(t.io, "bbb", .default_dir);
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(path);
+    try v.openPath(path);
+    const dir = try v.current();
+    try v.paint();
+    try t.expectEqual(27, dir.tabWidth(&h));
+    try t.expectEqualStrings(".hidden\t\tbbb/\t\tmno\t\ty z\n000\t\tdef\t\t\tpqr\na.o\t\t\tghi\t\t\tstu\nabc\t\t\tjkl\t\t\tvwx\n", dir.doc.body.items);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = "later" });
+    try v.split();
+    try v.paint();
+    try t.expectEqualStrings(".hidden\t\tjkl\n000\t\tmno\na.o\t\t\tpqr\nabc\t\t\tstu\nbbb/\t\tvwx\ndef\t\t\ty z\nghi\n", dir.doc.body.items);
+    v.activate(dir.id);
+    try v.look(dir, std.mem.find(u8, dir.doc.body.items, "y z").?);
+    try t.expectEqualStrings("y z", (try v.current()).doc.body.items);
+}
 test "Stacked Acme file panes keep focus and selection through resizing and deletion" {
     const t = std.testing;
     const a = t.allocator;
@@ -6649,7 +6742,7 @@ test "Acme Escape selects recent typing until navigation or an external edit" {
     try t.expectEqual(w.dot.start, w.dot.end);
 }
 
-test "Acme final Del and Delcol leave no replacement files and row Newcol restores an empty column" {
+test "Acme final Del and Delcol leave no replacement files and row Newcol creates one unnamed window" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .io = t.io, .a = a, .user = "test" };
@@ -6676,8 +6769,8 @@ test "Acme final Del and Delcol leave no replacement files and row Newcol restor
     for ([_]u32{ 2, 0 }) |button| try v.mouse(.{ .buttons = button, .x = 18, .y = 2, .time = 3 });
     try v.paint();
     try t.expectEqual(1, v.ncol);
-    try t.expectEqual(0, v.stack(0).len);
-    for ([_]u32{ 2, 0 }) |button| try v.mouse(.{ .buttons = button, .x = 18, .y = v.top + 2, .time = 4 });
+    try t.expectEqual(1, v.stack(0).len);
+    try t.expectEqual(0, (try v.current()).name_len);
     try t.expectEqual(2, h.windows.items.len);
     try t.expectEqual(2, v.focus);
     try v.deleteColumn(0);
