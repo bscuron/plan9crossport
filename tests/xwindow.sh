@@ -7,7 +7,7 @@ trap 'if test -n "$server"; then kill "$server" 2>/dev/null || :; wait "$server"
 export DISPLAY=:$((100 + $$ % 4000)) XAUTHORITY="$tmp/auth"
 touch "$XAUTHORITY"
 xauth add "$DISPLAY" . "$(openssl rand -hex 16)"
-Xvfb "$DISPLAY" -screen 0 640x480x24 -nolisten tcp -auth "$XAUTHORITY" &
+Xvfb "$DISPLAY" -screen 0 640x480x24 -noreset -nolisten tcp -auth "$XAUTHORITY" &
 server=$!
 cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
@@ -26,6 +26,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
     }
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
+    if(argc==2 && !strcmp(argv[1],"ready")) { XCloseDisplay(d); return 0; }
     Window root=DefaultRootWindow(d), parent, *wins;
     unsigned n;
     for(int i=0;i<100;i++){
@@ -150,7 +151,12 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
 }
 C
 cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -lXfixes -o "$tmp/probe"
-kill -0 "$server"
+for attempt in 1 2 3 4 5; do
+    kill -0 "$server"
+    if "$tmp/probe" ready; then break; fi
+    if test "$attempt" = 5; then exit 1; fi
+    sleep 1
+done
 PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
 import subprocess,struct,sys,signal,os,tempfile,time
 with tempfile.TemporaryDirectory() as root:
