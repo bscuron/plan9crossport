@@ -60,7 +60,16 @@ extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.
 extern "user32" fn GetWindowRect(HWND, *Rect) callconv(.winapi) i32;
 extern "user32" fn GetWindowLongW(HWND, i32) callconv(.winapi) u32;
 extern "user32" fn SetWindowLongW(HWND, i32, u32) callconv(.winapi) u32;
-extern "user32" fn GetParent(HWND) callconv(.winapi) ?HWND;
+const Placement = extern struct {
+    length: u32 = @sizeOf(Placement),
+    flags: u32 = 0,
+    show: u32 = 0,
+    min: Point = .{},
+    max: Point = .{},
+    normal: Rect = undefined,
+};
+extern "user32" fn GetWindowPlacement(HWND, *Placement) callconv(.winapi) i32;
+extern "user32" fn SetWindowPlacement(HWND, *const Placement) callconv(.winapi) i32;
 extern "user32" fn MapWindowPoints(?HWND, ?HWND, *Point, u32) callconv(.winapi) i32;
 extern "user32" fn GetCapture() callconv(.winapi) ?HWND;
 extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
@@ -154,7 +163,44 @@ const Box = struct {
         return if (w <= 0 or h <= 0) null else .{ .x = x, .y = y, .w = w, .h = h };
     }
 };
-const Saved = struct { style: u32, ex: u32, r: Rect };
+const Saved = struct {
+    style: u32,
+    ex: u32,
+    r: Rect,
+    maximized: ?Placement = null,
+    stripped: bool = false,
+};
+
+const caption = 0x00c00000;
+const thick_frame = 0x00040000;
+const app_window = 0x00040000;
+const tool_window = 0x80;
+const no_activate = 0x08000000;
+const topmost = 8;
+
+fn applicationWindow(style: u32, ex: u32, owned: bool, owner_visible: bool) bool {
+    // An owner is not a parent. Taskbar applications can have a hidden
+    // owner, while menus, transient dialogs and tool windows stay separate.
+    if (style & 0x48000000 != 0 or ex & (no_activate | tool_window) != 0) return false;
+    const app = ex & app_window != 0;
+    const resizable = style & thick_frame != 0;
+    if (owned and !app and (owner_visible or !resizable)) return false;
+    if (ex & topmost != 0 and !app) return false;
+    return app or resizable or style & caption == caption or style & 0x00030000 != 0;
+}
+
+test "Win32 application windows can draw their own captions" {
+    const expect = std.testing.expect;
+    try expect(applicationWindow(0x80cf0000, 0, false, false));
+    try expect(applicationWindow(0x80040000, 0, false, false));
+    try expect(applicationWindow(0x80040000, 0, true, false));
+    try expect(applicationWindow(0x80000000, app_window, true, true));
+    try expect(!applicationWindow(0x80000000, 0, false, false));
+    try expect(!applicationWindow(0x80cf0000, 0, true, true));
+    try expect(!applicationWindow(0x40cf0000, app_window, false, false));
+    try expect(!applicationWindow(0x80cf0000, tool_window, false, false));
+    try expect(!applicationWindow(0x80cf0000, no_activate, false, false));
+}
 const corner = 25;
 const Drag = struct {
     frame: HWND,
@@ -249,15 +295,27 @@ const Client = struct {
             c.hideFrames();
         } else c.syncFrame();
     }
+    // A native maximized rectangle extends outside the work area. Give
+    // the app that monitor's work area with all four rio edges reachable.
+    fn fitMaximized(h: HWND, r: Rect) void {
+        const areas = active.?.areas.items;
+        const a = if (areas.len != 0) areas[monitors.nearest(areas, r)] else workarea();
+        _ = ShowWindow(h, 9);
+        _ = SetWindowPos(h, null, a.left + border, a.top + border, a.right - a.left - 2 * border, a.bottom - a.top - 2 * border, 0x34);
+    }
     fn syncFrame(c: *Client) void {
         if (c.frames[0] == null) return;
         const h = c.window() orelse return;
-        if (IsWindowVisible(h) == 0 or IsIconic(h) != 0 or IsZoomed(h) != 0) {
+        if (IsWindowVisible(h) == 0 or IsIconic(h) != 0) {
             c.hideFrames();
             return;
         }
         var r: Rect = undefined;
         if (GetWindowRect(h, &r) == 0) return;
+        if (IsZoomed(h) != 0) {
+            fitMaximized(h, r);
+            if (GetWindowRect(h, &r) == 0) return;
+        }
         const b = Box{ .x = r.left - border, .y = r.top - border, .w = r.right - r.left + 2 * border, .h = r.bottom - r.top + 2 * border };
         // Four narrow popups keep input and painting out of the client's
         // interior even when the host misplaces a shaped window region.
@@ -286,11 +344,16 @@ const Client = struct {
         _ = SetWindowPos(h, null, b.x + border, b.y + border, b.w - border * 2, b.h - border * 2, 0x34);
         c.syncFrame();
     }
-    fn attach(c: *Client, m: *Manager, host: HWND, order: usize, launched: bool) bool {
+    fn attach(c: *Client, m: *Manager, host: HWND, order: usize, launched: bool, custom: bool) bool {
         const h = c.window() orelse return false;
         var r: Rect = undefined;
         if (GetWindowRect(h, &r) == 0) return false;
         c.saved = .{ .style = GetWindowLongW(h, -16), .ex = GetWindowLongW(h, -20), .r = r };
+        if (IsZoomed(h) != 0) {
+            var placement: Placement = .{};
+            if (GetWindowPlacement(h, &placement) == 0) return false;
+            c.saved.maximized = placement;
+        }
         const shift: i32 = @intCast((order % 7) * 24 + 14);
         const work = workarea();
         var b = Box{ .x = if (launched) work.left + shift else r.left, .y = if (launched) work.top + shift else r.top, .w = r.right - r.left, .h = r.bottom - r.top };
@@ -304,13 +367,20 @@ const Client = struct {
         c.box = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
         // Remove only native nonclient edges. Keep application menus and
         // taskbar membership. Never change the parent or owner.
-        const next = (c.saved.style & ~@as(u32, 0xc40000)) | 0x80000000;
-        if (SetWindowLongW(h, -16, next) == 0) {
-            c.destroyFrames();
-            return false;
+        // Chromium and other custom frames use these style bits for
+        // their own hit testing and layout. Leave their styles intact.
+        if (!custom and c.saved.style & caption == caption) {
+            const next = (c.saved.style & ~@as(u32, caption | thick_frame)) | 0x80000000;
+            if (SetWindowLongW(h, -16, next) == 0) {
+                c.destroyFrames();
+                return false;
+            }
+            c.saved.stripped = true;
+            _ = SetWindowLongW(h, -20, c.saved.ex & ~@as(u32, 0x20301));
         }
-        _ = SetWindowLongW(h, -20, c.saved.ex & ~@as(u32, 0x20301));
-        if (launched) c.layout(host, b) else {
+        if (launched) c.layout(host, b) else if (c.saved.maximized != null) {
+            c.syncFrame();
+        } else {
             _ = SetWindowPos(h, null, b.x + border, b.y + border, @max(1, b.w - border * 2), @max(1, b.h - border * 2), 0x34);
             c.syncFrame();
         }
@@ -322,9 +392,17 @@ const Client = struct {
         c.destroyFrames();
         if (c.window()) |h| {
             const r = c.saved.r;
-            const style = GetWindowLongW(h, -16);
-            _ = SetWindowLongW(h, -16, (style & ~@as(u32, 0x80c40000)) | (c.saved.style & 0x80c40000));
-            _ = SetWindowLongW(h, -20, GetWindowLongW(h, -20) | (c.saved.ex & 0x20301));
+            if (c.saved.stripped) {
+                const style = GetWindowLongW(h, -16);
+                _ = SetWindowLongW(h, -16, (style & ~@as(u32, 0x80c40000)) | (c.saved.style & 0x80c40000));
+                _ = SetWindowLongW(h, -20, GetWindowLongW(h, -20) | (c.saved.ex & 0x20301));
+            }
+            if (c.saved.maximized) |placement| {
+                // Restore the normal rectangle too, so Restore Down works.
+                _ = SetWindowPos(h, null, 0, 0, 0, 0, 0x37);
+                _ = SetWindowPlacement(h, &placement);
+                return;
+            }
             _ = SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x34);
             if (!c.visible(desktop)) _ = ShowWindow(h, 4);
         }
@@ -453,10 +531,11 @@ const Manager = struct {
     fn discover(h: HWND, _: isize) callconv(.winapi) i32 {
         const m = active orelse return 0;
         const host = m.host orelse return 0;
-        if (h == host or h == GetShellWindow() or IsWindowVisible(h) == 0 or GetParent(h) != null or GetWindow(h, 4) != null) return 1;
+        if (h == host or h == GetShellWindow() or IsWindowVisible(h) == 0) return 1;
         const style = GetWindowLongW(h, -16);
-        if (style & 0x48000000 != 0 or GetWindowLongW(h, -20) & 0x08000088 != 0) return 1;
-        if (IsIconic(h) != 0 or IsZoomed(h) != 0 or IsHungAppWindow(h) != 0) return 1;
+        const ex = GetWindowLongW(h, -20);
+        const owner = GetWindow(h, 4);
+        if (IsIconic(h) != 0 or IsHungAppWindow(h) != 0) return 1;
         if (m.dwm) |query| {
             var cloaked: u32 = 0;
             if (query(h, 14, &cloaked, 4) == 0 and cloaked != 0) return 1;
@@ -465,8 +544,13 @@ const Manager = struct {
         const len = GetClassNameW(h, &name, name.len);
         if (len <= 0) return 1;
         inline for (.{ "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "ConsoleWindowClass", "Windows.UI.Core.CoreWindow", "#32768", "#32770", "tooltips_class32", "Plan9Rio", "Plan9RioFrame" }) |cls| if (std.mem.eql(u16, name[0..@intCast(len)], wide(cls))) return 1;
-        const caption = style & 0xc00000 == 0xc00000;
-        if (!caption and !std.mem.eql(u16, name[0..@intCast(len)], wide("Plan9ZigFramebuffer"))) return 1;
+        const class = name[0..@intCast(len)];
+        // Rio-launched 9term asks for a bare popup with no system styles.
+        const framebuffer = std.mem.eql(u16, class, wide("Plan9ZigFramebuffer"));
+        if (!applicationWindow(style, ex, owner != null, if (owner) |o| IsWindowVisible(o) != 0 else false)) {
+            if (!framebuffer or owner != null or style & 0x48000000 != 0 or ex & (no_activate | tool_window | topmost) != 0) return 1;
+        }
+        const custom = std.mem.startsWith(u16, class, wide("Chrome_WidgetWin_")) or std.mem.eql(u16, class, wide("WinUIDesktopWin32WindowClass"));
         var pid: u32 = 0;
         const thread = GetWindowThreadProcessId(h, &pid);
         if (pid == 0 or thread == 0 or pid == GetCurrentProcessId()) return 1;
@@ -475,7 +559,9 @@ const Manager = struct {
             if (c.pid == pid and c.hwnd == null and c.live()) {
                 c.hwnd = h;
                 c.thread = thread;
-                if (c.attach(m, host, i, true) and c.visible(m.desktop)) m.focus(h);
+                if (!c.attach(m, host, i, true, custom)) {
+                    c.hwnd = null;
+                } else if (c.visible(m.desktop)) m.focus(h);
                 return 1;
             }
         }
@@ -485,7 +571,6 @@ const Manager = struct {
         if (!launched) {
             // Test controllers may only adopt their independent fixture.
             if (m.adopt_pid) |allowed| if (allowed != pid) return 1;
-            if (!caption) return 1;
         }
         const process = OpenProcess(if (launched) 0x100401 else 0x100000, 0, pid) orelse return 1;
         var c = Client{ .process = process, .pid = pid, .thread = thread, .hwnd = h, .desktop = m.desktop };
@@ -493,7 +578,7 @@ const Manager = struct {
             _ = CloseHandle(process);
             return 1;
         };
-        if (!c.attach(m, host, m.clients.items.len, launched)) {
+        if (!c.attach(m, host, m.clients.items.len, launched, custom)) {
             _ = CloseHandle(process);
             return 1;
         }
