@@ -162,7 +162,7 @@ pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, w: *W) !u8 {
         };
         var d: std.debug.Dwarf = .{};
         const hdr = (@import("mach.zig").sections(data, &d) catch null) orelse {
-            try diagnostic(w, "open", path, "unknown file type: magic doesnx27t match");
+            try diagnostic(w, "open", path, "unknown file type: magic doesn't match");
             continue;
         };
         if (d.section(.debug_info) == null) {
