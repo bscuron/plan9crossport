@@ -340,6 +340,10 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Left-click a file square to grow the window. Middle-click to leave
   only the other tags visible or right-click to fill the column.
   Left-click the square again to bring back the other windows.
+  The mouse wheel scrolls the pane under the pointer one line at a time.
+  Set `mousescrollsize` to a line count or a percentage such as `50%`
+  for half the visible lines. Over a file tag, wheel up to collapse the
+  tag to one line or down to expand it.
 - **Tags.** Click anywhere in a row, column or file tag to edit it.
   Each tag and body retains its own cursor or selection. Edit the path
   directly in the file tag. Acme updates the commands before the vertical
