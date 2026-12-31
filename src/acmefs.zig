@@ -2936,12 +2936,19 @@ const View = struct {
         h.changed = true;
     }
 
-    fn dumpCommand(v: *View, saving: bool, file: Str) !void {
+    fn defaultDump(v: *View) ![]u8 {
         const h = v.host;
         const home = if (h.command_env) |env| env.get("HOME") orelse env.get("home") orelse env.get("USERPROFILE") else null;
-        if (file.len == 0 and (home == null or home.?.len == 0)) return h.output(0, "can't find $HOME\n");
+        if (home == null or home.?.len == 0) return error.MissingHome;
+        return std.fs.path.join(h.a, &.{ home.?, "acme.dump" });
+    }
+    fn dumpCommand(v: *View, saving: bool, file: Str) !void {
+        const h = v.host;
         // The argument can point into a tag replaced during Load.
-        const path = if (file.len != 0) try h.a.dupe(u8, file) else try std.fs.path.join(h.a, &.{ home.?, "acme.dump" });
+        const path = if (file.len != 0) try h.a.dupe(u8, file) else v.defaultDump() catch |err| switch (err) {
+            error.MissingHome => return h.output(0, "can't find $HOME\n"),
+            else => return err,
+        };
         defer h.a.free(path);
         (if (saving) v.saveDump(path) else v.loadDump(path)) catch |err| {
             var buf: [256]u8 = undefined;
@@ -6057,14 +6064,19 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         }
     }
     defer if (can_hangup) std.posix.sigaction(.HUP, &old, null);
-    while (true) {
-        if (hung_up.load(.monotonic)) {
-            try h.mutex.lock(io);
-            defer h.mutex.unlock(io);
-            try view.dumpCommand(true, "");
-            return;
-        }
-        const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds()))) try x.event() else .ignored;
+    const using_x11 = switch (@import("builtin").os.tag) {
+        .windows => false,
+        .macos => x.* == .x11,
+        else => true,
+    };
+    // rio Delete can close the X connection without sending DestroyNotify.
+    // Losing devdraw is a hangup in plan9port, including during a repaint.
+    while (!hung_up.load(.monotonic)) {
+        const timeout = if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds());
+        const event: XWindow.Event = if (try x.waitEvent(timeout)) x.event() catch |err| {
+            if (using_x11 and (err == error.EndOfStream or err == error.ReadFailed)) break;
+            return err;
+        } else .ignored;
         {
             try h.mutex.lock(io);
             defer h.mutex.unlock(io);
@@ -6091,6 +6103,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                     if (view.drag == null) repaint = true;
                 },
                 .close => {
+                    if (using_x11) break;
                     // WM_CLOSE leaves the HWND intact until we destroy it.
                     // Consume the request once so the warning can be read
                     // and the buffer saved before a second close.
@@ -6129,7 +6142,10 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             pending = 0;
             if (repaint) try view.paint();
         }
-        if (repaint) try x.present(view.target);
+        if (repaint) x.present(view.target) catch |err| {
+            if (using_x11 and err == error.WriteFailed) break;
+            return err;
+        };
         if (view.warp) |pt| {
             view.warp = null;
             view.pointer = pt;
@@ -6137,6 +6153,13 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         }
         repaint = false;
     }
+    hung_up.store(true, .monotonic);
+    try h.mutex.lock(io);
+    defer h.mutex.unlock(io);
+    // The UI is gone, so report recovery errors to stderr via the caller.
+    const path = try view.defaultDump();
+    defer h.a.free(path);
+    try view.saveDump(path);
 }
 
 test "keyboard changes report rune ranges and update the 9P selection" {
