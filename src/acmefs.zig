@@ -938,11 +938,43 @@ const Window = struct {
             .ctl => try w.control(h, bytes),
             .addr => w.addr = try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.addr, bytes, w.search_limit),
             .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
-            .body => try w.edit(h, .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len }, bytes, 'E'),
+            .body => {
+                const end = w.doc.body.items.len;
+                const ins = try Insertion.init(h.a, w.doc.body.items, end, bytes);
+                defer ins.deinit(h.a);
+                try w.edit(h, .{ .start = ins.at, .end = end }, ins.text, 'E');
+            },
             .data, .xdata => try w.edit(h, w.addr, bytes, 'F'),
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
         }
+    }
+};
+
+// textbsinsert works in runes. Leading backspaces can reach into
+// earlier writes. Tags and addressed data writes are literal.
+const Insertion = struct {
+    at: usize,
+    text: Str,
+    storage: ?[]u8 = null,
+
+    fn init(a: Alloc, body: Str, pos: usize, bytes: Str) !Insertion {
+        if (std.mem.findScalar(u8, bytes, 8) == null) return .{ .at = pos, .text = bytes };
+        const buf = try a.alloc(u8, bytes.len);
+        var at = pos;
+        var n: usize = 0;
+        for (bytes) |ch| {
+            if (ch == 8) {
+                if (n != 0) n = previous(buf[0..n], n) else at = previous(body, at);
+            } else {
+                buf[n] = ch;
+                n += 1;
+            }
+        }
+        return .{ .at = at, .text = buf[0..n], .storage = buf };
+    }
+    fn deinit(ins: Insertion, a: Alloc) void {
+        if (ins.storage) |buf| a.free(buf);
     }
 };
 
@@ -1271,11 +1303,13 @@ const Host = struct {
             }
         };
         const pos = w.doc.body.items.len;
-        try w.editFrom(h, .{ .start = pos, .end = pos }, bytes, 'F');
+        const ins = try Insertion.init(h.a, w.doc.body.items, pos, bytes);
+        defer ins.deinit(h.a);
+        try w.editFrom(h, .{ .start = ins.at, .end = pos }, ins.text, 'F');
         w.resetHistory(h.a);
         w.doc.dirty = false;
         w.doc.saved_revision = w.doc.revision;
-        w.origin = pos;
+        w.origin = ins.at;
         h.changed = true;
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
@@ -1315,10 +1349,23 @@ const Fid = struct {
         f.generation = w.doc.generation;
         h.changed = true;
     }
-    fn writeSelection(f: *Fid, h: *Host, w: *Window, bytes: Str) !void {
+    fn writeSelection(f: *Fid, h: *Host, w: *Window, input: Str) !void {
         // A cursor move doesn't redirect an open wrsel. An intervening
         // edit invalidates the byte offset and must not be overwritten.
         if (w.doc.generation != f.generation) return error.SelectionChanged;
+        const ins = try Insertion.init(h.a, w.doc.body.items, f.output.end, input);
+        defer ins.deinit(h.a);
+        const bytes = ins.text;
+        if (ins.at < f.output.end) {
+            w.join_next = f.marked;
+            defer w.join_next = false;
+            try w.replaceFrom(h, .{ .start = ins.at, .end = f.output.end }, bytes, 'F');
+            f.output = .{ .start = @min(f.output.start, ins.at), .end = ins.at + bytes.len };
+            f.generation = w.doc.generation;
+            f.marked = true;
+            h.changed = true;
+            return;
+        }
         if (bytes.len == 0) return;
         const at = Range{ .start = f.output.end, .end = f.output.end };
         if (f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
@@ -1498,7 +1545,12 @@ const Session = struct {
             }
         }
         if (f.node.kind == .addr and f.mode != null) s.h.windows.items[f.node.id - 1].addr_open -= 1;
-        if ((f.node.kind == .data or f.node.kind == .xdata) and f.mode != null) s.h.windows.items[f.node.id - 1].data_open -= 1;
+        if ((f.node.kind == .data or f.node.kind == .xdata) and f.mode != null) {
+            const w = s.h.windows.items[f.node.id - 1];
+            w.data_open -= 1;
+            w.nomark = false;
+            w.join_next = false;
+        }
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
             s.h.log_readers -= 1;
@@ -1516,6 +1568,11 @@ const Session = struct {
             const w = s.h.windows.items[f.node.id - 1];
             w.readers -= 1;
             if (w.readers == 0) {
+                if (!w.deleted and !w.isdir) {
+                    w.file_menu = true;
+                    w.menu_state = null;
+                    s.h.changed = true;
+                }
                 w.events.clearRetainingCapacity();
                 w.delegated.clearRetainingCapacity();
                 w.clearDump(s.h.a);
@@ -1733,7 +1790,15 @@ const Session = struct {
                     w.addr_open += 1;
                 }
                 if (n.kind == .data or n.kind == .xdata) h.get(n.id).?.data_open += 1;
-                if (n.kind == .event) h.get(n.id).?.readers += 1;
+                if (n.kind == .event) {
+                    const w = h.get(n.id).?;
+                    if (w.readers == 0 and !w.isdir) {
+                        w.file_menu = false;
+                        w.menu_state = null;
+                        h.changed = true;
+                    }
+                    w.readers += 1;
+                }
                 f.mode = mode;
                 return .{ .kind = .Ropen, .qid = n.qid(), .iounit = s.limit - 24 };
             },
@@ -8281,4 +8346,34 @@ test "Acme reveals distant searches a quarter of the frame from the top" {
     w.origin = 0;
     try v.reveal(w);
     try t.expectEqual(target - "other line\n".len * (3 * rows / 4), w.origin);
+}
+
+test "Acme event menu follows the last reader, data clunk ends nomark and backspaces erase runes" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.write(&h, .body, "aλ");
+    try w.write(&h, .body, "\x08βx\x08");
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]u32{ 1, 2, 3 }) |fid| {
+        try s.fids.put(h.a, fid, .{ .node = .{ .kind = if (fid == 3) .data else .event, .id = w.id } });
+        _ = try s.dispatch(&.{ .kind = .Topen, .fid = fid, .mode = 2 }, h.io);
+    }
+    for ([_]u32{ 1, 2 }) |fid| {
+        try w.syncMenu(h.a);
+        try t.expect(std.mem.find(u8, w.tag.items, "Undo") == null);
+        _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = fid }, h.io);
+    }
+    try w.syncMenu(h.a);
+    try t.expect(std.mem.find(u8, w.tag.items, "Undo Put") != null);
+    try w.control(&h, "nomark");
+    try w.write(&h, .addr, "#0");
+    try w.write(&h, .data, "z");
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 3 }, h.io);
+    try w.write(&h, .body, "end");
+    try w.history(&h, false);
+    try t.expectEqualStrings("zaβ", w.doc.body.items);
 }

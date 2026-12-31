@@ -23,3 +23,13 @@ and acknowledged Tflush of tag 4. The old port timed out on tag 5.
 Both now return Rread and Rflush in sequence. The acme-mux.py test also
 queues an event read, cancels both, and checks the next log entry reaches
 the surviving reader. It disconnects with an outstanding event read.
+
+For FS-08 and FS-24, append abc, a backspace byte and D to the body.
+Both editors now append abD. Read the tag before opening event, while
+a reader waits, and after disconnect. Undo and Put disappear during the
+read and reappear on disconnect. The old port kept both commands visible
+and stored a literal backspace.
+
+For FS-21, set nomark, insert D at rune six through data, close data,
+append zzz through body, then middle-click Undo. The reference removes
+only zzz. The old port also removed D. Closing data now ends the group.
