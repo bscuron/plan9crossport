@@ -49,6 +49,9 @@ compare rc -c 'fn f { echo $1 }; for(i in a b) f $i'
 compare rc -c 'if (~ a a) echo yes; if not echo no'
 compare rc -c 'echo hello > $1; echo there >> $1; cat < $1' "$tmp/lines"
 compare rc -c 'exit 2'
+compare rc -c 'x=`{echo a b}; echo $#x $x; echo `{echo hello | cat}'
+compare rc -c 'cd /; pwd'
+compare rc -c 'shift; echo $*' a b c
 compare zerotrunc
 compare read
 compare read -m

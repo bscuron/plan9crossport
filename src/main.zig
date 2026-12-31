@@ -13,7 +13,7 @@ pub fn main(init: std.process.Init) !u8 {
     const alloc = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(alloc);
     var buf: [8192]u8 = undefined;
-    var stdout: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    var stdout: Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
     const out = &stdout.interface;
     const name = if (argv.len > 0) std.fs.path.stem(argv[0]) else "";
     const command = std.meta.stringToEnum(Command, name);

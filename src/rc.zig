@@ -90,6 +90,9 @@ const Shell = struct {
     status: u8 = 0,
     exiting: bool = false,
     last_if: bool = false,
+    capture: bool = false,
+    cwd: Str,
+    bin: ?Str,
     depth: usize = 0,
 
     fn one(sh: *Shell, s: Str) !Words {
@@ -154,11 +157,35 @@ const Shell = struct {
         return result;
     }
 
-    fn expandAll(sh: *Shell, words: Words) !Words {
+    fn substitute(sh: *Shell, body: Words) anyerror!Words {
+        var result = Io.Writer.Allocating.init(sh.a);
+        var child = sh.*;
+        child.out = &result.writer;
+        child.capture = true;
+        child.vars = try sh.vars.clone(sh.a);
+        child.functions = try sh.functions.clone(sh.a);
+        child.env = Env.init(sh.a);
+        try child.env.putAll(&sh.env);
+        try child.eval(body);
+        const ifs: Words = sh.vars.get("ifs") orelse &.{" \t\n"};
+        const delimiters = try std.mem.join(sh.a, "", ifs);
+        var fields = std.mem.tokenizeAny(u8, result.written(), delimiters);
+        var items: std.ArrayList(Str) = .empty;
+        while (fields.next()) |field| try items.append(sh.a, field);
+        return items.items;
+    }
+
+    fn expandAll(sh: *Shell, words: Words) anyerror!Words {
         var list: std.ArrayList(Str) = .empty;
         var i: usize = 0;
         while (i < words.len) : (i += 1) {
             const w = words[i];
+            if (eq(w, "`") and i + 1 < words.len and eq(words[i + 1], "{")) {
+                const end = i + 1 + try closing(words[i + 1 ..]);
+                try list.appendSlice(sh.a, try sh.substitute(words[i + 2 .. end]));
+                i = end;
+                continue;
+            }
             if (eq(w, "(")) {
                 const end = i + try closing(words[i..]);
                 try list.appendSlice(sh.a, try sh.expandAll(words[i + 1 .. end]));
@@ -256,7 +283,10 @@ const Shell = struct {
         if (std.mem.cutScalar(u8, cmd, '=')) |pair| {
             if (pair[0].len == 0) return error.Syntax;
             var n: usize = 1;
-            const value = if (pair[1].len == 0 and words.len > 1 and eq(words[1], "(")) blk: {
+            const value = if (eq(pair[1], "`") and words.len > 1 and eq(words[1], "{")) blk: {
+                n = 2 + try closing(words[1..]);
+                break :blk try sh.substitute(words[2 .. n - 1]);
+            } else if (pair[1].len == 0 and words.len > 1 and eq(words[1], "(")) blk: {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.expandAll(words[2 .. n - 1]);
             } else try sh.expand(pair[1]);
@@ -269,7 +299,7 @@ const Shell = struct {
             }
             return;
         }
-        if (try separator(words, &.{ "|", "<", ">", ">>" }) != words.len) return sh.pipeline(words);
+        if (try separator(words, &.{ "|", "<", ">", ">>" }) != words.len) return sh.pipeline(words, null);
         const args = try sh.expandAll(words);
         if (args.len == 0) return;
         if (sh.functions.get(args[0])) |body| {
@@ -287,6 +317,23 @@ const Shell = struct {
             }
             if (!no_newline) try sh.out.writeByte('\n');
             sh.status = 0;
+        } else if (eq(args[0], "shift")) {
+            const old = try sh.get("*");
+            const n = if (args.len > 1) try std.fmt.parseInt(usize, args[1], 10) else 1;
+            try sh.vars.put(sh.a, "*", old[@min(old.len, n)..]);
+            sh.status = 0;
+        } else if (eq(args[0], "cd")) {
+            const path = if (args.len > 1) args[1] else sh.env.get("HOME") orelse return error.NoHome;
+            const dest = try std.fs.path.resolve(sh.a, &.{ sh.cwd, path });
+            var dir = Io.Dir.cwd().openDir(sh.io, dest, .{}) catch {
+                std.debug.print("cd: can't cd {s}\n", .{path});
+                sh.status = 1;
+                return;
+            };
+            dir.close(sh.io);
+            sh.cwd = dest;
+            try sh.env.put("PWD", dest);
+            sh.status = 0;
         } else if (eq(args[0], "exit")) {
             sh.exiting = true;
             if (args.len > 1) sh.status = if (args[1].len == 0) 0 else std.fmt.parseInt(u8, args[1], 10) catch 1;
@@ -301,16 +348,18 @@ const Shell = struct {
         } else if (eq(args[0], "eval")) {
             try sh.eval(try tokens(sh.a, try std.mem.join(sh.a, " ", args[1..])));
         } else if (eq(args[0], ".") and args.len >= 2) {
-            const source = try Io.Dir.cwd().readFileAlloc(sh.io, args[1], sh.a, .unlimited);
+            const source = try Io.Dir.cwd().readFileAlloc(sh.io, try std.fs.path.resolve(sh.a, &.{ sh.cwd, args[1] }), sh.a, .unlimited);
             try sh.eval(try tokens(sh.a, source));
-        } else try sh.pipeline(words);
+        } else try sh.pipeline(words, args);
     }
 
-    fn pipeline(sh: *Shell, words: Words) !void {
+    fn pipeline(sh: *Shell, words: Words, expanded: ?Words) anyerror!void {
         try sh.out.flush();
+        var child_env = Env.init(sh.a);
+        try child_env.putAll(&sh.env);
         var it = sh.vars.iterator();
         while (it.next()) |entry| {
-            if (Env.validateKeyForPut(entry.key_ptr.*)) try sh.env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
+            if (Env.validateKeyForPut(entry.key_ptr.*)) try child_env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
         }
         var children: std.ArrayList(std.process.Child) = .empty;
         defer for (children.items) |*child| child.kill(sh.io);
@@ -323,7 +372,8 @@ const Shell = struct {
             defer if (input) |f| f.close(sh.io);
             var output: ?Io.File = null;
             defer if (output) |f| f.close(sh.io);
-            var i: usize = 0;
+            if (expanded) |values| try argv.appendSlice(sh.a, values);
+            var i: usize = if (expanded != null) end else 0;
             while (i < end) : (i += 1) {
                 const word = rest[i];
                 if (is(word, &.{ "<", ">", ">>" })) {
@@ -331,25 +381,38 @@ const Shell = struct {
                     if (i >= end) return error.Syntax;
                     const paths = try sh.expand(rest[i]);
                     if (paths.len != 1) return error.BadRedirect;
+                    const path = try std.fs.path.resolve(sh.a, &.{ sh.cwd, paths[0] });
                     if (eq(word, "<")) {
                         if (input != null) return error.BadRedirect;
-                        input = try Io.Dir.cwd().openFile(sh.io, paths[0], .{});
+                        input = try Io.Dir.cwd().openFile(sh.io, path, .{});
                     } else {
                         if (output != null) return error.BadRedirect;
                         const append = eq(word, ">>");
-                        output = try Io.Dir.cwd().createFile(sh.io, paths[0], .{ .truncate = !append });
+                        output = try Io.Dir.cwd().createFile(sh.io, path, .{ .truncate = !append });
                         if (append) try sh.io.vtable.fileSeekTo(sh.io.userdata, output.?, try output.?.length(sh.io));
                     }
-                } else try argv.appendSlice(sh.a, try sh.expand(word));
+                } else {
+                    const len = try separator(rest[i..end], &.{ "<", ">", ">>" });
+                    try argv.appendSlice(sh.a, try sh.expandAll(rest[i..][0..len]));
+                    i += len - 1;
+                }
             }
             if (argv.items.len == 0) return error.Syntax;
+            if (sh.bin) |bin| {
+                if (std.meta.stringToEnum(@import("command.zig").Command, argv.items[0]) != null) {
+                    const name = try std.mem.concat(sh.a, u8, &.{ argv.items[0], @import("builtin").target.exeFileExt() });
+                    argv.items[0] = try std.fs.path.join(sh.a, &.{ bin, name });
+                }
+            }
             const previous = children.getLastOrNull();
             const pipe = if (previous) |p| p.stdout else null;
+            try children.ensureUnusedCapacity(sh.a, 1);
             const child = std.process.spawn(sh.io, .{
+                .cwd = .{ .path = sh.cwd },
                 .argv = argv.items,
-                .environ_map = &sh.env,
+                .environ_map = &child_env,
                 .stdin = if (input orelse pipe) |f| .{ .file = f } else .inherit,
-                .stdout = if (output) |f| .{ .file = f } else if (more) .pipe else .inherit,
+                .stdout = if (output) |f| .{ .file = f } else if (more or sh.capture) .pipe else .inherit,
             }) catch |err| {
                 std.debug.print("{s}: {s}\n", .{ argv.items[0], @errorName(err) });
                 sh.status = 1;
@@ -359,10 +422,17 @@ const Shell = struct {
                 f.close(sh.io);
                 children.items[children.items.len - 1].stdout = null;
             }
-            try children.append(sh.a, child);
+            children.appendAssumeCapacity(child);
             rest = rest[@min(end + 1, rest.len)..];
         }
         sh.status = 0;
+        if (sh.capture and children.items.len != 0) {
+            if (children.items[children.items.len - 1].stdout) |file| {
+                var buf: [4096]u8 = undefined;
+                var r = file.readerStreaming(sh.io, &buf);
+                _ = try r.interface.streamRemaining(sh.out);
+            }
+        }
         for (children.items) |*child| {
             const term = try child.wait(sh.io);
             if (!term.success()) sh.status = switch (term) {
@@ -399,7 +469,7 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var sh = Shell{ .a = a, .io = io, .env = Env.init(a), .out = out };
+    var sh = Shell{ .cwd = try std.process.currentPathAlloc(io, a), .bin = std.process.executableDirPathAlloc(io, a) catch null, .a = a, .io = io, .env = Env.init(a), .out = out };
     try sh.env.putAll(env);
     var args = argv;
     var source: Str = undefined;
