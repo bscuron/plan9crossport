@@ -142,3 +142,17 @@ working directory and no attributes. The plumb integration test checks
 the exact frame for its own synthetic part, repeats the lookup with button
 3 on the selected extraction path, and closes Mail with active readers.
 It does not run an image viewer.
+
+## Plumber port multiplexing
+
+Run `python3 tests/plumber-mux.py "$PLAN9"` against the installed plumber
+and `python3 tests/plumber-mux.py zig-out` against the port. The test
+creates two ports in a private namespace and uses one connection for both
+pending reads, a flush, and writes to send. The installed plumber canceled
+just the named read and delivered to both ports. The previous Zig plumber
+stalled on the first read before it could answer the flush. The test also
+checks that a short read leaves the rest of a message for the next read.
+
+I repeated the PNG check above with the installed Mail client using the
+Zig plumber. Its shared connection now delivers the identical viewer
+request while the other mail ports have outstanding reads.

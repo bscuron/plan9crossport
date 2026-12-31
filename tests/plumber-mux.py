@@ -1,0 +1,97 @@
+"""Exercise simultaneous port reads and writes with one local 9P session."""
+import getpass
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+pack = struct.pack
+
+
+def string(value):
+    return pack("<H", len(value)) + value
+
+
+def request(kind, tag, body):
+    sock.sendall(pack("<IBH", 7+len(body), kind, tag) + body)
+
+
+def receive():
+    size, kind, tag = struct.unpack("<IBH", sock.recv(7, socket.MSG_WAITALL))
+    data = sock.recv(size-7, socket.MSG_WAITALL) if size > 7 else b""
+    if kind == 107:
+        raise RuntimeError(data)
+    return kind, tag, data
+
+
+def rpc(kind, tag, body):
+    request(kind, tag, body)
+    actual, received, data = receive()
+    if (actual, received) != (kind+1, tag):
+        raise AssertionError((actual, received, data))
+    return data
+
+
+def read(fid, tag, size=512):
+    request(116, tag, pack("<IQI", fid, 0, size))
+
+
+def deliver(fid, tag, port, payload):
+    message = b"Mail\n"+port+b"\n\ntext\n\n"+str(len(payload)).encode()+b"\n"+payload
+    request(118, tag, pack("<IQI", fid, 0, len(message))+message)
+    return message
+
+
+def responses(*expected):
+    actual = [receive() for _ in expected]
+    if sorted(actual) != sorted(expected):
+        raise AssertionError((actual, expected))
+
+
+def data(bytes_):
+    return pack("<I", len(bytes_))+bytes_
+
+
+root = Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock:
+    ns = Path(tmp) / "ns"
+    ns.mkdir(mode=0o700)
+    rules = Path(tmp) / "rules"
+    rules.write_text("plumb to showmail\n\nplumb to image\n")
+    env = dict(HOME=tmp, home=tmp, PLAN9=str(root), USER=getpass.getuser(),
+               NAMESPACE=str(ns), PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
+    plumber = sp.Popen([root / "bin/plumber", "-f", "-p", rules], env=env, cwd=tmp)
+    try:
+        sock.settimeout(3)
+        for _ in range(100):
+            if (ns / "plumb").is_socket():
+                break
+            time.sleep(.05)
+        sock.connect(str(ns / "plumb"))
+        rpc(100, 65535, pack("<I", 8216) + string(b"9P2000"))
+        rpc(104, 1, pack("<II", 1, 0xffffffff) + string(env["USER"].encode()) + string(b""))
+        for fid, path in [(2, b"showmail"), (3, b"image"), (4, b"send")]:
+            rpc(110, 2, pack("<IIH", 1, fid, 1) + string(path))
+            rpc(112, 3, pack("<IB", fid, int(fid == 4)))
+
+        read(2, 10)
+        read(3, 11)
+        rpc(108, 12, pack("<H", 10))
+        read(2, 13)
+        msg = deliver(4, 14, b"showmail", b"Mail/mbox/2")
+        responses((117, 13, data(msg)), (119, 14, pack("<I", len(msg))))
+        msg = deliver(4, 15, b"image", b"Mail/mbox/2/2/body.png")
+        responses((117, 11, data(msg)), (119, 15, pack("<I", len(msg))))
+        read(2, 16, 8)
+        msg = deliver(4, 18, b"showmail", b"Mail/mbox/1")
+        responses((117, 16, data(msg[:8])), (119, 18, pack("<I", len(msg))))
+        read(2, 17)
+        responses((117, 17, data(msg[8:])))
+        print("Concurrent private plumber subscriptions, flush, send and split reads passed")
+    finally:
+        plumber.terminate()
+        plumber.wait(timeout=4)
