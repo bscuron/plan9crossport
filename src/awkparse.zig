@@ -58,7 +58,24 @@ pub fn numberLength(s: Str) usize {
     return i;
 }
 
+pub fn assignment(s: Str) ?usize {
+    const at = std.mem.findScalar(u8, s, '=') orelse return null;
+    if (at == 0 or std.ascii.isDigit(s[0]) or (at + 1 < s.len and s[at + 1] == '=')) return null;
+    for (s[0..at]) |c| if (c != '_' and !std.ascii.isAlphanumeric(c)) return null;
+    return at;
+}
+
+// qstring for command-line arguments has a smaller escape set than
+// quoted strings in awk programs. Its octal loop accepts 8 and 9 too.
+pub fn argument(a: Allocator, s: Str) !Str {
+    return std.mem.sliceTo(try decodeString(a, s, true), 0);
+}
+
 pub fn decode(a: Allocator, s: Str) !Str {
+    return decodeString(a, s, false);
+}
+
+fn decodeString(a: Allocator, s: Str, cli: bool) !Str {
     var result: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
@@ -66,15 +83,16 @@ pub fn decode(a: Allocator, s: Str) !Str {
         if (c == '\\' and i + 1 < s.len) {
             i += 1;
             c = s[i];
-            if (c >= '0' and c <= '7') {
+            const last: u8 = if (cli) '9' else '7';
+            if (c >= '0' and c <= last) {
                 var n: u8 = c - '0';
                 for (0..2) |_| {
-                    if (i + 1 >= s.len or s[i + 1] < '0' or s[i + 1] > '7') break;
+                    if (i + 1 >= s.len or s[i + 1] < '0' or s[i + 1] > last) break;
                     i += 1;
                     n = n *% 8 +% (s[i] - '0');
                 }
                 c = n;
-            } else if (c == 'x' and i + 1 < s.len and std.ascii.isHex(s[i + 1])) {
+            } else if (!cli and c == 'x' and i + 1 < s.len and std.ascii.isHex(s[i + 1])) {
                 c = 0;
                 while (i + 1 < s.len and std.ascii.isHex(s[i + 1])) {
                     i += 1;
@@ -86,8 +104,8 @@ pub fn decode(a: Allocator, s: Str) !Str {
                 'n' => '\n',
                 'r' => '\r',
                 'f' => 12,
-                'v' => 11,
-                'a' => 7,
+                'v' => if (cli) c else 11,
+                'a' => if (cli) c else 7,
                 else => c,
             };
         }
@@ -468,4 +486,16 @@ pub fn regexSource(a: Allocator, input: Str) !Str {
         }
     }
     return result.written();
+}
+
+test "awk command-line assignments use qstring escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(@as(?usize, 3), assignment("_x9="));
+    for ([_]Str{ "foo==1", "9x=y", "a-b=c", "noequal" }) |arg| {
+        try std.testing.expect(assignment(arg) == null);
+    }
+    try std.testing.expectEqualStrings("x41\tavA\x08", try argument(a, "\\x41\\t\\a\\v\\101\\8\\000tail"));
+    try std.testing.expectEqualStrings("A\t\x07\x0b", try decode(a, "\\x41\\t\\a\\v"));
 }
