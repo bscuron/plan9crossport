@@ -155,7 +155,7 @@ pub const Civil = struct {
     }
 };
 
-fn integerPrefix(s: Str) i64 {
+pub fn integerPrefix(s: Str) i64 {
     var digits = std.mem.trimStart(u8, s, " \t\n\r");
     const negative = std.mem.startsWith(u8, digits, "-");
     if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
