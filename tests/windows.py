@@ -78,7 +78,7 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
 
     def run(executable, args, data=b"", status=0, output=b""):
         nonlocal checks
-        print(executable.name, *args, flush=True)
+        print(executable.name, *(a if len(a) <= 120 else a[:117] + "..." for a in args), flush=True)
         working = prefix / "bin" if args[:1] == ["time"] or executable.name in ("rio-test.exe", "rio-term.exe", "window-test.exe") else cwd
         result = subprocess.run([*runner, str(executable), *args], cwd=working, env=env,
                                 input=data, capture_output=True, timeout=90)
@@ -177,6 +177,17 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
             raise RuntimeError("zip -f did not preserve both files")
     run(nine, ["unzip", "-tf", "test.zip"], output=b"first.bin\nsecond.bin\n")
     run(nine, ["echo", "hello world", "α", "🚀"], output="hello world α 🚀\n".encode())
+    run(prefix / "bin" / ("echo" + ext), ["-n", "-n", "", "end"], output=b"-n  end")
+    run(nine, ["echo", "-n"], output=b"")
+    run(nine, ["echo", "-e", r"\n"], output=b"-e \\n\n")
+    run(nine, ["echo", "a" * 9000, "b"], output=b"a" * 9000 + b" b\n")
+    run(nine, ["unutf"], "abβ".encode(), output=b"0x61\n0x62\n0x3b2\n")
+    run(nine, ["xd", "-b"], b"ABC", output=b"0000000  41 42 43\n0000003 \n")
+    run(nine, ["fmt", "-l", "010"], b"one two three\n", output=b"one two\nthree\n")
+    run(nine, ["grep", "-n", "abc"], b"abc\nxyz\n", output=b"1: abc\n")
+    run(nine, ["tr", "a", "A"], b"abc\n", output=b"Abc\n")
+    (cwd / "dictionary").write_bytes(b"apple\nberry\ncherry\n")
+    run(nine, ["look", "be", "dictionary"], output=b"berry\n")
     run(nine, ["cat"], raw, output=raw)
     run(nine, ["cat", filename], output=raw)
     run(nine, ["cleanname", "C:/foo/../bar"], output=b"C:/bar\n")

@@ -212,13 +212,14 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .unutf => return @import("text.zig").unutf(io, out),
         .strings => return @import("text.zig").strings(io, args, out),
         .echo => {
-            const no_newline = args.len > 0 and eq(args[0], "-n");
-            if (no_newline) args = args[1..];
-            for (args, 0..) |arg, i| {
-                if (i != 0) try out.writeByte(' ');
-                try out.writeAll(arg);
-            }
-            if (!no_newline) try out.writeByte('\n');
+            const line = try echoLine(alloc, args);
+            defer alloc.free(line);
+            // echo.c does one write. A short count is final and even a
+            // failed write reports a diagnostic without failing the command.
+            if (line.len > 0) _ = Io.File.stdout().writeStreaming(io, &.{}, &.{line}, 1) catch |err| {
+                std.debug.print("echo: write error: {s}\n", .{@import("metadata.zig").errorText(err)});
+                return 0;
+            };
         },
         .basename => {
             const dir = args.len > 0 and eq(args[0], "-d");
@@ -367,6 +368,37 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, if (direct != null) self else @tagName(cmd), args, out),
     }
     return 0;
+}
+
+fn echoLine(alloc: std.mem.Allocator, args: Args) ![]u8 {
+    const suppress = args.len > 0 and eq(args[0], "-n");
+    const words = args[@intFromBool(suppress)..];
+    var len = (words.len -| 1) + @as(usize, @intFromBool(!suppress));
+    for (words) |word| len += word.len;
+    const line = try alloc.alloc(u8, len);
+    var w = Io.Writer.fixed(line);
+    for (words, 0..) |word, i| {
+        if (i != 0) w.writeByte(' ') catch unreachable;
+        w.writeAll(word) catch unreachable;
+    }
+    if (!suppress) w.writeByte('\n') catch unreachable;
+    return line;
+}
+
+test "echo only treats the first -n as an option" {
+    const t = std.testing;
+    const cases = [_]struct { Args, Str }{
+        .{ &.{}, "\n" },
+        .{ &.{"-n"}, "" },
+        .{ &.{ "-n", "a", "", "b" }, "a  b" },
+        .{ &.{ "-n", "-n", "δ" }, "-n δ" },
+        .{ &.{ "-e", "a", "-n" }, "-e a -n\n" },
+    };
+    for (cases) |case| {
+        const bytes = try echoLine(t.allocator, case[0]);
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings(case[1], bytes);
+    }
 }
 
 fn usage(comptime synopsis: Str) u8 {
@@ -532,7 +564,6 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
 
 test "command output" {
     const cases = [_]struct { Args, Str }{
-        .{ &.{ "echo", "-n", "a", "", "b" }, "a  b" },
         .{ &.{ "basename", "-d", "/file" }, "\n" },
         .{ &.{ "basename", "dir/日.txt", ".txt" }, "日\n" },
         .{ &.{ "cleanname", "", "a/b/../..", "//../a/./b/", "../a/../../c" }, ".\n.\n/a/b\n../../c\n" },
