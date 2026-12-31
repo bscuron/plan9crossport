@@ -98,6 +98,14 @@ compare sum -r src/main.zig
 compare sum -r5 src/main.zig
 compare freq -r
 compare freq -xc "$tmp/input"
+compare freq "$tmp/missing" "$tmp/input"
+compare freq -r "$tmp"
+compare tee "$tmp/missing/output"
+if "$nine" sum "$tmp/missing" > "$tmp/got" 2>"$tmp/err"; then exit 1; fi
+test "$(cat "$tmp/err")" = "sum: $tmp/missing: No such file or directory"
+sumcmd=$(dirname "$nine")/sum
+if "$sumcmd" -Z 2>"$tmp/err"; then exit 1; fi
+test "$(cat "$tmp/err")" = "Usage: $sumcmd [-r5] [files]"
 printf 'a\nb\nc\nd\ntrailing' | "$ref/split" -l2 -f "$tmp/ref"
 printf 'a\nb\nc\nd\ntrailing' | "$nine" split -n 2 -f "$tmp/got"
 for suffix in aa ab; do

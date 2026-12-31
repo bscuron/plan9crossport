@@ -171,7 +171,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/fontsrv` | 9 | Partial (installed bitmap fonts, scaled 32-rune subfonts, -p dumps and 9P service. X11 PCF and named TrueType collection discovery, single-dictionary CFF1 Type 2 outlines. CID fonts, CFF2, hinting and native mounts pending) |
 | `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
 | `src/cmd/fossil` | 49 | Partial (conf, last and flfmt fresh filesystems, VAC imports and hybrid Plan 9 ISO layouts on regular images, disk records, block labels and read-only flchk epoch, reachability and directory checks. Fossil 9P on stdio or a namespace socket with local writes, fsys check and vac export. Offline create, remove, wstat, snap and snapclean for local epochs, synchronous snap -a to Venti. Interactive console with stat, df, epoch, sync, unconfig and block and label inspection. Scheduled snapshots, cleanup and archiving on writable services. Concurrent console and 9P service with halt, unhalt and live Venti reconnection. Graphical view of local images and VAC roots) |
-| `src/cmd/freq.c` | 1 | Partial |
+| `src/cmd/freq.c` | 1 | Partial (byte and rune counts, individual display fields and input diagnostics compared) |
 | `src/cmd/fsize.c` | 1 | Partial (Link lengths, dangling links, missing paths and original exit status tested against Plan9port) |
 | `src/cmd/getflags.c` | 1 | Partial |
 | `src/cmd/grap` | 15 | Partial (numeric series, frames, labels, linear and logarithmic axes, ticks, grids, drawing and pic output. Loops, branches and copy thru supported. Named coordinate systems, independent series, arithmetic and geometric tick iterators, numeric format strings and grid labels. Multi-string styles, label shifts and numeric sprintf. Combined tick lists, per-list directions and grid styles, and side-specific label suppression. print, declaration-only graphs, marker formats and frame defaults across graphs. Full statement grammar and diagnostics pending) |
@@ -241,14 +241,14 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/split.c` | 1 | Partial |
 | `src/cmd/srv.c` | 1 | Partial (foreground service, -D and -n, preauthentication pending) |
 | `src/cmd/strings.c` | 1 | Partial |
-| `src/cmd/sum.c` | 1 | Partial |
+| `src/cmd/sum.c` | 1 | Partial (CRC, Research and System V checksums and named diagnostics compared) |
 | `src/cmd/svgpic` | 18 | Partial (shared layout, numeric and string comparisons, Boolean expressions, numbered places, mixed coordinates, paths, text, block-local names and variables, numeric sprintf labels, shapes, definitions, loops, conditionals and file copy. Clockwise and counterclockwise arcs, radius growth, bounds and arrowheads. Copy thru handles quotes, escapes, named templates and first-field sentinels. Advanced syntax and nested source diagnostics pending) |
 | `src/cmd/tail.c` | 1 | Partial (follow and truncation tested on OpenBSD) |
 | `src/cmd/tapefs` | 13 | Partial (all eight servers on stdio or foreground sockets. zipfs caches one DEFLATE member in memory. Native mounts and testing with historical disk images pending) |
 | `src/cmd/tar.c` | 1 | Partial (gzip, compress and bzip2 filters, no link extraction, extraction always relative and rejects parent traversal, Plan 9 and GNU binary member sizes with sparse append verification beyond 4 GiB) |
 | `src/cmd/tbl` | 24 | Partial (basic formats, numeric alignment, boxes. Spans, text blocks and advanced options pending) |
 | `src/cmd/tcs` | 45 | Partial (all named character sets recognized, JIS detection, TUNE combinations, malformed inputs and diagnostics differ) |
-| `src/cmd/tee.c` | 1 | Partial |
+| `src/cmd/tee.c` | 1 | Partial (binary streams, append and interrupt handling checked on OpenBSD. Native Windows console signal test pending) |
 | `src/cmd/test.c` | 1 | Partial |
 | `src/cmd/time.c` | 1 | Partial (host command search with Unix /bin fallback. Failed commands still report status and elapsed time. Win32 process CPU counters verified under Wine. POSIX signal names match Plan 9 wait. Parent tolerates Ctrl-C while waiting. Core dump suffix pending) |
 | `src/cmd/touch.c` | 1 | Partial (Explicit timestamps, usage and missing-file diagnostics with -c compared on OpenBSD) |
@@ -266,7 +266,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and parallel writes, block deduplication probes and sparse restoration. disknfs and vnfs over loopback UDP with snapshot namespaces, nested mounts, live reconfiguration and disk refresh. vmount0 native read-only NFSv3 adapters for Linux, OpenBSD, FreeBSD and NetBSD. Linux, BSD and macOS mount-path discovery for vbackup. Kernel mount verification pending) |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, randtest, devnull, ro, conf and embedded configuration, fmtarenas, fmtisect, fmtindex and fmtbloom, offline buildindex and syncindex with sort limits, bounded checkindex with Bloom repair for regular files, printarena, Whack encoding and decoding, checkarenas and conservative fixarenas on intact clump logs, findscore, clumpstats, printarenapart, rdarena, wrarena, mirrorarenas on regular files, verifyarena, venti with in-memory or disk-based lookup, bounded-memory startup checks for disk-based lookup, index, block and lump caches, arena appends, optional bounded write queue, sealing and optional persistent index and Bloom updates) |
 | `src/cmd/wc.c` | 1 | Partial |
-| `src/cmd/xd.c` | 1 | Partial |
+| `src/cmd/xd.c` | 1 | Partial (numeric, character, rune, byte-swap and repeated-row output compared) |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
 | `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial (fmtcharstod, high-precision decimal formatting, UTF rune I/O, classification, case mapping, bounded UTF copies, lengths, searches and rune string operations. tests/runetype.sh compares every code point and multibyte truncation with the pinned lib9) |
