@@ -167,7 +167,8 @@ const Listing = struct {
         var entry: Entry = .{ .path = path, .prefix = prefix, .name = name, .info = info, .index = l.entries.items.len, .stamp = meta.seconds(info, l.flags['u']), .version = meta.seconds(info, false) +% @as(u32, @truncate(@as(u64, @bitCast(info.ctime.toSeconds())))) };
         if (windows and l.flags['l']) try l.windows_names.fill(l.alloc, &entry);
         if (l.flags['l'] or l.flags['q']) {
-            if (meta.owner(path)) |owner| {
+            const account_info = meta.owner(path) orelse if (info.kind == .sym_link) meta.ownerAt(path, false) else null;
+            if (account_info) |owner| {
                 if (owner.generation != 0) entry.version = owner.generation;
                 if (l.flags['l']) {
                     entry.user = try l.passwd.resolve(l.alloc, owner.uid, false);
@@ -209,7 +210,7 @@ const Listing = struct {
             }
             if (flags['m']) try out.writeAll("[] ");
             if (flags['q']) {
-                try out.print("({x:0>16} ", .{@as(@Int(.unsigned, @bitSizeOf(Io.File.INode)), @bitCast(e.info.inode))});
+                try out.print("({x:0>16} ", .{meta.qidPath(e.path, e.info)});
                 try out.splatByteAll(' ', l.versions - digits(e.version));
                 try out.print("{d} {s}) ", .{ e.version, if (dir) "80" else "00" });
             }
@@ -233,10 +234,7 @@ const Listing = struct {
         try out.flush();
     }
 
-    fn list(l: *Listing, io: Io, raw: Str, explicit: bool) !void {
-        var path = raw;
-        const root: usize = if (windows and path.len >= 3 and path[1] == ':') 3 else 1;
-        while (path.len > root and std.fs.path.isSep(path[path.len - 1])) path = path[0 .. path.len - 1];
+    fn list(l: *Listing, io: Io, path: Str, explicit: bool) !void {
         const cwd = Io.Dir.cwd();
         const stat = try meta.stat(io, cwd, path);
         if (stat.kind != .directory or l.flags['d']) {
@@ -286,10 +284,15 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tz: ?Str, argv: Args, out: *Io.Writ
     var status: u8 = 0;
     const explicit = args.len != 0;
     if (!explicit) args = &.{"."};
-    for (args) |path| l.list(io, path, explicit) catch |err| {
-        std.debug.print("ls: {s}: {s}\n", .{ path, meta.errorText(err) });
-        status = 1;
-    };
+    for (args) |raw| {
+        var path: Str = raw;
+        const root: usize = if (windows and path.len >= 3 and path[1] == ':') 3 else 1;
+        while (path.len > root and std.fs.path.isSep(path[path.len - 1])) path = path[0 .. path.len - 1];
+        l.list(io, path, explicit) catch |err| {
+            std.debug.print("ls: {s}: {s}\n", .{ path, meta.errorText(meta.pathError(io, path, err)) });
+            status = 1;
+        };
+    }
     try l.flush();
     return status;
 }

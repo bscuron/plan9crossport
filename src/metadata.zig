@@ -74,22 +74,56 @@ pub fn windowsMode(name: []const u8, directory: bool, read_only: bool) u32 {
     return bits;
 }
 
+// _p9dir uses a tagged device number for device nodes. A symlink to
+// one still has the ordinary target inode as its qid.
+pub fn qidPath(path: []const u8, info: Io.File.Stat) u64 {
+    const inode: u64 = @as(@Int(.unsigned, @bitSizeOf(Io.File.INode)), @bitCast(info.inode));
+    const tag: u64 = switch (info.kind) {
+        .block_device => 'b',
+        .character_device => 'c',
+        else => return inode,
+    };
+    const name = std.posix.toPosixPath(path) catch return inode;
+    const dev: u64 = switch (@import("builtin").os.tag) {
+        .linux => blk: {
+            const linux = std.os.linux;
+            var st: linux.Statx = undefined;
+            if (linux.statx(linux.AT.FDCWD, &name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st) != 0) return inode;
+            // Linux makedev packs 12:8 low bits before the extensions.
+            const major: u64 = st.rdev_major;
+            const minor: u64 = st.rdev_minor;
+            break :blk ((major & 0xfff) << 8) | (minor & 0xff) | ((major >> 12) << 44) | ((minor >> 8) << 20);
+        },
+        .macos, .openbsd, .freebsd, .netbsd, .dragonfly => blk: {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstatat(std.posix.AT.FDCWD, &name, &st, std.posix.AT.SYMLINK_NOFOLLOW) != 0) return inode;
+            break :blk @as(@Int(.unsigned, @bitSizeOf(@TypeOf(st.rdev))), @bitCast(st.rdev));
+        },
+        else => return inode,
+    };
+    return (tag << 16) | dev;
+}
+
 pub const Owner = struct { uid: u32, gid: u32, generation: u32 = 0 };
 
 pub fn owner(path: []const u8) ?Owner {
+    return ownerAt(path, true);
+}
+
+pub fn ownerAt(path: []const u8, follow: bool) ?Owner {
     switch (@import("builtin").os.tag) {
         .linux => {
             const linux = std.os.linux;
             var info: linux.Statx = undefined;
             const name = std.posix.toPosixPath(path) catch return null;
-            if (linux.statx(linux.AT.FDCWD, &name, 0, .{ .UID = true, .GID = true }, &info) != 0) return null;
+            if (linux.statx(linux.AT.FDCWD, &name, if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true }, &info) != 0) return null;
             if (!info.mask.UID or !info.mask.GID) return null;
             return .{ .uid = info.uid, .gid = info.gid };
         },
         .macos, .openbsd, .freebsd, .netbsd, .dragonfly => {
             var info: std.c.Stat = undefined;
             const name = std.posix.toPosixPath(path) catch return null;
-            if (std.c.fstatat(std.posix.AT.FDCWD, &name, &info, 0) != 0) return null;
+            if (std.c.fstatat(std.posix.AT.FDCWD, &name, &info, if (follow) 0 else std.posix.AT.SYMLINK_NOFOLLOW) != 0) return null;
             return .{ .uid = info.uid, .gid = info.gid, .generation = if (@hasField(std.c.Stat, "gen")) @truncate(info.gen) else 0 };
         },
         else => return null,
