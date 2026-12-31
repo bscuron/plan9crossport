@@ -28,6 +28,8 @@ All writes and deletes used temporary files.
 | KEY-37, CMD-36 | In an unnamed window Put and Get each appended no file name to +Errors. A missing include, load, create or Get identified the target and reported No such file or directory. Tab nonsense printed the current tab width. These cases have specific messages. Less common port errors use a readable fallback whose wording can differ. |
 | CMD-26 | Start the reference with -l pointing to a truncated scratch dump. It opened the working directory and reported bad load file in +Errors. Ten columns follow rows.c and are covered by a parser test. The port keeps its process directory. |
 | CMD-33, CMD-34, CMD-51 | Run Zerox in a directory. The reference reported the directory path and Zerox illegal. Edit the directory and +Errors bodies. Neither tag showed file commands. Indent ON and OFF printed their settings in +Errors. The Newcol width guard follows rowadd in rows.c. |
+| CMD-15 | Local ran a wrapper in the file directory with winid, samfile, % and acmeaddr absent. Its standard output was discarded and stderr went to bare +Errors. The first Abort in the reference warns that the next invocation will abort the editor. The port intentionally leaves this crash command unimplemented. No second Abort was attempted. |
+| CMD-31, KEY-30 | Look needle immediately selected needle. Look without an argument repeated the search. The port also leaves an empty selection alone as in exec.c. |
 
 Runtime Load restores the saved windows, layout and tags. It resolves paths
 against the saved directory while retaining the running process directory
