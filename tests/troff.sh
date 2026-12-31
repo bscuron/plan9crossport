@@ -146,3 +146,20 @@ printf '.TH SAMPLE 1\n.SH NAME\nsample\n' >"$tmp/man/man1/sample.1"
 test "$(PLAN9="$tmp" "$nine" man -w 1 sample)" = "$tmp/man/man1/sample.1"
 rm "$tmp/man/man1/sample.1"
 rmdir "$tmp/man/man1" "$tmp/man"
+# Device mounts can be aliased or remounted after text output.
+cat >"$tmp/in" <<'ROFF'
+.fp 1 R LuxiSans
+.fp 2 X LuxiSans-Oblique
+.fp 5 L LuxiMono
+.ps 9
+.ft X
+.nf
+A short line of text
+.ft R
+The quick brown fox jumps over the lazy dog.
+.ft L
+Hello world
+.fp 5 L CW
+Hello world
+ROFF
+compare troff

@@ -39,6 +39,7 @@ fn repeat(w: *Io.Writer, c: u8, n: i64) !void {
 const Style = struct { face: usize = 1, size: i64 = 10 };
 const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, optional: bool = false };
 const Font = struct {
+    name: Str = "",
     widths: std.StringHashMapUnmanaged(i64) = .empty,
     space: i64 = 25,
     fn load(f: *Font, a: Allocator, input: Str) !void {
@@ -54,6 +55,7 @@ const Font = struct {
             }
             const wid = fields.next() orelse continue;
             if (!charset) {
+                if (eq(key, "name")) f.name = wid;
                 if (eq(key, "spacewidth")) f.space = std.fmt.parseInt(i64, wid, 10) catch 25;
                 continue;
             }
@@ -72,6 +74,8 @@ const Device = struct {
     out: *Io.Writer,
     mode: Mode,
     fonts: [face_names.len]Font = @splat(.{}),
+    labels: [face_names.len]Str = face_names,
+    mounts: [face_names.len]Str = face_names,
     terminal_map: std.StringHashMapUnmanaged(Str) = .empty,
     page: i64 = 1,
     page_len: i64 = 7920,
@@ -120,7 +124,7 @@ const Device = struct {
         const base = if (eq(code, " ")) f.space else f.widths.get(code) orelse (try d.metrics(.{})).widths.get(code) orelse 50;
         return @divTrunc(base * style.size + 5, 10);
     }
-    fn startPage(d: *Device, size: i64) !void {
+    fn startPage(d: *Device, style: Style) !void {
         if (d.active) return;
         d.active = true;
         if (d.running) |layout| {
@@ -132,9 +136,9 @@ const Device = struct {
         if (d.mode != .device) return;
         if (d.page == 1) try d.out.writeAll("V0\n");
         try d.out.print("p{d}\n", .{d.page});
-        for (face_names, 1..) |face, i| try d.out.print("x font {d} {s}\n", .{ i, face });
-        d.current = .{ .size = size };
-        try d.out.print("s{d}\nf1\n", .{size});
+        for (d.mounts, 1..) |face, i| try d.out.print("x font {d} {s}\n", .{ i, face });
+        d.current = style;
+        try d.out.print("s{d}\nf{d}\n", .{ style.size, style.face });
     }
     fn pageEnd(d: *Device, final: bool) !void {
         if (d.mode == .device) {
@@ -155,7 +159,7 @@ const Device = struct {
     }
     fn space(d: *Device, n: i64, size: i64) !void {
         if (n <= 0) return;
-        try d.startPage(size);
+        try d.startPage(.{ .size = size });
         if (d.mode == .terminal) try repeat(d.out, '\n', @min(n, d.page_len - d.y));
         if (d.mode == .ascii and !d.ascii_space) {
             try d.out.writeByte('\n');
@@ -180,7 +184,7 @@ const Device = struct {
     fn outputLine(d: *Device, glyphs: []const Glyph, indent: i64, spacing: i64) !void {
         if (glyphs.len == 0) return;
         if (d.y >= d.page_len) try d.pageEnd(false);
-        try d.startPage(glyphs[0].style.size);
+        try d.startPage(glyphs[0].style);
         const w = d.out;
         const typeset = d.mode == .device;
         if (typeset) try w.print("H{d}\n", .{d.offset});
@@ -428,10 +432,32 @@ const Formatter = struct {
         }
         return result.written();
     }
+    fn mount(f: *Formatter, pos: usize, label: Str, file_name: Str) !void {
+        if (f.terminal() or pos == 0 or pos > face_names.len or label.len == 0) return;
+        const short = if (file_name.len == 0) label else file_name;
+        const explicit = std.fs.path.dirname(short) != null;
+        const path = if (explicit) short else try std.fs.path.join(f.d.a, &.{ f.root, "troff", "font", "devutf", short });
+        const source = Io.Dir.cwd().readFileAlloc(f.io, path, f.d.a, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => {
+                std.debug.print("Can't open font file {s}\n", .{path});
+                return;
+            },
+            else => return err,
+        };
+        var metrics = Font{};
+        try metrics.load(f.d.a, source);
+        if (metrics.widths.count() == 0) return;
+        const name_in_file = if (metrics.name.len != 0) metrics.name else short;
+        const mount_name = if (explicit) try std.mem.concat(f.d.a, u8, &.{ name_in_file, " ", path }) else name_in_file;
+        f.d.fonts[pos - 1] = metrics;
+        f.d.mounts[pos - 1] = mount_name;
+        f.d.labels[pos - 1] = label;
+        if (f.d.mode == .device) try f.d.out.print("x font {d} {s}\nf{d}\n", .{ pos, mount_name, f.d.current.face });
+    }
     pub fn font(f: *Formatter, face: Str) void {
         var next = f.prev.face;
         if (face.len != 0 and !eq(face, "P")) {
-            next = std.fmt.parseInt(usize, face, 10) catch for (face_names, 1..) |item, i| {
+            next = std.fmt.parseInt(usize, face, 10) catch for (f.d.labels, 1..) |item, i| {
                 if (eq(item, face)) break i;
             } else return;
             if (next == 0 or next > face_names.len) return;
@@ -889,6 +915,11 @@ const Formatter = struct {
             f.patterns.threshold = if (arg.len == 0) 160 else f.value(arg, 'u');
             return;
         }
+        if (eq(cmd, "fp")) {
+            const pos = std.fmt.parseInt(usize, arg, 10) catch return;
+            const label = takeWord(&line_text);
+            return f.mount(pos, label, takeWord(&line_text));
+        }
         if (eq(cmd, "ul")) {
             f.underline = if (arg.len == 0) 1 else f.value(arg, 'u');
             return;
@@ -1039,7 +1070,7 @@ const Formatter = struct {
             return;
         }
         if (eq(cmd, "bp") or (eq(cmd, "ne") and f.d.y + f.value(arg, 'v') > f.d.page_len)) {
-            try f.d.startPage(f.style.size);
+            try f.d.startPage(f.style);
             try f.pageTraps(true);
             try f.d.pageEnd(false);
             f.trap_floor = -1;
