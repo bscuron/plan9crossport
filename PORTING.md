@@ -82,7 +82,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/slay` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
 | `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
-| `bin/src` | 1 | Pending |
+| `bin/src` | 1 | Partial (scripts, PATH, -n and -s, embedded ELF DWARF and B. Mach-O, PE and external debug files pending) |
 | `bin/ssam` | 1 | Partial (stream editing, -n, -e, -f. Shares sam command limits) |
 | `bin/stack` | 1 | Pending |
 | `bin/start` | 1 | Partial (prints Unix signal commands for matching processes) |
@@ -289,7 +289,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Partial (request and response streams, escapes, queries, content matching, redirects and dates. Legacy Hio, header negotiation and diagnostics pending) |
 | `src/libip` | 25 | Partial (IP and Ethernet parsing, masks, protocol sums. Interface APIs and legacy syntax pending) |
-| `src/libmach` | 74 | Pending |
+| `src/libmach` | 74 | Partial (ELF section lookup and embedded DWARF source lines. Other formats, register and stack APIs pending) |
 | `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Filled and outlined ellipses. Arcs and winding-rule polygon fills. Stroked lines and polylines with square, disc and arrow ends. Large coordinates and nonuniform source parity pending) |
 | `src/libmemlayer` | 13 | Partial (saved backgrounds, stacking, origin changes, hit testing and repaint. Refresh callbacks pending) |
 | `src/libmp` | 38 | Pending |
