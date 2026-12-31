@@ -284,7 +284,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti and NFS wire integration pending) |
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap font loading and glyph rendering, display protocol pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
-| `src/libframe` | 11 | Pending |
+| `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Pending |
