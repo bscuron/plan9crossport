@@ -30,6 +30,12 @@ windows. Command-W and Command-Q close the window. Desktop behavior remains
 untested on macOS. Run `zig test src/cocoa_smoke.zig` on a logged-in Mac
 to exercise AppKit presentation and window closure.
 
+A macOS build installs `mac/9term.app` and `mac/Plumb.app`. Keep them in
+the installation tree or set `PLAN9` explicitly. The terminal starts a
+login shell in the home directory. Plumb forwards files and `plumb:` URLs
+to the local editor via `macedit`. Finder integration still needs native
+testing. Validate the bundle files with `sh tests/macapp.sh zig-out`.
+
 ```powershell
 $env:PLAN9_DISPLAY = "win32"
 .\zig-out\bin\9.exe sam README.md
@@ -223,6 +229,7 @@ are separate processes and require an installation of their own.
 | `sam` | Graphical file and command panes with graphics enabled. Escape switches input focus |
 | `samsave` | Save recovered editor text with a prompt or `-f` |
 | `web`, `osxvers` | Launch a browser for links or local files and report the macOS compiler flag |
+| `macargv` | Print file and URL arguments received through AppKit on macOS |
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
