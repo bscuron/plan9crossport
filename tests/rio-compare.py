@@ -1,0 +1,84 @@
+"""Compare paired, lossless captures from rio-reference.py and rio-visual.py."""
+import argparse
+import base64
+import html
+from pathlib import Path
+import struct
+import zlib
+
+STAGES = """01-desktop 02-menu 02-sweep-first 03-first 02-sweep-second
+04-pair 04-menu-over-terminals 05-moving 05-moved 06-resizing 06-resized
+07-reshaping 07-reshaped 08-nested-sweep 08-nested""".split()
+
+
+def capture(path):
+    # The shared Screen.snapshot encoder emits one RGB IDAT, filter zero.
+    png = path.read_bytes()
+    width, height = struct.unpack_from(">II", png, 16)
+    size = struct.unpack_from(">I", png, 33)[0]
+    if (png[24:29] != bytes((8, 2, 0, 0, 0)) or png[37:41] != b"IDAT"
+            or not 0 < width * height <= 4096 * 2160):
+        raise ValueError(f"Unexpected capture format in {path}")
+    stride = 3 * width + 1
+    pixels = zlib.decompress(png[41:41 + size])
+    if len(pixels) != stride * height or any(pixels[::stride]):
+        raise ValueError(f"Invalid RGB rows in {path}")
+    return width, height, pixels, base64.b64encode(png).decode()
+
+
+def compare(a, b):
+    w, h = a[:2]
+    if b[:2] != (w, h):
+        raise ValueError("Different screen resolutions")
+    left, top, right, bottom, count = w, h, -1, -1, 0
+    for y in range(h):
+        start = y * (3 * w + 1) + 1
+        rows = [im[2][start:start + 3*w] for im in (a, b)]
+        if rows[0] == rows[1]:
+            continue
+        top, bottom = min(y, top), y
+        for x, (p, q) in enumerate(zip(*(struct.iter_unpack("BBB", r) for r in rows))):
+            if p != q:
+                count += 1
+                left, right = min(x, left), max(x, right)
+    return count, f"{left},{top} – {right},{bottom}" if count else "Identical"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("x11", type=Path)
+    parser.add_argument("wine", type=Path)
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--exact", action="store_true", help="fail for any mismatched pixel")
+    args = parser.parse_args()
+    blocks = []
+    total = 0
+    for stage in STAGES:
+        a, b = (capture(folder / (stage + ".png")) for folder in (args.x11, args.wine))
+        n, bounds = compare(a, b)
+        total += n
+        print(f"{stage:25} {n:7} changed   {bounds}")
+        summary = f"{n:,} different pixels ({100*n/(a[0]*a[1]):.3f}%) · {bounds}"
+        blocks.append(f"""<section><h2>{html.escape(stage)}</h2><p>{summary}</p>
+        <div><img alt="Installed X11 rio" src="data:image/png;base64,{a[3]}">
+        <img alt="Windows rio under Wine" src="data:image/png;base64,{b[3]}"></div></section>""")
+    args.report.write_text("""<!doctype html><meta charset=utf-8><title>rio desktop comparison</title>
+    <style>body{background:#172126;color:#eef4f1;font:16px system-ui;margin:2%}
+    header{position:sticky;top:0;background:#172126;padding:12px 0;z-index:2}
+    h2{font-size:18px;margin-bottom:0}section{margin-bottom:3em}div{display:flex;position:relative}
+    img{width:50%;height:auto}button{padding:.5em;margin-right:1em}
+    .diff img{width:100%}.diff img+img{position:absolute;left:0;mix-blend-mode:difference}
+    .diff div{isolation:isolate}</style>
+    <h1>rio desktop comparison</h1>
+    <p>Each row counts exact RGB differences and gives their inclusive bounding box in screen pixels.
+    In difference view, black means identical. Screenshots exclude the hardware pointer.</p>
+    <header><button onclick="document.body.className=''">Side by side</button>
+    <button onclick="document.body.className='diff'">Difference</button>
+    Installed X11 rio on the left · Windows rio under Wine on the right</header>
+    """ + "".join(blocks), encoding="utf-8")
+    if args.exact and total:
+        raise SystemExit(f"{total} differing pixels across {len(STAGES)} stages")
+
+
+if __name__ == "__main__":
+    main()
