@@ -324,6 +324,7 @@ const Manager = struct {
     drag: ?Drag = null,
     select: ?usize = null,
     picked: ?HWND = null,
+    history: @import("riohidden.zig").History(HWND) = .{},
     hidden: std.ArrayList(HWND) = .empty,
     wine: bool = false,
     busy: bool = false,
@@ -442,6 +443,7 @@ const Manager = struct {
             const c = &m.clients.items[i];
             if (!c.live() or (c.hwnd != null and c.window() == null)) {
                 if (c.hwnd == m.current) m.update(null);
+                if (c.hwnd) |h| m.history.remove(h);
                 c.detach(m.desktop);
                 _ = CloseHandle(c.process);
                 _ = m.clients.orderedRemove(i);
@@ -518,18 +520,14 @@ const Manager = struct {
         return box;
     }
     fn restore(m: *Manager, wanted: ?HWND) void {
-        var i = m.clients.items.len;
-        while (i > 0) {
-            i -= 1;
-            const c = &m.clients.items[i];
-            if (!c.hidden or c.desktop != m.desktop) continue;
-            const h = c.window() orelse continue;
-            if (wanted != null and wanted != h) continue;
-            c.hidden = false;
-            c.show(true);
-            m.focus(h);
-            return;
-        }
+        const h = wanted orelse if (m.history.len > 0) m.history.ids[0] else return;
+        const c = m.client(h) orelse return;
+        if (!c.hidden or c.window() != h) return;
+        m.history.remove(h);
+        c.desktop = m.desktop;
+        c.hidden = false;
+        c.show(true);
+        m.focus(h);
     }
     fn command(m: *Manager, host: HWND, id: usize, l: isize) void {
         if (m.busy) return;
@@ -564,6 +562,7 @@ const Manager = struct {
                 const h = c.window() orelse return;
                 if ((id == 4 or id == 5) and l != 0 and @as(usize, @bitCast(l)) != @intFromPtr(h)) return;
                 if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else if (id == 5) {
+                    if (!m.history.push(h)) return;
                     c.hidden = true;
                     c.show(false);
                     m.next();
@@ -654,6 +653,7 @@ const Manager = struct {
                     if (m.wine) _ = SetTimer(host, 2, 16, null);
                 } else if (c.window()) |h| {
                     if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else {
+                        if (!m.history.push(h)) return true;
                         c.hidden = true;
                         c.show(false);
                         if (m.current == h) m.next();
@@ -749,9 +749,8 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     if (msg == 0x204 or msg == 0x207) captureForeground(hwnd);
     if (msg == 0x204) {
         m.hidden.clearRetainingCapacity();
-        for (m.clients.items) |c| if (c.hidden and c.desktop == m.desktop) {
-            if (c.window()) |h| m.hidden.append(m.a, h) catch break;
-        };
+        // A client may exit while the button is held. Freeze the menu IDs.
+        m.hidden.appendSlice(m.a, m.history.items()) catch {};
     }
     if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .areas = m.areas.items, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
         if (m.wine and msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
