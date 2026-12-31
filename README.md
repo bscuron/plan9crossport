@@ -273,7 +273,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
-| `venti/venti [-rsd] [-a address] [-c config]` | Read and append blocks in Venti arena partitions |
+| `venti/venti [-rsd] [-a address] [-B blockbytes] [-C databytes] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/wrarena [-v] [-h host] [-M limit] [-o offset] file [clumpoffset]` | Replay verified clumps from a raw arena or a partition |
@@ -532,6 +532,12 @@ to build an in-memory index and verifies each block on read. With
 `index` and `isect` lines, the writable server also checks the on-disk
 index and optional `bloom` file before listening. This startup check has
 the memory requirements of `checkindex`. There is no HTTP interface.
+
+Set `mem` or `-C` to cache verified, uncompressed data by score and block
+type. Set `bcmem` or `-B` for a disk block cache divided equally among
+partitions. Cache sizes are in bytes and accept binary suffixes such as
+`64k` or `8M`. Both caches use least-recently-used eviction. They default
+to zero and command-line sizes override the configuration.
 
 The default mode accepts blocks up to 56 KiB on regular-file partitions.
 Writes are deduplicated by score and block type. The server uses
