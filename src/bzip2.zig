@@ -184,17 +184,18 @@ pub fn decode(alloc: Allocator, in: *Io.Reader, out: *Io.Writer) !void {
     if (try b.read(32) != crc) return error.BadCrc;
 }
 
-fn process(io: Io, alloc: Allocator, path: ?Str, stdout: bool, out: *Io.Writer) !bool {
+fn process(io: Io, alloc: Allocator, path: ?Str, stdout: bool, level: u8, verbose: bool, out: *Io.Writer) !bool {
     const cwd = Io.Dir.cwd();
+    const unpack = level == 0;
     const src = path orelse "<stdin>";
     const file = if (path != null) cwd.openFile(io, src, .{}) catch |err| {
-        std.debug.print("gunzip: can't open {s}: {s}\n", .{ src, @import("metadata.zig").errorText(err) });
+        std.debug.print("{s}: can't open {s}: {s}\n", .{ if (unpack) "gunzip" else "bzip2", src, @import("metadata.zig").errorText(err) });
         return false;
     } else Io.File.stdin();
     defer if (path != null) file.close(io);
     var inbuf: [8192]u8 = undefined;
     var reader = file.readerStreaming(io, &inbuf);
-    if (path != null and !std.mem.eql(u8, reader.interface.peek(3) catch "", "BZh")) {
+    if (unpack and path != null and !std.mem.eql(u8, reader.interface.peek(3) catch "", "BZh")) {
         std.debug.print("bunzip2: {s} is not a bzip2 file\n", .{src});
         return false;
     }
@@ -203,10 +204,20 @@ fn process(io: Io, alloc: Allocator, path: ?Str, stdout: bool, out: *Io.Writer) 
     defer if (dest) |*d| d.deinit(io);
     var outbuf: [8192]u8 = undefined;
     var writer: Io.File.Writer = undefined;
+    if (!unpack and path != null and (try file.stat(io)).kind == .directory) {
+        std.debug.print("bzip2: can't compress a directory\n", .{});
+        return false;
+    }
+    var display: Str = src;
     if (!stdout and path != null) {
         const base = std.fs.path.basename(src);
         var target = base;
-        if (base.len > 4 and std.mem.endsWith(u8, base, ".bz2")) target = base[0 .. base.len - 4] else if (std.mem.endsWith(u8, base, ".tbz") or std.mem.endsWith(u8, base, ".tbz2")) {
+        if (!unpack) {
+            if (std.mem.endsWith(u8, base, ".tar")) {
+                target = try std.fmt.bufPrint(&buf, "{s}.tbz", .{base[0 .. base.len - 4]});
+                display = src[0 .. src.len - 4];
+            } else target = try std.fmt.bufPrint(&buf, "{s}.bz2", .{base});
+        } else if (base.len > 4 and std.mem.endsWith(u8, base, ".bz2")) target = base[0 .. base.len - 4] else if (std.mem.endsWith(u8, base, ".tbz") or std.mem.endsWith(u8, base, ".tbz2")) {
             target = try std.fmt.bufPrint(&buf, "{s}.tar", .{std.fs.path.stem(base)});
         } else if (std.mem.eql(u8, src, base)) {
             std.debug.print("bunzip2: can't overwrite {s}\n", .{src});
@@ -216,7 +227,10 @@ fn process(io: Io, alloc: Allocator, path: ?Str, stdout: bool, out: *Io.Writer) 
         writer = dest.?.file.writerStreaming(io, &outbuf);
     }
     const output = if (dest != null) &writer.interface else out;
-    decode(alloc, &reader.interface, output) catch {
+    if (!unpack) {
+        if (verbose and path != null) std.debug.print("compressing {s} to {s}\n", .{ display, if (dest) |d| d.dest_sub_path else "<stdout>" });
+        try @import("bzip_encode.zig").encode(alloc, &reader.interface, output, level);
+    } else decode(alloc, &reader.interface, output) catch {
         std.debug.print("bunzip2: decompress failed\n", .{});
         return false;
     };
@@ -225,25 +239,34 @@ fn process(io: Io, alloc: Allocator, path: ?Str, stdout: bool, out: *Io.Writer) 
     return true;
 }
 
-pub fn run(io: Io, alloc: Allocator, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, alloc: Allocator, unpack: bool, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var stdout = false;
+    var verbose = false;
+    var level: u8 = if (unpack) 0 else 6;
     while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
         const flag = args[0];
         args = args[1..];
         if (std.mem.eql(u8, flag, "--")) break;
         for (flag[1..]) |c| switch (c) {
             'c' => stdout = true,
-            'v', 'D' => {},
+            'v' => verbose = true,
+            'D' => {},
+            'd' => level = 0,
+            'f' => if (level == 0) return error.Usage,
+            '1'...'9' => {
+                if (level == 0) return error.Usage;
+                level = c - '0';
+            },
             else => {
-                std.debug.print("usage: bunzip2 [-cvD] [file ...]\n", .{});
+                std.debug.print("{s}\n", .{if (level == 0) "usage: bunzip2 [-cvD] [file ...]" else "usage: bzip2 [-vcD] [-1-9] [file ...]"});
                 return 1;
             },
         };
     }
     var status: u8 = 0;
     for (0..@max(1, args.len)) |i| {
-        if (!try process(io, alloc, if (args.len == 0) null else args[i], stdout, out)) status = 1;
+        if (!try process(io, alloc, if (args.len == 0) null else args[i], stdout, level, verbose, out)) status = 1;
     }
     return status;
 }
@@ -252,4 +275,19 @@ test "bunzip2 checks combined CRC" {
     var in = Io.Reader.fixed("BZh1\x17\x72\x45\x38\x50\x90\x00\x00\x00\x01");
     var out = Io.Writer.fixed(&.{});
     try std.testing.expectError(error.BadCrc, decode(std.testing.allocator, &in, &out));
+}
+
+test "bzip2 cyclic rows, long repeats and binary bytes" {
+    var data: [313]u8 = @splat(0);
+    @memcpy(data[0..8], "babababa");
+    @memcpy(data[308..], "\xffabc\xfe");
+    var raw = Io.Reader.fixed(&data);
+    var compressed: [1024]u8 = undefined;
+    var dest = Io.Writer.fixed(&compressed);
+    try @import("bzip_encode.zig").encode(std.testing.allocator, &raw, &dest, 1);
+    var source = Io.Reader.fixed(dest.buffered());
+    var decoded: [data.len]u8 = undefined;
+    var out = Io.Writer.fixed(&decoded);
+    try decode(std.testing.allocator, &source, &out);
+    try std.testing.expectEqualStrings(&data, out.buffered());
 }

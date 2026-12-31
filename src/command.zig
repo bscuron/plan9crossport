@@ -26,6 +26,7 @@ pub const Command = enum {
     freq,
     tee,
     tail,
+    bzip2,
     bunzip2,
     zcat,
     uncompress,

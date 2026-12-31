@@ -95,6 +95,9 @@ cmp README.md "$tmp/README.md"
 rm "$tmp/README.md" "$tmp/created"
 "$ref/bzip2" -c src/main.zig > "$tmp/created"
 compare bunzip2 -c "$tmp/created"
+"$nine" bzip2 -1c src/main.zig > "$tmp/created"
+"$ref/bunzip2" -c "$tmp/created" > "$tmp/got"
+cmp src/main.zig "$tmp/got"
 rm "$tmp/created"
 compare compress
 compare compress -cC -b12 src/main.zig
