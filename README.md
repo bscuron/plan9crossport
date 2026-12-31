@@ -1064,7 +1064,8 @@ terminal. Set `RIO_TEST_LIVE=1` to check client reflow during resize.
 The test verifies active frame colors,
 hides the third terminal, compares every exposed pixel and restores it.
 XFixes records the cursor separately. The test checks that hovering over
-active and inactive terminals keeps the desktop arrow and hotspot.
+active and inactive terminals uses devdraw’s arrow. The hotspot is one
+pixel inside both edges. On the desktop it sits at the corner.
 The last screenshots show an independent Notepad window before and
 after rio exits.
 
@@ -1109,7 +1110,7 @@ background and draw the new window entirely over the terminal. Before comparing
 Hide and restore, the reference test sets the third terminal’s X11 icon
 label to `9term` to match Windows and keep the temporary path and hostname
 out of the menu. Both tests capture the actual menu pixels. XFixes captures the
-New, drawing, selection, drag and eight directional border cursors separately. The comparison
+desktop, terminal, New, drawing, selection, drag and eight directional border cursors separately. The comparison
 checks visible pixels relative to each hotspot, ignoring transparent
 padding around the Win32 cursor. The Win32 smoke test checks the cursor
 handle separately.
