@@ -71,13 +71,33 @@ pub fn unutf(io: Io, out: *Io.Writer) !u8 {
     while (try utf.read(&input.interface)) |rune| try out.print("0x{x}\n", .{rune.value});
     return 0;
 }
-fn span(out: *Io.Writer, start: u64, values: []const u21) !void {
-    if (values.len < 6) return;
-    try out.print("{d:>8}: ", .{start});
-    for (values) |v| try utf.write(out, v);
-    try out.writeAll(if (values.len == 69) " ...\n" else "\n");
-}
-fn scan(io: Io, file: Io.File, out: *Io.Writer) !void {
+// Upstream writes filenames directly, while spans share an 8 KiB Biobuf.
+const Spans = struct {
+    dest: *Io.Writer,
+    buf: [8192]u8 = undefined,
+    used: usize = 0,
+
+    fn span(self: *Spans, start: u64, values: []const u21) !void {
+        if (values.len < 6) return;
+        var bytes: [320]u8 = undefined;
+        var out = Io.Writer.fixed(&bytes);
+        try out.print("{d:>8}: ", .{start});
+        for (values) |v| try utf.write(&out, v);
+        try out.writeAll(if (values.len == 69) " ...\n" else "\n");
+        var rest = out.buffered();
+        while (rest.len != 0) {
+            if (self.used == self.buf.len) {
+                try self.dest.writeAll(&self.buf);
+                self.used = 0;
+            }
+            const n = @min(rest.len, self.buf.len - self.used);
+            @memcpy(self.buf[self.used..][0..n], rest[0..n]);
+            self.used += n;
+            rest = rest[n..];
+        }
+    }
+};
+fn scan(io: Io, file: Io.File, out: *Spans) !void {
     var buf: [8192]u8 = undefined;
     var input = file.readerStreaming(io, &buf);
     var values: [69]u21 = undefined;
@@ -94,22 +114,24 @@ fn scan(io: Io, file: Io.File, out: *Io.Writer) !void {
             pos += rune.width;
             if (count < values.len) continue;
         } else pos += rune.width;
-        try span(out, start, values[0..count]);
+        try out.span(start, values[0..count]);
         count = 0;
         start = 0;
     }
-    try span(out, start, values[0..count]);
+    try out.span(start, values[0..count]);
 }
 pub fn strings(io: Io, args: Args, out: *Io.Writer) !u8 {
-    if (args.len == 0) try scan(io, .stdin(), out);
-    if (args.len > 1) for (args) |name| try out.print("{s}:\n", .{name});
+    var spans = Spans{ .dest = out };
+    if (args.len == 0) try scan(io, .stdin(), &spans);
     for (args) |name| {
+        if (args.len > 1) try out.print("{s}:\n", .{name});
         const file = Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
             std.debug.print("open: {s}\n", .{@errorName(err)});
             continue;
         };
         defer file.close(io);
-        try scan(io, file, out);
+        try scan(io, file, &spans);
     }
+    try out.writeAll(spans.buf[0..spans.used]);
     return 0;
 }
