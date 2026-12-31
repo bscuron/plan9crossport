@@ -691,6 +691,9 @@ const Manager = struct {
         border_cursors.hover(pt.x - b.x, pt.y - b.y, b.w, b.h, corner);
     }
     fn atPoint(m: *Manager, p: Point) ?*Client {
+        // A window activation can restack the background before our
+        // periodic refresh. Always pick against the current client stack.
+        if (m.host) |host| lowerDesktop(host);
         const at = WindowFromPoint(p) orelse return null;
         const c = m.client(GetAncestor(at, 2) orelse at) orelse return null;
         return if (c.visible(m.desktop) and c.frames[0] != null) c else null;
@@ -799,8 +802,12 @@ const Manager = struct {
 // Capture across process boundaries requires a foreground input queue.
 // Activating the desktop itself would briefly cover every client.
 threadlocal var input_window: ?HWND = null;
-fn captureForeground(_: HWND) void {
+fn lowerDesktop(host: HWND) void {
+    if (GetWindow(host, 2) != null) _ = SetWindowPos(host, bottom, 0, 0, 0, 0, 0x13);
+}
+fn captureForeground(host: HWND) void {
     if (input_window) |h| _ = SetForegroundWindow(h);
+    lowerDesktop(host);
 }
 fn cursor(id: usize) void {
     _ = SetCursor(LoadCursorW(null, @ptrFromInt(id)));
@@ -882,7 +889,7 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             // Restacking can put a strip under a stationary pointer without
             // delivering another mouse movement to it.
             if (GetCapture() == null) m.hoverFrame();
-            if (GetWindow(hwnd, 2) != null) _ = SetWindowPos(hwnd, bottom, 0, 0, 0, 0, 0x13);
+            lowerDesktop(hwnd);
         },
         0x1a, 0x7e => placeDesktop(hwnd),
         0x111 => m.command(hwnd, w & 0xffff, l),
@@ -980,7 +987,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer manager.deinit();
     active = &manager;
     defer active = null;
-    const host = CreateWindowExW(0, class_name, title, 0x80000000, 0, 0, 1, 1, null, null, instance, null) orelse return error.CreateWindow;
+    const host = CreateWindowExW(0x08000000, class_name, title, 0x80000000, 0, 0, 1, 1, null, null, instance, null) orelse return error.CreateWindow;
     defer _ = DestroyWindow(host);
     input_window = CreateWindowExW(0x80, wide("STATIC"), wide(""), 0x80000000, -32000, -32000, 1, 1, null, null, instance, null) orelse return error.CreateWindow;
     defer {
