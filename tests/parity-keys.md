@@ -77,10 +77,15 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   row at y=50 and `word` on lines 1 and 101, right-clicking the first
   match landed at (20,196) upstream and (20,331) before the change.
   Both editors now land at (20,196) and wrap to (20,61).
-- **KEY-31** Skipped changing explicit include order. Executing
-  `Incl include-a include-b` and looking up `<abc.h>` present in both
-  directories opened `include-b/abc.h` in each editor. The host lacked
-  the differing system include roots needed to verify their precedence.
+- **KEY-31** Executing `Incl include-a include-b` and looking up
+  `<abc.h>` present in both directories opened `include-b/abc.h`
+  in each editor. A second comparison with duplicate `ar.h` in the
+  installation and /usr/include confirmed the reference selected
+  /usr/include/ar.h. Pointing objtype to a temporary architecture
+  directory resolved a unique `mytest.h` there. With no system
+  `9p.h`, clicking the 9 in `<9p.h>` expanded just `9p`. All three
+  event traces now match. Windows and extension mode retain the
+  installation's include directory.
 - **KEY-32** With a regular file named `notdir`, clicking the word
   component of `notdir/word` selected `word` in both editors after the
   filename and literal lookup fix.

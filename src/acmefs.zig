@@ -4145,13 +4145,13 @@ const View = struct {
         return .{ .start = lo, .end = hi };
     }
     const address_chars = "0123456789#.,;$+-/?";
-    fn canLookFile(v: *View, w: *Window, candidate: Str) !bool {
+    fn canLookFile(v: *View, w: *Window, candidate: Str, include: bool) !bool {
         if (candidate.len == 0) return false;
         const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
         if (file.len == 0) return true;
-        const path = try v.editPath(w, v.host.a, file);
-        defer v.host.a.free(path);
-        return v.lookupExists(path);
+        const path = try v.resolvedPath(w, file, include) orelse return false;
+        v.host.a.free(path);
+        return true;
     }
     fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
@@ -4231,18 +4231,37 @@ const View = struct {
     fn includePath(v: *View, w: *Window, needle: Str) !?Str {
         if (std.fs.path.isAbsolute(needle) or std.mem.startsWith(u8, needle, "./")) return null;
         const h = v.host;
-        const plan9 = try std.fs.path.join(h.a, &.{ h.root, "include" });
-        defer h.a.free(plan9);
-        const defaults = [_]Str{ plan9, "/sys/include", "/usr/local/plan9/include", "/usr/local/include", "/usr/include" };
-        const count = w.includes.items.len;
-        const system = if (@import("builtin").os.tag == .windows) defaults[0..1] else defaults[0..];
-        for (0..count + system.len) |i| {
-            const dir = if (i < count) w.includes.items[count - 1 - i] else system[i - count];
-            const path = try std.fs.path.resolve(h.a, &.{ dir, needle });
-            errdefer h.a.free(path);
-            if (try v.lookupExists(path)) return path;
-            h.a.free(path);
+        const windows = @import("builtin").os.tag == .windows;
+        const dirs = w.includes.items;
+        var i = dirs.len;
+        while (i != 0) {
+            i -= 1;
+            if (try v.includeCandidate(dirs[i], needle)) |path| return path;
         }
+        if (windows or h.extensions) {
+            const plan9 = try std.fs.path.join(h.a, &.{ h.root, "include" });
+            defer h.a.free(plan9);
+            if (try v.includeCandidate(plan9, needle)) |path| return path;
+        }
+        if (windows) return null;
+        for ([_]Str{ "/sys/include", "/usr/local/plan9/include", "/usr/local/include", "/usr/include" }) |dir| {
+            if (try v.includeCandidate(dir, needle)) |path| return path;
+        }
+        if (h.command_env) |env| {
+            if (env.get("objtype")) |objtype| {
+                const dir = try std.fs.path.join(h.a, &.{ "/", objtype, "include" });
+                defer h.a.free(dir);
+                return v.includeCandidate(dir, needle);
+            }
+        }
+        return null;
+    }
+    fn includeCandidate(v: *View, dir: Str, needle: Str) !?Str {
+        const a = v.host.a;
+        const path = try std.fs.path.resolve(a, &.{ dir, needle });
+        errdefer a.free(path);
+        if (try v.lookupExists(path)) return path;
+        a.free(path);
         return null;
     }
     // Expanded events keep the source coordinates but carry the full
@@ -4373,7 +4392,7 @@ const View = struct {
             } else {
                 const candidate = lookupRange(text, lo, true);
                 const include = candidate.start > 0 and candidate.end < text.len and text[candidate.start - 1] == '<' and text[candidate.end] == '>';
-                literal_word = !include and !try v.canLookFile(w, text[candidate.start..candidate.end]);
+                literal_word = !try v.canLookFile(w, text[candidate.start..candidate.end], include);
                 const r = if (literal_word) lookupRange(text, lo, false) else candidate;
                 lo = r.start;
                 hi = r.end;
@@ -8037,6 +8056,26 @@ test "Acme Incl resolves angle-bracket names most recent first and inherits sear
     const copy = try h.zerox(header);
     try t.expectEqual(2, copy.includes.items.len);
     try t.expectEqualStrings(w.includes.items[1], copy.includes.items[1]);
+    if (@import("builtin").os.tag != .windows) {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("objtype", "test-arch");
+        h.command_env = &env;
+        h.root = "/test-plan9";
+        const name = "acme-object-header.h";
+        const system = "/usr/include/" ++ name;
+        const arch = "/test-arch/include/" ++ name;
+        const plan9 = "/test-plan9/include/" ++ name;
+        _ = try h.create(plan9);
+        _ = try h.create(arch);
+        for ([_]Str{ arch, system, plan9 }, 0..) |expected, i| {
+            if (i == 1) _ = try h.create(system);
+            h.extensions = i == 2;
+            const resolved = (try v.includePath(w, name)).?;
+            defer a.free(resolved);
+            try t.expectEqualStrings(expected, resolved);
+        }
+    }
 }
 
 test "Acme New opens multiple names relative to the original file and waits for Put" {
