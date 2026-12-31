@@ -188,6 +188,23 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     if bad_age.stderr != b"test: bad time syntax, 09m\n":
         raise RuntimeError(f"wrong test diagnostic: {bad_age.stderr!r}")
     run(nine, ["basename", "-d", "C:/a b/δ"], output=b"C:/a b\n")
+    for args, expected in [
+        (["-d", "/foo"], b"\n"),
+        (["-d", "foo"], b".\n"),
+        (["abc/"], b"\n"),
+        (["/a/.txt", ".txt"], b"\n"),
+        ([r"C:\a\β.txt", ".txt"], "C:\\a\\β\n".encode()),
+        (["-d", "a/b", "ignored"], b"a\n"),
+    ]:
+        run(prefix / "bin" / ("basename" + ext), args, output=expected)
+    run(nine, ["cleanname", "-d/b", "--", "-x", "../a", "/../x", ""],
+        output=b"/b/-x\n/a\n/x\n/b\n")
+    run(prefix / "bin" / ("cleanname" + ext), ["//", "./", "../x/..", "C:/../x", "//a/b/.."],
+        output=b"/\n.\n..\nx\n/a\n")
+    for cmd, synopsis in [("basename", "[-d] string [suffix]"), ("cleanname", "[-d pwd] name...")]:
+        invalid = run(nine, [cmd, "-d"], status=1)
+        if invalid.stderr != f"usage: {cmd} {synopsis}\n".encode():
+            raise RuntimeError(f"unexpected {cmd} usage: {invalid.stderr!r}")
     run(nine, ["uniq", "+0x1"], b"ab\ncb\nzz\n", output=b"ab\nzz\n")
     run(nine, ["read", "-n", "0x2"], b"one\ntwo\nthree\n", output=b"one\ntwo\n")
     run(nine, ["pr", "-ta2", "-w5", "-s:"], b"abc\nxyz\n123\n", output=b"abxy\n12\n")
