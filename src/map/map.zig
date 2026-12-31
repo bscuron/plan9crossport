@@ -52,7 +52,43 @@ const File = struct {
     style: Str = "solid",
 };
 
+const Vertex = struct { x: f64, y: f64, move: bool };
+const Symbol = std.ArrayList(Vertex);
+
+fn parseSymbols(m: *Map, path: Str) !void {
+    const contents = try Io.Dir.cwd().readFileAlloc(m.io, path, m.a, .unlimited);
+    var words = std.mem.tokenizeAny(u8, contents, " \t\r\n");
+    var factor: f64 = 8192;
+    var symbol: ?*Symbol = null;
+    var move = true;
+    while (words.next()) |word| {
+        if (eq(word, "o") or eq(word, "cl")) continue;
+        if (eq(word, "ra")) {
+            const xmin = try number(words.next() orelse return error.Argument);
+            const ymin = try number(words.next() orelse return error.Argument);
+            const xmax = try number(words.next() orelse return error.Argument);
+            const ymax = try number(words.next() orelse return error.Argument);
+            const side = @max(xmax - xmin, ymax - ymin);
+            if (side <= 0) return error.Argument;
+            factor = 16384 / side;
+        } else if (word[0] == ':') {
+            const name = if (word.len > 1) word[1..] else words.next() orelse return error.Argument;
+            const entry = try m.symbols.getOrPut(m.a, name);
+            symbol = entry.value_ptr;
+            symbol.?.* = .empty;
+            move = true;
+        } else {
+            const x = if (eq(word, "m") or eq(word, "v")) words.next() orelse return error.Argument else word;
+            const y = words.next() orelse return error.Argument;
+            const current = symbol orelse return error.Argument;
+            try current.append(m.a, .{ .x = try number(x) * factor, .y = try number(y) * factor, .move = move or eq(word, "m") });
+            move = false;
+        }
+    }
+}
+
 const Map = struct {
+    symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
     io: Io,
     a: Allocator,
     out: *Io.Writer,
@@ -136,6 +172,11 @@ const Map = struct {
                         if (m.delta == 0) return error.Argument;
                         args = args[1..];
                     }
+                },
+                'y' => {
+                    if (args.len == 0) return error.Argument;
+                    try parseSymbols(m, args[0]);
+                    args = args[1..];
                 },
                 'C' => {
                     if (args.len != 0 and !option(args[0])) {
@@ -293,13 +334,17 @@ const Map = struct {
         if (!(@abs(px) < 2147483648 and @abs(py) < 2147483648)) return 0;
         const ix: i64 = @intFromFloat(px);
         const iy: i64 = @intFromFloat(py);
+        return m.emitPixel(ix, iy, conn);
+    }
+
+    fn emitPixel(m: *Map, ix: i64, iy: i64, conn: u8) !u8 {
         const distance = @abs(ix - m.ox) + @abs(iy - m.oy);
         if (!m.unbounded and (ix < -8192 or ix >= 8192 or iy < -8192 or iy >= 8192)) {
             m.ox = 32767;
             m.oy = 32767;
             return 0;
         }
-        if (conn == 0) try m.out.print("poi {d} {d}\n", .{ ix, iy }) else if (distance > if (m.long_lines) @as(u64, 32768) else 1024) {
+        if (conn == 3) {} else if (conn == 0) try m.out.print("poi {d} {d}\n", .{ ix, iy }) else if (distance > if (m.long_lines) @as(u64, 32768) else 1024) {
             m.ox = 32767;
             m.oy = 32767;
             return 0;
@@ -455,6 +500,43 @@ const Map = struct {
         }
     }
 
+    fn symbol(m: *Map, label: Str, style: Str) !void {
+        var parts = std.mem.tokenizeAny(u8, label[1..], " \t");
+        const name = parts.next() orelse return;
+        const scale = if (parts.next()) |s| number(s) catch 1 else 1;
+        try m.out.writeAll("pe solid\n");
+        if (m.symbols.get(name)) |vertices| {
+            const x0 = m.ox;
+            const y0 = m.oy;
+            var dx: f64 = 0;
+            var dy: f64 = scale;
+            if (label[0] == ':') {
+                const g = m.old;
+                const base = m.project(g, false) orelse return;
+                for ([_]f64{ 1, -1 }) |sign| {
+                    var up = g;
+                    up.lat = .radians(g.lat.angle + sign * rad / 2);
+                    const next = m.project(up, false) orelse continue;
+                    const x = (next.x - base.x) * sign;
+                    const y = (next.y - base.y) * sign;
+                    const length = std.math.hypot(x, y);
+                    if (length == 0) continue;
+                    dx = x * scale / length;
+                    dy = y * scale / length;
+                    break;
+                }
+            }
+            var conn: u8 = 0;
+            for (vertices.items) |v| {
+                const x = dy * v.x + dx * v.y;
+                const y = dy * v.y - dx * v.x;
+                if (!(@abs(x) < 2147483648 and @abs(y) < 2147483648)) return error.Argument;
+                conn = try m.emitPixel(x0 + @as(i64, @intFromFloat(x)), y0 + @as(i64, @intFromFloat(y)), if (v.move) 0 else conn);
+            }
+        } else try m.out.print("t {s}\n", .{label});
+        try m.out.print("pe {s}\n", .{style});
+    }
+
     fn track(m: *Map, file: File) !void {
         const stdin = eq(file.name, "-");
         const input = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(m.io, file.name, .{});
@@ -474,6 +556,11 @@ const Map = struct {
                     if (std.mem.findScalar(u8, "+-.0123456789", word[0]) == null) {
                         if (conn != 0) {
                             const label = text[words.index - word.len + @as(usize, @intFromBool(word[0] == '"')) ..];
+                            if (word[0] == ':' or word[0] == '!') {
+                                try m.symbol(label, file.style);
+                                conn = 0;
+                                break;
+                            }
                             const quote: Str = if (std.mem.startsWith(u8, label, " ")) "\"" else "";
                             try m.out.print("t {s}{s}{s}\n", .{ quote, label, quote });
                         }
@@ -482,7 +569,9 @@ const Map = struct {
                     }
                     latitude = try number(word);
                 } else {
-                    conn = try m.plot(.degrees(latitude.?, try number(word)), conn, false);
+                    const next = words.peek() orelse "";
+                    const isolated = conn == 0 and next.len > 0 and (next[0] == ':' or next[0] == '!');
+                    conn = try m.plot(.degrees(latitude.?, try number(word)), if (isolated) 3 else conn, false);
                     latitude = null;
                 }
             }
@@ -586,5 +675,83 @@ test "mapd empty frame and save flags" {
     var out = Io.Writer.fixed(&buf);
     const gpa = std.testing.allocator;
     try std.testing.expectEqual(1, try run(std.testing.io, gpa, &std.process.Environ.Map.init(gpa), &.{ "mercator", "-m", "-b", "-g" }, &out));
+    try std.testing.expectEqualStrings("o\ne\nra -8192 -8192 8192 8192\nco z\npe dotted\nco z\npe solid\nm 8192 -8192\ncl\n", out.buffered());
+}
+
+const Feature = struct { prefix: Str, first: u16, last: u16 };
+const features = [_]Feature{
+    .{ .prefix = "riv", .first = 201, .last = 204 },
+    .{ .prefix = "iriv", .first = 206, .last = 208 },
+    .{ .prefix = "coast", .first = 101, .last = 104 },
+    .{ .prefix = "shore", .first = 101, .last = 104 },
+    .{ .prefix = "lake", .first = 101, .last = 104 },
+    .{ .prefix = "ilake", .first = 106, .last = 107 },
+    .{ .prefix = "ishore", .first = 106, .last = 107 },
+    .{ .prefix = "reef", .first = 108, .last = 108 },
+    .{ .prefix = "canal", .first = 210, .last = 212 },
+    .{ .prefix = "glacier", .first = 115, .last = 115 },
+    .{ .prefix = "state", .first = 401, .last = 401 },
+    .{ .prefix = "province", .first = 401, .last = 401 },
+    .{ .prefix = "countr", .first = 301, .last = 303 },
+    .{ .prefix = "salt", .first = 109, .last = 110 },
+    .{ .prefix = "ice", .first = 113, .last = 114 },
+    .{ .prefix = "shel", .first = 113, .last = 114 },
+};
+
+pub fn wrapper(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = env.get("MAPDIR") orelse try std.fs.path.join(a, &.{ env.get("PLAN9") orelse "", "map" });
+    var args: std.ArrayList([:0]const u8) = .empty;
+    var extra: std.ArrayList([:0]const u8) = .empty;
+    var feature_mode = false;
+    var selected = false;
+    for (argv) |arg| {
+        if (eq(arg, "-f")) {
+            feature_mode = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) feature_mode = false;
+        if (!feature_mode) {
+            try args.append(a, arg);
+            continue;
+        }
+        for (features) |feature| {
+            if (!std.mem.startsWith(u8, arg, feature.prefix)) continue;
+            const suffix = arg[arg.len - 1];
+            const level = if (suffix >= '2' and suffix <= '4') suffix - '1' else 0;
+            const first = if (feature.first == 101) @as(u16, 102) else feature.first;
+            const last = @min(feature.first + level, feature.last);
+            if (first > last) break;
+            selected = true;
+            for (first..last + 1) |n| {
+                const path = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "{d}", .{n}) });
+                Io.Dir.cwd().access(io, path, .{}) catch continue;
+                try extra.append(a, try a.dupeSentinel(u8, path, 0));
+            }
+            break;
+        } else {
+            std.debug.print("map: unknown feature {s}\n", .{arg});
+            return 1;
+        }
+    }
+    if (selected) {
+        try args.append(a, "-m");
+        const path = try std.fs.path.join(a, &.{ dir, "101" });
+        if (Io.Dir.cwd().access(io, path, .{})) |_| try args.append(a, "101") else |_| {}
+        try args.appendSlice(a, extra.items);
+    }
+    return run(io, gpa, env, args.items, out);
+}
+
+test "map resolves feature lists against MAPDIR" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("MAPDIR", "nonexistent");
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(1, try wrapper(std.testing.io, gpa, &env, &.{ "mercator", "-f", "rivers3", "states", "-b", "-g" }, &out));
     try std.testing.expectEqualStrings("o\ne\nra -8192 -8192 8192 8192\nco z\npe dotted\nco z\npe solid\nm 8192 -8192\ncl\n", out.buffered());
 }

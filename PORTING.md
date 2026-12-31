@@ -194,7 +194,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/look.c` | 1 | Partial |
 | `src/cmd/lp` | 8 | Pending |
 | `src/cmd/ls.c` | 1 | Partial (Windows owner and permission mappings incomplete, Unix names from local account files only) |
-| `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. Scripts, symbols and some clipping cases pending) |
+| `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. map feature wrapper and track symbols. mapdemo, MAPPROG, some clipping and syntax cases pending) |
 | `src/cmd/md5sum.c` | 1 | Partial |
 | `src/cmd/mk` | 33 | Pending |
 | `src/cmd/mkdir.c` | 1 | Partial |
