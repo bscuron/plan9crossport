@@ -345,7 +345,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mkfs, .mkext => return @import("mkfs.zig").run(io, alloc, env, cmd == .mkext, args, out),
         .mk9660, .dump9660 => return @import("iso9660.zig").run(io, alloc, env, cmd == .mk9660, args),
         .tail => return @import("tail.zig").run(io, alloc, args, out),
-        .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, args, out),
+        .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, if (direct != null) self else argv[0], args, out),
         .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, args, out),
     }
     return 0;

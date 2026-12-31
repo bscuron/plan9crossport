@@ -16,7 +16,12 @@ const Options = struct {
     ignore: bool = false,
 };
 
-pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
+fn reason(err: anyerror) []const u8 {
+    if (err == error.IsDir) return "Is a directory";
+    return @import("metadata.zig").errorText(err);
+}
+
+pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opts: Options = .{};
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -28,7 +33,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, argv: Args, out: *Io.
                 'r' => opts.mode = .research,
                 '5' => opts.mode = .system_v,
                 else => {
-                    std.debug.print("Usage: sum [-r5] [files]\n", .{});
+                    std.debug.print("Usage: {s} [-r5] [files]\n", .{invoked});
                     return 1;
                 },
             },
@@ -69,9 +74,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, argv: Args, out: *Io.
         const name = if (args.len == 0) null else args[idx];
         const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
             if (cmd == .sum) {
-                std.debug.print("sum: {s}: {s}\n", .{ n, @errorName(err) });
+                std.debug.print("{s}: {s}: {s}{s}\n", .{ invoked, n, @as([]const u8, if (err == error.IsDir) "read error: " else ""), reason(err) });
                 status = 1;
-            } else std.debug.print("cannot open {s}\n", .{n});
+            } else if (err != error.IsDir) std.debug.print("cannot open {s}\n", .{n});
             continue;
         } else Io.File.stdin();
         defer if (name != null) file.close(io);
@@ -86,7 +91,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, argv: Args, out: *Io.
                         if (name) |n| try out.print(" {s}", .{n});
                         try out.writeByte('\n');
                     } else {
-                        std.debug.print("sum: {s}: read error: {s}\n", .{ name orelse "<stdin>", @errorName(err) });
+                        std.debug.print("{s}: {s}: read error: {s}\n", .{ invoked, name orelse "<stdin>", reason(err) });
                         status = 1;
                     }
                     break;
@@ -95,8 +100,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, argv: Args, out: *Io.
             }
         } else {
             @memset(counts, 0);
-            count(&reader.interface, opts.runes, counts) catch {
-                std.debug.print("freq: read error on {s}\n", .{name orelse "-"});
+            // Biobuf byte and rune reads treat a failed fill as EOF.
+            count(&reader.interface, opts.runes, counts) catch |err| {
+                if (err != error.ReadFailed) return err;
             };
             try frequencies(opts, counts, out);
             try out.flush();
@@ -195,7 +201,7 @@ fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args, out: *Io.Wri
     defer for (files[0..used]) |file| file.close(io);
     for (args) |path| {
         const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = !opts.append }) catch |err| {
-            std.debug.print("tee: cannot open {s}: {s}\n", .{ path, @errorName(err) });
+            std.debug.print("tee: cannot open {s}: {s}\n", .{ path, reason(err) });
             continue;
         };
         if (opts.append) {
