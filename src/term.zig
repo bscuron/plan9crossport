@@ -45,8 +45,10 @@ const Text = struct {
     end: usize = 0,
     hold: bool = false,
     local_echo: bool = false,
+    conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
+    dropped: usize = 0,
     show: ?usize = null,
     escape: enum { none, esc, csi, osc, osc_end } = .none,
     cr: bool = false,
@@ -63,7 +65,7 @@ const Text = struct {
         t.title.deinit(t.a);
         t.output.deinit(t.a);
     }
-    fn len(t: *Text) usize {
+    fn len(t: *const Text) usize {
         return t.input.items.len + t.output.items.len;
     }
     fn rune(t: *Text, i: usize) u21 {
@@ -158,6 +160,7 @@ const Text = struct {
                 try t.insert(r.value);
                 bytes = bytes[r.width..];
             }
+            t.show = t.cursor;
         } else {
             var candidates = Io.Writer.Allocating.init(t.a);
             defer candidates.deinit();
@@ -188,6 +191,18 @@ const Text = struct {
     fn receive(t: *Text, data: Str) !void {
         const boundary = t.output.items.len;
         for (data) |byte| {
+            // Unix 9term removes only the Plan 9 title and hold messages.
+            // Preserve ordinary escape bytes, even when a read splits the
+            // prefix. ConPTY uses CSI sequences to position console text.
+            if (!t.conpty and ((t.escape == .esc and byte != ']') or
+                (t.escape == .osc and t.osc.items.len == 0 and byte != ';')))
+            {
+                if (t.cr) t.rewindLine();
+                t.cr = false;
+                try t.output.append(t.a, 27);
+                if (t.escape == .osc) try t.output.append(t.a, ']');
+                t.escape = .none;
+            }
             switch (t.escape) {
                 .esc => {
                     if (byte == ']') t.osc.clearRetainingCapacity();
@@ -239,10 +254,10 @@ const Text = struct {
                 continue;
             }
             if (byte == 8) {
-                if (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
+                if (t.output.items.len != 0 and (!t.conpty or t.output.items[t.output.items.len - 1] != '\n')) _ = t.output.pop();
                 continue;
             }
-            if (byte < 32 and byte != '\t' and byte != '\n') continue;
+            if (byte == 0 or (t.conpty and byte < 32 and byte != '\t' and byte != '\n')) continue;
             t.incomplete[t.used] = byte;
             t.used += 1;
             while (t.used > 0) {
@@ -264,6 +279,8 @@ const Text = struct {
             const dropped = t.output.items.len - keep;
             std.mem.copyForwards(u21, t.output.items[0..keep], t.output.items[dropped..]);
             t.output.items.len = keep;
+            t.dropped += dropped;
+            if (t.show) |*at| at.* -|= dropped;
             t.cursor -|= dropped;
             t.anchor -|= dropped;
             t.end -|= dropped;
@@ -333,9 +350,21 @@ const Text = struct {
         t.input.clearRetainingCapacity();
         t.cursor = t.output.items.len;
     }
-    fn key(t: *Text, session: anytype, k: u32, cooked: bool, rows: usize) !void {
-        if (!cooked) {
-            const seq: ?Str = switch (k) {
+    fn localKey(t: *const Text, k: u32, cooked: bool) bool {
+        if (cooked) return true;
+        // ConPTY needs console navigation sequences. On Unix wkeyctl
+        // handles navigation, hold and edits before the end locally.
+        if (windows) return false;
+        if (t.hold or t.cursor != t.len() or t.anchor != t.end) return true;
+        return switch (k) {
+            1, 5, 27, 0x80, 0xf00d, 0xf00e, 0xf00f, 0xf011, 0xf012, 0xf013, 0xf018 => true,
+            else => false,
+        };
+    }
+    fn key(t: *Text, session: anytype, k: u32, local: bool, rows: usize) !void {
+        if (!local) {
+            if (!windows and t.input.items.len != 0) try t.commit(session);
+            const seq: ?Str = if (!windows) null else switch (k) {
                 0xf011 => "\x1b[D",
                 0xf012 => "\x1b[C",
                 0xf00e => "\x1b[A",
@@ -368,7 +397,15 @@ const Text = struct {
             },
             1, 5, 0xf011, 0xf012 => {
                 // Move from q0 (q1 for Right), leaving selected text intact.
-                if (t.anchor != t.end) t.cursor = if (k == 0xf012) @max(t.anchor, t.end) else @min(t.anchor, t.end);
+                const selected = t.anchor != t.end;
+                const q0 = if (selected) @min(t.anchor, t.end) else t.cursor;
+                const q1 = if (selected) @max(t.anchor, t.end) else t.cursor;
+                // A blocked motion must not collapse a selection. Ctrl-E
+                // always resets the selection, including at a line end.
+                if (k == 0xf011 and q0 == 0) return;
+                if (k == 0xf012 and q1 == t.len()) return;
+                if (k == 1 and (q0 == 0 or q0 == t.output.items.len or t.rune(q0 - 1) == '\n')) return;
+                t.cursor = if (k == 0xf012) q1 else q0;
                 switch (k) {
                     1 => {
                         const stop = if (t.cursor >= t.output.items.len) t.output.items.len else 0;
@@ -377,8 +414,8 @@ const Text = struct {
                     5 => while (t.cursor < t.len() and t.rune(t.cursor) != '\n') {
                         t.cursor += 1;
                     },
-                    0xf011 => t.cursor -|= 1,
-                    0xf012 => t.cursor = @min(t.len(), t.cursor + 1),
+                    0xf011 => t.cursor -= 1,
+                    0xf012 => t.cursor += 1,
                     else => unreachable,
                 }
                 t.anchor = 0;
@@ -439,6 +476,38 @@ const Selection = struct {
     start: ?d.Point = null,
     expanded: bool = false,
     clicked: usize = 0,
+    outside: ?d.Point = null,
+    due: i64 = 0,
+
+    fn track(s: *Selection, g: *const Grid, pos: d.Point) void {
+        const bottom = 1 + @as(i32, @intCast(g.rows)) * g.lh;
+        if (s.start == null or (pos.y >= 1 and pos.y <= bottom)) {
+            s.outside = null;
+            return;
+        }
+        if (s.outside == null) s.due = 0;
+        s.outside = pos;
+    }
+    // frselect scrolls one more row for each font height past the frame,
+    // then waits 100 ms. Keep processing PTY output between scrolls.
+    fn scroll(s: *Selection, t: *Text, g: *Grid, now: i64) i32 {
+        const pos = s.outside orelse return -1;
+        if (s.due > now) return @intCast(s.due - now);
+        const bottom = 1 + @as(i32, @intCast(g.rows)) * g.lh;
+        if (pos.y < 1) {
+            t.top -|= @intCast(1 + @divTrunc(1 - pos.y, g.lh));
+        } else if (pos.y > bottom and !g.visible(t.len())) {
+            t.top += @intCast(1 + @divTrunc(pos.y - bottom, g.lh));
+        }
+        if (t.top == g.first) {
+            s.outside = null;
+            return -1;
+        }
+        g.first = @min(t.top, g.lines.items.len - 1);
+        s.update(t, g.hit(t, pos), pos, 0, false);
+        s.due = now + 100;
+        return 0;
+    }
 
     fn update(s: *Selection, t: *Text, at: usize, pos: d.Point, time: u32, press: bool) void {
         if (press) {
@@ -464,6 +533,7 @@ const Selection = struct {
         s.last = if (!s.expanded and t.anchor == t.end) t.anchor else null;
         s.released = time;
         s.start = null;
+        s.outside = null;
     }
 };
 // wscroll keeps the gesture until release, including while the
@@ -507,13 +577,19 @@ const Grid = struct {
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
     fn layout(g: *Grid, t: *Text) !void {
+        // wresize keeps the first visible rune, even partway through
+        // a wrapped line. Account for scrollback removed since the last frame.
+        const origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
+        if (t.dropped != 0 and origin == 0) t.top = 0;
+        t.dropped = 0;
         g.lines.clearRetainingCapacity();
         try g.lines.append(g.a, 0);
         var x: usize = 0;
         for (0..t.len()) |i| {
             const c = t.rune(i);
             x += if (c == '\t') g.tab - x % g.tab else 1;
-            if (c == '\n' or x >= g.cols) {
+            if (c == '\n' or x >= g.cols or i + 1 == origin) {
+                if (i + 1 == origin) t.top = g.lines.items.len;
                 try g.lines.append(g.a, i + 1);
                 x = 0;
             }
@@ -537,6 +613,7 @@ const Grid = struct {
     }
     fn hit(g: *Grid, t: *Text, p: d.Point) usize {
         const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - 1), g.lh)));
+        if (y >= g.first + g.rows) return if (g.first + g.rows < g.lines.items.len) g.lines.items[g.first + g.rows] else t.len();
         if (y >= g.lines.items.len) return t.len();
         var i = g.lines.items[y];
         const end = if (y + 1 < g.lines.items.len) g.lines.items[y + 1] else t.len();
@@ -548,7 +625,7 @@ const Grid = struct {
             const step = if (c == '\t') g.tab - col % g.tab else 1;
             col += step;
             const w = g.cw * @as(i32, @intCast(step));
-            if (p.x < x + @divTrunc(w, 2)) break;
+            if (p.x < x + w) break;
             x += w;
         }
         return i;
@@ -725,21 +802,36 @@ const Editor = struct {
         defer t.a.free(bytes);
         try e.clip.write(t.a, bytes);
     }
+    fn complete(e: *Editor, t: *Text, base: Io.Dir) !void {
+        // wkeyctl snarfs and cuts the selection before namecomplete
+        // examines the word immediately to the left of q0.
+        e.capture(t) catch {};
+        t.cut();
+        try t.complete(e.io, base);
+    }
+    fn plumbSpace(c: u21) bool {
+        return c == ' ' or c == '\t' or c == '\n';
+    }
     fn plumb(e: *Editor, t: *Text) !void {
         var i = @min(t.anchor, t.end);
         var j = @max(t.anchor, t.end);
+        var attr: [:0]const u8 = "";
+        var buf: [32]u8 = undefined;
         if (i == j) {
-            while (i > 0 and t.rune(i - 1) > ' ') i -= 1;
-            while (j < t.len() and t.rune(j) > ' ') j += 1;
+            i = t.cursor;
+            j = t.cursor;
+            while (i > 0 and !plumbSpace(t.rune(i - 1))) i -= 1;
+            while (j < t.len() and !plumbSpace(t.rune(j))) j += 1;
+            attr = try std.fmt.bufPrintSentinel(&buf, "click={d}", .{t.cursor - i}, 0);
         }
-        if (i == j) return;
+        if (j - i > 8192 - 1024) return;
         const bytes = try t.encode(i, j);
         defer t.a.free(bytes);
         const arg = try t.a.dupeSentinel(u8, bytes, 0);
         defer t.a.free(arg);
         const path = try t.a.dupeSentinel(u8, t.directory(), 0);
         defer t.a.free(path);
-        _ = try @import("plumb.zig").run(e.io, t.a, e.env.get("USER") orelse "none", e.env, &.{ "-s", "9term", "-w", path, "--", arg });
+        _ = try @import("plumb.zig").run(e.io, t.a, e.env.get("USER") orelse "none", e.env, &.{ "-s", "rio", "-w", path, "-a", attr, "--", arg });
     }
     fn action(e: *Editor, act: Action, t: *Text, g: *Grid, session: anytype) !void {
         switch (act) {
@@ -842,12 +934,11 @@ fn drainText(io: Io, requests: *Requests) void {
     requests.close(io);
     while (requests.getOneUncancelable(io)) |stream| stream.close(io) else |_| {}
 }
-fn snapshot(clients: *Io.Group, stream: Io.net.Stream, io: Io, t: *Text, g: *Grid) !void {
+fn snapshot(clients: *Io.Group, stream: Io.net.Stream, io: Io, t: *Text) !void {
     errdefer stream.close(io);
-    // Copy before sending so the editor can continue while the reader drains.
-    const begin = g.lines.items[g.first];
-    const stop = if (g.first + g.rows < g.lines.items.len) g.lines.items[g.first + g.rows] else t.len();
-    const data = try t.encode(begin, stop);
+    // textproc exposes the whole transcript, including queued input.
+    // Copy before sending so editing can continue while the reader drains.
+    const data = try t.encode(0, t.len());
     errdefer t.a.free(data);
     try clients.concurrent(io, sendSnapshot, .{ io, t.a, stream, data });
 }
@@ -973,6 +1064,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 break :blk 0;
             }
             break :blk delay;
+        } else if (selection.outside != null) blk: {
+            const delay = selection.scroll(&text, &grid, Io.Timestamp.now(io, .awake).toMilliseconds());
+            if (delay == 0) dirty = true;
+            break :blk delay;
         } else -1;
         var keyboard = false;
         var output = false;
@@ -1017,15 +1112,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         if (windows) {
             var waiting: [1]Io.net.Stream = undefined;
             if (try requests.get(io, &waiting, 0) != 0) {
-                if (dirty) grid.layout(&text) catch |err| {
-                    waiting[0].close(io);
-                    return err;
-                };
-                try snapshot(&clients, waiting[0], io, &text, &grid);
+                try snapshot(&clients, waiting[0], io, &text);
             }
         } else if (capture) {
-            if (dirty) try grid.layout(&text);
-            try snapshot(&clients, try service.?.listener.accept(io), io, &text, &grid);
+            try snapshot(&clients, try service.?.listener.accept(io), io, &text);
         }
         if (keyboard) switch (try win.event()) {
             .ignored => {
@@ -1046,7 +1136,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             .close => return 0,
             .expose => try win.present(screen),
             .key => |k| {
-                const editing = editor.cook or session.cooked();
+                const editing = text.localKey(k, editor.cook or session.cooked());
                 const shortcut: ?Action = switch (k) {
                     0xf100 + 'c' => .snarf,
                     0xf100 + 'v' => .paste,
@@ -1059,7 +1149,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     continue;
                 }
                 if (editing and (k == 6 or k == 0xf014)) {
-                    text.complete(io, .cwd()) catch {};
+                    editor.complete(&text, .cwd()) catch {};
                 } else {
                     if (editing and text.anchor != text.end and (k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
                         editor.capture(&text) catch {};
@@ -1124,7 +1214,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
                     if (pressed & 8 != 0) text.top -|= step else text.top +|= step;
                 } else if (buttons & 1 != 0) {
+                    if (dirty) try grid.layout(&text);
                     selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
+                    selection.track(&grid, pos);
                 } else if (pressed & 2 != 0) {
                     menu = try Menu.open(screen, &font, pos, last, editor.cook, editor.scroll);
                     win.warp(menu.?.center());
@@ -1142,7 +1234,7 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     try t.receive("\xac!\r\nabc\x08");
     const bytes = try t.encode(0, t.len());
     defer a.free(bytes);
-    try std.testing.expectEqualStrings("€!\nab", bytes);
+    try std.testing.expectEqualStrings(if (windows) "€!\nab" else "\x1b[32m€!\nab", bytes);
     var writer = Io.Writer.Allocating.init(a);
     defer writer.deinit();
     const Fake = struct {
@@ -1155,16 +1247,37 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     for ([_]u32{ 27, 'a', 'c', 0xf011, 'b', 0xf012, ' ', 'd', 23, 10 }) |k| try t.key(fake, k, true, 20);
     try std.testing.expectEqual(0, writer.written().len);
     try t.key(fake, 27, true, 20);
-    try t.key(fake, 0xf011, false, 20);
-    try std.testing.expectEqualStrings("abc \n\x1b[D", writer.written());
+    try t.key(fake, 0xf011, t.localKey(0xf011, false), 20);
+    try std.testing.expectEqualStrings(if (windows) "abc \n\x1b[D" else "abc \n", writer.written());
+    if (!windows) {
+        try std.testing.expectEqual(t.len() - 1, t.cursor);
+        try std.testing.expect(t.localKey('a', false));
+        try t.key(fake, 0xf012, t.localKey(0xf012, false), 20);
+        try std.testing.expect(!t.localKey('a', false));
+        try t.key(fake, 10, t.localKey(10, false), 20);
+        try std.testing.expectEqualStrings("abc \n\n", writer.written());
+    }
     t.local_echo = true;
     for ("echo ok\n") |ch| try t.key(fake, ch, true, 20);
     try std.testing.expect(std.mem.endsWith(u21, t.output.items, &.{ 'e', 'c', 'h', 'o', ' ', 'o', 'k', '\n' }));
 }
 
+test "9term Unix transcript keeps literal controls except title and hold" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a, .conpty = false };
+    defer t.deinit();
+    try t.receive("one\n\x08two\x1b");
+    try t.receive("[C\x1b]");
+    try t.receive("0;other\x07\x1b];work\x07");
+    const encoded = try t.encode(0, t.len());
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings("onetwo\x1b[C\x1b]0;other\x07", encoded);
+    try std.testing.expectEqualStrings("work", t.title.items);
+}
+
 test "9term preserves ConPTY cursor-forward spaces across reads" {
     const a = std.testing.allocator;
-    var t = Text{ .a = a, .columns = 12 };
+    var t = Text{ .a = a, .columns = 12, .conpty = true };
     defer t.deinit();
     try t.receive("echo\x1b[?25l\x1b[K\x1b[1");
     try t.receive("C\x1b[?25hhi\x1b[Cthere\x1b[?3C");
@@ -1208,10 +1321,12 @@ test "queued 9term snapshots accept independently of the window pump" {
     var grid = Grid{ .a = a, .rows = 2, .cols = 80, .tab = 8, .cw = 8, .lh = 12 };
     defer grid.lines.deinit(a);
     try grid.layout(&text);
-    try snapshot(&group, try requests.getOne(io), io, &text, &grid);
+    try t.expectEqual(1, grid.first);
+    try text.insert('!');
+    try snapshot(&group, try requests.getOne(io), io, &text);
     var bytes: [32]u8 = undefined;
     var r = reader.reader(io, &bytes);
-    try t.expectEqualStrings("next\nlast", try r.interface.take(9));
+    try t.expectEqualStrings("first\nnext\nlast!", try r.interface.take(16));
 }
 test "9term OSC directories and hold, completion and nested double clicks" {
     const t = std.testing;
@@ -1231,8 +1346,16 @@ test "9term OSC directories and hold, completion and nested double clicks" {
     try t.expectEqualStrings("cd {ef} gh", inside);
     text.doubleClick(17);
     try t.expectEqual(3, text.end - text.anchor);
-    try text.insert('h');
-    try text.complete(t.io, tmp.dir);
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    var editor = Editor{ .io = t.io, .env = &env };
+    defer editor.clip.deinit(t.allocator);
+    for ("hbad") |c| try text.insert(c);
+    text.anchor = text.len();
+    text.end = text.len() - 3;
+    try editor.complete(&text, tmp.dir);
+    try t.expectEqualStrings("bad", try editor.clip.read(t.allocator));
+    try t.expectEqual(text.len(), text.show.?);
     const input = try text.encode(text.output.items.len, text.len());
     defer t.allocator.free(input);
     try t.expectEqualStrings("hello ", input);
@@ -1348,6 +1471,59 @@ test "9term only follows visible host output, leaving space after the last row" 
     try t.expect(grid.visible(text.output.items.len));
 }
 
+test "9term keeps the first visible rune while wrapping and trimming history" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 2, .cols = 10, .tab = 4, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try text.receive("abcdefgh\nijklmnop\nqrstuvwx");
+    try grid.layout(&text);
+    text.top = 1;
+    grid.cols = 5;
+    try grid.layout(&text);
+    try t.expectEqual(2, grid.first);
+    try t.expectEqual(9, grid.lines.items[grid.first]);
+    text.top += 1;
+    grid.cols = 10;
+    try grid.layout(&text);
+    try grid.layout(&text);
+    try t.expectEqual(14, grid.lines.items[grid.first]);
+    text.output.replaceRangeAssumeCapacity(0, 9, &.{});
+    text.dropped = 9;
+    try grid.layout(&text);
+    try t.expectEqual(5, grid.lines.items[grid.first]);
+    try t.expectEqual('n', text.rune(grid.lines.items[grid.first]));
+}
+
+test "9term selection tracks whole glyphs and repeats across frame edges" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    for (0..40) |_| try text.receive("abc\n");
+    var grid = Grid{ .a = t.allocator, .rows = 4, .cols = 20, .tab = 8, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try grid.layout(&text);
+    var selection: Selection = .{};
+    const p = d.Pt(left + 8, 16);
+    selection.update(&text, grid.hit(&text, p), p, 0, true);
+    try t.expectEqual(4, text.anchor);
+    selection.track(&grid, d.Pt(50, 77));
+    try t.expectEqual(0, selection.scroll(&text, &grid, 100));
+    try t.expectEqual(2, text.top);
+    try t.expectEqual(24, text.end);
+    try t.expectEqual(50, selection.scroll(&text, &grid, 150));
+    try t.expectEqual(0, selection.scroll(&text, &grid, 200));
+    try t.expectEqual(4, text.top);
+    selection.track(&grid, d.Pt(left, 0));
+    try t.expectEqual(0, selection.scroll(&text, &grid, 300));
+    try t.expectEqual(3, text.top);
+    try t.expectEqual(12, text.end);
+    try t.expectEqual(4, text.anchor);
+    selection.release(&text, 0);
+    try t.expectEqual(-1, selection.scroll(&text, &grid, 400));
+}
+
 test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
     const t = std.testing;
     var s = Scroll{ .button = 1 };
@@ -1408,6 +1584,15 @@ test "9term cooked line navigation and erasure respect held line boundaries" {
     for ([_]u32{ 27, 'a', 'b', 10, 'π', 'z', 1, 'x', 5, '!', 1, 21, 1, '>', 5, 10, 23 }) |k| try t.key(fake, k, true, 20);
     try std.testing.expectEqualSlices(u21, &.{ 'a', 'b', 'x', 'π', 'z', '!' }, t.input.items[1..]);
     try std.testing.expectEqual(0, writer.written().len);
+    t.anchor = 0;
+    t.end = 1;
+    try t.key(fake, 0xf011, true, 20);
+    try std.testing.expectEqual(1, t.end);
+    t.anchor = t.output.items.len + 2;
+    t.end = t.output.items.len;
+    try t.key(fake, 1, true, 20);
+    try std.testing.expectEqual(t.output.items.len + 2, t.anchor);
+    try std.testing.expectEqual(t.output.items.len, t.end);
     t.anchor = t.output.items.len + 4;
     t.end = t.output.items.len + 2;
     try t.key(fake, 0xf012, true, 20);
@@ -1417,9 +1602,9 @@ test "9term cooked line navigation and erasure respect held line boundaries" {
     try t.key(fake, 10, true, 20);
     try t.key(fake, 27, true, 20);
     try std.testing.expectEqualStrings(">abxπz!\n", writer.written());
-    try t.key(fake, 1, false, 20);
-    try t.key(fake, 5, false, 20);
-    try std.testing.expectEqualStrings(">abxπz!\n\x01\x05", writer.written());
+    try t.key(fake, 1, t.localKey(1, false), 20);
+    try t.key(fake, 5, t.localKey(5, false), 20);
+    try std.testing.expectEqualStrings(if (windows) ">abxπz!\n\x01\x05" else ">abxπz!\n", writer.written());
 }
 
 test "9term double-click matches Unicode delimiters in either direction and ignores jitter" {
@@ -1488,6 +1673,9 @@ test "9term local transcript edits and child output preserve the pending command
     try std.testing.expectEqual(t.len(), t.end);
     try std.testing.expectEqual(t.len() - 2, t.anchor);
     try t.key(fake, 0xf012, true, 10);
+    try std.testing.expectEqual(t.len() - 2, t.anchor);
+    try std.testing.expectEqual(t.len(), t.end);
+    try t.key(fake, 5, true, 10);
     try t.key(fake, 10, true, 10);
     try std.testing.expectEqualStrings("echo\n", writer.written());
     try t.key(fake, 8, true, 10);

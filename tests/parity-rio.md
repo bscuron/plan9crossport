@@ -127,7 +127,10 @@ hidden-window restoration passed on both managers.
   in rio's Windows job. Adopted applications still get WM_CLOSE.
   Plain H, Q and F2 on the Windows desktop now leave rio and the
   surviving client visible. Use `rio exit` to quit.
-* RIO-W5. Kept the optional Windows live resize mode and Escape cancel.
+* RIO-W5. Drag the right edge from (608,300) to (700,300), press
+  Escape, then release button 1. Original xshove reported the right
+  edge at 696, up from 606. Windows now keeps tracking through Escape.
+  Another mouse button cancels the drag, including with `-live`.
   Default behavior uses a red outline and commits on release.
 * RIO-W6. Windows now follows the X11 row threshold and button chord
   rules described under RIO-10, 26 and 27. Hidden entries use up to

@@ -1,0 +1,56 @@
+"""Compare hoc command output and parser diagnostics with installed Plan 9."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+reference = Path(os.environ["PLAN9"]).resolve() / "bin/hoc"
+tools = Path(sys.argv[1]).resolve() / "bin"
+cases = [
+    "proc p() print 11\nprint p()",
+    "proc p() print 11\nx=p()",
+    "proc p() print 11\np()+1",
+    "proc p(x) print x\nif(1) p(2)",
+    "proc p(x) print x\nfunc f() return p(1)",
+    "proc p(x) if(x>0) { print x p(x-1) }\np(3)",
+    "func f() return 1\nf",
+    "func f() return 1\nf=2",
+    "func f() return 1\n++f",
+    "func f(x) return x\nf()",
+    "func f(x) return x\nproc f(x) print x\nf(7)",
+    "func f(x) return x\nfunc g(f) return f",
+    "func f() return g()\nfunc g() return 2\nf()",
+    "func f(x) if(x<2) return 1 else return x*f(x-1)\nf(5)",
+    "sin()", "sin(1,2)", "sin=3", "read(x+1)", "undefined()",
+    "return 8", "if(0) return 7", "if(0) {\nreturn 7\n}",
+    "proc p() return 8\np()", "func f() print 1\nf()",
+    "func f(sin) return sin", "func sin(x) return x",
+    "print 42,unknown()", "print 42,1/0",
+]
+
+
+def run(exe, args, data):
+    result = subprocess.run([exe, *args], cwd=cwd, text=True, input=data,
+                            capture_output=True, timeout=5)
+    err = result.stderr.replace(str(exe) + ":", "hoc:")
+    return result.returncode, result.stdout, err
+
+
+def check(args, data=""):
+    expected = run(reference, args, data)
+    for exe, prefix in ((tools / "hoc", []), (tools / "9", ["hoc"])):
+        actual = run(exe, prefix + args, data)
+        if actual != expected:
+            raise AssertionError((args, data, exe, expected, actual))
+
+
+with tempfile.TemporaryDirectory() as cwd:
+    for program in cases:
+        check([], program + "\n9\n")
+    for args in (["-e", "bad()", "-e", "7"], ["-ebad()"], ["-e", "1/0"], ["-e"]):
+        check(args)
+    Path(cwd, "first").write_text("x=3\nprint p()\nx=4\n")
+    Path(cwd, "second").write_text("x\n")
+    check(["first", "second"])
+    print("hoc calls, definitions and diagnostic comparisons passed")

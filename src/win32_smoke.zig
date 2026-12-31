@@ -203,20 +203,10 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (acmeFileTags(dc, 481) == 2 and GetPixel(dc, 390, 316) == 0xffffff) break;
     } else return error.AcmeMissingFileTag;
-    // Move the right column's square 40 pixels across the client.
-    try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 485) != 0);
-    try t.expect(PostMessageW(h, 0x200, 1, (21 << 16) | 525) != 0);
-    // A column drag shows only the box cursor until release.
-    try t.expectEqual(258, WaitForSingleObject(editor.id.?, 100));
-    {
-        const dc = GetDC(h) orelse return error.NoDeviceContext;
-        defer _ = ReleaseDC(h, dc);
-        try t.expectEqual(0, GetPixel(dc, 479, 120));
-    }
-    // Finish the hold in place, then deliver the entire drag together.
-    // SetCapture can generate an extra unpressed WM_MOUSEMOVE while
-    // synthetic button messages are paused for the framebuffer check.
-    try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 485) != 0);
+    // Post one uninterrupted gesture. Holding synthetic input across a
+    // pause for GetPixel lets Windows inject an unpressed WM_MOUSEMOVE
+    // at the physical pointer when Acme takes capture. The XTest suite
+    // uses an actual held button to check the intermediate geometry.
     try acmeMouse(h, .select, (21 << 16) | 485, (21 << 16) | 525);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
@@ -226,7 +216,11 @@ test "installed acme opens a visible window without a namespace or explicit disp
     } else {
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        std.debug.print("Acme divider after release: old={x} target={x}\n", .{ GetPixel(dc, 479, 120), GetPixel(dc, 525, 120) });
+        var x: i32 = 0;
+        while (x < 800) : (x += 1) {
+            if (GetPixel(dc, x, 120) == 0 and GetPixel(dc, x - 1, 120) == 0xffffff) break;
+        }
+        std.debug.print("Acme divider after release at {d}, expected 525, old={x} target={x}\n", .{ x, GetPixel(dc, 479, 120), GetPixel(dc, 525, 120) });
         return error.AcmeDividerDidNotMove;
     }
     // Send a harmless built-in rc command through the GUI. Its output
@@ -616,4 +610,55 @@ test "Acme inline path editing, modified square and Put on Windows" {
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 5000));
     try t.expect((try editor.wait(io)).success());
+}
+
+test "installed Paint draws Cmd and exports the canvas through topng" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(io, "paint.exe", .{}) catch return error.SkipZigTest;
+    const exe = try cwd.realPathFileAlloc(io, "paint.exe", t.allocator);
+    defer t.allocator.free(exe);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    _ = env.swapRemove("font");
+    var child = try std.process.spawn(io, .{ .argv = &.{exe}, .cwd = .{ .path = dir }, .environ_map = &env });
+    defer if (child.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = child.wait(io) catch {};
+    };
+    const id = child.id.?;
+    const h = try editorWindow(id, "paint");
+    const dc = GetDC(h) orelse return error.NoDC;
+    defer _ = ReleaseDC(h, dc);
+    for (0..150) |_| {
+        if (WaitForSingleObject(id, 40) == 0) return error.PaintExited;
+        if (GetPixel(dc, 180, 160) == 0xffffff) break;
+    } else return error.PaintNotReady;
+    const point = (160 << 16) | 180;
+    try acmeMouse(h, .select, point, point);
+    try acmeText(h, "> topng > paint_drawing.png");
+    // 31 cells including "Cmd ", plus six pixels on either side.
+    for (0..250) |_| {
+        if (WaitForSingleObject(id, 40) == 0) return error.PaintExited;
+        if (GetPixel(dc, 174, 139) == 0xcc8888 and GetPixel(dc, 177, 142) == 0xf2e2e2 and
+            GetPixel(dc, 464, 139) == 0xcc8888 and GetPixel(dc, 459, 150) == 0) break;
+    } else return error.MissingPaintCommand;
+    try acmeText(h, "\r");
+    var buf: [4096]u8 = undefined;
+    for (0..250) |_| {
+        if (WaitForSingleObject(id, 40) == 0) return error.PaintExited;
+        const data = tmp.dir.readFile(io, "paint_drawing.png", &buf) catch continue;
+        if (!std.mem.endsWith(u8, data, "IEND\xaeB\x60\x82") or GetPixel(dc, 180, 160) != 0) continue;
+        try t.expect(std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n"));
+        try t.expectEqualSlices(u8, "\x00\x00\x00\x03\x00\x00\x00\x03", data[16..24]);
+        break;
+    } else return error.PaintExportTimeout;
+    try acmeText(h, "q\r");
+    try t.expectEqual(0, WaitForSingleObject(id, 5000));
+    try t.expect((try child.wait(io)).success());
 }

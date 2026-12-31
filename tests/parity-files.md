@@ -235,4 +235,8 @@ and displayed the replacement. The port also tests a subsequent
 2r head in the same group. With 1|tr a-z A-Z and
 2|tr t T on separate lines in a group the reference displayed ONE
 and Two. The port also checks Undo after two different filters.
-Mixing different shell operators in a single group remains open.
+Using 2<echo other in place of the second pipe produced ONE and other.
+Sending 1>cat after the first filter sent the original one to +Errors
+and left ONE in the editor. The port now checks mixed filter input,
+output and Undo in one group. Groups combining shell commands with
+file reads or substitutions remain open.

@@ -728,7 +728,6 @@ const Manager = struct {
             // Crossing a foreign client can restore its class cursor.
             // Keep rio's original grab cursor until the button comes up.
             d.pointer();
-            if (GetAsyncKeyState(27) < 0) return m.cancel();
             const pressed = GetAsyncKeyState(d.key()) < 0;
             _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p, false);
             return;
@@ -761,7 +760,7 @@ const Manager = struct {
     }
     fn track(m: *Manager, host: HWND, msg: u32, w: usize, l: isize) bool {
         if (m.select == null and m.drag == null) return false;
-        if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27)) {
+        if (msg == 0x215 or msg == 0x1f) {
             m.cancel();
             return true;
         }

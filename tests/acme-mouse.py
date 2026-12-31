@@ -128,70 +128,75 @@ def exercise(screen, editor, cwd):
     print("Acme scrollbar, search, B2 execution, deferred resize and Delcol passed")
 
 
+def paint_popup(screen, process, marker=None):
+    for _ in range(50):
+        time.sleep(.15)
+        check(process.poll() is None, "Process exited before Paint closed")
+        if marker is None or (marker.exists() and marker.read_bytes() == b"ready\n"):
+            image = screen.snapshot("paint")
+            palette = bytes.fromhex("68372b") * 30
+            for y in range(image.height):
+                offset = image.row(0, y, image.width).find(palette)
+                if offset >= 0:
+                    break
+            else:
+                continue
+            break
+    else:
+        raise RuntimeError("Paint palette or shell ready marker missing")
+    # The brown swatch begins 85 pixels into the 680-pixel palette.
+    left, top = offset // 3 - 85, y - 580
+
+    def frame(image, expected):
+        rgb = b"".join(image.row(left, row, 900) for row in range(top, top+600))
+        actual = zlib.crc32(rgb)
+        check(actual == expected, f"Paint differs from original ({actual:08x}, expected {expected:08x})")
+
+    frame(image, 0xb123bc01)
+    for key, x0, y0, x1, y1 in [("",80,150,260,210), ("7",350,180,130,310)]:
+        if key:
+            screen.type(key)
+        screen.move(left+x0, top+y0)
+        screen.button(1, True)
+        screen.move(left+x1, top+y1)
+        screen.button(1, False)
+    frame(screen.snapshot("paint-strokes"), 0x423d8fce)
+    x, y = left+360, top+250
+    screen.click(1, x, y)
+    check(screen.snapshot("paint-dot").color(x, y) == "000000", "Paint did not draw")
+    # Cmd follows the original eenter geometry with the 9x15 font.
+    def popup(name, text, expected_crc, frame_crc):
+        width = 12 + 9 * (4 + len(text))
+        for _ in range(40):
+            shot = screen.snapshot(name)
+            # Original paint on a 24-bit Xvfb with font unset.
+            # Compare only the popup, excluding the surrounding canvas.
+            rgb = b"".join(shot.row(x-6, row, width) for row in range(y-21, y+6))
+            if zlib.crc32(rgb) == expected_crc:
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError(f"Paint Cmd differs from plan9port for {text!r} (CRC {zlib.crc32(rgb):08x})")
+        frame(shot, frame_crc)
+        check(shot.color(x-3,y-18) == "e2e2f2", "Missing Cmd background")
+        check(shot.color(x+width-12,y-9) == "000000", "Missing Cmd caret")
+        check(bytes.fromhex("000000") in shot.row(x+36,y-9,width-48), "Missing Cmd text")
+
+    screen.type(">")
+    popup("paint-first", ">", 0xa789edb3, 0x678697f0)
+    command = "> topng > paint_drawing.png"
+    screen.type(command[1:])
+    popup("paint-cmd", command, 0xe7b2f5ca, 0x817d69f0)
+    return x, y
+
+
 def background_paint(screen, cmd, cwd, env):
     shell = sp.Popen(cmd + ["-i"], cwd=cwd, env=env, stdin=sp.PIPE)
     marker = cwd / "front"
     try:
         shell.stdin.write(b"paint &\necho ready >front\nwait $apid\nexit\n")
         shell.stdin.flush()
-        for _ in range(50):
-            time.sleep(.15)
-            check(shell.poll() is None, "rc exited before Paint closed")
-            if marker.exists() and marker.read_bytes() == b"ready\n":
-                image = screen.snapshot("paint")
-                palette = bytes.fromhex("68372b") * 30
-                for y in range(image.height):
-                    offset = image.row(0, y, image.width).find(palette)
-                    if offset >= 0:
-                        break
-                else:
-                    continue
-                break
-        else:
-            raise RuntimeError("rc did not stay responsive with Paint running")
-        # The brown swatch begins 85 pixels into the 680-pixel palette.
-        left, top = offset // 3 - 85, y - 580
-
-        def frame(image, expected):
-            rgb = b"".join(image.row(left, row, 900) for row in range(top, top+600))
-            actual = zlib.crc32(rgb)
-            check(actual == expected, f"Paint differs from original ({actual:08x}, expected {expected:08x})")
-
-        frame(image, 0xb123bc01)
-        for key, x0, y0, x1, y1 in [("",80,150,260,210), ("7",350,180,130,310)]:
-            if key:
-                screen.type(key)
-            screen.move(left+x0, top+y0)
-            screen.button(1, True)
-            screen.move(left+x1, top+y1)
-            screen.button(1, False)
-        frame(screen.snapshot("paint-strokes"), 0x423d8fce)
-        x, y = left+360, top+250
-        screen.click(1, x, y)
-        check(screen.snapshot("paint-dot").color(x, y) == "000000", "Paint did not draw")
-        # Cmd follows the original eenter geometry with the 9x15 font.
-        def popup(name, text, expected_crc, frame_crc):
-            width = 12 + 9 * (4 + len(text))
-            for _ in range(40):
-                shot = screen.snapshot(name)
-                # Original paint on a 24-bit Xvfb with font unset.
-                # Compare only the popup, excluding the surrounding canvas.
-                rgb = b"".join(shot.row(x-6, row, width) for row in range(y-21, y+6))
-                if zlib.crc32(rgb) == expected_crc:
-                    break
-                time.sleep(.05)
-            else:
-                raise RuntimeError(f"Paint Cmd differs from plan9port for {text!r} (CRC {zlib.crc32(rgb):08x})")
-            frame(shot, frame_crc)
-            check(shot.color(x-3,y-18) == "e2e2f2", "Missing Cmd background")
-            check(shot.color(x+width-12,y-9) == "000000", "Missing Cmd caret")
-            check(bytes.fromhex("000000") in shot.row(x+36,y-9,width-48), "Missing Cmd text")
-
-        screen.type(">")
-        popup("paint-first", ">", 0xa789edb3, 0x678697f0)
-        command = "> topng > paint_drawing.png"
-        screen.type(command[1:])
-        popup("paint-cmd", command, 0xe7b2f5ca, 0x817d69f0)
+        x, y = paint_popup(screen, shell, marker)
         screen.type("\n")
         png = cwd / "paint_drawing.png"
         for _ in range(80):
@@ -221,7 +226,10 @@ def background_paint(screen, cmd, cwd, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
-    parser.add_argument("--wine", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wine", action="store_true")
+    mode.add_argument("--reference-paint", action="store_true",
+                      help="check installed plan9port Paint pixels and stop before executing the command")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.output:
@@ -230,6 +238,15 @@ def main():
         path = cwd / "lines"
         path.write_text("Newcol\nneedle\nneedle\necho clicked >clicked\n" + "".join(f"line {i:04}\n" for i in range(500)))
         bin_dir = args.prefix.resolve() / "bin"
+        if args.reference_paint:
+            paint = sp.Popen([bin_dir / "paint"], cwd=cwd, env=env)
+            try:
+                paint_popup(screen, paint)
+                print("Original Paint canvas, strokes and Cmd match the recorded reference")
+            finally:
+                paint.terminate()
+                paint.wait(timeout=10)
+            return
         cmd = [str(bin_dir / "acme")]
         rc = [str(bin_dir / "rc")]
         if args.wine:

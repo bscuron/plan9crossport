@@ -762,7 +762,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
             if (@import("builtin").os.tag == .windows) std.debug.print("rio manages regular windows on this desktop, including already open applications.\n" ++
                 "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
                 "On a border, drag with left or middle to resize, right to move.\n" ++
-                "Add -live to resize windows during border drags. Press Escape to cancel a drag.\n" ++
+                "Add -live to resize windows during border drags.\n" ++
                 "Run 'rio restart' to refresh management without retiling windows.\n" ++
                 "Run 'rio exit' or press Q with the desktop focused to restore windows and quit.\n", .{});
             return 0;

@@ -63,7 +63,7 @@ fn header(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) anyerror!void {
 }
 fn print(a: Alloc, m: *const Message, out: *Io.Writer) !void {
     try out.writeAll(m.unixheader);
-    if (m.header.len > 0) {
+    if (!m.mime_part and m.header.len > 0) {
         try out.writeAll(try mailbox.words(a, m.header));
         try out.writeByte('\n');
     }
@@ -87,25 +87,91 @@ fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message) !void {
     const date = if (m.unixheader.len == 0) m.field("date") else std.mem.trim(u8, words.rest(), " \t\r\n");
     try out.print("{s:<3} {c}   {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', m.raw.len, date, from, m.field("subject") });
 }
+fn displayable(m: *const Message) bool {
+    return std.mem.startsWith(u8, m.mime, "text/") or eq(m.mime, "text") or eq(m.mime, "message/delivery-status");
+}
+fn quoted(a: Alloc, out: *Io.Writer, m: *const Message) anyerror!void {
+    try out.writeByte('\n');
+    var envelope = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
+    _ = envelope.next();
+    const fallback = envelope.next() orelse "";
+    const from = try mailbox.addresses(a, m.field("from"), ", ");
+    defer a.free(from);
+    const sender = if (from.len > 0) from else fallback;
+    const date = if (m.unixheader.len > 0) std.mem.trim(u8, envelope.rest(), " \t\r\n") else m.field("date");
+    if (sender.len > 0) try out.print("On {s}, {s} wrote:\n", .{ date, sender });
+    if (displayable(m)) {
+        var body = m.body;
+        while (body.len != 0) {
+            const end = std.mem.findScalar(u8, body, '\n') orelse body.len;
+            try out.print("> {s}\n", .{body[0..end]});
+            body = body[@min(end + 1, body.len)..];
+        }
+        try out.writeByte('\n');
+    } else if (eq(m.mime, "multipart/alternative")) {
+        for (m.parts.items) |*part| if (eq(part.mime, "text/plain")) return quoted(a, out, part);
+        for (m.parts.items) |*part| if (displayable(part)) return quoted(a, out, part);
+    } else if (std.mem.startsWith(u8, m.mime, "multipart/") and m.parts.items.len != 0) {
+        try quoted(a, out, &m.parts.items[0]);
+    }
+}
+// Every MIME level numbers its own children starting at one. The path
+// lives across commands, beyond the per-command scratch allocator.
+const Location = struct {
+    parents: [32]usize = undefined,
+    depth: usize = 0,
+    items: []const Message,
+    id: usize = 0,
+
+    fn descend(loc: *Location) !void {
+        if (loc.id == 0 or loc.id > loc.items.len or loc.depth == loc.parents.len) return error.NoParts;
+        const parts = loc.items[loc.id - 1].parts.items;
+        if (parts.len == 0) return error.NoParts;
+        loc.parents[loc.depth] = loc.id;
+        loc.depth += 1;
+        loc.items = parts;
+        loc.id = 1;
+    }
+    fn advance(loc: *Location, root: []const Message) !void {
+        while (loc.id >= loc.items.len) {
+            if (loc.depth == 0) return error.Address;
+            loc.depth -= 1;
+            loc.id = loc.parents[loc.depth];
+            loc.items = root;
+            for (loc.parents[0..loc.depth]) |parent| loc.items = loc.items[parent - 1].parts.items;
+        }
+        loc.id += 1;
+    }
+    fn write(loc: *const Location, out: *Io.Writer) !void {
+        for (loc.parents[0..loc.depth]) |parent| try out.print("{d}.", .{parent});
+        try out.print("{d}", .{loc.id});
+    }
+    fn label(loc: *const Location, a: Alloc) !Str {
+        var buf = Io.Writer.Allocating.init(a);
+        try loc.write(&buf.writer);
+        return buf.written();
+    }
+};
 const Reader = struct {
     io: Io,
     a: Alloc,
     out: *Io.Writer,
     messages: []const Message,
-    cur: usize = 0,
+    cur: Location,
     last_pattern: [255]u8 = undefined,
     pattern_len: usize = 0,
 
     const Search = struct {
         re: @import("regexp.zig").Regex,
         delimiter: u8,
-        fn matches(search: *const Search, r: *Reader, id: usize) !bool {
-            const m = &r.messages[id - 1];
+        fn matches(search: *const Search, r: *Reader, loc: *const Location) !bool {
+            const m = &loc.items[loc.id - 1];
             if (search.delimiter == '%') return try search.re.find(m.raw[m.unixheader.len..], 0) != null;
             var line = Io.Writer.Allocating.init(r.a);
             defer line.deinit();
-            var numberbuf: [24]u8 = undefined;
-            try summary(r.a, &line.writer, try std.fmt.bufPrint(&numberbuf, "{d}", .{id}), m);
+            const label = try loc.label(r.a);
+            defer r.a.free(label);
+            try summary(r.a, &line.writer, label, m);
             return try search.re.find(line.written(), 0) != null;
         }
     };
@@ -125,9 +191,9 @@ const Reader = struct {
         return .{ .re = try @import("regexp.zig").compile(r.a, pattern, .{}), .delimiter = delimiter };
     }
 
-    fn address(r: *Reader, s: *Str, default: usize) !usize {
-        const last = r.messages.len;
-        var id = r.cur;
+    fn address(r: *Reader, s: *Str, loc: *Location, default: usize) !void {
+        const last = loc.items.len;
+        var id = loc.id;
         var first = true;
         while (true) {
             if (s.len != 0 and std.mem.findScalar(u8, "/%?", s.*[0]) != null) {
@@ -141,7 +207,8 @@ const Reader = struct {
                         if (id >= last) return error.Search;
                         id += 1;
                     }
-                    if (try search.matches(r, id)) break;
+                    loc.id = id;
+                    if (try search.matches(r, loc)) break;
                 }
             } else if (s.len != 0 and (s.*[0] == '+' or s.*[0] == '-')) {
                 const forward = s.*[0] == '+';
@@ -161,11 +228,21 @@ const Reader = struct {
             if (id > last) return error.Address;
             if (s.len == 0 or std.mem.findScalar(u8, "+-/%", s.*[0]) == null) break;
         }
-        return id;
+        loc.id = id;
+    }
+    fn select(r: *Reader, s: *Str) !Location {
+        const absolute = s.len != 0 and (std.ascii.isDigit(s.*[0]) or s.*[0] == '$' or s.*[0] == ',');
+        var loc = if (absolute) Location{ .items = r.messages } else r.cur;
+        try r.address(s, &loc, loc.id);
+        while (s.len > 0 and s.*[0] == '.') {
+            s.* = s.*[1..];
+            try loc.descend();
+            try r.address(s, &loc, 1);
+        }
+        return loc;
     }
     fn command(r: *Reader, input: Str) !bool {
         var s = std.mem.trim(u8, input, " \t\r");
-        const last = r.messages.len;
         if (eq(s, "x") or eq(s, "q")) return false;
         if (eq(s, "help")) {
             try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns file   append raw message to file\nw file   store message contents as file\n=        print current message number\nq        exit\n");
@@ -178,21 +255,22 @@ const Reader = struct {
             s = s[1..];
             if (s.len != 0 and (s[0] == '/' or s[0] == '%')) search = try r.compile(&s);
         }
-        const omitted = s.len != 0 and s[0] == ',';
-        var from = if (global) @as(usize, 1) else if (s.len == 0) r.cur + 1 else try r.address(&s, r.cur);
+        const blank = !global and s.len == 0;
+        var loc = if (global) Location{ .items = r.messages, .id = 1 } else if (s.len == 0) r.cur else try r.select(&s);
+        if (blank) try loc.advance(r.messages);
+        const last = loc.items.len;
+        var from = loc.id;
         var to = if (global) last else from;
         if (!global and s.len != 0 and s[0] == ',') {
-            if (from == 0 or omitted) from = 1;
+            if (from == 0) from = 1;
             s = s[1..];
-            to = try r.address(&s, last);
+            const finish = if (s.len == 0 or std.mem.findScalar(u8, "0123456789.$+-/%?", s[0]) == null) last else blk: {
+                const endpoint = try r.select(&s);
+                if (!std.mem.eql(usize, loc.parents[0..loc.depth], endpoint.parents[0..endpoint.depth])) return error.NullRange;
+                break :blk endpoint.id;
+            };
+            to = finish;
             if (to < from) return error.NullRange;
-        }
-        var mpart: Str = "";
-        while (s.len >= 2 and s[0] == '.' and std.ascii.isDigit(s[1])) {
-            const start = s;
-            s = s[1..];
-            _ = try number(&s, 0, 0);
-            mpart = try std.mem.concat(r.a, u8, &.{ mpart, start[0 .. start.len - s.len] });
         }
         s = std.mem.trimStart(u8, s, " \t");
         if (s.len > 1 and !std.ascii.isWhitespace(s[1])) return error.IllegalCommand;
@@ -205,18 +283,18 @@ const Reader = struct {
             try r.out.writeAll("0\n");
             return true;
         }
-        if (global and last == 0) return true;
+        if (global and last == 0) {
+            if (op == '=') try r.out.writeAll("0\n");
+            return true;
+        }
         if (from == 0 or to < from or to > last) return error.Address;
+        var any = false;
         for (from..to + 1) |id| {
-            if (search) |*pattern| if (!try pattern.matches(r, id)) continue;
-            var m = &r.messages[id - 1];
-            var parts = std.mem.tokenizeScalar(u8, mpart, '.');
-            while (parts.next()) |key| {
-                const n = try std.fmt.parseInt(usize, key, 10);
-                if (n == 0 or n > m.parts.items.len) return error.Address;
-                m = &m.parts.items[n - 1];
-            }
-            const label = try std.fmt.allocPrint(r.a, "{d}{s}", .{ id, mpart });
+            loc.id = id;
+            if (search) |*pattern| if (!try pattern.matches(r, &loc)) continue;
+            any = true;
+            const m = &loc.items[id - 1];
+            const label = try loc.label(r.a);
             switch (op) {
                 '=' => try r.out.print("{d}\n", .{id}),
                 'H' => try header(r.a, m, label, r.out),
@@ -231,15 +309,12 @@ const Reader = struct {
                     if (path.len == 0) return error.MissingFilename;
                     try append(r.io, path, if (op == 's') m.raw else m.body);
                 },
-                '"' => {
-                    try r.out.print("\nOn {s}, {s} wrote:\n", .{ m.field("date"), m.field("from") });
-                    var lines = std.mem.splitScalar(u8, m.body, '\n');
-                    while (lines.next()) |line| try r.out.print("> {s}\n", .{line});
-                },
+                '"' => try quoted(r.a, r.out, m),
                 else => return error.IllegalCommand,
             }
-            if (op != 'H' and op != 'h' and op != '=') r.cur = id;
+            if (op != 'H' and op != 'h' and op != '=') r.cur = loc;
         }
+        if (!any and op == '=') try r.out.writeAll("0\n");
         return true;
     }
     fn interact(r: *Reader, gpa: Alloc, in: *Io.Reader) !void {
@@ -248,7 +323,7 @@ const Reader = struct {
         r.a = arena.allocator();
         while (true) {
             _ = arena.reset(.retain_capacity);
-            if (r.cur != 0) try r.out.print("{d}", .{r.cur});
+            if (r.cur.id != 0) try r.cur.write(r.out);
             try r.out.writeAll(": ");
             try r.out.flush();
             var line = Io.Writer.Allocating.init(r.a);
@@ -257,6 +332,7 @@ const Reader = struct {
             if (!(r.command(line.written()) catch |err| {
                 try r.out.writeAll(switch (err) {
                     error.Address, error.Overflow => "!address\n",
+                    error.NoParts => "!no sub parts\n",
                     error.NullRange => "!null address range\n",
                     error.Search => "!search\n",
                     error.InvalidPattern, error.TooManyGroups => "!badly formed regular expression\n",
@@ -303,17 +379,38 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     }
     const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try remote(io, a, env, user, service.?);
     if (reverse) std.mem.reverse(Message, messages);
-    var reader = Reader{ .io = io, .a = a, .out = out, .messages = messages };
+    var reader = Reader{ .io = io, .a = a, .out = out, .messages = messages, .cur = .{ .items = messages } };
     if (single) {
         if (messages.len == 0) {
             try out.writeAll("no message\n");
             return 0;
         }
         try print(a, &messages[0], out);
-        reader.cur = 1;
+        reader.cur.id = 1;
     } else try out.print("{d} message{s}\n", .{ messages.len, if (messages.len == 1) "" else "s" });
     var buf: [4096]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     try reader.interact(gpa, &stdin.interface);
     return 0;
+}
+
+test "nedmail addresses traverse MIME sibling lists without crossing parents" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try mailbox.mbox(a, "From a Thu Jan 1\nContent-Type: multipart/mixed; boundary=b\n\n" ++
+        "--b\nContent-Type: text/plain\n\nfirst\n" ++
+        "--b\nContent-Type: message/rfc822\n\nSubject: inner\n\ntext\n--b--\n" ++
+        "From b Fri Jan 2\nSubject: second\n\nlast\n");
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1.1,1.$="));
+    try t.expectEqualStrings("1\n2\n", out.written());
+    try t.expectError(error.NullRange, reader.command("1.1,2="));
+    try t.expect(try reader.command("1.2.1p"));
+    try t.expectEqualStrings("1.2.1", try reader.cur.label(a));
+    try t.expect(try reader.command(""));
+    try t.expectEqualStrings("2", try reader.cur.label(a));
+    try t.expectError(error.Address, reader.command(""));
 }

@@ -459,7 +459,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
     // Secondary presses do not dismiss a held menu. Releasing its
     // initiating button while another button remains down cancels it.
     if (state.mode == .menu and msg >= 0x201 and msg <= 0x209 and msg != state.button + 1) return 0;
-    if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27) or msg == 0x201 or msg == 0x207) {
+    if (msg == 0x215 or msg == 0x1f or msg == 0x201 or msg == 0x207) {
         cancel(host);
         return 0;
     }

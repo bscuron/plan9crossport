@@ -3,6 +3,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import runpy
+import select
 import subprocess as sp
 import time
 
@@ -34,6 +35,82 @@ def defaults(prefix):
             proc.wait(timeout=5)
 
 
+def transcript(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        lines = b"".join(b"line %03d\n" % i for i in range(72))
+        controls = b"HELLO\x1b[32mword\x1b[m\nabc\b!\nX\n\bY\n"
+        (cwd / "lines").write_bytes(lines + controls + b"\x1b];work/-host\x07")
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         "cat lines; sleep 1; wintext >seen && touch ready; read done"],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            for _ in range(80):
+                if (cwd / "ready").exists():
+                    break
+                time.sleep(.1)
+            expected = lines + b"HELLO\x1b[32mword\x1b[m\nab!\nXY\n"
+            check((cwd / "seen").read_bytes() == expected, "wintext changed scrollback or control bytes")
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            title = C.c_char_p()
+            check(screen.x.XFetchName(screen.display, window, C.byref(title)), "Missing title")
+            try:
+                check(title.value == b"work/-host", f"Unexpected 9term title {title.value!r}")
+            finally:
+                screen.x.XFree(title)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def plumbing(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        children = []
+
+        def start(tool, *args):
+            child = sp.Popen([prefix / "bin" / tool, *args], cwd=cwd, env=env,
+                             stdin=sp.DEVNULL, stdout=sp.PIPE)
+            children.append(child)
+            return child
+
+        def plumb(offset, expected):
+            screen.move(300, 130)
+            screen.button(2, True)
+            if offset:
+                screen.move(300, 130 + offset)
+            screen.button(2, False)
+            check(select.select([reader.stdout], [], [], 4)[0], "No message from 9term")
+            message = reader.stdout.read1(512)
+            check(message == expected.encode(), f"Unexpected plumb message {message!r}")
+
+        try:
+            (cwd / "rules").write_text("type is text\nplumb to messages\n")
+            start("plumber", "-f", "-p", "rules")
+            for _ in range(60):
+                if (cwd / "ns/plumb").is_socket():
+                    break
+                time.sleep(.1)
+            check((cwd / "ns/plumb").is_socket(), "Private plumber did not start")
+            reader = start("9p", "read", "plumb/messages")
+            start("9term", "-c", "-W", "740x440", "/bin/sh", "-c", "echo 'one éclair xyz'; read done")
+            time.sleep(1)
+            # A point reports a rune offset in the expanded word. A selection
+            # sends its literal text without a click attribute.
+            screen.click(1, 80, 7)
+            plumb(51, "rio\nmessages\n.\ntext\nclick=3\n7\néclair")
+            screen.move(17, 7)
+            screen.button(1, True)
+            screen.move(44, 7)
+            screen.button(1, False)
+            plumb(0, "rio\nmessages\n.\ntext\n\n3\none")
+        finally:
+            for child in reversed(children):
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=5)
+                child.stdout.close()
+
+
 def control(screen, letter):
     for symbol, down in ((0xffe3, 1), (ord(letter), 1), (ord(letter), 0), (0xffe3, 0)):
         key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
@@ -41,10 +118,57 @@ def control(screen, letter):
     screen.x.XSync(screen.display, 0)
 
 
+def raw_input(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        proc = sp.Popen([prefix / "bin/9term", "-W", "740x440", "/bin/sh", "-c",
+                         "stty raw -echo && exec /bin/dd bs=1 of=typed 2>/dev/null"],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        typed = cwd / "typed"
+
+        def expect(data):
+            for _ in range(60):
+                if typed.exists() and typed.read_bytes() == data:
+                    return
+                time.sleep(.05)
+            raise RuntimeError(f"Expected {data!r} on raw PTY, got {typed.read_bytes()!r}")
+
+        try:
+            expect(b"")
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+            # Individual characters reach the PTY immediately. Cursor keys
+            # and Ctrl-A/E stay local even while the child has disabled echo.
+            screen.type("a")
+            expect(b"a")
+            control(screen, "a")
+            control(screen, "e")
+            for symbol in (0xff51, 0xff53, 0xff52, 0xff54):
+                key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+                for down in (1, 0):
+                    screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+            screen.x.XSync(screen.display, 0)
+            screen.type("b\n")
+            expect(b"ab\n")
+            screen.escape()
+            screen.type("cd\n")
+            time.sleep(.2)
+            check(typed.read_bytes() == b"ab\n", "Raw input escaped hold")
+            screen.escape()
+            expect(b"ab\ncd\n")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def thumb_top(im):
+    return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
+
+
 def scrollbar(screen):
     def thumb(label):
-        im = screen.snapshot(label)
-        return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
+        return thumb_top(screen.snapshot(label))
 
     screen.move(3, 150)
     screen.button(2, True)
@@ -74,6 +198,33 @@ def scrollbar(screen):
         stop = thumb("stop")
         time.sleep(.2)
         check(thumb("after-release") == stop, "Scrollbar kept repeating after release")
+
+
+def drag_scroll(screen):
+    screen.click(2, 7, 180)
+    screen.move(24, 178)
+    screen.button(1, True)
+    try:
+        # Both endpoints are in the right half of a glyph.
+        screen.move(50, 178)
+        im = screen.snapshot("glyphs")
+        check([x for x in range(17, 70) if im.color(x, 166) == "cccccc"] == list(range(17, 44)),
+              "Selection endpoints should use the glyph under the pointer")
+        screen.move(100, 466)
+        time.sleep(.5)
+        below = thumb_top(screen.snapshot("below"))
+        check(below > thumb_top(im), "Dragging below the frame did not scroll down")
+        screen.move(100, 0)
+        time.sleep(.7)
+        check(thumb_top(screen.snapshot("above")) < below, "Dragging above the frame did not scroll up")
+    finally:
+        screen.button(1, False)
+    time.sleep(.2)
+    stop = thumb_top(screen.snapshot("drag-stop"))
+    time.sleep(.3)
+    check(thumb_top(screen.snapshot("drag-release")) == stop, "Scrolling continued after selection")
+    screen.click(2, 7, 436)
+    screen.click(1, 90, 400)
 
 
 def menu(screen):
@@ -127,12 +278,29 @@ def chords(screen, cwd):
         check([x for x in range(17, 100) if im.color(x, 16) == "cccccc"] == list(range(17, 44)),
               "Repeated paste should leave a single selected copy")
     screen.button(1, False)
+    # Neither Right at the end nor Ctrl-A at the input boundary can
+    # move the caret. The pasted text should still be selected.
+    right = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(0xff53))
+    for down in (1, 0):
+        screen.xt.XTestFakeKeyEvent(screen.display, right, down, C.c_ulong(20))
+    control(screen, "a")
+    screen.type("z")
+    control(screen, "e")
+    # Select the suffix in "z onebogus". Ctrl-F completes the remaining
+    # prefix and puts the suffix in the snarf buffer for the next paste.
+    (cwd / "onefile").touch()
+    screen.type(" onebogus")
+    screen.move(62, 22)
+    screen.button(1, True)
+    screen.move(107, 22)
+    screen.button(1, False)
+    control(screen, "f")
     screen.type("z\n")
     for _ in range(50):
-        if (cwd / "typed").exists() and (cwd / "typed").read_bytes() == b"z\n":
+        if (cwd / "typed").exists() and (cwd / "typed").read_bytes() == b"z onefile z\n":
             return
         time.sleep(.05)
-    raise RuntimeError("Typing did not replace the pasted selection")
+    raise RuntimeError("Typing or completing did not replace the selection")
 
 
 def edit(screen, cwd):
@@ -177,7 +345,8 @@ def exercise(prefix, setting, expected):
     with private_display(prefix) as (screen, env, cwd):
         if setting:
             env["mousescrollsize"] = setting
-        (cwd / "lines").write_text("".join(f"line {i:04d}\n" for i in range(150)))
+        suffix = "x" * 50 if setting == "4" else ""
+        (cwd / "lines").write_text("".join(f"line {i:04d}{suffix}\n" for i in range(150)))
         script = ""
         if not setting:
             script = ('echo "p «a «b» c» xx"; read a; read b; '
@@ -213,8 +382,8 @@ def exercise(prefix, setting, expected):
             screen.click(5, 160, 170)
             back = screen.snapshot("back")
 
-            def sample(image, row):
-                return b"".join(image.row(17, 1 + row * 15 + dy, 100) for dy in range(30))
+            def sample(image, row, height=30):
+                return b"".join(image.row(17, 1 + row * 15 + dy, 100) for dy in range(height))
 
             start = sample(before, 0)
             check(start != sample(after, 0), "Wheel failed to scroll")
@@ -224,6 +393,17 @@ def exercise(prefix, setting, expected):
                 menu(screen)
             if setting == "4":
                 scrollbar(screen)
+                drag_scroll(screen)
+                # Narrow to 41 columns. Rewrapping the earlier lines must
+                # leave the same numbered line at the top of the window.
+                screen.click(2, 7, 180)
+                wide = screen.snapshot("wide")
+                screen.x.XResizeWindow(screen.display, window, 390, 440)
+                screen.x.XSync(screen.display, 0)
+                time.sleep(.3)
+                narrow = screen.snapshot("narrow")
+                check(thumb_top(wide) == thumb_top(narrow), "Scrollbar jumped while rewrapping")
+                check(sample(wide, 0, 15) == sample(narrow, 0, 15), "First visible line changed after resize")
             screen.type("done\n")
             proc.wait(timeout=5)
             print(f"{prefix} wheel {setting or 'default'} passed")
@@ -239,5 +419,8 @@ if __name__ == "__main__":
         prefixes.append(Path(os.environ["PLAN9"]).resolve())
     for root in prefixes:
         defaults(root)
+        transcript(root)
+        plumbing(root)
+        raw_input(root)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
             exercise(root, size, step)

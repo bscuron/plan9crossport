@@ -33,6 +33,7 @@ pub const disk = @import("disk.zig");
 pub const vac = @import("vac.zig");
 pub const ventiIndex = @import("ventiindex.zig");
 pub const whack = @import("whack.zig");
+pub const smugfs = @import("smugfs.zig");
 pub const ventiArena = @import("ventiarena.zig");
 pub const serveVenti = @import("ventisrv.zig").serve;
 pub const venti = @import("venti.zig");
@@ -47,6 +48,7 @@ pub const Session = @import("client.zig").Session;
 pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
+    _ = smugfs;
     _ = mach;
     _ = @import("acid.zig");
     _ = @import("dwarftypes.zig");

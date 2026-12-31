@@ -496,7 +496,7 @@ The menu remembers your last selection. Drag a border with the right button
 to move the window, or with the left or middle button to resize it.
 A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
 On Windows, start `rio -live` to resize the application as you drag a border.
-Press Escape during the drag to restore the original bounds.
+Press another mouse button during a Windows border drag to cancel it.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel. Scrolling stops at the first and last desktop.
 When you return, rio restores focus to the last active window if it is still
@@ -1119,8 +1119,12 @@ For Acme, run `python3 tests/acme-mouse.py zig-out` or
 `python3 tests/acme-mouse.py zig-out/windows --wine`. Add `--output DIR`
 to retain screenshots. The test starts Paint from interactive rc,
 checks that the shell remains usable, verifies the Cmd popup and a PNG
-export, then exercises Acme scrolling,
-right-click searches, middle-button execution, column dragging and Delcol.
+export, then exercises Acme scrolling, right-click searches, middle-button
+execution, column dragging and Delcol. Run
+`python3 tests/acme-mouse.py --reference-paint "$PLAN9"` with the original
+installation to recheck the four 900×600 frames on a private display.
+The reference check stops before submitting the command. The Zig builds
+also submit it and verify the exported PNG in a temporary directory.
 
 Both Rio scripts use private 1280×800 Xvfb sessions and verify
 interactive rc output. The reference script runs the installed rio with
