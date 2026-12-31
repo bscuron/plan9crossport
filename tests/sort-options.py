@@ -54,3 +54,13 @@ with tempfile.TemporaryDirectory() as tmp:
                         ["-l3", "-r"], ["-v", "-l2", "-k1,1", "-u"]):
             check("-T", tmp, *options, data=source)
             assert not list(Path(tmp).iterdir())
+
+    # The radix partition begins at 15 records. Equal-key rows may
+    # change order there, changing the representative selected by -u.
+    for size in (12, 14, 15, 16, 30, 80, 100, 210):
+        rng = random.Random(125)
+        source = "".join(f"{rng.randrange(7)} item{i:04d}\n" for i in range(size)).encode()
+        for options in (["-u", "-k1,1"], ["-u", "-k1,1n"], ["-u", "-k1,1r"],
+                        ["-u", "-k1,1", "-l32"]):
+            check("-T", tmp, *options, data=source)
+            assert not list(Path(tmp).iterdir())

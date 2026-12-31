@@ -439,6 +439,61 @@ const Line = struct {
     }
 };
 
+// The Plan 9 radix partition is deliberately unstable. With -u its
+// permutation decides which record represents a group of equal keys.
+fn sortLines(a: Allocator, lines: []Line) !void {
+    const threshold = 14;
+    const Partition = struct { items: []Line, depth: usize };
+    var stack: std.ArrayList(Partition) = .empty;
+    defer stack.deinit(a);
+    try stack.append(a, .{ .items = lines, .depth = 0 });
+    while (stack.pop()) |p| {
+        if (p.items.len <= threshold) {
+            std.mem.sort(Line, p.items, {}, Line.less);
+            continue;
+        }
+        // Skip common prefixes without recursing on long identical keys.
+        var depth = p.depth;
+        const first = p.items[0].key;
+        var limit = first.len;
+        for (p.items[1..]) |line| {
+            limit = @min(limit, line.key.len);
+            var i = depth;
+            while (i < limit and line.key[i] == first[i]) i += 1;
+            limit = i;
+            if (limit == depth) break;
+        }
+        depth = limit;
+        var count: [257]usize = @splat(0);
+        for (p.items) |line| {
+            const bucket: usize = if (depth < line.key.len) line.key[depth] else 256;
+            count[bucket] += 1;
+        }
+
+        // Bucket 256 holds completed keys, before the byte buckets.
+        var cursor: [257]usize = undefined;
+        cursor[256] = 0;
+        var offset = count[256];
+        for (count[0..256], 0..) |size, bucket| {
+            cursor[bucket] = offset;
+            if (size > 1) try stack.append(a, .{ .items = p.items[offset..][0..size], .depth = depth + 1 });
+            offset += size;
+        }
+        for (0..256) |bucket| {
+            while (count[bucket] != 0) {
+                var line = p.items[cursor[bucket]];
+                while (true) {
+                    const target: usize = if (depth < line.key.len) line.key[depth] else 256;
+                    std.mem.swap(Line, &line, &p.items[cursor[target]]);
+                    cursor[target] += 1;
+                    count[target] -= 1;
+                    if (target == bucket) break;
+                }
+            }
+        }
+    }
+}
+
 const Extent = struct { start: u64, end: u64 };
 const merge_width = 10;
 const Run = struct {
@@ -494,7 +549,7 @@ const Sorter = struct {
         var buf: [16384]u8 = undefined;
         var writer = s.temp.?.writer(s.io, &buf);
         try writer.seekTo(start);
-        std.mem.sort(Line, s.lines.items, {}, Line.less);
+        try sortLines(s.alloc, s.lines.items);
         for (s.lines.items) |line| try line.write(&writer.interface);
         try writer.interface.flush();
         try s.runs.append(s.alloc, .{ .start = start, .end = writer.logicalPos() });
@@ -591,7 +646,7 @@ const Sorter = struct {
             try s.spill();
             return s.merge(w);
         }
-        std.mem.sort(Line, s.lines.items, {}, Line.less);
+        try sortLines(s.alloc, s.lines.items);
         var prev: Str = "";
         for (s.lines.items) |line| {
             if (s.o.unique and std.mem.eql(u8, line.key, prev)) continue;
@@ -668,4 +723,15 @@ test "sort external merge suppresses duplicate selected keys across runs" {
     var w = Io.Writer.fixed(&buf);
     try s.output(&w);
     try std.testing.expectEqualStrings("a:-1\nz:2\nx:21\n", w.buffered());
+}
+
+test "sort radix partition skips long identical prefixes" {
+    const key: [65536]u8 = @splat('a');
+    var records: [30]Line = @splat(.{ .text = "equal", .key = &key });
+    records[0] = .{ .text = "last", .key = &key ++ "b" };
+    records[9] = .{ .text = "middle", .key = &key ++ "a" };
+    try sortLines(std.testing.allocator, &records);
+    try std.testing.expectEqualStrings("equal", records[27].text);
+    try std.testing.expectEqualStrings("middle", records[28].text);
+    try std.testing.expectEqualStrings("last", records[29].text);
 }
