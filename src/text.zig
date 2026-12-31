@@ -5,11 +5,16 @@ const Str = []const u8;
 const Args = []const [:0]const u8;
 
 fn hex(arg: Str) ?u21 {
+    // strchr(hex, 0) finds the terminator, so an empty argument is
+    // accepted as zero. A bare "0x" still has an unparsed suffix.
+    if (arg.len == 0) return 0;
     const digits = if (std.mem.startsWith(u8, arg, "0x") or std.mem.startsWith(u8, arg, "0X")) arg[2..] else arg;
     if (digits.len == 0) return null;
     for (digits) |c| if (!std.ascii.isHex(c)) return null;
-    const value = std.fmt.parseInt(u21, digits, 16) catch return null;
-    return if (value > utf.max) null else value;
+    // unicode.c assigns strtoul's result to int before checking Runemax.
+    const parsed = std.fmt.parseInt(u64, digits, 16) catch return null;
+    const value: u32 = @truncate(parsed);
+    return if (value > utf.max) null else @intCast(value);
 }
 fn invalid(arg: Str, range: bool) u8 {
     std.debug.print("unicode: bad {s} {s}\n", .{ if (range) "range" else "unicode value", arg });
@@ -38,6 +43,8 @@ pub fn unicode(argv: Args, out: *Io.Writer) !u8 {
     for (args) |arg| {
         if (range) {
             const pair = std.mem.cutScalar(u8, arg, '-') orelse return invalid(arg, true);
+            // The first character before '-' must itself be hexadecimal.
+            if (pair[0].len == 0) return invalid(arg, true);
             const lo = hex(pair[0]) orelse return invalid(arg, true);
             const hi = hex(pair[1]) orelse return invalid(arg, true);
             if (lo > hi) return invalid(arg, true);
@@ -142,4 +149,17 @@ pub fn strings(io: Io, args: Args, out: *Io.Writer) !u8 {
     }
     try out.writeAll(spans.buf[0..spans.used]);
     return 0;
+}
+
+test "unicode narrows hexadecimal code points and ranges before validation" {
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(0, try unicode(&.{ "-t", "100000041", "", "42" }, &out));
+    try std.testing.expectEqualStrings("A\x00B", out.buffered());
+    out.end = 0;
+    try std.testing.expectEqual(0, try unicode(&.{ "0-", "100000041-100000042" }, &out));
+    try std.testing.expectEqualStrings("0000 \x00\n0041 A\t0042 B\n", out.buffered());
+    try std.testing.expectEqual(null, hex("0x"));
+    try std.testing.expectEqual(null, hex("110000"));
+    try std.testing.expectEqual(null, hex("10000000000000041"));
 }
