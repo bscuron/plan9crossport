@@ -37,3 +37,23 @@ Pair value;
 C
 zig cc -target aarch64-macos -gdwarf-4 -c "$d/types.c" -o "$d/types.o"
 "$bin/acidtypes" "$d/types.o" | grep -q '^sizeofPair = 8;$'
+# 32 and 64-bit universal headers with section offsets relative to the slice.
+python3 - "$d/types.o" "$bin/acidtypes" <<'PY'
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+thin = Path(sys.argv[1]).read_bytes()
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder) / 'universal'
+    for endian in ['>', '<']:
+        for wide in [False, True]:
+            header = struct.pack(endian + 'II', 0xcafebabe + wide, 1)
+            entry = struct.pack(endian + ('IIQQI' if wide else 'IIIII'),
+                                0x100000c, 0, 4096, len(thin), 12)
+            path.write_bytes((header + entry).ljust(4096, bytes(1)) + thin)
+            output = subprocess.check_output([sys.argv[2], str(path)])
+            assert b'sizeofPair = 8;' in output, output
+PY

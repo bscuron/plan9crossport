@@ -1117,8 +1117,8 @@ Run `9 acidtypes [-v] [-p prefix] executable...` to print Acid definitions
 for structures, unions, enumerations and typed variables. The prefix applies
 to anonymous types. The reader uses embedded, uncompressed DWARF in 32-bit
 and 64-bit ELF files of either byte order, Windows PE images with
-COFF section names and thin Mach-O files with a __DWARF segment.
-PDB files and universal binaries are unsupported. It supports common DWARF 2–5
+COFF section names and Mach-O files with a `__DWARF` segment.
+For universal binaries the reader prefers the host CPU, falling back to the first Mach-O image. PDB files are unsupported. It supports common DWARF 2–5
 C type records and legacy ELF STABS (including continued descriptors,nfile-local type numbers and function scopes). Split debug files, dynamic member locations and
 disambiguating conflicting definitions across compilation units remain open.
 
