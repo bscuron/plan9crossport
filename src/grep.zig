@@ -16,20 +16,59 @@ const Grep = struct {
     patterns: std.ArrayList(Pattern) = .empty,
     tag: bool = false,
 
+    pattern_line: usize = 1,
+
+    // The grep lexer consumes newlines inside brackets. A leading star
+    // makes the entire rest of a physical line literal instead.
+    fn patternEnd(data: Str) usize {
+        if (data[0] == '*') return std.mem.findScalar(u8, data, '\n') orelse data.len;
+        var class = false;
+        var escaped = false;
+        for (data, 0..) |c, i| {
+            if (c == '\n' and !class) return i;
+            if (!escaped) switch (c) {
+                '[' => class = true,
+                ']' => class = false,
+                else => {},
+            };
+            escaped = !escaped and c == '\\';
+        }
+        return data.len;
+    }
+
     fn add(g: *Grep, data: Str) !void {
-        if (data.len == 0 or data[0] == '\n') return error.InvalidPattern;
-        const s = if (g.flags['i']) try std.ascii.allocLowerString(g.arena, data) else data;
-        var lines = std.mem.tokenizeScalar(u8, s, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.eql(u8, line, "*")) return error.InvalidPattern;
+        g.pattern_line = 1;
+        const raw = std.mem.sliceTo(data, 0);
+        if (raw.len == 0) return error.InvalidPattern;
+        var rest = if (g.flags['i']) try std.ascii.allocLowerString(g.arena, raw) else raw;
+        while (rest.len != 0) {
+            const n = patternEnd(rest);
+            const line = rest[0..n];
+            const next = @intFromBool(n != rest.len);
+            if (line.len == 0 or std.mem.eql(u8, line, "*")) {
+                g.pattern_line += next;
+                return error.InvalidPattern;
+            }
             const pat: Pattern = if (line[0] == '*')
                 .{ .literal = line[1..] }
             else blk: {
                 const escapes = line.len - std.mem.trimEnd(u8, line, "\\").len;
                 const source = if (escapes % 2 != 0) try std.mem.concat(g.arena, u8, &.{ line[0 .. line.len - 1], "[]" }) else line;
-                break :blk .{ .expression = try Matcher.init(g.arena, source, .{ .grep = true }) };
+                var offset: usize = 0;
+                const matcher = Matcher.initAt(g.arena, source, .{ .grep = true }, &offset) catch |err| {
+                    g.pattern_line += std.mem.countScalar(u8, source[0..offset], '\n');
+                    if (offset == source.len) g.pattern_line += next;
+                    return err;
+                };
+                break :blk .{ .expression = matcher };
             };
             try g.patterns.append(g.arena, pat);
+            g.pattern_line += std.mem.countScalar(u8, line, '\n');
+            rest = rest[n..];
+            while (rest.len != 0 and rest[0] == '\n') {
+                g.pattern_line += 1;
+                rest = rest[1..];
+            }
         }
     }
 
@@ -190,13 +229,16 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
                     args = args[1..];
                     break :blk val;
                 };
-                const data = if (flag == 'e') value else Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) catch |err| {
+                const data: Str = if (flag == 'e') value else Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) catch |err| blk: {
+                    if (err == error.IsDir) break :blk "";
                     openError(value, err);
                     return 1;
                 };
                 g.add(data) catch |err| {
                     if (err == error.OutOfMemory) return err;
-                    std.debug.print("grep: syntax error\n", .{});
+                    if (flag == 'f') {
+                        std.debug.print("grep: {s}:{d}: syntax error\n", .{ value, g.pattern_line });
+                    } else std.debug.print("grep: syntax error\n", .{});
                     return 1;
                 };
                 break;

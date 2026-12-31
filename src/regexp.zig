@@ -217,12 +217,17 @@ pub fn compile(alloc: Allocator, pattern: Str, options: Options) ParseError!Rege
 
 /// Return the libregexp parser's diagnostic separately from the Zig error.
 pub fn compileDiagnostic(alloc: Allocator, pattern: Str, options: Options, message: *Str) ParseError!Regex {
+    return compileAt(alloc, pattern, options, message, null);
+}
+
+fn compileAt(alloc: Allocator, pattern: Str, options: Options, message: *Str, offset: ?*usize) ParseError!Regex {
     // nextc reads a dangling escape as the expression terminator.
     const escapes = pattern.len - std.mem.trimEnd(u8, pattern, "\\").len;
     const source = pattern[0 .. pattern.len - escapes % 2];
     var p = Parser{ .re = .{ .alloc = alloc, .options = options }, .rest = source };
     errdefer {
         message.* = p.message;
+        if (offset) |at| at.* = source.len - p.rest.len;
     }
     errdefer p.re.deinit();
     if (source.len == 0) {
@@ -445,7 +450,14 @@ pub const Matcher = struct {
     next: std.ArrayList(State) = .empty,
 
     pub fn init(alloc: Allocator, pattern: Str, options: Options) !Matcher {
-        var re = try compile(alloc, pattern, options);
+        return initAt(alloc, pattern, options, null);
+    }
+
+    /// On a parse error, report the byte offset of the next token. Grep
+    /// uses this to distinguish a bad token from a missing final operand.
+    pub fn initAt(alloc: Allocator, pattern: Str, options: Options, offset: ?*usize) !Matcher {
+        var message: Str = undefined;
+        var re = try compileAt(alloc, pattern, options, &message, offset);
         errdefer re.deinit();
         return .{ .re = re, .visited = try alloc.alloc(usize, re.code.items.len) };
     }
