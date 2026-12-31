@@ -12,6 +12,7 @@ pub const avl = @import("avl.zig");
 pub const complete = @import("complete.zig");
 pub const diskfs = @import("diskfs.zig");
 pub const disk = @import("disk.zig");
+pub const venti = @import("venti.zig");
 pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
 pub const lib9p = @import("lib9p.zig");
@@ -30,6 +31,7 @@ test {
     _ = acme;
     _ = diskfs;
     _ = disk;
+    _ = venti;
     _ = flate;
     _ = avl;
     _ = Bin;

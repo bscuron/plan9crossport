@@ -186,6 +186,10 @@ The archive servers are available under `bin/fs/` and `mkfs` and `mkext`
 under `bin/disk/`. The launcher also recognizes these paths, for example
 `9 disk/mkfs -a -s ./tree proto` and `9 fs/tarfs -i archive.tar`.
 
+`plan9.venti` packs and unpacks Venti roots and directory entries, including
+large block sizes and legacy empty files. The module also formats block
+data with `extend` and `truncate`, calculates scores and parses score text.
+
 `plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.
 Callbacks share their context and receive a reader and writer. Cancel the
