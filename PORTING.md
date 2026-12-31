@@ -170,7 +170,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/fontsrv` | 9 | Partial (installed bitmap fonts, scaled 32-rune subfonts, -p dumps and 9P service. X11 PCF and named TrueType collection discovery. CFF, hinting and native mounts pending) |
 | `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
-| `src/cmd/fossil` | 49 | Partial (conf, last and flfmt fresh filesystems on regular images, disk records and block labels) |
+| `src/cmd/fossil` | 49 | Partial (conf, last and flfmt fresh filesystems on regular images, disk records, block labels and read-only flchk epoch, reachability and directory checks) |
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
 | `src/cmd/getflags.c` | 1 | Partial |

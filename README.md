@@ -245,6 +245,7 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `fossil/flchk [-fv] [-c cacheblocks] [-h host] image` | Check epochs, labels, references and directories, reporting unreachable blocks |
 | `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
 | `fossil/flfmt [-y] [-b blocksize] [-l label] image` | Format a pre-sized regular file as a new Fossil filesystem |
 | `fossil/last image` | Print the last archived VAC score |
@@ -285,6 +286,9 @@ the first 128 KiB including the configuration. It requires `-y` to replace
 a recognized Fossil filesystem. Use a disposable image when testing.
 `fossil/conf -w` reads from stdin or a named file. It replaces the 1 KiB
 configuration sector in place without creating a backup.
+`fossil/flchk` runs read-only. Pass `-v` to print directory names and
+`-f` to skip fetching Venti blocks. The checker stops on invalid block
+links, and directory checks require accessible metadata.
 
 `plan9.sunrpc` supplies bounded XDR encoders and decoders, Sun RPC v2
 calls and replies, AUTH_SYS records and port mapper entries. Decoded
