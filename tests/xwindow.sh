@@ -1,0 +1,84 @@
+#!/bin/sh
+# Exercise a private X server. No physical display or user input is needed.
+set -eu
+tmp=$(mktemp -d)
+server=
+trap 'if test -n "$server"; then kill "$server" 2>/dev/null || :; wait "$server" || :; fi; rm -f "$tmp/probe" "$tmp/probe.c" "$tmp/auth"; rmdir "$tmp"' EXIT
+export DISPLAY=:$((100 + $$ % 4000)) XAUTHORITY="$tmp/auth"
+touch "$XAUTHORITY"
+xauth add "$DISPLAY" . "$(openssl rand -hex 16)"
+Xvfb "$DISPLAY" -screen 0 640x480x24 -nolisten tcp -auth "$XAUTHORITY" &
+server=$!
+cat >"$tmp/probe.c" <<'C'
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <string.h>
+#include <unistd.h>
+int main(void){
+    Display *d=XOpenDisplay(0);
+    if(!d) return 1;
+    Window root=DefaultRootWindow(d), parent, *wins;
+    unsigned n;
+    for(int i=0;i<100;i++){
+        XQueryTree(d,root,&root,&parent,&wins,&n);
+        if(n){
+            Window w=wins[0];
+            char *s=0;
+            XFetchName(d,w,&s);
+            if(s && !strcmp(s,"Zig test")){
+                XImage *im=XGetImage(d,w,0,0,10,10,AllPlanes,ZPixmap);
+                if(XGetPixel(im,5,5)==0xff0000){
+                    XEvent e={0};
+                    e.xkey.type=KeyPress;
+                    e.xkey.window=w;
+                    e.xkey.keycode=XKeysymToKeycode(d,'a');
+                    XSendEvent(d,w,False,KeyPressMask,&e);
+                    e.xbutton.type=ButtonPress;
+                    e.xbutton.x=4;
+                    e.xbutton.y=7;
+                    e.xbutton.button=1;
+                    XSendEvent(d,w,False,ButtonPressMask,&e);
+                    XSync(d,False);
+                    return 0;
+                }
+                XDestroyImage(im);
+            }
+            if(s) XFree(s);
+        }
+        if(wins) XFree(wins);
+        usleep(20000);
+    }
+    return 2;
+}
+C
+cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
+kill -0 "$server"
+PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
+import subprocess,struct,sys,signal
+signal.alarm(10)
+p=subprocess.Popen([sys.argv[1],"devdraw"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+def size(s):
+    return struct.pack(">I",len(s))+s
+def send(tag,op,data=b''):
+    p.stdin.write(struct.pack(">IBB",len(data)+6,tag,op)+data)
+    p.stdin.flush()
+def reply():
+    n,=struct.unpack(">I",p.stdout.read(4))
+    return p.stdout.read(n-4)
+try:
+    send(1,14,size(b"80x64")+size(b"Zig test"))
+    assert reply()==bytes([1,15])
+    send(2,32)
+    send(3,2)
+    pixels=b'y'+struct.pack("<5I",0,0,0,10,10)+bytes([0,0,255,0])*100+b'v'
+    send(4,22,size(pixels))
+    assert reply()==bytes([4,23])+struct.pack(">I",len(pixels))
+    subprocess.run([sys.argv[2]],check=True)
+    assert reply()==bytes([2,33,0,0,0,97])
+    assert reply()[:14]==bytes([3,3])+struct.pack(">3I",4,7,1)
+    p.stdin.close()
+    assert p.wait()==0
+finally:
+    if p.poll() is None: p.kill()
+    p.wait()
+PY

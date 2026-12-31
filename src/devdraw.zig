@@ -54,6 +54,8 @@ fn copyPixels(dst: Image, src: Image, r: Rect) void {
 pub const Device = struct {
     a: Alloc,
     images: std.AutoHashMapUnmanaged(u32, Image) = .empty,
+    visible: u32 = 0,
+    flush: bool = false,
     screens: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     pending: std.ArrayList(u8) = .empty,
     snarf: std.ArrayList(u8) = .empty,
@@ -192,7 +194,8 @@ pub const Device = struct {
                 'i' => try d.initFont(&r),
                 'l' => try d.loadChar(&r),
                 's', 'x' => try d.text(&r, cmd == 'x'),
-                'J', 'v' => {},
+                'J' => {},
+                'v' => d.flush = true,
                 'I' => try d.info(0),
                 'D' => _ = try r.takeByte(),
                 'q' => {
@@ -229,11 +232,13 @@ pub const Device = struct {
                     im.repl = repl;
                     if (color != 0xffffff00) im.fill(color);
                     try d.images.put(d.a, id, im);
+                    if (screen != 0 and d.screens.get(screen).? == 0 and chan == draw.XRGB32 and std.meta.eql(area, (try d.image(0)).r)) d.visible = id;
                 },
                 'f' => {
                     const id = try number(&r);
                     if (id != 0) {
                         var item = d.images.fetchRemove(id) orelse return error.UnknownImage;
+                        if (d.visible == id) d.visible = 0;
                         d.removeFont(id);
                         item.value.deinit();
                     }
@@ -294,10 +299,79 @@ pub const Device = struct {
         }
     }
 };
+const Window = @import("xwindow.zig");
+const Env = std.process.Environ.Map;
+const native = @import("builtin").os.tag != .windows;
+const Display = struct { io: Io, env: *const Env };
+
+fn Queue(comptime T: type) type {
+    return struct {
+        values: [64]T = undefined,
+        start: usize = 0,
+        count: usize = 0,
+        fn add(q: *@This(), v: T) void {
+            if (q.count == q.values.len) _ = q.pop();
+            q.values[(q.start + q.count) % q.values.len] = v;
+            q.count += 1;
+        }
+        fn pop(q: *@This()) T {
+            const v = q.values[q.start];
+            q.start = (q.start + 1) % q.values.len;
+            q.count -= 1;
+            return v;
+        }
+    };
+}
+
+const Events = struct {
+    mouse: Queue(Window.Mouse) = .{},
+    keys: Queue(u32) = .{},
+    reads: Queue(u8) = .{},
+    keyboard: Queue(struct { tag: u8, kind: u8 }) = .{},
+    fn dispatch(e: *Events, out: *Io.Writer) !void {
+        while (e.mouse.count != 0 and e.reads.count != 0) {
+            const m = e.mouse.pop();
+            try out.writeInt(u32, 23, .big);
+            try out.writeAll(&.{ e.reads.pop(), 3 });
+            try out.writeInt(i32, m.x, .big);
+            try out.writeInt(i32, m.y, .big);
+            try out.writeInt(u32, m.buttons, .big);
+            try out.writeInt(u32, m.time, .big);
+            try out.writeByte(0);
+        }
+        while (e.keys.count != 0 and e.keyboard.count != 0) {
+            const req = e.keyboard.pop();
+            const k = e.keys.pop();
+            try out.writeInt(u32, if (req.kind == 10) 8 else 10, .big);
+            try out.writeAll(&.{ req.tag, req.kind + 1 });
+            if (req.kind == 10) try out.writeInt(u16, std.math.cast(u16, k) orelse 0xfffd, .big) else try out.writeInt(u32, k, .big);
+        }
+        try out.flush();
+    }
+};
+
 pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer) !void {
+    return loop(a, in, out, null);
+}
+fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
+    var window: Window = undefined;
+    var active = false;
+    defer if (native and active) window.close();
+    var events: Events = .{};
     var device = Device{ .a = a };
     defer device.deinit();
     while (true) {
+        if (native and active and try window.ready(in.bufferedLen() != 0)) {
+            switch (try window.event()) {
+                .key => |k| events.keys.add(k),
+                .mouse => |m| events.mouse.add(m),
+                .expose => try window.present((try device.image(device.visible)).*),
+                .close => return,
+                .ignored => {},
+            }
+            try events.dispatch(out);
+            continue;
+        }
         _ = in.peekByte() catch |err| if (err == error.EndOfStream) return else return err;
         const size = try in.takeInt(u32, .big);
         if (size < 6 or size > 32 * 1024 * 1024) return error.BadMessage;
@@ -306,6 +380,11 @@ pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer) !void {
         const body = try a.alloc(u8, size - 6);
         defer a.free(body);
         try in.readSliceAll(body);
+        if (native and active and (kind == 2 or kind == 10 or kind == 32)) {
+            if (kind == 2) events.reads.add(tag) else events.keyboard.add(.{ .kind = kind, .tag = tag });
+            try events.dispatch(out);
+            continue;
+        }
         var reply = Io.Writer.Allocating.init(a);
         defer reply.deinit();
         var code = kind +% 1;
@@ -314,20 +393,39 @@ pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer) !void {
             reply.writer.end = 0;
             try putString(&reply.writer, @errorName(err));
         };
+        if (native and code != 1) {
+            if (kind == 14 and display != null) {
+                var fields = Io.Reader.fixed(body);
+                _ = try string(&fields);
+                const title = try string(&fields);
+                const r = (try device.image(0)).r;
+                try window.open(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
+                active = true;
+            }
+            if (active and kind == 12) {
+                var fields = Io.Reader.fixed(body);
+                try window.label(try string(&fields));
+            }
+            if (active and device.flush) {
+                try window.present((try device.image(device.visible)).*);
+                device.flush = false;
+            }
+        }
         try out.writeInt(u32, @intCast(6 + reply.written().len), .big);
         try out.writeAll(&.{ tag, code });
         try out.writeAll(reply.written());
         try out.flush();
     }
 }
-pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: Alloc, env: *const Env, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     for (args) |arg| if (!std.mem.eql(u8, arg, "-D") and !std.mem.eql(u8, arg, "-g") and !std.mem.eql(u8, arg, "-b") and !std.mem.eql(u8, arg, "-f")) {
         std.debug.print("usage: devdraw (don't run directly)\n", .{});
         return 1;
     };
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    try serve(a, &input.interface, out);
+    const use_x = native and std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
+    try loop(a, &input.interface, out, if (use_x) .{ .io = io, .env = env } else null);
     return 0;
 }
 test "draw image information, readback, malformed commands and dpi" {
