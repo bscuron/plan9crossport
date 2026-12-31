@@ -80,6 +80,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .p => return @import("pager.zig").run(io, alloc, env, args, out),
         .@"9fs" => return @import("services.zig").fs9(io, alloc, user, env, args),
         .@"venti/readfile", .@"venti/writefile", .@"venti/read", .@"venti/write", .@"venti/sync", .@"venti/root", .@"venti/mkroot" => return @import("venticmd.zig").run(io, alloc, env, cmd, args, out),
+        .vacfs => return @import("vacfs.zig").run(io, alloc, user, env, args, out),
         .vac => return @import("vaccmd.zig").create(io, alloc, user, env, args, out),
         .unvac => return @import("vaccmd.zig").unvac(io, alloc, env, args, out),
         .mntgen => return @import("mntgen.zig").run(io, alloc, user, env, args),

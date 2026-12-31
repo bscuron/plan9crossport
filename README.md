@@ -165,6 +165,7 @@ are separate processes and require an installation of their own.
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vsv] [-b size] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
 | `unvac [-TVcdstv] [-h host] archive [file ...]` | List or restore files from a VAC score or score file |
 | `venti/writefile`, `venti/readfile` | Store stdin as a Venti file and retrieve it by its `file:` score |
@@ -216,6 +217,12 @@ Use `unvac -t` to list, `-tv` for details, `-c` to stream file data to
 stdout, or `-d` to reuse matching local blocks during extraction. Regular
 files are replaced atomically after verification. Special files are skipped.
 The reader accepts Venti block sizes up to 16 MiB and 256 directory levels.
+
+`vacfs -i` serves standard I/O. Without `-i`, it posts a foreground service
+named `vacfs.<archive>`, `vacfs` with `-s`, or the name set by `-S`.
+It loads catalog metadata on startup and reads file blocks on demand.
+Use a trusted namespace. The server checks permissions against the user
+named in the attach request unless `-p` disables those checks.
 
 `plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.
