@@ -66,7 +66,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/lc` | 1 | Partial |
 | `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Pending |
-| `bin/man` | 1 | Partial (indexed paths and raw source, formatters pending) |
+| `bin/man` | 1 | Partial (indexed paths, terminal pages and troff output. Preview modes and advanced macro layout pending) |
 | `bin/mount` | 1 | Pending |
 | `bin/nobs` | 1 | Partial |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
@@ -301,6 +301,6 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libsunrpc` | 17 | Pending |
 | `src/libthread` | 25 | Pending |
 | `src/libventi` | 34 | Pending |
-| `tmac` | 47 | Pending |
+| `tmac` | 47 | Partial (packages installed from pinned source. Common man macros built into the formatter) |
 | `troff` | 139 | Installed verbatim (devutf font metrics, charlib and terminal tables. Default devices also embedded) |
 | `unix` | 53 | Pending |

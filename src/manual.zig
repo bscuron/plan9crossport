@@ -71,9 +71,16 @@ pub fn run(io: Io, alloc: Allocator, configured: ?Str, search: bool, argv: Args,
     var sections: [10]bool = @splat(false);
     var specified = false;
     var paths = false;
+    var mode: @import("troff.zig").Mode = .terminal;
     while (args.len != 0) {
         const arg = args[0];
-        if (std.mem.eql(u8, arg, "-w")) paths = true else if (arg.len == 1 and std.mem.findScalar(u8, "134789", arg[0]) != null) {
+        if (std.mem.eql(u8, arg, "-w")) paths = true else if (std.mem.eql(u8, arg, "-n")) {
+            paths = false;
+            mode = .terminal;
+        } else if (std.mem.eql(u8, arg, "-t")) {
+            paths = false;
+            mode = .device;
+        } else if (arg.len == 1 and std.mem.findScalar(u8, "134789", arg[0]) != null) {
             sections[arg[0] - '0'] = true;
             specified = true;
         } else if (std.mem.eql(u8, arg, "--")) {
@@ -107,7 +114,13 @@ pub fn run(io: Io, alloc: Allocator, configured: ?Str, search: bool, argv: Args,
     }
     std.mem.sort(Str, pages.keys(), {}, order);
     for (pages.keys()) |page| {
-        if (paths) try out.print("{s}\n", .{page}) else try out.writeAll(try Io.Dir.cwd().readFileAlloc(io, page, a, .unlimited));
+        if (paths) try out.print("{s}\n", .{page}) else {
+            var per_page = std.heap.ArenaAllocator.init(alloc);
+            defer per_page.deinit();
+            const pa = per_page.allocator();
+            const source = try Io.Dir.cwd().readFileAlloc(io, page, pa, .unlimited);
+            try @import("troff.zig").formatManual(io, pa, root, source, out, mode, true);
+        }
     }
     return @intFromBool(pages.count() == 0);
 }
