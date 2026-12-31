@@ -4,7 +4,7 @@ const utf = @import("utf.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
-const Mode = enum { device, terminal, ascii };
+pub const Mode = enum { device, terminal, ascii };
 const face_names = [_]Str{ "R", "I", "B", "BI", "CW", "H", "HI", "HB", "S1", "S" };
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
@@ -226,6 +226,7 @@ const Formatter = struct {
     last_condition: bool = false,
     stopped: bool = false,
     fuel: usize = 1000000,
+    manual: bool = false,
     html: ?@import("htmlroff.zig").Renderer = null,
     fn terminal(f: *Formatter) bool {
         return f.d.mode == .terminal;
@@ -672,7 +673,13 @@ const Formatter = struct {
             var r = Io.File.stdin().readerStreaming(f.io, &buf);
             break :blk try r.interface.allocRemaining(f.d.a, .unlimited);
         } else try Io.Dir.cwd().readFileAlloc(f.io, path, f.d.a, .unlimited);
-        try f.process(input, depth);
+        if (depth == 0 and f.manual) {
+            if (f.html != null) {
+                const page = try @import("manmacros.zig").Page.parse(f.d.a, input, false);
+                try f.strings.put(f.d.a, "9", f.root);
+                try f.process(page.body, depth);
+            } else try formatManual(f.io, f.d.a, f.root, input, f.d.out, f.d.mode, false);
+        } else try f.process(input, depth);
     }
     fn finish(f: *Formatter) !void {
         try f.appendWord();
@@ -680,11 +687,29 @@ const Formatter = struct {
         try f.d.pageEnd(true);
     }
 };
+pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer, mode: Mode, compact: bool) !void {
+    const terminal = mode == .terminal;
+    const page = try @import("manmacros.zig").Page.parse(a, input, terminal or mode == .ascii);
+    var body = Io.Writer.Allocating.init(a);
+    var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = if (terminal) &body.writer else out, .mode = mode } };
+    try f.init();
+    try f.strings.put(a, "9", root);
+    if (terminal) {
+        f.d.offset = 5;
+        f.d.page_len = 1000000;
+    }
+    try f.process(page.body, 0);
+    if (terminal) {
+        try f.appendWord();
+        try f.flush(false);
+        try page.decorate(io, a, body.written(), compact, out);
+    } else try f.finish();
+}
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, nroff: bool) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse ".", .d = .{ .a = a, .out = out, .mode = if (nroff) .terminal else .device } };
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .mode = if (nroff) .terminal else .device } };
     var args = argv;
     var packages: std.ArrayList(Str) = .empty;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -701,17 +726,19 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
                 if (arg.len < 4) return error.Usage;
                 try f.regs.put(a, arg[2..3], f.value(arg[3..], 'u'));
             },
-            'm' => try packages.append(a, try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, arg[2..] })),
+            'm' => if (starts(arg[2..], "an")) {
+                f.manual = true;
+            } else try packages.append(a, try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, arg[2..] })),
             'n' => f.d.page = try std.fmt.parseInt(i64, arg[2..], 10),
             else => return error.Usage,
         }
     }
-    try f.init();
+    if (!f.manual) try f.init();
     for (packages.items) |path| try f.file(path, 0);
     if (args.len == 0) try f.file("-", 0) else for (args) |path| {
         try f.file(path, 0);
     }
-    try f.finish();
+    if (!f.manual) try f.finish();
     return 0;
 }
 test "terminal formatter macro arguments, register expansion and paragraph spacing" {
@@ -730,7 +757,7 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, ar
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse ".", .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .out = out } };
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .out = out } };
     var args = argv;
     var stdin = false;
     try f.init();
@@ -748,7 +775,9 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, ar
                     args = args[1..];
                     break :blk v;
                 } else return error.Usage;
-                if (flag == 'm') try f.file(try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, param }), 0) else if (param.len > 0) try f.regs.put(a, param[0..1], f.value(param[1..], 'u'));
+                if (flag == 'm' and starts(param, "an")) {
+                    f.manual = true;
+                } else if (flag == 'm') try f.file(try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, param }), 0) else if (param.len > 0) try f.regs.put(a, param[0..1], f.value(param[1..], 'u'));
                 break;
             },
             else => return error.Usage,

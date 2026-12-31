@@ -1,0 +1,223 @@
+// The Plan 9 man macro vocabulary, lowered to the shared roff requests.
+// Terminal pages use a fixed-width header and footer, with blank lines
+// coalesced when invoked through man(1).
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn starts(a: Str, b: Str) bool {
+    return std.mem.startsWith(u8, a, b);
+}
+fn trim(s: Str) Str {
+    return std.mem.trim(u8, s, " \t\r");
+}
+fn arg(rest: *Str) Str {
+    var s = trim(rest.*);
+    if (s.len == 0) return "";
+    const quoted = s[0] == '"';
+    if (quoted) s = s[1..];
+    const n = std.mem.findAny(u8, s, if (quoted) "\"" else " \t") orelse s.len;
+    rest.* = trim(s[@min(s.len, n + 1)..]);
+    return s[0..n];
+}
+fn args(a: Allocator, s: Str, delimiter: Str) !Str {
+    var parts: std.ArrayList(Str) = .empty;
+    var rest = trim(s);
+    while (rest.len > 0) try parts.append(a, arg(&rest));
+    return std.mem.join(a, delimiter, parts.items);
+}
+fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
+    var rest = trim(input);
+    if (eq(cmd, "MR")) {
+        const page = arg(&rest);
+        const sec = arg(&rest);
+        const suffix = arg(&rest);
+        return try std.fmt.allocPrint(a, "{s}({s}){s}", .{ page, sec, suffix });
+    }
+    if (eq(cmd, "HR")) {
+        const url = arg(&rest);
+        const label = arg(&rest);
+        const suffix = arg(&rest);
+        const prefix = arg(&rest);
+        return try std.mem.concat(a, u8, &.{ prefix, if (label.len == 0) url else label, suffix });
+    }
+    if (cmd.len == 0 or cmd.len > 2 or std.mem.findNone(u8, cmd, "BILR") != null) return null;
+    const all = try args(a, input, if (cmd.len == 1) " " else "");
+    if (starts(cmd, "L") and terminal) {
+        const first = if (cmd.len == 1) all else arg(&rest);
+        return try std.mem.concat(a, u8, &.{ "\x60", first, "'", if (cmd.len > 1) try args(a, rest, "") else "" });
+    }
+    if (!terminal and cmd.len == 1) return try std.fmt.allocPrint(a, "\\f{c}{s}\\fP", .{ if (cmd[0] == 'L') @as(u8, '5') else cmd[0], all });
+    return all;
+}
+pub const Page = struct {
+    title: Str = "",
+    subtitle: Str = "",
+    manual: Str = "Plan 9",
+    body: Str = "",
+    pub fn parse(a: Allocator, raw: Str, terminal: bool) !Page {
+        var page = Page{};
+        var output = Io.Writer.Allocating.init(a);
+        const w = &output.writer;
+        try w.writeAll(".na\n.in 5n\n");
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        var heading = false;
+        var indent: usize = 5;
+        var before: [32]usize = undefined;
+        var level: usize = 0;
+        var table = false;
+        while (lines.next()) |line| {
+            if (line.len == 0 and lines.index == null) break;
+            if (starts(line, ".\\\"") or starts(line, ".lf ")) continue;
+            if (starts(line, ".TS")) {
+                table = true;
+                try w.writeAll(".nf\n");
+                continue;
+            }
+            if (starts(line, ".TE")) {
+                table = false;
+                try w.writeAll(".fi\n");
+                continue;
+            }
+            if (table) {
+                if (std.mem.findScalar(u8, line, '\t') != null) try w.print("{s}\n", .{line});
+                continue;
+            }
+            if (!starts(line, ".")) {
+                try w.print("{s}\n", .{line});
+                heading = false;
+                continue;
+            }
+            var rest = trim(line[1..]);
+            const cmd = arg(&rest);
+            if (eq(cmd, "TH")) {
+                const title = arg(&rest);
+                const section = arg(&rest);
+                page.title = try std.fmt.allocPrint(a, "{s}({s})", .{ title, section });
+                const date = arg(&rest);
+                if (date.len != 0) page.subtitle = try std.fmt.allocPrint(a, "({s})", .{date});
+                const manual = arg(&rest);
+                if (manual.len != 0) page.manual = manual;
+                if (!terminal) try w.print(".ce\n{s}\n", .{page.title});
+                continue;
+            }
+            if (eq(cmd, "SH") or eq(cmd, "SS")) {
+                indent = 5;
+                level = 0;
+                try w.print(".fi\n.in 5n\n.sp\n.ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
+                heading = true;
+                continue;
+            }
+            if (eq(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
+                try w.print(".fi\n.in {d}n\n", .{indent});
+                if (!heading) try w.writeAll(".sp\n");
+                continue;
+            }
+            if (eq(cmd, "RS") or eq(cmd, "RE")) {
+                if (eq(cmd, "RS")) {
+                    if (level == before.len) return error.IndentTooDeep;
+                    before[level] = indent;
+                    level += 1;
+                    indent += std.fmt.parseInt(u16, std.mem.trimEnd(u8, rest, "n"), 10) catch 5;
+                } else if (level > 0) {
+                    level -= 1;
+                    indent = before[level];
+                }
+                try w.print(".in {d}n\n", .{indent});
+                continue;
+            }
+            if (eq(cmd, "TP") or eq(cmd, "IP") or eq(cmd, "HP")) {
+                var label: Str = "";
+                if (eq(cmd, "IP")) label = arg(&rest);
+                const width = std.fmt.parseInt(u16, std.mem.trimEnd(u8, rest, "n"), 10) catch 5;
+                if (eq(cmd, "TP")) {
+                    const raw_label = lines.next() orelse break;
+                    label = raw_label;
+                    if (starts(raw_label, ".")) {
+                        var tag_rest = raw_label[1..];
+                        const tag = arg(&tag_rest);
+                        label = (try inlineText(a, tag, tag_rest, terminal)) orelse raw_label;
+                    }
+                }
+                if (!heading) try w.writeAll(".sp\n");
+                try w.print(".in {d}n\n.ti {d}n\n", .{ indent + width, indent });
+                if (label.len > 0) {
+                    try w.print("\\&{s}", .{label});
+                    if (label.len >= width) try w.writeAll("\n.br\n") else {
+                        for (label.len..width) |_| try w.writeByte(' ');
+                        try w.writeAll("\\c\n");
+                    }
+                }
+                heading = false;
+                continue;
+            }
+            if (eq(cmd, "EX") or eq(cmd, "EE")) {
+                try w.writeAll(if (eq(cmd, "EX")) ".nf\n" else ".fi\n");
+                continue;
+            }
+            if (eq(cmd, "SM")) {
+                if (rest.len != 0) try w.print("{s}\n", .{rest});
+                continue;
+            }
+            if (try inlineText(a, cmd, rest, terminal)) |str| {
+                if (str.len != 0) try w.print("\\&{s}{s}\n", .{ str, if (cmd.len == 1) @as(Str, "\\&") else "" });
+                heading = false;
+                continue;
+            }
+            if (heading and eq(cmd, "sp")) continue;
+            try w.print("{s}\n", .{line});
+        }
+        page.body = output.written();
+        return page;
+    }
+    fn banner(w: *Io.Writer, left: Str, middle: Str, right: Str) !void {
+        var buf: [70]u8 = @splat(' ');
+        const first = @min(65, left.len);
+        @memcpy(buf[5..][0..first], left[0..first]);
+        const center = @min(65, middle.len);
+        @memcpy(buf[5 + (65 - center) / 2 ..][0..center], middle[0..center]);
+        const last = @min(65, right.len);
+        @memcpy(buf[70 - last ..], right[0..last]);
+        try w.print("{s}\n", .{std.mem.trimEnd(u8, &buf, " ")});
+    }
+    pub fn decorate(p: Page, io: Io, a: Allocator, body: Str, compact: bool, out: *Io.Writer) !void {
+        const date = @import("calendar.zig").DosTime.pack(io, null, Io.Timestamp.now(io, .real).toSeconds()).date;
+        const stamp = try std.fmt.allocPrint(a, "(printed {d}/{d}/{d:0>2})", .{ (date >> 5) & 15, date & 31, (1980 + (date >> 9)) % 100 });
+        var rest = std.mem.trim(u8, body, "\n");
+        var number: usize = 1;
+        while (true) {
+            try out.writeAll(if (compact) "\n" else "\n\n\n");
+            try banner(out, p.title, p.subtitle, p.title);
+            try out.writeAll(if (compact) "\n" else "\n\n\n\n\n");
+            var n: usize = 0;
+            var blank = false;
+            while (rest.len > 0 and (compact or n < 50)) {
+                const stop = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+                const line = rest[0..stop];
+                rest = rest[@min(rest.len, stop + 1)..];
+                if (compact and line.len == 0 and blank) continue;
+                blank = line.len == 0;
+                try out.print("{s}\n", .{line});
+                n += 1;
+            }
+            if (compact) {
+                if (!blank) try out.writeByte('\n');
+            } else for (n..53) |_| try out.writeByte('\n');
+            try banner(out, try std.fmt.allocPrint(a, "Page {d}", .{number}), p.manual, stamp);
+            try out.writeAll(if (compact) "\n" else "\n\n\n");
+            if (rest.len == 0) break;
+            number += 1;
+        }
+    }
+};
+test "manual headings, literal punctuation and cross references" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try Page.parse(arena.allocator(), ".TH SAMPLE 1\n.SH NAME\n.LR \"word pair\" .\n.MR echo 1 ,\n", true);
+    try std.testing.expectEqualStrings("SAMPLE(1)", p.title);
+    try std.testing.expect(std.mem.find(u8, p.body, "\x60word pair'.") != null);
+    try std.testing.expect(std.mem.find(u8, p.body, "echo(1),") != null);
+}

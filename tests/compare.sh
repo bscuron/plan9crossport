@@ -36,6 +36,9 @@ compare echo
     export PLAN9="$(cd "$ref/.." && pwd)"
     compare man -w echo 9p
     compare man -w 1 basename
+    compare man echo
+    compare man -n 1 basename
+    compare troff -N -man "$PLAN9/man/man1/echo.1"
     compare lookman unicode
     compare lookman file system
     export PATH="$PLAN9/bin:$PATH"

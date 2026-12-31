@@ -37,7 +37,7 @@ are separate processes and require an installation of their own.
 | `p [-lines] [file ...]` | Page text on the controlling terminal, with q and !command |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
 | `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
-| `man [-w] [section ...] name ...` | Find indexed pages. Prints source until troff is available, or paths with `-w` |
+| `man [-ntw] [section ...] name ...` | Format indexed pages for the terminal, emit troff device output with `-t`, or list source paths with `-w` |
 | `soelim [file ...]` | Expand troff .so and .nx requests |
 | `doctype [-n] [file ...]` | Detect troff preprocessors and print a pipeline |
 | `lookman key ...` | Search manual keywords by prefix, intersecting results. Retains upstream status 1 |
