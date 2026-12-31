@@ -160,7 +160,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/diff` | 6 | Partial |
 | `src/cmd/disk` | 3 | Partial (mkfs archive, listing and local tree updates, mkext always extracts under destination. Owner changes unavailable on Windows, diagnostics differ) |
 | `src/cmd/draw` | 13 | Partial (mc fixed-width text and crop, sub-byte alignment may differ, terminal sizing and other draw commands pending) |
-| `src/cmd/du.c` | 1 | Partial (directory identity uses the host inode without device number) |
+| `src/cmd/du.c` | 1 | Directory traversal uses device and inode on Linux and BSD hosts and volume serial and file index on Windows. Falls back to inode when the volume lookup fails |
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, line limits, some error cases and interactive shell behavior differ) |
 | `src/cmd/eqn` | 26 | Partial (inline and display expressions, fractions, scripts, radicals. Matrices, accents, limits, sizing and device tuning pending) |

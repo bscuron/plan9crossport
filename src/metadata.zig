@@ -105,3 +105,65 @@ pub const Stamp = struct {
         return .{ .inode = s.inode, .mtime = s.mtime.nanoseconds, .size = s.size };
     }
 };
+
+/// Inode numbers are local to a filesystem. Use the open handle to
+/// identify the volume even if the path has been renamed during a walk.
+pub const Identity = struct {
+    inode: Io.File.INode,
+    device: u64,
+
+    pub fn init(handle: Io.File.Handle, inode: Io.File.INode) Identity {
+        return .{ .inode = inode, .device = volume(handle) orelse 0 };
+    }
+
+    fn volume(handle: Io.File.Handle) ?u64 {
+        switch (@import("builtin").os.tag) {
+            .linux => {
+                const linux = std.os.linux;
+                var info: linux.Statx = undefined;
+                if (linux.statx(handle, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &info) != 0) return null;
+                return (@as(u64, info.dev_major) << 32) | info.dev_minor;
+            },
+            .macos, .openbsd, .netbsd, .freebsd, .dragonfly => {
+                var info: std.c.Stat = undefined;
+                if (std.c.fstat(handle, &info) != 0) return null;
+                return @as(@Int(.unsigned, @bitSizeOf(@TypeOf(info.dev))), @bitCast(info.dev));
+            },
+            .windows => {
+                const win = std.os.windows;
+                var status: win.IO_STATUS_BLOCK = undefined;
+                var info: win.FILE.FS_VOLUME_INFORMATION = undefined;
+                switch (win.ntdll.NtQueryVolumeInformationFile(handle, &status, &info, @sizeOf(@TypeOf(info)), .Volume)) {
+                    // The volume label may be truncated. Its serial number
+                    // in the fixed part of the record is still available.
+                    .SUCCESS, .BUFFER_OVERFLOW => return info.VolumeSerialNumber,
+                    else => return null,
+                }
+            },
+            else => return null,
+        }
+    }
+
+    pub fn enter(id: Identity, ancestors: []Identity, depth: usize) !void {
+        if (depth >= ancestors.len) return error.DirectoryCycle;
+        for (ancestors[0..depth]) |previous| {
+            if (std.meta.eql(id, previous)) return error.DirectoryCycle;
+        }
+        ancestors[depth] = id;
+    }
+};
+
+test "directory identities distinguish equal inodes on different volumes" {
+    const t = std.testing;
+    var ancestors: [2]Identity = undefined;
+    const a: Identity = .{ .inode = 42, .device = 12 };
+    const b: Identity = .{ .inode = 42, .device = 13 };
+    try a.enter(&ancestors, 0);
+    try b.enter(&ancestors, 1);
+    try t.expectError(error.DirectoryCycle, a.enter(&ancestors, 1));
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "sample", .{});
+    defer file.close(t.io);
+    try t.expectEqual(Identity.volume(tmp.dir.handle), Identity.volume(file.handle));
+}

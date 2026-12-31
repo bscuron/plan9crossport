@@ -26,7 +26,7 @@ const Walk = struct {
     io: Io,
     alloc: std.mem.Allocator,
     out: *Io.Writer,
-    seen: std.AutoHashMapUnmanaged(Io.File.INode, void) = .empty,
+    seen: std.AutoHashMapUnmanaged(meta.Identity, void) = .empty,
     all: bool = false,
     summary: bool = false,
     quiet: bool = false,
@@ -57,10 +57,14 @@ const Walk = struct {
         return 0;
     }
 
-    fn visit(w: *Walk, path: Str, info: Io.File.Stat) !u64 {
+    fn visit(w: *Walk, path: Str, info: Io.File.Stat, nested: bool) !?u64 {
         if (info.kind != .directory) return w.value(info, w.size(info.size));
         const dir = Io.Dir.cwd().openDir(w.io, path, .{ .iterate = true }) catch |err| return w.warn(path, err);
         defer dir.close(w.io);
+        if (nested) {
+            const id = meta.Identity.init(dir.handle, info.inode);
+            if ((try w.seen.getOrPut(w.alloc, id)).found_existing) return null;
+        }
         var it = dir.iterate();
         var total: u64 = 0;
         while (true) {
@@ -72,12 +76,11 @@ const Walk = struct {
             const is_dir = child.kind == .directory;
             if (!is_dir) total +%= w.size(child.size);
             if (!is_dir and !w.all) continue;
-            if (is_dir and (try w.seen.getOrPut(w.alloc, child.inode)).found_existing) continue;
             const name = try std.fmt.allocPrint(w.alloc, "{s}/{s}", .{ path, entry.name });
             defer w.alloc.free(name);
             var n: u64 = 0;
             if (is_dir) {
-                n = try w.visit(name, child);
+                n = try w.visit(name, child, true) orelse continue;
                 total +%= n;
                 if (w.summary) continue;
             } else n = w.size(child.size);
@@ -118,7 +121,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     }
     if (args.len == 0) args = &.{"."};
     for (args) |path| {
-        const total = if (meta.stat(io, .cwd(), path)) |info| try w.visit(path, info) else |err| w.warn(path, err);
+        const total = if (meta.stat(io, .cwd(), path)) |info| try w.visit(path, info, false) orelse unreachable else |err| w.warn(path, err);
         try w.report(path, total);
     }
     return 0;

@@ -6,6 +6,8 @@ const Args = []const [:0]const u8;
 const flate = @import("flate.zig");
 const DosTime = @import("calendar.zig").DosTime;
 
+const Identity = @import("metadata.zig").Identity;
+
 const Count = struct {
     total: u64 = 0,
     pub fn update(self: *Count, bytes: Str) void {
@@ -130,8 +132,8 @@ const Archive = struct {
     file: ?Io.File,
     members: std.ArrayList(Member) = .empty,
     offset: u64 = 0,
-    archive_inode: ?Io.File.INode = null,
-    ancestors: [128]Io.File.INode = undefined,
+    archive_id: ?Identity = null,
+    ancestors: [128]Identity = undefined,
 
     fn compress(a: *Archive, file: Io.File, m: *Member) !void {
         var inbuf: [8192]u8 = undefined;
@@ -172,7 +174,11 @@ const Archive = struct {
     fn add(a: *Archive, path: Str, depth: usize) !void {
         const cwd = Io.Dir.cwd();
         const stat = try cwd.statFile(a.io, path, .{});
-        if (a.archive_inode == stat.inode) return;
+        if (a.archive_id) |archive| if (archive.inode == stat.inode and stat.kind == .file) {
+            const probe = cwd.openFile(a.io, path, .{}) catch return;
+            defer probe.close(a.io);
+            if (std.meta.eql(Identity.init(probe.handle, stat.inode), archive)) return;
+        };
         const dir = stat.kind == .directory;
         const root = dir and std.mem.eql(u8, path, ".");
         const name = if (root) "" else if (dir) try std.fmt.allocPrint(a.alloc, "{s}/", .{path}) else path;
@@ -198,10 +204,9 @@ const Archive = struct {
             try a.members.append(a.alloc, member);
         }
         if (dir) {
-            if (depth >= a.ancestors.len or std.mem.findScalar(Io.File.INode, a.ancestors[0..depth], stat.inode) != null) return error.DirectoryCycle;
-            a.ancestors[depth] = stat.inode;
             const folder = try cwd.openDir(a.io, path, .{ .iterate = true });
             defer folder.close(a.io);
+            try Identity.init(folder.handle, stat.inode).enter(&a.ancestors, depth);
             var it = folder.iterate();
             while (try it.next(a.io)) |entry| {
                 const child = try std.mem.concat(a.alloc, u8, &.{ name, entry.name });
@@ -269,7 +274,7 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) !u
     var fw: Io.File.Writer = undefined;
     if (file) |f| fw = f.writerStreaming(io, &buf);
     var a: Archive = .{ .io = io, .alloc = arena.allocator(), .options = opts, .out = if (file != null) &fw.interface else out, .file = file };
-    if (file) |f| a.archive_inode = (try f.stat(io)).inode;
+    if (file) |f| a.archive_id = Identity.init(f.handle, (try f.stat(io)).inode);
     for (opts.files) |path| try a.add(path, 0);
     try a.finish();
     return 0;
