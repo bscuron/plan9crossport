@@ -20,6 +20,8 @@ pub const Command = enum {
     B,
     E,
     Getdir,
+    bundle,
+    samsave,
     plumber,
     acmeevent,
     wintext,

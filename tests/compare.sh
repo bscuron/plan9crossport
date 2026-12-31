@@ -794,3 +794,9 @@ compare tpic
 
 compare B
 compare B +20
+
+printf 'one\n\n-二\n' > "$tmp/input"
+compare bundle
+compare bundle "$tmp/input" "$tmp/lines"
+compare samsave "$tmp/created" -f
+cmp "$tmp/input" "$tmp/created"
