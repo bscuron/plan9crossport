@@ -90,6 +90,50 @@ def control(screen, letter):
     screen.x.XSync(screen.display, 0)
 
 
+def raw_input(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        proc = sp.Popen([prefix / "bin/9term", "-W", "740x440", "/bin/sh", "-c",
+                         "stty raw -echo && exec /bin/dd bs=1 of=typed 2>/dev/null"],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        typed = cwd / "typed"
+
+        def expect(data):
+            for _ in range(60):
+                if typed.exists() and typed.read_bytes() == data:
+                    return
+                time.sleep(.05)
+            raise RuntimeError(f"Expected {data!r} on raw PTY, got {typed.read_bytes()!r}")
+
+        try:
+            expect(b"")
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+            # Individual characters reach the PTY immediately. Cursor keys
+            # and Ctrl-A/E stay local even while the child has disabled echo.
+            screen.type("a")
+            expect(b"a")
+            control(screen, "a")
+            control(screen, "e")
+            for symbol in (0xff51, 0xff53, 0xff52, 0xff54):
+                key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+                for down in (1, 0):
+                    screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+            screen.x.XSync(screen.display, 0)
+            screen.type("b\n")
+            expect(b"ab\n")
+            screen.escape()
+            screen.type("cd\n")
+            time.sleep(.2)
+            check(typed.read_bytes() == b"ab\n", "Raw input escaped hold")
+            screen.escape()
+            expect(b"ab\ncd\n")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 def thumb_top(im):
     return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
 
@@ -320,5 +364,6 @@ if __name__ == "__main__":
     for root in prefixes:
         defaults(root)
         plumbing(root)
+        raw_input(root)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
             exercise(root, size, step)

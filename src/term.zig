@@ -64,7 +64,7 @@ const Text = struct {
         t.title.deinit(t.a);
         t.output.deinit(t.a);
     }
-    fn len(t: *Text) usize {
+    fn len(t: *const Text) usize {
         return t.input.items.len + t.output.items.len;
     }
     fn rune(t: *Text, i: usize) u21 {
@@ -337,9 +337,21 @@ const Text = struct {
         t.input.clearRetainingCapacity();
         t.cursor = t.output.items.len;
     }
-    fn key(t: *Text, session: anytype, k: u32, cooked: bool, rows: usize) !void {
-        if (!cooked) {
-            const seq: ?Str = switch (k) {
+    fn localKey(t: *const Text, k: u32, cooked: bool) bool {
+        if (cooked) return true;
+        // ConPTY needs console navigation sequences. On Unix wkeyctl
+        // handles navigation, hold and edits before the end locally.
+        if (windows) return false;
+        if (t.hold or t.cursor != t.len() or t.anchor != t.end) return true;
+        return switch (k) {
+            1, 5, 27, 0x80, 0xf00d, 0xf00e, 0xf00f, 0xf011, 0xf012, 0xf013, 0xf018 => true,
+            else => false,
+        };
+    }
+    fn key(t: *Text, session: anytype, k: u32, local: bool, rows: usize) !void {
+        if (!local) {
+            if (!windows and t.input.items.len != 0) try t.commit(session);
+            const seq: ?Str = if (!windows) null else switch (k) {
                 0xf011 => "\x1b[D",
                 0xf012 => "\x1b[C",
                 0xf00e => "\x1b[A",
@@ -1079,7 +1091,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             .close => return 0,
             .expose => try win.present(screen),
             .key => |k| {
-                const editing = editor.cook or session.cooked();
+                const editing = text.localKey(k, editor.cook or session.cooked());
                 const shortcut: ?Action = switch (k) {
                     0xf100 + 'c' => .snarf,
                     0xf100 + 'v' => .paste,
@@ -1188,8 +1200,16 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     for ([_]u32{ 27, 'a', 'c', 0xf011, 'b', 0xf012, ' ', 'd', 23, 10 }) |k| try t.key(fake, k, true, 20);
     try std.testing.expectEqual(0, writer.written().len);
     try t.key(fake, 27, true, 20);
-    try t.key(fake, 0xf011, false, 20);
-    try std.testing.expectEqualStrings("abc \n\x1b[D", writer.written());
+    try t.key(fake, 0xf011, t.localKey(0xf011, false), 20);
+    try std.testing.expectEqualStrings(if (windows) "abc \n\x1b[D" else "abc \n", writer.written());
+    if (!windows) {
+        try std.testing.expectEqual(t.len() - 1, t.cursor);
+        try std.testing.expect(t.localKey('a', false));
+        try t.key(fake, 0xf012, t.localKey(0xf012, false), 20);
+        try std.testing.expect(!t.localKey('a', false));
+        try t.key(fake, 10, t.localKey(10, false), 20);
+        try std.testing.expectEqualStrings("abc \n\n", writer.written());
+    }
     t.local_echo = true;
     for ("echo ok\n") |ch| try t.key(fake, ch, true, 20);
     try std.testing.expect(std.mem.endsWith(u21, t.output.items, &.{ 'e', 'c', 'h', 'o', ' ', 'o', 'k', '\n' }));
@@ -1492,9 +1512,9 @@ test "9term cooked line navigation and erasure respect held line boundaries" {
     try t.key(fake, 10, true, 20);
     try t.key(fake, 27, true, 20);
     try std.testing.expectEqualStrings(">abxπz!\n", writer.written());
-    try t.key(fake, 1, false, 20);
-    try t.key(fake, 5, false, 20);
-    try std.testing.expectEqualStrings(">abxπz!\n\x01\x05", writer.written());
+    try t.key(fake, 1, t.localKey(1, false), 20);
+    try t.key(fake, 5, t.localKey(5, false), 20);
+    try std.testing.expectEqualStrings(if (windows) ">abxπz!\n\x01\x05" else ">abxπz!\n", writer.written());
 }
 
 test "9term double-click matches Unicode delimiters in either direction and ignores jitter" {
