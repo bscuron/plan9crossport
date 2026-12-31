@@ -2,7 +2,7 @@
 set -eu
 bin=$(cd "${1:-zig-out/bin}" && pwd)
 d=$(mktemp -d)
-trap 'rm -f "$d/hello" "$d/sample.c" "$d/sample" "$d/pe.c" "$d/pe.exe" "$d/pe.pdb"; rmdir "$d"' EXIT
+trap 'rm -f "$d/hello" "$d/sample.c" "$d/sample" "$d/pe.c" "$d/pe.exe" "$d/pe.pdb" "$d/types.c" "$d/types.o"; rmdir "$d"' EXIT
 printf '#!/bin/sh\necho hello\n' >"$d/hello"
 chmod +x "$d/hello"
 test "$("$bin/src" -n "$d/hello")" = "$d/hello"
@@ -30,3 +30,10 @@ C
 zig cc -target x86_64-windows-gnu -gdwarf-4 -fno-sanitize=all -O0 -nostdlib -Wl,--entry=main -o "$d/pe.exe" "$d/pe.c"
 test "$("$bin/src" -n "$d/pe.exe")" = "$d/pe.c:4"
 "$bin/acidtypes" "$d/pe.exe" | grep -q '^sizeofNode = 16;$'
+# Thin Mach-O with type records in __DWARF, built without an Apple SDK.
+cat >"$d/types.c" <<'C'
+typedef struct Pair { int a, b; } Pair;
+Pair value;
+C
+zig cc -target aarch64-macos -gdwarf-4 -c "$d/types.c" -o "$d/types.o"
+"$bin/acidtypes" "$d/types.o" | grep -q '^sizeofPair = 8;$'

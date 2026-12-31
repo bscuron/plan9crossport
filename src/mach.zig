@@ -1,4 +1,4 @@
-// Read embedded DWARF from ELF and PE without requiring the host's executable format.
+// Read embedded DWARF from ELF, PE and Mach-O without requiring the host's executable format.
 const std = @import("std");
 const Str = []const u8;
 const Dwarf = std.debug.Dwarf;
@@ -58,7 +58,57 @@ fn peSections(data: Str, dwarf: *Dwarf) !Header {
     return .{ .endian = .little };
 }
 
+fn machMagic(data: Str) ?u32 {
+    if (data.len < 4) return null;
+    const m = std.macho;
+    const magic = std.mem.readInt(u32, data[0..4], .little);
+    return switch (magic) {
+        m.MH_MAGIC, m.MH_CIGAM, m.MH_MAGIC_64, m.MH_CIGAM_64 => magic,
+        else => null,
+    };
+}
+
+pub fn executable(magic: Str) bool {
+    return std.mem.eql(u8, magic, std.elf.MAGIC) or std.mem.startsWith(u8, magic, "MZ") or machMagic(magic) != null;
+}
+
+fn machSections(data: Str, magic: u32, dwarf: *Dwarf) !Header {
+    const m = std.macho;
+    const wide = magic == m.MH_MAGIC_64 or magic == m.MH_CIGAM_64;
+    const order: std.builtin.Endian = if (magic == m.MH_CIGAM or magic == m.MH_CIGAM_64) .big else .little;
+    const head = try region(data, 0, if (wide) 32 else 28);
+    const count = std.mem.readInt(u32, head[16..20], order);
+    var commands = try region(data, head.len, std.mem.readInt(u32, head[20..24], order));
+    for (0..count) |_| {
+        if (commands.len < 8) return error.InvalidMachO;
+        const cmd = std.mem.readInt(u32, commands[0..4], order);
+        const len = std.mem.readInt(u32, commands[4..8], order);
+        if (len < 8 or len > commands.len) return error.InvalidMachO;
+        const segment = commands[0..len];
+        commands = commands[len..];
+        if (cmd != @as(u32, if (wide) 0x19 else 1)) continue;
+        const prefix: usize = if (wide) 72 else 56;
+        const stride: usize = if (wide) 80 else 68;
+        if (segment.len < prefix) return error.InvalidMachO;
+        const n = std.mem.readInt(u32, segment[prefix - 8 ..][0..4], order);
+        if (n > (segment.len - prefix) / stride) return error.InvalidMachO;
+        for (0..n) |i| {
+            const sect = segment[prefix + i * stride ..][0..stride];
+            if (!std.mem.eql(u8, std.mem.sliceTo(sect[16..32], 0), "__DWARF")) continue;
+            const name = std.mem.sliceTo(sect[0..16], 0);
+            if (!std.mem.startsWith(u8, name, "__debug_")) continue;
+            const size: u64 = if (wide) std.mem.readInt(u64, sect[40..48], order) else std.mem.readInt(u32, sect[36..40], order);
+            const file_pos: usize = if (wide) 48 else 40;
+            const offset = std.mem.readInt(u32, sect[file_pos..][0..4], order);
+            const id = if (std.mem.eql(u8, name, "__debug_str_offs")) Dwarf.Section.Id.debug_str_offsets else std.meta.stringToEnum(Dwarf.Section.Id, name[2..]) orelse continue;
+            dwarf.sections[@backingInt(id)] = .{ .data = try region(data, offset, size), .owned = false };
+        }
+    }
+    return .{ .endian = order };
+}
+
 pub fn sections(data: Str, dwarf: *Dwarf, stabs: ?*Stabs) !?Header {
+    if (machMagic(data)) |magic| return try machSections(data, magic, dwarf);
     if (std.mem.startsWith(u8, data, "MZ")) return try peSections(data, dwarf);
     var r = std.Io.Reader.fixed(data);
     const hdr = try std.elf.Header.read(&r);
@@ -96,4 +146,16 @@ pub fn source(a: std.mem.Allocator, data: Str, names: []const Str) !?std.debug.S
         }
     }
     return null;
+}
+
+test "Mach-O rejects zero length commands and PE validates its header pointer" {
+    var d: Dwarf = .{};
+    var data: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, data[0..4], std.macho.MH_MAGIC_64, .big);
+    std.mem.writeInt(u32, data[16..20], 1, .big);
+    std.mem.writeInt(u32, data[20..24], 8, .big);
+    try std.testing.expectError(error.InvalidMachO, sections(&data, &d, null));
+    @memcpy(data[0..2], "MZ");
+    std.mem.writeInt(u32, data[60..64], 0xfffffffe, .little);
+    try std.testing.expectError(error.InvalidSection, sections(&data, &d, null));
 }
