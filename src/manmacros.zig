@@ -46,6 +46,7 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
     }
     if (cmd.len == 0 or cmd.len > 2 or std.mem.findNone(u8, cmd, "BILR") != null) return null;
     const all = try args(a, input, if (cmd.len == 1) " " else "");
+    if (input.len == 0) return "";
     if (starts(cmd, "L") and terminal) {
         const first = if (cmd.len == 1) all else arg(&rest);
         return try std.mem.concat(a, u8, &.{ "\x60", first, "'", if (cmd.len > 1) try args(a, rest, "") else "" });
@@ -53,6 +54,40 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
     if (!terminal and cmd.len == 1) return try std.fmt.allocPrint(a, "\\f{c}{s}\\fP", .{ if (cmd[0] == 'L') @as(u8, '5') else cmd[0], all });
     return all;
 }
+fn terminalWidth(input: Str) usize {
+    var s = input;
+    var n: usize = 0;
+    while (s.len > 0) {
+        if (s[0] == '\\' and s.len > 1) {
+            const escape = s[1];
+            s = s[2..];
+            switch (escape) {
+                'f' => {
+                    if (s.len != 0) s = s[@min(s.len, if (s[0] == '(') @as(usize, 3) else 1)..];
+                    continue;
+                },
+                '&', '^', '|', '%' => continue,
+                '(' => s = s[@min(s.len, 2)..],
+                else => {},
+            }
+        } else {
+            const char = @import("utf.zig").decode(s) orelse break;
+            s = s[char.width..];
+        }
+        n += 1;
+    }
+    return n;
+}
+
+fn tagWidth(s: Str, previous: usize) usize {
+    if (starts(s, "\\w") and s.len > 3) {
+        const stop = std.mem.findScalar(u8, s[3..], s[2]) orelse return previous;
+        return terminalWidth(s[3..][0..stop]);
+    }
+    const width = std.fmt.parseInt(u16, std.mem.trimEnd(u8, s, "n"), 10) catch return previous;
+    return if (width == 0) 5 else width;
+}
+
 pub const Page = struct {
     title: Str = "",
     subtitle: Str = "",
@@ -66,6 +101,8 @@ pub const Page = struct {
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;
+        var width: usize = 5;
+        var paragraph_space = true;
         var before: [32]usize = undefined;
         var level: usize = 0;
         var table = false;
@@ -106,14 +143,19 @@ pub const Page = struct {
             }
             if (eq(cmd, "SH") or eq(cmd, "SS")) {
                 indent = 5;
+                width = 5;
+                paragraph_space = true;
                 level = 0;
-                try w.print(".fi\n.in 5n\n.sp\n.ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
+                if (!heading) try w.writeAll(".fi\n.in 5n\n.sp\n") else try w.writeAll(".fi\n.in 5n\n");
+                try w.print(".ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
                 heading = true;
                 continue;
             }
             if (eq(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
+                width = 5;
                 try w.print(".fi\n.in {d}n\n", .{indent});
-                if (!heading) try w.writeAll(".sp\n");
+                if (!heading and paragraph_space) try w.writeAll(".sp\n");
+                heading = true;
                 continue;
             }
             if (eq(cmd, "RS") or eq(cmd, "RE")) {
@@ -129,25 +171,39 @@ pub const Page = struct {
                 try w.print(".in {d}n\n", .{indent});
                 continue;
             }
+            if (eq(cmd, "TF")) {
+                width = terminalWidth(arg(&rest)) + 2;
+                paragraph_space = false;
+                continue;
+            }
+            if (eq(cmd, "PD")) {
+                paragraph_space = !eq(rest, "0");
+                continue;
+            }
             if (eq(cmd, "TP") or eq(cmd, "IP") or eq(cmd, "HP")) {
                 var label: Str = "";
                 if (eq(cmd, "IP")) label = arg(&rest);
-                const width = std.fmt.parseInt(u16, std.mem.trimEnd(u8, rest, "n"), 10) catch 5;
+                width = tagWidth(arg(&rest), width);
                 if (eq(cmd, "TP")) {
                     const raw_label = lines.next() orelse break;
                     label = raw_label;
                     if (starts(raw_label, ".")) {
                         var tag_rest = raw_label[1..];
                         const tag = arg(&tag_rest);
-                        label = (try inlineText(a, tag, tag_rest, terminal)) orelse raw_label;
+                        label = if (eq(tag, "EX") or (tag_rest.len == 0 and tag.len == 1 and std.mem.findScalar(u8, "LIB", tag[0]) != null))
+                            trim(lines.next() orelse break)
+                        else
+                            (try inlineText(a, tag, tag_rest, terminal)) orelse raw_label;
                     }
                 }
-                if (!heading) try w.writeAll(".sp\n");
-                try w.print(".in {d}n\n.ti {d}n\n", .{ indent + width, indent });
+                if (!heading and paragraph_space) try w.writeAll(".sp\n");
+                try w.print(".in {d}n\n", .{indent + width});
+                if (label.len > 0 or eq(cmd, "HP")) try w.print(".ti {d}n\n", .{indent});
                 if (label.len > 0) {
                     try w.print("\\&{s}", .{label});
-                    if (label.len >= width) try w.writeAll("\n.br\n") else {
-                        for (label.len..width) |_| try w.writeByte(' ');
+                    const used = terminalWidth(label);
+                    if (used >= width) try w.writeAll("\n.br\n") else {
+                        for (used..width) |_| try w.writeByte(' ');
                         try w.writeAll("\\c\n");
                     }
                 }
@@ -163,7 +219,9 @@ pub const Page = struct {
                 continue;
             }
             if (try inlineText(a, cmd, rest, terminal)) |str| {
+                if (terminal and str.len != 0) try w.writeAll(".nh\n");
                 if (str.len != 0) try w.print("\\&{s}{s}\n", .{ str, if (cmd.len == 1) @as(Str, "\\&") else "" });
+                if (terminal and str.len != 0) try w.writeAll(".hy 14\n");
                 heading = false;
                 continue;
             }
@@ -171,6 +229,20 @@ pub const Page = struct {
             try w.print("{s}\n", .{line});
         }
         page.body = output.written();
+        if (terminal) {
+            // The man macros disable terminal overstriking for inline fonts.
+            var plain = Io.Writer.Allocating.init(a);
+            var text = page.body;
+            while (text.len > 0) {
+                if (starts(text, "\\f") and text.len > 2) {
+                    text = text[@min(text.len, if (text[2] == '(') @as(usize, 5) else 3)..];
+                } else {
+                    try plain.writer.writeByte(text[0]);
+                    text = text[1..];
+                }
+            }
+            page.body = plain.written();
+        }
         return page;
     }
     fn banner(w: *Io.Writer, left: Str, middle: Str, right: Str) !void {
@@ -191,10 +263,12 @@ pub const Page = struct {
         while (true) {
             try out.writeAll(if (compact) "\n" else "\n\n\n");
             try banner(out, p.title, p.subtitle, p.title);
-            try out.writeAll(if (compact) "\n" else "\n\n\n\n\n");
+            const first = number == 1;
+            try out.writeAll(if (compact) "\n" else if (first) "\n\n\n\n\n" else "\n\n\n");
+            const capacity: usize = if (first) 50 else 52;
             var n: usize = 0;
             var blank = false;
-            while (rest.len > 0 and (compact or n < 50)) {
+            while (rest.len > 0 and (compact or n < capacity)) {
                 const stop = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
                 const line = rest[0..stop];
                 rest = rest[@min(rest.len, stop + 1)..];
@@ -205,9 +279,10 @@ pub const Page = struct {
             }
             if (compact) {
                 if (!blank) try out.writeByte('\n');
-            } else for (n..53) |_| try out.writeByte('\n');
+            } else for (n..capacity + 3) |_| try out.writeByte('\n');
             try banner(out, try std.fmt.allocPrint(a, "Page {d}", .{number}), p.manual, stamp);
             try out.writeAll(if (compact) "\n" else "\n\n\n");
+            rest = std.mem.trimStart(u8, rest, "\n");
             if (rest.len == 0) break;
             number += 1;
         }

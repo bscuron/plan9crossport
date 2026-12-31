@@ -99,3 +99,21 @@ see wonderful example hyphenation alphabetical
 ROFF
 compare nroff
 compare troff
+# Exercise the installed section 1 macros and fonts, including page breaks,
+# measured option labels, examples, nested font changes and empty paragraphs.
+export PLAN9="$(cd "$ref/.." && pwd)"
+for name in echo basename comm calendar hget look plot sleep tail cat seq p wintext; do
+    "$ref/man" -n 1 "$name" >"$tmp/want"
+    "$nine" man -n 1 "$name" >"$tmp/have"
+    cmp "$tmp/want" "$tmp/have"
+    "$(dirname "$nine")/man" -n 1 "$name" >"$tmp/have"
+    cmp "$tmp/want" "$tmp/have"
+done
+for name in lex fmt paint label; do
+    page="$PLAN9/man/man1/$name.1"
+    "$ref/troff" -N -man "$page" >"$tmp/want"
+    "$nine" troff -N -man "$page" >"$tmp/have"
+    cmp "$tmp/want" "$tmp/have"
+    "$(dirname "$nine")/troff" -N -man "$page" >"$tmp/have"
+    cmp "$tmp/want" "$tmp/have"
+done
