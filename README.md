@@ -790,14 +790,17 @@ python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
 python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
 ```
 
-Open `zig-out/rio.html` for side-by-side and difference views of 15 stages.
+Open `zig-out/rio.html` for side-by-side and difference views of 18 stages.
 The report includes the RGB mismatch count and bounding box at each step.
 Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
 the result. Both scripts use private 1280×800 Xvfb sessions and verify
 interactive rc output. The reference script runs the installed rio with
 `-term '9term -w rc -i'` and records xshove coordinates in `geometry.json`.
 It opens New from the background because X11 9term handles button three
-itself. The Windows test also opens New in terminal text. Hardware pointers
+itself. The Windows test also opens New in terminal text. Before comparing
+Hide and restore, the reference test sets the third terminal’s X11 icon
+label to `9term` to match Windows and keep the temporary path and hostname
+out of the menu. Both tests capture the actual menu pixels. Hardware pointers
 are excluded from these images. The Win32 smoke test checks the cursor
 handle separately.
 
