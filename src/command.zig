@@ -63,6 +63,7 @@ pub const Command = enum {
     sprog,
     dict,
     mkindex,
+    @"make.index",
     grep,
     g,
     wc,

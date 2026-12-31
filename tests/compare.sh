@@ -624,3 +624,12 @@ compare awd -bad
     "$ref/news" -a > "$tmp/ref"
     cmp "$tmp/ref" "$tmp/got"
 )
+printf '1\tIX red apple\n2\tIX red apple\n3\tIX %%begin red pear\n7\tIX %%end red pear\nii\tIX [hello]~world\n' > "$tmp/input"
+printf 'apple\tfruit\t%%also\n' > "$tmp/see.terms"
+(
+    launcher=$(cd "$(dirname "$nine")" && pwd)/9
+    cd "$tmp"
+    trap 'rm -f see.terms' EXIT
+    "$launcher" make.index input > got
+)
+cmp src/index-test.txt "$tmp/got"
