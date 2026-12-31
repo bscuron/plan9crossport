@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 
-def fixture():
+def fixture(symbols=False):
     data = bytearray(8192 + 64)
     def put(offset, fmt, *args):
         struct.pack_into("<" + fmt, data, offset, *args)
@@ -17,6 +17,22 @@ def fixture():
     put(120, "IIQQQQQQ", 1, 6, 8192, 8192, 8192, 64, 96, 4096)
     data[4096:4128] = bytes(range(32))
     data[8192:8208] = b"one\ntwo\0abc\0".ljust(16, b"\0")
+    if symbols:
+        data.extend(bytes(512))
+        put(40, "Q", 0x2100)
+        put(60, "HH", 5, 4)
+
+        def section(index, *fields):
+            put(0x2100 + index * 64, "IIQQQQIIQQ", *fields)
+
+        section(1, 1, 1, 6, 4096, 4096, 64, 0, 0, 1, 0)
+        section(2, 7, 2, 0, 0, 0x2060, 72, 3, 1, 8, 24)
+        section(3, 15, 3, 0, 0, 0x20b0, 16, 0, 0, 1, 0)
+        section(4, 23, 3, 0, 0, 0x20c0, 38, 0, 0, 1, 0)
+        put(0x2078, "IBBHQQ", 1, 18, 0, 1, 4096, 20)
+        put(0x2090, "IBBHQQ", 6, 17, 0, 1, 8192, 16)
+        put(0x20b0, "16s", b"\0main\0letters\0")
+        put(0x20c0, "38s", b"\0.text\0.symtab\0.strtab\0.shstrtab\0")
     return data
 
 
@@ -67,6 +83,10 @@ with tempfile.TemporaryDirectory() as temp:
                               check=True, capture_output=True)
         return proc.stdout, proc.stderr
 
+    (root / "symbols").write_bytes(fixture(symbols=True))
+    symbol_input = b"$S\nmain=X\nmain+2?4b\nletters?8C\nletters+4=a\nmain+1=z\nmain+20=a\n$q\n"
+    expected_symbols = capture([original], symbol_input, "symbols")
+    assert b"main+0x2?" in expected_symbols[0] and b"letters?" in expected_symbols[0]
     want = capture([original])
     for argv in [[bin_dir / "db"], [bin_dir / "9", "db"]]:
         got = capture(argv)
@@ -78,6 +98,7 @@ with tempfile.TemporaryDirectory() as temp:
                     if not row.startswith("  "):
                         print(row)
             raise AssertionError("db differs from reference")
+        assert capture(argv, symbol_input, "symbols") == expected_symbols
         raw = root / "sample"
         raw.write_bytes(b"A\x01\t\n")
         got = capture(argv, b"0?4C\n0?w 0\n", "sample")
