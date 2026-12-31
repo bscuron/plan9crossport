@@ -147,18 +147,21 @@ pub fn main(init: std.process.Init) !void {
     try send(w, 101);
     try visible(first, second, 2);
     std.debug.print("desktop switch passed\n", .{});
-    // Never close an unknown client, even if another program took focus.
-    if (GetForegroundWindow() != second) try send(w, 3);
-    for (0..100) |_| {
+    // Visibility changes precede foreground activation on Windows.
+    // Let the manager finish switching, then cycle to the test client.
+    for (0..100) |i| {
         if (GetForegroundWindow() == second) break;
+        if (i % 10 == 5) try send(w, 3);
         Sleep(50);
     } else return error.UnexpectedFocus;
-    try send(w, 4);
+    // A focus change while this request is queued must never close an
+    // unrelated application. Require the expected HWND in the manager too.
+    if (PostMessageW(w, 0x111, 4, @bitCast(@intFromPtr(second))) == 0) return error.PostFailed;
     for (0..100) |_| {
-        if ((IsWindow(first) != 0) != (IsWindow(second) != 0)) break;
+        if (IsWindow(first) == 0) return error.WrongClientClosed;
+        if (IsWindow(second) == 0) break;
         Sleep(50);
     } else return error.DeleteFailed;
-    const remaining = if (IsWindow(first) != 0) first else second;
     try send(w, 5);
     try visible(first, second, 0);
     try send(w, 7);
@@ -167,10 +170,8 @@ pub fn main(init: std.process.Init) !void {
         Sleep(50);
     } else return error.ExitFailed;
     if (!(try rio.wait(init.io)).success()) return error.RioFailed;
-    if (IsWindowVisible(remaining) == 0) return error.ExitRestoreFailed;
-    if (remaining == first) {
-        var after: Rect = undefined;
-        if (GetWindowRect(first, &after) == 0 or !std.meta.eql(before, after)) return error.GeometryNotRestored;
-    }
+    if (IsWindowVisible(first) == 0) return error.ExitRestoreFailed;
+    var after: Rect = undefined;
+    if (GetWindowRect(first, &after) == 0 or !std.meta.eql(before, after)) return error.GeometryNotRestored;
     std.debug.print("delete and exit restore passed\n", .{});
 }

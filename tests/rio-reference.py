@@ -1,0 +1,154 @@
+"""Record original plan9port rio on a private Xvfb using the Windows test gestures."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import subprocess as sp
+import tempfile
+import time
+
+visual = runpy.run_path(str(Path(__file__).with_name("rio-visual.py")))
+Screen = visual["Screen"]
+check = visual["check"]
+check_outline = visual["check_outline"]
+check_frame = visual["check_frame"]
+
+
+def exercise(screen, env, cwd):
+    rio = Path(env["PLAN9"]) / "bin/rio"
+    # Original rio grabs the server while tracking the red sweep outline.
+    # Keep this private display's XTest client responsive during the grab.
+    screen.xt.XTestGrabControl(screen.display, 1)
+    screen.x.XSync(screen.display, 0)
+    measurements = {}
+
+    def capture(name, *frames):
+        time.sleep(.1)
+        shot = screen.snapshot(name)
+        geometry = sp.check_output([rio.with_name("xshove")], env=env, cwd=cwd, timeout=5, text=True)
+        measurements[name] = geometry.splitlines()
+        print(geometry, end="", flush=True)
+        (screen.output / "geometry.json").write_text(json.dumps(measurements, indent=2) + "\n")
+        if frames:
+            rows = [row.split() for row in measurements[name]]
+            actual = sorted(tuple(map(int, row[1].split(","))) for row in rows)
+            expected = sorted((x + 4, y + 4, x + w - 4, y + h - 4) for x, y, w, h in frames)
+            check(actual == expected and len({row[0] for row in rows}) == len(frames),
+                  f"{name}: expected {expected}, got {actual}")
+            for i, frame in enumerate(frames):
+                check_frame(shot, *frame, i == len(frames) - 1)
+        return shot
+
+    proc = sp.Popen([rio, "-term", "9term -w rc -i"], cwd=cwd, env=env, stdin=sp.DEVNULL)
+    try:
+        time.sleep(1)
+        check(proc.poll() is None, "Original rio failed to start")
+        capture("01-desktop")
+        first = (40, 90, 570, 410)
+        second = (655, 215, 570, 410)
+        for i, (x, y, label) in enumerate(((40, 90, "first"), (655, 215, "second"))):
+            # Upstream 9term consumes button three over its text, so
+            # always request New on the desktop. The sweeps are identical.
+            screen.move(620, 110)
+            screen.button(3, True)
+            if not i:
+                screen.snapshot("02-menu")
+            screen.button(3, False)
+            # The original launches 9term before asking for its rectangle.
+            time.sleep(.6)
+            check_outline(screen.drag(3, x, y, 570, 410, "02-sweep-" + label), x, y, 570, 410)
+            time.sleep(.8)
+            screen.click(1, x + 200, y + 180)
+            screen.type(f"x=(rio {label}); echo $x>{label}.txt; echo $x\n")
+            output = cwd / (label + ".txt")
+            for _ in range(30):
+                expanded = output.is_file() and output.read_bytes() == f"rio {label}\n".encode()
+                if expanded:
+                    break
+                time.sleep(.1)
+            if i:
+                capture("04-pair", first, second)
+            else:
+                capture("03-first", first)
+            check(expanded, "Original rc list expansion failed in " + label + " terminal")
+        screen.move(632, 340)
+        screen.button(3, True)
+        screen.snapshot("04-menu-over-terminals")
+        screen.move(640, 510)
+        screen.button(3, False)
+        first = (60, 200, 570, 410)
+        check_outline(screen.drag(3, 330, 92, 20, 110, "05-moving"), *first)
+        capture("05-moved", second, first)
+        # The pointer starts two pixels inside the edge. Upstream rio
+        # sets the right edge to the final pointer coordinate, 1158.
+        second = (655, 215, 503, 410)
+        check_outline(screen.drag(1, 1223, 434, -65, 0, "06-resizing"), *second)
+        capture("06-resized", first, second)
+        screen.drag(3, 950, 100, 0, 18)
+        screen.click(3, 320, 310)
+        first = (115, 145, 430, 515)
+        check_outline(screen.drag(3, *first, "07-reshaping"), *first)
+        capture("07-reshaped", second, first)
+        screen.drag(3, 950, 100, 0, -18)
+        time.sleep(.6)
+        third = (170, 235, 315, 270)
+        check_outline(screen.drag(3, *third, "08-nested-sweep"), *third)
+        time.sleep(.8)
+        capture("08-nested", second, first, third)
+        sp.run([rio, "exit"], env=env, cwd=cwd, timeout=5, check=True)
+        check(proc.wait(timeout=5) == 0, "Original rio exit failed")
+        capture("reference-restored")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--plan9", type=Path, default=os.environ.get("PLAN9"))
+    args = parser.parse_args()
+    if not args.plan9 or not all((args.plan9 / "bin" / name).is_file() for name in
+                                 ("rio", "9term", "devdraw", "rc", "xshove")):
+        parser.error("Set PLAN9 or --plan9 to the original plan9port installation")
+    args.output.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(prefix="rio-ref-") as root:
+        cwd = Path(root)
+        auth = cwd / "auth"
+        auth.touch(mode=0o600)
+        (cwd / "ns").mkdir(mode=0o700)
+        # Xlib also reads XAUTHORITY in the Python process itself.
+        os.environ["XAUTHORITY"] = str(auth)
+        env = dict(DISPLAY=f":{9000 + secrets.randbelow(2500)}", XAUTHORITY=str(auth),
+                   PLAN9=str(args.plan9.resolve()), NAMESPACE=str(cwd / "ns"),
+                   PATH=str(args.plan9.resolve() / "bin") + os.pathsep + os.environ["PATH"],
+                   HOME=root, home=root, SHELL="/bin/sh", USER="rio", user="rio")
+        sp.run(["xauth", "add", env["DISPLAY"], ".", secrets.token_hex(16)], env=env, check=True)
+        server = sp.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1280x800x24",
+                           "-nolisten", "tcp", "-auth", auth], env=env)
+        try:
+            lock = Path("/tmp/.X" + env["DISPLAY"][1:] + "-lock")
+            for _ in range(50):
+                if server.poll() is not None:
+                    raise RuntimeError("Private Xvfb failed to start")
+                if lock.is_file() and lock.read_text().strip() == str(server.pid) and not sp.run(
+                        ["xdpyinfo"], env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode:
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("Private display not ready")
+            screen = Screen(env, args.output)
+            try:
+                exercise(screen, env, cwd)
+            finally:
+                screen.x.XCloseDisplay(screen.display)
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

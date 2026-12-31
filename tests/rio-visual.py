@@ -187,7 +187,7 @@ def exercise(screen, rio, env, wine):
     screen.move(632, 340)
     screen.button(3, True)
     overlay = screen.snapshot("04-menu-over-terminals")
-    check(overlay.color(594, 340) == "448844", "Menu hidden behind 9term")
+    check(overlay.color(603, 340) == "448844", "Menu hidden behind 9term")
     screen.move(640, 510)
     screen.button(3, False)
     # Button three moves a frame. Button one resizes an edge.
@@ -204,8 +204,8 @@ def exercise(screen, rio, env, wine):
     check_frame(resized, 60, 200, 570, 410, False)
     check_frame(resized, 655, 215, 503, 410, True)
     # The previous selection opens under the pointer. Each menu row
-    # is 18 pixels high. Drag from New to Reshape, then pick the first terminal.
-    screen.drag(3, 950, 100, 0, 18)
+    # is 16 pixels high. Drag from New to Reshape, then pick the first terminal.
+    screen.drag(3, 950, 100, 0, 16)
     screen.click(3, 320, 310)
     shaping = screen.drag(3, 115, 145, 430, 515, "07-reshaping")
     check_outline(shaping, 115, 145, 430, 515)
@@ -213,7 +213,7 @@ def exercise(screen, rio, env, wine):
     check_frame(shaped, 115, 145, 430, 515, True)
     # Open New from the first terminal. Both corners of the new sweep
     # lie over that same client so mouse capture must survive the drag.
-    screen.drag(3, 320, 310, 0, -18)
+    screen.drag(3, 320, 310, 0, -16)
     nested = screen.drag(3, 170, 235, 315, 270, "08-nested-sweep")
     check_outline(nested, 170, 235, 315, 270)
     time.sleep(1)

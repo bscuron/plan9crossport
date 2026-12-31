@@ -34,7 +34,7 @@ extern "user32" fn GetDC(HWND) callconv(.winapi) ?HDC;
 extern "user32" fn ReleaseDC(HWND, HDC) callconv(.winapi) i32;
 extern "user32" fn ValidateRect(HWND, ?*const Rect) callconv(.winapi) i32;
 extern "user32" fn FillRect(HDC, *const Rect, Handle) callconv(.winapi) i32;
-extern "user32" fn DrawFocusRect(HDC, *const Rect) callconv(.winapi) i32;
+extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn DrawTextW(HDC, Wide, i32, *Rect, u32) callconv(.winapi) i32;
 extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
@@ -50,7 +50,7 @@ extern "gdi32" fn SelectObject(HDC, Handle) callconv(.winapi) ?Handle;
 const labels = [_]Wide{ wide("New"), wide("Reshape"), wide("Move"), wide("Delete"), wide("Hide") };
 const desks = [_]Wide{ wide("One"), wide("Two"), wide("Three"), wide("Four"), wide("Five"), wide("Six"), wide("Seven"), wide("Eight"), wide("Nine"), wide("Ten"), wide("Eleven"), wide("Twelve") };
 const ids = [_]usize{ 1, 11, 10, 4, 5 };
-const row = 18;
+const row = 16;
 const Item = struct { label: [64:0]u16 = @splat(0), id: usize };
 const State = struct {
     mode: enum { idle, menu, aim, drag } = .idle,
@@ -62,7 +62,7 @@ const State = struct {
     sel: ?usize = null,
     x: i32 = 0,
     y: i32 = 0,
-    width: i32 = 88,
+    width: i32 = 71,
     height: i32 = 0,
     start: Point = .{ .x = 0, .y = 0 },
     end: Point = .{ .x = 0, .y = 0 },
@@ -72,7 +72,7 @@ const State = struct {
         item.* = .{ .id = id };
         const len = @min(item.label.len, std.mem.len(label));
         @memcpy(item.label[0..len], label[0..len]);
-        s.width = @max(s.width, @as(i32, @intCast(len)) * 8 + 14);
+        s.width = @max(s.width, @as(i32, @intCast(len)) * 9 + 8);
         s.n += 1;
     }
     fn hit(s: *State, p: Point) ?usize {
@@ -89,6 +89,35 @@ fn fill(dc: HDC, r: Rect, color: u32) void {
     _ = SetDCBrushColor(dc, color);
     _ = FillRect(dc, &r, GetStockObject(18));
 }
+extern "gdi32" fn SetPixelV(HDC, i32, i32, u32) callconv(.winapi) i32;
+const Subfont = @import("font.zig").Subfont;
+threadlocal var menu_font: Subfont = undefined;
+pub fn loadMenuFont(a: std.mem.Allocator) !void {
+    menu_font = try Subfont.load(a, @embedFile("font/fixed/9x15B.0000"));
+}
+pub fn releaseMenuFont() void {
+    menu_font.bits.deinit();
+}
+// Use the same 9x15bold glyphs as the X11 fallback. Native DrawText
+// handles labels outside this Latin-1 bitmap.
+fn bitmapLabel(dc: HDC, label: []const u16, top: i32, color: u32) bool {
+    for (label) |ch| if (ch > 255) return false;
+    var x = @divTrunc(state.width - @as(i32, @intCast(label.len)) * 9, 2);
+    for (label) |ch| {
+        const m = menu_font.table[@as(usize, ch) * 6 ..];
+        const start = std.mem.readInt(u16, m[0..2], .little);
+        const end = std.mem.readInt(u16, m[6..8], .little);
+        const bearing: i8 = @bitCast(m[4]);
+        for (m[2]..m[3]) |y| {
+            for (start..end) |col| {
+                if (menu_font.bits.pixel(.{ .x = @intCast(col), .y = @intCast(y) }) != 0)
+                    _ = SetPixelV(dc, x + bearing + @as(i32, @intCast(col - start)), top + 1 + @as(i32, @intCast(y)), color);
+            }
+        }
+        x += m[5];
+    }
+    return true;
+}
 fn paint(menu: HWND) void {
     const dc = GetDC(menu) orelse return;
     defer _ = ReleaseDC(menu, dc);
@@ -102,7 +131,9 @@ fn paint(menu: HWND) void {
         const top = 2 + @as(i32, @intCast(i)) * row;
         var r = Rect{ .left = 2, .top = top, .right = state.width - 2, .bottom = top + row };
         fill(dc, r, if (state.sel == i) 0x448844 else 0xe9ffe9);
-        _ = SetTextColor(dc, if (state.sel == i) 0xe9ffe9 else 0);
+        const ink: u32 = if (state.sel == i) 0xe9ffe9 else 0;
+        if (bitmapLabel(dc, std.mem.sliceTo(&item.label, 0), top, ink)) continue;
+        _ = SetTextColor(dc, ink);
         _ = DrawTextW(dc, &item.label, -1, &r, 0x825);
     }
 }
@@ -134,11 +165,11 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
     }
     if (state.n == 0) return;
     state.height = @intCast(state.n * row + 4);
-    state.x = std.math.clamp(p.x - @divTrunc(state.width, 2), 0, @max(0, area.right - state.width));
+    state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), 0, @max(0, area.right - state.width));
     // Like rio/grab.c, place the last selection under the mouse, even
     // when the screen edge forces the popup away from its usual origin.
     const index = @min(if (button == 0x207) @as(usize, ui.desktop) else last_action, state.n - 1);
-    const offset = 2 + row / 2 + @as(i32, @intCast(index)) * row;
+    const offset = row / 2 + @as(i32, @intCast(index)) * row;
     state.y = std.math.clamp(p.y - offset, 0, @max(0, area.bottom - state.height));
     state.sel = index;
     var pos = Point{ .x = state.x, .y = state.y };
@@ -152,13 +183,52 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
     };
     paint(state.popup.?);
 }
-fn outline(host: HWND) void {
-    const dc = GetDC(host) orelse return;
-    defer _ = ReleaseDC(host, dc);
-    _ = DrawFocusRect(dc, &state.rectangle());
+// Four nonactivating, topmost strips remain visible over native clients.
+// Unlike XOR drawing, moving or cancelling never changes client pixels.
+threadlocal var edges: [4]?HWND = @splat(null);
+const edge_class = wide("Plan9RioOutline");
+fn edgeProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
+    if (msg == 0x84) return -1; // HTTRANSPARENT
+    if (msg == 20) return 1;
+    if (msg != 15) return DefWindowProcW(hwnd, msg, w, l);
+    if (GetDC(hwnd)) |dc| {
+        defer _ = ReleaseDC(hwnd, dc);
+        var rect: Rect = undefined;
+        if (GetClientRect(hwnd, &rect) != 0) fill(dc, rect, 0x0000dd);
+    }
+    _ = ValidateRect(hwnd, null);
+    return 0;
 }
-fn cancel(host: HWND) void {
-    if (state.mode == .drag) outline(host);
+pub fn clearOutline() void {
+    for (&edges) |*edge| {
+        const hwnd = edge.* orelse continue;
+        edge.* = null;
+        _ = DestroyWindow(hwnd);
+    }
+}
+pub fn preview(host: HWND, x: i32, y: i32, width: i32, height: i32) void {
+    if (width <= 0 or height <= 0) return clearOutline();
+    const instance = GetModuleHandleW(null) orelse return;
+    if (edges[0] == null) _ = RegisterClassW(&.{ .instance = instance, .name = edge_class, .proc = edgeProc });
+    const dx = @min(width, 4);
+    const dy = @min(height, 4);
+    const boxes = [_][4]i32{
+        .{ x, y, width, dy },  .{ x, y + height - dy, width, dy },
+        .{ x, y, dx, height }, .{ x + width - dx, y, dx, height },
+    };
+    for (&edges, boxes) |*edge, b| {
+        if (edge.* == null) edge.* = CreateWindowExW(0x080000a8, edge_class, wide(""), 0x80000000, b[0], b[1], b[2], b[3], host, null, instance, null) orelse return clearOutline();
+        _ = SetWindowPos(edge.*.?, null, b[0], b[1], b[2], b[3], 0x54);
+    }
+}
+fn outline(host: HWND) void {
+    const r = state.rectangle();
+    var p = Point{ .x = r.left, .y = r.top };
+    _ = ClientToScreen(host, &p);
+    preview(host, p.x, p.y, r.right - r.left, r.bottom - r.top);
+}
+fn cancel(_: HWND) void {
+    clearOutline();
     state.mode = .idle;
     if (state.popup) |menu| {
         _ = DestroyWindow(menu);
@@ -255,7 +325,6 @@ fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
         return 0;
     }
     if ((msg == 0x200 or msg == 0x205) and state.mode == .drag) {
-        outline(host);
         var area: Rect = undefined;
         _ = GetClientRect(host, &area);
         state.end = .{ .x = std.math.clamp(p.x, 0, area.right), .y = std.math.clamp(p.y, 0, area.bottom) };

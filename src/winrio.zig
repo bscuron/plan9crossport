@@ -126,7 +126,49 @@ const Box = struct {
     }
 };
 const Saved = struct { style: u32, ex: u32, r: Rect };
-const Drag = struct { frame: HWND, base: Box, anchor: Point, left: bool, right: bool, top: bool, bottom: bool };
+const corner = 25;
+const Drag = struct {
+    frame: HWND,
+    base: Box,
+    anchor: Point,
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+    pulled: bool = false,
+
+    fn rect(d: *Drag, p: Point) Box {
+        var b = d.base;
+        if (!(d.left or d.right or d.top or d.bottom)) {
+            b.x += p.x - d.anchor.x;
+            b.y += p.y - d.anchor.y;
+            return b;
+        }
+        // rio/grab.c pullcalc keeps a stationary click from changing the
+        // size. Once the pointer leaves the border, the edge follows it
+        // directly, even if the press was a few pixels inside the edge.
+        if (!d.pulled) {
+            const xoff = if (d.left) p.x - b.x else if (d.right) b.x + b.w - p.x else 0;
+            const yoff = if (d.top) p.y - b.y else if (d.bottom) b.y + b.h - p.y else 0;
+            const vertical_edge = d.anchor.x <= b.x + border or d.anchor.x >= b.x + b.w - border;
+            const xlimit: i32 = if (vertical_edge) border else corner;
+            const ylimit: i32 = if (vertical_edge) corner else border;
+            if (xoff >= 0 and xoff <= xlimit and yoff >= 0 and yoff <= ylimit) return b;
+            d.pulled = true;
+        }
+        if (d.left) {
+            const shift = @min(p.x - b.x, b.w - 64);
+            b.x += shift;
+            b.w -= shift;
+        } else if (d.right) b.w = p.x - b.x;
+        if (d.top) {
+            const shift = @min(p.y - b.y, b.h - 48);
+            b.y += shift;
+            b.h -= shift;
+        } else if (d.bottom) b.h = p.y - b.y;
+        return b;
+    }
+};
 const Client = struct {
     process: Handle,
     pid: u32,
@@ -497,6 +539,7 @@ const Manager = struct {
                 const c = m.client(m.current orelse return) orelse return;
                 if (!c.visible(m.desktop)) return;
                 const h = c.window() orelse return;
+                if (id == 4 and l != 0 and @as(usize, @bitCast(l)) != @intFromPtr(h)) return;
                 if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else if (id == 5) {
                     c.hidden = true;
                     c.show(false);
@@ -525,10 +568,10 @@ const Manager = struct {
         return null;
     }
     fn begin(m: *Manager, c: *Client, p: Point, resize: bool) void {
-        const h = c.window() orelse return;
+        _ = c.window() orelse return;
         const b = c.box;
-        const near_x = resize and (p.x < b.x + 16 or p.x >= b.x + b.w - 16);
-        const near_y = resize and (p.y < b.y + 16 or p.y >= b.y + b.h - 16);
+        const near_x = resize and (p.x <= b.x + corner or p.x >= b.x + b.w - corner);
+        const near_y = resize and (p.y <= b.y + corner or p.y >= b.y + b.h - corner);
         const horiz = resize and (near_x or !near_y);
         const vert = resize and (near_y or !near_x);
         const left = p.x < b.x + @divTrunc(b.w, 2);
@@ -537,7 +580,7 @@ const Manager = struct {
         captureForeground(m.host orelse return);
         _ = SetCapture(m.host orelse return);
         cursor(if (!resize) @as(usize, 32646) else if (!vert) @as(usize, 32644) else if (!horiz) @as(usize, 32645) else if (left == top) @as(usize, 32642) else @as(usize, 32643));
-        m.update(h);
+        ui.preview(m.host.?, b.x, b.y, b.w, b.h);
     }
     // Some Wine X11 drivers leave capture set but deliver a fresh press
     // over a client to that client. Check only the target-selection button
@@ -561,7 +604,6 @@ const Manager = struct {
     fn track(m: *Manager, host: HWND, msg: u32, w: usize, l: isize) bool {
         if (m.select == null and m.drag == null) return false;
         if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27)) {
-            if (m.drag) |drag| if (m.client(drag.frame)) |c| c.layout(host, drag.base);
             m.cancel();
             return true;
         }
@@ -615,32 +657,21 @@ const Manager = struct {
             }
             return true;
         }
-        const drag = m.drag.?;
+        const drag = &m.drag.?;
         const c = m.client(drag.frame) orelse {
             m.cancel();
             return true;
         };
-        var b = drag.base;
-        const dx = p.x - drag.anchor.x;
-        const dy = p.y - drag.anchor.y;
-        if (drag.left) {
-            const shift = @min(dx, b.w - 64);
-            b.x += shift;
-            b.w -= shift;
-        } else if (drag.right) b.w += dx;
-        if (drag.top) {
-            const shift = @min(dy, b.h - 48);
-            b.y += shift;
-            b.h -= shift;
-        } else if (drag.bottom) b.h += dy;
-        if (!(drag.left or drag.right or drag.top or drag.bottom)) {
-            b.x += dx;
-            b.y += dy;
-        }
-        c.layout(host, b);
-        if (msg == 0x202 or msg == 0x205 or msg == 0x208) {
+        const b = drag.rect(p);
+        if (msg == 0x200) {
+            const box = b.fit(host);
+            ui.preview(host, box.x, box.y, box.w, box.h);
+        } else {
             m.cancel();
-            if (c.window()) |h| m.focus(h);
+            if (msg == 0x202 or msg == 0x205 or msg == 0x208) {
+                c.layout(host, b);
+                if (c.window()) |h| m.focus(h);
+            }
         }
         return true;
     }
@@ -649,6 +680,7 @@ const Manager = struct {
         m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
         m.drag = null;
+        ui.clearOutline();
         _ = ReleaseCapture();
         cursor(32512);
     }
@@ -742,6 +774,8 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     }
     if (FindWindowW(class_name, title) != null) return error.AlreadyRunning;
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
+    try ui.loadMenuFont(a);
+    defer ui.releaseMenuFont();
     var cls = Class{ .instance = instance, .cursor = LoadCursorW(null, @ptrFromInt(32512)) };
     if (RegisterClassW(&cls) == 0) return error.RegisterClass;
     cls.name = frame_class;
@@ -779,4 +813,12 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
         _ = DispatchMessageW(&msg);
     }
     return 0;
+}
+
+test "respect original rio edge offset only until the pointer leaves the border" {
+    const b = Box{ .x = 655, .y = 215, .w = 570, .h = 410 };
+    var drag = Drag{ .frame = @ptrFromInt(1), .base = b, .anchor = .{ .x = 1223, .y = 434 }, .left = false, .right = true, .top = false, .bottom = false };
+    try std.testing.expectEqual(b, drag.rect(drag.anchor));
+    try std.testing.expectEqual(503, drag.rect(.{ .x = 1158, .y = 434 }).w);
+    try std.testing.expectEqual(568, drag.rect(drag.anchor).w);
 }

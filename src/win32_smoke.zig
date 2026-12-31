@@ -127,6 +127,25 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 399, 120) == 0 and GetPixel(dc, 398, 120) == 0xeaffff and GetPixel(dc, 400, 120) == 0xeaffff) break;
     } else return error.AcmeMissingDivider;
+    // New in the right-hand column adds a second file tag halfway
+    // between the bottom of the column tag and the bottom of the client.
+    try t.expect(PostMessageW(h, 0x102, 14, 0) != 0);
+    for (0..100) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 790, 315) == 0 and GetPixel(dc, 790, 316) == 0xffffea and GetPixel(dc, 390, 316) == 0xeaffff) break;
+    } else return error.AcmeMissingFileTag;
+    // Move the right column's square 120 pixels across the client.
+    try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 405) != 0);
+    try t.expect(PostMessageW(h, 0x200, 1, (21 << 16) | 525) != 0);
+    try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 525) != 0);
+    for (0..100) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 519, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
+    } else return error.AcmeDividerDidNotMove;
     try t.expect(SetWindowPos(h, null, 0, 0, 580, 400, 6) != 0);
     // Allow late namespace errors to surface before closing.
     try t.expectEqual(258, WaitForSingleObject(editor.id.?, 500));
@@ -171,7 +190,10 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
     // Save once, replace the entire buffer, undo, redo and undo again,
     // then append Unicode input and save a second time.
-    for ([_]u16{ '!', 19, 1, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x102, '!', 0) != 0);
+    // A close request with unsaved changes must leave the editor open.
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    for ([_]u16{ 19, 1, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     const new_file = "new α.txt";
     const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
     defer t.allocator.free(path);
