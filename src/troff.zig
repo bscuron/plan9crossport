@@ -236,6 +236,8 @@ const Formatter = struct {
     style: Style = .{},
     prev: Style = .{},
     fill: bool = true,
+    hy: u8 = 1,
+    patterns: @import("troff/hyphen.zig") = .{},
     adjust: Adjust = .both,
     spacing: i64 = 120,
     length: i64 = 4680,
@@ -272,6 +274,7 @@ const Formatter = struct {
     }
     fn init(f: *Formatter) !void {
         if (f.terminal()) {
+            f.hy = 0;
             f.spacing = 1;
             f.length = 65;
         }
@@ -538,17 +541,72 @@ const Formatter = struct {
         f.pending = 0;
         f.line.clearRetainingCapacity();
     }
+    fn hyphenate(f: *Formatter, room: i64) !usize {
+        const glyphs = f.word.items;
+        if (f.hy == 0 or glyphs.len < 5 or glyphs.len > 498) return 0;
+        if (f.hy & 2 != 0) {
+            const until = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
+            if (until - f.d.y <= f.spacing) return 0;
+        }
+        var letters: [498]u8 = undefined;
+        var start: usize = 0;
+        var end: usize = 0;
+        for (glyphs, 0..) |g, i| {
+            if (g.code.len != 1 or !std.ascii.isAlphabetic(g.code[0])) {
+                if (end == 0) start = i + 1;
+                continue;
+            }
+            if (end != 0 and end != i) return 0;
+            letters[i] = std.ascii.toLower(g.code[0]);
+            end = i + 1;
+        }
+        if (end < start + 5) return 0;
+        var points: [498]bool = @splat(false);
+        try f.patterns.breaks(f.d.a, letters[start..end], points[start..end]);
+        var width: i64 = 0;
+        var split: usize = 0;
+        for (glyphs, 1..) |g, i| {
+            width += g.width + g.gap;
+            if (i >= end - 1 or width >= room) break;
+            if (!points[i] or i < start + 2 or (i == start + 2 and f.hy & 8 != 0) or (i == end - 2 and f.hy & 4 != 0)) continue;
+            const hy = try f.d.width(g.style, "hy", true);
+            if (width + hy <= room) split = i;
+        }
+        return split;
+    }
+
+    fn putWord(f: *Formatter, word: []Glyph) !void {
+        word[0].word = f.position > 0 and f.pending != 0;
+        word[0].gap += f.pending;
+        try f.line.appendSlice(f.d.a, word);
+        for (word) |g| f.position += g.width + g.gap;
+        f.pending = 0;
+    }
+
     fn appendWord(f: *Formatter) !void {
         if (f.word.items.len == 0) return;
-        var width: i64 = 0;
-        for (f.word.items) |g| width += g.width + g.gap;
-        if (f.fill and f.center == 0 and f.line.items.len > 0 and (f.temp orelse f.indent) + f.position + f.pending + width > f.length) try f.flush(true);
-        f.word.items[0].word = f.position > 0 and f.pending != 0;
-        f.word.items[0].gap += f.pending;
-        try f.line.appendSlice(f.d.a, f.word.items);
+        if (f.fill and f.center == 0) {
+            var width: i64 = 0;
+            for (f.word.items) |g| width += g.width + g.gap;
+            const left = f.length - (f.temp orelse f.indent) - f.position;
+            if (width + f.pending > left) {
+                const space = try f.d.width(f.style, " ", false);
+                const cut = if (left > 3 * space or f.position == 0) try f.hyphenate(left - f.pending) else 0;
+                if (cut != 0) {
+                    const word = f.word.items;
+                    const style = word[cut - 1].style;
+                    const hy = try f.d.width(style, "hy", true);
+                    try f.putWord(word[0..cut]);
+                    try f.line.append(f.d.a, .{ .style = style, .code = "hy", .width = hy, .special = true });
+                    f.position += hy;
+                    std.mem.copyForwards(Glyph, word[0 .. word.len - cut], word[cut..]);
+                    f.word.items.len -= cut;
+                }
+                if (f.line.items.len != 0) try f.flush(true);
+            }
+        }
+        try f.putWord(f.word.items);
         f.word.clearRetainingCapacity();
-        f.position += width + f.pending;
-        f.pending = 0;
     }
     fn add(f: *Formatter, code: Str, special: bool) !void {
         try f.word.append(f.d.a, .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special) });
@@ -698,6 +756,11 @@ const Formatter = struct {
             return f.file(path, depth + 1);
         }
         const arg = takeWord(&line_text);
+        if (eq(cmd, "hw")) return f.patterns.add(f.d.a, trim(line_input[3..]));
+        if (eq(cmd, "hy") or eq(cmd, "nh")) {
+            f.hy = if (eq(cmd, "nh")) 0 else if (arg.len == 0) 1 else @intCast(std.math.clamp(f.value(arg, 'u'), 0, 255));
+            return;
+        }
         if (eq(cmd, "it")) {
             f.input_left = f.value(arg, 'u');
             f.input_macro = takeWord(&line_text);
@@ -912,6 +975,8 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     try f.init();
     try f.strings.put(a, "9", root);
     if (terminal) {
+        f.hy = 14;
+        for (&f.tabs, 1..) |*tab, i| tab.* = @intCast(i * 5);
         f.d.offset = 5;
         f.d.page_len = 1000000;
     }
