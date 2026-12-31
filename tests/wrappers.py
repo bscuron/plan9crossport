@@ -186,3 +186,19 @@ with tempfile.TemporaryDirectory() as home:
     compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in scripts).encode())
     integrals = ["int sub 0 sup inf x", "int sub alpha", "int sup n", "fat x + fat y"]
     compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in integrals).encode())
+    sizes = ["size +2 x", "size 12 {x sup 2}", "size 14 x sup 2", "size -2 {size 12 y}",
+             "size 9 {size 15 x}", "gsize +1", "x sub i sup 2", "gsize 15", "gfont B",
+             "x sup 3", "size +2 x", "sqrt { x sup 2 + y }", "sum from i to n x sub i",
+             "int sub 0 sup inf x"]
+    data = "".join(f".EQ\n{x}\n.EN\n" for x in sizes).encode()
+    for flags in [(), ("-p2",), ("-s12",), ("-s15", "-p4"), ("-Tutf", "-m8"), ("-Tcat",), ("-Taps",)]:
+        compare("eqn", *flags, data=data)
+    compare("eqn", data=b".EQ\ngsize 12\ndelim $$\n.EN\n$x$ plus $y$.\n")
+    displays = ["left ( x right )", "left [ x over y right ]", "left { x right }", "left none x right |",
+                "left floor x right floor", "left ( x", "left ( x right none",
+                "left ( left | a right | + b right )", "left { pile {a above b above c above d} right }",
+                "x mark = y", "lineup = 2", "x lineup = z", "x", "lineup", "lineup x",
+                "space 3m mark {x over y}", "lineup = 2"]
+    data = "".join(f".EQ\n{x}\n.EN\n" for x in displays).encode()
+    compare("eqn", data=data)
+    compare("eqn", "-Tutf", "-s12", data=data)
