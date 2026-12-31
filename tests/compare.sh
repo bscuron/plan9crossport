@@ -100,6 +100,14 @@ test -d "$tmp/d/sub"
 test "$(find "$tmp/d" -perm 0700 | wc -l)" -eq 2
 compare mkdir -p "$tmp/d/sub"
 compare rm -f "$tmp/absent"
+compare test 010 -eq 0x8
+compare test ! -d "$tmp/input" -a -s "$tmp/input"
+compare test -e "$tmp/absent" -o -r "$tmp/input"
+compare test -n x -a "(" -z "" -o -f . ")"
+compare test -w "$tmp/input"
+compare test -x .
+compare test "$tmp/input" -ot "$tmp/input"
+compare test bad operator
 mkdir "$tmp/remove"
 ln -s "$tmp/d" "$tmp/remove/link"
 "$nine" rm -r "$tmp/remove"
