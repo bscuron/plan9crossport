@@ -1,0 +1,239 @@
+// X11 rio's button menus and New sweep on the Windows work area.
+const std = @import("std");
+const win = std.os.windows;
+const HWND = win.HWND;
+const Handle = win.HANDLE;
+const HDC = win.HDC;
+const Wide = [*:0]const u16;
+const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+const menu_class = wide("Plan9RioMenu");
+pub const Ui = struct { desktop: u8, count: u8, active: ?HWND, hidden: []const HWND };
+const Point = extern struct { x: i32, y: i32 };
+const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const Class = extern struct {
+    style: u32 = 0,
+    proc: *const fn (HWND, u32, usize, isize) callconv(.winapi) isize = menuProc,
+    extra: i32 = 0,
+    window_extra: i32 = 0,
+    instance: win.HINSTANCE,
+    icon: ?Handle = null,
+    cursor: ?Handle = null,
+    background: ?Handle = null,
+    menu: ?Wide = null,
+    name: Wide = menu_class,
+};
+extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?win.HINSTANCE;
+extern "user32" fn RegisterClassW(*const Class) callconv(.winapi) u16;
+extern "user32" fn CreateWindowExW(u32, Wide, Wide, u32, i32, i32, i32, i32, ?HWND, ?Handle, win.HINSTANCE, ?*anyopaque) callconv(.winapi) ?HWND;
+extern "user32" fn DestroyWindow(HWND) callconv(.winapi) i32;
+extern "user32" fn DefWindowProcW(HWND, u32, usize, isize) callconv(.winapi) isize;
+extern "user32" fn GetWindowTextW(HWND, [*]u16, i32) callconv(.winapi) i32;
+extern "user32" fn GetClientRect(HWND, *Rect) callconv(.winapi) i32;
+extern "user32" fn ClientToScreen(HWND, *Point) callconv(.winapi) i32;
+extern "user32" fn GetDC(HWND) callconv(.winapi) ?HDC;
+extern "user32" fn ReleaseDC(HWND, HDC) callconv(.winapi) i32;
+extern "user32" fn ValidateRect(HWND, ?*const Rect) callconv(.winapi) i32;
+extern "user32" fn FillRect(HDC, *const Rect, Handle) callconv(.winapi) i32;
+extern "user32" fn DrawFocusRect(HDC, *const Rect) callconv(.winapi) i32;
+extern "user32" fn DrawTextW(HDC, Wide, i32, *Rect, u32) callconv(.winapi) i32;
+extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
+extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
+extern "user32" fn SendMessageW(HWND, u32, usize, isize) callconv(.winapi) isize;
+extern "user32" fn LoadCursorW(?win.HINSTANCE, *const anyopaque) callconv(.winapi) ?Handle;
+extern "user32" fn SetCursor(?Handle) callconv(.winapi) ?Handle;
+extern "gdi32" fn GetStockObject(i32) callconv(.winapi) Handle;
+extern "gdi32" fn SetDCBrushColor(HDC, u32) callconv(.winapi) u32;
+extern "gdi32" fn SetTextColor(HDC, u32) callconv(.winapi) u32;
+extern "gdi32" fn SetBkMode(HDC, i32) callconv(.winapi) i32;
+extern "gdi32" fn SelectObject(HDC, Handle) callconv(.winapi) ?Handle;
+const labels = [_]Wide{ wide("New"), wide("Reshape"), wide("Move"), wide("Delete"), wide("Hide") };
+const desks = [_]Wide{ wide("One"), wide("Two"), wide("Three"), wide("Four"), wide("Five"), wide("Six"), wide("Seven"), wide("Eight"), wide("Nine"), wide("Ten"), wide("Eleven"), wide("Twelve") };
+const ids = [_]usize{ 1, 11, 10, 4, 5 };
+const row = 18;
+const Item = struct { label: [64:0]u16 = @splat(0), id: usize };
+const State = struct {
+    mode: enum { idle, menu, aim, drag } = .idle,
+    popup: ?HWND = null,
+    button: u32 = 0,
+    items: [128]Item = undefined,
+    n: usize = 0,
+    sel: ?usize = null,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: i32 = 88,
+    height: i32 = 0,
+    start: Point = .{ .x = 0, .y = 0 },
+    end: Point = .{ .x = 0, .y = 0 },
+    fn add(s: *State, label: Wide, id: usize) void {
+        if (s.n >= s.items.len) return;
+        const item = &s.items[s.n];
+        item.* = .{ .id = id };
+        const len = @min(item.label.len, std.mem.len(label));
+        @memcpy(item.label[0..len], label[0..len]);
+        s.width = @max(s.width, @as(i32, @intCast(len)) * 8 + 14);
+        s.n += 1;
+    }
+    fn hit(s: *State, p: Point) ?usize {
+        if (p.x < s.x or p.x >= s.x + s.width or p.y < s.y + 2 or p.y >= s.y + s.height - 2) return null;
+        return @intCast(@divTrunc(p.y - s.y - 2, row));
+    }
+    fn rectangle(s: *State) Rect {
+        return .{ .left = @min(s.start.x, s.end.x), .top = @min(s.start.y, s.end.y), .right = @max(s.start.x, s.end.x), .bottom = @max(s.start.y, s.end.y) };
+    }
+};
+threadlocal var state: State = .{};
+fn fill(dc: HDC, r: Rect, color: u32) void {
+    _ = SetDCBrushColor(dc, color);
+    _ = FillRect(dc, &r, GetStockObject(18));
+}
+fn paint(menu: HWND) void {
+    const dc = GetDC(menu) orelse return;
+    defer _ = ReleaseDC(menu, dc);
+    const old = SelectObject(dc, GetStockObject(17));
+    defer if (old) |f| {
+        _ = SelectObject(dc, f);
+    };
+    _ = SetBkMode(dc, 1);
+    fill(dc, .{ .left = 0, .top = 0, .right = state.width, .bottom = state.height }, 0x88cc88);
+    for (state.items[0..state.n], 0..) |*item, i| {
+        const top = 2 + @as(i32, @intCast(i)) * row;
+        var r = Rect{ .left = 2, .top = top, .right = state.width - 2, .bottom = top + row };
+        fill(dc, r, if (state.sel == i) 0x448844 else 0xe9ffe9);
+        _ = SetTextColor(dc, if (state.sel == i) 0xe9ffe9 else 0);
+        _ = DrawTextW(dc, &item.label, -1, &r, 0x825);
+    }
+}
+fn menuProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
+    if (msg == 15) {
+        paint(hwnd);
+        _ = ValidateRect(hwnd, null);
+        return 0;
+    }
+    if (msg == 20) return 1;
+    return DefWindowProcW(hwnd, msg, w, l);
+}
+fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
+    const instance = GetModuleHandleW(null) orelse return;
+    _ = RegisterClassW(&.{ .instance = instance });
+    var area: Rect = undefined;
+    if (GetClientRect(host, &area) == 0) return;
+    state = .{ .button = button };
+    if (button == 0x207) {
+        for (desks[0..@min(ui.count, desks.len)], 0..) |name, i| state.add(name, 101 + i);
+    } else {
+        for (labels, ids) |name, id| state.add(name, id);
+        for (ui.hidden, 0..) |h, i| {
+            if ((state.n + 1) * row + 4 > area.bottom) break;
+            var text: [64:0]u16 = undefined;
+            const n = GetWindowTextW(h, &text, 64);
+            state.add(if (n > 0) &text else wide("Untitled"), 201 + i);
+        }
+    }
+    if (state.n == 0) return;
+    state.height = @intCast(state.n * row + 4);
+    state.x = std.math.clamp(p.x - @divTrunc(state.width, 2), 0, @max(0, area.right - state.width));
+    state.y = std.math.clamp(p.y - 2 - row / 2, 0, @max(0, area.bottom - state.height));
+    state.sel = state.hit(p);
+    var pos = Point{ .x = state.x, .y = state.y };
+    _ = ClientToScreen(host, &pos);
+    _ = SetCapture(host);
+    state.mode = .menu;
+    state.popup = CreateWindowExW(0x08000088, menu_class, wide(""), 0x90000000, pos.x, pos.y, state.width, state.height, host, null, instance, null) orelse {
+        cancel(host);
+        return;
+    };
+    paint(state.popup.?);
+}
+fn outline(host: HWND) void {
+    const dc = GetDC(host) orelse return;
+    defer _ = ReleaseDC(host, dc);
+    _ = DrawFocusRect(dc, &state.rectangle());
+}
+fn cancel(host: HWND) void {
+    if (state.mode == .drag) outline(host);
+    state.mode = .idle;
+    if (state.popup) |menu| {
+        _ = DestroyWindow(menu);
+        state.popup = null;
+    }
+    _ = ReleaseCapture();
+    _ = SetCursor(LoadCursorW(null, @ptrFromInt(32512)));
+}
+fn coord(v: usize) i32 {
+    return @as(i16, @bitCast(@as(u16, @truncate(v))));
+}
+fn pack(rect: Rect) isize {
+    if (@sizeOf(usize) < 8) return 0;
+    var bits: usize = 0;
+    inline for (.{ rect.bottom, rect.right, rect.top, rect.left }) |v| bits = (bits << 16) | @as(u16, @intCast(v));
+    return @bitCast(bits);
+}
+pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
+    const bits: usize = @bitCast(l);
+    const p = Point{ .x = coord(bits), .y = coord(bits >> 16) };
+    if (msg == 20 or msg == 15) {
+        var r: Rect = undefined;
+        if (GetClientRect(host, &r) != 0) {
+            if (GetDC(host)) |dc| {
+                fill(dc, r, 0x4d4d4d);
+                _ = ReleaseDC(host, dc);
+            }
+        }
+        if (msg == 15) _ = ValidateRect(host, null);
+        return 1;
+    }
+    if (state.mode == .idle) {
+        if (msg != 0x204 and msg != 0x207) return null;
+        open(host, msg, p, ui);
+        return 0;
+    }
+    if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27) or msg == 0x201) {
+        cancel(host);
+        return 0;
+    }
+    if (state.mode == .menu) {
+        if (msg == 0x200) {
+            const sel = state.hit(p);
+            if (sel != state.sel) {
+                state.sel = sel;
+                if (state.popup) |menu| paint(menu);
+            }
+            return 0;
+        }
+        if (msg != state.button + 1) return null;
+        const sel = state.hit(p);
+        const id = if (sel) |index| state.items[index].id else 0;
+        cancel(host);
+        if (id == 1) {
+            state.mode = .aim;
+            _ = SetCapture(host);
+            _ = SetCursor(LoadCursorW(null, @ptrFromInt(32515)));
+        } else if (id != 0) _ = SendMessageW(host, 0x111, id, -1);
+        return 0;
+    }
+    if (msg == 0x20) {
+        _ = SetCursor(LoadCursorW(null, @ptrFromInt(32515)));
+        return 1;
+    }
+    if (msg == 0x204 and state.mode == .aim) {
+        state.start = p;
+        state.end = p;
+        state.mode = .drag;
+        outline(host);
+        return 0;
+    }
+    if ((msg == 0x200 or msg == 0x205) and state.mode == .drag) {
+        outline(host);
+        var area: Rect = undefined;
+        _ = GetClientRect(host, &area);
+        state.end = .{ .x = std.math.clamp(p.x, 0, area.right), .y = std.math.clamp(p.y, 0, area.bottom) };
+        if (msg == 0x205) {
+            const rect = state.rectangle();
+            state.mode = .idle;
+            cancel(host);
+            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= 48 and rect.bottom - rect.top >= 32) _ = SendMessageW(host, 0x111, 1, pack(rect));
+        } else outline(host);
+        return 0;
+    }
+    return null;
+}
