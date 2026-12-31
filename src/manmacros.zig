@@ -137,6 +137,7 @@ fn tagWidth(s: Str, previous: usize) usize {
 
 pub const Page = struct {
     preamble: bool = false,
+    device_title: Str = "",
     title: Str = "",
     subtitle: Str = "",
     manual: Str = "Plan 9",
@@ -145,7 +146,7 @@ pub const Page = struct {
         var page = Page{};
         var output = Io.Writer.Allocating.init(a);
         const w = &output.writer;
-        try w.writeAll(if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.in 3.6m\n.nr PD 1\n");
+        try w.writeAll(if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.nr PD 1\n");
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;
@@ -194,8 +195,8 @@ pub const Page = struct {
                 if (terminal) try w.writeAll(".in 9n\n");
                 if (!terminal) {
                     const head = try std.fmt.allocPrint(a, "{s}\\^(\\^{s}\\^)", .{ title, number });
-                    try w.print(".in 0\n.sp 3v\n.tl \x07{s}\x07{s}\x07{s}\x07\n.sp 3v\n.in 3.6m\n", .{ head, page.subtitle, head });
-                    try w.writeAll(".de }F\n.ft 1\n.ps 9\n.vs 11p\n.tl ||%||\n..\n.wh -3v }F\n");
+                    page.device_title = try std.fmt.allocPrint(a, "\x07{s}\x07{s}\x07{s}\x07", .{ head, page.subtitle, head });
+                    try w.writeAll(".wh 0 }H\n.wh -6v }F\n.in 3.6m\n");
                     try w.print("\\X\x07html <B>\x07 \\X\x07html [<A HREF=\"/sys/man/index.html\">manual index</A>]\x07 \\X\x07html [<A HREF=\"/sys/man/{s}/INDEX.html\">section index</A>]\x07 \\X\x07html </B>\x07\n.br\n", .{number});
                     try w.writeAll(".ta 3.6m 7.2m 10.8m 14.4m 18m 21.6m 25.2m 28.8m 32.4m 36m 39.6m 43.2m 46.8m\n");
                 }
@@ -212,7 +213,8 @@ pub const Page = struct {
                     if (!heading) try w.writeAll(".fi\n.in 5n\n.sp\n") else try w.writeAll(".fi\n.in 5n\n");
                     try w.print(".ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
                 } else {
-                    try w.writeAll(".fi\n.in 3.6m\n.sp 0.4v\n");
+                    try w.writeAll(".fi\n.in 3.6m\n");
+                    if (!heading) try w.writeAll(".sp 0.4v\n");
                     try w.print(".ti {d}n\n.ft 3\n\\&\\X\x07html <H4>\x07", .{if (eq(cmd, "SS")) @as(usize, 3) else 0});
                     for (0..6) |i| {
                         if (i != 0) try w.writeAll(" \\|");
