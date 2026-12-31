@@ -28,6 +28,13 @@ pub fn rune(s: *Str) !Str {
     return code;
 }
 pub fn convert(d: anytype, input: Str) !void {
+    try records(d, input);
+    try d.endPage();
+}
+
+/// Process complete input lines, leaving the current page open until the
+/// next page header or an explicit endPage at EOF.
+pub fn records(d: anytype, input: Str) !void {
     var lines = std.mem.splitScalar(u8, input, '\n');
     while (lines.next()) |line| {
         var rest = line;
@@ -63,5 +70,4 @@ pub fn convert(d: anytype, input: Str) !void {
             }
         }
     }
-    try d.endPage();
 }

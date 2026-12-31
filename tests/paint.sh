@@ -348,6 +348,25 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         if p.poll() is None: p.kill()
         p.wait()
+    # A page header finishes the previous sheet while proof's input
+    # remains open. Split one drawing command across the two pipe writes.
+    program=open(proof,"rb").read()
+    command=[sys.argv[1],"proof","-m.3"]
+    expected=subprocess.check_output(command+[proof],env=env)
+    with open(tmp+"/alternate.map","w") as f: f.write("# override\n")
+    p=subprocess.Popen(command+["-F",tmp,"-M","alternate.map","-t"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    try:
+        split=program.index(b"V480")+2
+        p.stdin.write(program[:split])
+        p.stdin.flush()
+        assert select.select([p.stdout],[],[],4)[0], "proof did not emit the first sheet"
+        first=os.read(p.stdout.fileno(),4096)
+        assert first.startswith(b"compressed\n")
+        rest,_=p.communicate(program[split:],timeout=4)
+        assert p.returncode==0 and first+rest==expected
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()
     # Keep input open during resize and quit. In double-buffered mode the
     # red front frame must survive resize while blue is drawn offscreen.
     for mode in ["pipe","buffered","socket","idle"]:
