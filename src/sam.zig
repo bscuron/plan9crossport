@@ -1217,7 +1217,7 @@ pub const AcmeFile = struct {
 
 /// Stage changes against existing Acme documents only. The editor owns
 /// file operations and processes. No Editor here has an IO or shell handle.
-pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, local: bool, extensions: bool) !struct { output: Str, pattern: Str } {
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, local: bool) !struct { output: Str, pattern: Str } {
     var output = Io.Writer.Allocating.init(arena);
     const env = std.process.Environ.Map.init(arena);
     var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = previous };
@@ -1225,7 +1225,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     const editors = try arena.alloc(Editor, files.len);
     for (files, editors) |f, *e| {
         if (f.dot.start > f.dot.end or f.dot.end > f.text.len) return error.Address;
-        e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true, .allow_marks = extensions };
+        e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true, .allow_marks = false };
         try menu.files.append(arena, e);
     }
     if (local) {
