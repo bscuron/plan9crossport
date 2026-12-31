@@ -328,12 +328,15 @@ be skipped. The background covers the primary work area.
 Hold the right mouse button on the background and release over a menu item.
 Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
-The `-term` option sets a
-different command line. **Move**, **Reshape**, **Hide** and **Delete** first
+The `-term` option sets a different command line. **Move**, **Reshape**, **Hide** and **Delete** first
 ask you to pick a window with the right button. Delete requests a normal
 application close. Restore a hidden window by choosing its title from the menu.
+The menu remembers your last selection. Drag a border with the right button
+to move the window, or with the left or middle button to resize it.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel.
+
+![Windows rio under Wine with two mouse-drawn rc terminals and the right-button menu](docs/rio-wine.png)
 
 Run `zig-out\bin\rio.exe exit` in a second shell for a clean exit. Rio restores
 the original decorations and geometry and shows windows it hid. Forcibly
