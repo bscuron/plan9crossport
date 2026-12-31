@@ -65,6 +65,21 @@ rootctl 'open stored'
 test "$("$bin/9p" read mail/stored/1/subject)" = second
 rootctl 'close stored'
 test "$("$bin/9p" read mail/mbox/3/subject)" = first
+control "save 'user''s mail' 3"
+cmp "user's mail" one
+rootctl "open 'user''s mail' 'my archive'"
+test "$("$bin/9p" read 'mail/my archive/1/subject')" = first
+rootctl "delete 'my archive' 1"
+test ! -s "user's mail"
+rootctl "close 'my archive'"
+cmp inbox one
+for target in absent link other ../outside inbox; do
+    if control "write $target 3" 2>/dev/null; then exit 1; fi
+done
+test ! -e absent
+cp two written
+control 'write written 3'
+{ cat two one; printf '\n'; } | cmp - written
 echo 'Local upas/fs multiple mailbox open, alias, close and isolated delete passed'
 
 kill "$pid"

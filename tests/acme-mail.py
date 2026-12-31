@@ -34,6 +34,63 @@ with fixture["private_display"](root) as (screen, env, cwd):
         return sp.check_output([bin_dir / "9p", "read", "acme/" + leaf],
                                cwd=cwd, env=env, timeout=4).decode()
 
+    def test_quote():
+        start("9", "Mail")
+        wait_for(lambda: "Mail/mbox/" in read("index"), "mailbox startup")
+        wait_for(lambda: read("2/body").startswith("2/"), "message listing")
+        time.sleep(.2)
+        shot = screen.snapshot("listing")
+        top = max(y for y in range(22, 600) if shot.color(775, y) == "ffffea"
+                  and shot.color(775, y-1) != "ffffea")
+        screen.click(3, 21, top + 6)
+        wait_for(lambda: "Mail/mbox/2/" in read("index"), "message open")
+        wait_for(lambda: "sample 2" in read("3/body"), "message body")
+        # Write appends rawunix and a newline to an existing mailbox.
+        stored = cwd / "stored"
+        stored.write_bytes(b"")
+        sp.run([bin_dir / "9p", "write", "acme/3/tag"], input=b" Write ",
+               env=env, cwd=cwd, check=True, timeout=4)
+        time.sleep(.25)
+        shot = screen.snapshot("write")
+        tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
+                and shot.color(775, y-1) != "eaffff"]
+        screen.click(2, 16 + (read("3/tag").index("Write") + 2)*9, tags[2]+7)
+        wait_for(lambda: "[wrote]" in read("2/body"), "Write did not mark the menu")
+        inbox = (cwd / "inbox").read_bytes()
+        check(stored.read_bytes() == inbox[inbox.index(b"From joe", 1):] + b"\n",
+              "incorrect Write content")
+        pos = read("3/body").index("sample")
+        for leaf, data in (("addr", f"#{pos},#{pos+6}".encode()), ("ctl", b"dot=addr\nshow\n")):
+            sp.run([bin_dir / "9p", "write", "acme/3/" + leaf],
+                   input=data, cwd=cwd, env=env, check=True, timeout=4)
+        for n in (1, 2):
+            time.sleep(.25)
+            shot = screen.snapshot("quote-" + str(n))
+            tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
+                    and shot.color(775, y-1) != "eaffff"]
+            screen.click(2, 20 + read("3/tag").index("Q")*9, tags[2]+7)
+            wait_for(lambda: "Mail/mbox/QReply1" in read("index"), "missing quoted reply")
+            expected = "To: joe@example.invalid\nSubject: Re: Demo 2\n\n" + "> sample\n" * n
+            wait_for(lambda: read("4/body") == expected, "quoted text or draft reuse")
+        check(read("index").count("QReply") == 1, "extra draft")
+        print("Mail selected text quote and draft reuse passed")
+
+    def test_multi():
+        start("9", "Mail")
+        wait_for(lambda: "Mail/mbox/" in read("index"), "mailbox startup")
+        wait_for(lambda: "Demo 1" in read("2/body"), "message listing")
+        for leaf, data in (("addr", b","), ("ctl", b"dot=addr\nshow\n")):
+            sp.run([bin_dir / "9p", "write", "acme/2/" + leaf],
+                   input=data, cwd=cwd, env=env, check=True, timeout=4)
+        time.sleep(.25)
+        shot = screen.snapshot("multi")
+        y = next(y for y in range(22, 600) if shot.color(25, y) == "eeee9e")
+        screen.click(3, 25, y + 6)
+        wait_for(lambda: all(f"Mail/mbox/{i}/" in read("index") for i in (1, 2)),
+                 "B3 did not open all selected messages")
+        check(read("index").count("Mail/mbox/") == 3, "duplicate message windows")
+        print("Mail multiline message look passed")
+
     def test_named():
         stored = cwd / "stored"
         stored.write_bytes((cwd / "inbox").read_bytes().replace(b"Demo", b"Saved"))
@@ -54,6 +111,11 @@ with fixture["private_display"](root) as (screen, env, cwd):
             ident = row.split()[0]
             wait_for(lambda: "Saved 2" in read(ident + "/body"), "wrong mailbox contents")
             check(subject(name) == b"Saved 1", "wrong alias")
+            if name == "reused":
+                # The retained root control belongs to the old store.
+                # Its cleanup must not close the new store with that name.
+                rootctl(b"close reused")
+                rootctl(b"open 'user''s mail' reused")
             shot = screen.snapshot("named-" + name)
             tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
                     and shot.color(775, y-1) != "eaffff"]
@@ -64,12 +126,16 @@ with fixture["private_display"](root) as (screen, env, cwd):
         mailbox("stored", "stored")
         check(subject("stored") == b"Saved 1", "Mail closed shared store")
         rootctl(b"close stored")
+        stored = stored.rename(cwd / "user's mail")
         mailbox("archive", str(stored), "archive")
         check(not subject("archive"), "Mail left its private alias open")
         mailbox("mbox-0", str(stored), "mbox")
         check(subject("mbox") == b"Demo 1", "Mail replaced existing name")
         check(not subject("mbox-0"), "Mail left collision alias open")
-        print("Mail named store, path, alias and name collision passed")
+        mailbox("reused", str(stored), "reused")
+        check(subject("reused") == b"Saved 1", "Mail closed replacement store")
+        rootctl(b"close reused")
+        print("Mail named store, path, alias, name collision and replacement passed")
 
     def test_watcher():
         (cwd / "rules").write_text("plumb to seemail\n")
@@ -223,10 +289,19 @@ with fixture["private_display"](root) as (screen, env, cwd):
             "From joe Mon Jan 02 01:02:03 UTC 2006\n"
             "From: New User <joe@example.invalid>\nTo: test@example.invalid\n"
             f"Subject: Demo {i}\n\nsample {i}\n" for i in (1, 2)))
+        if len(sys.argv) > 2 and sys.argv[2] == "multi":
+            file = cwd / "inbox"
+            file.write_text(file.read_text().replace("Subject: Demo", "Subject: " + "é" * 90 + "Demo"))
         start("upas/fs", "-S", "mail", "-f", "inbox")
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "quote":
+            test_quote()
+            sys.exit(0)
+        if len(sys.argv) > 2 and sys.argv[2] == "multi":
+            test_multi()
+            sys.exit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "named":
             test_named()
             sys.exit(0)

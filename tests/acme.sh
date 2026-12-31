@@ -145,5 +145,8 @@ HELPER
     grep -q 'permission denied' "$NAMESPACE/refused"
     grep -q 'client worker started' "$NAMESPACE/acme.tlog"
 )
+# Make the first file dirty for the menu events asserted by acme-mux.
+printf "pending\n" | "$bin/9p" write acme/1/body
+"$bin/9p" read acme/1/tag | grep -q "Undo Put |"
 python3 "$(dirname "$0")/acme-mux.py" "$bin/9p"
 python3 "$(dirname "$0")/acme-openfd.py" "$bin/9p"

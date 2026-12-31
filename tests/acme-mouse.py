@@ -108,12 +108,20 @@ def exercise(screen, editor, cwd):
     during = screen.snapshot("dragging")
     check(during.color(divider+5, row+4) == "8888cc", "Column moved before release")
     screen.button(1, False)
-    check(screen.snapshot("moved").color(divider+104, row+4) == "8888cc", "Divider did not move")
+    # The display server can deliver button-up before Acme repaints.
+    def wait_divider(name, present):
+        for _ in range(20):
+            frame = screen.snapshot(name)
+            if (frame.color(divider+104, row+4) == "8888cc") == present:
+                return frame
+            time.sleep(.05)
+        raise RuntimeError(f"Divider state did not change after {name}")
+
+    wait_divider("moved", True)
     # Newcol already opened an unnamed file. Delete the left column,
     # then verify its original document and scrollbar disappeared.
     screen.click(2, x+16+9*len("New Cut Paste Snarf Sort Zerox ")+5, row+5)
-    after = screen.snapshot("delcol")
-    check(after.color(divider+104, row+4) != "8888cc", "Delcol left both columns")
+    after = wait_divider("delcol", False)
     check(not any(after.color(bar, y) == "99994c" for y in range(body+30, end-5)),
           "Delcol retained the original document")
     print("Acme scrollbar, search, B2 execution, deferred resize and Delcol passed")

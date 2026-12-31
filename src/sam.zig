@@ -547,6 +547,16 @@ const Editor = struct {
         if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
+                if (cmd == 'r' or cmd == 'w') {
+                    if (plan.op != 0 and plan.op != 'r' and plan.op != 'w') return error.MixedCommands;
+                    if (cmd == 'r') {
+                        if (plan.read_end > where.start) return error.Sequence;
+                        plan.read_end = where.end;
+                    }
+                    try plan.files.append(e.a, .{ .kind = cmd, .range = where, .path = p.s });
+                    plan.op = cmd;
+                    return;
+                }
                 if (plan.op != 0 and (plan.op != cmd or !std.mem.eql(u8, plan.arg, p.s))) return error.MixedCommands;
                 if (plan.ranges.getLastOrNull()) |last| if (last.end > where.start) return error.Sequence;
                 plan.op = cmd;
@@ -1189,6 +1199,9 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
 // The local Acme command dispatcher executes these ranges only after the
 // entire expression succeeds. Each offset refers to the original buffer.
 pub const AcmeNested = struct {
+    const FileOp = struct { kind: u8, range: Range, path: Str };
+    files: std.ArrayList(FileOp) = .empty,
+    read_end: usize = 0,
     op: u8 = 0,
     arg: Str = "",
     ranges: std.ArrayList(Range) = .empty,

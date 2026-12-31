@@ -2870,6 +2870,7 @@ const View = struct {
     selection_header: ?usize = null,
     pointer_window: ?u32 = null,
     click_time: ?u32 = null,
+    double_drag: ?struct { point: draw.Point, at: usize } = null,
     last_click: ?struct { id: u32, pos: usize, time: u32, tag: bool, header: ?usize } = null,
     chord: bool = false,
     chord_op: u32 = 0,
@@ -3101,7 +3102,7 @@ const View = struct {
             for (h.order.items) |w| {
                 if (w.deleted or w.column != i) continue;
                 // Only an active event client may substitute an e record for
-                // its own window. The loader skips these without execution.
+                // its own window. Explicit Load restarts the saved command.
                 const external = w.readers != 0;
                 if (external and w.dump_command == null) continue;
                 const source = if (external) null else seen.get(w.doc);
@@ -4144,13 +4145,13 @@ const View = struct {
         return .{ .start = lo, .end = hi };
     }
     const address_chars = "0123456789#.,;$+-/?";
-    fn canLookFile(v: *View, w: *Window, candidate: Str) !bool {
+    fn canLookFile(v: *View, w: *Window, candidate: Str, include: bool) !bool {
         if (candidate.len == 0) return false;
         const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
         if (file.len == 0) return true;
-        const path = try v.editPath(w, v.host.a, file);
-        defer v.host.a.free(path);
-        return v.lookupExists(path);
+        const path = try v.resolvedPath(w, file, include) orelse return false;
+        v.host.a.free(path);
+        return true;
     }
     fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
@@ -4230,18 +4231,37 @@ const View = struct {
     fn includePath(v: *View, w: *Window, needle: Str) !?Str {
         if (std.fs.path.isAbsolute(needle) or std.mem.startsWith(u8, needle, "./")) return null;
         const h = v.host;
-        const plan9 = try std.fs.path.join(h.a, &.{ h.root, "include" });
-        defer h.a.free(plan9);
-        const defaults = [_]Str{ plan9, "/sys/include", "/usr/local/plan9/include", "/usr/local/include", "/usr/include" };
-        const count = w.includes.items.len;
-        const system = if (@import("builtin").os.tag == .windows) defaults[0..1] else defaults[0..];
-        for (0..count + system.len) |i| {
-            const dir = if (i < count) w.includes.items[count - 1 - i] else system[i - count];
-            const path = try std.fs.path.resolve(h.a, &.{ dir, needle });
-            errdefer h.a.free(path);
-            if (try v.lookupExists(path)) return path;
-            h.a.free(path);
+        const windows = @import("builtin").os.tag == .windows;
+        const dirs = w.includes.items;
+        var i = dirs.len;
+        while (i != 0) {
+            i -= 1;
+            if (try v.includeCandidate(dirs[i], needle)) |path| return path;
         }
+        if (windows or h.extensions) {
+            const plan9 = try std.fs.path.join(h.a, &.{ h.root, "include" });
+            defer h.a.free(plan9);
+            if (try v.includeCandidate(plan9, needle)) |path| return path;
+        }
+        if (windows) return null;
+        for ([_]Str{ "/sys/include", "/usr/local/plan9/include", "/usr/local/include", "/usr/include" }) |dir| {
+            if (try v.includeCandidate(dir, needle)) |path| return path;
+        }
+        if (h.command_env) |env| {
+            if (env.get("objtype")) |objtype| {
+                const dir = try std.fs.path.join(h.a, &.{ "/", objtype, "include" });
+                defer h.a.free(dir);
+                return v.includeCandidate(dir, needle);
+            }
+        }
+        return null;
+    }
+    fn includeCandidate(v: *View, dir: Str, needle: Str) !?Str {
+        const a = v.host.a;
+        const path = try std.fs.path.resolve(a, &.{ dir, needle });
+        errdefer a.free(path);
+        if (try v.lookupExists(path)) return path;
+        a.free(path);
         return null;
     }
     // Expanded events keep the source coordinates but carry the full
@@ -4372,7 +4392,7 @@ const View = struct {
             } else {
                 const candidate = lookupRange(text, lo, true);
                 const include = candidate.start > 0 and candidate.end < text.len and text[candidate.start - 1] == '<' and text[candidate.end] == '>';
-                literal_word = !include and !try v.canLookFile(w, text[candidate.start..candidate.end]);
+                literal_word = !try v.canLookFile(w, text[candidate.start..candidate.end], include);
                 const r = if (literal_word) lookupRange(text, lo, false) else candidate;
                 lo = r.start;
                 hi = r.end;
@@ -4616,49 +4636,65 @@ const View = struct {
             if (f.nested.op == 0) continue;
             if (first) |prev| {
                 const old = buffers[prev].nested;
-                if (old.op != f.nested.op or !eq(old.arg, f.nested.arg)) return error.MixedCommands;
+                const both_files = old.files.items.len != 0 and f.nested.files.items.len != 0;
+                if (!both_files and (old.op != f.nested.op or !eq(old.arg, f.nested.arg))) return error.MixedCommands;
             } else first = i;
             count += 1;
         }
         if (first) |i| {
             const nested = buffers[i].nested;
-            const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
             switch (nested.op) {
-                'w' => {
-                    for (windows.items, buffers) |win, f| {
-                        for (f.nested.ranges.items) |r| try v.editFileIO(win, r, cmd);
-                    }
-                    return;
-                },
+                'r', 'w' => {},
                 'e' => return v.reloadEdit(a, windows.items, buffers),
-                'r' => {},
                 else => {
+                    const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
                     if (count > 1) return Command.launchBatch(h, windows.items, buffers);
                     const ranges = nested.ranges.items;
                     return Command.launchRanges(h, windows.items[i], cmd, ranges[0], null, null, .window, ranges, null);
                 },
             }
             for (windows.items, buffers) |win, *f| {
-                if (f.nested.op != 'r') continue;
-                const ranges = f.nested.ranges.items;
-                const arg = f.nested.arg;
-                if (count == 1 and ranges.len == 1) {
-                    return v.editFileIO(win, ranges[0], try std.mem.concat(a, u8, &.{ "r ", arg }));
+                const ops = f.nested.files.items;
+                if (ops.len == 0) continue;
+                if (count == 1 and ops.len == 1) {
+                    const op = ops[0];
+                    return v.editFileIO(win, op.range, try std.fmt.allocPrint(a, "{c} {s}", .{ op.kind, op.path }));
                 }
-                const path = if (arg.len == 0) try win.path() else try v.editPath(win, a, arg);
-                const info = try Io.Dir.cwd().statFile(h.io, path, .{});
-                if (info.kind != .file) return error.NotRegularFile;
-                const file = try Window.readText(h, path);
-                defer h.a.free(file.text);
                 var out = Io.Writer.Allocating.init(a);
                 var pos: usize = 0;
-                for (ranges) |r| {
+                var contents: ?[]u8 = null;
+                defer if (contents) |data| h.a.free(data);
+                var previous_path: Str = "";
+                var read_any = false;
+                for (ops) |op| {
+                    const name = op.path;
+                    const r = op.range;
+                    if (op.kind == 'w') {
+                        // Writes see the original document. A later read
+                        // must see the just-written contents on disk.
+                        try v.editFileIO(win, r, try std.mem.concat(a, u8, &.{ "w ", name }));
+                        if (contents) |data| h.a.free(data);
+                        contents = null;
+                        continue;
+                    }
+                    read_any = true;
+                    // A loop can use one file thousands of times.
+                    if (contents == null or !eq(name, previous_path)) {
+                        const path = if (name.len == 0) try win.path() else try v.editPath(win, a, name);
+                        const info = try Io.Dir.cwd().statFile(h.io, path, .{});
+                        if (info.kind != .file) return error.NotRegularFile;
+                        const file = try Window.readText(h, path);
+                        if (contents) |data| h.a.free(data);
+                        contents = file.text;
+                        previous_path = name;
+                    }
                     try out.writer.writeAll(f.text[pos..r.start]);
                     const start = out.written().len;
-                    try out.writer.writeAll(file.text);
+                    try out.writer.writeAll(contents.?);
                     f.dot = .{ .start = start, .end = out.written().len };
                     pos = r.end;
                 }
+                if (!read_any) continue;
                 try out.writer.writeAll(f.text[pos..]);
                 f.text = out.written();
             }
@@ -4902,7 +4938,7 @@ const View = struct {
     // Acme completes the last path component at the caret. Resolve relative
     // paths in the window's directory, including when editing its file tag.
     fn completePath(v: *View, w: ?*Window, text: Str, where: Range, entry: bool) !void {
-        if (where.end < text.len and text[where.end] > ' ') return;
+        if (where.end < text.len and text[where.end] > ' ') return v.applyCompletion(w, where, entry, "");
         const h = v.host;
         var start = where.start;
         while (start > 0 and text[start - 1] > ' ') start -= 1;
@@ -4913,7 +4949,15 @@ const View = struct {
         const directory = if (component == 0) "." else token[0..component];
         const dir = if (entry and v.header != null) try h.a.dupe(u8, directory) else try v.editPath(w.?, h.a, directory);
         defer h.a.free(dir);
-        var result = try @import("complete.zig").complete(h.a, h.io, .cwd(), dir, prefix) orelse return;
+        var result = (@import("complete.zig").complete(h.a, h.io, .cwd(), dir, prefix) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            var buf: [256]u8 = undefined;
+            try v.applyCompletion(w, where, entry, "");
+            return h.warn("error attempting completion: {s}\n", .{Host.reason(@errorName(err), &buf)});
+        }) orelse {
+            try v.applyCompletion(w, where, entry, "");
+            return h.output(0, "error attempting completion: empty directory\n");
+        };
         defer result.deinit();
         if (!result.advance) {
             var message = Io.Writer.Allocating.init(h.a);
@@ -4921,12 +4965,19 @@ const View = struct {
             const sep: Str = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
             try message.writer.print("{s}{s}{s}*{s}\n", .{ dir, sep, prefix, if (result.nmatch == 0) ": no matches in:" else "" });
             for (result.filename) |item| try message.writer.print(" {s}\n", .{item});
-            return h.output(if (w) |owner| owner.id else 0, message.written());
+            try v.applyCompletion(w, where, entry, "");
+            return h.output(0, message.written());
         }
-        const suffix = result.string orelse return;
+        const suffix = result.string orelse "";
         if (!std.unicode.utf8ValidateSlice(suffix) or std.mem.findAny(u8, suffix, "\r\n") != null) return error.InvalidFilename;
+        return v.applyCompletion(w, where, entry, suffix);
+    }
+    // texttype cuts an active selection before calling textcomplete.
+    // Apply both operations as one change so a single Undo restores it.
+    fn applyCompletion(v: *View, w: ?*Window, where: Range, entry: bool, suffix: Str) !void {
+        if (where.start == where.end and suffix.len == 0) return;
         if (entry) return v.changeEntry(w, where.start, where.end, suffix);
-        try w.?.replace(h, where, suffix);
+        try w.?.replace(v.host, where, suffix);
         try v.reveal(w.?);
     }
     fn snarfTyping(v: *View, k: u32, text: Str, selection: Range) bool {
@@ -5899,6 +5950,7 @@ const View = struct {
         const time = v.click_time orelse return false;
         if (v.last_click) |c| if (c.id == id and c.tag == is_tag and c.header == header and c.pos == pos and time -% c.time < 500) {
             v.last_click = null;
+            if (v.pointer) |pt| v.double_drag = .{ .point = pt, .at = pos };
             return true;
         };
         v.last_click = .{ .id = id, .tag = is_tag, .header = header, .pos = pos, .time = time };
@@ -6198,6 +6250,7 @@ const View = struct {
             v.anchor = null;
             v.buttons = 0;
             v.empty_press = false;
+            v.double_drag = null;
             v.primary_map = null;
             v.chord = false;
             v.chord_op = 0;
@@ -6237,6 +6290,15 @@ const View = struct {
             v.typed = null;
         }
         v.buttons = m.buttons;
+        if (v.double_drag) |start| {
+            // textselect waits for 3 pixels of motion. Then frselect
+            // starts at the original click within the selected word.
+            if (m.buttons == 1 and pressed == 0) {
+                if (@abs(m.x - start.point.x) < 3 and @abs(m.y - start.point.y) < 3) return;
+                if (v.tagging) v.tag_anchor = start.at else v.anchor = start.at;
+            }
+            v.double_drag = null;
+        }
         if (m.buttons != 1) v.selection_scroll = null;
         v.shift = m.shift;
         if (v.scroll_hold) |*hold| {
@@ -6359,7 +6421,6 @@ const View = struct {
                 if (v.secondClick(w.id, false, null, pos)) {
                     w.dot = doubleClick(text, pos);
                     v.anchor = w.dot.start;
-                    v.chord = true;
                     return;
                 }
             }
@@ -7046,6 +7107,12 @@ test "Acme double-click selection and button chords use the active buffer and de
     try t.expectEqualStrings("x λabc (x(y)z)\r\n", text[line.start..line.end]);
     const x = View.gutter + try font.stringWidth("x λa") + 1;
     const y = v.bodyArea(0, w).min.y + 1;
+    for ([_]u32{ 1, 0, 1 }, 0..) |button, i| try v.mouse(.{ .buttons = button, .x = x, .y = y, .time = @intCast(i) });
+    try v.mouse(.{ .buttons = 1, .x = x + 2, .y = y, .time = 3 });
+    try t.expectEqualStrings("λabc", text[w.dot.start..w.dot.end]);
+    try v.mouse(.{ .buttons = 1, .x = View.gutter + 1, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 0, .x = View.gutter + 1, .y = y, .time = 5 });
+    try t.expectEqualStrings("x λa", text[w.dot.start..w.dot.end]);
     for ([_]u32{ 1, 0, 1, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(10 * i) });
     try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.doc.body.items);
     try t.expectEqualStrings("λabc", try v.clip.read(a));
@@ -8005,6 +8072,26 @@ test "Acme Incl resolves angle-bracket names most recent first and inherits sear
     const copy = try h.zerox(header);
     try t.expectEqual(2, copy.includes.items.len);
     try t.expectEqualStrings(w.includes.items[1], copy.includes.items[1]);
+    if (@import("builtin").os.tag != .windows) {
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("objtype", "test-arch");
+        h.command_env = &env;
+        h.root = "/test-plan9";
+        const name = "acme-object-header.h";
+        const system = "/usr/include/" ++ name;
+        const arch = "/test-arch/include/" ++ name;
+        const plan9 = "/test-plan9/include/" ++ name;
+        _ = try h.create(plan9);
+        _ = try h.create(arch);
+        for ([_]Str{ arch, system, plan9 }, 0..) |expected, i| {
+            if (i == 1) _ = try h.create(system);
+            h.extensions = i == 2;
+            const resolved = (try v.includePath(w, name)).?;
+            defer a.free(resolved);
+            try t.expectEqualStrings(expected, resolved);
+        }
+    }
 }
 
 test "Acme New opens multiple names relative to the original file and waits for Put" {
@@ -9137,6 +9224,7 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     const w = try h.create(name);
     try w.replace(&h, zero, "open wo");
     try v.key(6);
@@ -9156,6 +9244,18 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     for (" work/do") |ch| try v.key(ch);
     try v.key(0xf014);
     try t.expect(std.mem.endsWith(u8, w.tag.items, " work/dog "));
+    v.tagging = false;
+    try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, "work/cabad");
+    w.dot = .{ .start = 7, .end = 10 };
+    try v.key(6);
+    try t.expectEqualStrings("work/ca", w.doc.body.items);
+    try t.expectEqualStrings("bad", try v.clip.read(a));
+    try t.expectEqualStrings("+Errors", try h.get(h.error_window.?).?.path());
+    try v.key(26);
+    try t.expectEqualStrings("work/cabad", w.doc.body.items);
+    try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, "absent/name");
+    try v.key(0xf014);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "error attempting completion: No such file or directory\n"));
 }
 
 test "Acme Escape selects recent typing until navigation or an external edit" {
@@ -9534,6 +9634,19 @@ test "Acme X reads each document's relative file before applying any changes" {
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings("one\n", try tmp.dir.readFile(t.io, "exported", &buf));
     try t.expectEqualStrings("two\n", try tmp.dir.readFile(t.io, "sub/exported", &buf));
+    try v.editCommand(x, ",{\n2w bottom\n1w top\n}");
+    try t.expectEqualStrings("one\n", try tmp.dir.readFile(t.io, "top", &buf));
+    try t.expectEqualStrings("end", try tmp.dir.readFile(t.io, "bottom", &buf));
+    try t.expectError(error.FileNotFound, v.editCommand(x, ",{\n1r source\n2r absent\n}"));
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try v.editCommand(x, ",{\n1r source\n2r sub/source\n}");
+    try t.expectEqualStrings("abc\nλ\n", x.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try v.editCommand(x, ",{\n1r source\n1w original\n2r original\n}");
+    try t.expectEqualStrings("abc\none\n", x.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
     try v.editCommand(x, "X/first|second/ e source");
     try t.expectEqualStrings("abc\n", x.doc.body.items);
     try t.expectEqualStrings("λ\n", y.doc.body.items);

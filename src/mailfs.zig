@@ -116,6 +116,8 @@ fn notice(out: *Io.Writer, mount: Str, name: Str, m: *const mailbox.Message, del
     try event.pack(out);
 }
 
+const Fields = mailbox.Fields;
+
 const Store = struct {
     io: Io,
     a: Alloc,
@@ -257,11 +259,13 @@ const Store = struct {
         if (s.current) |old| if (std.mem.eql(u8, old.bytes, bytes)) return;
         s.publish(try s.build(bytes, &.{}));
     }
-    fn write(s: *Store, path: Str, expected: ?Str, content: Str) !void {
+    const Update = union(enum) { replace: Str, save, write };
+    fn write(s: *Store, path: Str, update: Update, content: Str) !void {
+        const expected = if (update == .replace) update.replace else null;
         const io = s.io;
         const cwd = Io.Dir.cwd();
         const info: ?Io.File.Stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => if (expected == null) null else return error.MailboxChanged,
+            error.FileNotFound => if (update == .save) null else return error.MailboxChanged,
             else => return err,
         };
         if (info) |stat| if (stat.kind != .file or stat.nlink != 1) return error.InvalidMailbox;
@@ -288,12 +292,13 @@ const Store = struct {
                 } else {
                     if (pos == 0 and !std.mem.startsWith(u8, chunk, "From ")) return error.InvalidMailbox;
                     try tmp.file.writeStreamingAll(io, chunk);
-                    if (pos + chunk.len == before.size and chunk[chunk.len - 1] != '\n') try tmp.file.writeStreamingAll(io, "\n");
+                    if (update == .save and pos + chunk.len == before.size and chunk[chunk.len - 1] != '\n') try tmp.file.writeStreamingAll(io, "\n");
                 }
                 pos += chunk.len;
             }
         }
         try tmp.file.writeStreamingAll(io, content);
+        if (update == .write) try tmp.file.writeStreamingAll(io, "\n");
         try tmp.file.sync(io);
         if (info) |before| {
             const now = try cwd.statFile(io, path, .{ .follow_symlinks = false });
@@ -309,20 +314,20 @@ const Store = struct {
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
         const a = arena.allocator();
-        var args = std.mem.tokenizeAny(u8, command, " \t\r\n");
+        var args = Fields{ .rest = try a.dupe(u8, command) };
         const op = args.next() orelse return error.BadControl;
         if (std.mem.eql(u8, op, "refresh") and args.next() == null) return s.refresh();
         const target = args.next() orelse return error.BadControl;
         const current = s.current.?;
-        if (std.mem.eql(u8, op, "save")) {
-            if (!@import("post9p.zig").validName(target) or target[0] == '.' or std.mem.findScalar(u8, target, ':') != null or
+        if (std.mem.eql(u8, op, "save") or std.mem.eql(u8, op, "write")) {
+            if (!Registry.valid(target) or
                 std.ascii.eqlIgnoreCase(target, std.fs.path.basename(s.path))) return error.BadMailboxName;
             const id = try number(args.next() orelse return error.BadControl);
             if (args.next() != null) return error.BadControl;
             const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(s.path) orelse ".", target });
             for (current.messages) |m| if (m.remote_id == id) {
                 if (m.unixheader.len == 0) return error.InvalidMailbox;
-                return s.write(path, null, m.raw);
+                return s.write(path, if (op[0] == 's') .save else .write, m.raw);
             };
             return error.MessageUnavailable;
         }
@@ -343,7 +348,7 @@ const Store = struct {
         if (count != removed.items.len) return error.MessageUnavailable;
         const view = try s.build(remaining.written(), removed.items);
         errdefer view.release(s.a);
-        try s.write(s.path, current.bytes, view.bytes);
+        try s.write(s.path, .{ .replace = current.bytes }, view.bytes);
         s.publish(view);
     }
     fn number(raw: Str) !usize {
@@ -422,7 +427,9 @@ const Registry = struct {
     fn control(ctx: *anyopaque, command: Str) anyerror!void {
         const conn: *Connection = @ptrCast(@alignCast(ctx));
         const r = conn.registry;
-        var args = std.mem.tokenizeAny(u8, command, " \t\r\n");
+        const copy = try r.a.dupe(u8, command);
+        defer r.a.free(copy);
+        var args = Fields{ .rest = copy };
         const op = args.next() orelse return error.BadControl;
         const target = args.next() orelse return error.BadControl;
         try r.mutex.lock(r.io);

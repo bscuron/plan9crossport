@@ -77,10 +77,15 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   row at y=50 and `word` on lines 1 and 101, right-clicking the first
   match landed at (20,196) upstream and (20,331) before the change.
   Both editors now land at (20,196) and wrap to (20,61).
-- **KEY-31** Skipped changing explicit include order. Executing
-  `Incl include-a include-b` and looking up `<abc.h>` present in both
-  directories opened `include-b/abc.h` in each editor. The host lacked
-  the differing system include roots needed to verify their precedence.
+- **KEY-31** Executing `Incl include-a include-b` and looking up
+  `<abc.h>` present in both directories opened `include-b/abc.h`
+  in each editor. A second comparison with duplicate `ar.h` in the
+  installation and /usr/include confirmed the reference selected
+  /usr/include/ar.h. Pointing objtype to a temporary architecture
+  directory resolved a unique `mytest.h` there. With no system
+  `9p.h`, clicking the 9 in `<9p.h>` expanded just `9p`. All three
+  event traces now match. Windows and extension mode retain the
+  installation's include directory.
 - **KEY-32** With a regular file named `notdir`, clicking the word
   component of `notdir/word` selected `word` in both editors after the
   filename and literal lookup fix.
@@ -372,3 +377,17 @@ creation. On a two-column display the second tag wraps and the pointer
 ends at (495,100). With `-b` in either editor, typing x after the first
 `cons` write appends x to +Errors. The X11 filter fixture now selects
 the intended client again before running its next command.
+
+### KEY-03 selection and diagnostics
+
+With neighbouring files `water` and `walk`, selecting `bad` in `wabad`
+and pressing Insert left `wa` and listed both choices in the global
+`+Errors` window. The port used to leave the selection and write to
+the source directory's error window. The same selection in
+`wabadother` now leaves `waother` without opening a new window.
+Selecting `bad` in `watbad` completed to `water ` and one Undo restored
+and selected `bad`. A nonexistent directory now reports
+`error attempting completion: No such file or directory` in both.
+For an empty directory plan9port printed OpenBSD's
+`Undefined error: 0`. The port reports `empty directory` for that
+case because there is no system error to translate.

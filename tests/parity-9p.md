@@ -234,9 +234,10 @@ against synthetic mboxes, including -n with no default mailbox. Runtime
 opens are limited to existing regular, single-link mboxes beside the
 configured file (under HOME/mail for -n). New 9P connections see changes
 to the mailbox list. A connection keeps its original directory snapshot,
-and control handles cannot target a replacement store after close. Remote
-mail stores, quoted paths and creating new mailboxes via open remain out
-of scope for this test.
+and control handles cannot target a replacement store after close. The root and
+per-mailbox controls follow lib9/tokenize for spaces and doubled single
+quotes. The fixture includes a filename containing both. Remote stores
+and creating new mailboxes via open remain out of scope for this test.
 
 With a private 9P tree and two synthetic messages, installed Mail stored
 opened Mail/stored/ and listed message 2 before 1. The named mode of
@@ -245,3 +246,23 @@ an explicit alias. Mail leaves shared stores open and releases the
 aliases it creates on exit. A collision with mbox chooses mbox-0.
 The dynamic open case uses the Zig root ctl. The original source opens
 the per-box ctl first, which cannot exist yet for a new local store.
+
+On the same synthetic tree, selecting both message rows in the installed
+Mail window and pressing button 3 opened Mail/stored/2/ and Mail/stored/1/.
+The multi mode in tests/acme-mail.py verifies both windows from one look,
+using multibyte subjects long enough to require reading the event's rune
+range from the body.
+
+With only "sample" selected in a synthetic message, the installed Mail
+put "> sample" in a new QReply1 window. A second Q appended the same
+line to QReply1 and left it dirty. The quote mode of tests/acme-mail.py
+checks the exact draft body after each Q, without posting anything.
+
+Installed Mail Write appended the unixheader, raw message and one newline
+to an existing private HOME/mail/stored, then appended [wrote] to the
+message's mailbox row. The Zig quote test verifies the same bytes and
+annotation. The local server handles Write with its checked atomic update
+and limits destinations to existing regular sibling mboxes. Unlike Save,
+it will not create a file. The named test also closes and reopens an
+alias externally before Mail exits. The server rejects the stale close
+with MailboxChanged and leaves the replacement open.

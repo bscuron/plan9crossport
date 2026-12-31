@@ -225,3 +225,13 @@ In a fresh session `Edit X/file|second/ e source` loaded and renamed
 both documents, opened +Errors for the duplicate name, and showed Undo
 and Put with both dirty bits clear. The reference and Zig index entries
 and file bytes matched in the two private runs.
+
+CMD-42 grouped file operands. In a private reference window containing
+one and two on separate lines, sweep a comma-addressed group with
+1r source and 2r second. Both lines change to their respective file
+contents. With 2w tail followed by 1w head the two exports contain two
+and one respectively, each with a newline. The port tests both orders,
+Undo for a grouped read and a missing second file. With 1r source
+followed by 1w head, the reference wrote the original line to head
+and displayed the replacement. The port also tests a subsequent
+2r head in the same group. Distinct shell filters remain open.
