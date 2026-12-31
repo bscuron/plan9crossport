@@ -22,8 +22,8 @@ Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows or
 window directly. The Windows backend displays top-down 32-bit memory images
 through GDI and uses the Win32 message queue for input. Its client size is
 fixed. Windows builds have been cross-compiled only. Without `NAMESPACE`,
-graphical Acme on Windows runs without its 9P service. `9term` still needs
-X11 and a Unix PTY.
+graphical Acme on Windows runs without its 9P service. `9term` uses
+a Unix PTY or Windows ConPTY.
 
 ```powershell
 $env:PLAN9_DISPLAY = "win32"
