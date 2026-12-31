@@ -181,6 +181,11 @@ pub fn ready(w: *Window, stdin_ready: bool) !bool {
     _ = try std.posix.poll(&fds, if (stdin_ready) 0 else -1);
     return fds[0].revents != 0;
 }
+pub fn waitEvent(w: *Window, ms: i32) !bool {
+    if (w.input.interface.bufferedLen() != 0) return true;
+    var fds = [_]std.posix.pollfd{.{ .fd = w.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    return try std.posix.poll(&fds, ms) != 0;
+}
 pub fn event(w: *Window) !Event {
     const msg = try w.input.interface.take(32);
     const op = msg[0] & 127;

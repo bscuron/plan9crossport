@@ -14,7 +14,7 @@ cat >"$tmp/probe.c" <<'C'
 #include <X11/Xutil.h>
 #include <string.h>
 #include <unistd.h>
-int main(void){
+int main(int argc, char **argv){ int acme=argc>1; (void)argv;
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d), parent, *wins;
@@ -25,9 +25,9 @@ int main(void){
             Window w=wins[0];
             char *s=0;
             XFetchName(d,w,&s);
-            if(s && !strcmp(s,"Zig test")){
+            if(s && !strcmp(s,acme?"acme":"Zig test")){
                 XImage *im=XGetImage(d,w,0,0,10,10,AllPlanes,ZPixmap);
-                if(XGetPixel(im,5,5)==0xff0000){
+                if(acme || XGetPixel(im,5,5)==0xff0000){
                     XEvent e={0};
                     e.xkey.type=KeyPress;
                     e.xkey.window=w;
@@ -54,7 +54,7 @@ C
 cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
 kill -0 "$server"
 PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
-import subprocess,struct,sys,signal
+import subprocess,struct,sys,signal,os,tempfile,time
 signal.alarm(10)
 p=subprocess.Popen([sys.argv[1],"devdraw"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
 def size(s):
@@ -81,4 +81,20 @@ try:
 finally:
     if p.poll() is None: p.kill()
     p.wait()
+with tempfile.TemporaryDirectory() as root:
+    os.environ["NAMESPACE"]=root
+    p=subprocess.Popen([sys.argv[1],"acme"])
+    try:
+        for _ in range(100):
+            if os.path.exists(root+"/acme"): break
+            time.sleep(.02)
+        subprocess.run([sys.argv[2],"acme"],check=True)
+        for _ in range(100):
+            body=subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])
+            if body==b"a": break
+            time.sleep(.02)
+        assert body==b"a",body
+    finally:
+        p.terminate()
+        p.wait()
 PY

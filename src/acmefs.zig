@@ -60,6 +60,7 @@ const Window = struct {
     isdir: bool = false,
     deleted: bool = false,
     readers: usize = 0,
+    origin: usize = 0,
     fn deinit(w: *Window, a: Alloc) void {
         w.tag.deinit(a);
         w.body.deinit(a);
@@ -91,26 +92,31 @@ const Window = struct {
             } else if (std.mem.startsWith(u8, line, "name ")) try w.rename(h.a, line[5..]) else if (!eq(line, "show") and !eq(line, "nomark") and !eq(line, "mark")) return error.BadControl;
         }
     }
-    fn notify(w: *Window, h: *Host, op: u8, start: usize, end: usize, data: Str) !void {
+    fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
         if (w.readers == 0) return;
         const text = if (runes(data) >= 256) "" else data;
         var head: [96]u8 = undefined;
-        try w.events.appendSlice(h.a, try std.fmt.bufPrint(&head, "F{c}{d} {d} 0 {d} ", .{ op, start, end, runes(text) }));
+        try w.events.appendSlice(h.a, try std.fmt.bufPrint(&head, "{c}{c}{d} {d} 0 {d} ", .{ source, op, start, end, runes(text) }));
         try w.events.appendSlice(h.a, text);
         try w.events.append(h.a, '\n');
         h.ready.broadcast(h.io);
     }
     fn edit(w: *Window, h: *Host, where: Range, text: Str) !void {
+        try w.editFrom(h, where, text, 'F');
+    }
+    fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
         const q0 = runes(w.body.items[0..where.start]);
-        if (where.start != where.end) try w.notify(h, 'D', q0, q0 + runes(w.body.items[where.start..where.end]), "");
+        if (where.start != where.end) try w.notify(h, source, 'D', q0, q0 + runes(w.body.items[where.start..where.end]), "");
         try w.body.replaceRange(h.a, where.start, where.end - where.start, text);
-        if (text.len != 0) try w.notify(h, 'I', q0, q0 + runes(text), text);
+        if (text.len != 0) try w.notify(h, source, 'I', q0, q0 + runes(text), text);
         for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
             if (pos.* >= where.start) pos.* = where.start + text.len + (pos.* -| where.end);
         }
+        if (w.origin > where.start) w.origin = where.start;
         w.dirty = true;
     }
     fn write(w: *Window, h: *Host, kind: Kind, bytes: Str) !void {
+        h.changed = true;
         switch (kind) {
             .ctl => try w.control(h, bytes),
             .addr => w.addr = try @import("sam.zig").resolveAddress(h.a, w.body.items, w.addr, bytes),
@@ -128,6 +134,7 @@ const Host = struct {
     io: Io,
     a: Alloc,
     user: Str,
+    changed: bool = false,
     windows: std.ArrayList(*Window) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
@@ -151,6 +158,7 @@ const Host = struct {
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
         try h.windows.append(h.a, w);
+        h.changed = true;
         return w;
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
@@ -345,6 +353,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             w.body = .fromOwnedSlice(contents);
         }
     }
+    if (@import("builtin").os.tag != .windows and eq(env.get("PLAN9_DISPLAY") orelse "", "x11")) {
+        try interactive(&h, env);
+        return 0;
+    }
     try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
     return 0;
 }
@@ -359,4 +371,226 @@ test "selection replacement maps UTF-8 byte offsets to rune addresses" {
     try w.write(&h, .data, "Ω");
     try std.testing.expectEqualStrings("λΩd\n", w.body.items);
     try std.testing.expectEqual(2, runes(w.body.items[0..w.addr.start]));
+}
+
+const XWindow = @import("xwindow.zig");
+const Frame = @import("frame.zig").Frame;
+const draw = @import("draw.zig");
+const Image = @import("memdraw.zig").Image;
+const Font = @import("font.zig").Font;
+const post = @import("post9p.zig");
+
+fn advance(text: Str, from: usize, count: usize) usize {
+    var i = from;
+    for (0..count) |_| {
+        const r = @import("utf.zig").decode(text[i..]) orelse break;
+        i += r.width;
+    }
+    return i;
+}
+fn previous(text: Str, pos: usize) usize {
+    var i = pos -| 1;
+    while (i != 0 and (text[i] & 0xc0) == 0x80) i -= 1;
+    return i;
+}
+
+const View = struct {
+    host: *Host,
+    font: *Font,
+    target: Image,
+    focus: u32 = 1,
+    anchor: ?usize = null,
+    buttons: u32 = 0,
+    const top = 18;
+    const height = 600;
+
+    fn current(v: *View) !*Window {
+        if (v.host.get(v.focus)) |w| return w;
+        for (v.host.windows.items) |w| if (!w.deleted) {
+            v.focus = w.id;
+            return w;
+        };
+        const w = try v.host.create("");
+        v.focus = w.id;
+        return w;
+    }
+    fn cycle(v: *View) void {
+        const n = v.host.windows.items.len;
+        if (n == 0) return;
+        for (0..n) |i| {
+            const w = v.host.windows.items[(v.focus + i) % n];
+            if (!w.deleted) {
+                v.focus = w.id;
+                return;
+            }
+        }
+    }
+    fn bodyFrame(v: *View, w: *Window) !Frame {
+        var f = try Frame.init(v.host.a, v.font, draw.Rect(14, top, 800, height));
+        errdefer f.deinit();
+        const text = w.body.items;
+        w.origin = @min(w.origin, text.len);
+        const rest = text[w.origin..];
+        try f.insert(0, rest[0..@min(rest.len, 16384)]);
+        f.select(runes(rest[0..@min(rest.len, 16384, w.dot.start -| w.origin)]), runes(rest[0..@min(rest.len, 16384, w.dot.end -| w.origin)]));
+        return f;
+    }
+    fn paint(v: *View) !void {
+        const w = try v.current();
+        v.target.fill(0x888844ff);
+        var tag = try Frame.init(v.host.a, v.font, draw.Rect(0, 0, 800, top));
+        defer tag.deinit();
+        try tag.insert(0, if (w.dirty) "* Next New | " else "  Next New | ");
+        try tag.insert(tag.count(), w.tag.items);
+        try tag.redraw(v.target, .{ .back = 0xeaffffff }, false);
+        var f = try v.bodyFrame(w);
+        defer f.deinit();
+        try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w.dot.start >= w.origin and w.dot.start <= advance(w.body.items, w.origin, f.count()));
+        const scale = height - top;
+        const total = @max(1, w.body.items.len);
+        const y0 = top + scale * w.origin / total;
+        const y1 = @min(height, @max(y0 + 3, top + scale * advance(w.body.items, w.origin, f.count()) / total));
+        for (y0..y1) |y| for (1..12) |x| v.target.put(draw.Pt(@intCast(x), @intCast(y)), 0xffffff);
+    }
+    fn key(v: *View, k: u32) !void {
+        const w = try v.current();
+        const text = w.body.items;
+        var where = w.dot;
+        var buf: [4]u8 = undefined;
+        var writer = Io.Writer.fixed(&buf);
+        switch (k) {
+            14 => {
+                v.focus = (try v.host.create("")).id;
+                return;
+            },
+            23 => {
+                v.cycle();
+                return;
+            },
+            0xf011, 0xf012, 0xf00d, 0xf018 => {
+                const pos = switch (k) {
+                    0xf011 => previous(text, where.start),
+                    0xf012 => advance(text, where.end, 1),
+                    0xf00d => @as(usize, 0),
+                    else => text.len,
+                };
+                w.dot = .{ .start = pos, .end = pos };
+            },
+            8, 127, 21, 9, 10, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
+                if (k == 8 or k == 127) {
+                    if (where.start == where.end) where.start = previous(text, where.start);
+                } else if (k == 21) {
+                    while (where.start != 0 and text[where.start - 1] != '\n') where.start -= 1;
+                } else try @import("utf.zig").write(&writer, @intCast(k));
+                try w.editFrom(v.host, where, writer.buffered(), 'K');
+            },
+            else => return,
+        }
+        if (w.dot.start < w.origin) w.origin = w.dot.start;
+        var frame = try v.bodyFrame(w);
+        defer frame.deinit();
+        if (w.dot.start > advance(w.body.items, w.origin, frame.count()) or (frame.full and frame.p0 == frame.count())) {
+            w.origin = w.dot.start;
+            var lines: usize = 0;
+            var steps: usize = 0;
+            while (w.origin > 0 and lines < 20 and steps < 1600) : (steps += 1) {
+                w.origin = previous(w.body.items, w.origin);
+                if (w.body.items[w.origin] == '\n') lines += 1;
+            }
+        }
+    }
+    fn mouse(v: *View, m: XWindow.Mouse) !void {
+        const pressed = m.buttons & ~v.buttons;
+        v.buttons = m.buttons;
+        if (m.buttons & 1 == 0) v.anchor = null;
+        const w = try v.current();
+        const text = w.body.items;
+        if (m.y < top) {
+            if (pressed & 3 != 0) {
+                if (m.x >= 18 and m.x < 54) v.cycle() else if (m.x >= 63 and m.x < 90) v.focus = (try v.host.create("")).id;
+            }
+            return;
+        }
+        if (pressed & 24 != 0) {
+            for (0..3) |_| {
+                if (pressed & 8 != 0) {
+                    w.origin = w.origin -| 1;
+                    while (w.origin > 0 and text[w.origin - 1] != '\n') w.origin -= 1;
+                } else if (std.mem.findScalar(u8, text[w.origin..], '\n')) |n| {
+                    w.origin += n + 1;
+                }
+            }
+        }
+        if (m.buttons & 1 != 0) {
+            var f = try v.bodyFrame(w);
+            defer f.deinit();
+            const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
+            const anchor = @min(text.len, v.anchor orelse pos);
+            v.anchor = anchor;
+            w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
+        }
+    }
+};
+fn service(s: *post.Service, h: *Host) !void {
+    try s.run(h.io, h, Host.session);
+}
+fn interactive(h: *Host, env: *const std.process.Environ.Map) !void {
+    const io = h.io;
+    const a = h.a;
+    const bin = try std.process.executableDirPathAlloc(io, a);
+    defer a.free(bin);
+    const path = try std.fs.path.join(a, &.{ env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".", "font/fixed/unicode.9x15.font" });
+    defer a.free(path);
+    var font = try Font.open(io, a, path);
+    defer font.deinit();
+    var x: XWindow = undefined;
+    try x.open(io, a, env, "acme", 800, 600);
+    defer x.close();
+    var view = View{ .host = h, .font = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
+    defer view.target.deinit();
+    if (h.windows.items.len == 0) _ = try h.create("");
+    var listener = try post.listen(io, a, h.user, env, "acme");
+    defer listener.deinit(io);
+    var worker = try io.concurrent(service, .{ &listener, h });
+    defer worker.cancel(io) catch {};
+    var repaint = true;
+    while (true) {
+        const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else 40)) try x.event() else .ignored;
+        {
+            try h.mutex.lock(io);
+            defer h.mutex.unlock(io);
+            switch (event) {
+                .key => |k| {
+                    try view.key(k);
+                    repaint = true;
+                },
+                .mouse => |m| {
+                    try view.mouse(m);
+                    repaint = true;
+                },
+                .close => return,
+                .expose => repaint = true,
+                .ignored => {},
+            }
+            if (h.changed) repaint = true;
+            h.changed = false;
+            if (repaint) try view.paint();
+        }
+        if (repaint) try x.present(view.target);
+        repaint = false;
+    }
+}
+
+test "keyboard changes report rune ranges and update the 9P selection" {
+    const a = std.testing.allocator;
+    var h = Host{ .a = a, .io = std.testing.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("test");
+    w.readers = 1;
+    try w.editFrom(&h, zero, "λabc", 'K');
+    try w.editFrom(&h, .{ .start = 2, .end = 4 }, "Ω", 'K');
+    try std.testing.expectEqualStrings("λΩc", w.body.items);
+    try std.testing.expectEqualStrings("KI0 4 0 4 λabc\nKD1 3 0 0 \nKI1 2 0 1 Ω\n", w.events.items);
+    try std.testing.expectEqual(2, previous(w.body.items, 4));
+    try std.testing.expectEqual(4, advance(w.body.items, 0, 2));
 }
