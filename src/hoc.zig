@@ -11,22 +11,10 @@ fn eq(a: Str, b: Str) bool {
 const Token = struct {
     kind: enum { number, name, string, operator, end },
     text: Str,
+    value: f64 = 0,
 };
 
-fn numberLength(text: Str) usize {
-    var i: usize = 0;
-    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
-    if (i < text.len and text[i] == '.') {
-        i += 1;
-        while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
-    }
-    if (i < text.len and std.ascii.toLower(text[i]) == 'e') {
-        i += 1;
-        if (i < text.len and (text[i] == '+' or text[i] == '-')) i += 1;
-        while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
-    }
-    return i;
-}
+const charstod = @import("charstod.zig");
 
 const Lexer = struct {
     rest: Str,
@@ -34,7 +22,7 @@ const Lexer = struct {
 
     fn next(l: *Lexer) !Token {
         while (true) {
-            l.rest = std.mem.trimStart(u8, l.rest, " \t\r\n");
+            l.rest = std.mem.trimStart(u8, l.rest, " \t\r");
             if (l.rest.len == 0) return .{ .kind = .end, .text = "" };
             if (l.rest[0] == '#') {
                 l.rest = l.rest[std.mem.findScalar(u8, l.rest, '\n') orelse l.rest.len ..];
@@ -51,8 +39,10 @@ const Lexer = struct {
         var i: usize = 1;
         var kind: @FieldType(Token, "kind") = .operator;
         if (std.ascii.isDigit(first) or first == '.') {
-            i = numberLength(s);
-            kind = .number;
+            var in = Io.Reader.fixed(s);
+            const value = try charstod.read(&in);
+            l.rest = s[in.seek..];
+            return .{ .kind = .number, .text = s[0..in.seek], .value = value };
         } else if (std.ascii.isAlphabetic(first) or first == '_') {
             while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_')) i += 1;
             kind = .name;
@@ -149,7 +139,7 @@ const Parser = struct {
         const token = try p.take();
         var lhs: *Node = undefined;
         switch (token.kind) {
-            .number => lhs = try p.node(.{ .kind = .number, .value = std.fmt.parseFloat(f64, token.text) catch return error.Syntax }),
+            .number => lhs = try p.node(.{ .kind = .number, .value = token.value }),
             .name => {
                 if (try p.accept("(")) {
                     var children: std.ArrayList(*Node) = .empty;
@@ -167,7 +157,10 @@ const Parser = struct {
                 if (eq(token.text, "(")) {
                     lhs = try p.node(.{ .kind = .group, .children = &.{try p.expression(1)} });
                     try p.expect(")");
-                } else if (eq(token.text, "-") or eq(token.text, "!") or eq(token.text, "++") or eq(token.text, "--")) {
+                } else if (eq(token.text, "++") or eq(token.text, "--")) {
+                    const variable = try p.node(.{ .kind = .variable, .name = try p.ident() });
+                    lhs = try p.node(.{ .kind = .unary, .name = token.text, .children = &.{variable} });
+                } else if (eq(token.text, "-") or eq(token.text, "!")) {
                     lhs = try p.node(.{ .kind = .unary, .name = token.text, .children = &.{try p.expression(7)} });
                 } else return error.Syntax;
             },
@@ -192,7 +185,10 @@ const Parser = struct {
         var children: std.ArrayList(*Node) = .empty;
         const a = p.lexer.arena;
         if (try p.accept("{")) {
-            while (!try p.accept("}")) try children.append(a, try p.statement());
+            while (!try p.accept("}")) {
+                if (try p.accept("\n")) continue;
+                try children.append(a, try p.statement());
+            }
             return p.node(.{ .kind = .block, .children = children.items });
         }
         if (try p.accept("print")) {
@@ -204,7 +200,7 @@ const Parser = struct {
             return p.node(.{ .kind = .print, .children = children.items });
         }
         if (try p.accept("return")) {
-            if (p.token.kind != .end and !eq(p.token.text, "}") and !eq(p.token.text, "else")) try children.append(a, try p.expression(1));
+            if (p.token.kind != .end and !eq(p.token.text, "\n") and !eq(p.token.text, "}") and !eq(p.token.text, "else")) try children.append(a, try p.expression(1));
             return p.node(.{ .kind = .ret, .children = children.items });
         }
         if (try p.accept("for")) {
@@ -424,6 +420,7 @@ const Machine = struct {
         m.context = "";
         var parser = try Parser.init(a, text);
         if (parser.token.kind == .end) return;
+        if (!m.source.terminated) return error.Syntax;
         if (eq(parser.token.text, "func") or eq(parser.token.text, "proc")) {
             var persistent = try Parser.init(m.storage, try m.storage.dupe(u8, text));
             const procedure = eq((try persistent.take()).text, "proc");
@@ -478,6 +475,7 @@ const Source = struct {
     expr: ?[]u8 = null,
     expr_reader: Io.Reader = undefined,
     input: ?*Io.Reader = null,
+    terminated: bool = true,
     line: usize = 1,
     name: ?Str = null,
 
@@ -537,27 +535,35 @@ const Source = struct {
                 in.toss(1);
                 continue;
             }
-            var buf: [256]u8 = undefined;
-            var n: usize = 0;
-            while (in.peekByte()) |b| {
-                if (n == buf.len or std.mem.findScalar(u8, "+-.0123456789eE", b) == null) break;
-                buf[n] = b;
-                n += 1;
-                in.toss(1);
-            } else |err| if (err != error.EndOfStream) return err;
-            return std.fmt.parseFloat(f64, buf[0..n]) catch return error.NonNumber;
+            if (std.mem.findScalar(u8, "+-.0123456789", c) == null) return error.NonNumber;
+            const value = try charstod.read(in);
+            // Bgetd needs a terminator to commit a number at a file boundary.
+            _ = in.peekByte() catch |err| switch (err) {
+                error.EndOfStream => {
+                    _ = try s.advance();
+                    continue;
+                },
+                else => return err,
+            };
+            return value;
         }
         return null;
     }
 
     fn statement(s: *Source, a: Allocator) !?Str {
         const in = s.input orelse return null;
-        var text: std.ArrayList(u8) = .empty;
+        // A physical line may exceed the file reader's buffer. Keep newlines
+        // inside blocks for the parser, dropping only the final terminator.
+        var text = Io.Writer.Allocating.init(a);
         var braces: usize = 0;
-        while (try in.takeDelimiter('\n')) |line| {
+        while (true) {
+            const start = text.written().len;
+            _ = try in.streamDelimiterEnding(&text.writer, '\n');
+            s.terminated = in.bufferedLen() != 0;
+            if (!s.terminated) return if (text.written().len == 0) null else text.written();
+            in.toss(1);
             s.line += 1;
-            try text.appendSlice(a, line);
-            try text.append(a, '\n');
+            const line = text.written()[start..];
             var quoted = false;
             var escaped = false;
             for (line) |c| {
@@ -576,10 +582,9 @@ const Source = struct {
                     if (c == '}') braces -|= 1;
                 }
             }
-            if (braces == 0 and !escaped) break;
+            if (braces == 0 and !escaped) return text.written();
+            try text.writer.writeByte('\n');
         }
-        if (text.items.len == 0) return null;
-        return text.items;
     }
 };
 
@@ -625,4 +630,47 @@ test "hoc definitions, recursion, loops, precedence and previous value" {
     defer out.deinit();
     try interpret(std.testing.io, gpa, &.{ "-e", "x=3", "-ex++", "-e", "x", "-" }, &in, &out.writer);
     try std.testing.expectEqualStrings("3\n4\n1 2 6 24 \n512\n513\n", out.written());
+}
+
+test "hoc block line breaks, bare returns and prefix increment before exponentiation" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed(
+        \\proc p() {
+        \\return # no value
+        \\print 4
+        \\}
+        \\p()
+        \\x=2
+        \\++x^2
+        \\{
+        \\print 1
+        \\-2
+        \\print "x",x,"\n"
+        \\}
+        \\1+\
+        \\2
+        \\
+    );
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try interpret(std.testing.io, gpa, &.{}, &in, &out.writer);
+    try std.testing.expectEqualStrings("9\n1 x3 \n3\n", out.written());
+}
+
+test "hoc read leaves following operators for the next statement" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("read(x)\n1.2E-2-3\nx\nread(x)\n123");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try interpret(std.testing.io, gpa, &.{}, &in, &out.writer);
+    try std.testing.expectEqualStrings("1\n-3\n0.012\n0\n", out.written());
+}
+
+test "hoc decimal input and lib9 round-trip formatting" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("1.23456789012345678\n8.2135123477802658964e-134\n8.8096357947470369815e+160\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try interpret(std.testing.io, gpa, &.{}, &in, &out.writer);
+    try std.testing.expectEqualStrings("1.2345678901234566\n8.21351234778027e-134\n8.809635794747038e+160\n", out.written());
 }

@@ -180,7 +180,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip including ZIP64 sizes, offsets, counts and streaming descriptors. Debug tracing pending) |
 | `src/cmd/hget.c` | 1 | Partial (HTTP only. Alternate network mounts, authentication, cookies, TLS, FTP and retry logic pending) |
 | `src/cmd/hist.c` | 1 | Partial (file versions, dated searches and diffs. Forced scans end at gaps beyond ten days) |
-| `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
+| `src/cmd/hoc` | 7 | Partial (block statement boundaries, streamed long lines, lib9 decimal conversion and read lookahead. Diagnostics, procedure checks and floating point rounding may differ) |
 | `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |
 | `src/cmd/idiff.c` | 1 | Partial. Interactive merge and rc escapes. EOF cancels the merge. |
@@ -269,7 +269,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
 | `src/cmd/zerotrunc.c` | 1 | Partial |
-| `src/lib9` | 180 | Partial (UTF rune I/O, classification, case mapping, bounded UTF copies, lengths, searches and rune string operations. tests/runetype.sh compares every code point and multibyte truncation with the pinned lib9) |
+| `src/lib9` | 180 | Partial (fmtcharstod, high-precision decimal formatting, UTF rune I/O, classification, case mapping, bounded UTF copies, lengths, searches and rune string operations. tests/runetype.sh compares every code point and multibyte truncation with the pinned lib9) |
 | `src/lib9p` | 15 | Partial (framed request dispatch, directory read offsets and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
