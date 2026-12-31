@@ -213,7 +213,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/paint` | 3 | Pending |
 | `src/cmd/pbd.c` | 1 | Pending |
 | `src/cmd/pic` | 20 | Pending |
-| `src/cmd/plot` | 38 | Pending |
+| `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout. Windows, pause, server mode, non-ASCII glyphs and pixel parity pending) |
 | `src/cmd/plumb` | 7 | Partial (plumb sender, plumber service pending) |
 | `src/cmd/postscript` | 86 | Pending |
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
