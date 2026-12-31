@@ -46,7 +46,7 @@ const Remote = struct {
     }
 };
 
-fn value(rest: Str, args: *Args) !Str {
+pub fn value(rest: Str, args: *Args) !Str {
     if (rest.len != 0) return rest;
     if (args.len == 0) return error.Usage;
     const v = args.*[0];
@@ -120,7 +120,7 @@ pub fn srv(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args) !u8 {
     return r.share(io, a, user, env);
 }
 
-fn localAddress(io: Io, a: Alloc, user: Str, env: *const Env, ns: ?Str, name: Str) !Str {
+pub fn localAddress(io: Io, a: Alloc, user: Str, env: *const Env, ns: ?Str, name: Str) !Str {
     if (!post.validName(name)) return error.BadServiceName;
     const dir = try @import("namespace.zig").getns(io, a, user, ns orelse env.get("NAMESPACE"), env.get("DISPLAY"));
     defer a.free(dir);

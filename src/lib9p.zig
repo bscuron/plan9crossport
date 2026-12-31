@@ -12,15 +12,19 @@ pub const Options = struct {
     mutex: ?*Io.Mutex = null,
 };
 
-/// Returns null only on clean EOF between messages. Message slices borrow buf.
-pub fn receive(in: *Io.Reader, buf: []u8) !?Msg {
+/// Returns null only on clean EOF between messages. Slices borrow buf.
+pub fn receiveFrame(in: *Io.Reader, buf: []u8) !?[]const u8 {
     if (buf.len < 7) return error.InvalidLength;
     buf[0] = in.takeByte() catch |err| if (err == error.EndOfStream) return null else return err;
     try in.readSliceAll(buf[1..4]);
     const size = std.mem.readInt(u32, buf[0..4], .little);
     if (size < 7 or size > buf.len) return error.InvalidLength;
     try in.readSliceAll(buf[4..size]);
-    return try Msg.decode(buf[0..size]);
+    return buf[0..size];
+}
+
+pub fn receive(in: *Io.Reader, buf: []u8) !?Msg {
+    return try Msg.decode(try receiveFrame(in, buf) orelse return null);
 }
 
 pub fn send(out: *Io.Writer, frame: []const u8) !void {

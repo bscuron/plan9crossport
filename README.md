@@ -178,6 +178,7 @@ are separate processes and require an installation of their own.
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
+| `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
 | `9pserve [-nuv] [-c address] [-M msize] unix!path` | Share one upstream 9P stream over a local socket |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
@@ -227,6 +228,12 @@ same bridge as `9pserve`. Use `-n` to reject authentication requests.
 Preauthentication through factotum remains pending. `9fs` checks for an
 existing service first and starts a foreground bridge if missing. The
 `sources` alias uses `9p.io`. Stale namespace sockets are left in place.
+
+`import` starts the remote program through the system `ssh` and posts
+the remote service locally. The default service is `plumb`. Use `-x`
+to export a local service instead. Both directions run in the foreground.
+Debug output goes to standard error. The `-R` mode serves the remote
+half of this protocol over standard I/O.
 
 `9import` supports the clear exportfs tree handshake with explicit
 `-A` on trusted transports. The default authenticated mode, filters,
