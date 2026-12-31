@@ -18,6 +18,7 @@ pub const geometry = @import("geometry.zig");
 pub const Bin = @import("bin.zig");
 pub const avl = @import("avl.zig");
 pub const complete = @import("complete.zig");
+pub const fossil = @import("fossil.zig");
 pub const nfs3 = @import("nfs3.zig");
 pub const sunrpc = @import("sunrpc.zig");
 pub const diskfs = @import("diskfs.zig");
@@ -48,6 +49,7 @@ test {
     _ = ip;
     _ = ndb;
     _ = @import("vnfs.zig");
+    _ = fossil;
     _ = nfs3;
     _ = @import("disknfs.zig");
     _ = sunrpc;
