@@ -42,6 +42,20 @@ pub const Bridge = struct {
         return b.upstream.exchange(t);
     }
 
+    pub fn publish(b: *Bridge, user: Str, env: *const std.process.Environ.Map, name: Str) !void {
+        var listener = post.Listener{ .unix = try post.listen(b.io, b.a, user, env, name) };
+        defer listener.deinit(b.io);
+        try b.listen(&listener);
+    }
+
+    fn listen(b: *Bridge, service: *post.Listener) !void {
+        var descriptors: Io.Group = .init;
+        defer descriptors.cancel(b.io);
+        if (fdpass.supported and service.* == .unix) b.descriptors = &descriptors;
+        defer b.descriptors = null;
+        try service.run(b.io, b, session);
+    }
+
     pub fn session(b: *Bridge, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
         var c = Connection{ .bridge = b };
         defer if (c.pending) |end| end.close(b.io);
@@ -254,10 +268,7 @@ pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
         bridge.upstream.writer = &writer.interface;
     }
     try bridge.negotiate(msize);
-    var descriptors: Io.Group = .init;
-    defer descriptors.cancel(io);
-    if (fdpass.supported and service == .unix) bridge.descriptors = &descriptors;
-    try service.run(io, &bridge, Bridge.session);
+    try bridge.listen(&service);
     return 0;
 }
 

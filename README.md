@@ -923,7 +923,8 @@ to exercise this with a temporary ramfs. In-flight flush, preauthenticated
 attach and log files remain pending.
 
 `srv` runs in the foreground and shares its upstream stream through the
-same bridge as `9pserve`. Use `-n` to reject authentication requests.
+same bridge as `9pserve`. Local Unix clients can use `9p readfd` and
+`9p writefd` on the posted service. Use `-n` to reject authentication requests.
 Preauthentication through factotum remains pending. `9fs` checks for an
 existing service first and starts a foreground bridge if missing. The
 `sources` alias uses `9p.io`. Stale namespace sockets are left in place.

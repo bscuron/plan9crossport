@@ -60,7 +60,7 @@ const Options = struct {
         if (o.remote == o.exporting) {
             var b = Bridge{ .io = io, .a = a, .verbose = o.debug, .upstream = .{ .reader = in, .writer = out } };
             try b.negotiate(null);
-            try post.serve(io, a, user, env, o.name, &b, Bridge.session);
+            try b.publish(user, env, o.name);
             return;
         }
         const addr = try services.localAddress(io, a, user, env, if (o.remote) o.namespace else null, o.name);

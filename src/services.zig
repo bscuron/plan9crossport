@@ -41,7 +41,7 @@ const Remote = struct {
         if (r.tree) |tree| try handshake(&reader.interface, &writer.interface, tree);
         var b = Bridge{ .io = io, .a = a, .verbose = r.debug, .noauth = r.noauth, .upstream = .{ .reader = &reader.interface, .writer = &writer.interface, .debug = r.debug } };
         try b.negotiate(null);
-        try post.serve(io, a, user, env, r.service, &b, Bridge.session);
+        try b.publish(user, env, r.service);
         return 0;
     }
 };
