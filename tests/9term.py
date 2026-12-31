@@ -257,6 +257,17 @@ def cooked_input(prefix):
             screen.type("abcd\n")
             first = lines + b"abcd\n" + lines
             expect("first", first)
+            # Home and End stop at the last typed line before jumping
+            # to the corresponding edge of the transcript.
+            for step, (symbol, top) in enumerate(((0xff50, 219), (0xff50, 1),
+                                                  (0xff57, 219), (0xff57, 376))):
+                key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+                for down in (1, 0):
+                    screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+                screen.x.XSync(screen.display, 0)
+                time.sleep(.2)
+                got = thumb_top(screen.snapshot(f"jump-{step}"))
+                check(got == top, f"Expected scrollbar at {top}, got {got}")
             screen.type("testline\n")
             expect("second", first + b"testline\nok\n")
         finally:
