@@ -150,12 +150,23 @@ fn send(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Map, 
     } else null;
     if (file == null) {
         const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
-        try session.connect(io, try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns}), user, "", debug);
+        const addr = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns});
+        session.connect(io, addr, user, "", debug) catch |err| {
+            const why: Str = switch (err) {
+                error.Canceled => return error.Canceled,
+                error.FileNotFound => "No such file or directory",
+                error.ConnectionRefused => "Connection refused",
+                else => @errorName(err),
+            };
+            std.debug.print("plumb: can't open plumb file: dial {s}: connect {s}: {s}\n", .{ addr, addr[5..], why });
+            return 1;
+        };
     }
     defer if (file) |f| f.close(io) else session.close(io);
     if (file == null) {
         try session.client.walk("send");
         try session.client.open(1);
+        session.client.quiet = true;
     }
     if (input) {
         var buf: [8192]u8 = undefined;
@@ -175,7 +186,11 @@ fn send(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Map, 
         defer w.deinit();
         try m.pack(&w.writer);
         const bytes = w.written();
-        try session.client.write(offset, bytes);
+        session.client.write(offset, bytes) catch |err| {
+            if (err != error.Remote) return err;
+            std.debug.print("plumb: can't send message: {s}\n", .{session.client.remote_error});
+            return 1;
+        };
         offset += bytes.len;
     }
     _ = try session.client.call(.{ .kind = .Tclunk, .fid = 2 });

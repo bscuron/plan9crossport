@@ -42,6 +42,7 @@ pub const Client = struct {
     fid: u32 = 2,
     debug: bool = false,
     quiet: bool = false,
+    remote_error: Str = "", // Rerror text, valid until the next request.
 
     /// Forward a request preserving an Rerror for a downstream 9P client.
     pub fn exchange(c: *Client, request: Msg) !Msg {
@@ -64,6 +65,7 @@ pub const Client = struct {
     pub fn call(c: *Client, request: Msg) !Msg {
         const r = try c.exchange(request);
         if (r.kind == .Rerror) {
+            c.remote_error = r.ename;
             if (!c.quiet) std.debug.print("9p: {s}\n", .{r.ename});
             return error.Remote;
         }

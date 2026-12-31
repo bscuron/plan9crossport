@@ -189,3 +189,11 @@ passes for the Zig command and, with an extra argument `nine`, for
 `9 plumber`. A recorder in the disposable directory confirms the child
 processed a local request after the launcher returned. Cleanup is limited
 to the test's own processes. This POSIX fixture requires Python 3.11+.
+
+I checked three plumb send outcomes before any port had a subscriber.
+Both clients report a missing destination for an unmatched message and a
+missing start action for a declared idle port. An explicitly named port
+absent from the table is silently acknowledged. The test compares exit
+status and stderr. I also checked `plumber -fd` on both implementations.
+The Zig trace shows the 9P tags in its direct connection. The installed
+plumber logs remapped 9pserve tags and additional Fcall details.
