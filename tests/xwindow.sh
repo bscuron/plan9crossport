@@ -228,7 +228,10 @@ with tempfile.TemporaryDirectory() as root:
             return subprocess.check_output([sys.argv[1],"9p","read","acme/1/ctl"]).split()[6:8]
         assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
         tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
-        subprocess.run([sys.argv[2],"tag","760","39"],check=True)
+        # Type into both command bars before editing the file tag. No
+        # keystrokes from either bar should leak into the file or its tag.
+        for y in ("7","23","39"):
+            subprocess.run([sys.argv[2],"tag","760",y],check=True)
         for _ in range(100):
             edited=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
             if edited==tag+"z": break
