@@ -36,7 +36,7 @@ for name in src dst; do
     "$nine" venti/fmtarenas -a 1M "$name" "$name"
     printf 'arenas %s\naddr unix!%s/%s.sock\n' "$name" "$tmp" "$name" >"$name.conf"
 done
-printf 'mem 64k\nbcmem 32k\n' >>src.conf
+printf 'mem 64k\nbcmem 32k\nqueuewrites\n' >>src.conf
 "$nine" venti/venti -s -c src.conf &
 src_pid=$!
 "$nine" venti/venti -s -B 64k -C 32k -c dst.conf &
@@ -230,7 +230,7 @@ cmp original2 index2
 "$nine" venti/syncindex -I 152 -B64K index
 cmp original index
 cmp original2 index2
-"$nine" venti/venti -s -c index -a "unix!$tmp/index.sock" &
+"$nine" venti/venti -sw -c index -a "unix!$tmp/index.sock" &
 fs_pid=$!
 wait_socket index.sock
 indexed="unix!$tmp/index.sock"
@@ -239,6 +239,7 @@ test "$(printf 'indexed-block' | "$nine" venti/write -h "$indexed")" = "$block"
 test "$(printf 'indexed-block' | "$nine" venti/write -t 8 -h "$indexed")" = "$block"
 test "$("$nine" venti/read -t 8 -h "$indexed" "$block")" = indexed-block
 test "$("$nine" venti/read -t 0 -h "$indexed" "$block")" = indexed-block
+"$nine" venti/sync -h "$indexed"
 "$nine" unvac -c -h "$indexed" archive.vac >out
 cmp payload out
 kill "$fs_pid"

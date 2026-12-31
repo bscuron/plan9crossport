@@ -275,7 +275,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
-| `venti/venti [-rsd] [-a address] [-B blockbytes] [-C databytes] [-I indexbytes] [-c config]` | Read and append blocks in Venti arena partitions |
+| `venti/venti [-rsdw] [-a address] [-B blockbytes] [-C databytes] [-I indexbytes] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/wrarena [-v] [-h host] [-M limit] [-o offset] file [clumpoffset]` | Replay verified clumps from a raw arena or a partition |
@@ -600,10 +600,17 @@ Writes are deduplicated by score and block type. The server uses
 The server syncs the clump data and reverse directory before publishing
 the trailer. When the next clump cannot fit, it seals the full arena
 with its checksum and moves on to the next arena. It skips sealed arenas
-and stops writing after an I/O failure. The server syncs configured
+and stops writing after an I/O failure. By default it syncs configured
 index and Bloom updates before acknowledging a write. Use offline
 `syncindex` if an interrupted write left these files behind the arena log.
 Automatic crash recovery is pending. Use `-r` for read-only access.
+
+With `-w` or a `queuewrites` line, the server acknowledges writes as soon
+as they enter a bounded queue. A worker writes the blocks in order. Reads
+wait for earlier writes from all sessions. Call `venti/sync` and check its
+exit status before relying on a backup. A worker failure causes sync and
+subsequent writes to fail. Stopping the server before sync can lose
+acknowledged writes.
 
 When index sections are configured, `icmem` or `-I` selects disk-based
 lookup and sets the byte limit for cached index entries. Use `-I 0` for
