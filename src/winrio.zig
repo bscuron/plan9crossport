@@ -48,6 +48,9 @@ extern "user32" fn EnumThreadWindows(u32, *const fn (HWND, isize) callconv(.wina
 extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
 extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
 extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
+extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
+extern "user32" fn AttachThreadInput(u32, u32, i32) callconv(.winapi) i32;
+extern "user32" fn SetActiveWindow(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) ?HWND;
 extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
 extern "user32" fn BringWindowToTop(HWND) callconv(.winapi) i32;
@@ -118,6 +121,27 @@ const Manager = struct {
     }
     fn focus(m: *Manager, h: HWND) void {
         m.current = h;
+        // Win32 activation is per input queue. Join only the two verified
+        // session clients for the duration of this focus transfer.
+        const me = GetCurrentThreadId();
+        var tid: u32 = 0;
+        var other: u32 = 0;
+        const current = GetForegroundWindow();
+        for (m.clients.items) |c| {
+            const winh = c.window() orelse continue;
+            if (current == winh) other = c.thread;
+            if (h == winh) tid = c.thread;
+        }
+        if (tid == 0 or tid == other) return;
+        const attached = other != 0 and AttachThreadInput(me, other, 1) != 0;
+        defer if (attached) {
+            _ = AttachThreadInput(me, other, 0);
+        };
+        const target = AttachThreadInput(me, tid, 1) != 0;
+        defer if (target) {
+            _ = AttachThreadInput(me, tid, 0);
+        };
+        _ = SetActiveWindow(h);
         _ = BringWindowToTop(h);
         _ = SetForegroundWindow(h);
     }
