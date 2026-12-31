@@ -432,8 +432,8 @@ and gaps between displays clear. Menus stay on the monitor where you
 clicked. Tiling arranges windows independently on each monitor. Use `-grey`
 for the original staggered black and white dot pattern.
 
-Hold the right mouse button on the background or in the text area of a
-terminal opened by rio. Release over a menu item.
+Hold the right mouse button on the background and release over a menu item.
+A plain right-click in 9term text leaves the terminal unobscured.
 Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
 Press Escape in 9term to hold typed input. The active frame turns dark
@@ -1052,7 +1052,7 @@ python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
 python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
 ```
 
-Open `zig-out/rio.html` for side-by-side and difference views of 27 stages.
+Open `zig-out/rio.html` for side-by-side and difference views of 28 stages.
 The report includes the RGB mismatch count and bounding box at each step.
 Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
 the result. To compare with the same X11 Lucida Typewriter Bold font,
@@ -1063,8 +1063,8 @@ into the disposable Wine session and passes its filename to rio.
 Both scripts use private 1280×800 Xvfb sessions and verify
 interactive rc output. The reference script runs the installed rio with
 `-term '9term -w rc -i'` and records xshove coordinates in `geometry.json`.
-It opens New from the background because X11 9term handles button three
-itself. The Windows test also opens New in terminal text. Before comparing
+Both scripts check button three in 9term text, then open New on the
+background and draw the new window entirely over the terminal. Before comparing
 Hide and restore, the reference test sets the third terminal’s X11 icon
 label to `9term` to match Windows and keep the temporary path and hostname
 out of the menu. Both tests capture the actual menu pixels. XFixes captures the

@@ -224,6 +224,18 @@ class Screen:
         self.button(button, True)
         self.button(button, False)
 
+    def terminal_button_three(self, before):
+        # A plain press in 9term text must leave the terminal unobscured.
+        self.move(320, 310)
+        self.button(3, True)
+        try:
+            during = self.snapshot("07-terminal-button-three")
+            for y in range(210, 410):
+                check(during.row(220, y, 200) == before.row(220, y, 200),
+                      "Button three in terminal text opened a menu")
+        finally:
+            self.button(3, False)
+
     def pointer_state(self):
         root, child = C.c_ulong(), C.c_ulong()
         x, y, local_x, local_y = (C.c_int() for _ in range(4))
@@ -414,7 +426,7 @@ def exercise(screen, rio, env, wine, font):
     else:
         check(desktop.color(500, 500) == "4d4d4d", "Missing rio desktop")
     for i, (x, y, label) in enumerate(((40, 90, "first"), (655, 215, "second"))):
-        screen.move(620 if i == 0 else 260, 110)
+        screen.move(620, 110)
         with steady_terminal(screen, i == 1):
             screen.button(3, True)
             if i == 0:
@@ -504,10 +516,11 @@ def exercise(screen, rio, env, wine, font):
     check_outline(shaping, 115, 145, 430, 515)
     shaped = screen.snapshot("07-reshaped")
     check_frame(shaped, 115, 145, 430, 515, True)
-    # Open New from the first terminal. Both corners of the new sweep
-    # lie over that same client so mouse capture must survive the drag.
+    screen.terminal_button_three(shaped)
+    # Open New on the desktop. Both corners of the new sweep
+    # lie over the first terminal so mouse capture must survive the drag.
     with steady_terminal(screen, point=(800, 350)):
-        screen.drag(3, 320, 310, 0, -16)
+        screen.drag(3, 950, 100, 0, -16)
         nested = screen.drag(3, 170, 235, 315, 270, "08-nested-sweep")
         check_outline(nested, 170, 235, 315, 270)
         time.sleep(1)

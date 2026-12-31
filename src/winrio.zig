@@ -409,6 +409,10 @@ const Manager = struct {
         defer if (attached) {
             _ = AttachThreadInput(me, other, 0);
         };
+        // Request activation while the destination still has its own
+        // input queue. Changing the active window of a temporarily joined
+        // queue need not leave the destination in front after detaching.
+        if (SetForegroundWindow(h) != 0) return;
         const target = AttachThreadInput(me, tid, 1) != 0;
         defer if (target) {
             _ = AttachThreadInput(me, tid, 0);

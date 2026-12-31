@@ -85,21 +85,16 @@ fn tile(w: HWND, a: HWND, b: HWND) !void {
     }
     return error.NotTiled;
 }
-fn focus(w: HWND, a: HWND, b: HWND) !void {
-    if (GetForegroundWindow() != a and GetForegroundWindow() != b) try send(w, 3);
+fn expectFocus(client: HWND, action: []const u8) !void {
     for (0..100) |_| {
-        if (GetForegroundWindow()) |h| if (h == a or h == b) {
-            try send(w, 3);
-            const other = if (h == a) b else a;
-            for (0..100) |_| {
-                if (GetForegroundWindow() == other) return;
-                Sleep(50);
-            }
-            return error.FocusNotCycled;
-        };
+        if (GetForegroundWindow() == client) return;
         Sleep(50);
     }
-    return error.NoFocus;
+    var pid: u32 = 0;
+    const foreground = GetForegroundWindow();
+    if (foreground) |h| _ = GetWindowThreadProcessId(h, &pid);
+    std.debug.print("rio {s} expected focus {*}, got {?*} (pid {d})\n", .{ action, client, foreground, pid });
+    return error.UnexpectedFocus;
 }
 fn shove(init: std.process.Init, h: HWND, name: []const u8) !void {
     const run = @import("xshove.zig").run;
@@ -146,6 +141,7 @@ fn gestures(host: HWND, client: HWND) !void {
     try mouse(host, 0x205, x + 10, y + 10);
     const shaped = Rect{ .left = r.left + 14, .top = r.top + 14, .right = r.left + 216, .bottom = r.top + 146 };
     try expectBox(client, shaped);
+    try expectFocus(client, "Reshape");
     // Move starts immediately on the target press, with no intervening
     // release. The pointer must keep its offset within the window.
     if (PostMessageW(host, 0x111, 10, -1) == 0) return error.PostFailed;
@@ -153,6 +149,7 @@ fn gestures(host: HWND, client: HWND) !void {
     try mouse(host, 0x200, x + 74, y + 83);
     try mouse(host, 0x205, x + 74, y + 83);
     try expectBox(client, .{ .left = shaped.left + 14, .top = shaped.top + 23, .right = shaped.right + 14, .bottom = shaped.bottom + 23 });
+    try expectFocus(client, "Move");
     std.debug.print("Reshape selection and Move drag passed\n", .{});
 }
 
@@ -193,9 +190,16 @@ pub fn main(init: std.process.Init) !void {
     Sleep(500);
     try tile(w, first, second);
     std.debug.print("tile passed\n", .{});
+    var tiled: Rect = undefined;
+    if (GetWindowRect(first, &tiled) == 0) return error.LostClient;
     try gestures(w, first);
-    try tile(w, first, second);
-    try focus(w, first, second);
+    // Move can leave the windows disjoint. Wait for Tile to actually
+    // restore the original geometry before posting Next.
+    try send(w, 2);
+    try expectBox(first, tiled);
+    try expectFocus(first, "Tile");
+    try send(w, 3);
+    try expectFocus(second, "Next");
     std.debug.print("focus passed\n", .{});
     try send(w, 5);
     try visible(first, second, 1);
