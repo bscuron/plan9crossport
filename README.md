@@ -99,6 +99,7 @@ are separate processes and require an installation of their own.
 | `bzip2 [-vcD] [-1-9] [file ...]` | Compress bzip2 blocks, retaining inputs |
 | `zip [-vD] [-1-9] [-f archive] file ...` | Create a ZIP archive on stdout or in a file |
 | `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
+| `32vfs`, `v6fs`, `v10fs` | Serve old Unix disk images with the archive server options. `32vfs -b` selects 512 or 1024 bytes per block |
 | `tarfs`, `zipfs`, `cpiofs`, `tapfs`, `tpfs` | Serve a read-only archive using `-i` for standard I/O or `-s name` for a foreground 9P service. Accepts `-p passwd`, `-g group`, `-n` and `-v` |
 | `9660srv [-s9Jrv] -f image [service]` | Serve ISO 9660 over 9P on standard I/O (-s) or a named socket |
 | `mk9660 [-:9cjr] [-b bootfile] [-p proto] [-s src] [-v volume] image` | Write ISO 9660 with optional El Torito, Plan 9, Joliet or Rock Ridge extensions |
