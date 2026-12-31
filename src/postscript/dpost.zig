@@ -26,6 +26,7 @@ const families = [_]Family{
     .{ .ps = "Helvetica", .name = "H", .face = 6 },
     .{ .ps = "Helvetica-Oblique", .name = "HI", .face = 7 },
     .{ .ps = "Helvetica-Bold", .name = "HB", .face = 8 },
+    .{ .ps = "DejaVuSans00", .name = "DejaVuSans", .face = 1 },
     .{ .ps = "LuxiSans00", .name = "LuxiSans", .face = 1 },
     .{ .ps = "LuxiSans-Oblique00", .name = "LuxiSans-Oblique", .face = 2 },
     .{ .ps = "LuxiSans-Bold00", .name = "LuxiSans-Bold", .face = 3 },
@@ -111,9 +112,95 @@ fn graphic(d: *proof.Preview, line: Str) !void {
         else => return error.UnsupportedPostScript,
     }
 }
+// Parse only the text2post drawing operations. Neither setup snippets nor
+// arbitrary PostScript in the input are executable here.
+const TextPage = struct {
+    left: i64 = 230,
+    top: i64 = 230,
+    tabs: i64 = 8,
+    space: i64 = 32,
+    high: i64 = 0,
+    fn setting(value: Str) !i64 {
+        var s = value;
+        const v = try std.fmt.parseFloat(f64, word(&s));
+        if (!std.math.isFinite(v) or @abs(v) > 1000) return error.BadOffset;
+        return 50 + @as(i64, @intFromFloat(@round(v * 720)));
+    }
+    fn setup(t: *TextPage, d: *proof.Preview, m: *Metrics, line: Str) !void {
+        var rest = line;
+        const op = word(&rest);
+        if (eq(op, "/pointsize")) {
+            d.size = try number(&rest);
+            if (d.size < 1 or d.size > 1000) return error.BadPointSize;
+        } else if (eq(op, "/xoffset")) t.left = try setting(rest) else if (eq(op, "/yoffset")) t.top = try setting(rest) else if (eq(op, "/tabwidth")) {
+            const prefix = "/tabwidth /Courier f (";
+            if (starts(line, prefix)) {
+                const count = std.mem.findScalar(u8, line[prefix.len..], ')') orelse return error.BadTab;
+                if (count == 0 or count > 65535) return error.BadTab;
+                t.tabs = @intCast(count);
+            }
+        } else if (eq(op, "/spacewidth")) {
+            const name = word(&rest);
+            if (name.len > 1) {
+                m.load(name[1..]);
+                t.space = m.widths[' '];
+            }
+        }
+    }
+    fn draw(t: *TextPage, d: *proof.Preview, m: *Metrics, line: Str) !void {
+        var s = ditroff.trim(line);
+        while (s.len != 0) {
+            if (s[0] == '(') {
+                s = s[1..];
+                const content = s;
+                while (s.len != 0 and s[0] != ')') _ = try character(&s);
+                if (s.len == 0) return error.InvalidString;
+                var data = content[0 .. content.len - s.len];
+                s = s[1..];
+                const op = word(&s);
+                const back = eq(op, "stringwidth");
+                if (back) {
+                    for ([_]Str{ "pop", "neg", "0", "rmoveto" }) |part| if (!eq(word(&s), part)) return error.UnsupportedPostScript;
+                } else if (!eq(op, "show") and !eq(op, "l")) return error.UnsupportedPostScript;
+                while (data.len != 0) {
+                    const c = try character(&data);
+                    const delta = @divTrunc(m.widths[c] * d.size, 10);
+                    if (!back) try d.numeric(t.high + c);
+                    try d.move(if (back) -delta else delta);
+                }
+                if (eq(op, "l")) {
+                    try d.motion('H', t.left);
+                    try d.motion('v', d.size * 11);
+                }
+            } else if (s[0] == '/') {
+                const font = word(&s)[1..];
+                if (!eq(word(&s), "f")) return;
+                t.high = if (starts(font, "DejaVuSans") and font.len == 12) (std.fmt.parseInt(i64, font[10..], 16) catch 0) * 256 else 0;
+                m.load(font);
+                d.face = m.face;
+            } else if (std.ascii.isDigit(s[0])) {
+                const n = try number(&s);
+                const op = word(&s);
+                if (eq(op, "pagesetup")) return;
+                if (eq(op, "tab")) {
+                    const tab = t.tabs * d.size * 6;
+                    const x = @as(i64, @intFromFloat(d.pos.x)) - t.left;
+                    try d.motion('H', t.left + (@divTrunc(x, tab) + n) * tab);
+                } else if (eq(op, "sp")) try d.move(@divTrunc(n * t.space * d.size, 10)) else return error.UnsupportedPostScript;
+            } else if (eq(word(&s), "pw")) {
+                try d.glyph("?");
+                try d.move(60);
+            } else return;
+            if (@abs(d.pos.x) > 1e9 or @abs(d.pos.y) > 1e9) return error.BadOffset;
+            s = ditroff.trim(s);
+        }
+    }
+};
 pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void {
     const marker = "% Version 3.3.2 prologue for troff files.";
-    const index = std.mem.find(u8, input, marker) orelse return error.UnsupportedPostScript;
+    const troff = std.mem.find(u8, input, marker);
+    const index = troff orelse std.mem.find(u8, input, "% Version 3.3.2 prologue for text files.") orelse return error.UnsupportedPostScript;
+    var page = TextPage{};
     var d = proof.Preview.init(a, .{ .ppi = dpi }, out);
     defer d.deinit();
     var lines = std.mem.tokenizeScalar(u8, input[index..], '\n');
@@ -129,9 +216,15 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
         if (starts(line, "%%Page: ")) {
             pages += 1;
             try d.startPage(@intCast(pages));
+            if (troff == null) {
+                try d.motion('H', page.left);
+                try d.motion('V', page.top + d.size * 11);
+            }
             active = true;
         } else if (starts(line, "%%EndPage:") or starts(line, "%%Trailer")) {
             active = false;
+        } else if (troff == null) {
+            if (active) try page.draw(&d, &metrics, line) else if (pages == 0) try page.setup(&d, &metrics, line);
         } else if (active) {
             if (line[0] == '(' and ends(line, " w")) {
                 try text(&d, &metrics, line);

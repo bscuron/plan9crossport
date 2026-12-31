@@ -22,8 +22,8 @@ Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows or
 window directly. The Windows backend displays top-down 32-bit memory images
 through GDI and uses the Win32 message queue for input. Its client size is
 fixed. Windows builds have been cross-compiled only. Without `NAMESPACE`,
-graphical Acme on Windows runs without its 9P service. `9term` still needs
-X11 and a Unix PTY.
+graphical Acme on Windows runs without its 9P service. `9term` uses a Unix
+PTY on X11 or ConPTY on Windows.
 
 ```powershell
 $env:PLAN9_DISPLAY = "win32"
@@ -174,7 +174,7 @@ are separate processes and require an installation of their own.
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
 | Image viewing | Enable the graphical backend for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
-| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images |
+| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post, text2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images |
 | `proof [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with Times fonts and vector graphics to a stream of compressed Plan 9 images |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
 | `hardcopy`, `printfont` and `psencoding` | Generate PostScript hardcopy programs or font specimens and select the default encoding |
@@ -185,7 +185,7 @@ are separate processes and require an installation of their own.
 | `psdownload [options] [files ...]` and `psfonts` | Embed fonts named in PostScript document comments |
 | `grap [-l] [files ...]` | Convert .G1 graphs into pic diagrams |
 | `pic [files ...]` and `svgpic [files ...]` | Render .PS diagrams for troff or SVG |
-| `scat [directory]` | Look up planets, query optional .scat catalogs, and write sky charts as Plan 9 images |
+| `scat [directory]` | Look up planets, query optional .scat catalogs, and display sky charts or write them as Plan 9 images |
 | `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
