@@ -252,3 +252,13 @@ with tempfile.TemporaryDirectory() as home:
         ("box,linesize(2); l c", "a\tb\n_\nc\td"),
     ]
     compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in options).encode())
+    rules = [
+        ("l c r", "A\t_\tx\n=\tb\t_\nq\t\\R.\t_"),
+        ("l l l, _ _ _, l l l", "a\tb\tc\na\tb\tc"),
+        ("l l l", "a\tb\tc\n_\t_\tx\nx\t=\t=\n_\t_\t_\n\\_\t\\=\tq"),
+        ("l l l, l _ l, l l l", "a\tb\tc\na\t\tc\nx\ty\tz"),
+        ("box; l l l", "a\tb\tc\n_\td\t_\n_"),
+        ("box; l l", "_\na\tb"),
+        ("l l", "a\tb\n.T&\nr r.\nc\td"),
+    ]
+    compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in rules).encode())
