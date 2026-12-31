@@ -285,7 +285,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libdraw` | 61 | Pending |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Pending |
-| `src/libgeometry` | 7 | Partial (point, plane and matrix arithmetic) |
+| `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
 | `src/libhtml` | 9 | Pending |
 | `src/libhttpd` | 20 | Pending |
 | `src/libip` | 25 | Pending |

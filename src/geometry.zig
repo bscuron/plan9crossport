@@ -187,3 +187,225 @@ test "invertmat retains the adjoint for singular matrices and supports aliasing"
     try std.testing.expectEqual(1, m[0][0]);
     try std.testing.expectEqual(0, m[1][1]);
 }
+
+pub const Quaternion = struct {
+    r: f64,
+    i: f64,
+    j: f64,
+    k: f64,
+    pub const one = Quaternion{ .r = 1, .i = 0, .j = 0, .k = 0 };
+    fn vector(q: Quaternion) Point3 {
+        return point(q.i, q.j, q.k);
+    }
+    fn from(r: f64, p: Point3) Quaternion {
+        return .{ .r = r, .i = p.x, .j = p.y, .k = p.z };
+    }
+    fn scaled(q: Quaternion, s: f64) Quaternion {
+        return .from(q.r * s, mul3(q.vector(), s));
+    }
+    fn dot(q: Quaternion, b: Quaternion) f64 {
+        return q.r * b.r + dot3(q.vector(), b.vector());
+    }
+};
+pub fn qadd(q: Quaternion, b: Quaternion) Quaternion {
+    return .from(q.r + b.r, add3(q.vector(), b.vector()));
+}
+pub fn qsub(q: Quaternion, b: Quaternion) Quaternion {
+    return .from(q.r - b.r, sub3(q.vector(), b.vector()));
+}
+pub fn qneg(q: Quaternion) Quaternion {
+    return q.scaled(-1);
+}
+pub fn qmul(q: Quaternion, b: Quaternion) Quaternion {
+    const u = q.vector();
+    const v = b.vector();
+    return .from(q.r * b.r - dot3(u, v), add3(add3(mul3(v, q.r), mul3(u, b.r)), cross3(u, v)));
+}
+pub fn qlen(q: Quaternion) f64 {
+    return @sqrt(q.dot(q));
+}
+pub fn qunit(q: Quaternion) Quaternion {
+    return q.scaled(1 / qlen(q));
+}
+pub fn qinv(q: Quaternion) Quaternion {
+    const conjugate = Quaternion.from(q.r, neg3(q.vector()));
+    return conjugate.scaled(1 / q.dot(q));
+}
+pub fn qdiv(q: Quaternion, b: Quaternion) Quaternion {
+    return qmul(q, qinv(b));
+}
+pub const p9qdiv = qdiv;
+pub fn slerp(q: Quaternion, b: Quaternion, t: f64) Quaternion {
+    const angle = std.math.acos(std.math.clamp(q.dot(b), -1, 1));
+    const s = @sin(angle);
+    if (s == 0) return if (angle < std.math.pi / 2.0) q else b;
+    return qadd(q.scaled(@sin((1 - t) * angle) / s), b.scaled(@sin(t * angle) / s));
+}
+pub fn qmid(q: Quaternion, b: Quaternion) Quaternion {
+    const sum = qadd(q, b);
+    if (qlen(sum) < 1e-12) return .{ .r = b.i, .i = -b.r, .j = b.k, .k = -b.j };
+    return qunit(sum);
+}
+pub fn qsqrt(q: Quaternion) Quaternion {
+    return qmid(q, .one);
+}
+
+pub fn qtom(out: *Matrix, q: Quaternion) void {
+    const v = [_]f64{ q.i, q.j, q.k };
+    out.* = identity;
+    for (0..3) |i| {
+        const j = (i + 1) % 3;
+        const k = (i + 2) % 3;
+        out[i][i] = 1 - 2 * (v[j] * v[j] + v[k] * v[k]);
+        out[i][j] = 2 * (v[i] * v[j] + q.r * v[k]);
+        out[j][i] = 2 * (v[i] * v[j] - q.r * v[k]);
+    }
+}
+pub fn mtoq(m: Matrix) Quaternion {
+    const eps = 0x1p-56;
+    const r2 = 0.25 * (1 + m[0][0] + m[1][1] + m[2][2]);
+    if (r2 > eps) {
+        const r = @sqrt(r2);
+        return .from(r, div3(point(m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0]), 4 * r));
+    }
+    const i_squared = -0.5 * (m[1][1] + m[2][2]);
+    if (i_squared > eps) {
+        const i = @sqrt(i_squared);
+        return .from(0, point(i, m[0][1] / (2 * i), m[0][2] / (2 * i)));
+    }
+    const j2 = 0.5 * (1 - m[2][2]);
+    if (j2 > eps) {
+        const j = @sqrt(j2);
+        return .from(0, point(0, j, m[1][2] / (2 * j)));
+    }
+    return .from(0, point(0, 0, 1));
+}
+
+pub const Space = struct { t: Matrix = identity, tinv: Matrix = identity, next: ?*Space = null };
+pub fn pushmat(a: std.mem.Allocator, parent: ?*Space) !*Space {
+    const child = try a.create(Space);
+    child.* = if (parent) |p| p.* else .{};
+    child.next = parent;
+    return child;
+}
+pub fn popmat(a: std.mem.Allocator, top: ?*Space) ?*Space {
+    const child = top orelse return null;
+    const parent = child.next;
+    a.destroy(child);
+    return parent;
+}
+pub fn ixform(s: *Space, m: Matrix, inv: Matrix) void {
+    matmul(&s.t, m);
+    matmulr(&s.tinv, inv);
+}
+pub fn xform(s: *Space, m: Matrix) void {
+    var inv: Matrix = undefined;
+    if (invertmat(m, &inv) != 0) ixform(s, m, inv);
+}
+fn transpose(m: Matrix) Matrix {
+    var result: Matrix = undefined;
+    for (0..4) |i| for (0..4) |j| {
+        result[j][i] = m[i][j];
+    };
+    return result;
+}
+pub fn radians(d: f64) f64 {
+    return d * (std.math.pi / 180.0);
+}
+pub fn rot(s: *Space, degrees: f64, axis: usize) void {
+    const i = (axis + 1) % 3;
+    const j = (axis + 2) % 3;
+    var m = identity;
+    m[i][i] = @cos(radians(degrees));
+    m[j][j] = m[i][i];
+    m[j][i] = @sin(radians(degrees));
+    m[i][j] = -m[j][i];
+    ixform(s, m, transpose(m));
+}
+pub fn qrot(s: *Space, q: Quaternion) void {
+    var m: Matrix = undefined;
+    qtom(&m, q);
+    ixform(s, m, transpose(m));
+}
+pub fn scale(s: *Space, x: f64, y: f64, z: f64) void {
+    var m = identity;
+    var inv = identity;
+    for ([_]f64{ x, y, z }, 0..) |v, i| {
+        m[i][i] = v;
+        inv[i][i] = 1 / v;
+    }
+    ixform(s, m, inv);
+}
+pub fn move(s: *Space, x: f64, y: f64, z: f64) void {
+    var m = identity;
+    var inv = identity;
+    for ([_]f64{ x, y, z }, 0..) |v, i| {
+        m[i][3] = v;
+        inv[i][3] = -v;
+    }
+    ixform(s, m, inv);
+}
+pub fn look(s: *Space, eye: Point3, target: Point3, top: Point3) void {
+    const dir = unit3(sub3(target, eye));
+    const up = unit3(vrem3(sub3(top, eye), dir));
+    var m = identity;
+    for ([_]Point3{ cross3(dir, up), dir, up }, 0..) |v, i| m[i] = .{ v.x, v.y, v.z, 0 };
+    ixform(s, m, transpose(m));
+    move(s, -eye.x, -eye.y, -eye.z);
+}
+pub fn persp(s: *Space, fov: f64, near: f64, far: f64) !void {
+    if (near <= 0 or far <= near or fov <= 0 or fov >= 180) return error.BadPerspective;
+    const z = 1 / @tan(radians(fov) / 2);
+    const depth = (far + near) / (far - near);
+    xform(s, .{ .{ z, 0, 0, 0 }, .{ 0, depth, 0, far * (1 - depth) }, .{ 0, 0, z, 0 }, .{ 0, 1, 0, 0 } });
+}
+pub fn viewport(s: *Space, lo: [2]f64, hi: [2]f64, aspect: f64) void {
+    const size = 0.5 * @min((hi[0] - lo[0]) * aspect, hi[1] - lo[1]);
+    xform(s, .{ .{ size, 0, 0, (lo[0] + hi[0]) / 2 }, .{ 0, 0, -size, (lo[1] + hi[1]) / 2 }, .{ 0, 1, 0, 0 }, .{ 0, 0, 0, 1 } });
+}
+fn apply(m: Matrix, p: Point3) Point3 {
+    var r: [4]f64 = undefined;
+    for (m, 0..) |row, i| r[i] = row[0] * p.x + row[1] * p.y + row[2] * p.z + row[3] * p.w;
+    return .{ .x = r[0], .y = r[1], .z = r[2], .w = r[3] };
+}
+pub fn xformpoint(p: Point3, to: ?*const Space, from: ?*const Space) Point3 {
+    const q = if (from) |f| apply(f.t, p) else p;
+    return if (to) |t| apply(t.tinv, q) else q;
+}
+pub fn xformpointd(p: Point3, to: ?*const Space, from: ?*const Space) Point3 {
+    return pdiv4(xformpoint(p, to, from));
+}
+pub fn xformplane(p: Point3, to: ?*const Space, from: ?*const Space) Point3 {
+    const q = if (from) |f| apply(transpose(f.tinv), p) else p;
+    return if (to) |t| apply(transpose(t.t), q) else q;
+}
+
+test "quaternion interpolation and axis rotations follow Plan 9 sign conventions" {
+    const q = Quaternion.from(0, point(0, 0, 1));
+    const half = qsqrt(q);
+    try std.testing.expectApproxEqAbs(1.0, qmul(half, half).k, 1e-12);
+    try std.testing.expectApproxEqAbs(half.k, slerp(.one, q, 0.5).k, 1e-12);
+    var m: Matrix = undefined;
+    qtom(&m, half);
+    try std.testing.expectApproxEqAbs(1.0, qdiv(mtoq(m), half).r, 1e-12);
+    var s = Space{};
+    qrot(&s, half);
+    rot(&s, 90, 2);
+    try std.testing.expectApproxEqAbs(1.0, s.t[0][0], 1e-12);
+}
+test "space stack, perspective, plane translation and viewport round trip" {
+    var base = Space{};
+    move(&base, 2, 0, 0);
+    const a = std.testing.allocator;
+    const top = try pushmat(a, &base);
+    defer std.debug.assert(popmat(a, top) == &base);
+    const plane = xformplane(pn2f3(point(1, 0, 0), point(1, 0, 0)), null, top);
+    try std.testing.expectEqual(-3, plane.w);
+    viewport(top, .{ 0, 0 }, .{ 640, 480 }, 1);
+    try persp(top, 90, 1, 100);
+    look(top, point(0, 0, 0), point(0, 1, 0), point(0, 0, 1));
+    scale(top, 2, 1, 1);
+    const p = point(1, 2, 3);
+    const projected = xformpointd(p, null, top);
+    try std.testing.expect(closept3(p, xformpointd(projected, top, null), 1e-10));
+}
