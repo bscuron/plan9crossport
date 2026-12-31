@@ -210,3 +210,16 @@ with tempfile.TemporaryDirectory() as home:
     data = "".join(f".EQ\n{x}\n.EN\n" for x in macros).encode()
     compare("eqn", data=data)
     compare("eqn", "-Tutf", "-fB", data=data)
+    tables = [
+        ("c s l, l l l", "header\tend\na\tb\tc"),
+        ("c s s, l n l", "wide heading\nb\t2.3\tc"),
+        ("expand; c s s, l n l", "large header\nx\t55\ty"),
+        ("c s s", "header"),
+        ("l l c, l c s", "a\tb\tc\nd\tsecond"),
+        ("r s s r, l c s l", "first\tnext\nx\tsecond\tz"),
+        ("le ne cw(9)", "a\t3.5\txyz\nlonger\t3\tzz"),
+        ("lw10 c rwe", "a\tb\tc"),
+        ("n s, l l", "header\na\tb"),
+    ]
+    for spec, rows in tables:
+        compare("tbl", data=f".TS\n{spec}.\n{rows}\n.TE\n".encode())

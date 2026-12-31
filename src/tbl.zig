@@ -53,7 +53,7 @@ fn splitPoint(s: Str) ?usize {
     }
     return pos;
 }
-const Format = struct { kind: u8 = 'l', font: Str = "", gap: ?usize = null, bar: bool = false };
+const Format = struct { minimum: Str = "", even: bool = false, kind: u8 = 'l', font: Str = "", gap: ?usize = null, bar: bool = false };
 const Cell = struct {
     fmt: Format,
     text: Str,
@@ -82,8 +82,20 @@ const Cell = struct {
         try out.writeByte(2);
     }
 };
-const Row = struct { cells: []Cell = &.{}, raw: Str = "" };
-const Column = struct { left: Str, mid: Str, right: Str, used: bool = false, left_used: bool = false, right_used: bool = false, doubled: bool = false, bar: bool = false, gap: usize };
+const Row = struct {
+    cells: []Cell = &.{},
+    raw: Str = "",
+    fn continues(row: Row, i: usize) bool {
+        return i + 1 < row.cells.len and row.cells[i + 1].fmt.kind == 's';
+    }
+    fn spanStart(row: Row, end: usize) ?usize {
+        if (row.cells.len == 0 or row.cells[end].fmt.kind != 's' or row.continues(end)) return null;
+        var start = end;
+        while (start > 0 and row.cells[start].fmt.kind == 's') start -= 1;
+        return start;
+    }
+};
+const Column = struct { minimum: Str = "", even: bool = false, left: Str, mid: Str, right: Str, used: bool = false, left_used: bool = false, right_used: bool = false, doubled: bool = false, bar: bool = false, gap: usize };
 const lineRule = "\\h'|0'\\s\\n(33\\l'|\\n(TWu\\(ul'\\s0";
 fn rule(out: *Io.Writer, double: bool) !void {
     try out.writeAll(".nr 36 \\n(.v\n.vs \\n(.vu-\\n(.sp\n");
@@ -102,6 +114,7 @@ const Table = struct {
     rows: std.ArrayList(Row) = .empty,
     cols: []Column = &.{},
     rules: usize = 0,
+    warnings: std.ArrayList(u8) = .empty,
     fn options(t: *Table, s: Str) void {
         var tokens = std.mem.tokenizeAny(u8, s, " ,\t");
         while (tokens.next()) |v| {
@@ -119,6 +132,14 @@ const Table = struct {
         while (i < s.len) : (i += 1) {
             const c = std.ascii.toLower(s[i]);
             if (any("lrcnas^_-=", c)) {
+                if (c == 's') {
+                    if (cols.items.len == 0) return error.BadFormat;
+                    const prev = &cols.items[cols.items.len - 1];
+                    if (any("na", prev.kind)) {
+                        try t.warnings.append(t.a, prev.kind);
+                        prev.kind = if (prev.kind == 'n') 'c' else 'l';
+                    }
+                }
                 try cols.append(t.a, .{ .kind = c, .bar = bar });
                 bar = false;
                 continue;
@@ -129,6 +150,19 @@ const Table = struct {
             }
             if (cols.items.len == 0) continue;
             const f = &cols.items[cols.items.len - 1];
+            if (c == 'e') f.even = true;
+            if (c == 'w') {
+                const start = i + 1;
+                if (start < s.len and s[start] == '(') {
+                    const end = std.mem.findScalar(u8, s[start..], ')') orelse return error.BadFormat;
+                    f.minimum = s[start + 1 .. start + end];
+                    i = start + end;
+                } else {
+                    while (i + 1 < s.len and std.ascii.isDigit(s[i + 1])) i += 1;
+                    f.minimum = s[start .. i + 1];
+                }
+                continue;
+            }
             if (c == 'b' or c == 'i') f.font = if (c == 'b') "3" else "2";
             if (c == 'f' and i + 1 < s.len) {
                 i += 1;
@@ -153,6 +187,8 @@ const Table = struct {
         }
         if (cols.items.len != t.cols.len) return error.BadFormat;
         for (t.cols, cols.items) |*col, f| {
+            if (f.minimum.len != 0) col.minimum = f.minimum;
+            col.even = col.even or f.even;
             if (f.gap) |gap| col.gap = gap;
             col.bar = col.bar or f.bar;
         }
@@ -200,13 +236,29 @@ const Table = struct {
                     col.left = @max(col.left, width(cell.text));
                     col.right = @max(col.right, width(after));
                     col.size = @max(col.size, col.left + col.right);
-                } else if (i + 1 == row.cells.len or row.cells[i + 1].fmt.kind != 's') {
+                } else if (!row.continues(i)) {
                     col.size = @max(col.size, width(cell.text));
                 }
             }
         }
+        var widest: usize = 0;
+        for (columns, t.cols, 0..) |*column, spec, end| {
+            column.size = @max(column.size, std.fmt.parseInt(u16, spec.minimum, 10) catch 0);
+            for (t.rows.items) |row| {
+                const start = row.spanStart(end) orelse continue;
+                var available = column.size;
+                for (columns[start..end], t.cols[start..end]) |part, f| available += part.size + f.gap;
+                const extra = width(row.cells[start].text) -| available;
+                const count = end - start;
+                for (columns[start + 1 .. end + 1], 0..) |*part, offset| part.size += extra / count + @as(usize, @intFromBool(offset < extra % count));
+            }
+        }
+        for (columns, t.cols) |column, spec| {
+            if (spec.even) widest = @max(widest, column.size);
+        }
         var edge: usize = 0;
         for (columns, t.cols) |*col, spec| {
+            if (spec.even) col.size = widest;
             col.start = edge;
             edge += col.size + spec.gap;
         }
@@ -246,14 +298,16 @@ const Table = struct {
     fn widths(t: *Table) !void {
         const out = t.out;
         try out.writeAll(prologue);
+        for (t.warnings.items) |kind| try out.print(".tm warning: can't span {c}-type cols, changed to {c}\n", .{ kind, if (kind == 'n') @as(u8, 'c') else 'l' });
         try out.writeAll(".rm");
         for (t.cols) |col| try out.print(" {s}", .{col.right});
         try out.writeByte('\n');
         var sep: usize = 0;
+        var even = false;
         for (t.cols, 0..) |*col, i| {
             try out.print(".nr {s} 0\n", .{col.right});
             for (t.rows.items) |row| {
-                if (row.cells.len == 0) continue;
+                if (row.cells.len == 0 or row.continues(i)) continue;
                 const cell = row.cells[i];
                 if (cell.after) |right| {
                     if (!col.doubled) {
@@ -266,7 +320,37 @@ const Table = struct {
             }
             try out.print(".{s}\n.rm {s}\n", .{ col.right, col.right });
             if (col.doubled) try out.print(".nr {s} \\n(31\n.nr 38 \\n({s}+\\n(32\n.if \\n(38>\\n({s} .nr {s} \\n(38\n.if \\n(38<\\n({s} .nr {s} +(\\n({s}-\\n(38)/2\n", .{ col.mid, col.mid, col.right, col.right, col.right, col.mid, col.right });
+            if (col.minimum.len != 0) try out.print(".nr 38 {s}n\n.if \\n({s}<\\n(38 .nr {s} \\n(38\n", .{ col.minimum, col.right, col.right });
+            // tbl allocates a spanning field's excess to the continuation columns.
+            for (t.rows.items) |row| {
+                const start = row.spanStart(i) orelse continue;
+                const cell = row.cells[start];
+                if (cell.text.len == 0 or eq(cell.text, "_") or eq(cell.text, "=") or eq(cell.text, "\\^")) continue;
+                try out.writeAll(".nr 38 \\w\x02");
+                try cell.decorated(out, cell.text, true);
+                try out.writeByte(2);
+                for (t.cols[start .. i + 1], start..) |part, j| {
+                    try out.print("-\\n({s}", .{part.right});
+                    if (!t.expand and j < i) try out.print("-{d}n", .{part.gap});
+                }
+                try out.print("\n.if \\n(38>0 .nr 38 \\n(38/{d}\n.if \\n(38<0 .nr 38 0\n", .{i - start});
+                for (t.cols[start + 1 .. i + 1]) |part| {
+                    if (part.doubled) try out.print(".nr {s} +\\n(38/2\n", .{part.mid});
+                    try out.print(".nr {s} +\\n(38\n", .{part.right});
+                }
+            }
+            even = even or col.even;
             if (t.box or i + 1 < t.cols.len) sep += col.gap;
+        }
+        if (even) {
+            try out.writeAll(".nr 38 0\n");
+            for (t.cols) |col| if (col.even) {
+                try out.print(".if \\n({s}>\\n(38 .nr 38 \\n({s}\n", .{ col.right, col.right });
+            };
+            for (t.cols) |col| if (col.even) {
+                if (col.doubled) try out.print(".nr {s} (100*\\n({s}/\\n({s})*\\n(38/100\n", .{ col.mid, col.mid, col.right });
+                try out.print(".nr {s} \\n(38\n", .{col.right});
+            };
         }
         if (t.expand) {
             try out.writeAll(".nr 38 0");
@@ -326,7 +410,12 @@ const Table = struct {
             }
             if (t.all and i > 0) try rule(out, false);
             try out.writeAll(".ta ");
-            for (row.cells, t.cols) |cell, col| {
+            for (row.cells, t.cols, 0..) |cell, col, j| {
+                if (row.continues(j)) continue;
+                if (cell.fmt.kind == 's') {
+                    try out.print("\\n({s}u ", .{col.right});
+                    continue;
+                }
                 if (cell.after != null and col.left_used) try out.print("\\n({s}u ", .{col.mid});
                 if (if (cell.after != null) col.right_used else col.used or col.left_used) try out.print("\\n({s}u ", .{col.right});
             }
@@ -426,4 +515,12 @@ test "table formatting, numeric fields and missing terminator" {
     try process(arena.allocator(), ".TS\ncenter,tab(:);\nl n.\nx:1.2\n.TE\n", "Input", &w.writer);
     try std.testing.expect(std.mem.find(u8, w.written(), "\x02\x031\x02\x02.2\x03\x02") != null);
     try std.testing.expectError(error.MissingTableEnd, process(arena.allocator(), ".TS\nl.\n", "Input", &w.writer));
+}
+
+test "terminal spans reserve width before following fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try terminalManual(arena.allocator(), ".TS\nc s l, l l l.\nlongheading\tend\na\tb\tc\n.TE\n");
+    try std.testing.expectEqualStrings(".nf\n\\&longheading   end\n\\&a   b         c\n.fi\n", result);
+    try std.testing.expectError(error.BadFormat, terminalManual(arena.allocator(), ".TS\ns l.\nabc\n.TE\n"));
 }
