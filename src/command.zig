@@ -171,6 +171,7 @@ pub const Command = enum {
     marshal,
     auxpm,
     troff2png,
+    hget,
     grep,
     g,
     wc,
