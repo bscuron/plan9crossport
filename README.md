@@ -360,7 +360,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   names relative to the source file’s directory. Use `Put` to create
   missing files on disk.
 - **Text.** Double-click a word, a line boundary or inside paired brackets
-  to select text. Right-click a word to look it up. Hold the left button
+  to select text. Right-click a word to look it up or drag with the right
+  button to look up a phrase highlighted in green. Click another button
+  during the drag to cancel the lookup. Hold the left button
   and click the middle or right button to cut or paste. Ctrl-A/C/X/V
   select all, copy, cut and paste. Ctrl-Z/Y undo and redo.
 - **Selected commands.** Select and middle-click `Tab 8` to set a view's

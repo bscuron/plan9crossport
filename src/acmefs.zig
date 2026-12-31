@@ -1326,6 +1326,7 @@ const View = struct {
     const Sweep = struct {
         id: u32,
         in_tag: bool,
+        lookup: bool,
         anchor: usize,
         point: usize,
         stamp: u64,
@@ -1334,19 +1335,23 @@ const View = struct {
         fn version(w: *Window, in_tag: bool) u64 {
             return if (in_tag) std.hash.Wyhash.hash(0, w.tag.items) else w.doc.generation;
         }
-        fn start(w: *Window, in_tag: bool, pos: usize) Sweep {
-            return .{ .id = w.id, .in_tag = in_tag, .anchor = pos, .point = pos, .stamp = version(w, in_tag) };
+        fn start(w: *Window, in_tag: bool, pos: usize, buttons: u32) Sweep {
+            return .{ .id = w.id, .in_tag = in_tag, .lookup = buttons & 4 != 0, .anchor = pos, .point = pos, .stamp = version(w, in_tag) };
         }
         fn range(s: Sweep) Range {
             return .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) };
         }
-        fn highlight(s: Sweep, w: *Window, in_tag: bool, f: *Frame, first: usize) bool {
-            if (w.id != s.id or in_tag != s.in_tag or s.stamp != version(w, in_tag)) return false;
+        fn op(s: Sweep) u8 {
+            const code: u8 = if (s.lookup) 'L' else 'X';
+            return if (s.in_tag) std.ascii.toLower(code) else code;
+        }
+        fn highlight(s: Sweep, w: *Window, in_tag: bool, f: *Frame, first: usize) ?u32 {
+            if (w.id != s.id or in_tag != s.in_tag or s.stamp != version(w, in_tag)) return null;
             const text = if (in_tag) w.tag.items else w.doc.body.items;
             const base = if (in_tag) w.name_len else w.origin;
             const r = s.range();
             f.select(first + runes(text[base..@max(base, r.start)]), first + runes(text[base..@max(base, r.end)]));
-            return true;
+            return if (s.lookup) 0x006600ff else 0xaa0000ff;
         }
     };
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
@@ -1751,13 +1756,7 @@ const View = struct {
             }
             if (offset < begin or offset >= f.count() or offset >= begin + commands.len) return;
             const at = w.name_len + advance(commands, 0, offset - begin);
-            if (v.buttons & 2 != 0) {
-                v.sweep = Sweep.start(w, true, at);
-                return;
-            }
-            v.action(w, 'l', .{ .start = at, .end = at }, false) catch |err| {
-                v.warning = @errorName(err);
-            };
+            v.sweep = Sweep.start(w, true, at, v.buttons);
             return;
         }
         const caret = v.header == null and v.tagging and w.id == v.focus;
@@ -1771,8 +1770,8 @@ const View = struct {
             const pos = begin + runes(w.tag.items[w.name_len .. base + v.cursor]);
             f.select(pos, pos);
         }
-        const sweeping = if (v.sweep) |s| s.highlight(w, true, &f, begin) else false;
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = if (sweeping) 0xffaaaaFF else 0x9eeeeeFF }, caret and !sweeping);
+        const sweeping = if (v.sweep) |s| s.highlight(w, true, &f, begin) else null;
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = sweeping orelse 0x9eeeeeFF, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, caret and sweeping == null);
     }
     fn sortColumn(v: *View) !void {
         var list: std.ArrayList(*Window) = .empty;
@@ -2024,8 +2023,8 @@ const View = struct {
                 var f = try v.bodyFrame(w, body);
                 defer f.deinit();
                 const end = advance(w.doc.body.items, w.origin, f.count());
-                const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false, &f, 0) else false;
-                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = if (sweeping) 0xffaaaaff else 0xeeee9eff }, !sweeping and w == active and !v.tagging and w.dot.start >= w.origin and w.dot.start <= end);
+                const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false, &f, 0) else null;
+                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = sweeping orelse 0xeeee9eff, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and w == active and !v.tagging and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
                 const total = @max(1, w.doc.body.items.len);
@@ -2650,14 +2649,15 @@ const View = struct {
             v.chord = m.buttons != 0;
             return;
         };
-        if (m.buttons & 4 != 0 or v.focus != s.id or Sweep.version(w, s.in_tag) != s.stamp) {
+        const cancel: u32 = if (s.lookup) 3 else 4;
+        if (m.buttons & cancel != 0 or v.focus != s.id or Sweep.version(w, s.in_tag) != s.stamp) {
             v.sweep = null;
             v.chord = m.buttons != 0;
             return;
         }
         if (m.buttons == 0) {
             v.sweep = null;
-            v.actionWithArg(w, if (s.in_tag) 'x' else 'X', s.range(), false, s.argument) catch |err| {
+            v.actionWithArg(w, s.op(), s.range(), false, s.argument) catch |err| {
                 v.warning = @errorName(err);
             };
             return;
@@ -2761,15 +2761,9 @@ const View = struct {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
             const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
-            if (pressed & 2 != 0) {
-                v.sweep = Sweep.start(w, false, pos);
-                return;
-            }
-            if (pressed & 4 != 0) {
+            if (pressed & 6 != 0) {
                 v.warning = "";
-                v.look(w, pos) catch |err| {
-                    v.warning = @errorName(err);
-                };
+                v.sweep = Sweep.start(w, false, pos, pressed);
                 return;
             }
             if (pressed & 1 != 0) {
@@ -3038,6 +3032,7 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try v.execute(dir, "Get");
     try t.expectEqualStrings(file ++ "\nfolder/\n", dir.doc.body.items);
     try v.mouse(.{ .buttons = 4, .x = 20, .y = 3 * v.top + 3, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 20, .y = 3 * v.top + 3, .time = 1 });
     const opened = try v.current();
     try t.expectEqualStrings("greeting_ψ\n\ngreeting_ψ", opened.doc.body.items);
     try v.look(opened, 1);
@@ -3710,6 +3705,7 @@ test "Acme tag lookups use tag coordinates and can be returned by a 9P client" {
     try w.write(&h, .body, "a λκ");
     try w.write(&h, .tag, "λκ");
     try v.mouse(.{ .buttons = 4, .x = x, .y = 2 * v.top + 3, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = x, .y = 2 * v.top + 3, .time = 1 });
     var r = Io.Reader.fixed(w.events.items);
     const Event = @import("acme.zig").Event;
     const body = (try Event.read(&r)).?;
@@ -4176,5 +4172,32 @@ test "middle-left Acme chord supplies a selection from another file and its rune
             try t.expectEqualStrings("SelectionChanged", v.warning);
             try t.expectEqual(0, dst.events.items.len);
         }
+    }
+}
+
+test "Acme right button sweeps a phrase, cancels on a chord and sends direct ML ranges" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    const phrase = "λ and ψ";
+    try w.write(&h, .body, phrase ++ "\n" ++ phrase);
+    const y = v.top * 3 + 2;
+    for (0..3) |i| {
+        if (i != 0) w.readers = 1;
+        try v.mouse(.{ .buttons = 4, .x = 200, .y = y, .time = 1 });
+        try v.mouse(.{ .buttons = 4, .x = 17, .y = y, .time = 2 });
+        try v.paint();
+        try t.expectEqual(0x006600, v.target.pixel(draw.Pt(17, y - 2)));
+        if (i == 1) try v.mouse(.{ .buttons = 5, .x = 17, .y = y, .time = 3 });
+        try v.mouse(.{ .buttons = 0, .x = 17, .y = y, .time = 4 });
+        try t.expectEqual(phrase.len + 1, w.dot.start);
+        try t.expectEqualStrings(phrase, w.doc.body.items[w.dot.start..w.dot.end]);
+        try t.expectEqualStrings(if (i == 2) "ML0 7 0 7 " ++ phrase ++ "\n" else "", w.events.items);
     }
 }
