@@ -12,7 +12,8 @@ const Context = struct {
     pen: i32 = 9,
     variables: layout.Variables = .{},
     macros: @import("pic/expand.zig").Definitions = .{},
-    fn process(c: *Context, source: Str, name: Str, depth: usize) anyerror!void {
+    fn process(c: *Context, source: Str, path_name: Str, depth: usize) anyerror!void {
+        var name = path_name;
         if (depth >= 32) return error.IncludeDepth;
         if (!c.svg and !c.tex) try c.out.print(".lf 1 {s}\n", .{name});
         var rest = source;
@@ -24,7 +25,7 @@ const Context = struct {
             rest = rest[@min(end + 1, rest.len)..];
             n += 1;
             if (!std.mem.startsWith(u8, line, ".PS")) {
-                if (!c.svg or !std.mem.startsWith(u8, line, ".lf ")) try c.out.writeAll(start[0 .. start.len - rest.len]);
+                if (!try @import("pic/expand.zig").lineDirective(line, &n, &name, if (c.svg or c.tex) null else c.out)) try c.out.writeAll(start[0 .. start.len - rest.len]);
                 continue;
             }
             const options = std.mem.trimStart(u8, line[3..], " ");
