@@ -1499,6 +1499,7 @@ const Command = struct {
     bin: Str = "",
     dir: Str = "",
     output_dir: Str = "",
+    label: Str = "",
     text: Str = "",
     input: ?Str = null,
     replace: bool = false,
@@ -1518,7 +1519,6 @@ const Command = struct {
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
         const where = address orelse if (owner) |w| w.dot else zero;
-        if (h.active_commands >= 16) return error.TooManyCommands;
         if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
         const job = try std.heap.page_allocator.create(Command);
@@ -1526,7 +1526,7 @@ const Command = struct {
         errdefer job.free();
         const a = job.arena.allocator();
         job.env = try parent.clone(a);
-        _ = job.env.swapRemove("acmeaddr");
+        for ([_]Str{ "acmeaddr", "winid", "samfile", "%" }) |key| _ = job.env.swapRemove(key);
         if (chord_address) |value| try job.env.put("acmeaddr", value);
         const cwd = try std.process.currentPathAlloc(h.io, a);
         job.dir = cwd;
@@ -1546,6 +1546,8 @@ const Command = struct {
         job.where = where;
         if (mode == '|' or mode == '>') job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
         job.replace = owner != null and (mode == '|' or mode == '<');
+        const first = script[0 .. std.mem.findAny(u8, script, " \t\r\n") orelse script.len];
+        job.label = try a.dupe(u8, std.fs.path.basename(first));
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
         job.is_filter = job.replace and address != null;
@@ -1559,15 +1561,25 @@ const Command = struct {
         try h.commands.concurrent(h.io, worker, .{job});
     }
     const Result = @import("editorpipe.zig").Result;
+    fn emit(ctx: *anyopaque, bytes: Str) anyerror!void {
+        const job: *Command = @ptrCast(@alignCast(ctx));
+        const h = job.host;
+        try h.mutex.lock(h.io);
+        defer h.mutex.unlock(h.io);
+        try h.outputIn(job.id, job.output_dir, bytes);
+    }
     fn capture(job: *Command) !Result {
+        const shell = job.env.get("acmeshell") orelse "";
         return @import("editorpipe.zig").capture(job.host.io, job.arena.allocator(), .{
             .runner = job.bin,
             .dir = job.dir,
             .env = &job.env,
             .command = job.text,
             .input = job.input,
-            .cap = 4 * 1024 * 1024,
-            .label = "acme",
+            .stream = if (job.replace or job.collecting) null else .{ .context = job, .emit = emit },
+            .shell = if (shell.len == 0) null else shell,
+            .label = job.label,
+            .acme_status = true,
         });
     }
     fn publish(job: *Command, captured: Result) !void {
@@ -7077,4 +7089,25 @@ test "Acme 2-1 expands an empty body dot and passes tag selections without an ad
     try t.expectEqualStrings("", value.location);
     w.tag_dot = zero;
     try t.expectError(error.SelectionChanged, tag.resolve(&h));
+}
+
+
+test "Acme honors acmeshell, merges stderr with stdout, and reports command exit status" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    try env.put("acmeaddr", "inherited");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    const owner = try h.create("file");
+    try Command.start(&h, owner, "echo one; echo two >&2; echo three; echo ${acmeaddr-none}; exit 4", null, null);
+    try h.commands.await(t.io);
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("one\ntwo\nthree\nnone\necho: exit 4\n", messages.doc.body.items);
+    try Command.startArg(&h, owner, "echo \"$acmeaddr\"", null, null, "other:#1,#2");
+    try h.commands.await(t.io);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "other:#1,#2\n"));
 }
