@@ -164,13 +164,31 @@ class Screen:
         self.button(button, True)
         self.button(button, False)
 
+    def pointer_state(self):
+        root, child = C.c_ulong(), C.c_ulong()
+        x, y, local_x, local_y = (C.c_int() for _ in range(4))
+        buttons = C.c_uint()
+        self.x.XDefaultRootWindow.restype = C.c_ulong
+        window = C.c_ulong(self.x.XDefaultRootWindow(self.display))
+        ok = self.x.XQueryPointer(self.display, window, C.byref(root), C.byref(child),
+                                  C.byref(x), C.byref(y), C.byref(local_x), C.byref(local_y),
+                                  C.byref(buttons))
+        check(ok, "Pointer left the isolated screen")
+        return x.value, y.value, child.value, buttons.value
+
     def drag(self, button, x, y, dx, dy, preview=None):
         self.move(x, y)
+        if preview:
+            start = self.pointer_state()
+            check(start[:2] == (x, y), f"{preview}: expected pointer at {(x, y)}, got {start}")
         self.button(button, True)
         for i in range(1, 8):
             self.move(x + dx * i // 7, y + dy * i // 7)
         if preview:
             time.sleep(.15)
+            end = self.pointer_state()
+            check(end[:2] == (x + dx, y + dy) and end[3] & (128 << button),
+                  f"{preview}: drag from {start} missed endpoint or lost button {button}, got {end}")
             shot = self.snapshot(preview)
             # XSync on the input connection cannot flush the manager's drawing.
             # Keep the button down for at most another half second if the
