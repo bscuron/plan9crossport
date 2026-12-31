@@ -220,6 +220,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .msgcat => return @import("mail.zig").msgcat(io, alloc, env, args, out),
         .nedmail => return @import("nedmail.zig").run(io, alloc, env, user, args, out),
         .mail => return @import("nedmail.zig").run(io, alloc, env, user, args, out),
+        .msgtok => return @import("msgtok.zig").run(io, alloc, args, out),
         .auxpm => return @import("auxpm.zig").run(io, alloc, args, out),
         .troff2png => return @import("troff2png.zig").run(io, alloc, env, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
