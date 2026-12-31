@@ -61,6 +61,16 @@ for suffix in aa ab; do
     rm "$tmp/ref$suffix" "$tmp/got$suffix"
 done
 test ! -e "$tmp/gotac"
+printf 'before\nfile One\n1\nfile TWO\n2\n' > "$tmp/lines"
+"$ref/split" -ix -e '^file' -f "$tmp/ref" "$tmp/lines"
+"$nine" split -ix -e '^file' -f "$tmp/got" "$tmp/lines"
+for suffix in aa ab; do
+    cmp "$tmp/ref$suffix" "$tmp/got$suffix"
+    rm "$tmp/ref$suffix" "$tmp/got$suffix"
+done
+printf 'file %s/One\n1\n' "$tmp" | "$nine" split -x -e '^file (.*)' -s .txt
+test "$(cat "$tmp/One.txt")" = 1
+rm "$tmp/One.txt"
 compare xd
 compare xd -ao -bo -2d -lx -vo
 compare xd -c -R "$tmp/input" src/main.zig
