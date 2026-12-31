@@ -102,6 +102,7 @@ const Document = struct {
     revision: usize = 0,
     saved_revision: ?usize = 0,
     dirty: bool = false,
+    warned: bool = false,
     stamp: ?Stamp = null,
     generation: u64 = 0,
 
@@ -137,6 +138,8 @@ const Window = struct {
     tag: Buffer = .empty,
     tag_dot: Range = zero,
     tag_height: i32 = 0,
+    file_menu: bool = true,
+    menu_state: ?u4 = 0,
     edit_serial: u64 = 0,
     edit_output: ?Buffer = null,
     edit_busy: bool = false,
@@ -164,6 +167,7 @@ const Window = struct {
     const Change = struct {
         at: usize,
         continued: bool = false,
+        rename: bool = false,
         before: Str,
         after: Buffer,
         fn free(c: Change, a: Alloc) void {
@@ -190,6 +194,20 @@ const Window = struct {
         errdefer h.a.free(new);
         try w.doc.changes.ensureUnusedCapacity(h.a, 1);
         try w.editFrom(h, where, new, source);
+        w.recordChange(h, where.start, old, new, false);
+    }
+    fn changeName(w: *Window, h: *Host, name: Str) !void {
+        if (eq(name, w.tag.items[0..w.name_len])) return;
+        const old = try h.a.dupe(u8, w.tag.items[0..w.name_len]);
+        errdefer h.a.free(old);
+        const new = try h.a.dupe(u8, name);
+        errdefer h.a.free(new);
+        try w.doc.changes.ensureUnusedCapacity(h.a, 1);
+        try w.rename(h.a, new);
+        w.join_next = false;
+        w.recordChange(h, 0, old, new, true);
+    }
+    fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool) void {
         if (w.doc.saved_revision) |n| if (n > w.doc.revision) {
             w.doc.saved_revision = null;
         };
@@ -206,7 +224,7 @@ const Window = struct {
             w.doc.revision -= discard;
             if (w.doc.saved_revision) |n| w.doc.saved_revision = if (n < discard) null else n - discard;
         }
-        w.doc.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued });
+        w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name });
         w.doc.revision += 1;
     }
     fn history(w: *Window, h: *Host, redo: bool) !void {
@@ -215,9 +233,14 @@ const Window = struct {
             const c = w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1];
             const from = if (redo) c.before else c.after.items;
             const to = if (redo) c.after.items else c.before;
-            try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
-            const pos = c.at + to.len;
-            w.dot = .{ .start = pos, .end = pos };
+            if (c.rename) {
+                try w.rename(h.a, to);
+                w.doc.warned = false;
+            } else {
+                try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
+                const pos = c.at + to.len;
+                w.dot = .{ .start = pos, .end = pos };
+            }
             w.doc.revision = if (redo) w.doc.revision + 1 else w.doc.revision - 1;
             w.doc.dirty = w.doc.saved_revision != w.doc.revision;
             if (if (redo) w.doc.revision == w.doc.changes.items.len or !w.doc.changes.items[w.doc.revision].continued else !c.continued) break;
@@ -357,6 +380,27 @@ const Window = struct {
         }
         w.doc.stamp = null;
     }
+    // Match winsettag1. Rebuild only when the file menu state changes
+    // so that hand edits to the generated area survive unrelated redraws.
+    fn syncMenu(w: *Window, a: Alloc) !void {
+        const undo = w.file_menu and w.doc.revision > 0;
+        const redo = w.file_menu and w.doc.revision < w.doc.changes.items.len;
+        const put = w.file_menu and !w.isdir and w.name_len > 0 and w.doc.saved_revision != w.doc.revision;
+        const state: u4 = @as(u4, @intFromBool(undo)) | (@as(u4, @intFromBool(redo)) << 1) |
+            (@as(u4, @intFromBool(put)) << 2) | (@as(u4, @intFromBool(w.isdir)) << 3);
+        if (w.menu_state == state) return;
+        var buf: [64]u8 = undefined;
+        const menu = try std.fmt.bufPrint(&buf, " Del Snarf{s}{s}{s}{s} |", .{
+            if (undo) @as(Str, " Undo") else "",
+            if (redo) @as(Str, " Redo") else "",
+            if (put) @as(Str, " Put") else "",
+            if (w.isdir) @as(Str, " Get") else "",
+        });
+        const old = w.bar();
+        try w.tag.replaceRange(a, w.name_len, old - w.name_len, menu);
+        w.movePrefix(old, w.name_len + menu.len);
+        w.menu_state = state;
+    }
     fn bar(w: *Window) usize {
         const commands = w.tag.items[w.name_len..];
         return if (std.mem.findScalar(u8, commands, '|')) |i| w.name_len + i + 1 else w.tag.items.len;
@@ -385,6 +429,8 @@ const Window = struct {
         var listing: Buffer = .empty;
         errdefer listing.deinit(h.a);
         for (names.items) |name| try listing.appendSlice(h.a, name);
+        w.doc.dirty = false;
+        w.doc.warned = false;
         w.resetHistory(h.a);
         w.doc.body.deinit(h.a);
         w.doc.generation +%= 1;
@@ -393,14 +439,35 @@ const Window = struct {
         w.doc.stamp = null;
         w.doc.resetViews();
     }
+    fn scratch(w: *Window) bool {
+        const name = w.tag.items[0..w.name_len];
+        return std.mem.endsWith(u8, name, "/guide") or std.mem.endsWith(u8, name, "+Errors");
+    }
+    fn modified(w: *Window) bool {
+        return w.doc.dirty and !w.isdir and !w.scratch();
+    }
+    // Acme warns once per edit in +Errors. Acknowledging a warning does
+    // not save the file or extinguish the modified square and Put command.
+    fn canDiscard(w: *Window, h: *Host) !bool {
+        if (!w.modified() or w.doc.warned) return true;
+        if (w.name_len == 0 and runes(w.doc.body.items) < 100) return true;
+        const name = if (w.name_len == 0) "unnamed file" else w.tag.items[0..w.name_len];
+        const message = try std.fmt.allocPrint(h.a, "{s} modified\n", .{name});
+        defer h.a.free(message);
+        try h.output(w.id, message);
+        w.doc.warned = true;
+        return false;
+    }
     fn getFile(w: *Window, h: *Host) !void {
-        if (w.doc.dirty) return error.Dirty;
+        if (w.doc.body.items.len != 0 and !try w.canDiscard(h)) return error.Dirty;
         if (w.isdir) return w.getDirectory(h);
         const name = try w.path();
         const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
         const contents = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
         errdefer h.a.free(contents);
         if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
+        w.doc.dirty = false;
+        w.doc.warned = false;
         w.resetHistory(h.a);
         w.doc.body.deinit(h.a);
         w.doc.generation +%= 1;
@@ -414,12 +481,14 @@ const Window = struct {
     fn putFile(w: *Window, h: *Host) !void {
         const name = try w.path();
         w.doc.stamp = try Stamp.save(h.io, name, w.doc.stamp, w.doc.body.items);
+        w.doc.warned = false;
         w.doc.dirty = false;
         w.doc.saved_revision = w.doc.revision;
         h.logWindow(w, "put");
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
-        try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.doc.dirty) });
+        try w.syncMenu(h.a);
+        try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.doc.dirty and !w.doc.warned) });
         if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), w.fontName(h), @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
@@ -435,16 +504,16 @@ const Window = struct {
             } else if (eq(line, "put")) {
                 try w.putFile(h);
             } else if (eq(line, "clean") or eq(line, "dirty")) {
+                w.doc.warned = false;
                 w.doc.dirty = eq(line, "dirty");
                 if (w.doc.dirty) w.doc.saved_revision = null else w.resetHistory(h.a);
             } else if (eq(line, "cleartag")) {
                 w.tag.shrinkRetainingCapacity(w.bar());
                 w.tag_dot = zero;
             } else if (eq(line, "menu") or eq(line, "nomenu")) {
-                const menu = if (eq(line, "menu")) View.menu else " Del Snarf |";
-                const old = w.bar();
-                try w.tag.replaceRange(h.a, w.name_len, old - w.name_len, menu);
-                w.movePrefix(old, w.name_len + menu.len);
+                w.file_menu = eq(line, "menu");
+                w.menu_state = null;
+                try w.syncMenu(h.a);
             } else if (std.mem.startsWith(u8, line, "font ")) {
                 try w.setFont(h, line[5..]);
             } else if (std.mem.startsWith(u8, line, "dump ") or std.mem.startsWith(u8, line, "dumpdir ")) {
@@ -462,7 +531,7 @@ const Window = struct {
             } else if (eq(line, "addr=dot")) {
                 w.addr = w.dot;
             } else if (eq(line, "delete") or eq(line, "del")) {
-                if (eq(line, "del") and w.doc.dirty and !w.otherView()) return error.Dirty;
+                if (eq(line, "del") and !w.otherView() and !try w.canDiscard(h)) return error.Dirty;
                 h.logWindow(w, "del");
                 w.deleted = true;
                 w.clearDump(h.a);
@@ -479,7 +548,7 @@ const Window = struct {
             } else if (eq(line, "mark") or eq(line, "nomark")) {
                 w.nomark = eq(line, "nomark");
                 w.join_next = false;
-            } else if (std.mem.startsWith(u8, line, "name ")) try w.rename(h.a, line[5..]) else return error.BadControl;
+            } else if (std.mem.startsWith(u8, line, "name ")) try w.changeName(h, line[5..]) else return error.BadControl;
         }
     }
     fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
@@ -524,6 +593,7 @@ const Window = struct {
             w.doc.stamp = null;
             w.doc.saved_revision = null;
             w.doc.dirty = true;
+            w.doc.warned = false;
         }
         if (lo != hi) w.tag_dot = zero;
     }
@@ -551,6 +621,7 @@ const Window = struct {
             view.rebase(where, text);
         }
         doc.dirty = true;
+        doc.warned = false;
     }
     fn rebase(w: *Window, where: Range, text: Str) void {
         for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
@@ -712,6 +783,8 @@ const Host = struct {
         }
         try w.tag.replaceRange(h.a, w.name_len, w.tag.items.len - w.name_len, source.tag.items[source.name_len..]);
         w.tag_dot = source.tag_dot;
+        w.file_menu = source.file_menu;
+        w.menu_state = source.menu_state;
         if (source.custom) |custom| try w.setFont(h, custom.name);
         w.fixed = source.fixed;
         w.indent = source.indent;
@@ -1017,7 +1090,10 @@ const Session = struct {
         const body = w.doc.body.items;
         var out = Io.Writer.fixed(&s.buf);
         switch (n.kind) {
-            .tag => return slice(w.tag.items, t.offset, buf.len),
+            .tag => {
+                try w.syncMenu(h.a);
+                return slice(w.tag.items, t.offset, buf.len);
+            },
             .body => return slice(body, t.offset, buf.len),
             .ctl => try w.ctl(h, &out, true),
             .addr => try out.print("{d:>11} {d:>11} ", .{ runes(body[0..w.addr.start]), runes(body[0..w.addr.end]) }),
@@ -1485,10 +1561,10 @@ const View = struct {
         }
     };
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
-    const row_text = "Newcol Putall Next Exit Open Look Edit Run Dump";
-    const col_text = "New Cut Paste Snarf Sort Zerox Delcol Undo Redo";
-    const menu = " Del Put Get Font |";
-    const file_text = menu ++ " Snarf Name ";
+    const row_text = "Newcol Kill Putall Dump Exit ";
+    const col_text = "New Cut Paste Snarf Sort Zerox Delcol ";
+    const menu = " Del Snarf |";
+    const file_text = menu ++ " Look ";
     const gutter = 16;
     const Band = enum { row, column, file };
 
@@ -1898,7 +1974,7 @@ const View = struct {
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
             const square = draw.Rect(left, rect.min.y, left + 12, rect.min.y + v.font.height);
             v.fill(square, 0x8888cc);
-            v.fill(draw.insetrect(square, 2), if (w.doc.dirty) 0x000099 else 0xeaffff);
+            v.fill(draw.insetrect(square, 2), if (w.modified()) 0x000099 else 0xeaffff);
         }
         if (hit) |point| {
             if (!draw.ptinrect(point, rect)) return;
@@ -1949,7 +2025,7 @@ const View = struct {
         }
     }
     fn builtin(text: Str) bool {
-        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " ID Incl Indent Tab Send", ' ');
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
@@ -2018,7 +2094,6 @@ const View = struct {
         try v.reveal(w);
     }
     fn execute(v: *View, w: *Window, cmd: Str) !void {
-        const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
         if (eq(cmd, "Incl")) {
             if (w.includes.items.len == 0) return;
@@ -2062,11 +2137,12 @@ const View = struct {
             return;
         }
         if (eq(cmd, "Exit")) {
-            for (v.host.windows.items) |other| if (!other.deleted and other.doc.dirty and !repeat_exit) {
-                v.warning = "Unsaved changes, repeat Exit to discard";
-                return;
-            };
-            v.closing = true;
+            var clean = true;
+            for (0..v.host.windows.items.len) |i| {
+                const other = v.host.windows.items[i];
+                if (!other.deleted and !try other.canDiscard(v.host)) clean = false;
+            }
+            v.closing = clean;
             return;
         }
         if (eq(cmd, "Next")) return v.cycle();
@@ -2090,12 +2166,12 @@ const View = struct {
         if (eq(cmd, "Redo")) return v.key(25);
         if (eq(cmd, "Put")) return v.key(19);
         if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
-            v.warning = @errorName(err);
+            if (err != error.Dirty) v.warning = @errorName(err);
         };
         if (eq(cmd, "Font")) return w.setFont(v.host, if (w.fixed) "var" else "fix");
         if (eq(cmd, "Del")) {
-            w.control(v.host, "del") catch |err| {
-                v.warning = @errorName(err);
+            w.control(v.host, if (w.readers != 0) "delete" else "del") catch |err| {
+                if (err != error.Dirty) v.warning = @errorName(err);
                 return;
             };
             for (v.host.windows.items) |other| if (!other.deleted and other.column == v.selected) return v.activate(other.id);
@@ -2172,6 +2248,7 @@ const View = struct {
                 v.fill(r, 0xffffea);
             }
             for (s.windows[0..s.len]) |w| {
+                if (!(v.tagging and v.header == null and v.focus == w.id)) try w.syncMenu(v.host.a);
                 try v.tag(i, .file, w, null);
                 var r = v.slot(i, w);
                 const body = v.bodyArea(i, w);
@@ -2449,7 +2526,7 @@ const View = struct {
         defer h.a.free(path);
         switch (v.prompt) {
             .none, .look, .edit, .open, .run, .dump => unreachable,
-            .name => try w.rename(h.a, path),
+            .name => try w.changeName(h, path),
             .put => {
                 if (w.name_len != 0) return error.FileChanged;
                 try w.rename(h.a, path);
@@ -3129,8 +3206,10 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.paint();
     try t.expectEqual(1, v.visible());
     try t.expectEqual(2, v.ncol);
+    try w.rename(a, "file");
     try v.execute(w, "Exit");
-    try t.expect(!v.closing and v.warning.len > 0);
+    try t.expect(!v.closing and v.warning.len == 0);
+    try t.expectEqualStrings("file modified\n", h.get(h.error_window.?).?.doc.body.items);
     try v.key('!');
     try v.execute(w, "Exit");
     try t.expect(!v.closing);
@@ -4299,7 +4378,7 @@ test "middle button sweeps command text and cancels on a right chord or a concur
         try t.expectEqual(.none, v.prompt);
         try t.expectEqual(0, h.active_commands);
     }
-    const tx = x + try font.stringWidth(View.file_text);
+    const tx = x + try font.stringWidth(w.tag.items[0 .. w.tag.items.len - "Tab 7".len]);
     try v.mouse(.{ .buttons = 2, .x = tx, .y = y - v.top, .time = 5 });
     try v.mouse(.{ .buttons = 2, .x = 700, .y = y - v.top, .time = 6 });
     try v.paint();
@@ -4581,8 +4660,8 @@ test "Acme displays tag and body carets at the same time through focus changes" 
     try v.key(' ');
     const y = 2 * v.top;
     const bx = View.gutter + try font.stringWidth(" ");
-    const tx = View.gutter + try font.stringWidth(w.tag.items);
     try v.paint();
+    const tx = View.gutter + try font.stringWidth(w.tag.items);
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
     try v.mouse(.{ .buttons = 1, .x = tx + 5, .y = y + 4, .time = 1 });
@@ -4628,4 +4707,42 @@ test "Acme edits the full path and generated file menu directly with independent
     try t.expectEqualStrings("δmy λ file", try w.path());
     try t.expectEqualStrings("od", w.doc.body.items[w.dot.start..w.dot.end]);
     try t.expect(w.doc.dirty);
+}
+
+test "Acme shows Undo Redo Put and dirty square independently of one-shot warnings" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try h.create("δ");
+    try v.paint();
+    try t.expectEqualStrings("δ Del Snarf | Look ", w.tag.items);
+    const square = draw.Pt(5, 2 * v.top + 5);
+    try t.expectEqual(0xeaffff, v.target.pixel(square));
+    try v.key('a');
+    try v.paint();
+    try t.expectEqualStrings("δ Del Snarf Undo Put | Look ", w.tag.items);
+    try t.expectEqual(0x000099, v.target.pixel(square));
+    try v.execute(w, "Del");
+    try v.paint();
+    try t.expectEqualStrings("", v.warning);
+    try t.expectEqualStrings("δ modified\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqual(0x000099, v.target.pixel(square));
+    try v.key(26);
+    try v.paint();
+    try t.expectEqualStrings("δ Del Snarf Redo | Look ", w.tag.items);
+    try t.expectEqual(0xeaffff, v.target.pixel(square));
+    try v.key(25);
+    try v.execute(w, "Del");
+    try t.expect(!w.deleted);
+    try v.execute(w, "Del");
+    try t.expect(w.deleted);
+    const scratch = try h.create("x/guide");
+    try scratch.write(&h, .body, "free");
+    try t.expect(!scratch.modified() and try scratch.canDiscard(&h));
 }

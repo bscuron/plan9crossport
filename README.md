@@ -340,8 +340,10 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Left-click a file square to grow the window. Middle-click to leave
   only the other tags visible or right-click to fill the column.
   Left-click the square again to bring back the other windows.
-- **Tags.** Click in the top row, in a column tag or after the vertical bar
-  in a file tag to edit its commands. Dump preserves these changes.
+- **Tags.** Click anywhere in a row, column or file tag to edit it.
+  Each tag and body retains its own cursor or selection. Edit the path
+  directly in the file tag. Acme updates the commands before the vertical
+  bar as the file changes. Keep custom commands after the bar.
   File tags and customized row and column tags wrap as you type or resize a column.
   Drag to select text, then type to replace it or middle-click a selected
   command. In a file tag or body, drag with the middle button to select
@@ -351,7 +353,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   both. The selection may come from another file. External commands
   without an event client require confirmation in Run.
   Press Enter or Escape while editing the tag to return to the body.
-  Click the file name to edit its path in the top row.
+  The blue square marks a modified file. Acme adds `Undo`, `Redo` and
+  `Put` to the tag when available. A discard warning appears in `+Errors`.
+  Repeat the command to discard the edits, or use `Put` to save first.
 - **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle
   buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
   press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
