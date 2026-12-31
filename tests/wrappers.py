@@ -186,3 +186,11 @@ with tempfile.TemporaryDirectory() as home:
     compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in scripts).encode())
     integrals = ["int sub 0 sup inf x", "int sub alpha", "int sup n", "fat x + fat y"]
     compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in integrals).encode())
+    sizes = ["size +2 x", "size 12 {x sup 2}", "size 14 x sup 2", "size -2 {size 12 y}",
+             "size 9 {size 15 x}", "gsize +1", "x sub i sup 2", "gsize 15", "gfont B",
+             "x sup 3", "size +2 x", "sqrt { x sup 2 + y }", "sum from i to n x sub i",
+             "int sub 0 sup inf x"]
+    data = "".join(f".EQ\n{x}\n.EN\n" for x in sizes).encode()
+    for flags in [(), ("-p2",), ("-s12",), ("-s15", "-p4"), ("-Tutf", "-m8"), ("-Tcat",), ("-Taps",)]:
+        compare("eqn", *flags, data=data)
+    compare("eqn", data=b".EQ\ngsize 12\ndelim $$\n.EN\n$x$ plus $y$.\n")

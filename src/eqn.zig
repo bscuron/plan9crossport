@@ -120,6 +120,7 @@ fn pad(n: u8) Str {
     return ([_]Str{ "", "\\^", "\\|", "\\|\\^", "\\|\\|", "\\|\\|\\^" })[n];
 }
 fn rounded(n: f64) f64 {
+    if (!std.math.isFinite(n)) return n;
     // eqn emits six significant digits for troff dimensions.
     if (@abs(n) < 0.0000005) return 0;
     var factor: f64 = 1000000;
@@ -142,9 +143,8 @@ const Box = struct {
     }
     const Accent = enum { vec, dyad, hat, tilde, dot, dotdot, utilde, bar, highbar, lowbar, under };
 
-    fn measured(w: *Io.Writer, id: usize, scale: f64) !void {
-        const points: i32 = @intFromFloat(@round(scale * 10) - 10);
-        try w.print(".nr {d} 0\\w'\\s{s}{d}\\*({d}'\n", .{ id, if (points >= 0) @as(Str, "+") else "", points, id });
+    fn measured(p: *Parser, id: usize, scale: f64) !void {
+        try p.ctx.out.print(".nr {d} 0\\w'{s}\\*({d}'\n", .{ id, try p.dps(1, scale), id });
     }
     fn accent(b: *Box, kind: Accent, scale: f64, p: *Parser) !void {
         const ctx = p.ctx;
@@ -153,7 +153,7 @@ const Box = struct {
         defer p.used[mark] = false;
         const offset = try p.reserve();
         defer p.used[offset] = false;
-        try measured(w, b.id, scale);
+        try measured(p, b.id, scale);
         try w.print(".nr 10 {d}m\n", .{rounded(@max(0, (b.height - b.base - 1) / scale))});
         try w.writeAll(switch (kind) {
             .highbar => ".nr 10 \\n(10+0.25m\n",
@@ -182,17 +182,15 @@ const Box = struct {
         if (kind == .under or kind == .utilde) {
             try w.print(".nr {d} 0\n.nr 10 0-{s}{d}m\n.if \\n(ct%2=1 .nr 10 0\\n(10-{s}m\n", .{ offset, if (kind == .under) @as(Str, ".1m-") else "", rounded(b.base / scale), if (kind == .under) @as(Str, ".1") else "0.1" });
         } else b.height += 0.25 * scale;
-        try measured(w, mark, scale);
+        try measured(p, mark, scale);
         if (b.left != 2 and b.left != 8 and b.left != 9) try w.print(".nr {d} 0\n", .{offset});
         try w.print(".as {d} \\h'-\\n({d}u-\\n({d}u/2u+\\n({d}u'\\v'0-\\n(10u'\\*({d}\\v'\\n(10u'\\h'-\\n({d}u+\\n({d}u/2u-\\n({d}u'\n", .{ b.id, b.id, mark, offset, mark, mark, b.id, offset });
     }
 
-    fn width(b: Box, w: *Io.Writer) !void {
-        try w.print(".nr {d} 0\\w'\\s+0\\*({d}'\n", .{ b.id, b.id });
-    }
-    fn over(b: *Box, r: Box, w: *Io.Writer, tmp: usize) !void {
-        try b.width(w);
-        try r.width(w);
+    fn over(b: *Box, r: Box, p: *Parser, tmp: usize, scale: f64) !void {
+        const w = p.ctx.out;
+        try measured(p, b.id, scale);
+        try measured(p, r.id, scale);
         try w.print(".nr {d} \\n({d}\n.if \\n({d}>\\n({d} .nr {d} \\n({d}\n.nr {d} \\n({d}+0.5m\n", .{ tmp, b.id, r.id, tmp, tmp, r.id, tmp, tmp });
         const down = rounded(r.height - r.base - 0.3);
         const up = rounded(0.6 + b.base);
@@ -213,24 +211,27 @@ const Box = struct {
         b.base = subshift + lower.base - b.base;
         b.height += b.base + @max(0, upper.height - 0.6 * top);
         try w.print(".ds {d} \\^\\*({d}\n", .{ lower.id, lower.id });
-        try measured(w, lower.id, small);
+        try measured(p, lower.id, small);
         try w.print(".ds {d} {s}\\*({d}\n", .{ upper.id, pad(if (b.right == 8) 4 else 1), upper.id });
-        try measured(w, upper.id, small);
+        try measured(p, upper.id, small);
         try w.print(".nr {d} \\n({d}\n.if \\n({d}>\\n({d} .nr {d} \\n({d}\n", .{ tmp, upper.id, lower.id, tmp, tmp, lower.id });
-        const delta: usize = @intFromFloat(@round((scale - small) * 10));
+        const shrink = try p.dps(scale, small);
+        const grow = try p.dps(small, scale);
         const y1 = rounded(subshift / small);
         const y2 = rounded(supshift / small);
-        try w.print(".as {d} \\s-{d}\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u'\\\n", .{ b.id, delta, y1, lower.id, -y1, lower.id });
-        try w.print("\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u+\\n({d}u'\\s+{d}\\^\n", .{ y2, upper.id, -y2, upper.id, tmp, delta });
+        try w.print(".as {d} {s}\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u'\\\n", .{ b.id, shrink, y1, lower.id, -y1, lower.id });
+        try w.print("\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u+\\n({d}u'{s}\\^\n", .{ y2, upper.id, -y2, upper.id, tmp, grow });
         b.right = upper.right;
     }
-    fn shift(b: *Box, r: Box, sup: bool, w: *Io.Writer, scale: f64, small: f64) !void {
+    fn shift(b: *Box, r: Box, sup: bool, p: *Parser, scale: f64, small: f64) !void {
+        const w = p.ctx.out;
         const top = b.height - b.base;
         const dy = if (!sup) b.base + 0.2 * scale else if (r.height < 0.6 * top) -top + r.height - r.base - 0.2 * small else -0.4 * top - r.base;
         const shift_by = rounded(dy / scale);
-        const delta: usize = @intFromFloat(@round((scale - small) * 10));
+        const shrink = try p.dps(scale, small);
+        const grow = try p.dps(small, scale);
         const gap = if (sup and b.right == 8) @as(u8, 4) else if (sup and b.right != 2 and b.right != 9) @max(1, spacing[b.right][r.left]) else @max(2, spacing[b.right][r.left]);
-        try w.print(".as {d} \\v'{d}m'\\s-{d}{s}\\*({d}\\s+{d}\\^\\v'{d}m'\n", .{ b.id, shift_by, delta, pad(gap), r.id, delta, -shift_by });
+        try w.print(".as {d} \\v'{d}m'{s}{s}\\*({d}{s}\\^\\v'{d}m'\n", .{ b.id, shift_by, shrink, pad(gap), r.id, grow, -shift_by });
         if (sup) {
             b.height += @max(0, r.height - 0.6 * top);
             b.right = r.right;
@@ -263,17 +264,19 @@ fn setFont(w: *Io.Writer, prev: *Str, font: Str) !void {
     try w.print("\\f{s}", .{font});
     prev.* = font;
 }
-fn text(w: *Io.Writer, b: *Box, token: Str, font: Str) !void {
+fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
+    const w = p.ctx.out;
+    const scale = b.height;
     for ([_]Str{ "sum", "prod", "union", "inter" }, [_]Str{ "*S", "*P", "cu", "ca" }) |op, code| {
         if (eq(token, op)) {
-            b.height += 0.3;
-            b.base = 0.3;
+            b.height = p.scaled(p.points(scale) + 5) - 0.2 * scale;
+            b.base = 0.3 * scale;
             return w.print(".ds {d} \\|\\v'.3m'\\s+5\\({s}\\s-5\\v'-.3m'\\|\n", .{ b.id, code });
         }
     }
     if (eq(token, "int")) {
-        b.height = 1.61;
-        b.base = 0.3;
+        b.height = 1.15 * p.scaled(p.points(scale) + 4);
+        b.base = 0.3 * scale;
         return w.print(".ds {d} \\v'.1m'\\s+4\\(is\\s-4\\v'-.1m'\n", .{b.id});
     }
     try w.print(".ds {d} \"", .{b.id});
@@ -322,12 +325,67 @@ fn text(w: *Io.Writer, b: *Box, token: Str, font: Str) !void {
     }
     try w.writeAll("\\fP\n");
 }
+fn pointSize(arg: Str, current: i32) !i32 {
+    const n = std.fmt.parseInt(i16, arg, 10) catch return error.BadSize;
+    const value = if (has("+-", arg[0])) current + n else n;
+    if (value < 1 or value > 99) return error.BadSize;
+    return value;
+}
+
+fn fontCode(a: Allocator, face: Str) !Str {
+    if (eq(face, "R") or eq(face, "roman")) return "1";
+    if (eq(face, "I") or eq(face, "italic")) return "2";
+    if (eq(face, "B") or eq(face, "bold")) return "3";
+    if (face.len == 1) return face;
+    return std.mem.concat(a, u8, &.{ "(", face });
+}
+
 const Parser = struct {
+    absolute: bool,
+    size_depth: u8 = 0,
     ctx: *Context,
     tokens: []const Str,
     // Each active subexpression owns a two-digit troff string. A limit
     // expression needs a fourth string before releasing its operands.
     used: [100]bool = @splat(false),
+    fn points(p: *Parser, scale: f64) i32 {
+        return @intFromFloat(@round(scale * @as(f64, @floatFromInt(p.ctx.base_points))));
+    }
+    fn scaled(p: *Parser, size: i32) f64 {
+        return @as(f64, @floatFromInt(@max(size, p.ctx.min_points))) / @as(f64, @floatFromInt(p.ctx.base_points));
+    }
+    fn smaller(p: *Parser, scale: f64) f64 {
+        return p.scaled(p.points(scale) - p.ctx.delta);
+    }
+    fn dps(p: *Parser, from: f64, to: f64) !Str {
+        const n = p.points(to) - if (p.absolute) @as(i32, 0) else p.points(from);
+        const sign: Str = if (p.absolute) "" else if (n < 0) "-" else "+";
+        return std.fmt.allocPrint(p.ctx.a, "\\s{s}{s}{d}", .{ sign, if (@abs(n) >= 10) @as(Str, "(") else "", @abs(n) });
+    }
+    fn sized(p: *Parser, id: usize, level: u8, font: Str, scale: f64) !Box {
+        const arg = try p.take();
+        const old = p.points(scale);
+        const value = try pointSize(arg, old);
+        const w = p.ctx.out;
+        p.size_depth += 1;
+        defer p.size_depth -= 1;
+        const reg = 99 - p.size_depth;
+        const absolute = p.absolute;
+        defer p.absolute = absolute;
+        if (!has("+-", arg[0])) {
+            if (absolute) try w.print(".nr {d} {d}\n", .{ reg, old }) else try w.print(".nr {d} \\n(.s\n", .{reg});
+            p.absolute = true;
+        }
+        const next = p.scaled(value);
+        const b = try p.unit(id, level + 1, font, 4, next);
+        if (p.absolute) {
+            try w.print(".ds {d} \\s{s}{d}\\*({d}\\s\\n({d}\n", .{ b.id, if (value >= 40) @as(Str, "(") else "", value, b.id, reg });
+        } else {
+            try w.print(".ds {d} {s}\\*({d}{s}\n", .{ b.id, try p.dps(scale, next), b.id, try p.dps(next, scale) });
+        }
+        return b;
+    }
+
     fn reserve(p: *Parser) !usize {
         for (11..p.used.len) |i| if (!p.used[i]) {
             p.used[i] = true;
@@ -379,7 +437,7 @@ const Parser = struct {
                 height += cell.height;
                 if (i != 0) height += col.gap;
                 if (i > mid) below += cell.height + col.gap;
-                try Box.measured(w, cell.id, scale);
+                try Box.measured(p, cell.id, scale);
                 if (i == 0) try w.print(".nr {d} \\n({d}\n", .{ id, cell.id }) else try w.print(".if \\n({d}>\\n({d} .nr {d} \\n({d}\n", .{ cell.id, id, id, cell.id });
             }
             const base = if (col.cells.len % 2 == 1) below + col.cells[mid].base else below - 0.5 * scale - col.gap;
@@ -457,26 +515,27 @@ const Parser = struct {
         // fromto allocates a new string without resetting its spacing
         // classes. Retain them on reuse, including between equations.
         var result = p.resultBox(id, main.height, main.base);
-        try Box.measured(w, main.id, scale);
+        try Box.measured(p, main.id, scale);
         try w.print(".nr {d} \\n({d}\n", .{ id, main.id });
         for ([2]?Box{ lower, upper }) |limit| if (limit) |b| {
-            try Box.measured(w, b.id, small);
+            try Box.measured(p, b.id, small);
             try w.print(".if \\n({d}>\\n({d} .nr {d} \\n({d}\n", .{ b.id, id, id, b.id });
             result.height += b.height;
         };
         try w.print(".ds {d} ", .{id});
-        const delta: usize = @intFromFloat(@round((scale - small) * 10));
+        const shrink = try p.dps(scale, small);
+        const grow = try p.dps(small, scale);
         if (lower) |b| {
             result.base += b.height;
             const dy = rounded((b.height - b.base + main.base) / scale);
-            try w.print("\\v'{d}m'\\h'\\n({d}u-\\n({d}u/2u'\\s-{d}\\*({d}\\s+{d}\\h'-\\n({d}u-\\n({d}u/2u'\\v'{d}m'\\\n", .{ dy, id, b.id, delta, b.id, delta, id, b.id, -dy });
+            try w.print("\\v'{d}m'\\h'\\n({d}u-\\n({d}u/2u'{s}\\*({d}{s}\\h'-\\n({d}u-\\n({d}u/2u'\\v'{d}m'\\\n", .{ dy, id, b.id, shrink, b.id, grow, id, b.id, -dy });
             p.release(b);
         }
         try w.print("\\h'\\n({d}u-\\n({d}u/2u'\\*({d}\\h'\\n({d}u-\\n({d}u/2u'\\\n", .{ id, main.id, main.id, id, main.id });
         p.release(main);
         if (upper) |b| {
             const dy = rounded((main.height - main.base + b.base) / scale);
-            try w.print("\\v'{d}m'\\h'-\\n({d}u-\\n({d}u/2u'\\s-{d}\\*({d}\\s+{d}\\h'\\n({d}u-\\n({d}u/2u'\\v'{d}m'\\\n", .{ -dy, id, b.id, delta, b.id, delta, id, b.id, dy });
+            try w.print("\\v'{d}m'\\h'-\\n({d}u-\\n({d}u/2u'{s}\\*({d}{s}\\h'\\n({d}u-\\n({d}u/2u'\\v'{d}m'\\\n", .{ -dy, id, b.id, shrink, b.id, grow, id, b.id, dy });
             p.release(b);
         }
         try w.writeByte('\n');
@@ -505,6 +564,8 @@ const Parser = struct {
         } else if (eq(word, "{")) {
             b = try p.sequence(id, level + 1, font, scale);
             if (!eq(try p.take(), "}")) return error.MissingBrace;
+        } else if (eq(word, "size")) {
+            b = try p.sized(id, level, font, scale);
         } else if (eq(word, "fat")) {
             b = try p.unit(id, level + 1, font, 4, scale);
             try w.print(".ds {d} \\*({d}\\h'-\\w'\\*({d}'u+0.05m'\\*({d}\n", .{ b.id, b.id, b.id, b.id });
@@ -520,20 +581,24 @@ const Parser = struct {
             }
         } else if (eq(word, "sqrt")) {
             b = try p.unit(id, level + 1, font, 2, scale);
-            b.height = 1.15 * @floor(10.5 * b.height / scale + 0.99) * scale / 10;
+            const ratio: f64 = if (p.ctx.min_points == 4) 1.05 else 0.95;
+            const pts: f64 = @floatFromInt(p.points(scale));
+            const nps = @max(pts, @floor(pts * ratio * b.height / scale + 0.99));
+            const height: f64 = if (p.ctx.lower_radical) 1.2 else 1.15;
+            b.height = height * nps / @as(f64, @floatFromInt(p.ctx.base_points));
             try w.print(".as {d} \\|\n", .{b.id});
-            try b.width(w);
+            try Box.measured(p, b.id, scale);
             if (!p.ctx.radical) try w.writeAll(".af 10 01\n");
             p.ctx.radical = true;
             try w.print(".nr 10 {d:.3}u*\\n(.su/10\n", .{9.2 * b.height});
-            try w.print(".ds {d} \\v'{d}m'\\s(\\n(10\\(sr\\l'\\n({d}u\\(rn'\\s0\\v'{d}m'\\h'-\\n({d}u'\\^\\*({d}\n", .{ b.id, rounded(b.base), b.id, rounded(-b.base), b.id, b.id });
+            try w.print(".ds {d} \\v'{d}m'\\s(\\n(10{s}\\(sr\\l'\\n({d}u\\(rn'{s}\\s0\\v'{d}m'\\h'-\\n({d}u'\\^\\*({d}\n", .{ b.id, rounded(b.base / scale), if (p.ctx.lower_radical) @as(Str, "\\v'-.2m'") else "", b.id, if (p.ctx.lower_radical) @as(Str, "\\v'.2m'") else "", rounded(-b.base / scale), b.id, b.id });
         } else if (eq(word, "font")) {
             const face = try p.take();
-            const code: Str = if (eq(face, "R")) "1" else if (eq(face, "I")) "2" else if (eq(face, "B")) "3" else if (face.len == 1) face else try std.mem.concat(p.ctx.a, u8, &.{ "(", face });
+            const code = try fontCode(p.ctx.a, face);
             b = try p.unit(id, level + 1, code, 4, scale);
         } else if (eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
             b = try p.unit(id, level + 1, if (word[0] == 'b') "3" else if (word[0] == 'r') "1" else "2", 4, scale);
-        } else try text(w, &b, word, font);
+        } else try text(p, &b, word, font);
         while (p.tokens.len > 0) {
             const op = p.peek();
             if (std.meta.stringToEnum(Box.Accent, op)) |mark| {
@@ -541,7 +606,7 @@ const Parser = struct {
                 try b.accent(mark, scale, p);
             } else if ((eq(op, "from") or eq(op, "to")) and prec < 1) {
                 _ = try p.take();
-                const small = @max(0.4, scale - 0.3);
+                const small = p.smaller(scale);
                 const lower = if (eq(op, "from")) try p.unit(try p.reserve(), level + 1, font, 1, small) else null;
                 const more = lower != null and eq(p.peek(), "to");
                 if (more) _ = try p.take();
@@ -551,12 +616,12 @@ const Parser = struct {
                 _ = try p.take();
                 const right = try p.unit(try p.reserve(), level + 1, font, 2, scale);
                 const tmp = try p.reserve();
-                try b.over(right, w, tmp);
+                try b.over(right, p, tmp, scale);
                 p.used[tmp] = false;
                 p.release(right);
             } else if ((eq(op, "sub") and prec <= 3) or (eq(op, "sup") and prec < 3)) {
                 _ = try p.take();
-                const small = @max(0.4, rounded(scale - 0.3));
+                const small = p.smaller(scale);
                 const sup = eq(op, "sup");
                 const right = try p.unit(try p.reserve(), level + 1, font, if (sup) 2 else 3, small);
                 const upper = if (!sup and eq(p.peek(), "sup")) blk: {
@@ -570,7 +635,7 @@ const Parser = struct {
                 if (upper) |hi| {
                     try b.paired(right, hi, p, scale, small);
                     p.release(hi);
-                } else try b.shift(right, sup, w, scale, small);
+                } else try b.shift(right, sup, p, scale, small);
                 p.release(right);
             } else break;
         }
@@ -591,6 +656,13 @@ const Context = struct {
     classes: [100]Classes = @splat(.{}),
     a: Allocator,
     out: *Io.Writer,
+    base_points: i32 = 10,
+    min_points: i32 = 4,
+    lower_radical: bool = false,
+    absolute: bool = false,
+    delta: i32 = 3,
+    delta_set: bool = false,
+    global_font: Str = "2",
     radical: bool = false,
     delim: Str = "",
     suppress: bool = false,
@@ -620,7 +692,25 @@ const Context = struct {
             const end = std.mem.findAny(u8, s, "{}~^\t \n\r\"") orelse s.len;
             const token = s[0..end];
             s = s[end..];
-            if (eq(token, "delim")) {
+            if (eq(token, "gsize") or eq(token, "gfont")) {
+                s = std.mem.trimStart(u8, s, " \t\n");
+                const n = std.mem.findAny(u8, s, " \t\n") orelse s.len;
+                if (n == 0) return error.BadDefinition;
+                const arg = s[0..n];
+                s = s[n..];
+                if (eq(token, "gfont")) {
+                    ctx.global_font = try fontCode(ctx.a, arg);
+                } else {
+                    const size = try pointSize(arg, ctx.base_points);
+                    if (!has("+-", arg[0])) {
+                        ctx.absolute = true;
+                        try ctx.out.writeAll(".nr 99 \\n(.s\n");
+                    }
+                    ctx.base_points = size;
+                    const divisor: i32 = if (size < 12 and !ctx.delta_set) 3 else if (size < 20) 4 else 5;
+                    ctx.delta = @divTrunc(size, divisor);
+                }
+            } else if (eq(token, "delim")) {
                 s = std.mem.trimStart(u8, s, " \t\n");
                 if (starts(s, "off")) {
                     ctx.delim = "";
@@ -643,11 +733,12 @@ const Context = struct {
     }
     fn emit(ctx: *Context, input: Str, id: usize) !?usize {
         var tokens: std.ArrayList(Str) = .empty;
+        if (ctx.absolute) try ctx.out.writeAll(".nr 99 \\n(.s\n");
         try ctx.lex(input, 0, &tokens);
         if (tokens.items.len == 0) return null;
-        var parser = Parser{ .ctx = ctx, .tokens = tokens.items };
+        var parser = Parser{ .absolute = ctx.absolute, .ctx = ctx, .tokens = tokens.items };
         @memset(parser.used[0 .. id + 1], true);
-        const b = try parser.sequence(id, 0, "2", 1);
+        const b = try parser.sequence(id, 0, ctx.global_font, 1);
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
         const up = rounded(b.height - b.base - 1.2);
         const down = rounded(b.base - 0.2);
@@ -659,6 +750,7 @@ const Context = struct {
             if (down > 0.01) try w.print("\\x'{d}m'", .{down});
             try w.writeByte('\n');
         }
+        if (ctx.absolute) try w.print(".ds {d} {s}\\*({d}\\s\\n(99\n", .{ b.id, try parser.dps(1, 1), b.id });
         if (id == 11) {
             try w.print(".if {d}m>\\n(.v .ne {d}m\n.rn {d} 10\n", .{ rounded(b.height), rounded(b.height), b.id });
             if (!ctx.suppress) try w.writeAll("\\&\\*(10\n");
@@ -700,18 +792,21 @@ const Context = struct {
                     try expression.writer.print("{s}\n", .{part});
                 } else return error.MissingEquationEnd;
             } else if (ctx.delim.len == 2 and has(line, ctx.delim[0])) {
-                try w.writeAll(".rm 11 \n");
+                const str: usize = if (ctx.absolute) 12 else 11;
+                if (ctx.absolute) try w.writeAll(".nr 11 \\n(.s\n");
+                try w.print(".rm {d} \n", .{str});
                 var rest = line;
                 while (std.mem.findScalar(u8, rest, ctx.delim[0])) |i| {
-                    if (i != 0) try w.print(".as 11 \"{s}\n", .{rest[0..i]});
+                    if (i != 0) try w.print(".as {d} \"{s}\n", .{ str, rest[0..i] });
                     rest = rest[i + 1 ..];
                     const stop = try inlineEnd(rest, ctx.delim[1]);
-                    if (try ctx.emit(rest[0..stop], 12)) |box| try w.print(".as 11 \\*({d}\n.lf {d}\n", .{ box, n });
+                    if (try ctx.emit(rest[0..stop], str + 1)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
                     rest = rest[stop + 1 ..];
                     if (ctx.delim.len != 2) break;
                 }
-                if (rest.len > 0) try w.print(".as 11 \"{s}\n", .{rest});
-                try w.print("\\*(11\n.lf {d}\n", .{n + 1});
+                if (rest.len > 0) try w.print(".as {d} \"{s}\n", .{ str, rest });
+                if (str == 12) try w.writeAll("\\s\\n(11");
+                try w.print("\\*({d}\n.lf {d}\n", .{ str, n + 1 });
             } else {
                 if (starts(line, ".lf ")) {
                     var fields = std.mem.tokenizeAny(u8, line[4..], " \t");
@@ -745,7 +840,20 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
                 if (arg.len != 4) return error.Usage;
                 ctx.delim = arg[2..4];
             },
-            'T' => {},
+            's' => {
+                ctx.base_points = try pointSize(arg[2..], 0);
+                ctx.absolute = true;
+            },
+            'p' => {
+                ctx.delta = std.fmt.parseInt(u8, arg[2..], 10) catch return error.Usage;
+                ctx.delta_set = true;
+            },
+            'T' => {
+                const device = arg[2..];
+                ctx.min_points = if (eq(device, "post")) 4 else if (eq(device, "cat")) 6 else 5;
+                ctx.lower_radical = eq(device, "cat") or eq(device, "aps");
+            },
+            'm', 'f' => {}, // Overridden by the device and font tables in plan9port.
             else => return error.Usage,
         }
     }
