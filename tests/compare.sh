@@ -885,6 +885,8 @@ compare ssam '!echo note'
 compare ssam 's/a/X/
 p'
 printf 'other\n' > "$tmp/created"
+printf 'cd %s\nn\n!pwd\nb lines\n1p\ncd d\nn\ncd ..\nn\ncd nosuch\nq\n' "$tmp" > "$tmp/input"
+compare sam -d "$tmp/lines" "$tmp/created"
 printf '1c/z/\nf %s\nw\nq\nq\n' "$tmp/created" > "$tmp/input"
 compare sam -d "$tmp/lines"
 test "$(cat "$tmp/created")" = other

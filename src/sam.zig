@@ -73,8 +73,10 @@ const Shell = struct {
     env: *const std.process.Environ.Map,
     last: Str = "",
     graphical: bool = false,
+    dir: ?Str = null,
     fn capture(shell: *Shell, io: Io, a: Alloc, name: Str, command: Str, input: ?Str) !@import("editorpipe.zig").Result {
         var env = try shell.env.clone(a);
+        if (shell.dir) |dir| try env.put("PWD", dir);
         try env.put("samfile", name);
         try env.put("%", name);
         const bin = try std.process.executableDirPathAlloc(io, a);
@@ -82,7 +84,7 @@ const Shell = struct {
         return @import("editorpipe.zig").capture(io, a, .{
             .runner = runner,
             .env = &env,
-            .dir = try std.process.currentPathAlloc(io, a),
+            .dir = shell.dir orelse try std.process.currentPathAlloc(io, a),
             .command = command,
             .input = input,
             .label = "sam",
@@ -176,8 +178,9 @@ const Editor = struct {
     fn status(e: *Editor) void {
         e.message("{c}-. {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), e.name });
     }
-    fn fileCommand(e: *Editor, cmd: u8, arg: Str, d: Range) !void {
+    fn fileCommand(e: *Editor, cmd: u8, raw: Str, d: Range) !void {
         const io = e.io orelse return error.Command;
+        const arg = if (e.owner) |m| try m.fileLabel(raw) else raw;
         if (cmd == 'n' or cmd == 'f') {
             if (cmd == 'f' and arg.len != 0 and !std.mem.eql(u8, arg, e.name)) {
                 try e.checkpoint(e.dot);
@@ -189,9 +192,10 @@ const Editor = struct {
         }
         const path = if (arg.len != 0) arg else e.name;
         if (path.len == 0) return error.NoName;
+        const full = if (e.owner) |m| try m.fullPath(path) else path;
         const cwd = Io.Dir.cwd();
         if (cmd == 'w') {
-            const current = Stamp.get(io, path);
+            const current = Stamp.get(io, full);
             const same = std.mem.eql(u8, path, e.name);
             if (same and current != null and !std.meta.eql(e.stamp, current)) {
                 // A second explicit write confirms only this observed revision.
@@ -200,7 +204,7 @@ const Editor = struct {
                 return;
             }
             const bytes = e.text[d.start..d.end];
-            const saved = try Stamp.save(io, path, current, bytes);
+            const saved = try Stamp.save(io, full, current, bytes);
             if (same or e.name.len == 0) e.stamp = saved;
             if (!e.quiet) {
                 e.message("{s}: ", .{path});
@@ -215,8 +219,8 @@ const Editor = struct {
             }
         } else {
             if (cmd == 'e' and e.dirty()) return error.Changed;
-            const stamp = Stamp.get(io, path);
-            const bytes = try cwd.readFileAlloc(io, path, e.a, .unlimited);
+            const stamp = Stamp.get(io, full);
+            const bytes = try cwd.readFileAlloc(io, full, e.a, .unlimited);
             if (cmd == 'r') {
                 if (!e.quiet) e.message("#{d}\n", .{runeCount(bytes)});
                 try e.change(d, bytes);
@@ -502,7 +506,7 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     const line = try readLine(a, r) orelse return null;
     const trimmed = std.mem.trimEnd(u8, line, " \t");
     if (trimmed.len == 0) return line;
-    if (std.mem.findScalar(u8, "bBD", trimmed[0]) != null) return line;
+    if (std.mem.findScalar(u8, "bBD", trimmed[0]) != null or std.mem.startsWith(u8, trimmed, "cd")) return line;
     // A shell command ending in a, c or i is not a multi-line edit.
     var address = Parser{ .s = trimmed };
     while (address.s.len != 0) {
@@ -549,11 +553,58 @@ const Menu = struct {
     scratch: Alloc,
     files: std.ArrayList(*Editor) = .empty,
     current: ?*Editor = null,
+    fn fullPath(m: *Menu, name: Str) !Str {
+        if (m.shell.dir) |dir| return std.fs.path.resolve(m.a, &.{ dir, name });
+        return name;
+    }
+    fn relative(absolute: Str, dir: Str) Str {
+        if (!std.mem.startsWith(u8, absolute, dir) or absolute.len <= dir.len) return absolute;
+        if (std.fs.path.isSep(dir[dir.len - 1])) return absolute[dir.len..];
+        if (std.fs.path.isSep(absolute[dir.len])) return absolute[dir.len + 1 ..];
+        return absolute;
+    }
+    fn fileLabel(m: *Menu, name: Str) !Str {
+        if (name.len == 0) return "";
+        const dir = m.shell.dir orelse return name;
+        return relative(try m.fullPath(name), dir);
+    }
+    fn changeDir(m: *Menu, arg: Str) !void {
+        const dest = if (arg.len == 0) m.shell.env.get("HOME") orelse m.shell.env.get("USERPROFILE") orelse return error.NoName else arg;
+        const path = try m.fullPath(dest);
+        var dir = Io.Dir.cwd().openDir(m.io, path, .{}) catch |err| return m.message("chdir: ?I/O error: \"{s}\"\n", .{@import("metadata.zig").errorText(err)});
+        dir.close(m.io);
+        // Keep the editor's directory local. Updating process cwd would also
+        // move relative namespace services and other threads' file lookups.
+        var names = std.StringHashMapUnmanaged(Str).empty;
+        defer names.deinit(m.scratch);
+        const update = struct {
+            fn run(menu: *Menu, map: *std.StringHashMapUnmanaged(Str), to: Str, name: Str) !Str {
+                if (name.len == 0) return "";
+                const entry = try map.getOrPut(menu.scratch, name);
+                if (!entry.found_existing) entry.value_ptr.* = relative(try menu.fullPath(name), to);
+                return entry.value_ptr.*;
+            }
+        }.run;
+        for (m.files.items) |e| {
+            e.name = try update(m, &names, path, e.name);
+            if (e.saved_name) |saved| e.saved_name = try update(m, &names, path, saved);
+            for (e.history.items) |*entry| entry.name = try update(m, &names, path, entry.name);
+            for (e.redo.items) |*entry| entry.name = try update(m, &names, path, entry.name);
+        }
+        m.shell.dir = path;
+        std.mem.sort(*Editor, m.files.items, {}, struct {
+            fn less(_: void, a: *Editor, b: *Editor) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+        try m.message("!\n", .{});
+    }
     fn find(m: *Menu, path: Str) ?*Editor {
         for (m.files.items) |e| if (std.mem.eql(u8, e.name, path)) return e;
         return null;
     }
-    fn add(m: *Menu, path: Str) !*Editor {
+    fn add(m: *Menu, name: Str) !*Editor {
+        const path = try m.fileLabel(name);
         if (m.find(path)) |e| return e;
         return m.create(path);
     }
@@ -580,8 +631,9 @@ const Menu = struct {
         e.loaded = true;
         m.display(e);
         if (e.name.len == 0) return;
-        const stamp = Stamp.get(m.io, e.name);
-        e.text = Io.Dir.cwd().readFileAlloc(m.io, e.name, m.a, .unlimited) catch |err| {
+        const full = m.fullPath(e.name) catch return;
+        const stamp = Stamp.get(m.io, full);
+        e.text = Io.Dir.cwd().readFileAlloc(m.io, full, m.a, .unlimited) catch |err| {
             e.message("?can't open \"{s}\": {s}\n", .{ e.name, @import("metadata.zig").errorText(err) });
             return;
         };
@@ -628,17 +680,20 @@ const Menu = struct {
         } else arg;
         var names = std.mem.tokenizeAny(u8, list, " \t\r\n");
         var selected: ?*Editor = null;
-        while (names.next()) |name| switch (op) {
-            'D' => if (m.find(name)) |e| {
-                if (!try m.remove(e)) break;
-            } else try m.message("?warning: no such file `{s}'\n", .{name}),
-            'B' => selected = m.find(name) orelse try m.create(try m.a.dupe(u8, name)),
-            'b' => if (m.find(name)) |e| {
-                selected = e;
-                break;
-            },
-            else => unreachable,
-        };
+        while (names.next()) |raw| {
+            const name = try m.fileLabel(raw);
+            switch (op) {
+                'D' => if (m.find(name)) |e| {
+                    if (!try m.remove(e)) break;
+                } else try m.message("?warning: no such file `{s}'\n", .{name}),
+                'B' => selected = m.find(name) orelse try m.create(try m.a.dupe(u8, name)),
+                'b' => if (m.find(name)) |e| {
+                    selected = e;
+                    break;
+                },
+                else => unreachable,
+            }
+        }
         if (op == 'D') return;
         const target = selected orelse {
             if (op == 'B') return error.Blank;
@@ -649,6 +704,10 @@ const Menu = struct {
     }
     fn command(m: *Menu, line: Str) !void {
         m.serial += 1;
+        if (std.mem.startsWith(u8, line, "cd")) {
+            if (line.len > 2 and !std.ascii.isWhitespace(line[2])) return error.Blank;
+            return m.changeDir(std.mem.trim(u8, line[2..], " \t"));
+        }
         const op = line[0];
         const arg = std.mem.trim(u8, line[1..], " \t");
         switch (op) {
@@ -738,6 +797,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
     if (stream) {
         for (args) |file| try input.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited));
     } else {
+        menu.shell.dir = try std.process.currentPathAlloc(io, a);
         for (args) |file| _ = try menu.add(file);
         if (args.len == 0) _ = try menu.add("");
         menu.current = menu.files.items[0];
@@ -1084,14 +1144,7 @@ const Terminal = struct {
                 addr = parts[1];
             }
         }
-        const cwd = try std.process.currentPathAlloc(m.io, m.scratch);
-        defer m.scratch.free(cwd);
-        const e = for (m.files.items) |candidate| {
-            if (candidate.name.len == 0) continue;
-            const absolute = try std.fs.path.resolve(m.scratch, &.{ cwd, candidate.name });
-            defer m.scratch.free(absolute);
-            if (std.mem.eql(u8, absolute, file)) break candidate;
-        } else try m.create(try m.a.dupe(u8, file));
+        const e = try m.add(file);
         if (m.current != e) t.origin = 0;
         m.current = e;
         m.load(e);
@@ -1256,6 +1309,7 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
     defer x.close();
     var log = Io.Writer.Allocating.init(a);
     var menu = Menu{ .shell = .{ .env = env, .graphical = true }, .a = a, .io = io, .scratch = gpa, .out = &log.writer };
+    menu.shell.dir = try std.process.currentPathAlloc(io, a);
     for (args) |path| {
         if (std.mem.startsWith(u8, path, "-")) return error.Usage;
         _ = try menu.add(path);
@@ -1497,4 +1551,41 @@ test "sam save warns for every external revision until a repeated write confirms
     try t.expect(!e.dirty());
     var buf: [32]u8 = undefined;
     try t.expectEqualStrings("edit", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "sam cd rebinds loaded and lazy names, write targets and undo without moving process cwd" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    const base = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path });
+    try tmp.dir.createDir(t.io, "a", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "original\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a/other", .data = "next\n" });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", base);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .dir = base, .graphical = true }, .out = &log.writer };
+    const e = try menu.add("file");
+    const other = try menu.add("a/other");
+    menu.current = e;
+    menu.load(e);
+    try menu.command("f renamed");
+    try menu.command("cd a");
+    try menu.command("u");
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ base, "file" }), e.name);
+    try t.expect(!e.dirty());
+    try menu.command("b other");
+    try t.expectEqual(other, menu.current.?);
+    try t.expectEqualStrings("next\n", other.text);
+    try menu.command(",c/saved/");
+    try menu.command("w");
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("saved", try tmp.dir.readFile(t.io, "a/other", &buf));
+    try menu.command("cd");
+    try t.expectEqualStrings("file", e.name);
+    try t.expectEqualStrings(cwd, try std.process.currentPathAlloc(t.io, a));
 }
