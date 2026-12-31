@@ -163,7 +163,7 @@ are separate processes and require an installation of their own.
 | `compress [-cfnvC] [-b bits] [file ...]` | Encode Unix .Z streams using adaptive LZW. Prompt before replacing files in an interactive terminal. Use `-f` to force replacement |
 | `uncompress [-cfnv] [file ...]` | Decode Unix .Z streams |
 | `zcat [file ...]` | Decode Unix .Z streams to standard output |
-| `bunzip2 [-cvD] [file ...]` | Decompress bzip2 blocks and verify checksums |
+| `bunzip2 [-cvD] [file ...]` | Decompress bzip2 blocks, including older randomized blocks, and verify checksums |
 | `bzip2 [-vcD] [-1-9] [file ...]` | Compress bzip2 blocks, retaining inputs |
 | `zip [-vD] [-1-9] [-f archive] file ...` | Create a ZIP archive on stdout or in a file, using ZIP64 for large members, offsets and entry counts |
 | `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
@@ -1069,7 +1069,9 @@ zig build -Dtarget=x86_64-freebsd -p zig-out/freebsd
 ```
 
 The port follows plan9port’s src/cmd, src/lib9 and src/lib9pclient implementations.
-See LICENSE and LICENSE.utf for upstream notices.
+See LICENSE and LICENSE.utf for upstream notices. The legacy bzip2
+randomization table is adapted from Julian Seward’s bzip2 1.0 under
+LICENSE.bzip2.
 
 
 Native tests have run on OpenBSD. Windows, Linux, macOS and FreeBSD have
