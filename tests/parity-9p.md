@@ -300,4 +300,6 @@ forward and backward summary searches and global matching. Raw searches
 skip the Unix envelope. tests/mail.sh checks offsets, both directions,
 raw matches, repeated patterns, inclusive ranges and recovery after a
 failed search with two local synthetic messages. Summary dates are still
-printed in full and nested part ranges are incomplete.
+printed in full. The same fixture checks sibling MIME ranges, prompt
+paths, empty lines advancing beyond a parent's final part, and quoting
+plain text from an alternative without printing its HTML version.
