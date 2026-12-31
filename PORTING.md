@@ -141,7 +141,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (matches Brdline limits, embedded NUL handling, numeric prefixes and missing-file diagnostics. Timezone limitations as for date) |
 | `src/cmd/cat.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
-| `src/cmd/cb` | 5 | Partial (initializer nesting, comments, whitespace and long-line wrapping may differ) |
+| `src/cmd/cb` | 5 | Partial (strict and joined layout, nested control flow, array initializers, labels, comments, long operators and folding compared with plan9port. Deep initializers, typedefs and whitespace edge cases remain) |
 | `src/cmd/cleanname.c` | 1 | Partial |
 | `src/cmd/cmp.c` | 1 | Partial |
 | `src/cmd/col.c` | 1 | Partial |

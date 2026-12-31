@@ -78,10 +78,24 @@ const Style = struct {
     strict: bool = false,
     join: bool = false,
     limit: usize = 2048,
+    max_tabs: usize = 8,
+
+    const Block = enum { code, aggregate, enumeration, initializer, row };
+
+    fn opening(parent: Block, before: Str, prev: Str) Block {
+        if (eq(prev, "=")) return .initializer;
+        if (parent == .initializer) return .row;
+        if (eq(prev, "enum") or eq(before, "enum")) return .enumeration;
+        if (any(before, &.{ "struct", "union" }) or any(prev, &.{ "struct", "union" })) return .aggregate;
+        return .code;
+    }
 
     fn format(style: Style, a: Allocator, input: Str, w: *Io.Writer) !void {
         const tokens = try scan(a, input);
+        var blocks: std.ArrayList(Block) = .empty;
         var depth: usize = 0;
+        var after_initializer = false;
+        var folded = false;
         var extra: usize = 0;
         var parens: usize = 0;
         var do_depth: std.ArrayList(usize) = .empty;
@@ -107,6 +121,8 @@ const Style = struct {
             const op = (binary(s, prev) and !(cast or struct_type)) or (eq(s, ":") and conditional);
             const brace = eq(s, "{");
             const closing = eq(s, "}");
+            const parent = blocks.getLastOrNull() orelse .code;
+            const block = if (brace) opening(parent, before, prev) else parent;
             const case = any(s, &.{ "case", "default" });
             const continued = newlines > 0 and !break_line and depth > 0 and !closing and !brace and !eq(prev, "else") and !eq(prev, "do");
             var split = break_line or newlines != 0;
@@ -117,14 +133,19 @@ const Style = struct {
                     if (item.depth < depth) break;
                     _ = ifs.pop();
                 }
+                _ = blocks.pop();
                 depth -|= 1;
                 extra = 0;
-                split = true;
+                // cb emits a data initializer's closing brace at the
+                // current text position, preceded by the outer indentation.
+                if (block == .code or block == .aggregate or eq(prev, "}")) split = true;
+                if (block == .row) split = false;
             }
             if (t.kind == .comment and newlines == 0) split = false;
             if (split and column != 0) {
                 if ((break_line or !style.strict) and !(index > 0 and tokens[index - 1].kind == .comment) and !any(prev, &.{ "else", "do" })) try w.writeAll(gap);
                 try w.writeByte('\n');
+                if (style.strict and closing and block == .initializer and eq(prev, ",") and eq(before, "}") and newlines != 0) try w.writeByte('\n');
                 if (previous_function) try w.writeAll("\n\n") else if (newlines > 1) try w.splatByteAll('\n', newlines - 1);
                 column = 0;
             }
@@ -148,15 +169,24 @@ const Style = struct {
                 if (style.strict and t.kind != .comment) {
                     if (dataType(prev) and parens == 0 and !dataType(s) and !eq(s, ")")) spacing = "\t" else if (control(prev) or any(prev, &.{ "else", "do", ",", ";" }) or op or prev_binary or brace) spacing = " " else if (any(s, &.{ ";", ",", ")", "]", "." }) or any(prev, &.{ "(", "[", ".", "->" })) spacing = "";
                 }
-                if (column + s.len + spacing.len > style.limit and spacing.len != 0 and column > indent * 8 + 4) {
+                if (style.strict and ((block == .row and closing) or (parent == .row and eq(prev, "{")) or (eq(prev, "}") and t.kind == .atom))) spacing = " ";
+                if (closing and (block == .initializer or block == .enumeration)) try w.splatByteAll('\t', indent);
+                // putch tests the current column at a breakable character.
+                // An operator is emitted before breaking, a space is dropped.
+                const boundary = if (style.strict) prev_binary or (op and gap.len == 0) or eq(prev, ",") else spacing.len != 0 or prev_binary;
+                if (!folded and boundary and column >= style.limit and column > indent * 8) {
                     try w.writeByte('\n');
                     try w.splatByteAll('\t', indent);
-                    try w.writeAll("    ");
-                    column = indent * 8 + 4;
-                    spacing = "";
+                    if (indent > 0) try w.writeAll("    ");
+                    if (!(prev_binary and column > style.limit)) spacing = "";
+                    column = indent * 8;
                 }
             } else {
-                try w.splatByteAll('\t', indent);
+                if ((indent > style.max_tabs) != folded) {
+                    folded = !folded;
+                    try w.writeAll(if (folded) "/* code folded from here */\n" else "/* unfolding */\n");
+                }
+                try w.splatByteAll('\t', if (folded) indent - style.max_tabs else indent);
                 column = indent * 8;
                 if (continued and !style.join) {
                     try w.writeAll("    ");
@@ -183,15 +213,23 @@ const Style = struct {
                     cond = false;
                 }
             } else if (brace) {
+                try blocks.append(a, block);
                 depth += 1;
                 if (eq(prev, "do")) try do_depth.append(a, depth);
-                break_line = true;
+                break_line = block != .row;
             } else if (closing) {
                 const loop = do_depth.getLastOrNull() == depth + 1;
                 if (loop) _ = do_depth.pop();
                 break_line = !any(next, &.{ ";", ",", "else" }) and !(loop and eq(next, "while"));
+                if (block == .aggregate and next.len != 0 and word(next[0])) break_line = false;
+                after_initializer = block == .initializer and depth == 0;
                 previous_function = style.strict and depth == 0 and break_line;
+            } else if (eq(s, ",") and eq(prev, "}") and parent == .initializer) {
+                break_line = eq(next, "{") or style.strict;
             } else if (eq(s, ";") and parens == 0) {
+                previous_function = style.strict and after_initializer;
+                if (after_initializer and next.len == 0 and (style.strict or (index >= 3 and eq(tokens[index - 2].text, "}")))) try w.writeByte('\n');
+                after_initializer = false;
                 break_line = true;
                 extra = 0;
             } else if (eq(s, ":")) {
@@ -230,6 +268,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
                     break :blk v;
                 };
                 const n = @import("filesystem.zig").number(value, 10);
+                style.max_tabs = n / 8 -| 2;
                 style.limit = n - (n +| 5) / 10;
             },
             else => {
