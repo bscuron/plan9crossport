@@ -189,7 +189,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/ip` | 50 | Pending |
 | `src/cmd/join.c` | 1 | Partial (implements documented -v, uses OpenBSD line length limit) |
 | `src/cmd/jpg` | 32 | Partial (Huffman sequential and progressive jpg with field merging, ico and toico, yuv, animated gif viewing, first frame conversion with transparency and togif output, bmp with pinned 64-bit palette offset and 16-bit row spacing, ppm, toppm, non-interlaced png and topng file conversion, X11, AppKit and Win32 viewing. Buffered jpg movie playback assumes 25 fps. Icon menus, streaming and native non-X11, AppKit and Win32 displays pending. The pinned png reader rejects interlaced PNG) |
-| `src/cmd/lex` | 8 | Partial (C scanner output with NFA tables. REJECT, variable trailing context, legacy internals and diagnostics pending) |
+| `src/cmd/lex` | 8 | Partial (C scanner output with NFA tables, REJECT and variable trailing context. Nested context operators, legacy internals and diagnostics pending) |
 | `src/cmd/listen1.c` | 1 | Pending |
 | `src/cmd/look.c` | 1 | Partial |
 | `src/cmd/lp` | 8 | Partial (local FIFO queue, query, cancellation, direct output, noproc, PostScript, text and tr2post processing. lpsend and lpdsend support TCP submission and queue operations using unprivileged source ports. lpdaemon accepts local generic queue requests up to 256 MiB per connection. LOCK uses an exclusive owner file, psdev drains the FIFO synchronously. Background monitoring, process-group signaling and advanced filters pending) |
