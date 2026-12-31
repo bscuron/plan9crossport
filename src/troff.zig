@@ -249,6 +249,8 @@ const Formatter = struct {
     spacing: i64 = 120,
     length: i64 = 4680,
     indent: i64 = 0,
+    prior_indent: i64 = 0,
+    no_space: bool = false,
     temp: ?i64 = null,
     center: i64 = 0,
     input_left: i64 = 0,
@@ -258,6 +260,7 @@ const Formatter = struct {
     trap_floor: i64 = -1,
     trap_depth: u8 = 0,
     pending: i64 = 0,
+    input_x: i64 = 0,
     continued: bool = false,
     position: i64 = 0,
     line: std.ArrayList(Glyph) = .empty,
@@ -308,6 +311,11 @@ const Formatter = struct {
     }
     fn value(f: *Formatter, arg: Str, default: u8) i64 {
         var s = arg;
+        return f.readValue(&s, default);
+    }
+    fn readValue(f: *Formatter, rest: *Str, default: u8) i64 {
+        var s = rest.*;
+        defer rest.* = s;
         var total: i64 = 0;
         var op: u8 = '+';
         while (s.len != 0) {
@@ -510,6 +518,7 @@ const Formatter = struct {
             try div.lines.append(f.d.a, .{ .glyphs = try f.d.a.dupe(Glyph, glyphs), .indent = left, .spacing = spacing });
             return;
         }
+        if (glyphs.len != 0) f.no_space = false;
         if (f.manual_pages) {
             if (f.manual_start and glyphs.len == 0) return;
             f.manual_left -= spacing;
@@ -656,6 +665,7 @@ const Formatter = struct {
     fn add(f: *Formatter, raw: Str, special: bool) !void {
         const code = if (special) raw else f.translations.get(raw) orelse raw;
         try f.word.append(f.d.a, .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special), .gap = f.inner_gap });
+        f.input_x += f.word.items[f.word.items.len - 1].width;
         f.inner_gap = 0;
     }
     fn text(f: *Formatter, input: Str) !void {
@@ -668,13 +678,29 @@ const Formatter = struct {
             return;
         }
         if (f.fill and !f.continued and s[0] == ' ') try f.flush(false);
+        // Tabs measure positions on the input line, independent of the
+        // text from preceding lines that fill mode has yet to flush.
+        if (!f.continued) f.input_x = 0;
         f.continued = false;
         while (s.len != 0) {
             if (s[0] == ' ' or s[0] == '\t') {
-                try f.appendWord();
-                if (s[0] == ' ') f.pending += try f.d.width(f.style, " ", false) else {
-                    for (f.tabs) |t| if (t > f.position + f.pending) {
-                        f.pending = t - f.position;
+                // A filled tab is horizontal motion within a word. Only a
+                // literal space allows the line to break at that motion.
+                const inside = f.fill and s[0] != ' ' and (s.len == 1 or s[1] != ' ');
+                if (!inside) try f.appendWord();
+                if (s[0] == ' ') {
+                    const space = try f.d.width(f.style, " ", false);
+                    f.pending += space;
+                    f.input_x += space;
+                } else {
+                    const here = f.input_x;
+                    for (f.tabs) |t| if (t > here) {
+                        if (inside) {
+                            f.inner_gap += t - here;
+                        } else {
+                            f.pending += t - here;
+                        }
+                        f.input_x = t;
                         break;
                     };
                 }
@@ -722,19 +748,26 @@ const Formatter = struct {
                     },
                     '&', '{', '}', '/', 'u', 'd' => {},
                     ' ', '0', '|', '^' => {
-                        f.inner_gap += switch (c) {
+                        const motion = switch (c) {
                             ' ' => try f.d.width(f.style, " ", false),
                             '0' => try f.d.width(f.style, "0", false),
                             '|' => if (f.terminal()) @as(i64, 0) else @divTrunc(f.style.size * 10, 6),
                             else => if (f.terminal()) @as(i64, 0) else @divTrunc(f.style.size * 10, 12),
                         };
+                        f.inner_gap += motion;
+                        f.input_x += motion;
                     },
                     'h', 'v', 'x' => {
                         if (s.len == 0) break;
                         const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse break;
                         if (c == 'h') {
                             try f.appendWord();
-                            f.pending += f.value(s[1 .. stop + 1], 'm');
+                            var expr = s[1 .. stop + 1];
+                            f.pending += f.readValue(&expr, 'm');
+                            // The next character terminates the motion even
+                            // when it differs from the opening delimiter.
+                            s = s[stop + 2 - expr.len ..];
+                            continue;
                         }
                         s = s[stop + 2 ..];
                     },
@@ -824,6 +857,10 @@ const Formatter = struct {
             return f.file(path, depth + 1);
         }
         const arg = takeWord(&line_text);
+        if (eq(cmd, "ns") or eq(cmd, "rs")) {
+            f.no_space = eq(cmd, "ns");
+            return;
+        }
         if (eq(cmd, "ha")) {
             f.patterns.tex = arg.len == 0 or f.value(arg, 'u') != 0;
             return;
@@ -969,7 +1006,7 @@ const Formatter = struct {
         }
         if (eq(cmd, "sp")) {
             const amount = if (arg.len == 0) f.spacing else f.value(arg, 'v');
-            if (amount > 0) try f.output(&.{}, 0, amount);
+            if (!f.no_space and amount > 0) try f.output(&.{}, 0, amount);
             return;
         }
         if (eq(cmd, "bp") or (eq(cmd, "ne") and f.d.y + f.value(arg, 'v') > f.d.page_len)) {
@@ -980,7 +1017,11 @@ const Formatter = struct {
             if (eq(cmd, "bp") and arg.len != 0) f.d.page = f.value(arg, 'u');
             return;
         }
-        if (eq(cmd, "in")) f.indent = std.math.clamp(f.indentation(arg), 0, 1000000);
+        if (eq(cmd, "in")) {
+            const old = f.indent;
+            f.indent = if (arg.len == 0 or std.mem.findScalar(u8, "+-.0123456789", arg[0]) == null) f.prior_indent else std.math.clamp(f.indentation(arg), 0, 1000000);
+            f.prior_indent = old;
+        }
         if (eq(cmd, "ti")) f.temp = std.math.clamp(f.indentation(arg), 0, 1000000);
         if (eq(cmd, "ce")) f.center = if (arg.len == 0) 1 else f.value(arg, 'u');
         if (eq(cmd, "fi")) f.fill = true;
@@ -1080,8 +1121,11 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     try f.process(page.body, 0);
     if (terminal) {
         try f.appendWord();
+        // Reaching the bottom trap during the final flush suppresses a
+        // new header. An earlier explicit break has already started it.
+        const already_flushed = f.line.items.len == 0;
         try f.flush(false);
-        try page.decorate(io, a, body.written(), compact, out);
+        try page.decorate(io, a, body.written(), compact, already_flushed, out);
     } else try f.finish();
 }
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, nroff: bool) !u8 {
