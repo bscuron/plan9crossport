@@ -12,7 +12,12 @@ const Score = vt.Score;
 const Location = struct { arena: *va.Arena, offset: u64 };
 const Key = struct { score: Score, kind: u8 };
 const Volume = struct { file: Io.File, part: va.Partition };
+const Compression = struct {
+    encoder: @import("whack.zig").Encoder,
+    buffer: [56 * 1024]u8,
+};
 const Store = struct {
+    compression: ?*Compression = null,
     io: Io,
     a: Alloc,
     verbose: bool = false,
@@ -24,6 +29,7 @@ const Store = struct {
     lock: Io.Mutex = .init,
 
     fn deinit(s: *Store) void {
+        if (s.compression) |c| s.a.destroy(c);
         if (s.online) |*on| on.deinit();
         s.index.deinit(s.a);
         for (s.volumes.items) |vol| {
@@ -99,7 +105,7 @@ const Store = struct {
         arena.tail = updated;
     }
 
-    fn append(s: *Store, arena: *va.Arena, key: Key, data: Str) !?Location {
+    fn append(s: *Store, arena: *va.Arena, key: Key, data: Str, length: u16) !?Location {
         const h = arena.head;
         const stats = arena.tail.current;
         if (stats.sealed or !std.mem.allEqual(u8, &arena.tail.score, 0)) return null;
@@ -119,14 +125,14 @@ const Store = struct {
         const trailer = h.size - bs;
         const base = arena.disk.offset;
         const now: u32 = @intCast(Io.Timestamp.now(s.io, .real).toSeconds());
-        const length: u16 = @intCast(data.len);
+        const compressed = data.len < length;
         var record: [va.Clump.size]u8 = @splat(0);
         std.mem.writeInt(u32, record[0..4], h.magic, .big);
         record[4] = key.kind;
-        std.mem.writeInt(u16, record[5..7], length, .big);
+        std.mem.writeInt(u16, record[5..7], @intCast(data.len), .big);
         std.mem.writeInt(u16, record[7..9], length, .big);
         @memcpy(record[9..29], &key.score);
-        record[29] = 1;
+        record[29] = if (compressed) 2 else 1;
         std.mem.writeInt(u32, record[34..38], now, .big);
 
         const tail = try s.a.alloc(u8, bs);
@@ -139,9 +145,9 @@ const Store = struct {
         var marker: [4]u8 = undefined;
         try arena.disk.read(pos, &marker);
         if (!std.mem.allEqual(u8, &marker, 0)) return error.UncommittedClump;
-        const next = try std.math.add(u64, stats.uncompressed, data.len);
+        const next = try std.math.add(u64, stats.uncompressed, length);
         std.mem.writeInt(u32, tail[72..76], number + 1, .big);
-        std.mem.writeInt(u32, tail[76..80], stats.compressed, .big);
+        std.mem.writeInt(u32, tail[76..80], try std.math.add(u32, stats.compressed, @intFromBool(compressed)), .big);
         if (number == 0) std.mem.writeInt(u32, tail[80..84], now, .big);
         std.mem.writeInt(u32, tail[84..88], now, .big);
         const i: usize = if (h.version == 5) 92 else 88;
@@ -176,10 +182,13 @@ const Store = struct {
         if (s.index.contains(key)) return key.score;
         if (s.online) |*on| try on.prepare(key.score);
         try s.index.ensureUnusedCapacity(s.a, 1);
+        if (s.compression == null) s.compression = try s.a.create(Compression);
+        const c = s.compression.?;
+        const stored = c.encoder.encode(data, &c.buffer) orelse data;
         for (s.volumes.items) |vol| {
             for (vol.part.arenas) |*arena| {
-                if (try s.append(arena, key, data)) |loc| {
-                    if (s.online) |*on| on.commit(arena, loc.offset, key.score, kind, @intCast(data.len)) catch |err| {
+                if (try s.append(arena, key, stored, @intCast(data.len))) |loc| {
+                    if (s.online) |*on| on.commit(arena, loc.offset, key.score, kind, @intCast(data.len), @intCast(stored.len)) catch |err| {
                         s.failed = true;
                         return err;
                     };
@@ -264,7 +273,7 @@ test "Venti append deduplicates by type, reads after reopen and keeps readonly s
         const layout = va.Layout{ .block = 512 };
         _ = try layout.format(t.io, t.allocator, file, "local");
     }
-    const payload = "test data";
+    const payload = "test data test data test data test data";
     const key = vt.score(payload);
     {
         var s = Store{ .io = t.io, .a = t.allocator, .readonly = false };
@@ -282,7 +291,10 @@ test "Venti append deduplicates by type, reads after reopen and keeps readonly s
     try t.expectEqualStrings(payload, try r.read(key, 0, &buf));
     try t.expectEqualStrings(payload, try r.read(key, 8, &buf));
     try t.expectError(error.ReadOnly, r.write(0, "blocked"));
-    try t.expectEqual(2, r.volumes.items[0].part.arenas[0].tail.disk.clumps);
+    const ar = &r.volumes.items[0].part.arenas[0];
+    try t.expectEqual(2, ar.tail.disk.clumps);
+    try t.expectEqual(2, ar.tail.disk.compressed);
+    try va.check(t.allocator, ar);
 }
 
 test "full Venti arenas are sealed before the next arena is used" {
@@ -301,7 +313,9 @@ test "full Venti arenas are sealed before the next arena is used" {
         defer store.deinit();
         try store.load(tmp.dir, "part");
         const arenas = store.volumes.items[0].part.arenas;
-        var payload: [56 * 1024]u8 = @splat(9);
+        var payload: [56 * 1024]u8 = undefined;
+        var prng = std.Random.DefaultPrng.init(42);
+        prng.random().bytes(&payload);
         for (0..18) |i| {
             payload[0] = @intCast(i);
             _ = try store.write(0, &payload);

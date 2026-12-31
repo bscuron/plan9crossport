@@ -467,14 +467,14 @@ pub const Online = struct {
         }
         return error.BadRange;
     }
-    pub fn commit(o: *Online, ar: *const va.Arena, offset: u64, score: vt.Score, kind: u8, length: u16) !void {
+    pub fn commit(o: *Online, ar: *const va.Arena, offset: u64, score: vt.Score, kind: u8, length: u16, stored: u16) !void {
         const s = o.target orelse return error.BadRange;
         o.target = null;
         const address = for (o.idx.arenas.items) |range| {
             if (range.live == ar) break range.start + offset;
         } else return error.BadRange;
         var bucket = try ix.Bucket.open(o.buf, s.h.bucket_magic);
-        try bucket.insert(.{ .score = score, .kind = kind, .length = length, .address = address, .blocks = @intCast((@as(u32, length) + va.Clump.size + 511) / 512) });
+        try bucket.insert(.{ .score = score, .kind = kind, .length = length, .address = address, .blocks = @intCast((@as(u32, stored) + va.Clump.size + 511) / 512) });
         const io = o.idx.io;
         try s.disk.source.file.writePositionalAll(io, o.buf, o.off);
         try s.disk.source.file.sync(io);
