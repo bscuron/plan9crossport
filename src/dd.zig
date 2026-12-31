@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const reason = @import("metadata.zig").errorText;
 const Str = []const u8;
 const Args = []const [:0]const u8;
 const Conversion = enum { none, ascii, ebcdic, ibm, block, unblock };
@@ -127,6 +128,7 @@ fn options(args: Args) ?Options {
 const Copier = struct {
     io: Io,
     file: Io.File,
+    diagnostics: *Io.Writer,
     opts: Options,
     buf: []u8,
     used: usize = 0,
@@ -140,13 +142,16 @@ const Copier = struct {
 
     fn stats(c: Copier) void {
         if (c.opts.quiet) return;
-        std.debug.print("{d}+{d} records in\n{d}+{d} records out\n", .{ c.in_full, c.in_partial, c.out_full, c.out_partial });
-        if (c.truncated != 0) std.debug.print("{d} truncated records\n", .{c.truncated});
+        c.diagnostics.print("{d}+{d} records in\n{d}+{d} records out\n", .{ c.in_full, c.in_partial, c.out_full, c.out_partial }) catch {};
+        if (c.truncated != 0) c.diagnostics.print("{d} truncated records\n", .{c.truncated}) catch {};
     }
 
     fn write(c: *Copier, bytes: Str) !void {
         if (bytes.len == 0) return;
-        try c.file.writeStreamingAll(c.io, bytes);
+        c.file.writeStreamingAll(c.io, bytes) catch |err| {
+            c.diagnostics.print("write: {s}\n", .{reason(err)}) catch {};
+            return error.WriteFailed;
+        };
         if (bytes.len == c.opts.obs) c.out_full += 1 else c.out_partial += 1;
     }
 
@@ -206,7 +211,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args, _: *Io.Writer) !u8 {
     const opts = options(args) orelse return 1;
     const cwd = Io.Dir.cwd();
     const input = if (opts.input) |path| cwd.openFile(io, path, .{}) catch |err| {
-        std.debug.print("dd: open {s}: {s}\n", .{ path, @errorName(err) });
+        std.debug.print("dd: open {s}: {s}\n", .{ path, reason(err) });
         return 1;
     } else Io.File.stdin();
     defer if (opts.input != null) input.close(io);
@@ -214,16 +219,24 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args, _: *Io.Writer) !u8 {
         cwd.createFile(io, path, .{ .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o664) })
     else
         cwd.openFile(io, path, .{ .mode = .write_only })) catch |err| {
-        std.debug.print("dd: create {s}: {s}\n", .{ path, @errorName(err) });
+        std.debug.print("dd: create {s}: {s}\n", .{ path, reason(err) });
         return 1;
     } else Io.File.stdout();
     defer if (opts.output != null) output.close(io);
+    var stderr = Io.File.stderr().writerStreaming(io, &.{});
+    return copy(io, alloc, opts, input, output, &stderr.interface) catch |err| switch (err) {
+        error.WriteFailed => 1,
+        else => return err,
+    };
+}
+
+fn copy(io: Io, alloc: std.mem.Allocator, opts: Options, input: Io.File, output: Io.File, diagnostics: *Io.Writer) !u8 {
     const fast = opts.ibs == opts.obs and opts.conv == .none and !opts.upper and !opts.lower;
     const ibuf = try alloc.alloc(u8, opts.ibs);
     defer alloc.free(ibuf);
     const obuf = try alloc.alloc(u8, if (fast) 0 else opts.obs);
     defer alloc.free(obuf);
-    var copier: Copier = .{ .io = io, .file = output, .opts = opts, .buf = obuf };
+    var copier: Copier = .{ .io = io, .file = output, .diagnostics = diagnostics, .opts = opts, .buf = obuf };
     defer copier.stats();
     seek(io, output, opts.obs, opts.oseek);
     seek(io, input, opts.ibs, opts.iseek);
@@ -232,18 +245,23 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args, _: *Io.Writer) !u8 {
     var files = opts.files;
     while (true) {
         if (opts.sync or opts.noerror) @memset(ibuf, 0);
+        var recovered = false;
         var n = if (opts.count != 0 and copier.in_full + copier.in_partial == opts.count) 0 else input.readStreaming(io, &.{ibuf}) catch |err| blk: {
             if (err == error.EndOfStream) break :blk 0;
-            std.debug.print("read: {s}\n", .{@errorName(err)});
-            if (!opts.noerror) {
-                try copier.write(obuf[0..copier.used]);
-                return 1;
+            diagnostics.print("read: {s}\n", .{reason(err)}) catch {};
+            if (opts.noerror and err == error.InputOutput) {
+                if (io.vtable.fileSeekBy(io.userdata, input, @intCast(opts.ibs))) |_| {
+                    // The pre-cleared buffer may hold a partially read record.
+                    // Charge the record to -count and let sync pad it below.
+                    copier.stats();
+                    recovered = true;
+                    break :blk std.mem.trimEnd(u8, ibuf, "\x00").len;
+                } else |_| {}
             }
-            try io.vtable.fileSeekBy(io.userdata, input, @intCast(opts.ibs));
-            copier.stats();
-            continue;
+            try copier.write(obuf[0..copier.used]);
+            return 1;
         };
-        if (n == 0) {
+        if (n == 0 and !recovered) {
             if (files <= 1) break;
             files -= 1;
         }
@@ -265,6 +283,59 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args, _: *Io.Writer) !u8 {
 test "dd block multipliers" {
     try std.testing.expectEqual(3072, number("2x3b"));
     try std.testing.expectEqual(4096, number("4k"));
+}
+
+test "dd skips one failed input block, charges count and syncs partial bytes" {
+    const Fixture = struct {
+        reads: usize = 0,
+        skipped: i64 = 0,
+        bytes: [8]u8 = undefined,
+        len: usize = 0,
+
+        fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            switch (op) {
+                .file_read_streaming => |request| {
+                    self.reads += 1;
+                    if (self.reads == 1) {
+                        request.data[0][0] = 'x';
+                        return .{ .file_read_streaming = error.InputOutput };
+                    }
+                    if (self.reads > 2) return .{ .file_read_streaming = error.EndOfStream };
+                    @memcpy(request.data[0], "test");
+                    return .{ .file_read_streaming = 4 };
+                },
+                .file_write_streaming => |request| {
+                    const data = request.data[0];
+                    @memcpy(self.bytes[self.len..][0..data.len], data);
+                    self.len += data.len;
+                    return .{ .file_write_streaming = data.len };
+                },
+                else => unreachable,
+            }
+        }
+
+        fn skipBlock(userdata: ?*anyopaque, _: Io.File, n: i64) Io.File.SeekError!void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.skipped += n;
+        }
+    };
+    var vtable = Io.failing.vtable.*;
+    vtable.operate = Fixture.operate;
+    vtable.fileSeekBy = Fixture.skipBlock;
+    for ([_]bool{ true, false }) |sync| {
+        var fixture: Fixture = .{};
+        const io = Io{ .userdata = &fixture, .vtable = &vtable };
+        const opts: Options = .{ .ibs = 4, .obs = 4, .count = 2, .noerror = true, .sync = sync };
+        var text: [128]u8 = undefined;
+        var diag = Io.Writer.fixed(&text);
+        try std.testing.expectEqual(0, try copy(io, std.testing.allocator, opts, .stdin(), .stdout(), &diag));
+        const before = "read: Input/output error\n0+0 records in\n0+0 records out\n1+1 records in\n";
+        try std.testing.expectEqualStrings(if (sync) before ++ "2+0 records out\n" else before ++ "1+1 records out\n", diag.buffered());
+        try std.testing.expectEqual(2, fixture.reads);
+        try std.testing.expectEqual(4, fixture.skipped);
+        try std.testing.expectEqualStrings(if (sync) "x\x00\x00\x00test" else "xtest", fixture.bytes[0..fixture.len]);
+    }
 }
 
 // Conversion tables from plan9port src/cmd/dd.c.

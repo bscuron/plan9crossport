@@ -313,6 +313,10 @@ compare du -b2k src/main.zig
 compare du -aq src
 compare du -t README.md
 compare dd
+compare dd -if "$tmp/missing"
+compare dd -of "$tmp/missing/file"
+compare dd -of "$tmp/missing" -trunc 0
+compare dd -of "$tmp"
 compare dd -bs 6 -conv swab,sync
 compare dd -ibs 3 -obs 4 -skip 1 -count 2
 compare dd -conv block,ucase -cbs 4

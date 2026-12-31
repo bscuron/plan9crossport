@@ -151,7 +151,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions for file-based zones and native Windows daylight rules. Windows labels use initials or a signed hour fallback. Native hardware validation pending) |
 | `src/cmd/db` | 15 | Pending |
 | `src/cmd/dc.c` | 1 | Partial (stacked scalar and array registers, signed input and output bases, rc batch escapes. Diagnostic mode, small negative radix fractions at odd scales, some macro and formatting edge cases pending) |
-| `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
+| `src/cmd/dd.c` | 1 | Partial (record and conversion modes, input and output diagnostics compared. Simulated failed-block recovery tested with noerror and sync. Physical device testing pending) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
 | `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching, strings, ellipses, arcs, lines and polygons. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Local X11, native macOS and Windows text clipboards. Window stacking and origin changes. Win32 cursor selection and reset tested under Wine. X11 cursor pixels and hotspot tested with XFixes. AppKit cursor cross-built. Public screens, refresh callbacks, resizing and native macOS and Windows testing pending) |
