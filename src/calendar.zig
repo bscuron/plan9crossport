@@ -11,6 +11,10 @@ pub const Zone = struct {
     name: [3]u8 = "GMT".*,
 
     pub fn local(io: Io, path: ?Str, seconds: i64) Zone {
+        if (@import("builtin").os.tag == .windows and path == null) {
+            const zone = @import("winzone.zig").localTime(seconds) orelse return .{};
+            return .{ .offset = zone.offset, .name = zone.name };
+        }
         var buf: [65536]u8 = undefined;
         const data = Io.Dir.cwd().readFile(io, path orelse "/etc/localtime", &buf) catch return .{};
         return lookup(data, seconds);

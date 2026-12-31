@@ -183,7 +183,7 @@ are separate processes and require an installation of their own.
 | `mtime file ...` | Print modification times and names |
 | `fsize file ...` | Print file lengths, reporting zero for directories |
 | `cal [month] [year]` | Print a month or year with the 1752 calendar change |
-| `date [-un] [seconds]` | Print a local time, GMT time, or Unix timestamp |
+| `date [-un] [seconds]` | Print a local time, GMT time, or Unix timestamp. With no explicit `timezone` file, Windows uses the system time zone and daylight rules for the requested year |
 | `calendar [-yd] [-p days] [file ...]` | Select reminders for today, tomorrow, and the next working day over weekends |
 | `units [-v] [file]` | Convert dimensional expressions with the embedded units database or a custom file |
 | `plot [options] [files ...]` | Render plot(7) with Unicode labels. Enter resumes a paused graphical plot. Headless output streams a compressed image at each pause and at EOF. Use -s to read one local plot stream from the namespace socket named plot |

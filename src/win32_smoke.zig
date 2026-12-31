@@ -339,3 +339,7 @@ test "installed sam resizes and saves addressed edits without an explicit displa
     var buf: [128]u8 = undefined;
     try t.expectEqualStrings("λ🚀!", try tmp.dir.readFile(io, file, &buf));
 }
+
+test {
+    _ = @import("winzone.zig");
+}
