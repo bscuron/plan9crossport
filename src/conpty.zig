@@ -112,19 +112,21 @@ pub const Session = struct {
         defer api.DeleteProcThreadAttributeList(attributes.ptr);
         var startup = Startup{ .base = std.mem.zeroes(win.STARTUPINFOW), .attributes = attributes.ptr };
         startup.base.cb = @sizeOf(Startup);
-        startup.base.dwFlags = win.STARTF_FORCEOFFFEEDBACK;
+        // With redirected parent streams, CreateProcess can duplicate the
+        // caller's handles into a ConPTY client even when inheritance is
+        // disabled. Explicit null handles let ConPTY supply the streams.
+        // See microsoft/terminal#11276.
+        startup.base.dwFlags = win.STARTF_FORCEOFFFEEDBACK | win.STARTF_USESTDHANDLES;
         var handles = [_]Handle{ reader, writer };
         if (pipes) {
             for (handles) |h| if (api.SetHandleInformation(h, 1, 1) == 0) return error.PipeInheritance;
             const handle_list = 0x00020002;
             if (api.UpdateProcThreadAttribute(attributes.ptr, 0, handle_list, &handles, @sizeOf(@TypeOf(handles)), null, null) == 0) return error.AttachPipes;
-            startup.base.dwFlags |= win.STARTF_USESTDHANDLES;
             startup.base.hStdInput = reader;
             startup.base.hStdOutput = writer;
             startup.base.hStdError = writer;
         } else {
             var h: Handle = undefined;
-            if (@import("builtin").is_test) std.debug.print("ConPTY creating console\n", .{});
             if (create.?(.{ .x = @intCast(size.cols), .y = @intCast(size.rows) }, reader, writer, 0, &h) < 0) return error.CreatePseudoConsole;
             console = h;
             const pseudo_console = 0x00020016;
@@ -140,7 +142,6 @@ pub const Session = struct {
         const block = try vars.createWindowsBlock(a, .{});
         defer block.deinit(a);
         var process: win.PROCESS.INFORMATION = undefined;
-        if (@import("builtin").is_test) std.debug.print("ConPTY starting child\n", .{});
         if (!win.kernel32.CreateProcessW(null, line.ptr, null, null, if (pipes) .TRUE else .FALSE, .{ .create_no_window = pipes, .extended_startupinfo_present = true, .create_unicode_environment = true }, block.slice.ptr, null, &startup.base, &process).toBool()) return error.CreateProcess;
         _ = api.CloseHandle(process.hThread);
         return .{ .io = io, .child = process.hProcess, .input = input, .output = output, .console = console, .close = close, .resize_fn = resize_fn };
@@ -152,10 +153,7 @@ pub const Session = struct {
     pub fn deinit(s: *Session) void {
         _ = api.CloseHandle(s.input);
         _ = api.CloseHandle(s.output);
-        if (s.console) |h| {
-            if (@import("builtin").is_test) std.debug.print("ConPTY closing console\n", .{});
-            s.close.?(h);
-        }
+        if (s.console) |h| s.close.?(h);
         _ = api.CloseHandle(s.child);
     }
     fn write(s: *Session, bytes: Str) !void {
@@ -232,7 +230,6 @@ test "send a command through Windows terminal input" {
     defer env.deinit();
     var child = try Session.start(t.io, t.allocator, &env, "", "9term", &.{ "cmd.exe", "/d", "/q" }, .{ .rows = 25, .cols = 80, .width = 720, .height = 440 });
     defer child.deinit();
-    std.debug.print("ConPTY sending commands\n", .{});
     try child.send("echo from-%TERM_PROGRAM%\nexit\n");
     try expectOutput(&child, "from-9term");
 }
@@ -242,7 +239,6 @@ fn expectOutput(child: *Session, expected: Str) !void {
     defer result.deinit();
     // Wait for cmd to finish as well as seeing the reply. ConPTY may
     // deliver the final frame shortly after the child process is signalled.
-    std.debug.print("ConPTY draining output\n", .{});
     const start = api.GetTickCount64();
     var found = false;
     while (api.GetTickCount64() -% start < 10000) {
