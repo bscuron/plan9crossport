@@ -348,7 +348,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
   or reload. Right-click a directory entry to open it. Ctrl-O and
   right-click also accept sam addresses such as `file.zig:42` or
-  `file.zig:#5,#8`. Select and middle-click `New one two` to open bothn  names relative to the source file’s directory. Use `Put` to createn  missing files on disk.
+  `file.zig:#5,#8`. Select and middle-click `New one two` to open both
+  names relative to the source file’s directory. Use `Put` to create
+  missing files on disk.
 - **Text.** Double-click a word, a line boundary or inside paired brackets
   to select text. Right-click a word to look it up. Hold the left button
   and click the middle or right button to cut or paste. Ctrl-A/C/X/V
