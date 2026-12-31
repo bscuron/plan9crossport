@@ -190,16 +190,6 @@ fn ignoreInterrupt() void {
     }
 }
 
-fn teeOpenError(io: Io, path: []const u8, message: []const u8) void {
-    var buf: [1024]u8 = undefined;
-    var stderr = Io.File.stderr().writerStreaming(io, &buf);
-    const w = &stderr.interface;
-    w.writeAll("tee: cannot open ") catch return;
-    utf.writeFmtString(w, path) catch return;
-    w.print(": {s}\n", .{message}) catch return;
-    w.flush() catch {};
-}
-
 fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args) !u8 {
     if (opts.ignore) ignoreInterrupt();
     const files = try alloc.alloc(Io.File, args.len);
@@ -210,7 +200,7 @@ fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args) !u8 {
         const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = !opts.append }) catch |err| {
             // tee.c seeks even after a failed create with -a, so %r
             // reports the last seek failure in that case.
-            teeOpenError(io, path, if (opts.append) "Bad file descriptor" else reason(err));
+            std.debug.print("tee: cannot open {f}: {s}\n", .{ utf.fmtString(path), if (opts.append) "Bad file descriptor" else reason(err) });
             continue;
         };
         if (opts.append) {

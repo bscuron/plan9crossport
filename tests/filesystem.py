@@ -17,7 +17,9 @@ def check(command, *args):
             (root / "file").write_bytes(b"data")
             (root / "link").symlink_to("dir")
             (root / "broken").symlink_to("absent")
-            for path in (root / "file", root / "dir"):
+            unusual = root / os.fsdecode(b"bad\xff")
+            unusual.write_bytes(b"abc")
+            for path in (root / "file", root / "dir", unusual):
                 os.utime(path, (123, 456))
             result = subprocess.run([*program, *args], cwd=tmp, capture_output=True, timeout=10)
             stamps = {}
@@ -54,3 +56,7 @@ for args in (["dir"], ["file/a"], ["no/x"], ["broken"], ["-p", "broken"],
     check("mkdir", *args)
 for cmd in ("mtime", "fsize"):
     check(cmd, "file/a", "file", "missing", "dir")
+
+for cmd in ("mtime", "fsize", "mkdir", "touch", "rm"):
+    check(cmd, b"missing\x80x/file")
+    check(cmd, b"bad\xff")

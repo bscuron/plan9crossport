@@ -44,14 +44,28 @@ pub fn write(out: *Io.Writer, value: u21) !void {
     try out.writeAll(buf[0..n]);
 }
 
+/// Format a byte string with lib9 %s semantics inside a Zig format.
+pub fn fmtString(bytes: []const u8) FormattedString {
+    return .{ .bytes = bytes };
+}
+
+const FormattedString = struct {
+    bytes: []const u8,
+
+    pub fn format(self: @This(), out: *Io.Writer) Io.Writer.Error!void {
+        try writeFmtString(out, self.bytes);
+    }
+};
+
 // lib9's %s stops on NUL and runs each complete rune through
 // chartorune and runetochar. Invalid bytes become Runeerror, but a
 // truncated final rune (including an invalid lead) is omitted.
-pub fn writeFmtString(out: *Io.Writer, bytes: []const u8) !void {
+pub fn writeFmtString(out: *Io.Writer, bytes: []const u8) Io.Writer.Error!void {
     const s = std.mem.sliceTo(bytes, 0);
     if (std.unicode.utf8ValidateSlice(s)) return out.writeAll(s);
     var input = Io.Reader.fixed(s);
-    while (try read(&input)) |r| try write(out, r.value);
+    // The fixed reader never performs I/O and read translates EOF to null.
+    while (read(&input) catch unreachable) |r| try write(out, r.value);
 }
 
 test "lib9 string output stops at NUL and incomplete final runes" {

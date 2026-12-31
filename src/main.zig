@@ -465,14 +465,8 @@ const Counter = struct {
 };
 
 // cat uses sysfatal, which formats its path with lib9 %s.
-fn catFailure(io: Io, action: Str, name: Str, err: anyerror) u8 {
-    var buf: [1024]u8 = undefined;
-    var stderr = Io.File.stderr().writerStreaming(io, &buf);
-    const w = &stderr.interface;
-    w.print("cat: {s} ", .{action}) catch return 1;
-    @import("utf.zig").writeFmtString(w, name) catch return 1;
-    w.print(": {s}\n", .{@import("metadata.zig").errorText(err)}) catch return 1;
-    w.flush() catch {};
+fn catFailure(action: Str, name: Str, err: anyerror) u8 {
+    std.debug.print("cat: {s} {f}: {s}\n", .{ action, @import("utf.zig").fmtString(name), @import("metadata.zig").errorText(err) });
     return 1;
 }
 
@@ -534,7 +528,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
                     std.debug.print("{s}: {s}\n", .{ n, message });
                 status = 1;
             } else {
-                if (cmd == .cat) return catFailure(io, "can't open", n, err);
+                if (cmd == .cat) return catFailure("can't open", n, err);
                 std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(cmd), n, message });
             }
             continue;
@@ -552,7 +546,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
                     // wc reports the partial counts. The digest tools finish
                     // the bytes read so far, exactly as in their sum routines.
                     const message = @import("metadata.zig").errorText(err);
-                    if (cmd == .cat) return catFailure(io, "error reading", name orelse "<stdin>", err);
+                    if (cmd == .cat) return catFailure("error reading", name orelse "<stdin>", err);
                     if (cmd == .wc) std.debug.print("{s}: {s}\n", .{ name orelse "<nil>", message });
                     break;
                 },
@@ -561,7 +555,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
             switch (cmd) {
                 .wc => count.update(data),
                 .cat => Io.File.stdout().writeStreamingAll(io, data) catch |err|
-                    return catFailure(io, "write error copying", name orelse "<stdin>", err),
+                    return catFailure("write error copying", name orelse "<stdin>", err),
                 .md5sum => md5.update(data),
                 .sha1sum => sha.update(data),
                 else => unreachable,

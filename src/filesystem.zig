@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const fmtString = @import("utf.zig").fmtString;
 const metadata = @import("metadata.zig");
 const Command = @import("command.zig").Command;
 const Args = []const [:0]const u8;
@@ -195,11 +196,11 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
                 result catch |err| {
                     if (cmd == .mkdir) {
                         if (err == error.AlreadyPresent)
-                            std.debug.print("mkdir: {s} already exists\n", .{path})
+                            std.debug.print("mkdir: {f} already exists\n", .{fmtString(path)})
                         else
-                            std.debug.print("mkdir: can't create {s}: {s}\n", .{ failed, fsMessage(err) });
+                            std.debug.print("mkdir: can't create {f}: {s}\n", .{ fmtString(failed), fsMessage(err) });
                     } else {
-                        std.debug.print("touch: {s}: cannot {s}: {s}\n", .{ path, if (opts.existing) "wstat" else "create", fsMessage(pathError(.cwd(), io, path, err)) });
+                        std.debug.print("touch: {f}: cannot {s}: {s}\n", .{ fmtString(path), if (opts.existing) "wstat" else "create", fsMessage(pathError(.cwd(), io, path, err)) });
                     }
                     status = 1;
                 };
@@ -207,16 +208,16 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
             .mtime, .fsize => {
                 const info = metadata.stat(io, Io.Dir.cwd(), path) catch |err| {
                     if (cmd == .mtime)
-                        std.debug.print("stat {s}: {s}\n", .{ path, fsMessage(pathError(.cwd(), io, path, err)) })
+                        std.debug.print("stat {f}: {s}\n", .{ fmtString(path), fsMessage(pathError(.cwd(), io, path, err)) })
                     else
-                        std.debug.print("dirstat {s}: {s}", .{ path, fsMessage(pathError(.cwd(), io, path, err)) });
+                        std.debug.print("dirstat {f}: {s}", .{ fmtString(path), fsMessage(pathError(.cwd(), io, path, err)) });
                     status = 1;
                     continue;
                 };
                 if (cmd == .mtime)
-                    try out.print("{d:>11} {s}\n", .{ @as(u64, @bitCast(info.mtime.toSeconds())), path })
+                    try out.print("{d:>11} {f}\n", .{ @as(u64, @bitCast(info.mtime.toSeconds())), fmtString(path) })
                 else
-                    try out.print("{s}: {d}\n", .{ path, info.size });
+                    try out.print("{f}: {d}\n", .{ fmtString(path), info.size });
             },
             else => unreachable,
         }
@@ -279,7 +280,7 @@ pub fn rm(io: Io, argv: Args) u8 {
     for (args) |path| {
         removePath(.cwd(), io, path, recursive) catch |err| {
             if (force) continue;
-            std.debug.print("rm: {s}: {s}\n", .{ path, fsMessage(pathError(.cwd(), io, path, err)) });
+            std.debug.print("rm: {f}: {s}\n", .{ fmtString(path), fsMessage(pathError(.cwd(), io, path, err)) });
             status = 1;
         };
     }
