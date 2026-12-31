@@ -76,7 +76,7 @@ const api = struct {
     extern "user32" fn MsgWaitForMultipleObjectsEx(u32, ?[*]const Handle, u32, u32, u32) callconv(.winapi) u32;
     extern "gdi32" fn SetDIBitsToDevice(HDC, i32, i32, u32, u32, i32, i32, u32, u32, [*]const u8, *const Bitmap, u32) callconv(.winapi) i32;
 };
-pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1, shift: bool = false };
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1, shift: bool = false, cancelled: bool = false };
 pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
 a: Alloc,
 hwnd: HWND = undefined,
@@ -88,6 +88,8 @@ first: usize = 0,
 count: usize = 0,
 high: ?u16 = null,
 closing: bool = false,
+capturing: bool = false,
+notify_capture_loss: bool = false,
 rio_pointers: bool = false,
 resizable: bool = false,
 pending_size: ?Size = null,
@@ -266,6 +268,12 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
             self.push(.{ .key = k });
         } else return api.DefWindowProcW(hwnd, id, w, l),
         0x102 => self.character(@truncate(w)),
+        0x215 => { // WM_CAPTURECHANGED can arrive without button-up.
+            if (self.capturing and self.notify_capture_loss) {
+                self.capturing = false;
+                self.push(.{ .mouse = .{ .x = 0, .y = 0, .buttons = 0, .cancelled = true, .time = @bitCast(api.GetMessageTime()) } });
+            }
+        },
         0x200, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20a => {
             const coords: usize = @bitCast(l);
             var pt = Point{ .x = signed(coords), .y = signed(coords >> 16) };
@@ -274,7 +282,9 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
                 _ = api.ScreenToClient(hwnd, &pt);
                 b |= if (signed(w >> 16) > 0) @as(u32, 8) else 16;
             } else if (id != 0x200) {
-                if (b != 0) _ = api.SetCapture(hwnd) else _ = api.ReleaseCapture();
+                // ReleaseCapture synchronously notifies the old owner.
+                self.capturing = b != 0;
+                if (self.capturing) _ = api.SetCapture(hwnd) else _ = api.ReleaseCapture();
             }
             var m = Mouse{ .x = pt.x, .y = pt.y, .buttons = b, .time = @bitCast(api.GetMessageTime()), .shift = w & 4 != 0, .primary = if (w & 8 != 0) 2 else if (api.GetKeyState(0x12) < 0) 4 else 1 };
             self.push(.{ .mouse = m });
