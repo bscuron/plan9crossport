@@ -27,6 +27,7 @@ const Text = struct {
     anchor: usize = 0,
     end: usize = 0,
     hold: bool = false,
+    local_echo: bool = false,
     scroll: usize = 0,
     escape: enum { none, esc, csi, osc, osc_end } = .none,
     cr: bool = false,
@@ -267,6 +268,7 @@ const Text = struct {
         const bytes = try t.encode(t.output.items.len, t.output.items.len + n);
         defer t.a.free(bytes);
         try session.send(bytes);
+        if (t.local_echo) try t.receive(bytes);
         const cursor = t.cursor;
         t.erase(0, n);
         t.cursor = cursor -| n;
@@ -294,6 +296,7 @@ const Text = struct {
         const bytes = try t.encode(t.output.items.len, t.len());
         defer t.a.free(bytes);
         try session.send(bytes);
+        if (t.local_echo) try t.receive(bytes);
         t.input.clearRetainingCapacity();
         t.cursor = 0;
     }
@@ -752,6 +755,11 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     } else try env.put("text9term", "");
     var session = try pty.Session.start(io, a, &env, self, "9term", args[i..], .{ .cols = cols, .rows = rows, .width = size.w, .height = size.h });
     defer session.deinit();
+    // An rc connected to ordinary pipes has no console driver to echo
+    // completed lines. Keep the typed command in the scrollback ourselves.
+    if (windows and session.cooked() and args.len - i == 3 and
+        std.mem.eql(u8, args[i + 1], "rc") and std.mem.eql(u8, args[i + 2], "-i"))
+        text.local_echo = true;
     var buttons: u32 = 0;
     var primary: u32 = 0;
     var chord = false;
@@ -938,6 +946,9 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     try t.key(fake, 27, true, 20);
     try t.key(fake, 0xf011, false, 20);
     try std.testing.expectEqualStrings("abc \n\x1b[D", writer.written());
+    t.local_echo = true;
+    for ("echo ok\n") |ch| try t.key(fake, ch, true, 20);
+    try std.testing.expect(std.mem.endsWith(u21, t.output.items, &.{ 'e', 'c', 'h', 'o', ' ', 'o', 'k', '\n' }));
 }
 
 test "queued 9term snapshots accept independently of the window pump" {
