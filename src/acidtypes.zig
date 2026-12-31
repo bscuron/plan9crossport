@@ -176,11 +176,12 @@ pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, w: *W) !u8 {
             continue;
         };
         var d: std.debug.Dwarf = .{};
-        const hdr = (@import("mach.zig").sections(data, &d) catch null) orelse {
+        var stabs: @import("mach.zig").Stabs = .{};
+        const hdr = (@import("mach.zig").sections(data, &d, &stabs) catch null) orelse {
             try diagnostic(w, "open", path, "unknown file type: magic doesn't match");
             continue;
         };
-        if (d.section(.debug_info) == null) {
+        if (d.section(.debug_info) == null and stabs.records.len == 0) {
             try w.print("// no debugging symbols in {s}\n\n", .{path});
             continue;
         }
@@ -190,6 +191,13 @@ pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, w: *W) !u8 {
             continue;
         };
         try emit(a, t, prefix, w, &generation);
+        if (stabs.records.len != 0) {
+            const legacy = @import("stabtypes.zig").read(a, stabs, hdr.endian) catch |err| {
+                try diagnostic(w, "dwarf2acid", path, @errorName(err));
+                continue;
+            };
+            try emit(a, legacy, prefix, w, &generation);
+        }
     }
     return 0;
 }
