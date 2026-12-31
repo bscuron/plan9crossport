@@ -44,6 +44,7 @@ const Text = struct {
     anchor: usize = 0,
     end: usize = 0,
     hold: bool = false,
+    intr: u8 = 3,
     local_echo: bool = false,
     conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
@@ -428,13 +429,14 @@ const Text = struct {
                 if (!t.hold) try t.commitLines(session);
                 return;
             },
-            127, 3 => {
+            127, 3 => if (k == 127 or t.intr == 3) {
+                // Advancing qh abandons the pending input, leaving the
+                // text visible. DEL preserves the current selection.
+                try t.output.appendSlice(t.a, t.input.items);
                 t.input.clearRetainingCapacity();
-                t.cursor = t.output.items.len;
-                t.hold = false;
-                t.anchor = 0;
-                t.end = 0;
-                return session.send("\x03");
+                if (k == 127) t.hold = false;
+                t.show = t.len();
+                return session.send(&.{t.intr});
             },
             else => {},
         }
@@ -463,7 +465,7 @@ const Text = struct {
                 try t.insert('\n');
                 if (!history and !t.hold) try t.commitLines(session);
             },
-            9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
+            3, 9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
             else => {},
         }
     }
@@ -1138,6 +1140,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             .expose => try win.present(screen),
             .key => |k| {
                 const editing = text.localKey(k, editor.cook or session.cooked());
+                if (!windows and editing and (k == 3 or k == 127)) text.intr = session.interruptChar();
                 const shortcut: ?Action = switch (k) {
                     0xf100 + 'c' => .snarf,
                     0xf100 + 'v' => .paste,
@@ -1152,7 +1155,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 if (editing and (k == 6 or k == 0xf014)) {
                     editor.complete(&text, .cwd()) catch {};
                 } else {
-                    if (editing and text.anchor != text.end and (k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
+                    if (editing and text.anchor != text.end and (k == 3 or k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
                         editor.capture(&text) catch {};
                         text.cut();
                     }
@@ -1695,4 +1698,30 @@ test "9term local transcript edits and child output preserve the pending command
     try std.testing.expectEqual(t.output.items.len, t.cursor);
     try t.key(fake, 0xf011, true, 10);
     try std.testing.expectEqual(t.output.items.len - 1, t.cursor);
+}
+
+test "9term DEL interrupts with the configured byte and preserves transcript and selection" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a, .intr = 24, .hold = true };
+    defer t.deinit();
+    var out = Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    const fake = struct {
+        out: *Io.Writer,
+        fn send(f: @This(), s: Str) !void {
+            try f.out.writeAll(s);
+        }
+    }{ .out = &out.writer };
+    try t.insert('x');
+    t.end = 1;
+    try t.key(fake, 127, true, 20);
+    try std.testing.expect(!t.hold);
+    try std.testing.expectEqual(1, t.end);
+    try std.testing.expectEqualSlices(u21, &.{'x'}, t.output.items);
+    try std.testing.expectEqual(0, t.input.items.len);
+    t.anchor = t.end;
+    try t.key(fake, 3, true, 20);
+    try std.testing.expectEqualStrings("\x18", out.written());
+    try t.key(fake, 10, true, 20);
+    try std.testing.expectEqualStrings("\x18\x03\n", out.written());
 }
