@@ -14,6 +14,7 @@ cat >"$tmp/probe.c" <<'C'
 #include <X11/Xutil.h>
 #include <X11/extensions/Xfixes.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(argv[1],"faces"); int step=0;
     Display *d=XOpenDisplay(0);
@@ -84,7 +85,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xkey.keycode=XKeysymToKeycode(d,'a');
                     XSendEvent(d,w,False,KeyPressMask,&e);
                     e.xbutton.type=ButtonPress;
-                    e.xbutton.x=acme?142:4;
+                    e.xbutton.x=acme?atoi(argv[2]):4;
                     e.xbutton.y=acme?39:7;
                     e.xbutton.button=acme?2:1;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
@@ -150,7 +151,9 @@ finally:
 with tempfile.TemporaryDirectory() as root:
     os.environ["NAMESPACE"]=root
     os.environ["tabstop"]="5"
-    p=subprocess.Popen([sys.argv[1],"acme","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font"])
+    scratch=root+"/sample"
+    open(scratch,"w").close()
+    p=subprocess.Popen([sys.argv[1],"acme","-c1","-arW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch])
     try:
         for _ in range(100):
             if os.path.exists(root+"/acme"): break
@@ -158,7 +161,8 @@ with tempfile.TemporaryDirectory() as root:
         def ctl():
             return subprocess.check_output([sys.argv[1],"9p","read","acme/1/ctl"]).split()[6:8]
         assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
-        subprocess.run([sys.argv[2],"acme"],check=True)
+        tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
+        subprocess.run([sys.argv[2],"acme",str(16+9*tag.index("Font")+2)],check=True)
         for _ in range(100):
             body=subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])
             if body==b"a" and ctl()==[b"/mnt/font/Fixed/30a/font",b"90"]: break

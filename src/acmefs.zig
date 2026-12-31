@@ -314,6 +314,9 @@ const Host = struct {
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
     autoindent: bool = false,
+    reverse_scroll: bool = false,
+    columns: ?usize = null,
+    size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
     windows: std.ArrayList(*Window) = .empty,
     replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
     mutex: Io.Mutex = .init,
@@ -524,13 +527,25 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         const arg = rest[0];
         rest = rest[1..];
         if (eq(arg, "--")) break;
-        switch (arg[1]) {
-            'a' => if (arg.len == 2) {
-                h.autoindent = true;
-            } else return error.Usage,
-            'f', 'F' => h.fonts[@intFromBool(arg[1] == 'F')] = try @import("services.zig").value(arg[2..], &rest),
+        for (arg[1..], 2..) |flag, next| switch (flag) {
+            'a' => h.autoindent = true,
+            'r' => h.reverse_scroll = true,
+            'c', 'W', 'f', 'F' => {
+                const value = try @import("services.zig").value(arg[next..], &rest);
+                switch (flag) {
+                    'f', 'F' => h.fonts[@intFromBool(flag == 'F')] = value,
+                    'W' => h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage,
+                    'c' => {
+                        const count = std.fmt.parseInt(usize, value, 10) catch return error.Usage;
+                        if (count == 0) return error.Usage;
+                        h.columns = count;
+                    },
+                    else => unreachable,
+                }
+                break;
+            },
             else => return error.Usage,
-        }
+        };
     }
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
@@ -566,7 +581,17 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     // Explorer launches acme.exe without a shell or a display variable.
     // An explicit offscreen selection still runs the 9P service alone.
     if (graphical) {
-        try interactive(&h, env, &main_font, &alt_font);
+        if (rest.len == 0) {
+            const name = try std.fmt.allocPrint(a, "{s}/", .{std.mem.trimEnd(u8, cwd, "/")});
+            defer a.free(name);
+            const dir = try h.create(name);
+            dir.getFile(&h) catch |err| {
+                // Explorer can start Acme in a non-enumerable directory.
+                std.debug.print("acme: directory: {s}\n", .{@errorName(err)});
+                try dir.rename(a, "");
+            };
+        }
+        try interactive(&h, env, &main_font, &alt_font, rest.len == 0);
         return 0;
     }
     try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
@@ -682,6 +707,16 @@ const View = struct {
         v.selected = v.ncol;
         v.ncol += 1;
         _ = try v.newWindow();
+    }
+    fn initialLayout(v: *View, start_directory: bool) void {
+        const windows = v.host.windows.items;
+        const count = v.host.columns orelse @max(2, (windows.len + 7) / 8);
+        v.ncol = @min(count, v.columns.len, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
+        for (windows, 0..) |w, i| {
+            w.column = if (start_directory or std.mem.endsWith(u8, w.tag.items[0..w.name_len], "/guide")) v.ncol - 1 else @min(i / 8, v.ncol - 1);
+            if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
+        }
+        if (windows.len != 0) v.activate(windows[0].id);
     }
     fn visible(v: *const View) usize {
         return @min(v.ncol, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
@@ -881,7 +916,10 @@ const View = struct {
             return;
         }
         if (eq(cmd, "Next")) return v.cycle();
-        if (eq(cmd, "New")) return v.key(14);
+        if (eq(cmd, "New")) {
+            _ = try v.newWindow();
+            return;
+        }
         if (eq(cmd, "Cut")) return v.key(24);
         if (eq(cmd, "Snarf")) return v.key(3);
         if (eq(cmd, "Paste")) return v.key(22);
@@ -1355,6 +1393,11 @@ const View = struct {
         const i = v.hitColumn(m.x);
         if (pressed != 0 and m.y >= v.top) {
             if (v.paneWindow(i, m.y)) |pane_window| v.activate(pane_window.id) else {
+                if (m.y < 2 * v.top and pressed & 2 != 0) {
+                    const owner = try v.current();
+                    v.selected = v.columnAt(i);
+                    return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
+                }
                 v.selected = v.columnAt(i);
                 _ = try v.newWindow();
                 if (m.y >= 2 * v.top) return;
@@ -1381,7 +1424,7 @@ const View = struct {
             } else {
                 const n = y / @as(usize, @intCast(if (w.fixed) v.alternate.height else v.font.height));
                 for (0..n) |_| {
-                    if (pressed & 1 != 0) {
+                    if ((pressed & 1 != 0) != v.host.reverse_scroll) {
                         w.origin -|= 1;
                         while (w.origin > 0 and text[w.origin - 1] != '\n') w.origin -= 1;
                     } else if (std.mem.findScalar(u8, text[w.origin..], '\n')) |offset| {
@@ -1432,24 +1475,19 @@ const View = struct {
 fn service(s: *post.Service, h: *Host) !void {
     try s.run(h.io, h, Host.session);
 }
-fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alternate: *Font) !void {
+fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alternate: *Font, start_directory: bool) !void {
     const io = h.io;
     const a = h.a;
     if (font.height > 290 or alternate.height > 290) return error.FontTooLarge;
     var x: XWindow = undefined;
-    try x.openResizable(io, a, env, "acme", 800, 600);
+    try x.openResizable(io, a, env, "acme", h.size.w, h.size.h);
     defer x.close();
-    var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
+    var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, h.size.w, h.size.h), draw.XRGB32) };
     defer view.target.deinit();
     defer view.entry.deinit(a);
     view.clip.attach(io, env, &x);
     defer view.clip.deinit(a);
-    if (h.windows.items.len == 0) _ = try h.create("");
-    view.ncol = @min(2, h.windows.items.len);
-    for (h.windows.items, 0..) |w, i| {
-        w.column = i % view.ncol;
-        if (i < view.ncol) view.columns[i] = w.id;
-    }
+    view.initialLayout(start_directory);
     // Try the same namespace lookup as the 9P client. A Windows desktop
     // can still edit files without a namespace or Unix socket support.
     var listener = post.listen(io, a, h.user, env, "acme") catch |err| {
@@ -1879,4 +1917,32 @@ test "Acme double-click selection and button chords use the active buffer and de
     const insert = View.gutter + try font.stringWidth("x ") + 1;
     for ([_]u32{ 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(100 + 10 * i) });
     try t.expectEqualStrings(text, w.body.items);
+}
+
+test "Acme starts with two columns and a directory at right, then New opens one file at left" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const dir = try h.create("/tmp/");
+    v.initialLayout(true);
+    try v.paint();
+    try t.expectEqual(2, v.ncol);
+    try t.expectEqual(1, dir.column);
+    try t.expectEqual(0, v.stack(0).len);
+    try v.mouse(.{ .buttons = 2, .x = 20, .y = v.top + 2, .time = 1 });
+    try t.expectEqual(1, v.stack(0).len);
+    try t.expectEqual(0, (try v.current()).column);
+    try t.expectEqual(1, v.stack(1).len);
+    for (0..7) |_| _ = try h.create("");
+    h.columns = 3;
+    v.columns = @splat(0);
+    v.initialLayout(false);
+    try t.expectEqual(3, v.ncol);
+    try t.expectEqual(8, v.stack(0).len);
+    try t.expectEqual(1, v.stack(1).len);
 }
