@@ -18,6 +18,12 @@ pub fn build(b: *std.Build) void {
     }
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     b.installArtifact(exe);
+    if (target.result.os.tag == .macos) {
+        b.installDirectory(.{ .source_dir = b.path("mac"), .install_dir = .prefix, .install_subdir = "mac" });
+        for ([_][]const u8{ "mac/9term.app/Contents/MacOS/9term", "mac/Plumb.app/Contents/MacOS/plumb" }) |dest| {
+            b.getInstallStep().dependOn(&b.addInstallFileWithDir(exe.getEmittedBin(), .prefix, dest).step);
+        }
+    }
     b.installDirectory(.{ .source_dir = b.path("src/face"), .install_dir = .prefix, .install_subdir = "face" });
     b.installDirectory(.{ .source_dir = b.path("mail"), .install_dir = .prefix, .install_subdir = "mail" });
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("src/upas/classify.re"), .prefix, "mail/lib/classify.re").step);

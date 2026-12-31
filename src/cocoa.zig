@@ -286,3 +286,71 @@ pub fn requestClose(w: *Cocoa) void {
     defer w.o.drain(pool);
     w.o.msg(void, w.window, "performClose:", .{nil});
 }
+
+// Finder and Launch Services deliver the initial set of files and URLs to
+// the application delegate as part of launching a document-based application.
+const Documents = struct {
+    a: std.mem.Allocator,
+    paths: std.ArrayList([:0]const u8) = .empty,
+    failure: ?anyerror = null,
+    var active: ?*Documents = null;
+    fn receive(_: Id, _: Id, _: Id, urls: Id) callconv(.c) void {
+        const d = active orelse return;
+        d.append(urls) catch |err| {
+            d.failure = err;
+        };
+    }
+    fn append(d: *Documents, urls: Id) !void {
+        const o = runtime.?;
+        const count = o.msg(usize, urls, "count", .{});
+        for (0..count) |i| {
+            const url = o.msg(Id, urls, "objectAtIndex:", .{i});
+            const file = o.msg(u8, url, "isFileURL", .{}) != 0;
+            const value = o.msg(Id, url, if (file) "path" else "absoluteString", .{});
+            const buf = o.msg(?[*:0]const u8, value, "UTF8String", .{}) orelse continue;
+            var path: Str = std.mem.span(buf);
+            if (!file) {
+                if (!std.ascii.startsWithIgnoreCase(path, "plumb:")) continue;
+                path = path[6..];
+            }
+            if (path.len != 0) try d.paths.append(d.a, try d.a.dupeSentinel(u8, path, 0));
+        }
+    }
+    fn delegateClass(o: Objc) !Id {
+        const name = "Plan9ZigDocuments";
+        const existing = o.class(name);
+        if (existing != nil) return existing;
+        var lib = try std.DynLib.open("/usr/lib/libobjc.A.dylib");
+        const new = lib.lookup(*const fn (Id, Z, usize) callconv(.c) Id, "objc_allocateClassPair") orelse return error.NoRuntime;
+        const add = lib.lookup(*const fn (Id, Id, @TypeOf(&receive), Z) callconv(.c) u8, "class_addMethod") orelse return error.NoRuntime;
+        const register = lib.lookup(*const fn (Id) callconv(.c) void, "objc_registerClassPair") orelse return error.NoRuntime;
+        const cls = new(o.class("NSObject"), name, 0);
+        if (cls == nil or add(cls, o.selector("application:openURLs:"), &receive, "v@:@@") == 0) return error.NoDelegate;
+        register(cls);
+        return cls;
+    }
+};
+pub fn documents(a: std.mem.Allocator) ![]const [:0]const u8 {
+    if (runtime == null) runtime = try Objc.load();
+    const o = runtime.?;
+    const pool = o.pool();
+    defer o.drain(pool);
+    var context = Documents{ .a = a };
+    Documents.active = &context;
+    defer Documents.active = null;
+    const app = o.msg(Id, o.class("NSApplication"), "sharedApplication", .{});
+    const delegate = o.msg(Id, try Documents.delegateClass(o), "new", .{});
+    if (delegate == nil) return error.NoDelegate;
+    defer o.release(delegate);
+    o.msg(void, app, "setDelegate:", .{delegate});
+    defer o.msg(void, app, "setDelegate:", .{nil});
+    o.msg(void, app, "finishLaunching", .{});
+    const deadline = o.msg(Id, o.class("NSDate"), "dateWithTimeIntervalSinceNow:", .{@as(f64, 3)});
+    while (context.paths.items.len == 0 and context.failure == null) {
+        const e = o.msg(Id, app, "nextEventMatchingMask:untilDate:inMode:dequeue:", .{ @as(usize, std.math.maxInt(usize)), deadline, o.mode, @as(u8, 1) });
+        if (e == nil) break;
+        o.msg(void, app, "sendEvent:", .{e});
+    }
+    if (context.failure) |err| return err;
+    return context.paths.items;
+}

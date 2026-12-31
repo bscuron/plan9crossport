@@ -107,7 +107,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `include` | 45 | Pending |
 | `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
 | `lp` | 32 | Installed templates and sample devices (historical daemon log excluded from installation) |
-| `mac` | 10 | Pending |
+| `mac` | 10 | Partial (8 original bundle resources, metadata and icons. Zig 9term and Plumb launchers, macargv, Finder file and URL callbacks. Native launch, desktop events and signing unverified) |
 | `mail` | 8 | Partial (installed ignore, namefiles, names.local, rewrite. Delivery scripts and setup pending) |
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Installed verbatim (local and root-servers) |

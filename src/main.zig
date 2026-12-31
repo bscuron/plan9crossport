@@ -20,6 +20,7 @@ pub fn main(init: std.process.Init) !u8 {
     // libdraw launches DEVDRAW with its own client name in argv[0].
     if (argv.len == 3 and eq(argv[0], argv[1]) and eq(argv[2], "(devdraw)")) return @import("devdraw.zig").run(init.io, init.gpa, init.environ_map, &.{}, out);
     if (argv.len > 1 and (eq(name, "9") or eq(name, "9term") or eq(name, "9.rc") or eq(name, "win")) and eq(argv[1], @import("pty.zig").helper)) return @import("pty.zig").attach(init.io, init.gpa, argv[2..]);
+    if (@import("builtin").os.tag == .macos) if (try @import("macapp.zig").launch(init, argv)) |result| return result;
     var command = @import("command.zig").lookupExecutable(if (argv.len > 0) argv[0] else "", name);
     var args = if (argv.len > 0) argv[1..] else argv;
     const invoked = if (command == null and args.len > 0) @import("command.zig").lookup(args[0]) else command;
@@ -106,6 +107,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .quote1, .quote2 => return @import("wintext.zig").quote(io, alloc, user, env, args, out, cmd == .quote2),
         .web => return @import("desktop.zig").web(io, alloc, env, args),
         .osxvers => return @import("desktop.zig").osxvers(io, alloc, out),
+        .macargv => return @import("macapp.zig").macargv(alloc, args, out),
         .macedit => return @import("plumb.zig").macedit(io, alloc, user, env, args),
         .vwhois => return @import("plumb.zig").vwhois(io, alloc, user, env, args),
         .label, .awd => return @import("label.zig").run(io, alloc, env, args, cmd == .awd),

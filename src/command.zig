@@ -58,6 +58,7 @@ pub const Command = enum {
     web,
     osxvers,
     vwhois,
+    macargv,
     macedit,
     label,
     awd,
