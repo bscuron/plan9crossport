@@ -72,7 +72,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
 | `bin/osxvers` | 1 | Partial (sw_vers on macOS, native test pending) |
 | `bin/ps` | 1 | Pending |
-| `bin/psfonts` | 1 | Pending |
+| `bin/psfonts` | 1 | Partial (psdownload wrapper, tested with the font map and resident list) |
 | `bin/psu` | 1 | Pending |
 | `bin/psv` | 1 | Pending |
 | `bin/quote1` | 1 | Partial (prompt filtering and history from wintext) |
@@ -110,7 +110,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
-| `ndb` | 2 | Pending |
+| `ndb` | 2 | Installed verbatim (local and root-servers) |
 | `news` | 1 | Partial (sample bulletin installed) |
 | `plumb` | 3 | Partial (rule matching, capture expansion and file checks, client startup pending) |
 | `postscript` | 503 | Installed verbatim (fonts, prologues and troff tables) |
@@ -204,7 +204,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/mpm` | 12 | Partial (auxpm single-column composition, floating blocks, column balancing and debugging pending) |
 | `src/cmd/mtime.c` | 1 | Partial |
 | `src/cmd/namespace.c` | 1 | Partial (explicit namespace required on Windows) |
-| `src/cmd/ndb` | 22 | Pending |
+| `src/cmd/ndb` | 22 | Partial (ndbquery, ndbipquery, ndbmkdb, ndbmkhash. Host generation and DNS commands pending) |
 | `src/cmd/netfiles` | 10 | Pending |
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
@@ -288,13 +288,13 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Pending |
-| `src/libip` | 25 | Pending |
+| `src/libip` | 25 | Partial (IP and Ethernet parsing, masks, protocol sums. Interface APIs and legacy syntax pending) |
 | `src/libmach` | 74 | Pending |
 | `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion and compressed image I/O) |
 | `src/libmemlayer` | 13 | Pending |
 | `src/libmp` | 38 | Pending |
 | `src/libmux` | 6 | Pending |
-| `src/libndb` | 23 | Pending |
+| `src/libndb` | 23 | Partial (tuple parser, relative includes, lookup, subnet inheritance, index writer. Linear scans, no DNS resolver or index reader) |
 | `src/libplumb` | 5 | Partial (message framing and attributes) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |
 | `src/libsec` | 65 | Pending |

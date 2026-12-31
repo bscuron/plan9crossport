@@ -3,15 +3,7 @@ const Io = std.Io;
 const Str = []const u8;
 const Args = []const [:0]const u8;
 const Alloc = std.mem.Allocator;
-const Stamp = struct {
-    inode: Io.File.INode,
-    mtime: i96,
-    size: u64,
-    fn get(io: Io, name: Str) ?Stamp {
-        const s = Io.Dir.cwd().statFile(io, name, .{}) catch return null;
-        return .{ .inode = s.inode, .mtime = s.mtime.nanoseconds, .size = s.size };
-    }
-};
+const Stamp = @import("metadata.zig").Stamp;
 fn location(a: Alloc, cwd: Str, name: Str, line: Str) ![:0]const u8 {
     const file = try std.fs.path.resolve(a, &.{ cwd, name });
     return std.fmt.allocPrintSentinel(a, "{s}{s}", .{ file, line }, 0);

@@ -1,0 +1,342 @@
+const std = @import("std");
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const Args = []const [:0]const u8;
+fn eq(x: Str, y: Str) bool {
+    return std.mem.eql(u8, x, y);
+}
+pub const Tuple = struct {
+    attr: Str,
+    value: Str,
+    line: usize,
+    fn print(t: Tuple, out: *Io.Writer) !void {
+        try out.print("{s}={s} ", .{ t.attr, t.value });
+    }
+};
+pub const Entry = struct {
+    fields: []const Tuple,
+    offset: usize,
+    pub fn match(e: Entry, key: Str, value: Str) ?usize {
+        for (e.fields, 0..) |t, i| if (eq(t.attr, key) and eq(t.value, value)) return i;
+        return null;
+    }
+    /// Prefer the matching tuple's line, wrapping around to its beginning.
+    pub fn lookup(e: Entry, index: usize, attr: Str) ?Str {
+        const line = e.fields[index].line;
+        for (e.fields[index..]) |t| {
+            if (t.line != line) break;
+            if (eq(t.attr, attr)) return t.value;
+        }
+        for (e.fields[0..index]) |t| if (t.line == line and eq(t.attr, attr)) return t.value;
+        for (e.fields) |t| if (eq(t.attr, attr)) return t.value;
+        return null;
+    }
+};
+/// Tuples borrow the input bytes. Use an arena for the database lifetime.
+pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
+    var db: std.ArrayList(Entry) = .empty;
+    var fields: std.ArrayList(Tuple) = .empty;
+    var pos: usize = 0;
+    var start: usize = 0;
+    while (std.mem.indexOfScalar(u8, bytes[pos..], '\n')) |len| {
+        const line = pos;
+        var s = bytes[pos..][0..len];
+        pos += len + 1;
+        if (s.len == 0 or s[0] == '#') continue;
+        if (s[0] != ' ' and s[0] != '\t' and fields.items.len != 0) {
+            try db.append(a, .{ .fields = try fields.toOwnedSlice(a), .offset = start });
+            start = line;
+        }
+        while (true) {
+            s = std.mem.trimStart(u8, s, " \t");
+            if (s.len == 0 or s[0] == '#') break;
+            const stop = std.mem.indexOfAny(u8, s, "= \t") orelse s.len;
+            const attr = s[0..@min(stop, 31)];
+            s = std.mem.trimStart(u8, s[stop..], " \t");
+            var value: Str = "";
+            if (s.len != 0 and s[0] == '=') {
+                s = s[1..];
+                if (s.len != 0 and s[0] == '"') {
+                    s = s[1..];
+                    const end = std.mem.indexOfScalar(u8, s, '"') orelse s.len;
+                    value = s[0..end];
+                    s = s[@min(end + 1, s.len)..];
+                } else if (s.len != 0 and s[0] != '#') {
+                    const end = std.mem.indexOfAny(u8, s, " \t") orelse s.len;
+                    value = s[0..end];
+                    s = s[end..];
+                }
+            }
+            try fields.append(a, .{ .attr = attr, .value = value, .line = line });
+        }
+    }
+    if (fields.items.len != 0) try db.append(a, .{ .fields = fields.items, .offset = start });
+    return db.items;
+}
+pub fn open(io: Io, a: Alloc, path: Str) ![]const Entry {
+    const cwd = Io.Dir.cwd();
+    const main = try parse(a, try cwd.readFileAlloc(io, path, a, .unlimited));
+    var all: std.ArrayList(Entry) = .empty;
+    try all.appendSlice(a, main);
+    for (main) |entry| {
+        if (entry.match("database", "") == null) continue;
+        for (entry.fields) |f| {
+            if (!eq(f.attr, "file")) continue;
+            const name = if (std.fs.path.isAbsolute(f.value)) f.value else try std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse ".", f.value });
+            if (eq(name, path)) continue;
+            const bytes = cwd.readFileAlloc(io, name, a, .unlimited) catch continue;
+            try all.appendSlice(a, try parse(a, bytes));
+        }
+        break;
+    }
+    return all.items;
+}
+pub fn query(db: []const Entry, key: Str, val: Str, result: ?Str, out: *Io.Writer) !void {
+    for (db) |e| {
+        const i = e.match(key, val) orelse continue;
+        if (result) |attr| {
+            const value = e.lookup(i, attr) orelse continue;
+            try out.print("{s}\n", .{value});
+            return;
+        }
+        for (e.fields) |t| try t.print(out);
+        try out.writeByte('\n');
+    }
+}
+
+pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var args = argv;
+    var path: ?Str = null;
+    while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
+        const opt = args[0];
+        args = args[1..];
+        if (eq(opt, "--")) break;
+        if (opt[1] == 'f') {
+            if (opt.len > 2) path = opt[2..] else if (args.len != 0) {
+                path = args[0];
+                args = args[1..];
+            }
+        }
+    }
+    if (if (ip) args.len < 3 else args.len < 2 or args.len > 4) {
+        if (ip) std.debug.print("usage: ipquery attr value rattribute\n", .{}) else std.debug.print("usage: query attr value [returned attribute]\n", .{});
+        return 1;
+    }
+    if (path == null) {
+        const prefix = root orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
+        path = try std.fs.path.join(a, &.{ prefix, "ndb", "local" });
+    }
+    const db = open(io, a, path.?) catch {
+        std.debug.print("no db files\n", .{});
+        return 1;
+    };
+    if (ip) try ipQuery(a, db, args, out) else {
+        const count = if (args.len == 4) std.fmt.parseInt(usize, args[3], 10) catch 0 else 1;
+        for (0..count) |_| try query(db, args[0], args[1], if (args.len >= 3) args[2] else null, out);
+    }
+    return 0;
+}
+
+test "ndb lookup chooses same-line values before entry defaults" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const db = try parse(arena.allocator(), "sys=a tag=\"with spaces\"\n ip=1 ether=x\n ip=2 ether=y\n# ignored\nsys=b\n");
+    try std.testing.expectEqual(2, db.len);
+    const i = db[0].match("ip", "2").?;
+    try std.testing.expectEqualStrings("y", db[0].lookup(i, "ether").?);
+    try std.testing.expectEqualStrings("with spaces", db[0].lookup(i, "tag").?);
+}
+
+const net = @import("ip.zig");
+const Selection = struct {
+    requested: Args,
+    found: []bool,
+    db: []const Entry,
+    out: *Io.Writer,
+    fn emit(s: Selection, t: Tuple, ignore: []const bool) !void {
+        for (s.requested, 0..) |request, i| {
+            const expand = std.mem.startsWith(u8, request, "@");
+            if (ignore[i] or !eq(if (expand) request[1..] else request, t.attr)) continue;
+            s.found[i] = true;
+            if (expand) {
+                _ = net.parseip(t.value) catch {
+                    for (s.db) |e| {
+                        if (e.match("sys", t.value) == null and e.match("dom", t.value) == null) continue;
+                        for (e.fields) |field| if (eq(field.attr, "ip")) try s.out.print("{s}={s} ", .{ t.attr, field.value });
+                    }
+                    return;
+                };
+            }
+            try t.print(s.out);
+            return;
+        }
+    }
+};
+fn ipQuery(a: Alloc, db: []const Entry, args: Args, out: *Io.Writer) !void {
+    const found = try a.alloc(bool, args.len - 2);
+    @memset(found, false);
+    const ignore = try a.dupe(bool, found);
+    const sel = Selection{ .requested = args[2..], .found = found, .out = out, .db = db };
+    var ip: ?Str = null;
+    for (db) |e| {
+        const i = e.match(args[0], args[1]) orelse continue;
+        if (ip == null) ip = e.lookup(i, "ip") orelse continue;
+        var first = i;
+        var end = i + 1;
+        while (first > 0 and e.fields[first - 1].line == e.fields[i].line) first -= 1;
+        while (end < e.fields.len and e.fields[end].line == e.fields[i].line) end += 1;
+        for ([_][]const Tuple{ e.fields[i..end], e.fields[first..i], e.fields[end..], e.fields[0..first] }) |part| for (part) |t| try sel.emit(t, ignore);
+    }
+    if (ip == null and eq(args[0], "ip")) {
+        ip = args[1];
+        try sel.emit(.{ .attr = "ip", .value = args[1], .line = 0 }, ignore);
+    }
+    if (ip) |value| {
+        const address = net.parseip(value) catch return out.writeByte('\n');
+        var bits: usize = if (net.isv4(address)) 128 else 65;
+        const min: usize = if (net.isv4(address)) 100 else 2;
+        while (bits > min) : (bits -= 1) {
+            const prefix: u8 = @intCast(bits - 1);
+            if ((prefix != 64 or net.isv4(address)) and address[prefix / 8] & (@as(u8, 128) >> @intCast(prefix % 8)) == 0) continue;
+            const subnet = net.maskip(address, net.mask(prefix));
+            for (db) |e| {
+                if (e.lookup(0, "ipnet") == null) continue;
+                const ipnet = net.parseip(e.lookup(0, "ip") orelse continue) catch continue;
+                if (!std.mem.eql(u8, &ipnet, &subnet)) continue;
+                const m = if (e.lookup(0, "ipmask")) |s| net.parseipmask(s) catch continue else net.mask(net.defmask(ipnet));
+                if (!std.mem.eql(u8, &net.maskip(address, m), &ipnet)) continue;
+                @memcpy(ignore, found);
+                for (e.fields) |t| try sel.emit(t, ignore);
+            }
+        }
+        for (sel.requested, found) |key, done| if (!done and eq(key, "ipmask")) try out.print("ipmask=/{d} ", .{net.defmask(address)});
+    }
+    try out.writeByte('\n');
+}
+
+pub fn hash(value: Str, length: usize) usize {
+    var h: u64 = 0;
+    for (value) |ch| h = h *% 13 +% ch -% 'a';
+    return @intCast(h % length);
+}
+pub fn mkhash(io: Io, gpa: Alloc, args: Args) !u8 {
+    if (args.len != 2) {
+        std.debug.print("mkhash: usage file attribute\n", .{});
+        return 1;
+    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = Io.Dir.cwd();
+    const stamp = @import("metadata.zig").Stamp;
+    const before = stamp.get(io, args[0]) orelse {
+        std.debug.print("mkhash: can't open {s}\n", .{args[0]});
+        return 1;
+    };
+    const chain = 1 << 23;
+    const empty = chain | 1;
+    if (before.size >= chain) return error.FileTooBig;
+    const entries = try parse(a, try cwd.readFileAlloc(io, args[0], a, .limited(chain)));
+    var length: usize = 1;
+    for (entries) |entry| for (entry.fields) |t| {
+        if (eq(t.attr, args[1])) length += 2;
+    };
+    if (length * 3 >= chain) return error.FileTooBig;
+    const slots = try a.alloc(u24, length * 2);
+    @memset(slots, empty);
+    const tails = try a.alloc(usize, length);
+    for (tails, 0..) |*tail, i| tail.* = i;
+    var used = length;
+    for (entries) |entry| for (entry.fields) |t| {
+        if (!eq(t.attr, args[1])) continue;
+        const bucket = hash(t.value, length);
+        const last = tails[bucket];
+        if (slots[last] != empty) {
+            if ((used + 2) * 3 >= chain) return error.FileTooBig;
+            slots[used] = slots[last];
+            slots[last] = @intCast(chain | used * 3);
+            tails[bucket] = used + 1;
+            used += 2;
+        }
+        slots[tails[bucket]] = @intCast(entry.offset);
+    };
+    const bytes = try a.alloc(u8, 8 + 3 * used);
+    std.mem.writeInt(u32, bytes[0..4], @truncate(@as(u96, @bitCast(@divFloor(before.mtime, std.time.ns_per_s)))), .little);
+    std.mem.writeInt(u32, bytes[4..8], @intCast(length), .little);
+    for (slots[0..used], 0..) |v, i| std.mem.writeInt(u24, bytes[8 + i * 3 ..][0..3], v, .little);
+    if (!std.meta.eql(before, stamp.get(io, args[0]) orelse return error.FileNotFound)) {
+        std.debug.print("mkhash: {s} changed underfoot\n", .{args[0]});
+        return 1;
+    }
+    const path = try std.fmt.allocPrint(a, "{s}.{s}", .{ args[0], args[1] });
+    try cwd.writeFile(io, .{ .sub_path = path, .data = bytes });
+    return 0;
+}
+
+fn classify(word: Str) Str {
+    var alpha = false;
+    var dot = false;
+    var slash = false;
+    for (word) |ch| switch (ch) {
+        '.' => dot = true,
+        '/' => slash = true,
+        'A'...'Z', 'a'...'z', '-' => alpha = true,
+        '0'...'9' => {},
+        else => return "sys",
+    };
+    if (slash) return if (dot or std.mem.indexOfScalar(u8, word, '-') != null) "sys" else "dk";
+    if (dot) return if (alpha) "dom" else "ip";
+    return "sys";
+}
+fn printGroup(fields: []const Tuple, out: *Io.Writer) !void {
+    var primary: ?usize = null;
+    for (fields, 0..) |t, i| {
+        if (!eq(t.attr, "sys")) continue;
+        try out.print("sys = {s}\n", .{t.value});
+        primary = i;
+        break;
+    }
+    var tab = primary != null;
+    for (fields, 0..) |t, i| {
+        if (primary == i) continue;
+        if (tab) try out.writeByte('\t');
+        tab = true;
+        if (eq(t.attr, "dk") and (std.mem.startsWith(u8, t.value, "nj/astro/C") or std.mem.startsWith(u8, t.value, "nj/astro/R"))) try out.writeAll("flavor=console ");
+        try out.print("{s}={s}\n", .{ t.attr, t.value });
+    }
+}
+pub fn mkdb(io: Io, gpa: Alloc, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [8192]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buf);
+    const bytes = try input.interface.allocRemaining(a, .unlimited);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var group: std.ArrayList(Tuple) = .empty;
+    while (lines.next()) |line| {
+        if (lines.index == null) break;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        var same = false;
+        while (words.next()) |word| {
+            if (word[0] == '#') break;
+            if (eq(classify(word), "dom") and (Entry{ .fields = group.items, .offset = 0 }).match("dom", word) != null) same = true;
+        }
+        if (!same) {
+            try printGroup(group.items, out);
+            group.clearRetainingCapacity();
+        }
+        words.reset();
+        while (words.next()) |word| {
+            if (word[0] == '#') break;
+            const attr = classify(word);
+            if ((Entry{ .fields = group.items, .offset = 0 }).match(attr, word) == null) try group.append(a, .{ .attr = attr, .value = word, .line = 0 });
+        }
+    }
+    try printGroup(group.items, out);
+    return 0;
+}

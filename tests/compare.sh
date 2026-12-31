@@ -857,3 +857,25 @@ if test "$(uname)" != Darwin; then
       compare web "$tmp/lines" 'https://example.invalid/a b'
     )
 fi
+
+cat >"$tmp/lines" <<'DB'
+ipnet=net ip=192.0.2.0 ipmask=255.255.255.0 ipgw=192.0.2.1
+sys=alpha dom=alpha.invalid tag="hello world" bare
+ ip=192.0.2.12 ether=123456789012
+ ip=192.0.2.13 ether=213456789012
+sys=beta ip=192.0.2.7 dom=beta.invalid
+DB
+compare ndbquery -f "$tmp/lines" sys alpha
+compare ndbquery -f "$tmp/lines" ip 192.0.2.13 ether 2
+compare ndbipquery -f "$tmp/lines" dom beta.invalid ip sys dom ipgw ipmask
+compare ndbipquery -f "$tmp/lines" ip 192.0.2.12 ether ip sys dom
+compare ndbmkhash
+(
+    trap 'rm -f "$tmp/lines.ip"' EXIT
+    "$ref/ndbmkhash" "$tmp/lines" ip
+    mv "$tmp/lines.ip" "$tmp/created"
+    "$nine" ndbmkhash "$tmp/lines" ip
+    cmp "$tmp/lines.ip" "$tmp/created"
+)
+printf '192.0.2.1 host.example host\n192.0.2.2 host.example nj/astro/C7\nname host2.example\n' > "$tmp/input"
+compare ndbmkdb

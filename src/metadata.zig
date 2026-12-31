@@ -51,3 +51,13 @@ pub fn owner(path: []const u8) ?Owner {
         else => return null,
     }
 }
+
+pub const Stamp = struct {
+    inode: Io.File.INode,
+    mtime: i96,
+    size: u64,
+    pub fn get(io: Io, name: []const u8) ?Stamp {
+        const s = Io.Dir.cwd().statFile(io, name, .{}) catch return null;
+        return .{ .inode = s.inode, .mtime = s.mtime.nanoseconds, .size = s.size };
+    }
+};
