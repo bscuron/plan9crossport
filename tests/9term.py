@@ -18,6 +18,38 @@ def control(screen, letter):
     screen.x.XSync(screen.display, 0)
 
 
+def scrollbar(screen):
+    def thumb(label):
+        im = screen.snapshot(label)
+        return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
+
+    screen.move(3, 150)
+    screen.button(2, True)
+    try:
+        check(screen.pointer_state()[:2] == (7, 150), "Scrollbar did not center the pointer")
+        check(thumb("absolute") == 149, "Incorrect absolute scrollbar position")
+        screen.move(150, 320)
+        check(thumb("outside") == 149, "Scrolling continued outside the track")
+        screen.move(8, 230)
+        check(thumb("resume") == 231, "Scrollbar did not resume on reentry")
+    finally:
+        screen.button(2, False)
+
+    for button in (1, 3):
+        screen.move(3, 92)
+        screen.button(button, True)
+        try:
+            start = thumb("press")
+            time.sleep(.45)
+            end = thumb("hold")
+            check(end < start if button == 1 else end > start, "Scrollbar did not repeat")
+        finally:
+            screen.button(button, False)
+        stop = thumb("stop")
+        time.sleep(.2)
+        check(thumb("after-release") == stop, "Scrollbar kept repeating after release")
+
+
 def menu(screen):
     # Remember Snarf, then reopen at the bottom right. The item under
     # the pointer should remain Snarf as the whole menu moves inward.
@@ -123,6 +155,8 @@ def exercise(prefix, setting, expected):
             check(start == sample(back, 0), "Wheel failed to return to starting row")
             if not setting:
                 menu(screen)
+            if setting == "4":
+                scrollbar(screen)
             screen.type("done\n")
             proc.wait(timeout=5)
             print(f"{prefix} wheel {setting or 'default'} passed")
