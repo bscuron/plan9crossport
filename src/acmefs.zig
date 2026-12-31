@@ -62,6 +62,7 @@ const Window = struct {
     dot: Range = zero,
     dirty: bool = false,
     isdir: bool = false,
+    column: usize = 0,
     deleted: bool = false,
     readers: usize = 0,
     origin: usize = 0,
@@ -561,8 +562,7 @@ const View = struct {
     buttons: u32 = 0,
     clip: @import("clipboard.zig") = .{},
 
-    // Each column displays one file. Next also visits files hidden behind
-    // the current one. Keep the column assignments while a resize hides them.
+    // Remember the active file in each column, even when a resize hides it.
     columns: [8]u32 = @splat(0),
     ncol: usize = 1,
     selected: usize = 0,
@@ -581,6 +581,7 @@ const View = struct {
 
     fn current(v: *View) !*Window {
         if (v.host.get(v.focus)) |w| {
+            v.selected = w.column;
             v.columns[v.selected] = w.id;
             return w;
         }
@@ -588,15 +589,17 @@ const View = struct {
             v.activate(w.id);
             return w;
         };
+        return v.newWindow();
+    }
+    fn newWindow(v: *View) !*Window {
         const w = try v.host.create("");
+        w.column = v.selected;
         v.activate(w.id);
         return w;
     }
     fn activate(v: *View, id: u32) void {
-        for (v.columns[0..v.ncol], 0..) |other, i| if (other == id) {
-            v.selected = i;
-            break;
-        };
+        const w = v.host.get(id) orelse return;
+        v.selected = w.column;
         v.prompt = .none;
         v.focus = id;
         v.columns[v.selected] = id;
@@ -619,7 +622,7 @@ const View = struct {
         }
         v.selected = v.ncol;
         v.ncol += 1;
-        v.activate((try v.host.create("")).id);
+        _ = try v.newWindow();
     }
     fn visible(v: *const View) usize {
         return @min(v.ncol, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
@@ -630,9 +633,53 @@ const View = struct {
         const width = draw.Dx(v.target.r);
         return draw.Rect(@divTrunc(width * index, n), v.top, @divTrunc(width * (index + 1), n) - @as(i32, @intFromBool(index + 1 < n)), v.target.r.max.y);
     }
-    fn area(v: *const View, i: usize, band: Band) draw.Rectangle {
-        var r = if (band == .row) v.target.r else v.pane(i);
-        r.min.y = @as(i32, @intCast(@backingInt(band))) * v.top;
+    const Stack = struct {
+        windows: [16]*Window = undefined,
+        len: usize = 0,
+        active: usize = 0,
+    };
+    fn columnAt(v: *const View, i: usize) usize {
+        return if (i == @min(v.selected, v.visible() - 1)) v.selected else i;
+    }
+    fn stack(v: *View, i: usize) Stack {
+        var s = Stack{};
+        const col = v.columnAt(i);
+        // Reserve room for at least one body line below every file tag.
+        const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - 2 * v.top, 2 * v.top)))));
+        for (v.host.windows.items) |w| {
+            if (w.deleted or w.column != col) continue;
+            if (s.len < capacity) {
+                if (w.id == v.columns[col]) s.active = s.len;
+                s.windows[s.len] = w;
+                s.len += 1;
+            } else if (w.id == v.columns[col]) {
+                s.active = s.len - 1;
+                s.windows[s.active] = w;
+            }
+        }
+        return s;
+    }
+    fn slot(v: *View, i: usize, w: *Window) draw.Rectangle {
+        const s = v.stack(i);
+        var r = v.pane(i);
+        const y = 2 * v.top;
+        const height = @max(0, r.max.y - y);
+        const n: i32 = @intCast(@max(1, s.len));
+        var index: i32 = 0;
+        for (s.windows[0..s.len], 0..) |member, j| if (member == w) {
+            index = @intCast(j);
+            break;
+        };
+        r.min.y = @min(r.max.y, y + @divTrunc(index * height, n));
+        if (index + 1 < n) r.max.y = y + @divTrunc((index + 1) * height, n) - 1;
+        return r;
+    }
+    fn area(v: *View, i: usize, band: Band, w: *Window) draw.Rectangle {
+        var r = switch (band) {
+            .row => v.target.r,
+            .column => v.pane(i),
+            .file => v.slot(i, w),
+        };
         r.max.y = r.min.y + v.font.height;
         return r;
     }
@@ -646,7 +693,7 @@ const View = struct {
         }
     }
     fn tag(v: *View, i: usize, band: Band, w: *Window, hit: ?draw.Point) !void {
-        var rect = v.area(i, band);
+        var rect = v.area(i, band, w);
         const left = rect.min.x;
         if (hit == null) {
             v.fill(rect, 0xeaffff);
@@ -763,18 +810,22 @@ const View = struct {
                 v.warning = @errorName(err);
                 return;
             };
-            v.cycle();
+            for (v.host.windows.items) |other| if (!other.deleted and other.column == v.selected) return v.activate(other.id);
+            _ = try v.newWindow();
         }
         if (eq(cmd, "Delcol") and v.ncol > 1) {
+            for (v.host.windows.items) |other| {
+                if (other.column > v.selected or (other.column == v.selected and v.selected > 0)) other.column -= 1;
+            }
             std.mem.copyForwards(u32, v.columns[v.selected .. v.ncol - 1], v.columns[v.selected + 1 .. v.ncol]);
             v.ncol -= 1;
             v.selected = @min(v.selected, v.ncol - 1);
             v.focus = v.columns[v.selected];
         }
     }
-    fn bodyArea(v: *const View, i: usize) draw.Rectangle {
-        var rect = v.pane(i);
-        rect.min.y = @min(rect.max.y, 3 * v.top);
+    fn bodyArea(v: *View, i: usize, w: *Window) draw.Rectangle {
+        var rect = v.slot(i, w);
+        rect.min.y = @min(rect.max.y, rect.min.y + v.top);
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
         return rect;
     }
@@ -800,34 +851,45 @@ const View = struct {
         f.select(runes(visible_text[0..@min(visible_text.len, w.dot.start -| w.origin)]), runes(visible_text[0..@min(visible_text.len, w.dot.end -| w.origin)]));
         return f;
     }
-    fn paneWindow(v: *View, i: usize) ?*Window {
-        if (i == @min(v.selected, v.visible() - 1)) return v.host.get(v.focus);
-        return v.host.get(v.columns[i]);
+    fn paneWindow(v: *View, i: usize, y: i32) ?*Window {
+        const s = v.stack(i);
+        if (s.len == 0) return null;
+        if (y >= 2 * v.top) for (s.windows[0..s.len]) |w| {
+            if (y <= v.slot(i, w).max.y) return w;
+        };
+        return s.windows[s.active];
     }
     fn paint(v: *View) !void {
         const active = try v.current();
         v.target.fill(0x000000ff);
         try v.tag(0, .row, active, null);
         for (0..v.visible()) |i| {
-            const w = v.paneWindow(i) orelse active;
-            try v.tag(i, .column, w, null);
-            try v.tag(i, .file, w, null);
-            var r = v.pane(i);
-            const body = v.bodyArea(i);
-            r.min.y = body.min.y;
-            v.fill(r, 0xffffea);
-            var f = try v.bodyFrame(w, body);
-            defer f.deinit();
-            const end = advance(w.body.items, w.origin, f.count());
-            try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w == active and w.dot.start >= w.origin and w.dot.start <= end);
-            const top: usize = @intCast(r.min.y);
-            const scale: usize = @intCast(draw.Dy(r));
-            const total = @max(1, w.body.items.len);
-            const y0 = top + scale * w.origin / total;
-            const y1 = if (w.body.items.len == 0) top + scale else @min(top + scale, @max(y0 + 2, top + scale * end / total));
-            r.max.x = @min(r.max.x, r.min.x + 12);
-            v.fill(r, 0x99994c);
-            v.fill(draw.Rect(r.min.x, @intCast(y0), r.max.x - 1, @intCast(y1)), 0xffffea);
+            const s = v.stack(i);
+            try v.tag(i, .column, if (s.len > 0) s.windows[s.active] else active, null);
+            if (s.len == 0) {
+                var r = v.pane(i);
+                r.min.y = 2 * v.top;
+                v.fill(r, 0xffffea);
+            }
+            for (s.windows[0..s.len]) |w| {
+                try v.tag(i, .file, w, null);
+                var r = v.slot(i, w);
+                const body = v.bodyArea(i, w);
+                r.min.y = body.min.y;
+                v.fill(r, 0xffffea);
+                var f = try v.bodyFrame(w, body);
+                defer f.deinit();
+                const end = advance(w.body.items, w.origin, f.count());
+                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w == active and w.dot.start >= w.origin and w.dot.start <= end);
+                const top: usize = @intCast(r.min.y);
+                const scale: usize = @intCast(draw.Dy(r));
+                const total = @max(1, w.body.items.len);
+                const y0 = top + scale * w.origin / total;
+                const y1 = if (w.body.items.len == 0) top + scale else @min(top + scale, @max(y0 + 2, top + scale * end / total));
+                r.max.x = @min(r.max.x, r.min.x + 12);
+                v.fill(r, 0x99994c);
+                v.fill(draw.Rect(r.min.x, @intCast(y0), r.max.x - 1, @intCast(y1)), 0xffffea);
+            }
         }
     }
     fn vertical(text: Str, pos: usize, down: bool) usize {
@@ -864,6 +926,7 @@ const View = struct {
             opened.deinit(h.a);
         }
         try opened.getFile(h);
+        opened.column = v.selected;
         v.activate(opened.id);
     }
     fn look(v: *View, w: *Window, pos: usize) !void {
@@ -1003,7 +1066,7 @@ const View = struct {
                 return;
             },
             14 => {
-                v.activate((try v.host.create("")).id);
+                _ = try v.newWindow();
                 return;
             },
             23 => {
@@ -1033,7 +1096,7 @@ const View = struct {
             else => return,
         }
         if (w.dot.start < w.origin) w.origin = w.dot.start;
-        var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1)));
+        var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
         defer frame.deinit();
         if (w.dot.start > advance(w.body.items, w.origin, frame.count()) or (frame.full and frame.p0 == frame.count())) {
             w.origin = w.dot.start;
@@ -1052,12 +1115,16 @@ const View = struct {
         if (m.buttons & 1 == 0) v.anchor = null;
         const x: usize = @intCast(@max(0, m.x));
         const i = @min(v.visible() - 1, x * v.visible() / @as(usize, @intCast(@max(1, v.target.r.max.x))));
-        if (pressed != 0 and m.y >= v.top) if (v.paneWindow(i)) |pane_window| {
-            v.activate(pane_window.id);
-        };
+        if (pressed != 0 and m.y >= v.top) {
+            if (v.paneWindow(i, m.y)) |pane_window| v.activate(pane_window.id) else {
+                v.selected = v.columnAt(i);
+                _ = try v.newWindow();
+                if (m.y >= 2 * v.top) return;
+            }
+        }
         const w = try v.current();
         const text = w.body.items;
-        if (m.y < 3 * v.top) {
+        if (m.y < v.slot(i, w).min.y + v.top and v.anchor == null) {
             if (pressed & 2 != 0 or (pressed & 1 != 0 and m.primary == 2)) {
                 const band: Band = if (m.y < v.top) .row else if (m.y < 2 * v.top) .column else .file;
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
@@ -1065,7 +1132,7 @@ const View = struct {
             return;
         }
         if (m.x < v.pane(i).min.x + gutter and pressed & 7 != 0) {
-            const r = v.bodyArea(i);
+            const r = v.bodyArea(i, w);
             const y: usize = @intCast(@max(0, m.y - r.min.y));
             if (pressed & 2 != 0) {
                 w.origin = @min(text.len, y * text.len / @as(usize, @intCast(@max(1, draw.Dy(r)))));
@@ -1094,7 +1161,7 @@ const View = struct {
             }
         }
         if (m.buttons & 1 != 0 or pressed & 4 != 0) {
-            var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1)));
+            var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
             const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
             if (pressed & 4 != 0) {
@@ -1127,7 +1194,10 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     defer view.clip.deinit(a);
     if (h.windows.items.len == 0) _ = try h.create("");
     view.ncol = @min(2, h.windows.items.len);
-    for (h.windows.items[0..view.ncol], 0..) |w, i| view.columns[i] = w.id;
+    for (h.windows.items, 0..) |w, i| {
+        w.column = i % view.ncol;
+        if (i < view.ncol) view.columns[i] = w.id;
+    }
     // Try the same namespace lookup as the 9P client. A Windows desktop
     // can still edit files without a namespace or Unix socket support.
     var listener = post.listen(io, a, h.user, env, "acme") catch |err| {
@@ -1365,4 +1435,50 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try v.look(dir, file.len + 1);
     try t.expect((try v.current()).isdir);
     try t.expect((try v.current()).body.items.len == 0);
+}
+
+test "Stacked Acme file panes keep focus and selection through resizing and deletion" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const first = try v.newWindow();
+    try v.key('a');
+    try v.key(14);
+    const second = try v.current();
+    try v.key('b');
+    try v.paint();
+    const top = v.bodyArea(0, first);
+    const bottom = v.bodyArea(0, second);
+    try t.expectEqual(2, v.stack(0).len);
+    try t.expectEqual(top.max.y + 1 + v.top, bottom.min.y);
+    try t.expectEqual(0, v.target.pixel(draw.Pt(790, top.max.y)));
+    try v.mouse(.{ .buttons = 1, .x = 18, .y = top.min.y + 1, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 18, .y = top.min.y + 1, .time = 2 });
+    try v.key('!');
+    try t.expectEqualStrings("!a", first.body.items);
+    try t.expectEqualStrings("b", second.body.items);
+    try v.mouse(.{ .buttons = 1, .x = 18, .y = bottom.min.y + 1, .time = 3 });
+    try v.mouse(.{ .buttons = 0, .x = 18, .y = bottom.min.y + 1, .time = 4 });
+    try t.expectEqual(second.id, v.focus);
+    try v.split();
+    const third = try v.current();
+    try t.expectEqual(1, third.column);
+    try v.execute(third, "Delcol");
+    try t.expectEqual(3, v.stack(0).len);
+    try v.execute(third, "Del");
+    try t.expectEqual(2, v.stack(0).len);
+    v.activate(second.id);
+    const small = try Image.init(a, draw.Rect(0, 0, 200, 65), draw.XRGB32);
+    v.target.deinit();
+    v.target = small;
+    try v.paint();
+    try t.expectEqual(1, v.stack(0).len);
+    try t.expectEqual(second, v.stack(0).windows[0]);
+    v.cycle();
+    try t.expectEqual(first, v.stack(0).windows[0]);
 }
