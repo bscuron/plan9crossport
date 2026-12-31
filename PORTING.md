@@ -263,7 +263,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, unvac including incremental restore, vacfs over stdio or namespace, advanced archive options and native mounts pending) |
-| `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and sparse restoration. Parallel writes, mount discovery and NFS commands pending) |
+| `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and sparse restoration. disknfs over loopback UDP. Parallel writes, mount discovery, vnfs and vmount0 pending) |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, devnull, ro, fmtarenas for regular files, printarena with Whack decoding, printarenapart, rdarena, verifyarena, venti with in-memory index and standalone arena appends, external index updates and sealing pending) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
@@ -281,7 +281,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libbio` | 22 | Partial |
 | `src/libcomplete` | 3 | Partial |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
-| `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views, NFS wire integration pending) |
+| `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views and read-only NFSv3 integration) |
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap and PCF fonts, virtual font paths and glyph rendering, server protocol subset and local X11 and Win32. Client connection pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
@@ -298,7 +298,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libplumb` | 5 | Partial (message framing and attributes) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |
 | `src/libsec` | 65 | Pending |
-| `src/libsunrpc` | 17 | Pending |
+| `src/libsunrpc` | 17 | Partial (XDR, RPC v2 envelopes, Unix identities, port mappings, read-only NFSv3 and MOUNTv3 dispatch) |
 | `src/libthread` | 25 | Partial (typed buffered and unbuffered channels, alt, reference counts. Scheduler and slave I/O pending) |
 | `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation and cached random reads) |
 | `tmac` | 47 | Partial (packages installed from pinned source. Common man and ms macros built into the formatter) |

@@ -97,8 +97,7 @@ pub const Driver = struct {
 
 pub const Ext2 = unix.FileSystem(Driver);
 
-test "ext2 handles, directory cookies, sparse and indirect file data, fast link" {
-    const t = std.testing;
+pub fn testImage() [12 * 1024]u8 {
     var data: [12 * 1024]u8 = @splat(0);
     const put = struct {
         fn int(comptime T: type, b: []u8, v: T) void {
@@ -141,6 +140,12 @@ test "ext2 handles, directory cookies, sparse and indirect file data, fast link"
     @memcpy(data[7166..7168], "xy");
     put(u32, data[7168..], 8);
     @memcpy(data[8192..8195], "end");
+    return data;
+}
+
+test "ext2 handles, directory cookies, sparse and indirect file data, fast link" {
+    const t = std.testing;
+    var data = testImage();
     var fs = try Ext2.open(Disk.memory(t.io, &data));
     const user = unix.User{ .uid = 42, .gid = 42, .groups = &.{12} };
     var cookie: u64 = 0;
@@ -172,8 +177,8 @@ test "ext2 handles, directory cookies, sparse and indirect file data, fast link"
     const first = (try mounted.readDir(user, mounted.root(), &cookie)).?;
     try t.expectEqualStrings("abc", first.name());
     try t.expectEqual(id, first.id);
-    dir[4] = 0;
+    data[5120 + 4] = 0;
     try t.expectError(error.BadDirectory, fs.lookup(user, fs.root(), "gone"));
-    sb[56] = 0;
+    data[1024 + 56] = 0;
     try t.expectError(error.UnknownFormat, fs.sync());
 }
