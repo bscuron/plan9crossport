@@ -26,6 +26,8 @@ const Hub = struct {
     root: Str = "",
     writing: bool = false,
     descriptors: Io.Group = .init,
+    children: Io.Group = .init,
+    held: std.AutoHashMapUnmanaged(usize, std.ArrayList(u8)) = .empty,
     rules_lock: Io.Mutex = .init,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
@@ -102,8 +104,40 @@ const Hub = struct {
         f.buf.deinit(h.a);
         h.a.destroy(f);
     }
+    fn wait(io: Io, process: std.process.Child) Io.Cancelable!void {
+        var child = process;
+        _ = child.wait(io) catch |err| if (err == error.Canceled) return error.Canceled else return;
+    }
+
+    fn launch(h: *Hub, d: Rules.Decision, a: Alloc, id: ?usize, bytes: Str) !void {
+        if (d.command.len == 0) return error.NoReader;
+        if (d.hold and id == null) return error.NoClientPort;
+        const args = try d.arguments(&h.rules, a);
+        if (args.len == 0 or args[0].len == 0) return error.InvalidArgument;
+        if (d.hold) {
+            const entry = try h.held.getOrPut(h.a, id.?);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            const queue = entry.value_ptr;
+            if (queue.items.len + bytes.len > max_buffer) return error.QueueFull;
+            try queue.ensureUnusedCapacity(h.a, bytes.len);
+        }
+        const child = try std.process.spawn(h.io, .{ .argv = args, .stdin = .ignore });
+        try h.children.concurrent(h.io, wait, .{ h.io, child });
+        if (d.hold) h.held.getPtr(id.?).?.appendSliceAssumeCapacity(bytes);
+    }
+
+    fn deinit(h: *Hub) void {
+        h.children.cancel(h.io);
+        h.descriptors.cancel(h.io);
+        var it = h.held.valueIterator();
+        while (it.next()) |pending| pending.deinit(h.a);
+        h.held.deinit(h.a);
+        h.readers.deinit(h.a);
+    }
     fn deliver(h: *Hub, m: Message, a: Alloc) !void {
-        const routed = try h.rules.route(a, m);
+        const decision = try h.rules.decide(a, m);
+        const routed = decision.context.msg;
+        if (routed.dst.len == 0) return h.launch(decision, a, null, "");
         const id = h.find(routed.dst) orelse return error.NoMatch;
         var w = Io.Writer.Allocating.init(a);
         try routed.pack(&w.writer);
@@ -117,7 +151,7 @@ const Hub = struct {
             try f.buf.ensureUnusedCapacity(h.a, bytes.len);
             found = true;
         }
-        if (!found) return error.NoReader;
+        if (!found) return h.launch(decision, a, id, bytes);
         for (h.readers.items) |f| if (f.id == id) {
             f.buf.appendSliceAssumeCapacity(bytes);
         };
@@ -360,6 +394,7 @@ const Client = struct {
                     try h.mutex.lock(h.io);
                     defer h.mutex.unlock(h.io);
                     try h.readers.append(h.a, f);
+                    if (h.held.fetchRemove(f.id)) |pending| f.buf = pending.value;
                 }
                 f.opened = true;
                 r.qid = h.stat(f.id).qid;
@@ -471,8 +506,7 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, a
     var rule_arena = std.heap.ArenaAllocator.init(gpa);
     defer rule_arena.deinit();
     var h = Hub{ .a = gpa, .io = io, .user = user, .rule_arena = &rule_arena, .root = root, .home = home, .rules = .{ .a = a, .io = io, .dir = dir } };
-    defer h.readers.deinit(gpa);
-    defer h.descriptors.cancel(io);
+    defer h.deinit();
     try h.reload(text, true);
     try @import("post9p.zig").serve(io, gpa, user, env, "plumb", &h, session);
     return 0;

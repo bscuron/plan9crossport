@@ -140,6 +140,34 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock
         responses((117, 21, data(routed)), (119, 22, pack("<I", len(sent))))
         print("Live rules, exclusive writes and port retention passed")
 
+        # All rules are private. Only a fixed local recorder may run.
+        recorder = Path(tmp) / "capture"
+        recorder.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/record.$1"\n')
+        recorder.chmod(0o700)
+        walk_rules(12)
+        rpc(112, 8, pack("<IB", 12, 1))
+        write_rules(12, (f"data is 'launch local'\nplumb start {recorder} one 'two words' $data\n\n"
+                         f"data matches 'hold (.*)'\nplumb to capture\n"
+                         f"plumb client {recorder} two $1\n\n").encode())
+        rpc(120, 12, pack("<I", 12))
+
+        def run_rule(request, file, expected):
+            msg = deliver(4, 23, b"", request)
+            responses((119, 23, pack("<I", len(msg))))
+            for _ in range(80):
+                if file.exists() and file.read_bytes() == expected:
+                    return
+                time.sleep(.05)
+            raise AssertionError((file, expected, file.read_bytes() if file.exists() else None))
+
+        run_rule(b"launch local", Path(tmp)/"record.one", b"one\ntwo words\nlaunch local\n")
+        run_rule(b"hold local data", Path(tmp)/"record.two", b"two\nlocal data\n")
+        rpc(110, 2, pack("<IIH", 1, 15, 1) + string(b"capture"))
+        rpc(112, 3, pack("<IB", 15, 0))
+        read(15, 24)
+        responses((117, 24, data(b"Mail\ncapture\n\ntext\n\n15\nhold local data")))
+        print("Local start arguments and held client delivery passed")
+
         if hasattr(socket, "SCM_RIGHTS"):
             def openfd(leaf, mode):
                 rpc(110, 2, pack("<IIH", 1, 20, 1) + string(leaf))
