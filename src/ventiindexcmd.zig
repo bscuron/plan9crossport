@@ -5,6 +5,7 @@ const Str = []const u8;
 const Args = []const [:0]const u8;
 const mem = std.mem;
 const ix = @import("ventiindex.zig");
+const vt = @import("venti.zig");
 const va = @import("ventiarena.zig");
 const Disk = @import("diskfs.zig").Disk;
 const locked = @import("ventimove.zig").locked;
@@ -76,7 +77,7 @@ pub fn fmtBloom(io: Io, a: Alloc, argv: Args) !u8 {
 }
 
 const Section = struct { disk: Disk, h: ix.Section };
-const Range = struct { arena: va.Arena, name: ix.Name, start: u64, stop: u64 };
+const Range = struct { arena: va.Arena, live: ?*const va.Arena = null, name: ix.Name, start: u64, stop: u64 };
 
 const Index = struct {
     io: Io,
@@ -90,8 +91,10 @@ const Index = struct {
     installed: bool = false,
     parts: std.ArrayList(Disk) = .empty,
     bloom: ?Str = null,
+    bloom_disk: ?Disk = null,
 
     fn deinit(idx: *Index) void {
+        if (idx.bloom_disk) |d| d.close();
         if (idx.bloom) |path| idx.a.free(path);
         for (idx.parts.items) |d| d.close();
         idx.parts.deinit(idx.a);
@@ -120,15 +123,19 @@ const Index = struct {
         };
         const part = try va.Partition.open(idx.a, d);
         defer part.deinit(idx.a);
-        for (part.arenas) |ar| {
-            const stop = try std.math.add(u64, idx.end, ar.head.size - 2 * ar.head.blocksize);
-            try idx.arenas.append(idx.a, .{ .arena = ar, .name = ar.head.name, .start = idx.end, .stop = stop });
-            idx.end = stop;
-        }
+        for (part.arenas) |*ar| try idx.attach(ar, false);
+    }
+    fn attach(idx: *Index, ar: *const va.Arena, live: bool) !void {
+        const stop = try std.math.add(u64, idx.end, ar.head.size - 2 * ar.head.blocksize);
+        try idx.arenas.append(idx.a, .{ .arena = ar.*, .live = if (live) ar else null, .name = ar.head.name, .start = idx.end, .stop = stop });
+        idx.end = stop;
     }
     fn configure(idx: *Index, path: Str) !void {
         const bytes = try Io.Dir.cwd().readFileAlloc(idx.io, path, idx.a, .limited(1024 * 1024));
         defer idx.a.free(bytes);
+        try idx.parseConfig(bytes, false);
+    }
+    fn parseConfig(idx: *Index, bytes: Str, live: bool) !void {
         var lines = mem.tokenizeScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             var words = mem.tokenizeAny(u8, mem.sliceTo(line, '#'), " \t\r");
@@ -140,7 +147,7 @@ const Index = struct {
             }
             if (!eq(key, "index") and !eq(key, "isect") and !eq(key, "arenas")) continue;
             const arg = words.next() orelse return error.BadConfig;
-            if (eq(key, "index")) idx.name = try ix.name(arg) else if (eq(key, "isect")) try idx.section(arg) else try idx.partition(arg);
+            if (eq(key, "index")) idx.name = try ix.name(arg) else if (eq(key, "isect")) try idx.section(arg) else if (!live) try idx.partition(arg);
         }
         if (idx.name[0] == 0 or idx.sections.items.len == 0 or idx.arenas.items.len == 0) return error.IncompleteConfig;
     }
@@ -271,18 +278,25 @@ fn number(record: *const Record, div: u64) u32 {
 
 // Recreate the legacy Venti Bloom bit layout from stored block scores.
 // Plan 9's implementation uses native-endian 32-bit words.
-fn populate(filter: ix.Bloom, data: []u8, records: []const Record) void {
-    const endian = @import("builtin").cpu.arch.endian();
+const endian = @import("builtin").cpu.arch.endian();
+fn positions(filter: ix.Bloom, score: vt.Score) [32]u32 {
     const mask: u32 = @intCast(@as(u64, filter.size) * 8 - 1);
+    var bits: [32]u32 = @splat(0);
+    var start = mem.readInt(u32, score[4..8], endian) ^ mem.readInt(u32, score[12..16], endian);
+    const stride = mem.readInt(u32, score[8..12], endian) ^ mem.readInt(u32, score[16..20], endian);
+    for (bits[0..filter.hashes]) |*bit| {
+        bit.* = @max(start, 128) & mask;
+        start +%= stride;
+    }
+    return bits;
+}
+fn setBit(word: *[4]u8, bit: u32) void {
+    mem.writeInt(u32, word, mem.readInt(u32, word, endian) | (@as(u32, 1) << @intCast(bit & 31)), endian);
+}
+fn populate(filter: ix.Bloom, data: []u8, records: []const Record) void {
     for (records) |*record| {
-        var start = mem.readInt(u32, record[4..8], endian) ^ mem.readInt(u32, record[12..16], endian);
-        const stride = mem.readInt(u32, record[8..12], endian) ^ mem.readInt(u32, record[16..20], endian);
-        for (0..filter.hashes) |_| {
-            const bit = @max(start, 128) & mask;
-            const word = data[(bit >> 5) * 4 ..][0..4];
-            mem.writeInt(u32, word, mem.readInt(u32, word, endian) | (@as(u32, 1) << @intCast(bit & 31)), endian);
-            start +%= stride;
-        }
+        const bits = positions(filter, record[0..20].*);
+        for (bits[0..filter.hashes]) |bit| setBit(data[(bit >> 5) * 4 ..][0..4], bit);
     }
     @memcpy(data[0..16], &filter.pack());
 }
@@ -312,8 +326,10 @@ fn process(idx: *Index, names: []const Str, want_bloom: bool) !void {
         if (end - start > sections[0].h.capacity()) return error.BucketFull;
         start = end;
     }
-    const bloom = if (want_bloom) try locked(idx.io, idx.bloom orelse return error.MissingBloom, !idx.readonly) else null;
-    defer if (bloom) |d| d.close();
+    const bloom = if (want_bloom) idx.bloom_disk orelse try locked(idx.io, idx.bloom orelse return error.MissingBloom, !idx.readonly) else null;
+    defer if (idx.bloom_disk == null) {
+        if (bloom) |d| d.close();
+    };
     var bits: []u8 = &.{};
     defer idx.a.free(bits);
     if (bloom) |d| {
@@ -401,3 +417,80 @@ pub fn maintain(io: Io, a: Alloc, cmd: @import("command.zig").Command, argv: Arg
     if (verbose) std.debug.print("{s}: index is correct\n", .{if (check) "checkindex" else if (build) "buildindex" else "syncindex"});
     return 0;
 }
+
+/// Store serializes prepare, arena append and commit under a single lock.
+/// Keep the section and filter files exclusively locked for its lifetime.
+pub const Online = struct {
+    idx: Index,
+    filter: ?ix.Bloom = null,
+    buf: []u8 = &.{},
+    target: ?Section = null,
+    off: u64 = 0,
+
+    pub fn open(io: Io, a: Alloc, config: Str, volumes: anytype) !Online {
+        var o = Online{ .idx = .{ .io = io, .a = a, .installed = true } };
+        errdefer o.deinit();
+        for (volumes) |vol| for (vol.part.arenas) |*ar| try o.idx.attach(ar, true);
+        try o.idx.parseConfig(config, true);
+        try o.idx.assign();
+        try o.idx.install(false);
+        if (o.idx.bloom) |path| {
+            const d = try locked(io, path, true);
+            o.idx.bloom_disk = d;
+            var header: [16]u8 = undefined;
+            try d.read(0, &header);
+            o.filter = try ix.Bloom.unpack(&header);
+        }
+        // Require an offline syncindex if the previous write was interrupted.
+        o.idx.readonly = true;
+        try process(&o.idx, &.{}, o.filter != null);
+        o.idx.readonly = false;
+        o.buf = try a.alloc(u8, o.idx.sections.items[0].h.block_size);
+        return o;
+    }
+    pub fn deinit(o: *Online) void {
+        o.idx.a.free(o.buf);
+        o.idx.deinit();
+    }
+    pub fn prepare(o: *Online, score: vt.Score) !void {
+        const div = ((@as(u64, 1) << 32) + o.idx.buckets - 1) / o.idx.buckets;
+        const id: u32 = @intCast(mem.readInt(u32, score[0..4], .big) / div);
+        for (o.idx.sections.items) |s| {
+            if (id < s.h.start or id >= s.h.stop) continue;
+            const off = try s.h.bucket(id);
+            try s.disk.read(off, o.buf);
+            const bucket = try ix.Bucket.open(o.buf, s.h.bucket_magic);
+            if (bucket.count >= s.h.capacity()) return error.BucketFull;
+            o.target = s;
+            o.off = off;
+            return;
+        }
+        return error.BadRange;
+    }
+    pub fn commit(o: *Online, ar: *const va.Arena, offset: u64, score: vt.Score, kind: u8, length: u16) !void {
+        const s = o.target orelse return error.BadRange;
+        o.target = null;
+        const address = for (o.idx.arenas.items) |range| {
+            if (range.live == ar) break range.start + offset;
+        } else return error.BadRange;
+        var bucket = try ix.Bucket.open(o.buf, s.h.bucket_magic);
+        try bucket.insert(.{ .score = score, .kind = kind, .length = length, .address = address, .blocks = @intCast((@as(u32, length) + va.Clump.size + 511) / 512) });
+        const io = o.idx.io;
+        try s.disk.source.file.writePositionalAll(io, o.buf, o.off);
+        try s.disk.source.file.sync(io);
+        if (o.filter) |f| {
+            const d = o.idx.bloom_disk.?;
+            const bits = positions(f, score);
+            for (bits[0..f.hashes]) |bit| {
+                const off = (bit >> 5) * 4;
+                if (off < 16) continue;
+                var word: [4]u8 = undefined;
+                try d.read(off, &word);
+                const old = word;
+                setBit(&word, bit);
+                if (!eq(&old, &word)) try d.source.file.writePositionalAll(io, &word, off);
+            }
+            try d.source.file.sync(io);
+        }
+    }
+};

@@ -364,17 +364,21 @@ Specify each regular partition file with an `arenas path` line and choose
 a listener with `addr address` or `-a`. Without either it listens on all
 IPv4 interfaces on port 17034. Use a private Unix socket or loopback
 address for local access. The server scans the clump log on startup
-to build an in-memory index and verifies each block on read. It does not
-use external index sections, Bloom filters or an HTTP interface.
+to build an in-memory index and verifies each block on read. With
+`index` and `isect` lines, the writable server also checks the on-disk
+index and optional `bloom` file before listening. This startup check has
+the memory requirements of `checkindex`. There is no HTTP interface.
 
-The default mode appends uncompressed blocks up to 56 KiB to standalone
+The default mode appends uncompressed blocks up to 56 KiB to
 regular-file partitions. Writes are deduplicated by score and block type.
 The server syncs the clump data and reverse directory before publishing
 the trailer. When the next clump cannot fit, it seals the full arena
 with its checksum and moves on to the next arena. It skips sealed arenas
-and stops writing after an I/O failure.
-Use `-r` for read-only access. Configurations containing `isect` or `bloom`
-require `-r`. Crash recovery is pending.
+and stops writing after an I/O failure. The server syncs configured
+index and Bloom updates before acknowledging a write. Use offline
+`syncindex` if an interrupted write left these files behind the arena log.
+Automatic crash recovery is pending. Use `-r` for read-only access
+without opening external indexes.
 
 `plan9.ventiIndex` encodes section headers, buckets, index entries and
 Bloom filter headers. The index formatters overwrite regular files.

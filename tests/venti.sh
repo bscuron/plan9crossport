@@ -18,7 +18,7 @@ cleanup() {
     rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac \
         "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena \
-        "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
+        "$tmp"/index.sock "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -122,6 +122,14 @@ cmp original index
 cp index original
 "$nine" venti/syncindex index.conf
 cmp original index
+"$nine" venti/venti -s -c index.conf -a "unix!$tmp/index.sock" &
+fs_pid=$!
+wait_socket index.sock
+printf 'indexed-block' | "$nine" venti/write -h "unix!$tmp/index.sock" >out
+kill "$fs_pid"
+wait "$fs_pid" 2>/dev/null || :
+fs_pid=
+"$nine" venti/checkindex index.conf
 "$nine" venti/rdarena -q mirror dst0 >arena
 "$nine" venti/wrarena -v arena >out
 grep -qx "$(cut -d: -f2 archive.vac)" out
