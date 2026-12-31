@@ -24,6 +24,7 @@ const api = struct {
     extern "kernel32" fn PeekNamedPipe(Handle, ?*anyopaque, u32, ?*u32, *u32, ?*u32) callconv(.winapi) i32;
     extern "kernel32" fn ReadFile(Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) i32;
     extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
     extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
 };
 // Quote for the Windows C runtime. Backslash runs are doubled before a
@@ -85,18 +86,23 @@ pub const Session = struct {
         // 9term owns rc's line editing. Give rc explicit streams so it
         // cannot inherit the console handles of the shell that ran rio.
         const pipes = interactiveRc(command) or wine or create == null or resize_fn == null or close == null;
+        // Allow conhost to write a complete startup frame before the
+        // application gets to its first read.
+        const pipe_size = 65536;
         var input: Handle = undefined;
         var reader: Handle = undefined;
-        if (api.CreatePipe(&reader, &input, null, 0) == 0) return error.InputPipe;
+        if (api.CreatePipe(&reader, &input, null, pipe_size) == 0) return error.InputPipe;
         defer _ = api.CloseHandle(reader);
         errdefer _ = api.CloseHandle(input);
         var output: Handle = undefined;
         var writer: Handle = undefined;
-        if (api.CreatePipe(&output, &writer, null, 0) == 0) return error.OutputPipe;
+        if (api.CreatePipe(&output, &writer, null, pipe_size) == 0) return error.OutputPipe;
         defer _ = api.CloseHandle(writer);
-        errdefer _ = api.CloseHandle(output);
         var console: ?Handle = null;
+        // On startup failure close the output reader before the console.
+        // Older Windows hosts wait synchronously for the final frame.
         errdefer if (console) |h| close.?(h);
+        errdefer _ = api.CloseHandle(output);
         var n: usize = 0;
         _ = api.InitializeProcThreadAttributeList(null, 1, 0, &n);
         if (n == 0) return error.AttributeList;
@@ -118,6 +124,7 @@ pub const Session = struct {
             startup.base.hStdError = writer;
         } else {
             var h: Handle = undefined;
+            if (@import("builtin").is_test) std.debug.print("ConPTY creating console\n", .{});
             if (create.?(.{ .x = @intCast(size.cols), .y = @intCast(size.rows) }, reader, writer, 0, &h) < 0) return error.CreatePseudoConsole;
             console = h;
             const pseudo_console = 0x00020016;
@@ -133,6 +140,7 @@ pub const Session = struct {
         const block = try vars.createWindowsBlock(a, .{});
         defer block.deinit(a);
         var process: win.PROCESS.INFORMATION = undefined;
+        if (@import("builtin").is_test) std.debug.print("ConPTY starting child\n", .{});
         if (!win.kernel32.CreateProcessW(null, line.ptr, null, null, if (pipes) .TRUE else .FALSE, .{ .create_no_window = pipes, .extended_startupinfo_present = true, .create_unicode_environment = true }, block.slice.ptr, null, &startup.base, &process).toBool()) return error.CreateProcess;
         _ = api.CloseHandle(process.hThread);
         return .{ .io = io, .child = process.hProcess, .input = input, .output = output, .console = console, .close = close, .resize_fn = resize_fn };
@@ -144,7 +152,10 @@ pub const Session = struct {
     pub fn deinit(s: *Session) void {
         _ = api.CloseHandle(s.input);
         _ = api.CloseHandle(s.output);
-        if (s.console) |h| s.close.?(h);
+        if (s.console) |h| {
+            if (@import("builtin").is_test) std.debug.print("ConPTY closing console\n", .{});
+            s.close.?(h);
+        }
         _ = api.CloseHandle(s.child);
     }
     fn write(s: *Session, bytes: Str) !void {
@@ -193,10 +204,22 @@ test "Windows process arguments preserve spaces, quotes and trailing slashes" {
     }
     try std.testing.expectEqualStrings("example.exe \"\" \"a b\\\\\" \"a\\\\\\\"b\" plain\\", out.buffered());
 }
+fn testEnvironment() !Env {
+    const t = std.testing;
+    var inherited = try t.environ.createMap(t.allocator);
+    defer inherited.deinit();
+    var env = Env.init(t.allocator);
+    errdefer env.deinit();
+    for ([_]Str{ "ComSpec", "Path", "SystemRoot", "TEMP", "TMP", "windir" }) |key| {
+        if (inherited.get(key)) |value| try env.put(key, value);
+    }
+    return env;
+}
+
 test "Windows terminal child output and environment" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const t = std.testing;
-    var env = Env.init(t.allocator);
+    var env = try testEnvironment();
     defer env.deinit();
     var child = try Session.start(t.io, t.allocator, &env, "", "9term", &.{ "cmd.exe", "/d", "/q", "/c", "echo", "%TERM_PROGRAM%" }, .{ .rows = 25, .cols = 80, .width = 720, .height = 440 });
     defer child.deinit();
@@ -205,10 +228,11 @@ test "Windows terminal child output and environment" {
 test "send a command through Windows terminal input" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const t = std.testing;
-    var env = Env.init(t.allocator);
+    var env = try testEnvironment();
     defer env.deinit();
     var child = try Session.start(t.io, t.allocator, &env, "", "9term", &.{ "cmd.exe", "/d", "/q" }, .{ .rows = 25, .cols = 80, .width = 720, .height = 440 });
     defer child.deinit();
+    std.debug.print("ConPTY sending commands\n", .{});
     try child.send("echo from-%TERM_PROGRAM%\nexit\n");
     try expectOutput(&child, "from-9term");
 }
@@ -216,18 +240,33 @@ fn expectOutput(child: *Session, expected: Str) !void {
     const t = std.testing;
     var result = Io.Writer.Allocating.init(t.allocator);
     defer result.deinit();
-    const start = Io.Timestamp.now(t.io, .awake);
-    while (start.durationTo(Io.Timestamp.now(t.io, .awake)).toMilliseconds() < 10000) {
-        if (!child.ready()) {
-            try Io.sleep(t.io, .fromMilliseconds(10), .awake);
+    // Wait for cmd to finish as well as seeing the reply. ConPTY may
+    // deliver the final frame shortly after the child process is signalled.
+    std.debug.print("ConPTY draining output\n", .{});
+    const start = api.GetTickCount64();
+    var found = false;
+    while (api.GetTickCount64() -% start < 10000) {
+        var count: u32 = 0;
+        const open = api.PeekNamedPipe(child.output, null, 0, null, &count, null) != 0;
+        if (open and count != 0) {
+            var buf: [4096]u8 = undefined;
+            const n = try child.read(&buf);
+            if (n == 0) break;
+            try result.writer.writeAll(buf[0..n]);
+            found = std.mem.find(u8, result.written(), expected) != null;
             continue;
         }
-        var buf: [4096]u8 = undefined;
-        const n = try child.read(&buf);
-        if (n == 0) break;
-        try result.writer.writeAll(buf[0..n]);
-        if (std.mem.find(u8, result.written(), expected) != null) return;
+        switch (api.WaitForSingleObject(child.child, 10)) {
+            0 => {
+                if (found) return;
+                if (!open) break;
+                try Io.sleep(t.io, .fromMilliseconds(10), .awake);
+            },
+            258 => continue, // WAIT_TIMEOUT
+            else => return error.ChildWaitFailed,
+        }
     }
+    if (found) return error.ChildDidNotExit;
     return error.NoConsoleOutput;
 }
 
