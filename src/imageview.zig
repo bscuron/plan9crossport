@@ -32,11 +32,11 @@ pub const Size = struct {
         return .{ .w = @intCast(w), .h = @intCast(h) };
     }
 };
-const View = struct {
+pub const View = struct {
     factor: i32 = 8,
     offset: d.Point = d.ZP,
     last: ?d.Point = null,
-    fn draw(v: View, s: Image, im: Image) void {
+    pub fn draw(v: View, s: Image, im: Image) void {
         const w = d.Dx(s.r);
         const h = d.Dy(s.r);
         const iw = d.Dx(im.r);
@@ -52,7 +52,7 @@ const View = struct {
             }
         }
     }
-    fn fit(v: *View, s: Image, im: Image) void {
+    pub fn fit(v: *View, s: Image, im: Image) void {
         v.factor = @max(1, @min(8, @min(@divTrunc(d.Dx(s.r) * 8, d.Dx(im.r)), @divTrunc(d.Dy(s.r) * 8, d.Dy(im.r)))));
         v.offset = d.ZP;
     }
@@ -188,7 +188,9 @@ pub fn rendered(io: Io, a: Alloc, env: *const Env, args: Args, out: *Io.Writer, 
     var data = Io.Writer.Allocating.init(a);
     defer data.deinit();
     const status = try render(io, a, args, &data.writer);
-    if (status == 0) _ = try display(io, a, env, title, data.written(), null);
+    if (status == 0) {
+        if (std.mem.eql(u8, title, "page") or std.mem.eql(u8, title, "psv")) try @import("pageview.zig").run(io, a, env, title, data.written(), args) else _ = try display(io, a, env, title, data.written(), null);
+    }
     return status;
 }
 test "fit, center and pan account for image origin" {

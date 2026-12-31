@@ -193,7 +193,7 @@ are separate processes and require an installation of their own.
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
 | Image viewing | Enable the graphical backend for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
-| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post, text2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images |
+| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post, text2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images. In a graphical window use button 2 for image operations, button 3 for pages or a number and Enter to jump |
 | `proof [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with Times fonts and vector graphics to a stream of compressed Plan 9 images |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
 | `hardcopy`, `printfont` and `psencoding` | Generate PostScript hardcopy programs or font specimens and select the default encoding |

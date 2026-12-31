@@ -27,6 +27,18 @@ static void key(Display *d, Window w, KeySym sym) {
     }
     XSendEvent(d,w,False,KeyPressMask,&e);
 }
+static void menu(Display *d,Window w,int button,int row){
+    XEvent e={0};
+    e.xbutton.type=ButtonPress;
+    e.xbutton.button=button;
+    e.xbutton.window=w;
+    e.xbutton.x=60;
+    e.xbutton.y=20;
+    XSendEvent(d,w,False,ButtonPressMask,&e);
+    e.xbutton.type=ButtonRelease;
+    e.xbutton.y+=18*row;
+    XSendEvent(d,w,False,ButtonReleaseMask,&e);
+}
 static void click(Display *d, Window w, int x, int y) {
     XEvent e = {0};
     e.xbutton.type = ButtonPress;
@@ -107,6 +119,15 @@ int main(int argc, char **argv){
                 unsigned long pixel=XGetPixel(im,0,0);
                 XDestroyImage(im);
                 if(pixel==(!strcmp(s,"gif") ? 0xff0000 : 0x68372b)){
+                    if(!strcmp(s,"page")){
+                        menu(d,w,3,1);
+                        menu(d,w,2,3);
+                        key(d,w,'w');
+                        key(d,w,'r');
+                        key(d,w,'2');
+                        key(d,w,0xff0d);
+                        key(d,w,'d');
+                    }
                     key(d,w,'n');
                     key(d,w,'p');
                     key(d,w,'q');
@@ -175,13 +196,15 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write(b'\x3b')
     import os
     for args in [["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
-        p=subprocess.Popen([sys.argv[1]]+args,env=dict(os.environ,PLAN9_DISPLAY="x11"))
+        p=subprocess.Popen([os.path.abspath(sys.argv[1])]+args,cwd=tmp,env=dict(os.environ,PLAN9_DISPLAY="x11"))
         try:
             subprocess.run([sys.argv[2],args[0]],check=True,timeout=5)
             assert p.wait(timeout=10)==0
         finally:
             if p.poll() is None: p.kill()
             p.wait()
+    rotated=open(tmp+'/canvas.2.bit','rb').read()
+    assert rotated.startswith(b'compressed\n') and list(map(int,rotated[23:71].split()))==[0,0,1,3]
     result=tmp+'/term'
     cmd='test -t 0 && test -t 1 && test -t 2 && stty size >"$1.before" && read word && stty size >"$1.after" && echo "$TERM $termprog $word" > "$1" && echo snapshot && "$2" wintext > "$1.view"'
 
