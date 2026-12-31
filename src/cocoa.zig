@@ -213,6 +213,7 @@ fn keys(w: *Cocoa, text: Str, command: bool) void {
     while (@import("utf.zig").decode(rest)) |r| {
         if (command) {
             if (r.value == 'q' or r.value == 'w') w.closed = true;
+            if (w.resizable and (r.value == 'c' or r.value == 'v' or r.value == 'x')) w.push(.{ .key = 0xf100 + @as(u32, r.value) });
             return;
         }
         w.push(.{ .key = key(r.value) });
