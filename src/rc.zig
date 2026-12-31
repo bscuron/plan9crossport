@@ -3,6 +3,7 @@ const Io = std.Io;
 const Str = []const u8;
 const Words = []const Str;
 const Alloc = std.mem.Allocator;
+const glob = @import("rcglob.zig");
 const Env = std.process.Environ.Map;
 
 fn eq(a: Str, b: Str) bool {
@@ -192,7 +193,7 @@ const Shell = struct {
                 i = end;
                 continue;
             }
-            const v = try sh.expand(w);
+            const v = try sh.expand(try glob.mark(sh.a, w));
             if (w.len > 0 and w[0] == '$' and i + 1 < words.len and eq(words[i + 1], "(")) {
                 const end = i + 1 + try closing(words[i + 1 ..]);
                 for (try sh.expandAll(words[i + 2 .. end])) |index| {
@@ -200,7 +201,7 @@ const Shell = struct {
                     if (n > 0 and n <= v.len) try list.append(sh.a, v[n - 1]);
                 }
                 i = end;
-            } else try list.appendSlice(sh.a, v);
+            } else if (eq(words[0], "~") and i >= 2) try list.appendSlice(sh.a, v) else for (v) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
         }
         return list.items;
     }
@@ -289,7 +290,7 @@ const Shell = struct {
             } else if (pair[1].len == 0 and words.len > 1 and eq(words[1], "(")) blk: {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.expandAll(words[2 .. n - 1]);
-            } else try sh.expand(pair[1]);
+            } else try sh.expandAll(&.{pair[1]});
             const old = try sh.get(pair[0]);
             try sh.vars.put(sh.a, pair[0], value);
             sh.status = 0;
@@ -340,7 +341,7 @@ const Shell = struct {
         } else if (eq(args[0], "~")) {
             sh.status = 1;
             if (args.len > 1) for (args[2..]) |pattern| {
-                if (glob(pattern, args[1])) {
+                if (glob.matches(pattern, args[1])) {
                     sh.status = 0;
                     break;
                 }
@@ -379,7 +380,7 @@ const Shell = struct {
                 if (is(word, &.{ "<", ">", ">>" })) {
                     i += 1;
                     if (i >= end) return error.Syntax;
-                    const paths = try sh.expand(rest[i]);
+                    const paths = try sh.expandAll(rest[i .. i + 1]);
                     if (paths.len != 1) return error.BadRedirect;
                     const path = try std.fs.path.resolve(sh.a, &.{ sh.cwd, paths[0] });
                     if (eq(word, "<")) {
@@ -442,28 +443,6 @@ const Shell = struct {
         }
     }
 };
-
-fn glob(pattern: Str, s: Str) bool {
-    var p: usize = 0;
-    var i: usize = 0;
-    var star: ?usize = null;
-    var mark: usize = 0;
-    while (i < s.len) {
-        if (p < pattern.len and pattern[p] == '*') {
-            p += 1;
-            star = p;
-            mark = i;
-        } else if (p < pattern.len and (pattern[p] == '?' or pattern[p] == s[i])) {
-            i += 1;
-            p += 1;
-        } else if (star) |restart| {
-            mark += 1;
-            i = mark;
-            p = restart;
-        } else return false;
-    }
-    return std.mem.trimStart(u8, pattern[p..], "*").len == 0;
-}
 
 pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
