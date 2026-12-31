@@ -34,6 +34,43 @@ with fixture["private_display"](root) as (screen, env, cwd):
         return sp.check_output([bin_dir / "9p", "read", "acme/" + leaf],
                                cwd=cwd, env=env, timeout=4).decode()
 
+    def test_named():
+        stored = cwd / "stored"
+        stored.write_bytes((cwd / "inbox").read_bytes().replace(b"Demo", b"Saved"))
+
+        def rootctl(data):
+            sp.run([bin_dir / "9p", "write", "mail/ctl"], input=data,
+                   env=env, cwd=cwd, timeout=5, check=True)
+
+        def subject(name):
+            return sp.run([bin_dir / "9p", "read", f"mail/{name}/1/subject"],
+                          env=env, cwd=cwd, timeout=5, stdout=sp.PIPE,
+                          stderr=sp.DEVNULL).stdout
+
+        def mailbox(name, *args):
+            mail = start("9", "Mail", *args)
+            wait_for(lambda: f"Mail/{name}/" in read("index"), "missing named mailbox")
+            row = next(line for line in read("index").splitlines() if f"Mail/{name}/" in line)
+            ident = row.split()[0]
+            wait_for(lambda: "Saved 2" in read(ident + "/body"), "wrong mailbox contents")
+            check(subject(name) == b"Saved 1", "wrong alias")
+            shot = screen.snapshot("named-" + name)
+            tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
+                    and shot.color(775, y-1) != "eaffff"]
+            screen.click(2, 16 + (read(ident + "/tag").index("Del") + 1)*9, tags[1]+7)
+            check(mail.wait(timeout=5) == 0, "named mailbox did not close")
+
+        rootctl(b"open stored")
+        mailbox("stored", "stored")
+        check(subject("stored") == b"Saved 1", "Mail closed shared store")
+        rootctl(b"close stored")
+        mailbox("archive", str(stored), "archive")
+        check(not subject("archive"), "Mail left its private alias open")
+        mailbox("mbox-0", str(stored), "mbox")
+        check(subject("mbox") == b"Demo 1", "Mail replaced existing name")
+        check(not subject("mbox-0"), "Mail left collision alias open")
+        print("Mail named store, path, alias and name collision passed")
+
     def test_watcher():
         (cwd / "rules").write_text("plumb to seemail\n")
         start("plumber", "-f", "-p", "rules")
@@ -190,6 +227,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "named":
+            test_named()
+            sys.exit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "watch":
             test_watcher()
             sys.exit(0)
