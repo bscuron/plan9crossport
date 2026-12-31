@@ -46,9 +46,9 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/9` | 1 | Partial (exports PLAN9 and prepends its bin directory for built-in and external commands, preserves later path entries. Bundled command aliases take precedence) |
 | `bin/9.rc` | 1 | Partial (executable and rc sourcing. Sourced aliases honor rc path order, direct invocation still uses the bundled command table) |
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
-| `bin/9c` | 1 | Partial (GNU and Clang drivers, diagnostic filtering and legacy hosts pending) |
+| `bin/9c` | 1 | Partial (host flags and diagnostic filtering compared with recording drivers, native legacy host builds pending) |
 | `bin/9fs` | 1 | Partial (existing service check, foreground bridge, preserves stale sockets) |
-| `bin/9l` | 1 | Partial (autolib dependencies, framework flags and explicit linking, X11 paths and platform diagnostics pending) |
+| `bin/9l` | 1 | Partial (host flags, runtime library paths and diagnostic filtering, autolib ordering and X11 paths pending) |
 | `bin/B` | 1 | Partial (sam pipe, local graphical sam socket and plumber) |
 | `bin/E` | 1 | Partial (wait for changes to first file using inode, size and mtime) |
 | `bin/Getdir` | 1 | Partial (literal directory tags, no shell evaluation) |
