@@ -318,3 +318,15 @@ redraws on resize. tests/faces.py uses a private Xvfb screen and three
 fabricated messages. It verifies reflow into two columns, shrinking
 below one cell, restoring three columns, and right-clicking the newly
 visible third sender.
+
+### Faces
+
+The installed tree lacks a faces executable. The reference for live updates
+is `src/cmd/faces/plumb.c` and `src/cmd/faces/main.c`. Run
+`python3 tests/faces.py zig-out` under Xvfb with XTest available.
+The test uses a private display, namespace and rule file. It checks mailbox
+filtering, two messages from the same sender, digest deduplication, deletion
+by path and digest, and the complete button-3 showmail frame. With `-h`,
+deleted entries remain visible but stop sending showmail, and button 1 clears
+the list. The Zig client also accepts notices from the default local
+`/mail/fs` mount and normalizes outgoing paths to `Mail/`.
