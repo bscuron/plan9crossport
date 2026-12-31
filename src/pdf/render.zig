@@ -166,32 +166,8 @@ const Page = struct {
         p.tm.translate(s.stretch * step, 0);
     }
     fn show(p: *Page, token: Str) !void {
-        if (token.len < 2) return error.InvalidString;
-        var s = token[1 .. token.len - 1];
-        if (token[0] == '<') {
-            var high: ?u8 = null;
-            for (s) |c| {
-                if (std.ascii.isWhitespace(c)) continue;
-                const nibble = try std.fmt.charToDigit(c, 16);
-                if (high) |first| {
-                    try p.showByte(first * 16 + nibble);
-                    high = null;
-                } else high = nibble;
-            }
-            if (high) |first| try p.showByte(first * 16);
-        } else if (token[0] == '(') {
-            while (s.len != 0) {
-                if (pdf.starts(s, "\\\r\n")) {
-                    s = s[3..];
-                    continue;
-                }
-                if (pdf.starts(s, "\\\n") or pdf.starts(s, "\\\r")) {
-                    s = s[2..];
-                    continue;
-                }
-                try p.showByte(try dpost.character(&s));
-            }
-        } else return error.InvalidString;
+        var bytes = try pdf.ByteString.init(token);
+        while (try bytes.next()) |c| try p.showByte(c);
     }
     fn op(p: *Page, key: Str, args: []const Str) !void {
         const s = &p.state;
@@ -527,4 +503,34 @@ test "axial PDF shading with separate RGB components and named color space" {
     var im = try mem.readmemimage(t.allocator, &r);
     defer im.deinit();
     for ([_]u32{ 76, 128, 179 }, 0..) |value, x| try t.expectEqual(value, im.pixel(draw.Pt(@intCast(x), 0)));
+}
+
+fn expectImageRow(contents: Str, objects: Str, expected: []const u8) !void {
+    const t = std.testing;
+    const input = try std.fmt.allocPrint(t.allocator, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 {d} 1]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</XObject<</Im 5 0 R>>/ColorSpace<</Pal 6 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n{d} 0 0 1 0 0 cm {s}\nendstream\nendobj\n{s}", .{ expected.len, expected.len, contents, objects });
+    defer t.allocator.free(input);
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for (expected, 0..) |value, x| try t.expectEqual(@as(u32, value), im.pixel(draw.Pt(@intCast(x), 0)));
+}
+
+test "PDF inline palettes decode literal and hex strings with reversed indexes" {
+    try expectImageRow("BI /W 4 /H 1 /BPC 2 /CS [/I /RGB 3 <000000 ff0000 00ff00 0000ff>] /D [3 0] ID \x1b EI", "", &.{ 29, 150, 76, 0 });
+    try expectImageRow("BI /W 4 /H 1 /BPC 2 /CS [/I /G 3 (\\000\\n\\)\\377)] ID \x1b EI", "", &.{ 0, 10, 41, 255 });
+}
+
+test "PDF indexed palette streams apply color keys before decoding" {
+    try expectImageRow("/Im Do", "5 0 obj<</Subtype/Image/Width 4/Height 1/BitsPerComponent 2/ColorSpace/Pal/Mask[0 1]/Decode[3 0]/Length 1>>stream\n\x1b\nendstream\nendobj\n" ++
+        "6 0 obj[/Indexed/DeviceGray 3 7 0 R]endobj\n" ++
+        "7 0 obj<</Filter/ASCIIHexDecode/Length 9>>stream\n104080E0>\nendstream\nendobj\n", &.{ 255, 255, 64, 16 });
+}
+
+test "PDF high depth samples and per-channel decode arrays" {
+    try expectImageRow("BI /W 3 /H 1 /BPC 16 /CS /G ID \x00\x00\x80\x00\xff\xff EI", "", &.{ 0, 128, 255 });
+    try expectImageRow("BI /W 2 /H 1 /BPC 8 /CS /RGB /D [1 0 0 1 0 1] ID \x00\x00\x00\xff\xff\x00 EI", "", &.{ 76, 150 });
 }

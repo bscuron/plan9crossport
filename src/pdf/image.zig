@@ -10,20 +10,104 @@ fn real(n: anytype) f64 {
     return @floatFromInt(n);
 }
 fn read(data: Str, index: usize, bits: u8) u32 {
+    if (bits == 16) return std.mem.readInt(u16, data[index * 2 ..][0..2], .big);
     const pos = index * bits;
     const shift: u3 = @intCast(8 - bits - pos % 8);
     const max = (@as(u32, 1) << @as(u5, @intCast(bits))) - 1;
-    return (@as(u32, data[pos / 8] >> shift) & max) * 255 / max;
+    return @as(u32, data[pos / 8] >> shift) & max;
 }
-fn grey(pixels: Str, index: usize, bits: u8, samples: usize) u32 {
-    const r = read(pixels, index, bits);
-    if (samples == 1) return r;
-    const g = read(pixels, index + 1, bits);
-    const b = read(pixels, index + 2, bits);
-    const value = (299 * r + 587 * g + 114 * b + 500) / 1000;
-    if (samples == 4) return 255 -| value -| read(pixels, index + 3, bits);
-    return value;
+
+fn grey(v: []const u8) u32 {
+    if (v.len == 1) return v[0];
+    var rgb: [3]u32 = .{ v[0], v[1], v[2] };
+    if (v.len == 4) for (&rgb) |*c| {
+        c.* = 255 -| c.* -| v[3];
+    };
+    return (299 * rgb[0] + 587 * rgb[1] + 114 * rgb[2] + 500) / 1000;
 }
+fn channels(name: Str) !usize {
+    if (eq(name, "/DeviceGray")) return 1;
+    if (eq(name, "/DeviceRGB")) return 3;
+    if (eq(name, "/DeviceCMYK")) return 4;
+    return error.UnsupportedColorSpace;
+}
+const Color = struct {
+    samples: usize = 1,
+    bits: u8,
+    palette: ?Str = null,
+    decode: [8]f64 = .{ 0, 1, 0, 1, 0, 1, 0, 1 },
+    key: ?[8]u32 = null,
+
+    fn load(p: anytype, meta: Str, mask: bool, bits: u8) !Color {
+        const doc = p.doc;
+        var result = Color{ .bits = bits };
+        const spaces = doc.resolve(get(p.resources, "/ColorSpace"));
+        var space = doc.resolve(get(meta, "/ColorSpace"));
+        if (get(spaces, space).len != 0) space = doc.resolve(get(spaces, space));
+        const max = (@as(u32, 1) << @as(u5, @intCast(bits))) - 1;
+        if (!mask and pdf.starts(space, "[")) {
+            var it = pdf.Lexer.array(space);
+            const kind = it.next() orelse return error.UnsupportedColorSpace;
+            if (!eq(kind, "/Indexed") and !eq(kind, "/I")) return error.UnsupportedColorSpace;
+            const n = try channels(expand(doc.resolve(it.value() orelse return error.InvalidPalette)));
+            const high = try std.fmt.parseInt(u8, doc.resolve(it.value() orelse return error.InvalidPalette), 10);
+            const lookup = it.value() orelse return error.InvalidPalette;
+            const palette = try p.a.alloc(u8, @as(usize, high) + 1);
+            if (pdf.ref(lookup)) |id| {
+                const obj = doc.objects.get(id) orelse return error.InvalidPalette;
+                if (obj.stream != null) {
+                    const data = try obj.contents(p.a);
+                    if (data.len < palette.len * n) return error.InvalidPalette;
+                    for (palette, 0..) |*c, i| c.* = @intCast(grey(data[i * n ..][0..n]));
+                    result.palette = palette;
+                }
+            }
+            if (result.palette == null) {
+                var bytes = try pdf.ByteString.init(doc.resolve(lookup));
+                for (palette) |*c| {
+                    var v: [4]u8 = undefined;
+                    for (v[0..n]) |*x| x.* = (try bytes.next()) orelse return error.InvalidPalette;
+                    c.* = @intCast(grey(v[0..n]));
+                }
+                result.palette = palette;
+            }
+            result.decode[1] = real(max);
+        } else if (!mask) result.samples = try channels(space);
+        const decode = doc.resolve(get(meta, "/Decode"));
+        if (decode.len != 0) {
+            var it = pdf.Lexer.array(decode);
+            for (result.decode[0 .. 2 * result.samples]) |*d| d.* = try pdf.num(it.next() orelse return error.InvalidDecode);
+            if (it.next() != null) return error.InvalidDecode;
+        }
+        const key = doc.resolve(get(meta, "/Mask"));
+        if (pdf.starts(key, "[") and pdf.ref(get(meta, "/SMask")) == null) {
+            result.key = @splat(0);
+            var it = pdf.Lexer.array(key);
+            for (result.key.?[0 .. 2 * result.samples]) |*k| k.* = try std.fmt.parseInt(u32, it.next() orelse return error.InvalidMask, 10);
+            if (it.next() != null) return error.InvalidMask;
+        }
+        return result;
+    }
+    fn value(c: *const Color, row: Str, x: usize) ?u32 {
+        const max = (@as(u32, 1) << @as(u5, @intCast(c.bits))) - 1;
+        var transparent = c.key != null;
+        var v: [4]u8 = undefined;
+        for (v[0..c.samples], 0..) |*component, i| {
+            const raw = read(row, x * c.samples + i, c.bits);
+            if (c.key) |k| transparent = transparent and raw >= k[2 * i] and raw <= k[2 * i + 1];
+            const lo = c.decode[2 * i];
+            const hi = c.decode[2 * i + 1];
+            const decoded = lo + real(raw) * (hi - lo) / real(max);
+            if (c.palette) |pal| {
+                if (transparent) return null;
+                return pal[@intFromFloat(@round(std.math.clamp(decoded, 0, real(pal.len - 1))))];
+            }
+            component.* = @intFromFloat(@round(std.math.clamp(decoded, 0, 1) * 255));
+        }
+        if (transparent) return null;
+        return grey(v[0..c.samples]);
+    }
+};
 fn expand(name: Str) Str {
     for ([_]struct { Str, Str }{
         .{ "/W", "/Width" },      .{ "/H", "/Height" },       .{ "/BPC", "/BitsPerComponent" }, .{ "/IM", "/ImageMask" },
@@ -59,9 +143,9 @@ fn paintData(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !void {
     if (width == 0 or height == 0 or width > 65536 or height > 65536) return error.InvalidImageSize;
     const mask = eq(get(meta, "/ImageMask"), "true");
     const bits = if (mask) 1 else try std.fmt.parseInt(u8, get(meta, "/BitsPerComponent"), 10);
-    if (bits != 1 and bits != 2 and bits != 4 and bits != 8) return error.UnsupportedImageDepth;
-    const space = p.doc.resolve(get(meta, "/ColorSpace"));
-    const samples: usize = if (mask or eq(space, "/DeviceGray")) 1 else if (eq(space, "/DeviceRGB")) 3 else if (eq(space, "/DeviceCMYK")) 4 else return error.UnsupportedColorSpace;
+    if (bits != 1 and bits != 2 and bits != 4 and bits != 8 and bits != 16) return error.UnsupportedImageDepth;
+    const color = try Color.load(p, meta, mask, bits);
+    const samples = color.samples;
     const stride = (width * samples * bits + 7) / 8;
     const result = try @import("filters.zig").decode(p.a, obj);
     var source = result.data;
@@ -110,8 +194,6 @@ fn paintData(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !void {
         top = @min(top, @as(i32, @intFromFloat(y)));
         bottom = @max(bottom, @as(i32, @intFromFloat(@ceil(y))));
     }
-    var decode = pdf.Lexer.array(get(meta, "/Decode"));
-    const invert = eq(decode.next() orelse "", "1");
     var y = top;
     while (y < bottom) : (y += 1) {
         var x = left;
@@ -123,8 +205,7 @@ fn paintData(p: anytype, obj: pdf.Object, tail: ?*pdf.Lexer) !void {
             if (!(tx >= 0 and ty >= 0 and tx < 1 and ty < 1)) continue;
             const sx: usize = @intFromFloat(tx * real(width));
             const sy: usize = @intFromFloat(ty * real(height));
-            const raw = grey(data[sy * stride ..], sx * samples, bits, samples);
-            const value = if (invert) 255 - raw else raw;
+            const value = color.value(data[sy * stride ..], sx) orelse continue;
             if ((!mask or value == 0) and @import("../scanclip.zig").visible(p.state.clip, x, y)) raster.image.put(draw.Pt(x, y), if (mask) p.state.fill else value);
         }
     }

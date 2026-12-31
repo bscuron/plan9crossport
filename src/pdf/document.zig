@@ -217,3 +217,61 @@ test "page trees follow Kids order and inherit media boxes" {
     try std.testing.expectEqualStrings("[0 0 612 792]", d.pages.items[0].box);
     try std.testing.expectEqual(@as(i32, 90), d.pages.items[1].rotate);
 }
+
+/// Iterate decoded bytes without allocating a second copy of a string.
+pub const ByteString = struct {
+    data: Str,
+    hex: bool,
+
+    pub fn init(token: Str) !ByteString {
+        if (token.len < 2) return error.InvalidString;
+        const hex = token[0] == '<' and token[token.len - 1] == '>';
+        if (!hex and !(token[0] == '(' and token[token.len - 1] == ')')) return error.InvalidString;
+        return .{ .data = token[1 .. token.len - 1], .hex = hex };
+    }
+    pub fn next(it: *ByteString) !?u8 {
+        const s = &it.data;
+        if (it.hex) {
+            var high: ?u8 = null;
+            while (s.len > 0) {
+                const c = s.*[0];
+                s.* = s.*[1..];
+                if (c == 0 or std.ascii.isWhitespace(c)) continue;
+                const nibble = try std.fmt.charToDigit(c, 16);
+                if (high) |h| return h | nibble;
+                high = nibble << 4;
+            }
+            return high;
+        }
+        while (s.len > 0) {
+            if (starts(s.*, "\\\r\n")) {
+                s.* = s.*[3..];
+                continue;
+            }
+            if (starts(s.*, "\\\n") or starts(s.*, "\\\r")) {
+                s.* = s.*[2..];
+                continue;
+            }
+            if (s.*[0] == '\r') {
+                s.* = s.*[if (starts(s.*, "\r\n")) @as(usize, 2) else 1..];
+                return '\n';
+            }
+            if (s.len >= 2 and s.*[0] == '\\') {
+                const escaped: ?u8 = switch (s.*[1]) {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => 8,
+                    'f' => 12,
+                    else => null,
+                };
+                if (escaped) |c| {
+                    s.* = s.*[2..];
+                    return c;
+                }
+            }
+            return try @import("../postscript/dpost.zig").character(s);
+        }
+        return null;
+    }
+};
