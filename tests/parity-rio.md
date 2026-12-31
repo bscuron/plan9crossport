@@ -1,0 +1,30 @@
+# Rio client comparisons
+
+Run `python3 tests/rio-clients.py "$PLAN9"` and
+`python3 tests/rio-clients.py zig-out` on X11. The harness compiles
+throwaway Xlib clients and uses isolated Xvfb displays. The installed
+reference was plan9port at `5eb5c9fa`.
+
+* RIO-01, 05 and 18. The reference consumed the first button 1 or 2
+  click on an inactive client. Button 3 opened the manager menu.
+  The port used to pass clicks through. The focus probe checks the
+  target and received input, including Alt-Tab and Shift-Alt-Tab.
+* RIO-02 through 04. Hide requires a release on the chosen client.
+  Delete asks a cooperating client to close. Shift-Delete and Delete
+  on a client without WM_DELETE_WINDOW disconnect it. The previous
+  DestroyWindow implementation left the X connection alive.
+* RIO-08. A stationary border click or a wheel tick should leave the
+  client rectangle unchanged. Test the border separately from an
+  intentional drag.
+* RIO-09 and 16. Hide one of two clients and issue restart. It should
+  remain hidden. Repeat with SIGTERM and SIGKILL. Both clients should
+  be visible after the manager exits. Both managers passed after the
+  port added shutdown handling and X save sets.
+* RIO-17 remains unconfirmed. A client advertising WM_TAKE_FOCUS
+  received no such message from the reference in the focus probe.
+  This test did not justify changing delivery.
+* RIO-W1. The Windows controller moves a client and restarts the manager.
+  Wine originally reported a 630×790 tiled client in place of the
+  202×132 moved rectangle. The controller now checks the entire moved
+  rectangle before requesting Tile. The test restricts adoption of
+  independent clients to its own helper process.
