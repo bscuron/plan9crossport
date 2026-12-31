@@ -662,6 +662,8 @@ const Host = struct {
         w.* = .{ .id = id, .number = number, .doc = doc };
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
+        const end = w.tag.items.len - w.bar();
+        w.tag_dot = .{ .start = end, .end = end };
         try h.order.ensureUnusedCapacity(h.a, 1);
         try h.windows.append(h.a, w);
         h.order.appendAssumeCapacity(w);
@@ -1791,7 +1793,7 @@ const View = struct {
             return v.selectedCommand(w, needle);
         }
         if (index == 0 and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
-        if (index == 0 and v.warning.len != 0) {
+        if (index == 0 and v.warning.len != 0 and !eq(v.warning, "Dirty")) {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
         }
@@ -1799,11 +1801,12 @@ const View = struct {
             const begin = runes(visible_text[0..tagstate.dot.start -| tagstate.origin]);
             const end = runes(visible_text[0..tagstate.dot.end -| tagstate.origin]);
             f.select(begin, end);
-        } else if (active) {
-            const pos = runes(visible_text[0 .. v.cursor - tagstate.origin]);
+        } else {
+            const cursor = if (active) v.cursor else tagstate.dot.start;
+            const pos = runes(visible_text[0..cursor -| tagstate.origin]);
             f.select(pos, pos);
         }
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF }, active);
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF }, tagstate.dot.start >= tagstate.origin);
     }
     fn tag(v: *View, i: usize, band: Band, w: *Window, hit: ?draw.Point) !void {
         var rect = v.area(i, band, w);
@@ -1908,19 +1911,17 @@ const View = struct {
             v.sweep = Sweep.start(w, true, at, v.buttons, v.shift);
             return;
         }
-        const caret = v.header == null and v.tagging and w.id == v.focus;
-        if (w.tag_dot.start != w.tag_dot.end) {
-            const base = w.bar();
-            const start = begin + runes(w.tag.items[w.name_len .. base + w.tag_dot.start]);
-            f.select(start, start + runes(w.tag.items[base + w.tag_dot.start .. base + w.tag_dot.end]));
-        } else if (caret) {
-            const base = w.bar();
-            v.clampTag(w.tag.items[base..]);
-            const pos = begin + runes(w.tag.items[w.name_len .. base + v.cursor]);
-            f.select(pos, pos);
-        }
+        const base = w.bar();
+        const active = v.header == null and v.tagging and w.id == v.focus;
+        if (active) v.clampTag(w.tag.items[base..]);
+        const selection = w.tag_dot;
+        const q0 = if (active and selection.start == selection.end) v.cursor else selection.start;
+        const q1 = if (selection.start == selection.end) q0 else selection.end;
+        const start = begin + runes(w.tag.items[w.name_len..@min(w.tag.items.len, base + q0)]);
+        const end = begin + runes(w.tag.items[w.name_len..@min(w.tag.items.len, base + q1)]);
+        f.select(start, end);
         const sweeping = if (v.sweep) |s| s.highlight(w, true, &f, begin) else null;
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = sweeping orelse 0x9eeeeeFF, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, caret and sweeping == null);
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = sweeping orelse 0x9eeeeeFF, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and start <= f.count());
     }
     fn sortColumn(v: *View) !void {
         var list: std.ArrayList(*Window) = .empty;
@@ -2174,7 +2175,7 @@ const View = struct {
                 defer f.deinit();
                 const end = advance(w.doc.body.items, w.origin, f.count());
                 const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false, &f, 0) else null;
-                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = sweeping orelse 0xeeee9eff, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and w == active and !v.tagging and w.dot.start >= w.origin and w.dot.start <= end);
+                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = sweeping orelse 0xeeee9eff, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
                 const total = @max(1, w.doc.body.items.len);
@@ -2476,6 +2477,11 @@ const View = struct {
         const dot = if (v.header) |index| &v.host.headers[index].dot else &w.tag_dot;
         const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.tag.items[w.bar()..] else v.entry.items;
         var selection: Range = zero;
+        // Text objects keep separate selections when typing focus moves.
+        const editing_tag = v.tagging;
+        defer if (editing_tag and dot.start == dot.end) {
+            dot.* = .{ .start = v.cursor, .end = v.cursor };
+        };
         if (v.tagging) {
             v.clampTag(text);
             selection = dot.*;
@@ -4553,4 +4559,35 @@ test "addressed Acme filters scope editout to one window and one command" {
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
     try t.expect(w.edit_busy);
     try t.expectEqual(0, w.edit_output.?.items.len);
+}
+
+test "Acme displays tag and body carets at the same time through focus changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try v.key(' ');
+    const y = 2 * v.top;
+    const bx = View.gutter + try font.stringWidth(" ");
+    const tx = View.gutter + try font.stringWidth(w.tag.items);
+    try v.paint();
+    try t.expectEqual(0, v.target.pixel(draw.Pt(tx, y + 5)));
+    try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
+    try v.mouse(.{ .buttons = 1, .x = tx + 5, .y = y + 4, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = tx + 5, .y = y + 4, .time = 2 });
+    try v.key(' ');
+    try v.paint();
+    const tx2 = View.gutter + try font.stringWidth(w.tag.items);
+    try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
+    try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
+    try v.key(27);
+    try v.paint();
+    try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
+    try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
 }
