@@ -61,6 +61,7 @@ pub const Command = enum {
     LOCK,
     UNLOCK,
     lp,
+    page,
     proof,
     tr2post,
     psdownload,

@@ -209,7 +209,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
-| `src/cmd/page` | 15 | Pending |
+| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP and troff streams, reversal and resolution. PostScript, PDF, DVI, other formats and interactive viewing pending) |
 | `src/cmd/paint` | 3 | Pending |
 | `src/cmd/pbd.c` | 1 | Pending |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
