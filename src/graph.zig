@@ -94,6 +94,7 @@ const Axis = struct {
     }
 
     fn limits(axis: *Axis) !void {
+        if (!std.math.isFinite(axis.low) or !std.math.isFinite(axis.high)) return error.BadArgument;
         if (axis.step_given) {
             if ((axis.high - axis.low) * axis.step <= 0) return error.BadArgument;
             return;
@@ -399,7 +400,8 @@ const Input = struct {
         in.space();
         const number_text = @import("atof.zig").prefix(in.text, false);
         const value = std.fmt.parseFloat(f32, number_text) catch return null;
-        if (!std.math.isFinite(value)) return null;
+        // scanf consumes a decimal that overflows float. A fixed axis
+        // clips this point and starts a fresh segment at the next pair.
         in.text = in.text[number_text.len..];
         return value;
     }
@@ -495,4 +497,12 @@ test "graph leaves incomplete exponents for labels and parses option prefixes" {
     try std.testing.expectEqual(6, input.number().?);
     try std.testing.expectEqual(80, input.number().?);
     try std.testing.expectEqualStrings("label", input.label().?);
+}
+
+test "graph consumes overflowing coordinates and resumes on fixed axes" {
+    var input = Io.Reader.fixed("0 0\n1 1\n2 1e100\n3 3\n4 4\n");
+    var buf: [512]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try draw(std.testing.allocator, &.{ "-x", "0", "5", "-y", "0", "5", "-g", "0" }, &input, &out);
+    try std.testing.expectStringEndsWith(out.buffered(), "m 200 200\nv 960 960\nm 2480 2480\nv 3240 3240\npe solid\ncl\n");
 }

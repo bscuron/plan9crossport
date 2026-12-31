@@ -73,6 +73,15 @@ jobs:
           sh tests/install.sh
           sh tests/src.sh
           python3 tests/windows.py --host zig-out
+      - name: Local 9P descriptors and FUSE protocol replay
+        if: runner.os != 'Windows'
+        timeout-minutes: 3
+        env:
+          TMPDIR: /tmp
+        run: |
+          python3 tests/9p-console.py
+          python3 tests/9pserve.py
+          python3 tests/fuse.py
       - if: runner.os == 'Windows' && matrix.suite != 'unit'
         run: python tests/ci.py python tests/windows.py zig-out
       - name: Windows rio with maximized Chrome

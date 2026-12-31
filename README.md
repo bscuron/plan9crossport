@@ -234,7 +234,7 @@ are separate processes and require an installation of their own.
 | `xshove [-s screen] [window rectangle]` | List local X11 or Windows applications and adjust matching windows by ID, class or instance. Windows uses outer window bounds. With `-s`, screen 0 is primary and coordinates are relative to the selected display. Without it, coordinates span the desktop |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
-| `9term [-aclsw] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. Use -l for a login shell (on Windows, configure SHELL with a shell accepting -i -l). Use -w for the rio font and layout. rio -s starts 9term with automatic scrolling. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Click in previous output to edit the transcript locally. Click at the end to resume typing input for the child. Ctrl-A and Ctrl-E move to the start and end of the input line. Ctrl-U erases back to the line start and Ctrl-W erases a word. Ctrl-F or Insert completes filenames. The mouse wheel scrolls one line by default. Set `mousescrollsize` to a line count or a percentage such as `50%` for half a page. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
+| `9term [-aclsw] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. Use -l for a login shell (on Windows, configure SHELL with a shell accepting -i -l). Use -w for the rio font and layout. rio -s starts 9term with automatic scrolling. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Click in previous output to edit the transcript locally. Click at the end to resume typing input for the child. Ctrl-A and Ctrl-E move to the start and end of the input line. Ctrl-U erases back to the line start and Ctrl-W erases a word. Erase keys stop at the first visible character. Home and End stop at the last typed line when it lies between the current view and the corresponding end of the transcript. Ctrl-F or Insert completes filenames. The mouse wheel scrolls one line by default. Set `mousescrollsize` to a line count or a percentage such as `50%` for half a page. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
 | `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q then Enter to exit. To export, type `> topng > paint_drawing.png` in the purple Cmd box and press Enter. Escape clears the text, then dismisses an empty box |
 | `ico [-dm] [-W size] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) or build an indexed icon collection. With graphics enabled, right-click for write image or write mask and right-click a thumbnail to save it. Scroll to view more icons |
 | `jpg [-39cdefFJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures, paired fields and concatenated field movies, with YCbCr or RGB dithering. Use -F for streaming field pairs. Space pauses or resumes playback and n advances one frame while paused |
@@ -319,7 +319,7 @@ are separate processes and require an installation of their own.
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
-| `9pserve [-nuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
+| `9pserve [-lnuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
 | `Netfiles [-9D]` | Listen on the plumber’s `netfileedit` port for `/n/service/path`, open files and directories in Acme, follow relative paths, and Get or Put files on named 9P services. Put uses the current tag name and creates missing files in existing directories |
 | `netfileget [-d] system path`, `netfileput system path`, `netfilestat system path` | Read, list, create, replace or classify paths on a named 9P service |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
@@ -494,7 +494,7 @@ Hold the right mouse button on the background and release over a menu item.
 A plain right-click in 9term text leaves the terminal unobscured.
 Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
-Press Escape in 9term to hold typed input. The active frame turns dark
+Press Escape in 9term to hold typed input. Press it again to release the input. The active frame turns dark
 blue. Press Escape again to send complete lines and resume normal input.
 The `-term` option sets a different command line.
 
@@ -919,8 +919,14 @@ so a blocking file read can stall all clients. On a Unix socket listener,
 `9pserve` can translate a local openfd request into ordinary 9P file operations
 even when the upstream service lacks descriptor support. The descriptor
 retains its file after the client disconnects. Run `python3 tests/9pserve.py`
-to exercise this with a temporary ramfs. In-flight flush, preauthenticated
-attach and log files remain pending.
+to exercise this with a temporary ramfs. In-flight flush and preauthenticated
+attach remain pending.
+
+Use `9pserve -v` for connection diagnostics and `-vv` for request names and
+tags. The `verbose9pserve` environment variable sets the initial verbosity
+level. With `-l`, diagnostics go to a fresh log at the listener address
+plus `.log`, dropping the `unix!` prefix. For example, `-lvv unix!/tmp/p9`
+writes to `/tmp/p9.log`. The log omits message payloads.
 
 `srv` runs in the foreground and shares its upstream stream through the
 same bridge as `9pserve`. Local Unix clients can use `9p readfd` and

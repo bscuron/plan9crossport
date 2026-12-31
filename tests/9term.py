@@ -69,7 +69,9 @@ def transcript(prefix):
         controls = b"HELLO\x1b[32mword\x1b[m\nabc\b!\nX\n\bY\n"
         (cwd / "lines").write_bytes(lines + controls + b"\x1b];work/-host\x07")
         script = ("quote1 >empty && cat lines && sleep 1 && wintext >seen && quote1 >last && "
-                  "quote1 echo >commands && quote2 echo >result 2>command && touch ready")
+                  "quote1 echo >commands && quote2 echo >result 2>command && "
+                  "stty -opost && printf 'first\\r' && sleep .4 && "
+                  "printf 'second\\r\\r\\nthird\\rX\\n' && sleep .4 && wintext >returns && touch ready")
         proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
                          record_listener + script + wait_for_done],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
@@ -87,6 +89,8 @@ def transcript(prefix):
             check((cwd / "command").read_bytes() == b"\t echo one\n", "Unexpected quote2 diagnostic")
             expected = lines + b"HELLO\x1b[32mword\x1b[m\nab!\nXY\n"
             check((cwd / "seen").read_bytes() == expected, "wintext changed scrollback or control bytes")
+            check((cwd / "returns").read_bytes() == expected + b"first\nsecond\nX\n",
+                  "Carriage returns changed across or within PTY writes")
             listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
             window = C.c_ulong(int(listing.split()[0], 16))
             check(listing.split()[2:4] == [b"9term", b"9term"], "WM_CLASS changed with the label")
@@ -339,6 +343,52 @@ def cooked_input(prefix):
 
 def thumb_top(im):
     return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
+
+
+def erase(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        script = ("stty -echo; while [ ! -f trigger ]; do sleep .1; done; "
+                  "wintext >seen")
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "108x47", "/bin/sh", "-c",
+                         record_listener + script + wait_for_done], cwd=cwd, env=env,
+                        stdin=sp.DEVNULL)
+        try:
+            time.sleep(.8)
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+
+            def thumb(stage, expected):
+                time.sleep(.2)
+                top = thumb_top(screen.snapshot("erase-" + stage))
+                check(top == expected, f"Unexpected scrollbar after {stage}, got {top}")
+
+            screen.type("abcdefghij" * 3 + "abcdefg")
+            thumb("wrapped", 38)
+            control(screen, "h")
+            thumb("backspace", 38)
+            control(screen, "u")
+            thumb("line", 38)
+            screen.escape()
+            thumb("hold", 38)
+            (cwd / "trigger").touch()
+            for _ in range(50):
+                if (cwd / "seen").exists() and (cwd / "seen").read_bytes():
+                    break
+                time.sleep(.1)
+            check((cwd / "seen").read_bytes() == b"abcdefghij" * 3 + b"a", "Ctrl-U crossed the frame origin")
+            control(screen, "e")
+            thumb("motion", 44)
+            screen.type("xy")
+            thumb("typed", 43)
+            control(screen, "w")
+            thumb("word", 43)
+            screen.type("z")
+            thumb("again", 44)
+        finally:
+            (cwd / "trigger").touch()
+            finish(proc, cwd)
 
 
 def scrollbar(screen):
@@ -602,6 +652,7 @@ if __name__ == "__main__":
         held_input(root)
         held_input(root, raw_send=True)
         cooked_input(root)
+        erase(root)
         plumbing(root)
         raw_input(root)
         raw_input(root, custom_interrupt=True)

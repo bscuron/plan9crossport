@@ -1201,21 +1201,62 @@ pub const AcmeNested = struct {
     pub const Filter = struct { where: Range, command: Str, op: u8 };
     fn append(plan: *AcmeNested, a: Alloc, op: u8, where: Range, operand: Str) !void {
         if (plan.op == 'e' or (op == 'e' and plan.ranges.items.len != 0)) return error.MixedCommands;
-        // Exports can overlap replacements. Other addresses must be
-        // ordered within the original text, before any side effects run.
-        if (op != '>' and op != 'w') {
-            if (plan.replacement_end > where.start) return error.Sequence;
-            plan.replacement_end = where.end;
-        }
         try plan.ranges.append(a, .{ .op = op, .where = where, .command = operand });
     }
     pub fn hasShell(plan: AcmeNested) bool {
         return plan.op == '<' or plan.op == '>' or plan.op == '|';
     }
-    replacement_end: usize = 0,
+    pub fn unordered(ops: []const Filter) bool {
+        var end: usize = 0;
+        for (ops) |item| {
+            if (item.op == '>' or item.op == 'w') continue;
+            if (item.where.start < end) return true;
+            end = item.where.end;
+        }
+        return false;
+    }
     op: u8 = 0,
     arg: Str = "",
     ranges: std.ArrayList(Filter) = .empty,
+};
+
+/// Consume external results in command order. Ordered replacements can
+/// stream directly, while overlapping ones need the original rune addresses.
+pub const AcmeLog = struct {
+    arena: Alloc,
+    original: Str,
+    out: Io.Writer.Allocating,
+    pos: usize,
+    dot: Range = span(0, 0),
+    reverse: bool,
+    changes: std.ArrayList(Change) = .empty,
+
+    pub fn init(a: Alloc, original: Str, start: usize, ops: []const AcmeNested.Filter) AcmeLog {
+        return .{ .arena = a, .original = original, .out = .init(a), .pos = start, .reverse = AcmeNested.unordered(ops) };
+    }
+    pub fn replace(log: *AcmeLog, r: Range, prefix: Str, bytes: Str) !void {
+        if (log.reverse) {
+            const text = try std.mem.concat(log.arena, u8, &.{ prefix, bytes });
+            try log.changes.append(log.arena, .{ .range = r, .text = text });
+            return;
+        }
+        try log.out.writer.writeAll(log.original[log.pos..r.start]);
+        const start = log.out.written().len;
+        try log.out.writer.writeAll(prefix);
+        try log.out.writer.writeAll(bytes);
+        log.dot = span(start, log.out.written().len);
+        log.pos = r.end;
+    }
+    pub fn finish(log: *AcmeLog, end: usize) !Str {
+        if (log.reverse) {
+            var e = Editor{ .a = log.arena, .out = &log.out.writer, .text = log.original, .changes = log.changes, .dot = log.dot };
+            const result = try e.applyUnordered();
+            log.dot = e.dot;
+            return result;
+        }
+        try log.out.writer.writeAll(log.original[log.pos..end]);
+        return log.out.written();
+    }
 };
 
 pub const AcmeFile = struct {
@@ -1254,6 +1295,8 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         };
     }
     for (files, editors) |*f, *e| {
+        if (!e.unordered and AcmeNested.unordered(f.nested.ranges.items))
+            try output.writer.writeAll("warning: changes out of sequence\n");
         f.text = e.text;
         f.dot = e.dot;
     }

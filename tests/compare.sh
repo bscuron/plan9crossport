@@ -471,6 +471,9 @@ printf 'm+s\nm\n0 s\n?\n' > "$tmp/input"
 compare units -v "$tmp/lines"
 printf 'bad bad bad bad bad bad\n' > "$tmp/input"
 compare units "$tmp/lines"
+printf 'm #\nkilom 2 m\nΩ #\n' > "$tmp/lines"
+printf 'millim +\nmillim +\nkilonames +\nkilonames +\nΩs\nkilom\nm\n' > "$tmp/input"
+compare units -v "$tmp/lines"
 printf 'm #\nbig 1e295 m\nsmall 1e-295 m\n' > "$tmp/lines"
 printf 'yottabig\nyottabig\nm\nyoctosmall\nyoctosmall\nm\n' > "$tmp/input"
 compare units "$tmp/lines"
@@ -482,6 +485,8 @@ printf "0 1 2\\n1 2 3\\n2 4 8\\n" > "$tmp/input"
 compare graph -o 2 -m -1 -p rb
 printf '1 1\n2 2\n5.2.4\n6 6\n' > "$tmp/input"
 compare graph -p -g1suffix -w 1.25in -x +1s 7x
+printf '0 0\n1 1\n2 1e100\n3 3\n4 4\n' > "$tmp/input"
+compare graph -x 0 5 -y 0 5 -g 0
 compare hoc -e "x=2" -e "x^3" -e "_+1"
 compare hoc -e "func fac(n) if(n<=1) return 1 else return n*fac(n-1)" -e "fac(10)"
 compare hoc -e "for(i=1;i<=3;i++) print i"
@@ -576,6 +581,14 @@ compare mapd rectangular 0 -m -g -b -o 90N 0E -s3 -t -
 printf 'o\nra -8192 -8192 8192 8192\n:cross\nm -10 0\nv 10 0\nm 0 -10\nv 0 10\ncl\n' > "$tmp/created"
 printf '0 0 :cross\n10 20 !cross 2\n20 30:cross\n40 50\n:cross\n12 8 :unknown\n' > "$tmp/input"
 compare mapd rectangular 0 -m -g -b -y "$tmp/created" -t -
+compare mapd mercator -m -g -b -y "$tmp/absent"
+printf 'o open\nra 0 0 100 100\n:cross\nm0 0v.125 .125m.1 .2 v.1 .3\n:cross\n1 2\ncl close\n' > "$tmp/created"
+compare mapd perspective 2 -v -m -g -b -y "$tmp/created" -t -
+compare mapd rectangular 0 -m -g -b -y "$tmp/absent" -y "$tmp/created" -t -
+printf 'ra 0 0 0 0\n' > "$tmp/created"
+compare mapd mercator -m -g -b -y "$tmp/created"
+printf 'm 0 0\n' > "$tmp/created"
+compare mapd mercator -m -g -b -y "$tmp/created"
 printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
 compare mapd albers 28 45 -m -g 30 -b -t -
 compare mapd mecca 30 -m -g
@@ -599,6 +612,10 @@ compare astro -dlo
 compare astro -dl -c 2 -C .25
 printf '2024 4 8 18h 00m\n40N 74W 0m\n' > "$tmp/input"
 compare astro -djpl -c 0x2 -C .25d
+printf '2024 4 8 0 0\n40.0000 74.0000 100' > "$tmp/input"
+compare astro -djpl
+printf '2024 4 8 0 0\n40\r74 80 10\n' > "$tmp/input"
+compare astro -djpl
 printf 'intro\n.PS\nA: box "start"; arrow; circle fill\n.PE\n.PS\narc; spline right 1 then up 1\n.PE\n' > "$tmp/input"
 compare pic
 compare svgpic

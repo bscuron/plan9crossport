@@ -41,6 +41,15 @@ def exercise(server, reference=False):
     opened = request(35, folder, pack("<IIII", 2, 0o644, 0, 0) + b"data\0")
     assert len(opened) == 144
     file, fh = number_at(opened), number_at(opened, 128)
+    assert request(17) == bytes(80)
+    request(27, file, bytes(8), status=-20)
+    request(14, folder, pack("<II", 1, 0), status=-21)
+    request(14, 0xdead, bytes(8), status=-116)
+    request(34, file, pack("<II", 8, 0), status=-22)
+    request(34, 0xdead, bytes(8), status=-116)
+    for mask in range(8):
+        request(34, folder, pack("<II", mask, 0))
+        request(34, file, pack("<II", mask, 0), status=-13 if mask in (1, 5) else 0)
     payload = bytes(range(256)) * 80
     io = pack("<QQIIQQ", fh, 0, len(payload), 0, 0, 0)
     assert number_at(request(16, file, io + payload)) == len(payload)
@@ -58,6 +67,7 @@ def exercise(server, reference=False):
     assert not request(20, file, pack("<QII", fh, 0, 0))
     request(20, file, pack("<QII", 0xdead, 0, 0), status=-116)
     assert request(15, file, io) == payload
+    request(12, folder, pack("<Q", folder) + b"data\0some/other\0", status=-2)
     request(12, folder, pack("<Q", 1) + b"data\0other\0", status=-18)
     request(12, folder, pack("<Q", folder) + b"data\0missing", status=-22)
     request(12, folder, pack("<Q", folder) + b"data\0new\0")

@@ -79,39 +79,98 @@ const File = struct {
 const Vertex = struct { x: f64, y: f64, move: bool };
 const Symbol = std.ArrayList(Vertex);
 
+const SymbolInput = struct {
+    rest: Str,
+
+    fn skip(input: *SymbolInput) void {
+        input.rest = std.mem.trimStart(u8, input.rest, &std.ascii.whitespace);
+    }
+
+    fn word(input: *SymbolInput, limit: usize) Str {
+        input.skip();
+        const end = @min(limit, std.mem.findAny(u8, input.rest, &std.ascii.whitespace) orelse input.rest.len);
+        const result = input.rest[0..end];
+        input.rest = input.rest[end..];
+        return result;
+    }
+
+    fn coordinate(input: *SymbolInput) !f64 {
+        input.skip();
+        const token = numeric.prefix(input.rest, false);
+        const value = number(token) catch return error.SymbolSyntax;
+        input.rest = input.rest[token.len..];
+        return value;
+    }
+};
+
 fn parseSymbols(m: *Map, path: Str) !void {
-    const contents = try Io.Dir.cwd().readFileAlloc(m.io, path, m.a, .unlimited);
-    var words = std.mem.tokenizeAny(u8, contents, " \t\r\n");
-    var factor: f64 = 8192;
-    var symbol: ?*Symbol = null;
+    const contents = Io.Dir.cwd().readFileAlloc(m.io, path, m.a, .unlimited) catch {
+        std.debug.print("\r\ncannot open {s}\n", .{path});
+        return error.Missing;
+    };
+    try parseSymbolData(m, contents);
+}
+
+fn parseSymbolData(m: *Map, contents: Str) !void {
+    var input = SymbolInput{ .rest = contents };
+    var range: f64 = 1;
+    var name: ?Str = null;
+    var vertices: Symbol = .empty;
+    var count: usize = 0;
+    var visible = true;
     var move = true;
-    while (words.next()) |word| {
-        if (eq(word, "o") or eq(word, "cl")) continue;
-        if (eq(word, "ra")) {
-            const xmin = try number(words.next() orelse return error.Argument);
-            const ymin = try number(words.next() orelse return error.Argument);
-            const xmax = try number(words.next() orelse return error.Argument);
-            const ymax = try number(words.next() orelse return error.Argument);
-            const side = @max(xmax - xmin, ymax - ymin);
-            if (side <= 0) return error.Argument;
-            factor = 16384 / side;
-        } else if (word[0] == ':') {
-            const name = if (word.len > 1) word[1..] else words.next() orelse return error.Argument;
-            const entry = try m.symbols.getOrPut(m.a, name);
-            symbol = entry.value_ptr;
-            symbol.?.* = .empty;
-            move = true;
-        } else {
-            const x = if (eq(word, "m") or eq(word, "v")) words.next() orelse return error.Argument else word;
-            const y = words.next() orelse return error.Argument;
-            const current = symbol orelse return error.Argument;
-            try current.append(m.a, .{ .x = try number(x) * factor, .y = try number(y) * factor, .move = move or eq(word, "m") });
-            move = false;
+    while (true) {
+        input.skip();
+        const cmd = if (input.rest.len == 0) 0 else input.rest[0];
+        if (cmd == ':' or cmd == 'o' or cmd == 'c' or cmd == 0) {
+            if (name) |key| {
+                // putsym searches the first 19 entries in order, stopping
+                // at the first empty symbol. A later duplicate cannot win.
+                if (vertices.items.len == 0) visible = false;
+                if (visible and !m.symbols.contains(key)) try m.symbols.put(m.a, key, vertices);
+                count += 1;
+                if (count == 19) return;
+                name = null;
+            }
+            if (cmd == 0) return;
+            if (cmd == ':') {
+                input.rest = input.rest[1..];
+                name = input.word(10);
+                if (name.?.len == 0) return;
+                vertices = .empty;
+                move = true;
+            } else {
+                const end = std.mem.findScalar(u8, input.rest, '\n') orelse return;
+                input.rest = input.rest[end + 1 ..];
+            }
+            continue;
         }
+        if (cmd == 'r') {
+            _ = input.word(input.rest.len);
+            const xmin = try input.coordinate();
+            const ymin = try input.coordinate();
+            const xmax = try input.coordinate();
+            const ymax = try input.coordinate();
+            range = @max(xmax - xmin, ymax - ymin) / 2;
+            if (range <= 0) return error.SymbolRange;
+            continue;
+        }
+        if (name == null) return error.SymbolSyntax;
+        if (cmd == 'm') {
+            input.rest = input.rest[1..];
+            move = true;
+            continue;
+        }
+        if (cmd == 'v') input.rest = input.rest[1..];
+        const x = try input.coordinate();
+        const y = try input.coordinate();
+        try vertices.append(m.a, .{ .x = x * 8192 / range, .y = y * 8192 / range, .move = move });
+        move = false;
     }
 }
 
 const Map = struct {
+    symbol_path: ?Str = null,
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
     io: Io,
     a: Allocator,
@@ -206,7 +265,7 @@ const Map = struct {
                 },
                 'y' => {
                     if (args.len == 0 or option(args[0])) continue;
-                    try parseSymbols(m, args[0]);
+                    m.symbol_path = args[0];
                     args = args[1..];
                 },
                 'C' => {
@@ -296,15 +355,15 @@ const Map = struct {
         return t;
     }
 
-    fn sample(m: *const Map, lat: f64, lon: f64, purpose: enum { survey, vertex, position }) ?Point {
+    fn sample(m: *const Map, lat: f64, lon: f64, purpose: enum { vertex, position }) ?Point {
         const g = m.orientation.rotate(.degrees(lat, lon));
-        if (purpose != .position and !(purpose == .survey and m.custom_survey) and !m.rwindow.contains(g)) {
+        if (purpose == .vertex and !m.rwindow.contains(g)) {
             // normproj returns -1 without modifying the input vertex.
-            return if (purpose == .vertex) .{ .x = lat, .y = lon } else null;
+            return .{ .x = lat, .y = lon };
         }
         // Only the survey checks the requested sheet. A vertex or position
         // on the opposite sheet still has valid projected coordinates.
-        return m.project(g, purpose != .survey);
+        return m.project(g, true);
     }
 
     fn prepare(m: *Map) !void {
@@ -314,12 +373,19 @@ const Map = struct {
         var ymax: f64 = -100;
         if (m.vertex_count == 0) {
             const step = @max(m.dlat, m.dlon);
+            var previous: ?Point = .{ .x = 0, .y = 0 };
             var lat = m.survey[0];
             while (lat < m.survey[1] + step - fuzz) : (lat += step) {
                 lat = @min(lat, m.survey[1]);
                 var lon = m.survey[2];
                 while (lon < m.survey[3] + step - fuzz) : (lon += step) {
-                    const t = m.sample(lat, lon + if (lon < m.survey[3]) @as(f64, fuzz) else -fuzz, .survey) orelse continue;
+                    const g = m.orientation.rotate(.degrees(lat, lon + if (lon < m.survey[3]) @as(f64, fuzz) else -fuzz));
+                    // normproj signals the opposite sheet outside the
+                    // window and leaves its last coordinates unchanged.
+                    const outside = !m.custom_survey and !m.rwindow.contains(g);
+                    if (!outside) previous = m.project(g, true);
+                    const t = previous orelse continue;
+                    if ((outside or t.back) != m.reverse_sheet) continue;
                     xmin = @min(xmin, t.x);
                     xmax = @max(xmax, t.x);
                     ymin = @min(ymin, t.y);
@@ -574,7 +640,7 @@ const Map = struct {
             const y0 = m.oy;
             var dx: f64 = 0;
             var dy: f64 = scale;
-            if (label[0] == ':') {
+            if (label[0] == ':' and !m.reverse_sheet) {
                 const g = m.old;
                 const base = m.project(g, false) orelse return;
                 for ([_]f64{ 1, -1 }) |sign| {
@@ -585,8 +651,9 @@ const Map = struct {
                     const y = (next.y - base.y) * sign;
                     const length = std.math.hypot(x, y);
                     if (length == 0) continue;
-                    dx = x * scale / length;
-                    dy = y * scale / length;
+                    const normalized = scale / length;
+                    dx = x * normalized;
+                    dy = y * normalized;
                     break;
                 }
             }
@@ -652,25 +719,56 @@ const Map = struct {
         if (pending) |place| _ = try m.plot(place, conn, false);
     }
 
+    // Installed mapd probes each ten-degree patch at twice the grid
+    // spacing before seeking to it, including for custom survey bounds.
+    fn seeable(m: *const Map, i: i32, j: i32) bool {
+        const step = 2 * m.grid[2];
+        // For an extremely fine grid, sampling the entire patch costs
+        // more than decoding it. Leave clipping to plot in that case.
+        if (step < 0.01) return true;
+        const south: f64 = @floatFromInt(i * 10);
+        const west: f64 = @floatFromInt(j * 10);
+        var lat = south;
+        while (lat <= south + 10) : (lat += step) {
+            var lon = west;
+            while (lon <= west + 10) : (lon += step) {
+                const g = m.orientation.rotate(.degrees(lat, lon));
+                if (!m.rwindow.contains(g)) {
+                    if (m.reverse_sheet) return true;
+                } else if (m.project(g, false) != null) return true;
+            }
+        }
+        return false;
+    }
+
     fn data(m: *Map, file: File) !void {
         const cwd = Io.Dir.cwd();
-        const name = if (std.fs.path.isAbsolute(file.name) or (cwd.access(m.io, file.name, .{}) catch null) != null) file.name else try std.fs.path.join(m.a, &.{ m.mapdir, file.name });
-        const index = try std.mem.concat(m.a, u8, &.{ name, ".x" });
+        // A local map needs its matching .x. If either is missing, use
+        // both files from MAPDIR to avoid mixing distinct data sets.
+        const local_index = try std.mem.concat(m.a, u8, &.{ file.name, ".x" });
+        const local = std.fs.path.isAbsolute(file.name) or
+            ((cwd.access(m.io, file.name, .{}) catch null) != null and (cwd.access(m.io, local_index, .{}) catch null) != null);
+        const name = if (local) file.name else try std.fs.path.join(m.a, &.{ m.mapdir, file.name });
+        const index = if (local) local_index else try std.fs.path.join(m.a, &.{ m.mapdir, local_index });
         try m.out.print("co {s}\npe {s}\n", .{ file.color, file.style });
         const directory = cwd.readFileAlloc(m.io, index, m.a, .unlimited) catch {
             std.debug.print("\r\ncan't find map index {s}\n", .{index});
             return error.Missing;
         };
-        const bytes = cwd.readFileAlloc(m.io, name, m.a, .unlimited) catch {
+        const mapfile = cwd.openFile(m.io, name, .{}) catch {
             std.debug.print("\r\ncan't find map data {s}\n", .{name});
             return error.Missing;
         };
-        var offsets: [18][36]usize = @splat(@splat(1));
+        defer mapfile.close(m.io);
+        var buf: [8192]u8 = undefined;
+        var reader = mapfile.reader(m.io, &buf);
+        const input = &reader.interface;
+        var offsets: [18][36]u64 = @splat(@splat(1));
         var words = std.mem.tokenizeAny(u8, directory, " \n\t\r");
         while (words.next()) |word| {
             const i = try std.fmt.parseInt(i32, word, 10);
             const j = try std.fmt.parseInt(i32, words.next() orelse return error.Argument, 10);
-            const offset = try std.fmt.parseInt(usize, words.next() orelse return error.Argument, 10);
+            const offset = try std.fmt.parseInt(u64, words.next() orelse return error.Argument, 10);
             if (i < -9 or i >= 9 or j < -18 or j >= 18) return error.Argument;
             offsets[@intCast(i + 9)][@intCast(j + 18)] = offset;
         }
@@ -680,9 +778,10 @@ const Map = struct {
             while (@as(f64, @floatFromInt(lon * 10)) < m.limits[3]) : (lon += 1) {
                 const j = @mod(lon + 18, 36) - 18;
                 const pos = offsets[@intCast(lat + 9)][@intCast(j + 18)];
-                if (pos % 2 != 0 or pos >= bytes.len) continue;
-                var input = Io.Reader.fixed(bytes[pos..]);
-                while (input.bufferedLen() >= 4) {
+                if (pos % 2 != 0 or !m.seeable(lat, lon)) continue;
+                try reader.seekTo(pos);
+                while (true) {
+                    input.fill(4) catch |err| if (err == error.EndOfStream) break else return err;
                     if (try input.takeByteSigned() != lat or try input.takeByteSigned() != j) break;
                     const count = try input.takeInt(i16, .little);
                     var x: i32 = 0;
@@ -720,6 +819,7 @@ pub fn draw(io: Io, a: Allocator, env: *const std.process.Environ.Map, args: Arg
     var m = Map{ .a = a, .io = io, .out = out, .projection = try Projection.init(kind, params[0], params[1]) };
     try m.options(env, rest);
     try m.prepare();
+    if (m.symbol_path) |path| try parseSymbols(&m, path);
     try m.frame();
     for (m.tracks.items) |file| try m.track(file);
     for (m.files.items) |file| try m.data(file);
@@ -748,6 +848,8 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: Ar
         if (err != error.Missing) std.debug.print("map: \r\n{s}\n", .{switch (err) {
             error.MissingProjection => "usage: map projection params options",
             error.IncompletePosition => "incomplete positioning",
+            error.SymbolSyntax => "-y file syntax error",
+            error.SymbolRange => "bad ra command in -y file",
             error.InvalidPosition => "unreasonable position",
             error.InvalidLimb => "-v does not apply here",
             error.InvalidWindow => "unreasonable window",
@@ -779,6 +881,20 @@ test "geographic limits wrap past the date line while windows clip directly" {
         try t.expect(!b.contains(.degrees(35, 155)));
     }
     try t.expect(!window.contains(.degrees(-5, -155)));
+}
+
+test "map symbols read compact plot coordinates and keep the first definition" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out = Io.Writer.fixed(&.{});
+    var m = Map{ .a = arena.allocator(), .io = std.testing.io, .out = &out, .projection = try Projection.init(.mercator, 0, 0) };
+    try parseSymbolData(&m, "o open\nra 0 0 16384 16384\n:a\nm0 0v1.25-25m 1 3\n:a\n2 2\ncl close\n");
+    const points = m.symbols.get("a").?.items;
+    try std.testing.expectEqual(3, points.len);
+    try std.testing.expectEqual(Vertex{ .x = 1.25, .y = -25, .move = false }, points[1]);
+    try std.testing.expect(points[2].move);
+    try std.testing.expectError(error.SymbolRange, parseSymbolData(&m, "ra 0 0 0 0\n"));
+    try std.testing.expectError(error.SymbolSyntax, parseSymbolData(&m, "v 1 2\n"));
 }
 
 test "mapd empty frame and save flags" {

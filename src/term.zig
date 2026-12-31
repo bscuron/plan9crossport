@@ -53,6 +53,8 @@ const Text = struct {
     conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
+    visible_start: usize = 0,
+    keep_thumb: bool = false,
     back_lines: ?usize = null,
     origin: ?usize = null,
     dropped: usize = 0,
@@ -220,6 +222,7 @@ const Text = struct {
         while (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
     }
     fn receive(t: *Text, data: Str) !void {
+        if (data.len != 0) t.keep_thumb = false;
         const boundary = t.output.items.len;
         for (data) |byte| {
             // Unix 9term removes only the Plan 9 title and hold messages.
@@ -278,6 +281,9 @@ const Text = struct {
                 t.escape = .esc;
                 continue;
             }
+            // Unix wctl coalesces a run of carriage returns before
+            // deciding whether the next rune replaces the line.
+            if (t.cr and !t.conpty and byte == '\r') continue;
             if (t.cr and byte != '\n') t.rewindLine();
             t.cr = false;
             if (byte == '\r') {
@@ -299,6 +305,12 @@ const Text = struct {
                 t.used -= r.width;
                 std.mem.copyForwards(u8, t.incomplete[0..t.used], t.incomplete[r.width..][0..t.used]);
             }
+        }
+        // A final CR ends a Unix console write as a newline. ConPTY
+        // may split a cursor movement across reads, so keep its state.
+        if (t.cr and !t.conpty) {
+            try t.output.append(t.a, '\n');
+            t.cr = false;
         }
         // Incoming bytes precede queued input. Keep an active edit in
         // the transcript fixed and move any input positions with qh.
@@ -496,12 +508,20 @@ const Text = struct {
         }
         t.cut();
         const history = t.cursor < t.output.items.len;
-        if ((k == 8 or k == 21 or k == 23) and t.cursor == t.output.items.len) return;
+        // Erase keys stop at both the host boundary and the first
+        // displayed rune, including when a long line wraps offscreen.
+        const stop = @max(t.visible_start, if (history) 0 else t.output.items.len);
+        // wdelete updates the frame without calling wshow or wscrdraw.
+        // Keep the old thumb until a motion, insertion or full redraw.
+        const erase_key = k == 8 or k == 21 or k == 23;
+        if (erase_key) {
+            t.keep_thumb = true;
+            if (t.cursor <= stop) return;
+        }
         defer {
-            t.show = t.cursor;
+            if (!erase_key) t.show = t.cursor;
             t.last_input = t.cursor;
         }
-        const stop = if (history) 0 else t.output.items.len;
         switch (k) {
             8 => if (t.cursor > stop) t.erase(t.cursor - 1, t.cursor),
             21, 23 => {
@@ -546,20 +566,24 @@ const Selection = struct {
     }
     // frselect scrolls one more row for each font height past the frame,
     // then waits 100 ms. Keep processing PTY output between scrolls.
-    fn scroll(s: *Selection, t: *Text, g: *Grid, now: i64) i32 {
+    fn scroll(s: *Selection, t: *Text, g: *Grid, now: i64) !i32 {
         const pos = s.outside orelse return -1;
         if (s.due > now) return @intCast(s.due - now);
         const bottom = 1 + @as(i32, @intCast(g.rows)) * g.lh;
+        const previous = g.lines.items[g.first];
         if (pos.y < 1) {
-            t.top -|= @intCast(1 + @divTrunc(1 - pos.y, g.lh));
+            const count: usize = @intCast(1 + @divTrunc(1 - pos.y, g.lh));
+            try g.setOrigin(t, t.back(previous, count));
         } else if (pos.y > bottom and !g.visible(t.len())) {
-            t.top += @intCast(1 + @divTrunc(pos.y - bottom, g.lh));
+            const rows: usize = @intCast(1 + @divTrunc(pos.y - bottom, g.lh));
+            g.first = @min(g.first + rows, g.lines.items.len - 1);
         }
-        if (t.top == g.first) {
+        if (g.lines.items[g.first] == previous) {
             s.outside = null;
             return -1;
         }
-        g.first = @min(t.top, g.lines.items.len - 1);
+        t.top = g.first;
+        t.keep_thumb = false;
         s.update(t, g.hit(t, pos), pos, 0, false);
         s.due = now + 100;
         return 0;
@@ -623,6 +647,21 @@ const Scroll = struct {
     }
 };
 
+fn tabStop(value: Str) u16 {
+    var digits = std.mem.trimStart(u8, value, " \t\n\r\x0b\x0c");
+    if (std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
+    const hex = std.ascii.startsWithIgnoreCase(digits, "0x");
+    const base: u8 = if (hex) 16 else if (std.mem.startsWith(u8, digits, "0")) 8 else 10;
+    if (hex) digits = digits[2..];
+    var width: u16 = 0;
+    for (digits) |ch| {
+        const digit = std.fmt.charToDigit(ch, base) catch break;
+        width = std.math.mul(u16, width, base) catch return 4;
+        width = std.math.add(u16, width, digit) catch return 4;
+    }
+    return if (width == 0) 4 else width;
+}
+
 const Grid = struct {
     a: Alloc,
     rows: usize,
@@ -632,6 +671,14 @@ const Grid = struct {
     lh: i32,
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
+    last_thumb: ?d.Rectangle = null,
+    fn advance(g: *const Grid, col: usize, ch: u21) usize {
+        if (ch != '\t') return 1;
+        const step = g.tab - col % g.tab;
+        // libframe falls back to one space when the next stop would
+        // extend beyond the right edge of the text rectangle.
+        return if (col + step <= g.cols) step else 1;
+    }
     fn jump(g: *Grid, t: *Text, home: bool) void {
         const lines = g.lines.items;
         const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else t.len();
@@ -642,6 +689,7 @@ const Grid = struct {
         }
     }
     fn layout(g: *Grid, t: *Text) !void {
+        if (t.origin != null or t.back_lines != null or t.top != g.first or t.show != null) t.keep_thumb = false;
         // wresize keeps the first visible rune, even partway through
         // a wrapped line. Account for scrollback removed since the last frame.
         var origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
@@ -672,6 +720,7 @@ const Grid = struct {
             }
         }
         t.top = g.first;
+        t.visible_start = g.lines.items[g.first];
     }
     fn setOrigin(g: *Grid, t: *Text, start: usize) !void {
         // Most origins already fall on existing line boundaries.
@@ -685,7 +734,7 @@ const Grid = struct {
         var x: usize = 0;
         for (0..t.len()) |i| {
             const c = t.rune(i);
-            x += if (c == '\t') g.tab - x % g.tab else 1;
+            x += g.advance(x, c);
             const wrap = x >= g.cols and i + 1 < t.len() and t.rune(i + 1) != '\n';
             if (c == '\n' or wrap or i + 1 == origin) {
                 if (i + 1 == origin) t.top = g.lines.items.len;
@@ -711,7 +760,7 @@ const Grid = struct {
         while (i < end) : (i += 1) {
             const c = t.rune(i);
             if (c == '\n') break;
-            const step = if (c == '\t') g.tab - col % g.tab else 1;
+            const step = g.advance(col, c);
             col += step;
             const w = g.cw * @as(i32, @intCast(step));
             if (p.x < x + w) break;
@@ -730,10 +779,12 @@ const Grid = struct {
     }
     // Plan 9 positions the white thumb by rune offsets, so a screen of
     // short lines occupies less of the track than a screen of long ones.
-    fn scrollbar(g: *const Grid, t: *Text, im: mem.Image) void {
+    fn scrollbar(g: *Grid, t: *Text, im: mem.Image) void {
         const h: usize = @intCast(im.r.max.y);
         const lines = g.lines.items;
         if (h <= 2) return;
+        box(im, d.Rect(1, 1, 13, im.r.max.y - 1), 0x999999);
+        if (t.keep_thumb) if (g.last_thumb) |thumb| return box(im, thumb, 0xffffff);
         const track = h - 2;
         const total = t.len();
         const start = lines[g.first];
@@ -744,10 +795,11 @@ const Grid = struct {
             y1 = @min(y0 + 2, track);
             y0 = y1 -| 2;
         }
-        box(im, d.Rect(1, 1, 13, im.r.max.y - 1), 0x999999);
-        box(im, d.Rect(1, @intCast(1 + y0), 12, @intCast(1 + y1)), 0xffffff);
+        g.last_thumb = d.Rect(1, @intCast(1 + y0), 12, @intCast(1 + y1));
+        box(im, g.last_thumb.?, 0xffffff);
     }
     fn scrollAt(g: *const Grid, t: *Text, y: i32, height: i32, buttons: u32) void {
+        t.keep_thumb = false;
         const span: usize = @intCast(@max(1, height - 4));
         const dy: usize = @intCast(std.math.clamp(y - 2, 0, @max(0, height - 4)));
         const n = dy / @as(usize, @intCast(g.lh));
@@ -784,7 +836,7 @@ const Grid = struct {
             var x: i32 = left;
             for (lines[row]..end) |i| {
                 const c = t.rune(i);
-                const step = if (c == '\t') g.tab - col % g.tab else 1;
+                const step = g.advance(col, c);
                 col += step;
                 const w = g.cw * @as(i32, @intCast(step));
                 if (i >= top and i < bottom) box(im, d.Rect(x, y, if (c == '\n') im.r.max.x - 1 else x + w, y + g.lh), 0xcccccc);
@@ -917,6 +969,7 @@ const Editor = struct {
         _ = try @import("plumb.zig").run(e.io, t.a, e.env.get("USER") orelse "none", e.env, &.{ "-s", "rio", "-w", path, "-a", attr, "--", arg });
     }
     fn action(e: *Editor, act: Action, t: *Text, g: *Grid, session: anytype) !void {
+        if (act == .cut or act == .paste) t.keep_thumb = false;
         switch (act) {
             .cut, .snarf => {
                 try e.capture(t);
@@ -1080,8 +1133,8 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     if (size.w < left + pad + cw or size.h < font.height + 2 * pad) return error.SmallWindow;
     const cols: u16 = @intCast(@divTrunc(@as(i32, size.w) - left - pad, cw));
     var rows: u16 = @intCast(@divTrunc(@as(i32, size.h) - 2 * pad, font.height));
-    const tab = std.fmt.parseInt(u16, env.get("tabstop") orelse env.get("TABSTOP") orelse "4", 10) catch 4;
-    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height };
+    const tab = tabStop(env.get("tabstop") orelse env.get("TABSTOP") orelse "4");
+    var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = tab, .cw = cw, .lh = font.height };
     defer grid.lines.deinit(a);
     var text = Text{ .a = a, .columns = cols, .local_echo = !windows };
     defer text.deinit();
@@ -1152,7 +1205,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             }
             break :blk delay;
         } else if (selection.outside != null) blk: {
-            const delay = selection.scroll(&text, &grid, Io.Timestamp.now(io, .awake).toMilliseconds());
+            const delay = try selection.scroll(&text, &grid, Io.Timestamp.now(io, .awake).toMilliseconds());
             if (delay == 0) dirty = true;
             break :blk delay;
         } else -1;
@@ -1216,6 +1269,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     const columns: u16 = @intCast(@max(1, @divTrunc(@as(i32, size.w) - left - pad, cw)));
                     grid.rows = rows;
                     grid.cols = columns;
+                    text.keep_thumb = false;
                     text.columns = columns;
                     try session.resize(ptySize(size, cw, font.height));
                     dirty = true;
@@ -1375,6 +1429,17 @@ test "9term Unix transcript keeps literal controls except title and hold" {
     defer a.free(encoded);
     try std.testing.expectEqualStrings("onetwo\x1b[C\x1b]0;other\x07", encoded);
     try std.testing.expectEqualStrings("work", t.title.items);
+}
+
+test "9term Unix carriage returns at and within write boundaries" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a, .conpty = false };
+    defer t.deinit();
+    try t.receive("first\r");
+    try t.receive("second\r\r\nthird\rX\r\r");
+    const encoded = try t.encode(0, t.len());
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings("first\nsecond\nX\n", encoded);
 }
 
 test "9term preserves ConPTY cursor-forward spaces across reads" {
@@ -1624,19 +1689,19 @@ test "9term selection tracks whole glyphs and repeats across frame edges" {
     selection.update(&text, grid.hit(&text, p), p, 0, true);
     try t.expectEqual(4, text.anchor);
     selection.track(&grid, d.Pt(50, 77));
-    try t.expectEqual(0, selection.scroll(&text, &grid, 100));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 100));
     try t.expectEqual(2, text.top);
     try t.expectEqual(24, text.end);
-    try t.expectEqual(50, selection.scroll(&text, &grid, 150));
-    try t.expectEqual(0, selection.scroll(&text, &grid, 200));
+    try t.expectEqual(50, try selection.scroll(&text, &grid, 150));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 200));
     try t.expectEqual(4, text.top);
     selection.track(&grid, d.Pt(left, 0));
-    try t.expectEqual(0, selection.scroll(&text, &grid, 300));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 300));
     try t.expectEqual(3, text.top);
     try t.expectEqual(12, text.end);
     try t.expectEqual(4, text.anchor);
     selection.release(&text, 0);
-    try t.expectEqual(-1, selection.scroll(&text, &grid, 400));
+    try t.expectEqual(-1, try selection.scroll(&text, &grid, 400));
 }
 
 test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
@@ -1885,4 +1950,53 @@ test "9term counts logical lines upwards and frame rows downwards" {
     try text.receive(&@as([512]u8, @splat('b')));
     try t.expectEqual(text.len() - 128, text.back(text.len(), 1));
     try t.expectEqual(text.len() - 256, text.nextLine(text.len() - 512));
+}
+
+test "9term erase keys and drag scrolling respect a partial line at the top" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator, .hold = true };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 3, .cols = 10, .tab = 4, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    const session = struct {
+        fn send(_: @This(), _: Str) !void {
+            return error.UnexpectedInput;
+        }
+        fn cooked(_: @This()) bool {
+            return false;
+        }
+    }{};
+    for ("abcdefghijabcdefghijabcdefghijabcdefg") |ch| {
+        try text.key(session, ch, true, grid.rows);
+        try grid.layout(&text);
+    }
+    try t.expectEqual(31, text.visible_start);
+    for ([_]u32{ 21, 8, 23 }) |keycode| {
+        try text.key(session, keycode, true, grid.rows);
+        try grid.layout(&text);
+        try t.expectEqual(31, text.len());
+    }
+    var selection: Selection = .{};
+    selection.update(&text, 31, d.Pt(left, 6), 100, true);
+    selection.track(&grid, d.Pt(left, 0));
+    try t.expectEqual(0, try selection.scroll(&text, &grid, 200));
+    try t.expectEqual(0, text.top);
+}
+
+test "9term tab stops use base zero and contract near the right edge" {
+    const t = std.testing;
+    try t.expectEqual(8, tabStop("0x8"));
+    try t.expectEqual(8, tabStop("010"));
+    try t.expectEqual(10, tabStop("  +10px"));
+    try t.expectEqual(4, tabStop("0"));
+    try t.expectEqual(4, tabStop("-2"));
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 6, .cols = 10, .tab = 8, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try text.receive("x\tm\nabcdefgh\tX\n");
+    try grid.layout(&text);
+    try t.expectEqualSlices(usize, &.{ 0, 4, 15 }, grid.lines.items);
+    try t.expectEqual(2, grid.hit(&text, d.Pt(89, 8)));
+    try t.expectEqual(13, grid.hit(&text, d.Pt(98, 22)));
 }

@@ -68,7 +68,8 @@ def exercise(use_srv):
                 srv = [sys.argv[1]] if len(sys.argv) > 1 else [nine, "srv"]
                 start(srv + [f"unix!{ns}/ramfs", "proxy"], "proxy")
             else:
-                start(server + ["-c", f"unix!{ns}/ramfs", f"unix!{ns}/proxy"], "proxy")
+                (ns / "proxy.log").write_text("old service log")
+                start(server + ["-lvvc", f"unix!{ns}/ramfs", f"unix!{ns}/proxy"], "proxy")
             payload = bytes(range(256)) * 73
             request("write", "ramfs/file", payload)
             assert request("readfd", "proxy/file") == payload
@@ -85,6 +86,11 @@ def exercise(use_srv):
                 raise AssertionError("writefd lost data")
             assert request("readfd", "proxy/file") == changed
             assert request("read", "proxy/file") == changed
+            if not use_srv:
+                log = (ns / "proxy.log").read_bytes()
+                assert b"old service log" not in log
+                for event in (b"9pserve running", b"incoming call", b"Topenfd", b"Tread", b"Twrite"):
+                    assert event in log, event
         finally:
             for child in workers:
                 if child.poll() is None:

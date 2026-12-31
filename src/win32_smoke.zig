@@ -664,13 +664,20 @@ test "installed Paint draws Cmd and exports the canvas through topng" {
 }
 
 test "Acme B2 combines file writes, rc filters, reads and substitutions on Windows" {
+    try mixedAcmeEdit("Edit ,{\n1w saved\n1|tr a-z A-Z\n2r saved\n3s/e/E/g\n}\n");
+}
+
+test "Acme B2 applies out-of-order file reads and shell edits on Windows" {
+    try mixedAcmeEdit("Edit ,{\n1w saved\n2r saved\n1|tr a-z A-Z\n3s/e/E/g\n}\n");
+}
+
+fn mixedAcmeEdit(comptime script: []const u8) !void {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
     std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const file = "group λ.txt";
-    const script = "Edit ,{\n1w saved\n1|tr a-z A-Z\n2r saved\n3s/e/E/g\n}\n";
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "one\ntwo\nthree\n" ++ script });
     const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(path);
