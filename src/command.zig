@@ -107,6 +107,7 @@ pub const Command = enum {
     ppm,
     png,
     bmp,
+    gif,
     topng,
     resample,
     lc,

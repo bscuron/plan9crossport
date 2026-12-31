@@ -99,6 +99,7 @@ const Parser = struct {
     }
 };
 pub const Options = struct {
+    indexed: bool = false,
     chan: u32 = d.CMAP8,
     force_rgb: bool = false,
     diffuse: bool = true,
@@ -181,7 +182,7 @@ pub fn convert(a: Alloc, width: u32, height: u32, grey: bool, opt: Options, sour
                     for (0..3) |i| {
                         if (errors.len != 0) rgb[i] += errors[x][i];
                         const clamped = std.math.clamp(rgb[i], 0, 255);
-                        if (!grey) rgb[i] = clamped;
+                        if (!grey and !opt.indexed) rgb[i] = clamped;
                         scaled[i] = @intCast((clamped & 240) + 8);
                     }
                     const key = (@as(usize, scaled[0] >> 4) << 8) | (scaled[1] & 240) | (scaled[2] >> 4);
@@ -207,6 +208,10 @@ pub fn convert(a: Alloc, width: u32, height: u32, grey: bool, opt: Options, sour
     return im;
 }
 fn ppmUsage(format: Format) u8 {
+    if (format == .gif) {
+        std.debug.print("usage: gif -39cdektv -W winsize [file.gif ...]\n", .{});
+        return 1;
+    }
     if (format == .bmp) {
         std.debug.print("usage: bmp -39cdektv -W winsize [file.bmp ...]\n", .{});
         return 1;
@@ -218,10 +223,10 @@ fn ppmUsage(format: Format) u8 {
     std.debug.print("usage: ppm -39cdektv -W winsize [file.ppm ...]\n", .{});
     return 1;
 }
-pub const Format = enum { ppm, png, bmp };
+pub const Format = enum { ppm, png, bmp, gif };
 pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
-    var opt = Options{};
+    var opt = Options{ .indexed = format == .gif };
     var raw = false;
     var compressed = false;
     var quiet = false;
@@ -257,11 +262,12 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
             .ppm => try read(a, data, opt),
             .png => try @import("png.zig").read(a, data, opt),
             .bmp => try @import("bmp.zig").read(a, data, opt),
+            .gif => try @import("gif.zig").read(a, data, opt, if (args.len == 0) "<stdin>" else args[i]),
         };
         defer im.deinit();
         if (raw) {
             var desc: [8]u8 = undefined;
-            try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
+            try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
             try out.writeAll(im.data);
         } else if (compressed) try mem.writememimage(im, out);
         if (raw or compressed) {
