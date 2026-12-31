@@ -935,7 +935,7 @@ const Window = struct {
         h.changed = true;
         switch (kind) {
             .ctl => try w.control(h, bytes),
-            .addr => w.addr = try @import("sam.zig").resolveAddressWithin(h.a, w.doc.body.items, w.addr, bytes, w.search_limit),
+            .addr => w.addr = try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.addr, bytes, w.search_limit),
             .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
             .body => try w.edit(h, .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len }, bytes, 'E'),
             .data, .xdata => try w.edit(h, w.addr, bytes, 'F'),
@@ -1575,7 +1575,10 @@ const Session = struct {
                 if (n.kind == .rdsel or n.kind == .wrsel) try f.openSelection(h, h.get(n.id).?);
                 if (n.kind == .addr) {
                     const w = h.get(n.id).?;
-                    if (w.addr_open == 0) w.search_limit = null;
+                    if (w.addr_open == 0) {
+                        w.search_limit = null;
+                        w.addr = zero;
+                    }
                     w.addr_open += 1;
                 }
                 if (n.kind == .data or n.kind == .xdata) h.get(n.id).?.data_open += 1;
@@ -1603,7 +1606,12 @@ const Session = struct {
                     .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
                     else => {
                         const w = h.get(n.id) orelse return failure("window deleted");
-                        (if (n.kind == .ctl) s.control(f, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(@errorName(err));
+                        (if (n.kind == .ctl) s.control(f, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(switch (err) {
+                            error.BadControl => "ill-formed control message",
+                            error.Address, error.Search => "address out of range",
+                            error.BadAddress => "bad address syntax",
+                            else => @errorName(err),
+                        });
                     },
                 }
                 return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
@@ -5677,8 +5685,9 @@ test "Acme limit=addr scopes forward and backward searches to the open address" 
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
     try s.fids.put(h.a, 1, .{ .node = .{ .kind = .addr, .id = w.id } });
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 2 }, h.io);
+    try t.expectEqual(zero, w.addr);
     try w.write(&h, .addr, "/λ/");
-    try t.expectEqual(Range{ .start = 5, .end = 7 }, w.addr);
+    try t.expectEqual(Range{ .start = 0, .end = 2 }, w.addr);
 }
 
 test "Acme file tag accepts live Unicode edits, events and middle-clicks without changing body" {
