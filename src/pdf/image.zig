@@ -90,7 +90,7 @@ pub fn paint(p: anytype, obj: pdf.Object) !void {
             const sy: usize = @intFromFloat(ty * real(height));
             const raw = grey(data[sy * stride ..], sx * samples, bits, samples);
             const value = if (invert) 255 - raw else raw;
-            if (!mask or value == 0) raster.image.put(draw.Pt(x, y), if (mask) p.state.fill else value);
+            if ((!mask or value == 0) and @import("../scanclip.zig").visible(p.state.clip, x, y)) raster.image.put(draw.Pt(x, y), if (mask) p.state.fill else value);
         }
     }
 }

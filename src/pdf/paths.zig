@@ -4,6 +4,7 @@ const std = @import("std");
 const pdf = @import("document.zig");
 const plot = @import("../plot/canvas.zig");
 const XY = plot.XY;
+const clip = @import("../scanclip.zig");
 const eq = pdf.eq;
 const num = pdf.num;
 const Str = []const u8;
@@ -23,7 +24,18 @@ fn color(parts: []const Str) !u32 {
         else => error.InvalidColor,
     };
 }
+const Crossing = struct {
+    x: f64,
+    delta: i32,
+    fn less(_: void, a: Crossing, b: Crossing) bool {
+        return a.x < b.x;
+    }
+};
+fn pixel(x: f64, limit: i32) i32 {
+    return @intFromFloat(std.math.clamp(@ceil(x - 0.5), 0, @as(f64, @floatFromInt(limit))));
+}
 pub const Path = struct {
+    pending: ?bool = null,
     pts: std.ArrayList(XY) = .empty,
     ends: std.ArrayList(usize) = .empty,
     fn first(path: Path) usize {
@@ -44,6 +56,65 @@ pub const Path = struct {
             try path.pts.append(a, p);
         }
     }
+    // Test pixel centers against a half-open edge range. Nonzero fills
+    // accumulate edge direction, while starred operators toggle parity.
+    fn runs(path: *Path, p: anytype, odd: bool, save: bool) !void {
+        const im = p.raster.image;
+        const a = im.a;
+        const scale = @as(f64, @floatFromInt(p.raster.dpi)) / 72;
+        const points = try a.alloc(XY, path.pts.items.len);
+        defer a.free(points);
+        const crossings = try a.alloc(Crossing, points.len);
+        defer a.free(crossings);
+        var low = im.r.max.y;
+        var high: i32 = 0;
+        for (path.pts.items, points) |pt, *q| {
+            q.* = pt.mul(scale);
+            if (!std.math.isFinite(q.x) or !std.math.isFinite(q.y)) return error.InvalidPath;
+            const y = pixel(q.y, im.r.max.y);
+            low = @min(low, y);
+            high = @max(high, y);
+        }
+        var builder = clip.Builder{ .clip = p.state.clip };
+        defer builder.spans.deinit(a);
+        var y = low;
+        while (y < high) : (y += 1) {
+            const line = @as(f64, @floatFromInt(y)) + 0.5;
+            var n: usize = 0;
+            var offset: usize = 0;
+            for (path.ends.items) |end_| {
+                var prev = points[end_ - 1];
+                for (points[offset..end_]) |pt| {
+                    if ((pt.y > line) != (prev.y > line)) {
+                        const t = (line - prev.y) / (pt.y - prev.y);
+                        const x = prev.x + (pt.x - prev.x) * t;
+                        if (!std.math.isFinite(x)) return error.InvalidPath;
+                        crossings[n] = .{ .x = x, .delta = if (pt.y > prev.y) 1 else -1 };
+                        n += 1;
+                    }
+                    prev = pt;
+                }
+                offset = end_;
+            }
+            std.mem.sort(Crossing, crossings[0..n], {}, Crossing.less);
+            var depth: i32 = 0;
+            var left: i32 = 0;
+            for (crossings[0..n]) |e| {
+                const before = depth;
+                depth = if (odd) depth ^ 1 else depth + e.delta;
+                if (before == 0) left = pixel(e.x, im.r.max.x);
+                if (depth == 0) try builder.add(a, y, left, pixel(e.x, im.r.max.x));
+            }
+        }
+        if (save) {
+            if (builder.spans.items.len > p.clip_budget.*) return error.ClipTooComplex;
+            p.clip_budget.* -= builder.spans.items.len;
+            p.state.clip = try p.a.dupe(clip.Span, builder.spans.items);
+        } else for (builder.spans.items) |span| {
+            const row = im.data[@as(usize, @intCast(span.y)) * im.stride ..];
+            @memset(row[@intCast(span.left)..@intCast(span.right)], @intCast(p.state.fill));
+        }
+    }
     pub fn op(path: *Path, p: anytype, key: Str, args: []const Str) !void {
         const a = p.a;
         const s = &p.state;
@@ -56,9 +127,8 @@ pub const Path = struct {
             s.stroke = try color(args);
             return;
         }
-        if (eq(key, "n")) {
-            path.pts.clearRetainingCapacity();
-            path.ends.clearRetainingCapacity();
+        if (eq(key, "W") or eq(key, "W*")) {
+            path.pending = key.len == 2;
             return;
         }
         if (eq(key, "h")) return path.close(a);
@@ -84,14 +154,12 @@ pub const Path = struct {
         }
         const stroke = eq(key, "S") or eq(key, "s") or eq(key, "B") or eq(key, "B*") or eq(key, "b") or eq(key, "b*");
         const fill = eq(key, "f") or eq(key, "f*") or eq(key, "F") or eq(key, "B") or eq(key, "b") or eq(key, "B*") or eq(key, "b*");
-        if (!stroke and !fill) return;
+        if (!stroke and !fill and !eq(key, "n")) return;
         if (key[0] == 's' or key[0] == 'b') try path.close(a);
         try path.end(a);
         var canvas = plot.Canvas.paths(p.raster.image, .{}, @as(f64, @floatFromInt(p.raster.dpi)) / 72);
-        if (fill and path.pts.items.len > 0) {
-            canvas.state.fg = s.fill;
-            try canvas.fill(path.pts.items, path.ends.items);
-        }
+        canvas.clip = s.clip;
+        if (fill) try path.runs(p, key[key.len - 1] == '*', false);
         if (stroke) {
             canvas.state.fg = s.stroke;
             var offset: usize = 0;
@@ -101,6 +169,8 @@ pub const Path = struct {
                 offset = limit;
             }
         }
+        if (path.pending) |odd| try path.runs(p, odd, true);
+        path.pending = null;
         path.pts.clearRetainingCapacity();
         path.ends.clearRetainingCapacity();
     }
