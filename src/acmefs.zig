@@ -1568,6 +1568,7 @@ const View = struct {
     header_heights: [9]i32 = @splat(0),
     target: Image,
     warp: ?draw.Point = null,
+    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
     anchor: ?usize = null,
@@ -3171,7 +3172,43 @@ const View = struct {
         v.sweep = null;
         const w = try v.current();
         v.warning = "";
-        if (v.prompt != .none or v.tagging) return v.editEntry(w, k);
+        // Track the beginning of contiguous keyboard input (Acme's eq0).
+        // A 9P edit or a changed selection invalidates the saved byte offsets.
+        const last = v.typed;
+        v.typed = null;
+        if (v.prompt != .none) return v.editEntry(w, k);
+        const dot = if (v.header) |i| &v.host.headers[i].dot else if (v.tagging) &w.tag_dot else &w.dot;
+        const text = v.typingText(w);
+        var start = if (v.tagging and dot.start == dot.end) v.cursor else dot.start;
+        if (last) |t| {
+            if (w.id == t.id and w.doc.generation == t.generation and v.tagging == t.tag and v.header == t.header and
+                text.len == t.len and dot.start == dot.end and start == t.span.end and
+                (t.span.start == 0 or text[t.span.start] & 0xc0 != 0x80))
+            {
+                if (k == 27) {
+                    dot.* = t.span;
+                    if (!v.tagging) {
+                        v.selection_owner = w.id;
+                        try v.reveal(w);
+                    }
+                    return;
+                }
+                start = t.span.start;
+            }
+        }
+        if (v.tagging) try v.editEntry(w, k) else try v.bodyKey(w, k);
+        switch (k) {
+            6, 8, 9, 10, 21, 23, 32...126, 127, 0xa0...0xefff, 0xf014, 0x10000...0x10ffff => {
+                if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
+                    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len };
+            },
+            else => {},
+        }
+    }
+    fn typingText(v: *View, w: *Window) Str {
+        return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.tag.items else w.doc.body.items;
+    }
+    fn bodyKey(v: *View, w: *Window, k: u32) !void {
         const text = w.doc.body.items;
         var where = w.dot;
         var buf: [4]u8 = undefined;
@@ -3448,6 +3485,7 @@ const View = struct {
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
+        if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
         v.shift = m.shift;
         if (v.scroll_hold) |*hold| {
@@ -5224,7 +5262,7 @@ test "Acme displays tag and body carets at the same time through focus changes" 
     const tx2 = View.gutter + try font.stringWidth(w.tag.items);
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
-    try v.key(27);
+    try v.key(10);
     try v.paint();
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
@@ -5262,6 +5300,8 @@ test "Acme edits the full path and generated file menu directly with independent
     try t.expect(w.doc.dirty);
     try v.key('β');
     try v.key(27);
+    try t.expectEqualStrings("δβ", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.key(10);
     try v.key(26);
     try t.expectEqualStrings("my λ file", try copy.path());
     try t.expect(!w.doc.dirty);
@@ -5712,4 +5752,34 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     for (" work/do") |ch| try v.key(ch);
     try v.key(0xf014);
     try t.expect(std.mem.endsWith(u8, w.tag.items, " work/dog "));
+}
+
+test "Acme Escape selects recent typing until navigation or an external edit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "pre");
+    try v.key('ω');
+    try v.key('β');
+    try v.key(8);
+    try v.key('x');
+    try v.key(27);
+    try t.expectEqualStrings("ωx", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('z');
+    try t.expectEqualStrings("prez", w.doc.body.items);
+    try v.key(0xf011);
+    try v.key(0xf012);
+    try v.key(27);
+    try t.expectEqual(w.dot.start, w.dot.end);
+    try v.key('k');
+    try w.replace(&h, .{ .start = 4, .end = 5 }, "l");
+    try v.key(27);
+    try t.expectEqual(w.dot.start, w.dot.end);
 }
