@@ -539,7 +539,7 @@ const Manager = struct {
                 const c = m.client(m.current orelse return) orelse return;
                 if (!c.visible(m.desktop)) return;
                 const h = c.window() orelse return;
-                if (id == 4 and l != 0 and @as(usize, @bitCast(l)) != @intFromPtr(h)) return;
+                if ((id == 4 or id == 5) and l != 0 and @as(usize, @bitCast(l)) != @intFromPtr(h)) return;
                 if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else if (id == 5) {
                     c.hidden = true;
                     c.show(false);
