@@ -84,6 +84,7 @@ const Manager = struct {
     tabcode: u8 = 0,
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
+        if (button == 2) m.menu.last[0] = m.desktop;
         if (button == 3) {
             for (m.history.items()) |id| {
                 var label = m.q.property(id, 37) catch continue;
@@ -135,9 +136,13 @@ const Manager = struct {
         m.drag = null;
         m.target = 0;
     }
-    fn release(m: *Manager, button: u8, p: Point, child: u32, shift: bool) !void {
+    fn release(m: *Manager, button: u8, p: Point, child: u32, state: u16) !void {
+        const shift = state & 1 != 0;
         if (m.menu.n != 0) {
+            if (button != m.menu.button) return;
             const item = try m.menu.release(button, p.x, p.y) orelse return;
+            // ButtonRelease reports the state before removing this button.
+            if (@popCount(state & 0x1f00) > 1) return;
             switch (item.action) {
                 .desktop => try m.changeDesktop(@intCast(item.id)),
                 .restore => {
@@ -191,6 +196,7 @@ const Manager = struct {
         }
     }
     fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point) !void {
+        if (m.menu.n != 0) return;
         if (m.pending) |action| {
             if (button != 3 or m.drag != null) return m.cancel();
             if (action == .new or (action == .reshape and m.target != 0)) {
@@ -497,7 +503,7 @@ const Manager = struct {
                 }
                 switch (msg[0] & 127) {
                     4 => try m.press(msg[1], m.frame.owner(m.w, X.word(msg, 12)), m.frame.owner(m.w, X.word(msg, 16)), p),
-                    5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28) & 1 != 0),
+                    5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28)),
                     else => {
                         const target = X.word(msg, 12);
                         if (m.menu.n != 0) {

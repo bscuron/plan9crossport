@@ -118,8 +118,16 @@ pub const Menu = struct {
         try w.request(76, item.len, &.{ w.id, w.id + 1, (menu.width - menu.measure(item)) / 2 | ((y + menu.ascent + 1) << 16) }, item.label[0..item.len]);
     }
     pub fn hit(menu: *Menu, x: i32, y: i32) ?usize {
-        if (x < menu.x + 2 or y < menu.y + 2 or x >= menu.x + 2 + @as(i32, @intCast(menu.width))) return null;
-        const i: usize = @as(usize, @intCast(y - menu.y - 2)) / menu.row;
+        const dx = x - menu.x - 2;
+        const dy = y - menu.y - 2;
+        if (dx < 0 or dx > @as(i32, @intCast(menu.width)) or dy < -3) return null;
+        // Keep the current row until the pointer crosses three pixels
+        // into its neighbor, in either direction and also at release.
+        if (menu.selected) |i| {
+            const row_y: i32 = @intCast(i * menu.row);
+            if (dy >= row_y - 3 and dy < row_y + @as(i32, @intCast(menu.row)) + 3) return i;
+        }
+        const i: usize = @as(usize, @intCast(@max(0, dy))) / menu.row;
         return if (i < menu.n) i else null;
     }
     pub fn motion(menu: *Menu, x: i32, y: i32) !void {
@@ -146,7 +154,8 @@ test "menu release outside or below cancels" {
     try std.testing.expectEqual(5, menu.n);
     try std.testing.expectEqual(67, menu.width);
     try std.testing.expect(menu.hit(1, 73) == null);
-    try std.testing.expect(menu.hit(69, 73) == null);
+    try std.testing.expectEqual(4, menu.hit(69, 73).?);
+    try std.testing.expect(menu.hit(70, 73) == null);
     try std.testing.expectEqual(4, menu.hit(8, 73).?);
     try std.testing.expect(menu.hit(4, 82) == null);
     menu.start(2, 3);
