@@ -1,6 +1,7 @@
 """Run the same fixtures on native Windows, Wine, or a native Unix control."""
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -23,7 +24,7 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     def run(executable, args, data=b"", status=0, output=b""):
         nonlocal checks
         print(executable.name, *args, flush=True)
-        working = prefix / "bin" if executable.name in ("rio-test.exe", "rio-term.exe", "window-test.exe") else cwd
+        working = prefix / "bin" if args[:1] == ["time"] or executable.name in ("rio-test.exe", "rio-term.exe", "window-test.exe") else cwd
         result = subprocess.run([*runner, str(executable), *args], cwd=working, env=env,
                                 input=data, capture_output=True, timeout=90)
         if result.returncode != status or (output is not None and result.stdout != output):
@@ -34,6 +35,11 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         return result
 
     run(nine, ["rio", "-version"])
+    if windows:
+        timed = run(nine, ["time", r".\9.exe", "awk", "BEGIN {for(i=0;i<60000;i++) n+=i}"])
+        match = re.search(rb"(\d+\.\d{3})u (\d+\.\d{3})s (\d+\.\d{3})r", timed.stderr)
+        if not match or float(match[1]) + float(match[2]) == 0:
+            raise RuntimeError(f"Missing child CPU usage: {timed.stderr!r}")
     raw = bytes(range(256)) * 257 + b"\x1a\x00\r\n"
     filename = "Plan 9 α 日本語.txt"
     (cwd / filename).write_bytes(raw)
