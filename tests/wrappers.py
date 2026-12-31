@@ -18,6 +18,7 @@ def compare(cmd, *args, data=b""):
     for invocation in [[port / cmd], [port / "9", cmd]]:
         got = run(invocation)
         assert got == expected, (invocation, args, expected, got)
+    return expected[1]
 
 
 with tempfile.TemporaryDirectory() as home:
@@ -45,7 +46,9 @@ with tempfile.TemporaryDirectory() as home:
     compare("nobs", data="é\x08e\n".encode())
     compare("nobs", data=b"z\x08x")
 
-def terminal(cmd, *args, cols=22):
+def terminal(cmd, *args, cols=22, pixels=(0, 0)):
+    import fcntl
+    import struct
     import errno
     import pty
     import termios
@@ -54,7 +57,7 @@ def terminal(cmd, *args, cols=22):
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(root)
-            termios.tcsetwinsize(1, (25, cols))
+            fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", 25, cols, *pixels))
             os.execve(argv[0], [*argv, *args], env)
         output = bytearray()
         try:
@@ -91,3 +94,37 @@ with tempfile.TemporaryDirectory() as home:
     terminal("mc", "-8", "words")
     terminal("mc", "words", cols=5)
     terminal("mc", "words", cols=80)
+
+    env["termprog"] = "9term"
+    env["font"] = str(ref.parent / "font/lucsans/unicode.8.font")
+    env["tabstop"] = "4"
+    terminal("mc", "words", pixels=(200, 300))
+    terminal("mc", "words", pixels=(200, 301))
+    env["font"] += "," + str(ref.parent / "font/lucm/latin1.9.font")
+    terminal("mc", "words", pixels=(200, 301))
+    env["font"] = env["font"].split(",")[0]
+    env["tabstop"] = "2"
+    terminal("lc", pixels=(140, 300))
+
+# Both mc implementations read a headless Acme server in a private namespace.
+with tempfile.TemporaryDirectory() as home:
+    import time
+    root = Path(home)
+    env.update(NAMESPACE=home, winid="1", PLAN9_DISPLAY="off", tabstop="4")
+    env.pop("DISPLAY", None)
+    words = b"one\ntwo\nthree\nfour\nfive\nsix\n" * 12
+    (root / "words").write_bytes(words)
+    editor = sp.Popen([port / "acme", "-f", env["font"], "words"], cwd=root,
+                      env=env, stdin=sp.DEVNULL)
+    try:
+        for _ in range(100):
+            if (root / "acme").is_socket():
+                break
+            assert editor.poll() is None, "private Acme exited before serving"
+            time.sleep(.05)
+        assert (root / "acme").is_socket(), "missing private Acme socket"
+        assert b"\t" in compare("mc", data=words)
+        compare("mc", "-30", data=words)
+    finally:
+        editor.terminate()
+        editor.wait(timeout=10)

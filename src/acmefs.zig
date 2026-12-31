@@ -2870,6 +2870,7 @@ const View = struct {
     selection_header: ?usize = null,
     pointer_window: ?u32 = null,
     click_time: ?u32 = null,
+    double_drag: ?struct { point: draw.Point, at: usize } = null,
     last_click: ?struct { id: u32, pos: usize, time: u32, tag: bool, header: ?usize } = null,
     chord: bool = false,
     chord_op: u32 = 0,
@@ -5899,6 +5900,7 @@ const View = struct {
         const time = v.click_time orelse return false;
         if (v.last_click) |c| if (c.id == id and c.tag == is_tag and c.header == header and c.pos == pos and time -% c.time < 500) {
             v.last_click = null;
+            if (v.pointer) |pt| v.double_drag = .{ .point = pt, .at = pos };
             return true;
         };
         v.last_click = .{ .id = id, .tag = is_tag, .header = header, .pos = pos, .time = time };
@@ -6198,6 +6200,7 @@ const View = struct {
             v.anchor = null;
             v.buttons = 0;
             v.empty_press = false;
+            v.double_drag = null;
             v.primary_map = null;
             v.chord = false;
             v.chord_op = 0;
@@ -6237,6 +6240,15 @@ const View = struct {
             v.typed = null;
         }
         v.buttons = m.buttons;
+        if (v.double_drag) |start| {
+            // textselect waits for 3 pixels of motion. Then frselect
+            // starts at the original click within the selected word.
+            if (m.buttons == 1 and pressed == 0) {
+                if (@abs(m.x - start.point.x) < 3 and @abs(m.y - start.point.y) < 3) return;
+                if (v.tagging) v.tag_anchor = start.at else v.anchor = start.at;
+            }
+            v.double_drag = null;
+        }
         if (m.buttons != 1) v.selection_scroll = null;
         v.shift = m.shift;
         if (v.scroll_hold) |*hold| {
@@ -6359,7 +6371,6 @@ const View = struct {
                 if (v.secondClick(w.id, false, null, pos)) {
                     w.dot = doubleClick(text, pos);
                     v.anchor = w.dot.start;
-                    v.chord = true;
                     return;
                 }
             }
@@ -7046,6 +7057,12 @@ test "Acme double-click selection and button chords use the active buffer and de
     try t.expectEqualStrings("x λabc (x(y)z)\r\n", text[line.start..line.end]);
     const x = View.gutter + try font.stringWidth("x λa") + 1;
     const y = v.bodyArea(0, w).min.y + 1;
+    for ([_]u32{ 1, 0, 1 }, 0..) |button, i| try v.mouse(.{ .buttons = button, .x = x, .y = y, .time = @intCast(i) });
+    try v.mouse(.{ .buttons = 1, .x = x + 2, .y = y, .time = 3 });
+    try t.expectEqualStrings("λabc", text[w.dot.start..w.dot.end]);
+    try v.mouse(.{ .buttons = 1, .x = View.gutter + 1, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 0, .x = View.gutter + 1, .y = y, .time = 5 });
+    try t.expectEqualStrings("x λa", text[w.dot.start..w.dot.end]);
     for ([_]u32{ 1, 0, 1, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(10 * i) });
     try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.doc.body.items);
     try t.expectEqualStrings("λabc", try v.clip.read(a));

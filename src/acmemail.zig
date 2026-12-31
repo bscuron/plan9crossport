@@ -476,6 +476,37 @@ const App = struct {
         const id = std.fmt.parseInt(usize, std.mem.trimEnd(u8, path, "/"), 10) catch return null;
         return stateById(app.states, id);
     }
+    fn look(app: *App, a: Alloc, e: *const acme.Event) !bool {
+        const selection = e.target();
+        var text = selection.text.bytes();
+        if (text.len == 0 and selection.q1 > selection.q0) {
+            // Acme omits event text for selections longer than 256 runes.
+            const body = try app.boxText(a, "body");
+            var pos: usize = 0;
+            var begin: usize = 0;
+            for (0..selection.q1) |q| {
+                if (q == selection.q0) begin = pos;
+                const rune = @import("utf.zig").decode(body[pos..]) orelse return false;
+                pos += rune.width;
+            }
+            text = body[begin..pos];
+        }
+        var matched = false;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const word = line[0 .. std.mem.findAny(u8, line, " \t\r") orelse line.len];
+            const target = app.find(word) orelse continue;
+            if (target.opened) {
+                _ = app.viewer(a, target.message, "") catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => false,
+                };
+            }
+            try app.show(target);
+            matched = true;
+        }
+        return matched;
+    }
     fn boxText(app: *App, a: Alloc, leaf: Str) !Str {
         var out = Io.Writer.Allocating.init(a);
         try app.box.read(leaf, &out.writer);
@@ -799,18 +830,9 @@ const App = struct {
                 }) continue;
             }
             if (!composing and m == null and op == 'L') {
-                if (app.find(text)) |target| {
-                    if (target.opened) {
-                        var scratch = std.heap.ArenaAllocator.init(app.allocator);
-                        defer scratch.deinit();
-                        _ = app.viewer(scratch.allocator(), target.message, "") catch |err| switch (err) {
-                            error.Canceled => return error.Canceled,
-                            else => false,
-                        };
-                    }
-                    try app.show(target);
-                    continue;
-                }
+                var scratch = std.heap.ArenaAllocator.init(app.allocator);
+                defer scratch.deinit();
+                if (try app.look(scratch.allocator(), &e)) continue;
             }
             if (op == 'X' or op == 'x') {
                 if (eq(text, "Del") or eq(text, "Delete")) {

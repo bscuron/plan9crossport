@@ -34,6 +34,22 @@ with fixture["private_display"](root) as (screen, env, cwd):
         return sp.check_output([bin_dir / "9p", "read", "acme/" + leaf],
                                cwd=cwd, env=env, timeout=4).decode()
 
+    def test_multi():
+        start("9", "Mail")
+        wait_for(lambda: "Mail/mbox/" in read("index"), "mailbox startup")
+        wait_for(lambda: "Demo 1" in read("2/body"), "message listing")
+        for leaf, data in (("addr", b","), ("ctl", b"dot=addr\nshow\n")):
+            sp.run([bin_dir / "9p", "write", "acme/2/" + leaf],
+                   input=data, cwd=cwd, env=env, check=True, timeout=4)
+        time.sleep(.25)
+        shot = screen.snapshot("multi")
+        y = next(y for y in range(22, 600) if shot.color(25, y) == "eeee9e")
+        screen.click(3, 25, y + 6)
+        wait_for(lambda: all(f"Mail/mbox/{i}/" in read("index") for i in (1, 2)),
+                 "B3 did not open all selected messages")
+        check(read("index").count("Mail/mbox/") == 3, "duplicate message windows")
+        print("Mail multiline message look passed")
+
     def test_named():
         stored = cwd / "stored"
         stored.write_bytes((cwd / "inbox").read_bytes().replace(b"Demo", b"Saved"))
@@ -223,10 +239,16 @@ with fixture["private_display"](root) as (screen, env, cwd):
             "From joe Mon Jan 02 01:02:03 UTC 2006\n"
             "From: New User <joe@example.invalid>\nTo: test@example.invalid\n"
             f"Subject: Demo {i}\n\nsample {i}\n" for i in (1, 2)))
+        if len(sys.argv) > 2 and sys.argv[2] == "multi":
+            file = cwd / "inbox"
+            file.write_text(file.read_text().replace("Subject: Demo", "Subject: " + "é" * 90 + "Demo"))
         start("upas/fs", "-S", "mail", "-f", "inbox")
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "multi":
+            test_multi()
+            sys.exit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "named":
             test_named()
             sys.exit(0)
