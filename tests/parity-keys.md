@@ -303,3 +303,19 @@ appending two lines to tag or using ctl cleartag preserves the old
 frame height upstream. The port now keeps the old frame until relayout
 and changes its height on an up/down wheel cycle. [The joint layout
 suite](acme-layout.py) checks these cases.
+
+### VIS-11, VIS-12 and VIS-13 command feedback
+
+At 800×600 running sleep moved the rightmost row text pixel from x=211
+to 251 on both builds. The command name disappeared when sleep exited.
+Running false or clicking Edit left this row unchanged. Neither a
+Running label nor a prompt appeared in the default mode. See MOUSE-31
+for optional prompts.
+
+Using /bin/sh for acmeshell on both builds, sweep the commands
+`echo hello`, `false`, `echo problem >&2; exit 3` and `|false` on
+successive lines. In the reference, the hello output marked +Errors
+dirty and left an empty selection. Each failure cleared the dirty flag
+and selected just its exit message. The old port left an empty selection
+and a dirty +Errors after every command. The 9P index, body and rdsel
+now agree after every step, including stderr before the status line.

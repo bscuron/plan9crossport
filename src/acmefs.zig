@@ -2379,7 +2379,7 @@ const Command = struct {
             if (has_input) job.input = job.original[r.start..r.end];
             const result = try job.captureOne();
             try diagnostics.writer.writeAll(result.diagnostics);
-            if (!result.success) return .{ .diagnostics = diagnostics.written() };
+            if (!result.success) return .{ .diagnostics = diagnostics.written(), .status = result.status };
             if (job.replace) {
                 try out.writer.writeAll(job.original[pos..r.start]);
                 // A child may write to editout as well as stdout.
@@ -2414,6 +2414,10 @@ const Command = struct {
         });
     }
     fn publish(job: *Command, captured: Result) !void {
+        try job.publishOutput(captured);
+        try job.host.appendOutput(job.id, job.output_dir, captured.status, .warning);
+    }
+    fn publishOutput(job: *Command, captured: Result) !void {
         const h = job.host;
         const w = h.get(job.id);
         if (job.collecting) {
@@ -2453,8 +2457,8 @@ const Command = struct {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
         defer job.unlink();
-        const result = outcome catch |err| if (err == error.Canceled) return error.Canceled else Result{ .diagnostics = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n" };
-        const final = if (job.control.stopped) Result{ .diagnostics = std.fmt.bufPrint(&buf, "{s}: exit signal: kill\n", .{job.label}) catch "exit signal: kill\n" } else result;
+        const result = outcome catch |err| if (err == error.Canceled) return error.Canceled else Result{ .status = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n" };
+        const final = if (job.control.stopped) Result{ .status = std.fmt.bufPrint(&buf, "{s}: exit signal: kill\n", .{job.label}) catch "exit signal: kill\n" } else result;
         job.publish(final) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
     }
 };
@@ -9212,9 +9216,13 @@ test "Acme honors acmeshell, merges stderr with stdout, and reports command exit
     try h.commands.await(t.io);
     const messages = h.get(h.error_window.?).?;
     try t.expectEqualStrings("one\ntwo\nthree\nnone\necho: exit 4\n", messages.doc.body.items);
+    try t.expectEqualStrings("echo: exit 4\n", messages.doc.body.items[messages.dot.start..messages.dot.end]);
+    try t.expect(!messages.doc.dirty);
     try Command.startArg(&h, owner, "echo \"$acmeaddr\"", null, null, "other:#1,#2");
     try h.commands.await(t.io);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "other:#1,#2\n"));
+    try t.expect(messages.doc.dirty);
+    try t.expectEqual(messages.dot.start, messages.dot.end);
 
     var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
     defer v.entry.deinit(a);
