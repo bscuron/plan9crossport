@@ -54,9 +54,16 @@ pub const State = struct {
 };
 pub const Canvas = struct {
     image: mem.Image,
-    font: mem.Image,
+    font: ?mem.Image = null,
+    margin: i32 = 4,
     base: State,
     state: State,
+    // A path-only view of an existing image. The caller retains ownership.
+    pub fn paths(image: mem.Image, origin: XY, scale: f64) Canvas {
+        var state = State{ .scale = .{ .x = scale, .y = scale }, .origin = origin, .fg = 0 };
+        state.quality();
+        return .{ .image = image, .margin = 0, .base = state, .state = state };
+    }
     pub fn init(gpa: std.mem.Allocator, w: i32, h: i32) !Canvas {
         if (w < 10 or h < 10 or w > 8192 or h > 8192) return error.InvalidSize;
         const side = @min(w, h) - 9;
@@ -68,7 +75,7 @@ pub const Canvas = struct {
         return .{ .image = image, .font = try mem.readmemimage(gpa, &r), .base = base, .state = base };
     }
     pub fn deinit(c: *Canvas) void {
-        c.font.deinit();
+        if (c.font) |*font| font.deinit();
         c.image.deinit();
     }
     pub fn frame(c: *Canvas, a: XY, b: XY) void {
@@ -83,7 +90,7 @@ pub const Canvas = struct {
         s.quality();
     }
     fn dot(c: *Canvas, x: i32, y: i32, color: u32) void {
-        if (x >= 4 and y >= 4 and x < c.image.r.max.x - 4 and y < c.image.r.max.y - 4) c.image.put(draw.Pt(x, y), color);
+        if (x >= c.margin and y >= c.margin and x < c.image.r.max.x - c.margin and y < c.image.r.max.y - c.margin) c.image.put(draw.Pt(x, y), color);
     }
     fn span(c: *Canvas, l: i32, r: i32, y: i32, color: u32) void {
         if (y < 4 or y >= c.image.r.max.y - 4) return;
@@ -102,8 +109,8 @@ pub const Canvas = struct {
         const start = if (flat) a.x else a.y;
         const end = if (flat) b.x else b.y;
         const limit = if (flat) c.image.r.max.x else c.image.r.max.y;
-        var i = @max(4, @min(start, end));
-        while (i <= @min(limit - 5, @max(start, end))) : (i += 1) {
+        var i = @max(c.margin, @min(start, end));
+        while (i <= @min(limit - c.margin - 1, @max(start, end))) : (i += 1) {
             const x = if (flat) i else a.x + integer(@round(real(i - a.y) * real(dx) / real(dy)));
             const y = if (flat) a.y + integer(@round(real(i - a.x) * real(dy) / real(dx))) else i;
             c.dot(x, y, c.state.fg);
@@ -178,6 +185,7 @@ pub const Canvas = struct {
         c.vec(b);
     }
     pub fn text(c: *Canvas, str: Str) void {
+        if (c.font == null) return;
         var lines = std.mem.splitSequence(u8, str, "\\n");
         var p = c.state.screen(c.state.pos);
         while (lines.next()) |line_| {
@@ -197,7 +205,7 @@ pub const Canvas = struct {
                 for (0..10) |j| for (0..6) |i| {
                     const dx: i32 = @intCast(i);
                     const dy: i32 = @intCast(j);
-                    if (c.font.pixel(draw.Pt(col + dx, dy)) != 0) c.dot(x + dx, p.y + dy - 5, c.state.fg);
+                    if (c.font.?.pixel(draw.Pt(col + dx, dy)) != 0) c.dot(x + dx, p.y + dy - 5, c.state.fg);
                 };
                 x += 6;
             }

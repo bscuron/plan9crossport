@@ -141,6 +141,7 @@ are separate processes and require an installation of their own.
 | `lpdaemon` | Receive a single Plan 9 or BSD line-printer connection on standard input and output for a local generic queue |
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
+| `proof [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with Times fonts and vector graphics to a stream of compressed Plan 9 images |
 | `tr2post [options] [files ...]` | Convert UTF device troff output into PostScript |
 | `psdownload [options] [files ...]` and `psfonts` | Embed fonts named in PostScript document comments |
 | `grap [-l] [files ...]` | Convert .G1 graphs into pic diagrams |
