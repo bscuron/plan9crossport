@@ -338,9 +338,19 @@ const Window = struct {
         try w.events.append(h.a, '\n');
         h.ready.broadcast(h.io);
     }
-    fn edit(w: *Window, h: *Host, where: Range, text: Str) !void {
+    fn changeTag(w: *Window, h: *Host, lo: usize, hi: usize, insert: Str, source: u8) !void {
+        const queued = w.events.items.len;
+        errdefer w.events.shrinkRetainingCapacity(queued);
+        if (w.readers != 0) {
+            const q0 = runes(w.tag.items[0..lo]);
+            if (hi != lo) try w.notify(h, source, 'd', q0, q0 + runes(w.tag.items[lo..hi]), "");
+            if (insert.len != 0) try w.notify(h, source, 'i', q0, q0 + runes(insert), insert);
+        }
+        try w.tag.replaceRange(h.a, lo, hi - lo, insert);
+    }
+    fn edit(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
         if (where.start == where.end and text.len == 0) return;
-        try w.replaceFrom(h, where, text, 'F');
+        try w.replaceFrom(h, where, text, source);
         w.join_next = w.nomark;
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
@@ -368,11 +378,11 @@ const Window = struct {
         const saved = h.replies.items.len;
         errdefer h.replies.shrinkRetainingCapacity(saved);
         while (lines.next()) |line| {
-            if (line.len < 3 or line[0] != 'M' or std.mem.findScalar(u8, "xXL", line[1]) == null) return error.BadEvent;
+            if (line.len < 3 or line[0] != 'M' or std.mem.findScalar(u8, "xXlL", line[1]) == null) return error.BadEvent;
             var args = std.mem.tokenizeScalar(u8, line[2..], ' ');
             const q0 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
             const q1 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
-            const text = if (line[1] == 'x') w.tag.items else w.body.items;
+            const text = if (std.ascii.isLower(line[1])) w.tag.items else w.body.items;
             if (q0 > q1 or q1 > runes(text) or args.next() != null) return error.BadEvent;
             if (h.replies.items.len >= 256) return error.TooManyEvents;
             try h.replies.append(h.a, .{ .id = w.id, .op = line[1], .q0 = q0, .q1 = q1 });
@@ -383,9 +393,9 @@ const Window = struct {
         switch (kind) {
             .ctl => try w.control(h, bytes),
             .addr => w.addr = try @import("sam.zig").resolveAddressWithin(h.a, w.body.items, w.addr, bytes, w.search_limit),
-            .tag => try w.tag.appendSlice(h.a, bytes),
-            .body => try w.edit(h, .{ .start = w.body.items.len, .end = w.body.items.len }, bytes),
-            .data, .xdata => try w.edit(h, w.addr, bytes),
+            .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
+            .body => try w.edit(h, .{ .start = w.body.items.len, .end = w.body.items.len }, bytes, 'E'),
+            .data, .xdata => try w.edit(h, w.addr, bytes, 'F'),
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
         }
@@ -558,6 +568,8 @@ const Fid = struct {
     log_offset: usize = 0,
     snapshot: ?Str = null,
     locked: bool = false,
+    partial: [3]u8 = undefined,
+    pending: usize = 0,
     output: Range = zero,
     generation: u64 = 0,
     marked: bool = false,
@@ -762,6 +774,44 @@ const Session = struct {
         }
         return slice(out.buffered(), t.offset, buf.len);
     }
+    fn writeText(s: *Session, f: *Fid, data: Str) !void {
+        const n = f.node;
+        const h = s.h;
+        // Each 9P write can end partway through a UTF-8 rune. Keep the
+        // incomplete tail on the fid, away from body, tag and event offsets.
+        const bytes = if (f.pending == 0) data else blk: {
+            if (f.pending + data.len > s.buf.len) return error.TooLarge;
+            @memcpy(s.buf[0..f.pending], f.partial[0..f.pending]);
+            @memcpy(s.buf[f.pending..][0..data.len], data);
+            break :blk s.buf[0 .. f.pending + data.len];
+        };
+        var end = bytes.len;
+        if (end != 0) {
+            var lead = end - 1;
+            while (lead > 0 and end - lead < 4 and bytes[lead] & 0xc0 == 0x80) lead -= 1;
+            const size = std.unicode.utf8ByteSequenceLength(bytes[lead]) catch 1;
+            if (end - lead < size) end = lead;
+        }
+        const complete = bytes[0..end];
+        var valid = Io.Writer.Allocating.init(h.a);
+        defer valid.deinit();
+        const text = if (std.unicode.utf8ValidateSlice(complete) and std.mem.findScalar(u8, complete, 0) == null) complete else blk: {
+            var rest = complete;
+            while (@import("utf.zig").decode(rest)) |r| {
+                if (r.value != 0) try @import("utf.zig").write(&valid.writer, r.value);
+                rest = rest[r.width..];
+            }
+            break :blk valid.written();
+        };
+        if (n.kind == .cons or n.kind == .errors) {
+            try h.output(n.id, text);
+        } else {
+            const w = h.get(n.id) orelse return error.Deleted;
+            if (n.kind == .wrsel) try f.writeSelection(h, w, text) else if (text.len != 0 or bytes.len == 0) try w.write(h, n.kind, text);
+        }
+        f.pending = bytes.len - end;
+        @memcpy(f.partial[0..f.pending], bytes[end..]);
+    }
     fn dispatch(s: *Session, t: *const Msg, _: Io) !Msg {
         const h = s.h;
         switch (t.kind) {
@@ -820,12 +870,14 @@ const Session = struct {
             },
             .Twrite => {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
-                if (n.kind == .cons or n.kind == .errors or n.kind == .label) {
-                    if (n.kind != .label) try h.output(n.id, t.data);
-                    return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
+                switch (n.kind) {
+                    .label => {},
+                    .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
+                    else => {
+                        const w = h.get(n.id) orelse return failure("window deleted");
+                        (if (n.kind == .ctl) s.control(f, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(@errorName(err));
+                    },
                 }
-                const w = h.get(n.id) orelse return failure("window deleted");
-                (if (n.kind == .ctl) s.control(f, w, t.data) else if (n.kind == .wrsel) f.writeSelection(h, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(@errorName(err));
                 return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
             },
             else => return failure("permission denied"),
@@ -1399,7 +1451,10 @@ const View = struct {
             if (offset < begin or offset >= f.count() or offset >= begin + commands.len) return;
             if (band == .file) {
                 const at = w.name_len + advance(commands, 0, offset - begin);
-                return v.action(w, 'x', .{ .start = at, .end = at }, false);
+                v.action(w, if (v.buttons & 4 != 0) 'l' else 'x', .{ .start = at, .end = at }, false) catch |err| {
+                    v.warning = @errorName(err);
+                };
+                return;
             }
             var lo = offset - begin;
             var hi = lo;
@@ -1636,7 +1691,7 @@ const View = struct {
         defer replies.clearRetainingCapacity();
         for (replies.items) |event| {
             const w = v.host.get(event.id) orelse continue;
-            const text = if (event.op == 'x') w.tag.items else w.body.items;
+            const text = if (std.ascii.isLower(event.op)) w.tag.items else w.body.items;
             if (event.q1 > runes(text)) continue;
             v.activate(w.id);
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
@@ -1646,11 +1701,13 @@ const View = struct {
         try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
     }
     fn action(v: *View, w: *Window, op: u8, where: Range, external: bool) !void {
-        const text = if (op == 'x') w.tag.items else w.body.items;
+        const in_tag = std.ascii.isLower(op);
+        const lookup = op == 'l' or op == 'L';
+        const text = if (in_tag) w.tag.items else w.body.items;
         var lo = where.start;
         var hi = where.end;
         if (lo == hi) {
-            if (op != 'x' and w.dot.start <= lo and lo < w.dot.end) {
+            if (!in_tag and w.dot.start <= lo and lo < w.dot.end) {
                 lo = w.dot.start;
                 hi = w.dot.end;
             } else {
@@ -1663,8 +1720,8 @@ const View = struct {
         const needle = text[lo..hi];
         if (!external and w.readers != 0) {
             var flags: u8 = 0;
-            if (op == 'L') {
-                if (w.isdir) flags |= 4;
+            if (lookup) {
+                if (w.isdir and !in_tag) flags |= 4;
             } else {
                 var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text, ' ');
                 while (commands.next()) |cmd| if (eq(cmd, needle) and !eq(cmd, "|")) {
@@ -1678,11 +1735,11 @@ const View = struct {
             try w.record(v.host, 'M', op, start, start + runes(input), flags | if (expanded) @as(u8, 2) else 0, input);
             if (expanded) {
                 const q0 = runes(text[0..lo]);
-                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (op == 'L') flags else 0, needle);
+                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, needle);
             }
             return;
         }
-        if (op != 'L') {
+        if (!lookup) {
             if (external and eq(needle, "Run")) return;
             if (!external and op == 'X' and w.dot.start == lo and w.dot.end == hi) {
                 const selected = std.mem.trimEnd(u8, needle, "\r\n");
@@ -1697,9 +1754,9 @@ const View = struct {
         const base = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
         const dir = try std.fs.path.resolve(h.a, &.{ cwd, base });
         defer h.a.free(dir);
-        v.openReference(needle, dir, w.isdir) catch |err| {
-            if (w.isdir or err != error.FileNotFound) return err;
-            try search(w, needle, hi);
+        v.openReference(needle, dir, w.isdir and !in_tag) catch |err| {
+            if ((w.isdir and !in_tag) or err != error.FileNotFound) return err;
+            try search(w, needle, if (in_tag) w.dot.end else hi);
         };
     }
     fn search(w: *Window, needle: Str, start: usize) !void {
@@ -1761,14 +1818,7 @@ const View = struct {
         const h = v.host;
         if (v.tagging) {
             const base = w.bar();
-            const queued = w.events.items.len;
-            errdefer w.events.shrinkRetainingCapacity(queued);
-            if (w.readers != 0) {
-                const q0 = runes(w.tag.items[0 .. base + lo]);
-                if (hi != lo) try w.notify(h, 'K', 'd', q0, q0 + runes(w.tag.items[base + lo .. base + hi]), "");
-                if (insert.len != 0) try w.notify(h, 'K', 'i', q0, q0 + runes(insert), insert);
-            }
-            try w.tag.replaceRange(h.a, base + lo, hi - lo, insert);
+            try w.changeTag(h, base + lo, base + hi, insert, 'K');
         } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
         v.cursor = lo + insert.len;
     }
@@ -2089,7 +2139,7 @@ const View = struct {
             const rect = v.area(i, band, w);
             if (band != .row and pressed & 1 != 0 and m.x < rect.min.x + 12) {
                 v.drag = .{ .band = band, .id = w.id, .offset = if (band == .column) m.x - rect.min.x else m.y - rect.min.y };
-            } else if (pressed & 2 != 0 or (band == .file and pressed & 1 != 0)) {
+            } else if (pressed & 2 != 0 or (band == .file and pressed & 5 != 0)) {
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
             }
             return;
@@ -2856,7 +2906,7 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
     defer h.deinit();
     const w = try h.create("file");
-    try w.edit(&h, zero, "xyλz");
+    try w.edit(&h, zero, "xyλz", 'F');
     w.dot = .{ .start = 1, .end = 4 };
     var s = Session{ .h = &h };
     defer s.reset();
@@ -3016,4 +3066,60 @@ test "Acme file tag accepts live Unicode edits, events and middle-clicks without
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 3 });
     try t.expect(!v.tagging and w.fixed and !w.dirty);
     try t.expectEqualStrings("", w.body.items);
+}
+
+test "Acme tag lookups use tag coordinates and can be returned by a 9P client" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create("");
+    const x = View.gutter + try font.stringWidth(w.tag.items) + 1;
+    w.readers = 1;
+    try w.write(&h, .body, "a λκ");
+    try w.write(&h, .tag, "λκ");
+    try v.mouse(.{ .buttons = 4, .x = x, .y = 2 * v.top + 3, .time = 1 });
+    var r = Io.Reader.fixed(w.events.items);
+    const Event = @import("acme.zig").Event;
+    const body = (try Event.read(&r)).?;
+    try t.expectEqual('E', body.original.origin);
+    try t.expectEqual('I', body.original.op);
+    const tag = (try Event.read(&r)).?;
+    try t.expectEqual('E', tag.original.origin);
+    try t.expectEqual('i', tag.original.op);
+    const look = (try Event.read(&r)).?;
+    try t.expectEqual('l', look.original.op);
+    try t.expectEqualStrings("λκ", look.expanded.text.bytes());
+    var buffer: [64]u8 = undefined;
+    var reply = Io.Writer.fixed(&buffer);
+    try look.reply(&reply);
+    try w.write(&h, .event, reply.buffered());
+    try v.replay();
+    try t.expectEqualStrings("λκ", w.body.items[w.dot.start..w.dot.end]);
+}
+
+test "Acme streams UTF-8 across frames without exposing partial runes in events" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    w.readers = 1;
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .body, .id = w.id }, .mode = 1 });
+    try s.fids.put(h.a, 2, .{ .node = .{ .kind = .tag, .id = w.id }, .mode = 1 });
+    for ("🚀"[0..3]) |byte| {
+        _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = &.{byte} }, h.io);
+        try t.expectEqualStrings("", w.body.items);
+    }
+    _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "λ"[0..1] }, h.io);
+    _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "🚀"[3..] }, h.io);
+    try t.expectEqualStrings("🚀", w.body.items);
+    try t.expectEqualStrings("EI0 1 0 1 🚀\n", w.events.items);
+    _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "λ"[1..] }, h.io);
+    try t.expectEqualStrings(View.file_text ++ "λ", w.tag.items);
 }
