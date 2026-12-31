@@ -90,3 +90,11 @@ with tempfile.TemporaryDirectory() as directory:
         check("strings", "long", "spans")
     if os.name == "posix":
         check("strings", os.fsdecode(b"missing\xff"), "spans")
+
+    check("unicode", "-t", "100000041", "", "42")
+    check("unicode", "0-", "100000041-100000042")
+    check("unicode", "10010ffff")
+    check("unicode", "10000000000000041")
+    check("unicode", "--", "-0")
+    check("unicode", "0x")
+    check("unicode", "-n", "A日🌍")
