@@ -43,6 +43,11 @@ const Matrix = struct {
         const p = m.point(n.e, n.f);
         return .{ .a = m.a * n.a + m.c * n.b, .b = m.b * n.a + m.d * n.b, .c = m.a * n.c + m.c * n.d, .d = m.b * n.c + m.d * n.d, .e = p.x, .f = p.y };
     }
+    fn fromArray(s: Str) !Matrix {
+        if (s.len == 0) return .{};
+        const v = try numbers(6, s);
+        return .{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] };
+    }
     fn parse(args: []const Str) !Matrix {
         if (args.len < 6) return error.MissingMatrix;
         return .{ .a = try num(args[0]), .b = try num(args[1]), .c = try num(args[2]), .d = try num(args[3]), .e = try num(args[4]), .f = try num(args[5]) };
@@ -76,6 +81,7 @@ const State = struct {
     rise: f64 = 0,
     mode: u3 = 0,
     fill: u32 = 0,
+    fill_pattern: ?Str = null,
     stroke: u32 = 0,
     fill_space: ?@import("colorspace.zig") = .{},
     stroke_space: ?@import("colorspace.zig") = .{},
@@ -88,6 +94,7 @@ const Page = struct {
     resources: Str,
     raster: *Raster,
     state: State,
+    initial: Matrix = .{},
     depth: u8 = 0,
     remaining: *usize,
     clip_budget: *usize,
@@ -202,11 +209,8 @@ const Page = struct {
             if (!eq(kind, "/Form")) return error.UnsupportedXObject;
             const resources = p.doc.resolve(get(obj.value, "/Resources"));
             var child = Page{ .doc = p.doc, .a = p.a, .raster = p.raster, .resources = if (resources.len != 0) resources else p.resources, .state = s.*, .depth = p.depth + 1, .remaining = p.remaining, .clip_budget = p.clip_budget };
-            const matrix = get(obj.value, "/Matrix");
-            if (matrix.len != 0) {
-                const v = try numbers(6, matrix);
-                child.state.ctm = s.ctm.concat(.{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] });
-            }
+            child.state.ctm = s.ctm.concat(try Matrix.fromArray(p.doc.resolve(get(obj.value, "/Matrix"))));
+            child.initial = child.state.ctm;
             const box = p.doc.resolve(get(obj.value, "/BBox"));
             if (box.len != 0) {
                 const v = try numbers(4, box);
@@ -265,6 +269,22 @@ const Page = struct {
             }
         } else try p.path.op(p, key, args);
     }
+    pub fn pattern(p: *Page, reference: Str, mask: []const Span) anyerror!void {
+        if (mask.len == 0) return;
+        if (p.depth >= 16 or p.remaining.* == 0) return error.InvalidPattern;
+        p.remaining.* -= 1;
+        const dict = p.doc.resolve(reference);
+        const kind = p.doc.resolve(get(dict, "/PatternType"));
+        // Pattern space is relative to the initial page or Form matrix,
+        // even if cm changed the path's coordinate system.
+        const matrix = p.initial.concat(try Matrix.fromArray(p.doc.resolve(get(dict, "/Matrix"))));
+        var child = Page{ .a = p.a, .doc = p.doc, .raster = p.raster, .remaining = p.remaining, .clip_budget = p.clip_budget, .resources = p.resources, .initial = matrix, .state = p.state, .depth = p.depth + 1 };
+        child.state.ctm = matrix;
+        child.state.clip = mask;
+        child.state.fill_pattern = null;
+        if (eq(kind, "2")) return @import("shading.zig").paintReference(&child, get(dict, "/Shading"));
+        return error.UnsupportedPattern;
+    }
     fn stream(p: *Page, source: Str) anyerror!void {
         const id = pdf.ref(source) orelse return error.MissingContents;
         const obj = p.doc.objects.get(id) orelse return error.MissingStream;
@@ -301,6 +321,7 @@ fn drawPage(gpa: Alloc, doc: *const pdf.Document, page: pdf.Page, dpi: i32, exac
     var remaining: usize = 16384;
     var clip_budget: usize = 4 * 1024 * 1024;
     var p = Page{ .remaining = &remaining, .clip_budget = &clip_budget, .doc = doc, .a = a, .resources = page.resources, .raster = &raster, .state = .{ .ctm = .{ .d = -1, .e = -box[0], .f = box[3] }, .font = &font } };
+    p.initial = p.state.ctm;
     const contents = get(page.dict, "/Contents");
     const resolved = doc.resolve(contents);
     if (pdf.starts(resolved, "[")) {
@@ -843,4 +864,20 @@ test "PDF Coons and tensor patches share an edge and reverse a ramp" {
             }
         }
     }
+}
+
+test "PDF shading pattern fills honor the initial matrix, path holes and saved state" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 6 2]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Pattern<</P 5 0 R>>>>/Contents 4 0 R>>endobj\n" ++
+        "4 0 obj<<>>stream\n/Pattern cs /P scn q 0 g 0 0 1 1 re f Q 2 0 0 1 0 0 cm .5 0 2 2 re 1 0 .5 1 re f*\nendstream\nendobj\n" ++
+        "5 0 obj<</PatternType 2/Matrix[2 0 0 1 1 0]/Shading<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 2 0]/Function<</FunctionType 2/Domain[0 1]/N 1>>>>>>endobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_]u32{ 255, 32, 96, 159, 223, 255 }, 0..) |ink, x| try t.expectEqual(ink, im.pixel(draw.Pt(@intCast(x), 0)));
+    for ([_]u32{ 0, 32, 255, 159, 223, 255 }, 0..) |ink, x| try t.expectEqual(ink, im.pixel(draw.Pt(@intCast(x), 1)));
 }

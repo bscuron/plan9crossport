@@ -93,7 +93,11 @@ const Gradient = struct {
 pub fn paint(p: anytype, key: Str) !void {
     const doc = p.doc;
     const table = doc.resolve(get(p.resources, "/Shading"));
-    const reference = get(table, key);
+    return paintReference(p, get(table, key));
+}
+
+pub fn paintReference(p: anytype, reference: Str) !void {
+    const doc = p.doc;
     const dict = doc.resolve(reference);
     const kind = get(dict, "/ShadingType");
     const radial = eq(kind, "3");
