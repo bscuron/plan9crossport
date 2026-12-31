@@ -53,9 +53,10 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   button 1 down and tap Control. The selection was cut immediately.
   Release, hold button 1 at the end of the tag, and tap Alt. The cut
   lines appeared in the tag. Releasing button 1 ran no command.
-- **KEY-18** Native AppKit command dispatch could not be reproduced on
-  this OpenBSD host. Native macOS shortcut changes are deferred. macOS
-  compilation checks alone do not establish runtime behavior.
+- **KEY-18** Compiling the command modifier conversion from
+  mac-screen.m with z and Command gave 0xf17a and adding Shift gave
+  0xf15a. The Cocoa queue previously dropped both. A unit test now
+  checks both values. Physical AppKit dispatch still needs a Mac.
 - **KEY-19** Set the private Xvfb keymap before launching each editor.
   With `setxkbmap -layout ru`, the physical Q key with and without Shift
   produced `йЙ`. With `-layout de`, Q, Shift-Q and AltGr-Q produced

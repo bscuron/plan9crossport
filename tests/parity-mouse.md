@@ -37,3 +37,13 @@ old port returned only `hey` in rdsel. Both editors now return
 both return `abc def`. Double-clicking the rio segment of a file tag
 and typing k replaces that word in both editors. The old port inserted
 k into the middle of the word.
+
+MOUSE-05. Compiled the installed devdraw/mouseswap.c with lib9 and
+compared all eight combinations for 123, 321, 002 and 1a1. The old
+Cocoa backend had no mapping. Compiled the four Objective-C touch
+handlers from mac-screen.m with simulated counts, timestamps and a
+recording sendmouse method. Three and four stationary fingers for 249 ms
+gave 2,0 and 2,1,0 respectively. Motion or 250 ms gave no events.
+The new view registers these handlers through the Objective-C runtime.
+The Zig tests cover the mapping and timing logic. Real device delivery
+and macOS gesture conflicts have not been verified.

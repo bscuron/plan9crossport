@@ -4512,6 +4512,11 @@ const View = struct {
         if (v.tagging) {
             v.clampTag(text);
             selection = dot.*;
+            if (w != null and (k == 0xf100 + 'z' or k == 0xf100 + 'Z')) {
+                try w.?.history(v.host, k == 0xf100 + 'Z');
+                v.cursor = w.?.tag_dot.end;
+                return;
+            }
             if (v.literal_key) {
                 if (!v.snarfTyping(' ', text, selection)) return;
                 if (selection.start == selection.end) selection = .{ .start = v.cursor, .end = v.cursor };
