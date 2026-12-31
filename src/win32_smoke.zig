@@ -150,7 +150,9 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     };
     const h = try acmeWindow(editor.id.?);
     try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
-    for ([_]u16{ '!', 19, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    // Save once, replace the entire buffer, undo, redo and undo again,
+    // then append Unicode input and save a second time.
+    for ([_]u16{ '!', 19, 1, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
     try t.expect((try editor.wait(io)).success());
