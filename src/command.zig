@@ -210,6 +210,7 @@ pub const Command = enum {
     png,
     ico,
     toico,
+    jpg,
     yuv,
     bmp,
     gif,

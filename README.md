@@ -155,7 +155,7 @@ are separate processes and require an installation of their own.
 | `lpdaemon` | Receive a single Plan 9 or BSD line-printer connection on standard input and output for a local generic queue |
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
-| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, troff, tr2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images |
+| `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images |
 | `proof [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with Times fonts and vector graphics to a stream of compressed Plan 9 images |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |
 | `hardcopy`, `printfont` and `psencoding` | Generate PostScript hardcopy programs or font specimens and select the default encoding |
@@ -181,6 +181,7 @@ are separate processes and require an installation of their own.
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
 | `ico [-dm] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) as a stream of native images, or build an indexed icon collection |
+| `jpg [-39cdefJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures and paired fields, with YCbCr or RGB dithering |
 | `yuv` | Convert 8-bit or 10-bit PAL and NTSC Abekas frames |
 | `bmp` | Convert Windows bitmaps with indexed, RGB, bitfield or run-length encoding |
 | `gif`, `togif` | Read GIF images and write single or multi-frame GIFs with transparency |
