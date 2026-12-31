@@ -16,6 +16,7 @@ pub const Request = struct {
     stream: ?Stream = null,
     shell: ?Str = null,
     acme_status: bool = false,
+    discard_stdout: bool = false,
     control: ?*Control = null,
 };
 // A Kill request is scoped to one live child group. It can arrive
@@ -106,7 +107,7 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
         .cwd = .{ .path = job.dir },
         .environ_map = job.env,
         .stdin = if (job.input == null) .ignore else .pipe,
-        .stdout = output,
+        .stdout = if (job.discard_stdout and merged != null) .ignore else output,
         .stderr = output,
         .create_no_window = true,
         .pgid = if (job.control != null and !Control.windows) 0 else null,
@@ -146,7 +147,7 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
                 const reader = streams.reader(i);
                 const bytes = reader.buffered();
                 if (bytes.len == 0) continue;
-                try sink.emit(sink.context, bytes);
+                if (i != 0 or !job.discard_stdout) try sink.emit(sink.context, bytes);
                 reader.toss(bytes.len);
             }
         }

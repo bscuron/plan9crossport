@@ -72,3 +72,19 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   a backward pattern with a slash. The port also accepts sam's paired
   question marks. With the caret between `abc3` and `abc2`, Shift and
   button 3 on the earlier expression `:/abc[23]/` selected `abc3`.
+- **KEY-28, KEY-29** With a 15-pixel font, 800×600 frame, first body
+  row at y=50 and `word` on lines 1 and 101, right-clicking the first
+  match landed at (20,196) upstream and (20,331) before the change.
+  Both editors now land at (20,196) and wrap to (20,61).
+- **KEY-31** Skipped changing explicit include order. Executing
+  `Incl include-a include-b` and looking up `<abc.h>` present in both
+  directories opened `include-b/abc.h` in each editor. The host lacked
+  the differing system include roots needed to verify their precedence.
+- **KEY-32** With a regular file named `notdir`, clicking the word
+  component of `notdir/word` selected `word` in both editors after the
+  filename and literal lookup fix.
+- **KEY-14** In both editors Ctrl-W twice at the end of a clean file
+  tag restored `Del Snarf | Look `. With an unsaved edit the result
+  was `Del Snarf Undo Put |`. The next body keystroke preserved the
+  restored menu. An additional unit test checks `nomenu` and a custom
+  suffix following the bar.

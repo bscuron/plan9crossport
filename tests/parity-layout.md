@@ -29,3 +29,11 @@ while Zig stopped at 16. The layout workspace now grows with the window
 list. A test checks every tag pixel, position and mouse target. Columns
 still have an eight-column limit and a short display still needs room
 for the requested tags and one body line.
+
+For VIS-21 and VIS-22 the reference split a 50-line file into three
+panes with Zerox twice. Resizing 800×600 to 1024×712, then 700×360,
+then 800×600 put the second column at x=613, 419 and 478. The previous
+Zig layout put it at x=617, 418 and 480 and started the resized file
+tags at y=34, 380 and 545 instead of 34, 367 and 520 on the first
+resize. Both builds now pass the same three resize checks in
+`acme-layout.py`. The test includes the final partial line of slack.
