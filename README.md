@@ -254,7 +254,7 @@ are separate processes and require an installation of their own.
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme [-a] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |
+| `acme [-ar] [-c columns] [-W size] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |
@@ -319,7 +319,10 @@ are separate processes and require an installation of their own.
 ### Acme
 
 On Windows, opening `acme.exe` starts the graphical editor even without a 9P
-namespace. Pass files or directories on the command line. Use `-a` for
+namespace. With no arguments, Acme opens the current directory in the
+right column. Pass files or directories on the command line, `-c` for
+the initial column count, `-W 900x600` for the window size and `-r` to
+reverse the left and right scrollbar buttons. Use `-a` for
 automatic indentation. New lines follow the first LF or CRLF in each file.
 
 - **Layout.** Middle-click `Newcol` to split the editor or `New` to stack
