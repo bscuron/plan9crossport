@@ -1341,38 +1341,44 @@ const Command = struct {
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
     }
-    fn start(h: *Host, w: *Window, script: Str, address: ?Range, list: ?u8) !void {
-        const where = address orelse w.dot;
+    fn start(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8) !void {
+        // A row or column tag can be the only text on the desktop.
+        // Run it from the process directory without inventing a file ID.
+        if (owner == null and (address != null or list != null)) return error.NoWindow;
+        const where = address orelse if (owner) |w| w.dot else zero;
         if (h.active_commands >= 16) return error.TooManyCommands;
         if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
         const job = try std.heap.page_allocator.create(Command);
-        job.* = .{ .host = h, .id = w.id };
+        job.* = .{ .host = h, .id = if (owner) |w| w.id else 0 };
         errdefer job.free();
         const a = job.arena.allocator();
         job.env = try parent.clone(a);
-        const name = w.tag.items[0..w.name_len];
-        try job.env.put("winid", w.number);
-        try job.env.put("samfile", name);
-        try job.env.put("%", name);
-        try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..where.start]), runes(w.doc.body.items[0..where.end]) }));
         const cwd = try std.process.currentPathAlloc(h.io, a);
-        job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+        job.dir = cwd;
+        if (owner) |w| {
+            const name = w.tag.items[0..w.name_len];
+            try job.env.put("winid", w.number);
+            try job.env.put("samfile", name);
+            try job.env.put("%", name);
+            try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..where.start]), runes(w.doc.body.items[0..where.end]) }));
+            job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+            job.generation = w.doc.generation;
+        }
         const mode = script[0];
         const pipe = mode == '|' or mode == '<' or mode == '>';
         const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
         if (command.len == 0) return error.InvalidCommand;
-        job.generation = w.doc.generation;
         job.where = where;
-        if (mode == '|' or mode == '>') job.input = try a.dupe(u8, w.doc.body.items[where.start..where.end]);
-        job.replace = mode == '|' or mode == '<';
+        if (mode == '|' or mode == '>') job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
+        job.replace = owner != null and (mode == '|' or mode == '<');
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
         job.is_filter = job.replace and address != null;
-        if (job.is_filter) try w.beginFilter();
-        errdefer if (job.is_filter) w.endFilter(h.a);
+        if (job.is_filter) try owner.?.beginFilter();
+        errdefer if (job.is_filter) owner.?.endFilter(h.a);
         job.collecting = list != null;
-        if (list) |op| try h.beginCollection(w, op);
+        if (list) |op| try h.beginCollection(owner.?, op);
         errdefer if (job.collecting) h.clearCollection();
         h.active_commands += 1;
         errdefer h.active_commands -= 1;
@@ -2015,6 +2021,14 @@ const View = struct {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
         }
+        if (v.header_sweep) |sweep| {
+            if (sweep.index == index and sweep.stamp == std.hash.Wyhash.hash(0, text)) {
+                const lo = @min(sweep.anchor, sweep.point) -| tagstate.origin;
+                const hi = @max(sweep.anchor, sweep.point) -| tagstate.origin;
+                f.select(runes(visible_text[0..lo]), runes(visible_text[0..hi]));
+                return f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0xaa0000ff, .htext = 0xffffffff }, false);
+            }
+        }
         if (tagstate.dot.start != tagstate.dot.end) {
             const begin = runes(visible_text[0..tagstate.dot.start -| tagstate.origin]);
             const end = runes(visible_text[0..tagstate.dot.end -| tagstate.origin]);
@@ -2175,29 +2189,44 @@ const View = struct {
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
-    fn selectedCommand(v: *View, w: *Window, selected: Str) !void {
+    fn selectedCommand(v: *View, owner: ?*Window, selected: Str) !void {
         const text = std.mem.trim(u8, selected, " \t");
         const end = std.mem.findAny(u8, text, " \t") orelse text.len;
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
-        if ((arg.len == 0 and builtin(cmd)) or eq(cmd, "Del") or eq(cmd, "Delete") or eq(cmd, "Delcol")) return v.execute(w, cmd);
+        if (eq(cmd, "Newcol")) return v.addColumn();
         if (eq(cmd, "New")) {
+            if (arg.len == 0) {
+                _ = try v.newWindow();
+                return;
+            }
             const h = v.host;
             const cwd = try std.process.currentPathAlloc(h.io, h.a);
             defer h.a.free(cwd);
-            const name = w.tag.items[0..w.name_len];
-            const dir = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
+            const name = if (owner) |w| w.tag.items[0..w.name_len] else "";
+            const dir = if (owner != null and owner.?.isdir) name else std.fs.path.dirname(name) orelse cwd;
             const column = v.selected;
             var paths = std.mem.tokenizeAny(u8, arg, " \t");
             while (paths.next()) |file| {
                 const path = try std.fs.path.resolve(h.a, &.{ cwd, dir, file });
                 defer h.a.free(path);
-                v.openPathFrom(path, w, column, true) catch |err| {
+                v.openPathFrom(path, owner, column, true) catch |err| {
                     v.warning = @errorName(err);
                 };
             }
             return;
         }
+        const w = owner orelse {
+            if (eq(cmd, "Exit")) {
+                v.closing = true;
+            } else if (!builtin(cmd)) {
+                Command.start(v.host, null, text, null, null) catch |err| {
+                    v.warning = @errorName(err);
+                };
+            }
+            return;
+        };
+        if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
         if (eq(cmd, "Incl")) {
             var paths = std.mem.tokenizeAny(u8, arg, " \t");
             while (paths.next()) |dir| w.addInclude(v.host, dir) catch |err| {
@@ -2224,6 +2253,7 @@ const View = struct {
         if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
             v.warning = @errorName(err);
         };
+        if (builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
     }
     fn sendSelection(v: *View, w: *Window) !void {
@@ -3470,35 +3500,13 @@ const View = struct {
             if (s.index != 0) v.selected = s.index - 1;
             // Row and column tags have no owning window. In an empty
             // column the layout owner may belong to another column.
-            const command = needle[0 .. std.mem.findAny(u8, needle, " \t") orelse needle.len];
+            const command = commandWord(needle);
             if (eq(command, "Del") or eq(command, "Delete")) return;
             if (eq(command, "Delcol")) {
                 if (s.index != 0) try v.deleteColumn(s.index - 1);
                 return;
             }
-            if (w) |owner| return v.selectedCommand(owner, needle);
-            if (eq(command, "Newcol")) return v.addColumn();
-            if (eq(command, "Exit")) {
-                v.closing = true;
-                return;
-            }
-            if (eq(command, "New")) {
-                const arg = std.mem.trimStart(u8, needle[command.len..], " \t");
-                if (arg.len == 0) {
-                    _ = try v.newWindow();
-                    return;
-                }
-                const h = v.host;
-                const cwd = try std.process.currentPathAlloc(h.io, h.a);
-                defer h.a.free(cwd);
-                var names = std.mem.tokenizeAny(u8, arg, " \t");
-                while (names.next()) |name| {
-                    const path = try std.fs.path.resolve(h.a, &.{ cwd, name });
-                    defer h.a.free(path);
-                    try v.openPathFrom(path, null, v.selected, true);
-                }
-            }
-            return;
+            return v.selectedCommand(w, needle);
         }
         const band: Band = if (s.index == 0) .row else .column;
         const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
@@ -5821,4 +5829,28 @@ test "Acme B2 expands execution characters, respects selection endpoints and rec
     const selected = Range{ .start = 0, .end = 8 };
     try t.expectEqual(selected, View.executionRange(command, selected, .{ .start = 8, .end = 8 }));
     try t.expect(View.builtin(View.commandWord(" \tEdit 1s/x/y/")));
+}
+
+test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire only on B2 release" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    try h.headers[0].init(a, "echo row");
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32), .top = font.height + 1, .ncol = 0 };
+    defer v.target.deinit();
+    try v.paint();
+    for ([_]bool{ true, false }) |cancel| {
+        try v.mouse(.{ .buttons = 2, .x = 17, .y = 2, .time = 1 });
+        try v.mouse(.{ .buttons = 2, .x = 180, .y = 2, .time = 2 });
+        try v.paint();
+        try t.expectEqual(0xaa0000, v.target.pixel(draw.Pt(18, 0)));
+        try t.expectEqualStrings("", v.warning);
+        if (cancel) try v.mouse(.{ .buttons = 6, .x = 180, .y = 2, .time = 3 });
+        try v.mouse(.{ .buttons = 0, .x = 180, .y = 2, .time = 4 });
+        try t.expectEqualStrings(if (cancel) "" else "NoCommandEnvironment", v.warning);
+        try t.expectEqual(0, h.windows.items.len);
+    }
 }
