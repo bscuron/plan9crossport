@@ -42,3 +42,14 @@ do
     "$bin/rc" -c "$script" >out 2>&1
     cmp ref out || { echo "$script"; cat ref out; exit 1; }
 done
+for script in \
+    'path=(two one); whatis cat cd shift . flag whatis' \
+    'x=(abc xyz); whatis x' \
+    "x=('foo bar' 'abc''def' '' '*'); whatis x" \
+    'fn cd {builtin cd $1}; whatis cd; fn cd; whatis cd' \
+    'whatis missing-command; echo $status'
+do
+    "$PLAN9/bin/rc" -c "$script" >ref 2>&1
+    "$bin/rc" -c "$script" >out 2>&1
+    cmp ref out || { echo "$script"; cat ref out; exit 1; }
+done
