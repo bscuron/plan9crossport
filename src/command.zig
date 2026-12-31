@@ -3,6 +3,7 @@ pub const Command = enum {
     getflags,
     ramfs,
     @"9p",
+    date,
     cal,
     seq,
     ascii,

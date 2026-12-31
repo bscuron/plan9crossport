@@ -43,6 +43,7 @@ use the `.exe` suffix.
 | `mtime file ...` | Print modification times and names |
 | `fsize file ...` | Print file lengths, reporting zero for directories |
 | `cal [month] [year]` | Print a month or year with the 1752 calendar change |
+| `date [-un] [seconds]` | Print a local time, GMT time, or Unix timestamp |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
