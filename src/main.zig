@@ -68,6 +68,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .B, .E => return @import("edit.zig").run(io, alloc, user, env, args, out, cmd == .E),
         .bundle => return @import("bundle.zig").run(io, args, out),
         .samsave => return @import("edit.zig").save(io, args, out),
+        .sam, .ssam => return @import("sam.zig").run(io, alloc, args, out, cmd == .ssam),
         .Getdir => return @import("acme.zig").getdir(io, alloc, user, env) catch {
             std.debug.print("9p failed\n", .{});
             return 1;
