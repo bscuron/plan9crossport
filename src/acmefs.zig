@@ -127,6 +127,7 @@ const Document = struct {
 const Window = struct {
     doc: *Document,
     name_len: usize = 0,
+    typing_name: ?u64 = null,
     includes: std.ArrayList(Str) = .empty,
     fixed: bool = false,
     custom: ?*CustomFont = null,
@@ -168,6 +169,7 @@ const Window = struct {
         at: usize,
         continued: bool = false,
         rename: bool = false,
+        name_stamp: ?Stamp = null,
         before: Str,
         after: Buffer,
         fn free(c: Change, a: Alloc) void {
@@ -203,9 +205,11 @@ const Window = struct {
         const new = try h.a.dupe(u8, name);
         errdefer h.a.free(new);
         try w.doc.changes.ensureUnusedCapacity(h.a, 1);
+        const stamp = w.doc.stamp;
         try w.rename(h.a, new);
         w.join_next = false;
         w.recordChange(h, 0, old, new, true);
+        w.doc.changes.items[w.doc.revision - 1].name_stamp = stamp;
     }
     fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool) void {
         if (w.doc.saved_revision) |n| if (n > w.doc.revision) {
@@ -234,7 +238,10 @@ const Window = struct {
             const from = if (redo) c.before else c.after.items;
             const to = if (redo) c.after.items else c.before;
             if (c.rename) {
+                const previous_stamp = w.doc.stamp;
                 try w.rename(h.a, to);
+                w.doc.stamp = c.name_stamp;
+                w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1].name_stamp = previous_stamp;
                 w.doc.warned = false;
             } else {
                 try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
@@ -379,6 +386,7 @@ const Window = struct {
             view.isdir = std.mem.endsWith(u8, name, "/");
         }
         w.doc.stamp = null;
+        w.doc.generation +%= 1;
     }
     // Match winsettag1. Rebuild only when the file menu state changes
     // so that hand edits to the generated area survive unrelated redraws.
@@ -564,6 +572,7 @@ const Window = struct {
         h.ready.broadcast(h.io);
     }
     fn changeTag(w: *Window, h: *Host, lo: usize, hi: usize, insert: Str, source: u8) !void {
+        if (lo == hi and insert.len == 0) return;
         const queued = w.events.items.len;
         errdefer w.events.shrinkRetainingCapacity(queued);
         if (w.readers != 0) {
@@ -575,7 +584,17 @@ const Window = struct {
         // the filename boundary independent of spaces in native paths.
         const editing_name = source == 'K' and (lo < w.name_len or (lo == hi and lo == w.name_len));
         const updated_len = if (editing_name) w.name_len - (@min(w.name_len, hi) - lo) + insert.len else w.name_len;
+        // Group keystrokes in a single inline rename. A save, another
+        // view's edit or a new click starts a separate undo record.
+        const join = editing_name and w.typing_name == w.doc.generation and
+            w.doc.revision != 0 and w.doc.revision == w.doc.changes.items.len and
+            w.doc.saved_revision != w.doc.revision and w.doc.changes.items[w.doc.revision - 1].rename;
+        const old = if (editing_name and !join) try h.a.dupe(u8, w.tag.items[0..w.name_len]) else null;
+        errdefer if (old) |bytes| h.a.free(bytes);
+        const replacement = if (editing_name) try h.a.alloc(u8, updated_len) else null;
+        errdefer if (replacement) |bytes| h.a.free(bytes);
         if (editing_name) {
+            if (!join) try w.doc.changes.ensureUnusedCapacity(h.a, 1);
             for (w.doc.views.items) |view| if (view != w and !view.deleted)
                 try view.tag.ensureTotalCapacity(h.a, view.tag.items.len - view.name_len + updated_len);
         }
@@ -590,11 +609,22 @@ const Window = struct {
                 view.name_len = w.name_len;
                 view.isdir = w.isdir;
             };
+            @memcpy(replacement.?, name);
+            if (join) {
+                const change = &w.doc.changes.items[w.doc.revision - 1];
+                change.after.deinit(h.a);
+                change.after = .fromOwnedSlice(replacement.?);
+            } else {
+                w.join_next = false;
+                w.recordChange(h, 0, old.?, replacement.?, true);
+                w.doc.changes.items[w.doc.revision - 1].name_stamp = w.doc.stamp;
+            }
             w.doc.stamp = null;
-            w.doc.saved_revision = null;
+            w.doc.generation +%= 1;
+            w.typing_name = w.doc.generation;
             w.doc.dirty = true;
             w.doc.warned = false;
-        }
+        } else w.typing_name = null;
         if (lo != hi) w.tag_dot = zero;
     }
     fn edit(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
@@ -1982,7 +2012,10 @@ const View = struct {
             const at = advance(commands, 0, offset);
             if (v.buttons & 1 != 0) {
                 v.cursor = at;
-                if (!v.tagging) v.tag_anchor = at;
+                if (!v.tagging) {
+                    w.typing_name = null;
+                    v.tag_anchor = at;
+                }
                 v.tagging = true;
                 v.clampTag(commands);
                 w.tag_dot = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
@@ -4707,6 +4740,14 @@ test "Acme edits the full path and generated file menu directly with independent
     try t.expectEqualStrings("δmy λ file", try w.path());
     try t.expectEqualStrings("od", w.doc.body.items[w.dot.start..w.dot.end]);
     try t.expect(w.doc.dirty);
+    try v.key('β');
+    try v.key(27);
+    try v.key(26);
+    try t.expectEqualStrings("my λ file", try copy.path());
+    try t.expect(!w.doc.dirty);
+    try v.key(25);
+    try t.expectEqualStrings("δβmy λ file", try w.path());
+    try t.expectEqualStrings("od", w.doc.body.items[w.dot.start..w.dot.end]);
 }
 
 test "Acme shows Undo Redo Put and dirty square independently of one-shot warnings" {
@@ -4745,4 +4786,32 @@ test "Acme shows Undo Redo Put and dirty square independently of one-shot warnin
     const scratch = try h.create("x/guide");
     try scratch.write(&h, .body, "free");
     try t.expect(!scratch.modified() and try scratch.canDiscard(&h));
+}
+
+test "Acme renames preserve disk identity on undo and invalidate older selection streams" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "first", .data = "before" });
+    const name = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "first" });
+    defer a.free(name);
+    const w = try h.create(name);
+    try w.getFile(&h);
+    try w.changeTag(&h, 0, 0, "", 'K');
+    try t.expect(!w.doc.dirty and w.doc.revision == 0);
+    try w.changeTag(&h, 0, 0, "x", 'K');
+    try w.history(&h, false);
+    try t.expectEqualStrings(name, try w.path());
+    try w.putFile(&h);
+    var f = Fid{ .node = .{ .kind = .wrsel, .id = w.id } };
+    try f.openSelection(&h, w);
+    try f.writeSelection(&h, w, "new");
+    try w.control(&h, "name other");
+    try t.expectError(error.SelectionChanged, f.writeSelection(&h, w, "later"));
+    try w.history(&h, false);
+    try t.expectEqualStrings(name, try w.path());
+    try t.expectEqualStrings("newbefore", w.doc.body.items);
 }
