@@ -753,3 +753,10 @@ test "PDF named ICC colors and calibrated palettes survive graphics state saves"
     try expectImageRow("/Im Do", "5 0 obj<</Subtype/Image/Width 2/Height 1/BitsPerComponent 8/ColorSpace/Pal/Length 6>>stream\n\xff\x00\x00\x00\x00\xff\nendstream\nendobj\n" ++
         "6 0 obj[/ICCBased 7 0 R]endobj\n7 0 obj<</N 3/Length 0>>stream\n\nendstream\nendobj\n", &.{ 76, 29 });
 }
+
+test "spot inks use full tint by default and convert through their alternate space" {
+    try expectImageRow("/Pal cs 0 0 .25 1 re f .5 scn .25 0 .25 1 re f 0 sc .5 0 .5 1 re f", "6 0 obj[/Separation/Red/DeviceRGB 7 0 R]endobj\n7 0 obj<</FunctionType 2/Domain[0 1]/C0[1 1 1]/C1[1 0 0]/N 1>>endobj\n", &.{ 76, 166, 255, 255 });
+    try expectImageRow("/Im Do", "5 0 obj<</Subtype/Image/Width 3/Height 1/BitsPerComponent 8/ColorSpace/Pal/Length 3>>stream\n\x00\x80\xff\nendstream\nendobj\n" ++
+        "6 0 obj[/DeviceN[/Black]/DeviceGray 7 0 R]endobj\n" ++
+        "7 0 obj<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[2]/BitsPerSample 1/Length 1>>stream\n\x80\nendstream\nendobj\n", &.{ 255, 127, 0 });
+}

@@ -126,7 +126,7 @@ pub const Path = struct {
                 error.UnsupportedColorSpace => null,
                 else => return err,
             };
-            const initial: u32 = if (cs) |space| if (space.palette) |pal| pal[0] else 0 else 0;
+            const initial: u32 = if (cs) |space| try space.initial() else 0;
             if (key[0] == 'c') {
                 s.fill_space = cs;
                 s.fill = initial;
