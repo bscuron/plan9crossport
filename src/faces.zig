@@ -190,13 +190,13 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: Args, out: *Io.
         } else return error.Usage;
     }
     if (width < 54 or height < 84 or width > 8192 or height > 8192) return error.InvalidSize;
-    var screen = try Raster.init(a, width, height, 72);
+    var screen = try Raster.init(gpa, width, height, 72);
     defer screen.deinit();
     if (boxes.items.len == 0 and initload) try boxes.append(a, "mbox");
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var messages: std.ArrayList(*const Message) = .empty;
-    const cols: usize = @intCast(@divTrunc(width, 54));
-    const count = cols * @as(usize, @intCast(@divTrunc(height, 84)));
+    var cols: usize = @intCast(@divTrunc(width, 54));
+    var count = cols * @as(usize, @intCast(@divTrunc(height, 84)));
     const interactive = @import("window.zig").enabled(env);
     for (boxes.items) |path| {
         const msgs = if (eq(path, "mbox")) try @import("nedmail.zig").remote(io, a, env, user, "mail") else try @import("mailbox.zig").mbox(a, try @import("mail.zig").load(io, a, env, path));
@@ -214,7 +214,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: Args, out: *Io.
         return 0;
     }
     var win: @import("window.zig").Window = undefined;
-    try win.open(io, gpa, env, "faces", @intCast(width), @intCast(height));
+    try win.openResizable(io, gpa, env, "faces", @intCast(width), @intCast(height));
     defer win.close();
     var frame = try mem.Image.init(gpa, screen.image.r, draw.XRGB32);
     defer frame.deinit();
@@ -222,6 +222,19 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: Args, out: *Io.
     var buttons: u32 = 0;
     var dirty = true;
     while (true) {
+        if (win.takeResize()) |size| {
+            var resized = try Raster.init(gpa, size.w, size.h, 72);
+            errdefer resized.deinit();
+            const replacement = try mem.Image.init(gpa, resized.image.r, draw.XRGB32);
+            frame.deinit();
+            frame = replacement;
+            screen.deinit();
+            screen = resized;
+            cols = size.w / 54;
+            count = cols * (size.h / 84);
+            first = @min(first, messages.items.len -| count);
+            dirty = true;
+        }
         if (dirty) {
             try sheet(gpa, db, &screen, messages.items[first..@min(first + count, messages.items.len)], cols);
             try mem.memimagedraw(frame, frame.r, screen.image, draw.ZP, null, draw.ZP, .S);
