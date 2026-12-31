@@ -243,6 +243,7 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
 | `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
 | `vbackup [-DiVnv] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
 | `vcat [-z] score` | Restore an image to stdout, leaving free blocks sparse in regular files unless given `-z` |
@@ -282,6 +283,15 @@ chooses an ephemeral port. The startup line reports the root handle and
 resolved endpoint. `-LL` restricts requests to the first local source port.
 Use only on a trusted host. The server accepts client-supplied user and
 group IDs and maps ID zero to the anonymous user or group.
+
+`vnfs` uses the same local transport. Place `mount /path image timestamp`
+lines in its configuration file. The image can be an absolute path or
+a Venti score. Timestamps accept Unix seconds or `yyyy/mmdd/hhmm`.
+The output of `vbackup` is valid input. Simple `allow` and `deny` rules
+match the loopback address in order. Mounted images open on first use.
+The server tracks opaque file handles in memory until it exits. Restart
+to reload the configuration. Live updates and nested filesystem overlays
+are pending.
 
 `plan9.venti` packs and unpacks Venti roots and directory entries, including
 large block sizes and legacy empty files. The module also formats block

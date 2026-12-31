@@ -9,15 +9,16 @@ pub const program = 100003;
 pub const mount_program = 100005;
 pub const max_data = 8192;
 
-fn idNumber(h: disk.FileId) u64 {
+fn idNumber(h: anytype) u64 {
+    if (@TypeOf(h) != disk.FileId) return h.number;
     var n: u64 = 0;
     for (h.bytes[0..h.length]) |b| n = n * 256 + b;
     return n;
 }
-fn handle(e: *Encoder, h: disk.FileId) !void {
+fn handle(e: *Encoder, h: anytype) !void {
     try e.bytes(h.bytes[0..h.length]);
 }
-fn attr(e: *Encoder, h: disk.FileId, n: disk.Attributes, bs: u32) !void {
+fn attr(e: *Encoder, h: anytype, n: disk.Attributes, bs: u32) !void {
     const kind: u32 = switch (n.mode & 0xf000) {
         0x8000 => 1,
         0x4000 => 2,
@@ -41,7 +42,7 @@ fn attr(e: *Encoder, h: disk.FileId, n: disk.Attributes, bs: u32) !void {
         try e.word(0);
     }
 }
-fn post(e: *Encoder, h: disk.FileId, n: disk.Attributes, bs: u32) !void {
+fn post(e: *Encoder, h: anytype, n: disk.Attributes, bs: u32) !void {
     try e.boolean(true);
     try attr(e, h, n, bs);
 }
@@ -56,7 +57,7 @@ fn identity(call: rpc.Call, au: *rpc.AuthUnix) !disk.User {
     return .{ .uid = if (au.uid == 0) nobody else au.uid, .gid = if (au.gid == 0) nobody else au.gid, .groups = groups };
 }
 
-fn mount(fs: *const disk.FileSystem, call: rpc.Call, e: *Encoder) !void {
+fn mount(fs: anytype, call: rpc.Call, e: *Encoder) !void {
     var d = Decoder{ .rest = call.data };
     switch (call.procedure) {
         0, 4 => {},
@@ -89,7 +90,7 @@ fn fail(e: *Encoder, proc: u32, status: u32) !void {
     for (0..words) |_| try e.boolean(false);
 }
 
-fn readDir(fs: *const disk.FileSystem, u: disk.User, h: disk.FileId, d: *Decoder, e: *Encoder) !void {
+fn readDir(fs: anytype, u: disk.User, h: anytype, d: *Decoder, e: *Encoder) !void {
     var cookie = try d.hyper();
     _ = try d.hyper();
     const count = @min(try d.word(), max_data);
@@ -113,7 +114,7 @@ fn readDir(fs: *const disk.FileSystem, u: disk.User, h: disk.FileId, d: *Decoder
     try e.boolean(eof);
 }
 
-fn execute(fs: *const disk.FileSystem, call: rpc.Call, e: *Encoder) !void {
+fn execute(fs: anytype, call: rpc.Call, e: *Encoder) !void {
     const proc = call.procedure;
     if (proc > 21) return error.NoProcedure;
     var d = Decoder{ .rest = call.data };
@@ -124,7 +125,7 @@ fn execute(fs: *const disk.FileSystem, call: rpc.Call, e: *Encoder) !void {
         17 => return fail(e, proc, 10004),
         else => {},
     }
-    const h = try disk.FileId.fromBytes(raw);
+    const h = if (@hasDecl(@TypeOf(fs.*), "decodeHandle")) try fs.decodeHandle(raw) else try disk.FileId.fromBytes(raw);
     try e.word(0);
     if (proc >= 18) {
         try d.finish();
@@ -201,7 +202,7 @@ fn nfsStatus(err: anyerror) u32 {
 }
 
 /// Dispatch one complete RPC packet. Replies borrow the supplied buffer.
-pub fn dispatch(fs: *const disk.FileSystem, packet: Str, buf: []u8, reject: bool) !Str {
+pub fn dispatch(fs: anytype, packet: Str, buf: []u8, reject: bool) !Str {
     var e = Encoder{ .buffer = buf };
     const call = rpc.Call.decode(packet) catch |err| {
         if (err != error.RpcMismatch) return err;
