@@ -1,0 +1,82 @@
+"""Check Acme layout against the same pixels on plan9port and the Zig port."""
+import argparse
+from contextlib import contextmanager
+from pathlib import Path
+import runpy
+import subprocess as sp
+import time
+
+fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
+
+
+@contextmanager
+def acme(prefix, options, names):
+    with fixture["private_display"](prefix) as (screen, env, cwd):
+        env["PLAN9_DISPLAY"] = "x11"
+        for name in {*names, "two"}:
+            (cwd / name).write_text("Zerox\ntwo\n" + "a\n" * 50)
+        cmd = [prefix / "bin/acme", "-f", "/lib/font/bit/lucsans/unicode.8.font"]
+        editor = sp.Popen([*cmd, *options, *names], cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            def wait(name, matches):
+                for _ in range(30):
+                    if editor.poll() is not None:
+                        raise RuntimeError("Acme exited during " + name)
+                    time.sleep(.12)
+                    image = screen.snapshot(name)
+                    if matches(image):
+                        return
+                raise RuntimeError("Unexpected Acme geometry during " + name)
+
+            wait("ready", lambda im: im.color(1, 18) == "8888cc")
+            yield screen, wait
+        finally:
+            if editor.poll() is None:
+                editor.terminate()
+            editor.wait(timeout=10)
+
+
+def tags(image, count=600):
+    # The outer left edge of a clean layout box is blue, also on
+    # collapsed tags. A black divider precedes each box.
+    return [y for y in range(34, count)
+            if image.color(1, y) == "8888cc" and image.color(1, y-1) == "000000"]
+
+
+def main(prefix):
+    # The private screen is 1280 by 800. The 3:2 limit reduces the
+    # default width from 960 to 900. Explicit sizes take precedence.
+    for opts, w, h in (([], 900, 600), (["-W", "622x453"], 622, 453)):
+        with acme(prefix, ["-c1", *opts], ["one"]) as (_, wait):
+            wait("startup", lambda im: im.color(w-1, 5) == "eaffff"
+                 and im.color(w, 5) != "eaffff"
+                 and im.color(w-5, h-1) == "ffffea"
+                 and im.color(w-5, h) != "ffffea")
+
+    with acme(prefix, ["-W", "800x600", "-c2"], []) as (screen, wait):
+        wait("columns", lambda im: im.color(315, 210) == "ffffff"
+             and im.color(478, 21) == im.color(479, 21) == "000000"
+             and im.color(480, 21) == "8888cc")
+        screen.click(2, 26, 8)
+        wait("newcol", lambda im: im.color(480, 21) == im.color(672, 21) == "8888cc"
+             and im.color(673, 38) == "8888cc")
+
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"]) as (screen, wait):
+        wait("separators", lambda im: all(im.color(710, y) == "000000" for y in (15, 16, 32, 33))
+             and im.color(710, 49) == im.color(5, 49) == "8888cc")
+        screen.click(2, 28, 55)
+        wait("zerox", lambda im: tags(im) == [34, 322])
+        screen.click(2, 28, 55)
+        wait("zerox-again", lambda im: tags(im) == [34, 322, 460])
+        screen.click(3, 24, 72)
+        wait("opened", lambda im: tags(im) == [34, 172, 322, 460])
+
+    with acme(prefix, ["-W", "800x600", "-c1"], [f"file{i}" for i in range(20)]) as (_, wait):
+        wait("crowded", lambda im: len(tags(im)) == 20)
+    print("Acme default geometry, separators, column and file splits, and crowded tags passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix", type=Path)
+    main(parser.parse_args().prefix.resolve())

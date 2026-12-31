@@ -942,6 +942,7 @@ const Host = struct {
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
+    explicit_size: bool = false,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
     // IDs and open 9P fids index windows. Reordering the panes must leave
     // those identities alone, including the slots for deleted windows.
@@ -1762,7 +1763,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
                 switch (flag) {
                     'f', 'F' => h.fonts[@intFromBool(flag == 'F')] = value,
                     'l' => load_file = value,
-                    'W' => h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage,
+                    'W' => {
+                        h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage;
+                        h.explicit_size = true;
+                    },
                     'c' => {
                         const count = std.fmt.parseInt(usize, value, 10) catch return error.Usage;
                         if (count == 0) return error.Usage;
@@ -4470,6 +4474,7 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     const a = h.a;
     if (font.height > 290 or alternate.height > 290) return error.FontTooLarge;
     var x: XWindow = undefined;
+    if (!h.explicit_size) h.size = try @import("window.zig").initialSize(io, a, env);
     try x.openResizable(io, a, env, "acme", h.size.w, h.size.h);
     if (@import("builtin").os.tag == .windows) x.notify_capture_loss = true;
     defer x.close();
