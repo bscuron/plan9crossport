@@ -117,3 +117,17 @@ cmp payload out
 "$nine" 9p ls fsreopen/work/ >out
 test "$(cat out)" = file
 if "$nine" 9p rm fsreopen/work/file 2>/dev/null; then exit 1; fi
+kill "$pid"
+wait "$pid" 2>/dev/null || :
+pid=
+edit -c 'snapclean 60'
+"$nine" fossil/flchk -f -v image >out
+grep -qx '/snapshot/one/' out
+# Snapshots made during the cutoff second are retained.
+sleep 1
+edit -c 'snapclean 0'
+"$nine" fossil/flchk -f -v image >out
+grep -q 'lost=0(0.0%)' out
+if grep -qx '/snapshot/one/' out; then exit 1; fi
+if grep -q '^checking epoch 1' out; then exit 1; fi
+grep -qx '/active/work/' out

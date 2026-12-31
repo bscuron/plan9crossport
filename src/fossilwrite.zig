@@ -589,9 +589,95 @@ pub const Editor = struct {
         e.* = updated;
     }
 
+    fn below(e: *Editor, i: usize, base: usize) bool {
+        var parent = i;
+        while (parent != 0 and parent != base) parent = e.nodes.items[parent].?.parent;
+        return parent == base;
+    }
+    fn drop(e: *Editor, i: usize) void {
+        const slot = &e.nodes.items[i];
+        e.total -= slot.*.?.data.items.len;
+        slot.*.?.deinit(e.a);
+        slot.* = null;
+        e.prior.items[i] = null;
+        _ = e.snapshots.remove(i);
+    }
+    fn prune(e: *Editor, i: usize) void {
+        for (e.nodes.items, 0..) |slot, j| if (slot) |n| {
+            if (n.parent == i) e.prune(j);
+        };
+        e.drop(i);
+    }
+    fn cleanup(e: *Editor, cutoff: u32) !void {
+        const base = e.resolve("/snapshot") catch return;
+        if (e.nodes.items[base].?.readonly) return error.ReadOnly;
+        var low = e.im.super.high;
+        var it = e.snapshots.iterator();
+        while (it.next()) |s| {
+            const i = s.key_ptr.*;
+            const n = &e.nodes.items[i].?;
+            const epoch = @max(s.value_ptr.data.snap, s.value_ptr.metadata.snap);
+            if (epoch == 0) continue;
+            if (!e.below(i, base) or n.stat.mtime >= cutoff or e.nodes.items[n.parent].?.readonly) low = @min(low, epoch);
+        }
+        if (low <= e.im.super.low) return;
+        for (e.nodes.items, 0..) |slot, i| {
+            const n = slot orelse continue;
+            const pair = e.snapshots.get(i) orelse continue;
+            const epoch = @max(pair.data.snap, pair.metadata.snap);
+            if (epoch >= low or !e.below(i, base) or e.nodes.items[n.parent].?.readonly) continue;
+            if (epoch == 0 and n.stat.mtime >= cutoff) continue;
+            var parent = n.parent;
+            e.prune(i);
+            // Prune empty parent directories on the expired path only.
+            while (parent != base and parent != 0) {
+                for (e.nodes.items) |child| {
+                    if (child != null and child.?.parent == parent) break;
+                } else {
+                    const next = e.nodes.items[parent].?.parent;
+                    e.drop(parent);
+                    parent = next;
+                    continue;
+                }
+                break;
+            }
+        }
+        // Publish removal before moving the low epoch. Reclaim only blocks
+        // whose close epoch is at or before the new lower bound.
+        try e.flush();
+        const d = e.im.disk;
+        const h = e.im.header;
+        const file = d.source.file;
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, low, .big);
+        try file.writePositionalAll(d.io, &buf, h.blockOffset(h.super) + 6);
+        try file.sync(d.io);
+        e.im.super.low = low;
+        const clear: [fs.Label.size]u8 = @splat(0);
+        for (e.owned, 0..) |*mark, i| {
+            if (mark.* != 2) continue;
+            const addr: u32 = @intCast(i);
+            const label = try e.im.label(addr);
+            if (label.close > low) continue;
+            try file.writePositionalAll(d.io, &clear, try h.labelOffset(addr));
+            mark.* = 0;
+        }
+        try file.sync(d.io);
+    }
+
     pub fn apply(e: *Editor, actions: []const Action) !void {
         var changed = false;
         for (actions) |action| {
+            if (eq(action.op, "snapclean")) {
+                var params = std.mem.tokenizeAny(u8, action.args, " \t\r");
+                const age = if (params.next()) |minutes| try std.fmt.parseInt(u32, minutes, 10) else std.math.maxInt(u32);
+                if (params.next() != null) return error.BadConfig;
+                const now: u32 = @intCast(Io.Timestamp.now(e.im.disk.io, .real).toSeconds());
+                if (changed) try e.flush();
+                try e.cleanup(now -| age *| 60);
+                changed = false;
+                continue;
+            }
             if (eq(action.op, "snap")) {
                 if (changed) try e.flush();
                 try e.snapshot(action.args, action.zone);
@@ -645,4 +731,36 @@ test "local Fossil reuses unchanged leaves on a mostly full disk" {
     defer check.deinit();
     const i = check.find(check.find(0, "active").?, "file").?;
     try t.expectEqual(7, check.nodes.items[i].?.data.items[4]);
+}
+
+test "local Fossil cleanup retains recent snapshots and frees only expired epochs" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "fs", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, 2 * 1024 * 1024);
+    try fs.format(io, a, file, 4096, "test", false);
+    const disk = @import("diskfs.zig").Disk{ .io = io, .source = .{ .file = file }, .size = 2 * 1024 * 1024 };
+    var e = try Editor.open(a, try fs.Image.open(disk));
+    defer e.deinit();
+    try e.apply(&.{
+        .{ .op = "create", .args = "/active/file adm adm 644" },
+        .{ .op = "snap", .args = "-d /snapshot/old" },
+        .{ .op = "snap", .args = "-d /snapshot/current" },
+    });
+    const old = try e.resolve("/snapshot/old");
+    e.nodes.items[old].?.stat.mtime = 1;
+    try e.cleanup(2);
+    var check = try Editor.open(a, try fs.Image.open(disk));
+    defer check.deinit();
+    try t.expectEqual(2, check.im.super.low);
+    try t.expectError(error.FileNotFound, check.resolve("/snapshot/old"));
+    _ = try check.resolve("/snapshot/current/file");
+    try check.cleanup(std.math.maxInt(u32));
+    try t.expectEqual(3, check.im.super.low);
+    _ = try check.resolve("/active/file");
+    for (check.owned) |mark| try t.expect(mark != 2);
 }
