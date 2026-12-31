@@ -290,7 +290,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libhttpd` | 20 | Pending |
 | `src/libip` | 25 | Partial (IP and Ethernet parsing, masks, protocol sums. Interface APIs and legacy syntax pending) |
 | `src/libmach` | 74 | Pending |
-| `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion and compressed image I/O) |
+| `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Vector primitives pending) |
 | `src/libmemlayer` | 13 | Pending |
 | `src/libmp` | 38 | Pending |
 | `src/libmux` | 6 | Pending |
