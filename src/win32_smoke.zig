@@ -160,6 +160,7 @@ test "installed acme opens a visible window without a namespace or explicit disp
     } else return error.AcmeDividerDidNotMove;
     // Send a harmless built-in rc command through the GUI. Its output
     // should add a third file tag without changing either existing file.
+    try t.expect(PostMessageW(h, 0x200, 0, (450 << 16) | 650) != 0);
     for ([_]u16{ 18, 'e', 'c', 'h', 'o', ' ', 'r', 'e', 'a', 'd', 'y', 13 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     for (0..200) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
@@ -220,13 +221,13 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "old" });
     const dir = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(dir);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", dir } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-b", dir } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
+    try t.expect(PostMessageW(h, 0x102, 5, 0) != 0); // Ctrl-E
     // Save once, replace the entire buffer, undo, redo and undo again,
     // then append Unicode input and save a second time.
     try t.expect(PostMessageW(h, 0x102, '!', 0) != 0);
@@ -234,7 +235,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old!", "first Put after close warning");
-    for ([_]u16{ 2, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for ([_]u16{ 2, 'x', 26, 25, 26, 5, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old! λ🚀", "second Put after undo and redo");
     const new_file = "new α.txt";
     const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
@@ -334,8 +335,10 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     try t.expect(PostMessageW(h, 0x205, 0, point) != 0);
     // Opening a directory entry splits the 800x600 client into two
     // panes. Do not send edits while the directory still owns the focus.
-    _ = try acmeBodyY(h, editor.id.?, .lower);
-    try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
+    const lower = try acmeBodyY(h, editor.id.?, .lower);
+    try t.expect(PostMessageW(h, 0x200, 0, 20 | lower) != 0);
+    try t.expect(PostMessageW(h, 0x102, 2, 0) != 0); // Select all
+    try t.expect(PostMessageW(h, 0x100, 0x27, 0) != 0); // Right
     for ([_]u16{ '!', 13, 'x', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "first\r\n  file!\r\n  x", "directory entry Put");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
