@@ -22,7 +22,8 @@ Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows,
 `devdraw`, `sam`, `acme`, `faces` and document viewers. `paint` launches a
 window directly. The Windows backend displays top-down 32-bit memory images
 through GDI and uses the Win32 message queue for input. Its client size is
-fixed. Graphical devdraw exchanges Unicode text with the Windows clipboard.nWindows builds have been cross-compiled only. Without `NAMESPACE`,
+fixed. Graphical devdraw exchanges Unicode text with the Windows clipboard.
+Windows builds have been cross-compiled only. Without `NAMESPACE`,
 graphical Acme on Windows runs without its 9P service. `9term` uses
 a Unix PTY or Windows ConPTY. On macOS, `9term` and `paint` default to AppKit.
 The macOS backend loads system frameworks at runtime and uses fixed-size
@@ -508,6 +509,8 @@ returns null if no transfer is possible.
 
 `plan9.memdraw.Image` holds packed scanlines. `readmemimage` reads compressed
 or uncompressed Plan 9 images, including legacy depth headers.
+`memellipse` draws filled and outlined ellipses, including brushed strokes
+on narrow ellipses. Graphical and offscreen `devdraw` share this rasterizer.
 
 `plan9.draw` supplies half-open rectangles, clipping, replication, scanline
 sizes, channel descriptors and Plan 9 palette conversion.

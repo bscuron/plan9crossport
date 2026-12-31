@@ -408,3 +408,123 @@ test "clipped self-copy uses simultaneous input and repeated masks" {
     try memimagedraw(im, draw.Rect(1, 0, 7, 1), im, draw.ZP, m, draw.ZP, .SoverD);
     try std.testing.expectEqualStrings("aaccee", im.data);
 }
+
+// Plan 9 midpoint ellipse rasterization. Track the residual at half-pixel
+// offsets, advancing x monotonically from the top row to the equator.
+const EllipseEdge = struct {
+    a: i32,
+    x: i32 = 0,
+    aa: i64,
+    bb: i64,
+    by: i64,
+    residual: i64,
+    c1: i64,
+    c2: i64,
+    fn init(a: i32, b: i32) EllipseEdge {
+        const aa = @as(i64, a) * a;
+        const bb = @as(i64, b) * b;
+        return .{ .a = a, .aa = aa, .bb = bb, .by = aa * b, .residual = -aa * b, .c1 = -((aa >> 2) + (a & 1) + bb), .c2 = -((bb >> 2) + (b & 1)) };
+    }
+    fn advance(s: *EllipseEdge) void {
+        s.x += 1;
+        s.residual += 2 * s.bb * s.x;
+    }
+    fn step(s: *EllipseEdge) i32 {
+        while (s.x < s.a) {
+            if (s.residual + s.bb * s.x <= s.c1 or s.residual + s.by <= s.c2) {
+                s.advance();
+                continue;
+            }
+            s.by -= s.aa;
+            s.residual -= 2 * s.by;
+            const right = s.x;
+            if (s.residual - s.by <= s.c2) s.advance();
+            return right;
+        }
+        return s.x;
+    }
+};
+
+/// Source point sp maps to center. A negative thickness fills the ellipse.
+pub fn memellipse(dst: Image, center: P, a: i32, b: i32, t: i32, src: Image, sp: P, op: Op) !void {
+    if (a < 0 or b < 0 or @max(a, b, t) > 500000) return error.InvalidEllipse;
+    const pad = @max(t, 0);
+    if (2 * @as(i64, pad) * @as(i64, @abs(a - b)) > @as(i64, @min(a, b)) * @min(a, b)) {
+        const brush = Brush{ .dst = dst, .center = center, .src = src, .sp = sp, .op = op, .t = t };
+        return brush.trace(a, b);
+    }
+    var outer = EllipseEdge.init(a + pad, b + pad);
+    var inner = EllipseEdge.init(@max(0, a - pad), @max(0, b - pad));
+    var y = b + pad;
+    var left: i32 = 0;
+    while (y >= 0) : (y -= 1) {
+        const right = outer.step();
+        const filled = t < 0 or y > b - pad;
+        if (!filled and t > 0) {
+            left = inner.step();
+            if (y == b - pad) left = 0;
+        }
+        left = @min(left, right);
+        for ([_]i32{ y, -y }, 0..) |dy, i| {
+            if (i == 1 and y == 0) break;
+            const row = center.y + dy;
+            if (row < dst.r.min.y or row >= dst.r.max.y) continue;
+            const x = if (filled) -right else left;
+            try memimagedraw(dst, draw.Rect(center.x + x, row, center.x + right + 1, row + 1), src, draw.Pt(sp.x + x, sp.y + dy), null, draw.ZP, op);
+            if (!filled) try memimagedraw(dst, draw.Rect(center.x - right, row, center.x - left + 1, row + 1), src, draw.Pt(sp.x - right, sp.y + dy), null, draw.ZP, op);
+        }
+        left = right + 1;
+    }
+}
+
+// For narrow ellipses a pair of concentric ellipses does not approximate
+// the stroke well. Sweep circular caps along straight runs of the edge.
+const Brush = struct {
+    dst: Image,
+    center: P,
+    src: Image,
+    sp: P,
+    op: Op,
+    t: i32,
+    fn box(p: Brush, x0: i32, y0: i32, x1: i32, y1: i32) !void {
+        const r = draw.Rect(p.center.x + x0, p.center.y + y0, p.center.x + x1 + 1, p.center.y + y1 + 1);
+        try memimagedraw(p.dst, r, p.src, draw.Pt(p.sp.x + x0, p.sp.y + y0), null, draw.ZP, p.op);
+    }
+    fn cap(p: Brush, x: i32, y: i32) !void {
+        var edge = EllipseEdge.init(p.t, p.t);
+        var j = p.t;
+        while (j >= 0) : (j -= 1) {
+            const w = edge.step();
+            try p.box(x - w, y + j, x + w, y + j);
+            if (j != 0) try p.box(x - w, y - j, x + w, y - j);
+        }
+    }
+    fn run(p: Brush, x0: i32, y0: i32, x1: i32, y1: i32) !void {
+        if (x1 > x0 + 1) try p.box(x0 + 1, y0 - p.t, x1 - 1, y1 + p.t) else if (y1 > y0 + 1) try p.box(x0 - p.t, y0 + 1, x1 + p.t, y1 - 1);
+        try p.cap(x0, y0);
+        if (x1 != x0 or y1 != y0) try p.cap(x1, y1);
+    }
+    fn trace(p: Brush, a: i32, b: i32) !void {
+        var edge = EllipseEdge.init(a, b);
+        var x = edge.step();
+        var first: i32 = 0;
+        var top = b;
+        while (true) {
+            var y = top;
+            var next = x;
+            while (next == x and y > 0) {
+                y -= 1;
+                next = edge.step();
+            }
+            if (next != x) y += 1;
+            try p.run(-x, -top, -first, -y);
+            try p.run(first, -top, x, -y);
+            try p.run(-x, y, -first, top);
+            try p.run(first, y, x, top);
+            if (y <= 1) break;
+            first = x + 1;
+            x = next;
+            top = y - 1;
+        }
+    }
+};

@@ -8,6 +8,7 @@ cat >"$tmp/client.c" <<'C'
 #include <u.h>
 #include <libc.h>
 #include <draw.h>
+#include <memdraw.h>
 void main(int argc, char **argv){
     Image *im, *src;
     Rectangle r;
@@ -34,13 +35,41 @@ void main(int argc, char **argv){
             sysfatal("missing glyphs");
         freeimage(text);
     }
+    {
+        uchar expected[41*33], actual[41*33];
+        Image *canvas;
+        Memimage *reference;
+        int t, a, b;
+        Point c = Pt(20,16);
+        r = Rect(0,0,41,33);
+        memimageinit();
+        canvas = allocimage(display, r, GREY8, 0, DBlack);
+        reference = allocmemimage(r, GREY8);
+        for(t=-1; t<=3; t++)
+        for(a=0; a<=22; a+=4)
+        for(b=0; b<=18; b+=4){
+            draw(canvas,r,display->black,nil,ZP);
+            memfillcolor(reference,DBlack);
+            if(t<0)
+                fillellipse(canvas,c,a,b,display->white,ZP);
+            else
+                ellipse(canvas,c,a,b,t,display->white,ZP);
+            memellipse(reference,c,a,b,t,memwhite,ZP,SoverD);
+            if(unloadmemimage(reference,r,expected,sizeof expected)!=sizeof expected ||
+               unloadimage(canvas,r,actual,sizeof actual)!=sizeof actual ||
+               memcmp(actual,expected,sizeof expected))
+                sysfatal("ellipse mismatch %d %d %d",a,b,t);
+        }
+        freeimage(canvas);
+        freememimage(reference);
+    }
     freeimage(src);
     freeimage(im);
     closedisplay(display);
     exits(nil);
 }
 C
-cc -I"$PLAN9/include" "$tmp/client.c" -L"$PLAN9/lib" -ldraw -lmux -lthread -l9 -lm -lpthread -o "$tmp/client"
+cc -I"$PLAN9/include" "$tmp/client.c" -L"$PLAN9/lib" -lmemlayer -lmemdraw -ldraw -lmux -lthread -l9 -lm -lpthread -o "$tmp/client"
 test "$(DEVDRAW="$bin/devdraw" "$tmp/client")" = ffffffffff0000ffff0000ffffffffffff0000ffff0000ff
 
 # The pinned mnihongo filter renders using pelm/unicode.9x24.font.
