@@ -267,7 +267,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/venti` | 90 | Pending |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
-| `src/cmd/yacc.c` | 1 | Pending |
+| `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
 | `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial |
 | `src/lib9p` | 15 | Partial (concurrent namespace socket posting, native mounts and full server API pending) |

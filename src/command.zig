@@ -89,6 +89,7 @@ pub const Command = enum {
     htmlroff,
     tpic,
     lex,
+    yacc,
     grep,
     g,
     wc,
