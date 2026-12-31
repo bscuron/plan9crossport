@@ -56,3 +56,11 @@ gave 2,0 and 2,1,0 respectively. Motion or 250 ms gave no events.
 The new view registers these handlers through the Objective-C runtime.
 The Zig tests cover the mapping and timing logic. Real device delivery
 and macOS gesture conflicts have not been verified.
+
+For the drag in MOUSE-18, hold the second click in
+`abc watermelon xyz` at (72,55). Moving one pixel left the word
+selected. Moving through x=114 to x=145 selected `ermelon x` upstream.
+Dragging through 42 to 18 selected `abc wat`. The port previously kept
+the whole word on either drag. These selections now match. In a tag
+named `abc-watermelon-xyz`, dragging from (72,40) through 114 to 145
+and typing k resulted in `abc-wakxyz` in both editors.
