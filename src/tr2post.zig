@@ -252,7 +252,10 @@ const Document = struct {
             'X' => {
                 if (!d.active) return;
                 const op = word(&fields);
-                if (eq(op, "PS") or eq(op, "PostScript")) {
+                if (std.mem.startsWith(u8, op, "PI:") or std.mem.startsWith(u8, op, "PictureInclusion:")) {
+                    try d.finishString();
+                    try @import("postscript/picture.zig").include(d, op);
+                } else if (eq(op, "PS") or eq(op, "PostScript")) {
                     try d.finishString();
                     try d.out.print("{s}\n", .{fields});
                 } else if ((eq(op, "BeginPath") or eq(op, "BeginObject")) and !d.in_path) {
@@ -331,7 +334,7 @@ const Document = struct {
         var reader = f.readerStreaming(d.fonts.io, &buf);
         _ = try reader.interface.streamRemaining(d.out);
     }
-    fn param(d: *Document, name: Str, value: f64) !void {
+    pub fn param(d: *Document, name: Str, value: f64) !void {
         var buf: [600]u8 = undefined;
         const text = try (Format{}).render(&buf, @abs(value));
         try d.out.print("/{s} {s}{s} def\n", .{ name, if (value < 0) "-" else "", text });
