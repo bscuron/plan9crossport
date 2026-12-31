@@ -158,7 +158,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dial.c` | 1 | Pending |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
-| `src/cmd/disk` | 3 | Pending |
+| `src/cmd/disk` | 3 | Partial (mkfs archive, listing and local tree updates, mkext always extracts under destination. Owner changes unavailable on Windows, diagnostics differ) |
 | `src/cmd/draw` | 13 | Partial (mc fixed-width text and crop, sub-byte alignment may differ, terminal sizing and other draw commands pending) |
 | `src/cmd/du.c` | 1 | Partial (directory identity uses the host inode without device number) |
 | `src/cmd/echo.c` | 1 | Partial |
