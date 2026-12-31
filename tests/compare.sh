@@ -186,7 +186,19 @@ done
 cmp "$tmp/ref.data" "$tmp/got.data"
 "$nine" 9660srv -s -f "$tmp/got" < "$tmp/isoreq" > "$tmp/isorep"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
-rm "$tmp/isoreq" "$tmp/isorep" "$tmp/ref.data" "$tmp/got.data" "$tmp/cdsrc/hello.txt"
+rm "$tmp/ref" "$tmp/got"
+mv "$tmp/cdsrc/hello.txt" "$tmp/cdsrc/Boot.bin"
+"$ref/dump9660" -Mcb Boot.bin -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref" 2>"$tmp/referr"
+"$nine" mk9660 -cb Boot.bin -s "$tmp/cdsrc" "$tmp/got" 2>"$tmp/err"
+cmp "$tmp/referr" "$tmp/err"
+# Include the boot volume descriptor, boot catalog and file payload.
+# Exclude the two timestamped special directory records.
+for which in ref got; do
+    dd if="$tmp/$which" bs=2048 skip=17 count=4 of="$tmp/$which.data" 2>/dev/null
+    dd if="$tmp/$which" bs=1 skip=43076 2>/dev/null >> "$tmp/$which.data"
+done
+cmp "$tmp/ref.data" "$tmp/got.data"
+rm "$tmp/isoreq" "$tmp/isorep" "$tmp/ref.data" "$tmp/got.data" "$tmp/cdsrc/Boot.bin"
 rmdir "$tmp/cdsrc"
 compare compress
 compare compress -cC -b12 src/main.zig
