@@ -227,7 +227,7 @@ are separate processes and require an installation of their own.
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
 | `rio [-s] [-grey] [-font name] [-term program] [-virtuals n] [exit or restart]` | Use mouse menus to manage a local X11 display or the Windows desktop and switch virtual desktops, based on David Hogan’s 9wm and Russ Cox’s rio (see LICENSE.rio) |
-| `winwatch [-ns] [-e regexp] [-f font] [-W geometry]` | List live X11 windows by instance or title and right-click to raise a client |
+| `winwatch [-ns] [-e regexp] [-f font] [-W geometry]` | List live X11 or Windows applications by instance or title and right-click to raise a client |
 | `xshove [-s screen] [window rectangle]` | List local X11 or Windows applications and adjust matching windows by ID, class or instance. Windows uses screen 0, outer window coordinates, and executable names or the first title word for Plan 9 windows |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
