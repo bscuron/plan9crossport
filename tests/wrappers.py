@@ -44,3 +44,50 @@ with tempfile.TemporaryDirectory() as home:
     compare("nobs", data=b"A\x08A\n_\x08B\x08B\n")
     compare("nobs", data="é\x08e\n".encode())
     compare("nobs", data=b"z\x08x")
+
+def terminal(cmd, *args, cols=22):
+    import errno
+    import pty
+    import termios
+
+    def run(argv):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(root)
+            termios.tcsetwinsize(1, (25, cols))
+            os.execve(argv[0], [*argv, *args], env)
+        output = bytearray()
+        try:
+            while chunk := os.read(fd, 4096):
+                output.extend(chunk)
+        except OSError as ex:
+            if ex.errno != errno.EIO:
+                raise
+        finally:
+            os.close(fd)
+        _, status = os.waitpid(pid, 0)
+        return os.waitstatus_to_exitcode(status), bytes(output)
+
+    expected = run([ref / cmd])
+    for invocation in [[port / cmd], [port / "9", cmd]]:
+        got = run(invocation)
+        assert got == expected, (invocation, args, expected, got)
+
+
+with tempfile.TemporaryDirectory() as home:
+    root = Path(home)
+    env["sysname"] = "example"
+    env.pop("winid", None)
+    terminal("label", "hello", "world")
+    terminal("label", "α\nsecond")
+    terminal("awd")
+    terminal("awd", "custom")
+    terminal("awd", "-invalid")
+    (root / "words").write_text("one\ntwo\nthree\nfour\nfive\nsix\n")
+    for name in ["one", "two", "three", "four", "five", "six"]:
+        (root / name).touch()
+    terminal("lc")
+    terminal("mc", "words")
+    terminal("mc", "-8", "words")
+    terminal("mc", "words", cols=5)
+    terminal("mc", "words", cols=80)
