@@ -207,22 +207,55 @@ pub const Rules = struct {
         }
         return false;
     }
-    pub fn route(r: *const Rules, a: Alloc, msg: Message) !Message {
+    pub const Decision = struct {
+        context: Context,
+        command: Str = "",
+        hold: bool = false,
+
+        // Split the rule's words before expansion. In particular, spaces
+        // or quotes in message data never split an argument or invoke a shell.
+        pub fn arguments(d: Decision, r: *const Rules, a: Alloc) ![]const Str {
+            var result: std.ArrayList(Str) = .empty;
+            var rest = trim(d.command);
+            while (rest.len != 0) {
+                var end: usize = 0;
+                var quoted = false;
+                while (end < rest.len) : (end += 1) {
+                    const ch = rest[end];
+                    if (ch == '\'') quoted = !quoted;
+                    if (!quoted and (ch == ' ' or ch == '\t')) break;
+                }
+                const value = try r.expand(a, rest[0..end], &d.context);
+                if (std.mem.findScalar(u8, value, 0) != null) return error.InvalidArgument;
+                try result.append(a, value);
+                rest = trim(rest[end..]);
+            }
+            return result.items;
+        }
+    };
+
+    pub fn decide(r: *const Rules, a: Alloc, msg: Message) !Decision {
         for (r.sets.items) |rule| {
-            if (msg.dst.len != 0 and !eq(msg.dst, rule.port)) continue;
+            if (msg.dst.len != 0 and rule.port.len != 0 and !eq(msg.dst, rule.port)) continue;
             var c = Context{ .msg = msg };
             c.msg.attrs = try msg.attrs.clone(a);
             for (rule.tests.items) |t| {
                 if (!try r.apply(a, &c, t)) break;
             } else {
                 if (c.msg.dst.len == 0) c.msg.dst = rule.port;
-                return c.msg;
+                for (rule.actions.items) |action| {
+                    if (!eq(action.op, "to")) return .{ .context = c, .command = action.value, .hold = eq(action.op, "client") };
+                }
+                return .{ .context = c };
             }
         }
         if (msg.dst.len != 0) for (r.ports.items) |name| {
-            if (eq(name, msg.dst)) return msg;
+            if (eq(name, msg.dst)) return .{ .context = .{ .msg = msg } };
         };
         return error.NoMatch;
+    }
+    pub fn route(r: *const Rules, a: Alloc, msg: Message) !Message {
+        return (try r.decide(a, msg)).context.msg;
     }
 };
 test "plumbing rules expand file addresses and keep failed rewrites local" {
@@ -236,4 +269,17 @@ test "plumbing rules expand file addresses and keep failed rewrites local" {
     const m = try rules.route(a, .{ .data = "README.md:12", .wdir = try std.process.currentPathAlloc(std.testing.io, a) });
     try std.testing.expectEqualStrings("edit", m.dst);
     try std.testing.expectEqualStrings("12", m.lookup("addr").?);
+}
+
+test "client arguments preserve spaces and apostrophes from captures" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rules = Rules{ .a = a, .io = std.testing.io, .dir = "" };
+    try rules.parse("data matches 'path (.*)'\nplumb to edit\nplumb client editor 'one word' 'it''s' $1\n", 0);
+    const choice = try rules.decide(a, .{ .data = "path two words 'quoted'" });
+    try std.testing.expect(choice.hold);
+    const args = try choice.arguments(&rules, a);
+    try std.testing.expectEqual(4, args.len);
+    for (args, [_]Str{ "editor", "one word", "it's", "two words 'quoted'" }) |got, want| try std.testing.expectEqualStrings(want, got);
 }

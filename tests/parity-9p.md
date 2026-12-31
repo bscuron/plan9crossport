@@ -169,3 +169,9 @@ descriptors for rules, image and send. The test reads the published rules,
 reuses the transferred fid number and closes the 9P socket before sending
 the synthetic data to the private reader. These descriptor checks require
 Unix socket descriptor passing. Ordinary 9P still works without it.
+
+For launch actions, the test uses an explicit private rules file and a
+temporary recorder. Both the installed and Zig plumbers pass quoted text,
+message data and regexp captures as separate arguments. A `plumb client`
+action queues the synthetic request for the first subscriber to its port.
+No external viewer or mail transport runs in this test.
