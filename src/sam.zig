@@ -50,6 +50,35 @@ const Parser = struct {
     fn skip(p: *Parser) void {
         p.s = std.mem.trimStart(u8, p.s, " \t");
     }
+    fn noAddress(cmd: u8, rest: Parser) bool {
+        return std.mem.findScalar(u8, "!bBDefnquXY", cmd) != null or (cmd == 'c' and rest.peek() == 'd');
+    }
+    // Reject commands which cannot take an address before opening a lazy
+    // file or changing the current selection. Skip escaped regexp delimiters.
+    fn checkFileAddress(source: Parser) !void {
+        var p = source;
+        var can_quote = true;
+        while (true) {
+            p.skip();
+            const c = p.take();
+            switch (c) {
+                '"', '/', '?' => {
+                    if (c == '"' and !can_quote) return error.MissingAddress;
+                    while (p.s.len != 0) {
+                        const ch = p.take();
+                        if (ch == c) break;
+                        if (ch == '\\') _ = p.take();
+                    }
+                },
+                '0'...'9', '#', '.', '$', '\'', '+', '-', ',', ';' => {},
+                else => {
+                    if (noAddress(c, p)) return error.NoAddress;
+                    return;
+                },
+            }
+            can_quote = c == ',' or c == ';';
+        }
+    }
     fn finish(p: *Parser) !void {
         p.skip();
         if (p.s.len != 0) return error.Newline;
@@ -366,12 +395,24 @@ const Editor = struct {
         return d;
     }
     fn address(e: *Editor, p: *Parser, dot: Range) !?Range {
+        return e.addressFrom(p, dot, null);
+    }
+    fn addressFrom(e: *Editor, p: *Parser, dot: Range, quoted_from: ?*Editor) !?Range {
         const left = try e.simple(p, dot);
         if (p.peek() != ',' and p.peek() != ';') return left;
-        const lhs = left orelse span(0, 0);
+        const lhs = left orelse if (quoted_from != null) dot else span(0, 0);
         const relative = p.take() == ';';
         if (relative) e.dot = lhs;
-        const right = try e.simple(p, if (relative) lhs else dot) orelse span(e.text.len, e.text.len);
+        // A comma evaluates its second operand in the original file, while
+        // a semicolon switches to the file selected by the first operand.
+        p.skip();
+        const quoted_right = p.peek() == '"';
+        if (quoted_right) {
+            _ = p.take();
+            const other = try (e.owner orelse return error.Command).fileAddress(p);
+            if (other != e) return error.Order;
+        } else if (!relative and quoted_from != null and quoted_from.? != e) return error.Order;
+        const right = try e.simple(p, if (relative) lhs else dot) orelse if (quoted_right) e.dot else span(e.text.len, e.text.len);
         if (right.end < lhs.start) return error.Order;
         return span(lhs.start, right.end);
     }
@@ -424,14 +465,33 @@ const Editor = struct {
     fn execute(e: *Editor, group: *ChangeGroup, script: Str, initial: Range, depth: usize) anyerror!void {
         if (depth > 64) return error.Nesting;
         var p = Parser{ .s = script };
+        p.skip();
+        if (p.peek() == '"') {
+            const menu = e.owner orelse return error.Command;
+            try p.checkFileAddress();
+            _ = p.take();
+            const selected = try menu.fileAddress(&p);
+            try group.stage(selected);
+            const old = selected.dot;
+            const addr = try selected.addressFrom(&p, old, e);
+            if (!group.file_loop) menu.current = selected;
+            return selected.executeAt(group, p, old, depth, addr);
+        }
         const addr = try e.address(&p, initial);
+        if (e.owner) |menu| {
+            if (!group.file_loop) menu.current = e;
+        }
+        return e.executeAt(group, p, initial, depth, addr);
+    }
+    fn executeAt(e: *Editor, group: *ChangeGroup, rest: Parser, initial: Range, depth: usize, addr: ?Range) anyerror!void {
+        var p = rest;
         p.skip();
         const cmd = p.take();
         const blank = std.ascii.isWhitespace(p.peek());
         p.skip();
         const d = addr orelse initial;
         const s = e.text[d.start..d.end];
-        if (addr != null and (std.mem.findScalar(u8, "!bBDefnquXY", cmd) != null or (cmd == 'c' and p.peek() == 'd'))) return error.NoAddress;
+        if (addr != null and Parser.noAddress(cmd, p)) return error.NoAddress;
         if (std.mem.findScalar(u8, "efrw", cmd) != null and p.s.len > 0 and !blank) return error.Blank;
         if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
@@ -468,7 +528,7 @@ const Editor = struct {
                     break :blk try (e.owner orelse return error.Command).fileAddress(&p);
                 } else e;
                 if (target != e) try group.stage(target);
-                const dest = (try target.address(&p, target.dot)) orelse if (quoted) target.dot else return error.MissingAddress;
+                const dest = (try target.addressFrom(&p, target.dot, if (quoted) e else null)) orelse if (quoted) target.dot else return error.MissingAddress;
                 try p.finish();
                 const to = dest.end;
                 const moving = cmd == 'm';
@@ -903,12 +963,6 @@ const Menu = struct {
             'n' => {
                 if (arg.len != 0) return error.Newline;
                 for (m.files.items) |e| m.display(e);
-            },
-            '"' => {
-                var p = Parser{ .s = line[1..] };
-                const target = try m.fileAddress(&p);
-                m.current = target;
-                try target.command(p.s);
             },
             'b', 'B', 'D' => {
                 if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Blank;
@@ -2041,4 +2095,33 @@ test "sam Y loops use one destination snapshot across all source files" {
     try menu.command("u");
     try t.expectEqualStrings("α\nβ\n", first.text);
     try t.expectEqualStrings("γ\nδ\n", second.text);
+}
+
+test "sam quoted range operands retain the original file until a valid selection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const src = try menu.add("src");
+    const dst = try menu.add("dst");
+    menu.current = src;
+    src.loaded = true;
+    src.text = "line\n";
+    try t.expectError(error.NoAddress, menu.command("\"dst\"1n"));
+    try t.expect(!dst.loaded);
+    try t.expectEqual(src, menu.current.?);
+    dst.loaded = true;
+    dst.text = "αβ\nγδ\n";
+    try t.expectError(error.Order, menu.command("\"dst\"1,2p"));
+    try t.expectError(error.Address, menu.command("\"dst\"8p"));
+    try t.expectEqual(src, menu.current.?);
+    try menu.command("\"dst\"1;#1p");
+    try t.expectEqual(dst, menu.current.?);
+    try t.expectEqualStrings("α", log.written());
+    try menu.command("{7:\"src\"1p2:2p");
+    try t.expectEqual(dst, menu.current.?);
+    try t.expectEqualStrings("αline\nγδ\n", log.written());
 }
