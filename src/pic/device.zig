@@ -60,7 +60,7 @@ pub const Arrow = struct {
         if (o.kind == .arc) {
             const r = tip.sub(o.center);
             const sign: f64 = if (end) -1 else 1;
-            return .{ .tip = tip, .base = tip.add(.{ .x = -sign * r.y, .y = sign * r.x }), .angle = sign * o.head_size.y / o.size.x };
+            return .{ .tip = tip, .base = tip.add(.{ .x = -sign * r.y, .y = sign * r.x }), .angle = if (o.arc_radius == 0) 0 else sign * o.head_size.y / o.arc_radius / 2 };
         }
         return .{ .base = o.path[if (end) last - 1 else 1], .tip = tip };
     }

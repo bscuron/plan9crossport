@@ -18,11 +18,13 @@ pub const Object = struct {
     dot: bool = false,
     heads: u2 = 0,
     head_size: P = .{},
+    clockwise: bool = false,
+    arc_radius: f64 = 0,
     head_count: usize = 2,
     fn anchor(o: Object, side: Str) P {
         if (o.path.len != 0) {
-            if (eq(side, "start")) return o.path[0];
-            if (eq(side, "end")) return o.path[o.path.len - 1];
+            if (eq(side, "start")) return if (o.clockwise) o.path[1] else o.path[0];
+            if (eq(side, "end")) return if (o.clockwise) o.path[0] else o.path[o.path.len - 1];
         }
         var offset = P{};
         if (eq(side, "top") or eq(side, "north")) offset.y = 1 else if (eq(side, "bottom") or eq(side, "south")) offset.y = -1 else if (eq(side, "right") or eq(side, "east")) offset.x = 1 else if (eq(side, "left") or eq(side, "west")) offset.x = -1 else if (side.len <= 2) for (side) |ch| switch (ch) {
@@ -32,11 +34,33 @@ pub const Object = struct {
             'e' => offset.x = 1,
             else => {},
         };
-        if ((o.kind == .circle or o.kind == .ellipse) and offset.x * offset.y != 0) offset = offset.mul(1.0 / @sqrt(2.0));
-        return o.center.add(.{ .x = o.size.x * offset.x / 2, .y = o.size.y * offset.y / 2 });
+        if ((o.kind == .circle or o.kind == .ellipse or o.kind == .arc) and offset.x * offset.y != 0) offset = offset.mul(0.707);
+        const p = o.center.add(.{ .x = o.size.x * offset.x / 2, .y = o.size.y * offset.y / 2 });
+        // Pic stores each resolved corner as a single-precision position.
+        return .{ .x = @as(f32, @floatCast(p.x)), .y = @as(f32, @floatCast(p.y)) };
     }
 };
 pub const Bounds = struct {
+    fn quadrant(v: P) usize {
+        if (v.y > 0 and v.x >= 0) return 0;
+        if (v.x < 0 and v.y >= 0) return 1;
+        if (v.x <= 0 and v.y < 0) return 2;
+        return 3;
+    }
+    // Paths are stored counterclockwise. Add every cardinal point crossed
+    // between the endpoints, including a full turn within one quadrant.
+    fn arcExtrema(b: *Bounds, o: Object) void {
+        const start = o.path[0].sub(o.center);
+        const end = o.path[1].sub(o.center);
+        const r = dist(start);
+        if (r == 0 or (end.x == 0 and end.y == 0)) return;
+        const first = quadrant(start);
+        const last = quadrant(end);
+        const steps = if (first == last and end.y * start.x < end.x * start.y) 4 else (last + 4 - first) % 4;
+        const cardinal = [_]P{ .{ .y = r }, .{ .x = -r }, .{ .y = -r }, .{ .x = r } };
+        for (0..steps) |i| b.include(o.center.add(cardinal[(first + i) % 4]));
+    }
+
     lo: P = .{ .x = 30000, .y = 30000 },
     hi: P = .{ .x = -30000, .y = -30000 },
     fn include(b: *Bounds, p: P) void {
@@ -267,6 +291,7 @@ pub const Layout = struct {
     fn finish(self: *Layout, o: Object, name: Str) !void {
         if (o.path.len != 0) {
             for (o.path) |pt| self.bounds.include(pt);
+            if (o.kind == .arc) self.bounds.arcExtrema(o);
         } else if (o.kind != .troff) {
             self.bounds.include(o.center.sub(o.size.mul(0.5)));
             self.bounds.include(o.center.add(o.size.mul(0.5)));
@@ -342,6 +367,7 @@ pub const Layout = struct {
                 }
             } else if (direction(w)) |d| {
                 self.dir = d;
+                if (kind == .arc) continue;
                 const amount = try self.optional(l, self.get(if (kind == .move) if (d.x != 0) "movewid" else "moveht" else if (d.x != 0) "linewid" else "lineht"));
                 delta = delta.add(d.mul(amount));
                 has = true;
@@ -366,19 +392,26 @@ pub const Layout = struct {
             const sign: f64 = if (cw) -1 else 1;
             const normal = P{ .x = -self.dir.y * sign, .y = self.dir.x * sign };
             o.center = at orelse start.add(normal.mul(radius));
-            var end = o.center.add(self.dir.mul(radius));
-            if (has) {
-                end = start.add(delta);
-                const len = dist(delta);
-                if (at == null and len > 0) {
-                    if (radius < len / 2) radius = len / 2;
-                    const off = sign * @sqrt(@max(0, radius * radius - len * len / 4)) / len;
-                    o.center = start.midpoint(end).add(.{ .x = -delta.y * off, .y = delta.x * off });
-                }
-            } else self.dir = normal;
-            radius = dist(start.sub(o.center));
-            o.size = .{ .x = radius * 2, .y = radius * 2 };
+            const end = if (has) start.add(delta) else start.add(normal.add(self.dir).mul(radius));
+            if (!has) {
+                self.dir = normal;
+            } else if (at == null) {
+                const half = delta.mul(0.5);
+                const square = half.x * half.x + half.y * half.y;
+                if (radius <= 0) radius = square;
+                if (radius == 0 or !std.math.isFinite(square)) return error.InvalidRadius;
+                // Pic doubles undersized radii until the chord fits strictly.
+                while (radius * radius <= square) radius *= 2;
+                const angle = std.math.atan2(half.y, half.x) + sign * std.math.pi / 2;
+                const height = @sqrt(radius * radius - square);
+                o.center = start.add(half).add(.{ .x = height * @cos(angle), .y = height * @sin(angle) });
+            }
+            o.clockwise = cw;
+            o.arc_radius = radius;
+            if (cw) o.heads = @bitReverse(o.heads);
             o.path = try self.a.dupe(P, if (cw) &.{ end, start } else &.{ start, end });
+            const diameter = 2 * dist(o.path[0].sub(o.center));
+            o.size = .{ .x = diameter, .y = diameter };
             self.pos = end;
         } else {
             if (kind == .circle) o.size = .{ .x = radius * 2, .y = radius * 2 };
@@ -537,4 +570,32 @@ test "named corners, relative positions, directed segments and chop" {
     try std.testing.expectEqual(P{ .x = 0.75 }, layout.objects.items[2].path[0]);
     try std.testing.expectEqual(P{ .x = 1.375, .y = 0.75 }, layout.objects.items[2].path[1]);
     try std.testing.expectEqual(3, layout.objects.items[3].path.len);
+}
+
+test "clockwise arcs preserve logical anchors and move the arrowhead to the reversed path start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "A: arc cw -> from 1,0 to 0,1 at 0,0" };
+    try layout.parse(&l, 0);
+    const arc = layout.objects.items[0];
+    try std.testing.expectEqual(1, arc.heads);
+    try std.testing.expectEqual(P{ .x = 1 }, arc.anchor("start"));
+    try std.testing.expectEqual(P{ .y = 1 }, arc.anchor("end"));
+    try std.testing.expectEqual(arc.anchor("end"), layout.pos);
+    try std.testing.expectEqual(P{ .x = -1, .y = -1 }, layout.bounds.lo);
+    try std.testing.expectEqual(P{ .x = 1, .y = 1 }, layout.bounds.hi);
+}
+
+test "arcs double undersized radii until the chord fits strictly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "arc from 0,0 to 2,0 rad 0.25" };
+    try layout.parse(&l, 0);
+    const arc = layout.objects.items[0];
+    try std.testing.expectEqual(2, arc.arc_radius);
+    try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 3)) - 2, layout.bounds.lo.y, 1e-12);
 }
