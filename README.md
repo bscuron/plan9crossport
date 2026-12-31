@@ -363,7 +363,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Enter. Reload with `acme -l session`. The editor reloads clean files
   from disk and keeps unsaved text in the session. Save a restored dirty
   file under a new name to avoid overwriting a newer version on disk.
-  Stored command records are skipped.
+  Active event clients can include command records using the 9P dump
+  and dumpdir controls. This port skips those records on load. The
+  original Acme may execute them, so only load trusted sessions there.
 - **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
   `Font` to switch the current file between them.
 
