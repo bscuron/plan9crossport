@@ -80,3 +80,27 @@ grep -q 'One=20message' "$tmp/display"
 printf 'From abc Wed\nTo: bob\nSubject: FREE!!!\n\nHello World! 123\n' | "$nine" upas/msgtok >"$tmp/tokens"
 grep -q '^Subject\*FREE!!!$' "$tmp/tokens"
 grep -q '^stem\*world$' "$tmp/tokens"
+printf '# hash table\n*nmsg*\t10 2000000000\nwork\t9 2000000000\nbuy\t1 2000000000\n' >"$tmp/good"
+printf '# hash table\n*nmsg*\t10 2000000000\nwork\t1 2000000000\nbuy\t8 2000000000\n' >"$tmp/bad"
+printf '# hash table\nbuy\t1\nunknown\t1\n' >"$tmp/tokens"
+"$nine" upas/bayes -k "$tmp/good" "$tmp/bad" '~' "$tmp/tokens" >"$tmp/got"
+printf '%s 0.615385 buy 0.888889 unknown 0.100000\n' "$tmp/bad" >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/got"
+"$nine" upas/addhash -o "$tmp/good" "$tmp/good" 1 "$tmp/bad" -1
+printf '# hash table\nwork\t8 2000000000\n' >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/good"
+(
+    export HOME="$tmp/home"
+    mkdir -p "$HOME/mail" "$tmp/box/1"
+    cp "$tmp/msg/rawunix" "$tmp/box/1/rawunix"
+    printf '# hash table\n' >"$HOME/mail/_prof.mbox"
+    printf '# hash table\n' >"$HOME/mail/_prof.spam"
+    "$nine" upas/spam "$tmp/msg"
+    grep -q '^Subject\*Hello' "$HOME/mail/_prof.spam"
+    "$nine" upas/unspambox "$tmp/box" > "$tmp/progress"
+    grep -q '^Subject\*Hello' "$HOME/mail/_prof.mbox"
+    status=0
+    "$nine" upas/isspam "$tmp/msg" >"$tmp/verdict" || status=$?
+    test "$status" = 1
+    grep -q '^ok$' "$tmp/verdict"
+)
