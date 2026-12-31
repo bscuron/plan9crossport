@@ -113,7 +113,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `face` | 5 | Installed verbatim (machine aliases, dictionaries and unknown icon) |
 | `font` | 3651 | Installed verbatim (3,651 files including licenses, notices, maps, descriptors and subfonts) |
 | `include` | 45 | Partial (Zig plan9 module exports archive header, keyboard runes, both cursor sizes and scaling alongside library types. Full API coverage pending) |
-| `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
+| `lib` | 22 | Partial (17 installed files match the pinned bytes, including both spell dictionaries, hyphenation, keyboard, Unicode, MIME, GV resources, acme.rc and the lex and yacc templates. Acme control helpers tested with a stand-in. Event loop, generator integration, relocation files, Git hook, Darwin stub and CVS placeholder review pending) |
 | `lp` | 32 | Installed templates and sample devices (historical daemon log excluded from installation) |
 | `mac` | 10 | Partial (8 original bundle resources, metadata and icons. Zig 9term and Plumb launchers, macargv, Finder file and URL callbacks. Native launch, desktop events and signing unverified) |
 | `mail` | 8 | Partial (installed ignore, namefiles, names.local, rewrite. Delivery scripts and setup pending) |
@@ -228,7 +228,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/primes.c` | 1 | Partial (next prime and inclusive ranges, OpenBSD differential tests. Native target validation pending) |
 | `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11, AppKit and Win32, Times fonts, drawing primitives, magnification, offsets and split views. Custom bitmap fonts, special character maps and fallback names via -F and -M. Live page selection, magnification, offsets, split panels, resizing and pan menu. Streams completed sheets to stdout. Accepts -t with disabled timer like the pinned X11 implementation. Interactive input updates as complete lines arrive and keeps the stream history in memory for previous-page navigation) |
 | `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
-| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, switch and nested case matching, explicit path and PATH search, cdpath, builtin dispatch, function removal and whatis for variables, functions, implemented builtins and path commands, rune-aware patterns and filename expansion. Background lists with &, $apid and wait. Job control, signal traps and full startup behavior pending) |
+| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, multiline if not in Acme helpers, switch and nested case matching, explicit path and PATH search, cdpath, builtin dispatch, function removal and whatis for variables, functions, implemented builtins and path commands, rune-aware patterns and filename expansion. Background lists with &, $apid and wait. Job control, signal traps and full startup behavior pending) |
 | `src/cmd/read.c` | 1 | Partial (lib9 line counts, state shared across operands, EOF and file diagnostics compared on OpenBSD) |
 | `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |

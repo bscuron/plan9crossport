@@ -1,3 +1,8 @@
 # Embedded data, prologues and expected output must match across checkouts.
 * text=auto eol=lf
 postscript/prologues/set_ip.ps -text
+# Preserve the original whitespace in installed plan9port resources.
+src/data/acme.rc whitespace=-blank-at-eol
+src/data/gv.resource whitespace=-blank-at-eol
+src/data/gv.style whitespace=-blank-at-eof
+src/data/yaccpar* whitespace=-blank-at-eol

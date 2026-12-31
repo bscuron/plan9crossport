@@ -12,9 +12,11 @@ zig-out/bin/9 cleanname -d /usr/local ../bin
 zig-out/bin/9 wc -lwrbc README.md
 ```
 
-The build installs the reference manuals in `man/` and the word list,
-units database and fortunes in `lib/`. Set `PLAN9` to use data from another
-installation. Without it, these three databases are built into the executable.
+The build installs the reference manuals in `man/`. The `lib/` directory
+includes the spell dictionaries, keyboard and Unicode tables, MIME types,
+Acme rc helpers, hyphenation data, and lex and yacc templates. The word
+list, units database and fortunes are also built into the executable.
+Set `PLAN9` to use data from another installation.
 
 Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows,
 `PLAN9_DISPLAY=cocoa` for native macOS AppKit windows, or

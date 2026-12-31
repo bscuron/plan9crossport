@@ -62,6 +62,9 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(.{ .source_dir = b.path("lp"), .install_dir = .prefix, .install_subdir = "lp", .exclude_extensions = &.{"lpdaemonl"} });
     b.installDirectory(.{ .source_dir = b.path("postscript"), .install_dir = .prefix, .install_subdir = "postscript" });
     b.installDirectory(.{ .source_dir = b.path("src/sky"), .install_dir = .prefix, .install_subdir = "sky" });
+    b.installFile("src/amspell", "lib/amspell");
+    b.installFile("src/brspell", "lib/brspell");
+    b.installFile("src/troff/hyphen.tex", "lib/hyphen.tex");
     b.installDirectory(.{ .source_dir = b.path("src/data"), .install_dir = .prefix, .install_subdir = "lib" });
     b.installDirectory(.{ .source_dir = b.path("man"), .install_dir = .prefix, .install_subdir = "man", .exclude_extensions = &.{ "mkfile", "mkindex", "secindex" } });
     b.installDirectory(.{ .source_dir = b.path("plumb"), .install_dir = .prefix, .install_subdir = "plumb" });

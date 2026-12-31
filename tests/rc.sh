@@ -84,3 +84,17 @@ script='false | true; echo $status; true | false; echo $status; true | true; ech
 "$PLAN9/bin/rc" -c "$script" >"$tmp/ref"
 "$bin/rc" -c "$script" >"$tmp/out"
 cmp "$tmp/ref" "$tmp/out"
+
+# Use the installed Acme helper definitions with a stand-in control file.
+script='. $PLAN9/lib/acme.rc
+fn winctl {echo $*}
+winname example
+windump /tmp test
+windump - -
+windel sure
+windel no'
+"$PLAN9/bin/rc" -c "$script" >"$tmp/ref"
+PLAN9="$bin/.." "$bin/rc" -c "$script" >"$tmp/out"
+cmp "$tmp/ref" "$tmp/out"
+PLAN9="$bin/.." "$bin/9" rc -c "$script" >"$tmp/out"
+cmp "$tmp/ref" "$tmp/out"

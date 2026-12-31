@@ -18,6 +18,9 @@ fn awaitsBody(words: Words) bool {
     if (words.len == 0) return false;
     const last = words[words.len - 1];
     if (is(last, &.{ "|", "&&", "||" })) return true;
+    if (eq(last, "not") and words.len >= 2 and eq(words[words.len - 2], "if")) {
+        return words.len == 2 or is(words[words.len - 3], &.{ ";", "{", "(", "&&", "||", "|", "&" });
+    }
     if (!eq(last, ")")) return false;
     var i = words.len;
     var depth: usize = 0;
