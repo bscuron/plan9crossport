@@ -136,6 +136,7 @@ const Window = struct {
     number: Str,
     tag: Buffer = .empty,
     tag_dot: Range = zero,
+    tag_height: i32 = 0,
     events: Buffer = .empty,
     addr: Range = zero,
     search_limit: ?Range = null,
@@ -1656,6 +1657,9 @@ const View = struct {
         if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, 2 * v.top) - 1;
         return r;
     }
+    fn fileHeight(v: *View, w: *Window) i32 {
+        return @max(v.top, w.tag_height);
+    }
     fn area(v: *View, i: usize, band: Band, w: *Window) draw.Rectangle {
         var r = switch (band) {
             .row => v.target.r,
@@ -1665,7 +1669,7 @@ const View = struct {
         r.max.y = r.min.y + switch (band) {
             .row => v.headerHeight(0) - 1,
             .column => v.headerHeight(1 + v.columnAt(i)) - 1,
-            .file => v.font.height,
+            .file => v.fileHeight(w) - 1,
         };
         return r;
     }
@@ -1757,13 +1761,17 @@ const View = struct {
     fn tag(v: *View, i: usize, band: Band, w: *Window, hit: ?draw.Point) !void {
         var rect = v.area(i, band, w);
         const left = rect.min.x;
-        if (hit == null) {
+        if (hit == null and band != .file) {
             v.fill(rect, 0xeaffff);
             if (band != .row) {
                 const square = draw.Rect(left, rect.min.y, left + 12, rect.max.y);
                 v.fill(square, 0x8888cc);
-                if (band == .file) v.fill(draw.insetrect(square, 2), if (w.doc.dirty) 0x000099 else 0xeaffff);
             }
+        } else if (hit == null) {
+            // Lay out the entire command bar first. Leave one line of text
+            // available where possible and never grow a collapsed pane.
+            const slot_rect = v.slot(i, w);
+            rect.max.y = @max(rect.min.y + v.font.height, slot_rect.max.y - v.bodyFont(w).height - 1);
         }
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
         var f = try Frame.init(v.host.a, v.font, rect);
@@ -1817,6 +1825,17 @@ const View = struct {
         const begin = f.count();
         const commands = w.tag.items[w.name_len..];
         try f.insert(begin, commands);
+        if (hit == null) {
+            const extra: usize = @intFromBool(std.mem.endsWith(u8, commands, "\n"));
+            const rows = @max(1, @min(f.maxlines, f.nlines + extra));
+            w.tag_height = @as(i32, @intCast(rows)) * v.font.height + 1;
+            rect.max.y = rect.min.y + w.tag_height - 1;
+            try f.setRects(rect);
+            v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
+            const square = draw.Rect(left, rect.min.y, left + 12, rect.min.y + v.font.height);
+            v.fill(square, 0x8888cc);
+            v.fill(draw.insetrect(square, 2), if (w.doc.dirty) 0x000099 else 0xeaffff);
+        }
         if (hit) |point| {
             if (!draw.ptinrect(point, rect)) return;
             const offset = f.charOfPoint(point);
@@ -2045,7 +2064,7 @@ const View = struct {
     }
     fn bodyArea(v: *View, i: usize, w: *Window) draw.Rectangle {
         var rect = v.slot(i, w);
-        rect.min.y = @min(rect.max.y, rect.min.y + v.top);
+        rect.min.y = @min(rect.max.y, rect.min.y + v.fileHeight(w));
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
         return rect;
     }
@@ -2763,7 +2782,7 @@ const View = struct {
         if (s.in_tag) {
             const rect = v.area(i, .file, w);
             const x = @max(rect.min.x + gutter, @min(m.x, rect.max.x - 1));
-            return v.tag(i, .file, w, draw.Pt(x, rect.min.y));
+            return v.tag(i, .file, w, draw.Pt(x, std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
         }
         var f = try v.bodyFrame(w, v.bodyArea(i, w));
         defer f.deinit();
@@ -2792,7 +2811,7 @@ const View = struct {
             const col = @min(v.selected, v.visible() - 1);
             const rect = v.area(col, .file, owner);
             const left = rect.min.x + gutter;
-            return v.tag(col, .file, owner, draw.Pt(@max(left, @min(m.x, rect.max.x - 1)), rect.min.y));
+            return v.tag(col, .file, owner, draw.Pt(@max(left, @min(m.x, rect.max.x - 1)), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
         }
         if (m.buttons & 1 == 0) v.anchor = null;
         if (v.drag != null) return v.dragTag(m);
@@ -2810,7 +2829,7 @@ const View = struct {
                 // Keep this click relative to the tag that was hit.
                 const old_top = v.slot(i, pane_window).min.y;
                 v.activate(pane_window.id);
-                if (m.y >= old_top and m.y < old_top + v.top) {
+                if (m.y >= old_top and m.y < old_top + v.fileHeight(pane_window)) {
                     m.y += v.slot(i, pane_window).min.y - old_top;
                 }
             } else {
@@ -2826,7 +2845,7 @@ const View = struct {
         }
         const w = try v.current();
         const text = w.doc.body.items;
-        if (m.y < v.slot(i, w).min.y + v.top and v.anchor == null) {
+        if (m.y < v.slot(i, w).min.y + v.fileHeight(w) and v.anchor == null) {
             const band: Band = if (m.y < v.headerHeight(0)) .row else if (m.y < v.bodyTop(i)) .column else .file;
             const rect = v.area(i, band, w);
             if ((band == .file and pressed & 7 != 0 or band == .column and pressed & 1 != 0) and m.x < rect.min.x + 12) {
@@ -4405,5 +4424,39 @@ test "wrapped Acme command bars grow per column, accept second-line clicks and d
     try v.paint();
     try t.expectEqualStrings("X New", h.headers[1].contents(1));
     try t.expectEqual(v.bodyTop(0), v.bodyTop(1));
+    try t.expect(!w.doc.dirty);
+}
+
+test "Acme file tags wrap commands and selections above an independently editable body" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 480, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    const space = try font.stringWidth(" ");
+    const width = 480 - View.gutter - try font.stringWidth(View.file_text);
+    const n: usize = @intCast(@divTrunc(width, space));
+    const blank: [480]u8 = @splat(32);
+    try w.tag.appendSlice(a, blank[0..n]);
+    try w.tag.appendSlice(a, " Font λ");
+    try v.paint();
+    try t.expectEqual(3 * v.top + font.height, v.bodyArea(0, w).min.y);
+    const x = View.gutter + space + 1;
+    const y = 2 * v.top + font.height + 2;
+    try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 2 });
+    try t.expect(w.fixed);
+    try v.mouse(.{ .buttons = 1, .x = View.gutter + try font.stringWidth(View.file_text), .y = y - font.height, .time = 3 });
+    try v.mouse(.{ .buttons = 1, .x = 475, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 0, .x = 475, .y = y, .time = 5 });
+    try v.key(8);
+    try v.paint();
+    try t.expectEqualStrings(View.file_text, w.tag.items);
+    try t.expectEqual(3 * v.top, v.bodyArea(0, w).min.y);
     try t.expect(!w.doc.dirty);
 }

@@ -342,7 +342,7 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Left-click the square again to bring back the other windows.
 - **Tags.** Click in the top row, in a column tag or after the vertical bar
   in a file tag to edit its commands. Dump preserves these changes.
-  Customized row and column tags wrap as you type or resize a column.
+  File tags and customized row and column tags wrap as you type or resize a column.
   Drag to select text, then type to replace it or middle-click a selected
   command. In a file tag or body, drag with the middle button to select
   a command in red. Release to use it or press the right button while
