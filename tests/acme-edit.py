@@ -115,3 +115,4 @@ multi_file("Edit X/file|second/ ,{\n1w saved\n1<tr a-z A-Z < saved\n}", b"ONE", 
 multi_file("Edit X/file|second/ ,{\n1>tr a-z A-Z > source\n1r source\n}", b"ONE", b"TWO")
 multi_file("Edit X/file|second/ ,{\n1s/o/O/g\n1w saved\n}", b"One", b"twO")
 multi_file("Edit X/file|second/ ,{\n1>cat > saved\n1s/o/O/g\n}", b"One", b"twO")
+multi_file("Edit X/file|second/ ,{\n1r source\n1|tr a-z A-Z\n}", b"xx", b"xx")

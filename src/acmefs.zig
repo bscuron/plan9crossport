@@ -2403,6 +2403,10 @@ const Command = struct {
                 first = false;
             }
             job.replace = !first;
+            // A backwards edit can shift later addresses across the
+            // original end of the selection. Replay on the full snapshot.
+            if (@import("sam.zig").AcmeNested.unordered(ranges))
+                job.where = .{ .start = 0, .end = job.original.len };
         } else {
             job.replace = !job.local and owner != null and (mode == '|' or mode == '<');
         }
@@ -2511,15 +2515,12 @@ const Command = struct {
         if (job.ranges.len == 0) return job.captureOne(job.replace);
         const h = job.host;
         const a = job.arena.allocator();
-        var out = Io.Writer.Allocating.init(a);
+        var log = @import("sam.zig").AcmeLog.init(a, job.original, job.where.start, job.ranges);
         var diagnostics = Io.Writer.Allocating.init(a);
-        var pos = job.where.start;
         for (job.ranges) |item| {
             const r = item.where;
             if (item.op == 'c') {
-                try out.writer.writeAll(job.original[pos..r.start]);
-                try out.writer.writeAll(item.command);
-                pos = r.end;
+                try log.replace(r, "", item.command);
                 continue;
             }
             if (item.op == 'r' or item.op == 'w') {
@@ -2539,9 +2540,7 @@ const Command = struct {
                 if (info.kind != .file) return error.NotRegularFile;
                 const file = try Window.readText(h, path);
                 defer h.a.free(file.text);
-                try out.writer.writeAll(job.original[pos..r.start]);
-                try out.writer.writeAll(file.text);
-                pos = r.end;
+                try log.replace(r, "", file.text);
                 continue;
             }
             job.text = item.command;
@@ -2551,21 +2550,16 @@ const Command = struct {
             if (!result.success) return .{ .diagnostics = diagnostics.written(), .status = result.status };
             if (item.op == '>') continue;
             if (job.replace) {
-                try out.writer.writeAll(job.original[pos..r.start]);
                 // A child may write to editout as well as stdout.
                 try h.mutex.lock(h.io);
                 defer h.mutex.unlock(h.io);
                 const w = h.get(job.id) orelse return error.NoWindow;
                 if (w.doc.generation != job.generation) return error.SelectionChanged;
-                if (w.edit_output) |*buf| {
-                    try out.writer.writeAll(buf.items);
-                    buf.clearRetainingCapacity();
-                }
-                try out.writer.writeAll(result.out);
+                try log.replace(r, if (w.edit_output) |buf| buf.items else "", result.out);
+                if (w.edit_output) |*buf| buf.clearRetainingCapacity();
             }
-            pos = r.end;
         }
-        return .{ .out = out.written(), .diagnostics = diagnostics.written(), .success = true };
+        return .{ .out = if (job.replace) try log.finish(job.where.end) else "", .diagnostics = diagnostics.written(), .success = true };
     }
     fn captureOne(job: *Command, replace: bool) !Result {
         const shell = job.env.get("acmeshell") orelse "";
@@ -2621,6 +2615,11 @@ const Command = struct {
             if (insertion.len != 0) result.out = try std.mem.concat(job.arena.allocator(), u8, &.{ insertion, captured.out });
         }
         if (job.replace and result.success and w != null and w.?.doc.generation == job.generation) {
+            if (@import("sam.zig").AcmeNested.unordered(job.ranges)) {
+                const delta = View.changedSpan(job.original, result.out);
+                job.where = delta.where;
+                result.out = delta.bytes;
+            }
             const selected = std.meta.eql(w.?.dot, job.where);
             // wrsel truncates on open and writes the output through
             // the file server. Preserve both origins in one undo step.
@@ -4671,6 +4670,7 @@ const View = struct {
             const nested = buffers[i].nested;
             if (nested.op == 'e') return v.reloadEdit(a, windows.items, buffers);
             if (shell) {
+                try h.output(0, result.output);
                 if (count > 1) return Command.launchBatch(h, windows.items, buffers);
                 const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
                 const ranges = nested.ranges.items;
@@ -4683,8 +4683,7 @@ const View = struct {
                     const op = ops[0];
                     return v.editFileIO(win, op.where, try std.fmt.allocPrint(a, "{c} {s}", .{ op.op, op.command }));
                 }
-                var out = Io.Writer.Allocating.init(a);
-                var pos: usize = 0;
+                var log = sam.AcmeLog.init(a, f.text, 0, ops);
                 var contents: ?[]u8 = null;
                 defer if (contents) |data| h.a.free(data);
                 var previous_path: Str = "";
@@ -4711,15 +4710,11 @@ const View = struct {
                         contents = file.text;
                         previous_path = name;
                     }
-                    try out.writer.writeAll(f.text[pos..r.start]);
-                    const start = out.written().len;
-                    try out.writer.writeAll(if (op.op == 'c') op.command else contents.?);
-                    f.dot = .{ .start = start, .end = out.written().len };
-                    pos = r.end;
+                    try log.replace(r, "", if (op.op == 'c') op.command else contents.?);
                 }
                 if (!replaced) continue;
-                try out.writer.writeAll(f.text[pos..]);
-                f.text = out.written();
+                f.text = try log.finish(f.text.len);
+                f.dot = log.dot;
             }
         }
         h.edit_serial += 1;
@@ -4730,17 +4725,21 @@ const View = struct {
         }
         try h.output(0, result.output);
     }
+    // Limit undo and event records to the changed span. Never split a
+    // UTF-8 rune at either end, even if two runes share a byte prefix.
+    fn changedSpan(old: Str, new: Str) struct { where: Range, bytes: Str } {
+        var lo = std.mem.indexOfDiff(u8, old, new) orelse return .{ .where = zero, .bytes = "" };
+        while (lo > 0 and lo < old.len and old[lo] & 0xc0 == 0x80) lo -= 1;
+        var tail: usize = 0;
+        while (tail < @min(old.len, new.len) - lo and old[old.len - 1 - tail] == new[new.len - 1 - tail]) tail += 1;
+        while (tail > 0 and old[old.len - tail] & 0xc0 == 0x80) tail -= 1;
+        return .{ .where = .{ .start = lo, .end = old.len - tail }, .bytes = new[lo .. new.len - tail] };
+    }
     fn applyEdit(h: *Host, w: *Window, result: @import("sam.zig").AcmeFile) !void {
         const old = w.doc.body.items;
         if (!eq(old, result.text)) {
-            // Log the changed span as one undo record even when sam matched
-            // multiple ranges. Do not split a UTF-8 rune at either end.
-            var lo = std.mem.indexOfDiff(u8, old, result.text) orelse unreachable;
-            while (lo > 0 and lo < old.len and old[lo] & 0xc0 == 0x80) lo -= 1;
-            var tail: usize = 0;
-            while (tail < @min(old.len, result.text.len) - lo and old[old.len - 1 - tail] == result.text[result.text.len - 1 - tail]) tail += 1;
-            while (tail > 0 and old[old.len - tail] & 0xc0 == 0x80) tail -= 1;
-            try w.replace(h, .{ .start = lo, .end = old.len - tail }, result.text[lo .. result.text.len - tail]);
+            const delta = changedSpan(old, result.text);
+            try w.replace(h, delta.where, delta.bytes);
         }
         w.dot = result.dot;
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
@@ -10559,7 +10558,13 @@ test "Acme mixed file and shell groups share original addresses and a single und
     try t.expect(w.edit_output == null and h.running == null);
     var buf: [32]u8 = undefined;
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, "never", &buf));
-    try t.expectError(error.Sequence, v.editCommand(w, ",{\n2r saved\n1|cat\n}"));
+    try v.editCommand(w, ",{\n2r saved\n1|tr a-z A-Z\n}");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("ONE\none\nthree\n", w.doc.body.items);
+    try t.expectEqualStrings("one\ntwo", w.doc.changes.items[w.doc.revision - 1].before);
+    try t.expect(std.mem.endsWith(u8, h.windows.items[1].doc.body.items, "warning: changes out of sequence\n"));
+    try w.history(&h, false);
+    try t.expectEqualStrings("one\ntwo\nthree\n", w.doc.body.items);
 }
 
 test "Acme groups stage substitutions, deletions and insertions around external edits" {
@@ -10582,9 +10587,12 @@ test "Acme groups stage substitutions, deletions and insertions around external 
     try t.expectEqualStrings("Ωne\none\n", w.doc.body.items);
     try w.history(&h, false);
     try t.expectEqualStrings(body, w.doc.body.items);
-    try t.expectError(error.Sequence, v.editCommand(w, ",{\n2d\n1w never\n1r original\n}"));
+    try v.editCommand(w, ",{\n2d\n1w copy\n1r original\n}");
     var buf: [16]u8 = undefined;
-    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, "never", &buf));
+    try t.expectEqualStrings("one\n", try tmp.dir.readFile(t.io, "copy", &buf));
+    try t.expectEqualStrings("one\nthree\n", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings(body, w.doc.body.items);
     if (@import("builtin").os.tag == .windows) return;
     try v.editCommand(w, ",{\n1i/λ/\n2|tr a-z A-Z\n3d\n}");
     try h.commands.await(t.io);
