@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const regexp = @import("regexp.zig");
+const errorText = @import("metadata.zig").errorText;
 const Args = []const [:0]const u8;
 
 fn usage() u8 {
@@ -47,7 +48,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
     }
     if (args.len > 1) return usage();
     const input = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[0], .{}) catch |err| {
-        std.debug.print("split: can't open {s}: {s}\n", .{ args[0], @errorName(err) });
+        std.debug.print("split: can't open {s}: {s}\n", .{ args[0], errorText(err) });
         return 1;
     };
     defer if (args.len != 0) input.close(io);
@@ -56,8 +57,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
     if (pattern) |pat| {
         const folded = if (ignore_case) try alloc.alloc(u8, pat.len) else null;
         defer if (folded) |buf| alloc.free(buf);
-        regex = regexp.compile(alloc, if (folded) |buf| std.ascii.lowerString(buf, pat) else pat, .{}) catch {
-            std.debug.print("split: bad regular expression\n", .{});
+        var message: []const u8 = undefined;
+        regex = regexp.compileDiagnostic(alloc, if (folded) |buf| std.ascii.lowerString(buf, pat) else pat, .{}, &message) catch {
+            std.debug.print("regerror: {s}\n", .{message});
             return 1;
         };
     }
@@ -98,7 +100,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
                     try std.fmt.allocPrint(alloc, "{s}{s}", .{ stem, suffix(index) });
                 defer alloc.free(name);
                 const file = Io.Dir.cwd().createFile(io, name, .{}) catch |err| {
-                    std.debug.print("grep: can't create {s}: {s}\n", .{ name, @errorName(err) });
+                    std.debug.print("grep: can't create {s}: {s}\n", .{ name, errorText(err) });
                     return 1;
                 };
                 output = file.writerStreaming(io, &outbuf);

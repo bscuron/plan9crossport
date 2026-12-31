@@ -238,7 +238,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. XQuartz to macOS pasteboard transfer. Windows and macOS execution, INCR and large transfers pending) |
 | `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
 | `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
-| `src/cmd/split.c` | 1 | Partial |
+| `src/cmd/split.c` | 1 | Partial (line counts, folded patterns, captured filenames, empty expressions, parser and path diagnostics compared) |
 | `src/cmd/srv.c` | 1 | Partial (foreground service, -D and -n, preauthentication pending) |
 | `src/cmd/strings.c` | 1 | Partial |
 | `src/cmd/sum.c` | 1 | Partial (CRC, Research and System V checksums and named diagnostics compared) |
