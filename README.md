@@ -35,6 +35,7 @@ are separate processes and require an installation of their own.
 | `cat [file ...]` | Copy bytes in order |
 | `read [-m] [-n nlines] [file ...]` | Read one line by default, with status 1 on an empty read |
 | `uniq [-cdu] [-fields] [+bytes] [file]` | Filter adjacent matching newline-terminated records |
+| `tr [-cds] set1 [set2]` | Translate, delete or squeeze runes with ranges and octal or hex escapes |
 | `zerotrunc` | Copy standard input up to the first zero byte |
 | `cmp [-lsL] file1 file2 [offset1 [offset2]]` | Compare bytes with optional start offsets |
 | `comm [-123] file1 file2` | Merge sorted lines, suppressing selected columns. Use `-` for stdin |

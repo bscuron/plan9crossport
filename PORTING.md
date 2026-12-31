@@ -253,7 +253,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/time.c` | 1 | Pending |
 | `src/cmd/touch.c` | 1 | Partial |
 | `src/cmd/tpic` | 21 | Pending |
-| `src/cmd/tr.c` | 1 | Pending |
+| `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
 | `src/cmd/troff` | 28 | Pending |
 | `src/cmd/troff2html` | 3 | Pending |
 | `src/cmd/unicode.c` | 1 | Partial |

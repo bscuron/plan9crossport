@@ -265,3 +265,11 @@ printf 'ab\r12\b3\tword\n\0337xy\nmore\0339half\0338next\n' > "$tmp/input"
 compare col
 compare col -bx
 compare col -f
+
+printf 'aabbbcλλ日本\n' > "$tmp/input"
+compare tr 'a-c' 'A-C'
+compare tr -d 'a-c'
+compare tr -ds 'b' 'acλ'
+compare tr -cs 'a-c' '\012'
+compare tr -s 'a-c\x03bb' 'XY'
+compare tr -cd '日λ'
