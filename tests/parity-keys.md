@@ -319,3 +319,14 @@ dirty and left an empty selection. Each failure cleared the dirty flag
 and selected just its exit message. The old port left an empty selection
 and a dirty +Errors after every command. The 9P index, body and rdsel
 now agree after every step, including stderr before the status line.
+
+### VIS-11, VIS-18 and VIS-24 caret pixels
+
+On the private X11 display the port showed three extra black pixels
+from the initial s of sleep at x=17, y=6–8. The reference copies an
+opaque caret image. After changing the frame renderer, all black pixels
+in the top row matched during startup, sleep, completion, false and Edit.
+At 266 dpi the reference caret used a two-pixel stem and six-pixel
+caps. Zig previously used a one-pixel stem and three-pixel caps at all
+resolutions. The layout test checks a leading s at 192 and 266 dpi,
+including explicit geometry where devdraw ignores the Xft resource.

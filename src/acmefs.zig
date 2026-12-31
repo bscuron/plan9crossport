@@ -2653,6 +2653,7 @@ const View = struct {
     alternate: *Font,
     top: i32,
     divider: i32 = 2,
+    tick_scale: i32 = 1,
     text_gutter: i32 = gutter,
     scroll_width: i32 = 12,
     target: Image,
@@ -3265,7 +3266,7 @@ const View = struct {
             const pos = runes(visible_text[0..cursor -| tagstate.origin]);
             f.select(pos, pos);
         }
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .sweep = overlay }, overlay == null and tagstate.dot.start >= tagstate.origin);
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .tick_scale = v.tick_scale, .sweep = overlay }, overlay == null and tagstate.dot.start >= tagstate.origin);
     }
     fn tag(v: *View, i: usize, band: Band, owner: ?*Window, hit: ?draw.Point) !void {
         var rect = v.area(i, band, owner);
@@ -3394,7 +3395,7 @@ const View = struct {
         const end = runes(commands[0..@min(commands.len, q1)]);
         f.select(start, end);
         const sweeping = if (v.sweep) |s| s.highlight(w, true) else null;
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .sweep = sweeping }, sweeping == null and start <= f.count());
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .tick_scale = v.tick_scale, .sweep = sweeping }, sweeping == null and start <= f.count());
     }
     fn sortColumn(v: *View) !void {
         var list: std.ArrayList(*Window) = .empty;
@@ -3790,7 +3791,7 @@ const View = struct {
                 const end = advance(w.doc.body.items, w.origin, f.count());
                 w.frame_end = end;
                 const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false) else null;
-                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff, .tick_margin = true, .sweep = sweeping }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
+                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff, .tick_margin = true, .tick_scale = v.tick_scale, .sweep = sweeping }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
                 const thumb = w.thumb(f.count(), scale);
@@ -6065,6 +6066,7 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     defer view.target.deinit();
     defer view.entry.deinit(a);
     view.divider = desktop.scale(2);
+    view.tick_scale = desktop.scale(1);
     view.scroll_width = desktop.scale(12);
     view.text_gutter = view.scroll_width + desktop.scale(4);
     view.clip.attach(io, env, &x);
