@@ -2300,6 +2300,7 @@ const Session = struct {
 // Each command owns a snapshot of the source window and environment.
 // No file buffer or mutable GUI state is borrowed by the child process.
 const Command = struct {
+    const Filter = @import("sam.zig").AcmeNested.Filter;
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     host: *Host,
     id: u32,
@@ -2322,7 +2323,7 @@ const Command = struct {
     collecting: bool = false,
     generation: u64 = 0,
     where: Range = zero,
-    ranges: []const Range = &.{},
+    ranges: []const Filter = &.{},
     original: Str = "",
     fn free(job: *Command) void {
         job.arena.deinit();
@@ -2338,7 +2339,7 @@ const Command = struct {
     fn launch(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context) !void {
         return launchRanges(h, owner, script, address, list, chord_address, context, &.{}, null);
     }
-    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !void {
+    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Filter, directory: ?Str) !void {
         const job = try prepare(h, owner, script, address, list, chord_address, context, ranges, directory);
         errdefer job.discard();
         try h.commands.concurrent(h.io, worker, .{job});
@@ -2352,7 +2353,7 @@ const Command = struct {
         job.unlink();
         job.free();
     }
-    fn prepare(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !*Command {
+    fn prepare(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Filter, directory: ?Str) !*Command {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -2385,9 +2386,15 @@ const Command = struct {
         if (command.len == 0) return error.InvalidCommand;
         job.where = where;
         if (ranges.len > 0) {
-            job.ranges = try a.dupe(Range, ranges);
+            const copies = try a.alloc(Filter, ranges.len);
+            for (ranges, copies, 0..) |item, *copy, i| {
+                if (item.command.len == 0 or std.mem.findScalar(u8, item.command, 0) != null) return error.InvalidCommand;
+                const text = if (i != 0 and eq(copies[i - 1].command, item.command)) copies[i - 1].command else try a.dupe(u8, item.command);
+                copy.* = .{ .where = item.where, .command = text };
+            }
+            job.ranges = copies;
             job.original = try a.dupe(u8, owner.?.doc.body.items);
-            job.where = .{ .start = ranges[0].start, .end = ranges[ranges.len - 1].end };
+            job.where = .{ .start = ranges[0].where.start, .end = ranges[ranges.len - 1].where.end };
         }
         if (!job.local and (mode == '|' or mode == '>')) job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
         job.replace = !job.local and owner != null and (mode == '|' or mode == '<');
@@ -2499,7 +2506,9 @@ const Command = struct {
         var out = Io.Writer.Allocating.init(a);
         var diagnostics = Io.Writer.Allocating.init(a);
         var pos = job.where.start;
-        for (job.ranges) |r| {
+        for (job.ranges) |item| {
+            const r = item.where;
+            job.text = item.command;
             if (has_input) job.input = job.original[r.start..r.end];
             const result = try job.captureOne();
             try diagnostics.writer.writeAll(result.diagnostics);
@@ -2603,7 +2612,7 @@ const Command = struct {
             const cmd = try std.fmt.allocPrint(h.a, "{c} {s}", .{ n.op, n.arg });
             defer h.a.free(cmd);
             const ranges = n.ranges.items;
-            const job = try prepare(h, win, cmd, ranges[0], null, null, .window, ranges, null);
+            const job = try prepare(h, win, cmd, ranges[0].where, null, null, .window, ranges, null);
             batch.appendAssumeCapacity(.{ .job = job });
         }
         try h.commands.concurrent(h.io, batchWorker, .{ h, batch });
@@ -4617,7 +4626,7 @@ const View = struct {
             if (first) |prev| {
                 const old = buffers[prev].nested;
                 const both_files = old.files.items.len != 0 and f.nested.files.items.len != 0;
-                if (!both_files and (old.op != f.nested.op or !eq(old.arg, f.nested.arg))) return error.MixedCommands;
+                if (!both_files and (old.op != f.nested.op or (old.op == 'e' and !eq(old.arg, f.nested.arg)))) return error.MixedCommands;
             } else first = i;
             count += 1;
         }
@@ -4630,7 +4639,7 @@ const View = struct {
                     const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
                     if (count > 1) return Command.launchBatch(h, windows.items, buffers);
                     const ranges = nested.ranges.items;
-                    return Command.launchRanges(h, windows.items[i], cmd, ranges[0], null, null, .window, ranges, null);
+                    return Command.launchRanges(h, windows.items[i], cmd, ranges[0].where, null, null, .window, ranges, null);
                 },
             }
             for (windows.items, buffers) |win, *f| {
@@ -4992,7 +5001,7 @@ const View = struct {
                 if (selection.start == selection.end) selection = .{ .start = v.cursor, .end = v.cursor };
                 return v.changeEntry(w, selection.start, selection.end, &.{@intCast(k)});
             }
-            if (k == 2 or k == 0xf100 + 'a') {
+            if (k == 2) {
                 dot.* = .{ .start = 0, .end = text.len };
                 v.cursor = text.len;
                 return;
@@ -5426,7 +5435,7 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
-            2, 0xf100 + 'a' => {
+            2 => {
                 w.dot = .{ .start = 0, .end = text.len };
                 v.selection_owner = w.id;
                 v.selection_tag = false;
@@ -5462,9 +5471,9 @@ const View = struct {
                 };
                 return;
             },
-            12, 0xf100 + 'f' => return v.requestEntry(.look, ""),
-            15, 0xf100 + 'o' => return v.requestEntry(.open, ""),
-            19, 0xf100 + 's' => {
+            12 => return v.requestEntry(.look, ""),
+            15 => return v.requestEntry(.open, ""),
+            19 => {
                 if (w.name_len == 0) return v.requestEntry(.put, "");
                 w.putFile(v.host) catch |err| {
                     try v.host.fileWarning(true, w.tag.items[0..w.name_len], err);
@@ -9533,6 +9542,11 @@ test "Acme X filters run in sequence and undo across all matching files" {
     const y = try h.create("second");
     try x.doc.body.appendSlice(a, "one\nend");
     try y.doc.body.appendSlice(a, "two\nend");
+    try v.editCommand(x, ",{\n1|tr a-z A-Z\n2|tr e E\n}");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("ONE\nEnd", x.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
     try v.editCommand(x, "X/first|second/ 1|printf '%s' $winid");
     try h.commands.await(t.io);
     try t.expectEqualStrings("1end", x.doc.body.items);

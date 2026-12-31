@@ -199,7 +199,7 @@ replaces each match with its contents including the newline. A separate
 first three operations by button 2 on the port. The drag selects
 each command in the document and excludes those command lines from
 the edit. One nested operation can run against multiple ordered ranges.
-Mixing separate file or shell commands within a group remains open.
+See the grouped command checks below.
 
 For CMD-41 and CMD-42, open file and second with one and two on their
 first lines. Put xx and a newline in source. Sweep
@@ -232,4 +232,7 @@ and one respectively, each with a newline. The port tests both orders,
 Undo for a grouped read and a missing second file. With 1r source
 followed by 1w head, the reference wrote the original line to head
 and displayed the replacement. The port also tests a subsequent
-2r head in the same group. Distinct shell filters remain open.
+2r head in the same group. With 1|tr a-z A-Z and
+2|tr t T on separate lines in a group the reference displayed ONE
+and Two. The port also checks Undo after two different filters.
+Mixing different shell operators in a single group remains open.

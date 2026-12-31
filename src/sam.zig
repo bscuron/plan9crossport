@@ -557,11 +557,11 @@ const Editor = struct {
                     plan.op = cmd;
                     return;
                 }
-                if (plan.op != 0 and (plan.op != cmd or !std.mem.eql(u8, plan.arg, p.s))) return error.MixedCommands;
-                if (plan.ranges.getLastOrNull()) |last| if (last.end > where.start) return error.Sequence;
+                if (plan.op != 0 and (plan.op != cmd or (cmd == 'e' and !std.mem.eql(u8, plan.arg, p.s)))) return error.MixedCommands;
+                if (plan.ranges.getLastOrNull()) |last| if (last.where.end > where.start) return error.Sequence;
                 plan.op = cmd;
-                plan.arg = p.s;
-                try plan.ranges.append(e.a, where);
+                if (plan.ranges.items.len == 0) plan.arg = p.s;
+                try plan.ranges.append(e.a, .{ .where = where, .command = p.s });
                 return;
             }
         }
@@ -1199,12 +1199,13 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
 // The local Acme command dispatcher executes these ranges only after the
 // entire expression succeeds. Each offset refers to the original buffer.
 pub const AcmeNested = struct {
+    pub const Filter = struct { where: Range, command: Str };
     const FileOp = struct { kind: u8, range: Range, path: Str };
     files: std.ArrayList(FileOp) = .empty,
     read_end: usize = 0,
     op: u8 = 0,
     arg: Str = "",
-    ranges: std.ArrayList(Range) = .empty,
+    ranges: std.ArrayList(Filter) = .empty,
 };
 
 pub const AcmeFile = struct {
