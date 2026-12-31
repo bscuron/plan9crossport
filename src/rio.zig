@@ -381,13 +381,13 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     var count: u8 = 1;
     var grey = false;
     var term: ?Str = null;
-    var font: Str = "fixed";
+    var font: ?Str = null;
     var action: ?Result = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (eq(arg, "-help") or eq(arg, "--help")) {
-            std.debug.print("usage: rio [-term command] [-virtuals count] [exit | restart]\n", .{});
+            std.debug.print("usage: rio [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
             if (@import("builtin").os.tag == .windows) std.debug.print(
                 "rio manages regular windows on this desktop, including already open applications.\n" ++
                 "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
@@ -414,7 +414,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             action = if (eq(arg, "exit")) .exit else .restart;
         } else return error.Usage;
     }
-    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a,env, term, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
+    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a,env, term, font, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var conn: Window = undefined;
@@ -431,7 +431,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         var w: Window = undefined;
         try w.openHidden(io, a, env);
         defer w.close();
-        var manager = Manager{ .a = a, .w = &w, .q = q, .atoms = atoms, .count = count, .grey = grey, .term = term, .menu = try Menu.init(&w, font) };
+        var manager = Manager{ .a = a, .w = &w, .q = q, .atoms = atoms, .count = count, .grey = grey, .term = term, .menu = try Menu.init(&w, font orelse "fixed") };
         if (try manager.loop(&arena) == .exit) return 0;
     }
 }

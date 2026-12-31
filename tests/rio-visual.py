@@ -207,10 +207,15 @@ def check_frame(shot, x, y, w, h, active):
               f"Wrong frame color at {x + dx},{y + dy}")
 
 
-def exercise(screen, rio, env, wine):
+def exercise(screen, rio, env, wine, font):
     # A predictable, private working directory keeps host paths off screen.
     cwd = Path(env["WINEPREFIX"]) / "drive_c"
-    proc = sp.Popen([wine, str(rio)], cwd=cwd, env=env, stdin=sp.DEVNULL)
+    command = [wine, str(rio)]
+    if font:
+        target = cwd / font.name
+        shutil.copyfile(font, target)
+        command.extend(["-font", target.name])
+    proc = sp.Popen(command, cwd=cwd, env=env, stdin=sp.DEVNULL)
     time.sleep(2)
     check(proc.poll() is None, "rio exited on startup")
     desktop = screen.snapshot("01-desktop")
@@ -311,6 +316,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--font", type=Path, help="use a matching local X11 PCF menu font")
     args = parser.parse_args()
     rio = (args.prefix / "bin" / "rio.exe").resolve()
     if not all((rio.parent / name).is_file() for name in ("rio.exe", "9.exe", "echo.exe")):
@@ -353,7 +359,7 @@ def main():
             try:
                 sp.run([wine, "wineboot", "-i"], env=env, timeout=90, check=True,
                        stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-                exercise(screen, rio, env, wine)
+                exercise(screen, rio, env, wine, args.font)
                 check(host.is_alive(), "Private X11 host stopped unexpectedly")
             finally:
                 screen.x.XCloseDisplay(screen.display)
