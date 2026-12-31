@@ -1,4 +1,5 @@
 // Public Zig APIs shared by Plan 9 programs.
+pub const httpd = @import("httpd.zig");
 pub const html = @import("html.zig");
 pub const plumb = @import("plumb.zig");
 pub const acme = @import("acme.zig");
@@ -34,6 +35,7 @@ pub const serveRamfs = @import("ramfs.zig").serve;
 test {
     _ = post9p;
     _ = lib9p;
+    _ = httpd;
     _ = html;
     _ = plumb;
     _ = acme;
