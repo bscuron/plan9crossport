@@ -80,7 +80,7 @@ const Device = struct {
         if (d.mode == .terminal) {
             d.page_len = 66;
             d.offset = 0;
-            var lines = std.mem.tokenizeScalar(u8, @embedFile("roff/tab.utf"), '\n');
+            var lines = std.mem.tokenizeScalar(u8, @embedFile("troff/term/tab.utf"), '\n');
             var active = false;
             while (lines.next()) |line| {
                 if (eq(line, "charset")) {
@@ -99,7 +99,7 @@ const Device = struct {
         const f = &d.fonts[style.face - 1];
         if (f.widths.count() == 0) {
             inline for (face_names, 1..) |face, i| if (i == style.face) {
-                try f.load(d.a, @embedFile("roff/" ++ face));
+                try f.load(d.a, @embedFile("troff/font/devutf/" ++ face));
             };
         }
         return f;
