@@ -237,3 +237,8 @@ printf '日本 語\nother   text\n\n\tfoo\n    bar\n\n\nend' > "$tmp/input"
 compare fmt -l 10
 compare fmt -ji 2 -w8 "$tmp/input" "$tmp/input"
 tabstop=4 compare fmt -i3 -l20
+
+printf 'ab\r12\b3\tword\n\0337xy\nmore\0339half\0338next\n' > "$tmp/input"
+compare col
+compare col -bx
+compare col -f
