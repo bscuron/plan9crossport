@@ -13,6 +13,7 @@ pub const Command = enum {
     tref,
     doctype,
     lookman,
+    sig,
     getflags,
     ramfs,
     namespace,

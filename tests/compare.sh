@@ -939,3 +939,5 @@ compare kill
 compare slay
 compare stop
 compare start
+compare sig
+compare sig draw smprint chartorune BiNiT

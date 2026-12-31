@@ -78,7 +78,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/quote1` | 1 | Partial (prompt filtering and history from wintext) |
 | `bin/quote2` | 1 | Partial (shares rc limitations) |
 | `bin/samsave` | 1 | Partial (force and terminal confirmation) |
-| `bin/sig` | 1 | Pending |
+| `bin/sig` | 1 | Partial (section 3 synopsis parser plus host man on Unix. Complex roff formatting differs) |
 | `bin/slay` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
 | `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
