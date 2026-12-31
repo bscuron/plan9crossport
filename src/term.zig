@@ -301,6 +301,24 @@ fn loadFont(io: Io, a: Alloc, env: *const Env, self: Str) !Font {
     defer a.free(font);
     return Font.open(io, a, font);
 }
+fn sendSnapshot(io: Io, a: Alloc, stream: Io.net.Stream, data: []u8) Io.Cancelable!void {
+    defer a.free(data);
+    defer stream.close(io);
+    var buf: [4096]u8 = undefined;
+    var out = stream.writer(io, &buf);
+    out.interface.writeAll(data) catch return;
+    out.interface.flush() catch return;
+}
+fn snapshot(clients: *Io.Group, listener: *Io.net.Server, io: Io, t: *Text, g: *Grid) !void {
+    const stream = try listener.accept(io);
+    errdefer stream.close(io);
+    // Copy before sending so the editor can continue while the reader drains.
+    const begin = g.lines.items[g.first];
+    const stop = if (g.first + g.rows < g.lines.items.len) g.lines.items[g.first + g.rows] else t.len();
+    const data = try t.encode(begin, stop);
+    errdefer t.a.free(data);
+    try clients.concurrent(io, sendSnapshot, .{ io, t.a, stream, data });
+}
 pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8 {
     if (!pty.supported) return error.DisplayUnavailable;
     var env = try environment.clone(a);
@@ -343,6 +361,18 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var win: Window = undefined;
     try win.open(io, a, &env, "9term", size.w, size.h);
     defer win.close();
+    var namebuf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&namebuf, "9term-text.{d}", .{std.Thread.getCurrentId()});
+    var service: ?@import("post9p.zig").Service = @import("post9p.zig").listen(io, a, env.get("USER") orelse "none", &env, name) catch null;
+    defer if (service) |*s| s.deinit(io);
+    var clients: Io.Group = .init;
+    defer clients.cancel(io);
+    try env.put("winid", "");
+    if (service) |s| {
+        const address = try std.fmt.allocPrint(a, "unix!{s}", .{s.path});
+        defer a.free(address);
+        try env.put("text9term", address);
+    } else try env.put("text9term", "");
     var session = try pty.Session.start(io, a, &env, self, "9term", args[i..], .{ .cols = cols, .rows = rows, .width = size.w, .height = size.h });
     defer session.deinit();
     var buttons: u32 = 0;
@@ -356,6 +386,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         var fds = [_]std.posix.pollfd{
             .{ .fd = win.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = session.master.handle, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (service) |s| s.listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 },
         };
         const buffered = win.input.interface.bufferedLen() > 0;
         _ = try std.posix.poll(&fds, if (buffered) 0 else -1);
@@ -365,6 +396,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             if (n == 0) return 0;
             try text.receive(buf[0..n]);
             dirty = true;
+        }
+        if (fds[2].revents != 0) {
+            if (dirty) try grid.layout(&text);
+            try snapshot(&clients, &service.?.listener, io, &text, &grid);
         }
         if (buffered or fds[0].revents != 0) switch (try win.event()) {
             .ignored => {},

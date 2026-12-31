@@ -128,8 +128,9 @@ with tempfile.TemporaryDirectory() as tmp:
             if p.poll() is None: p.kill()
             p.wait()
     result=tmp+'/term'
-    cmd='test -t 0 && test -t 1 && test -t 2 && read word && echo "$TERM $termprog $word" > "$1"'
-    p=subprocess.Popen([sys.argv[1],"9term","-W","320x240","/bin/sh","-c",cmd,"sh",result])
+    cmd='test -t 0 && test -t 1 && test -t 2 && read word && echo "$TERM $termprog $word" > "$1" && echo snapshot && "$2" wintext > "$1.view"'
+
+    p=subprocess.Popen([sys.argv[1],"9term","-W","320x240","/bin/sh","-c",cmd,"sh",result,os.path.abspath(sys.argv[1])],env=dict(os.environ,NAMESPACE=tmp))
     try:
         subprocess.run([sys.argv[2],"9term"],check=True,timeout=5)
         assert p.wait(timeout=10)==0
@@ -137,4 +138,6 @@ with tempfile.TemporaryDirectory() as tmp:
         if p.poll() is None: p.kill()
         p.wait()
     assert open(result).read()=='dumb 9term abc\n'
+    assert 'snapshot' in open(result+'.view').read()
+    assert not any(s.startswith('9term-text.') for s in os.listdir(tmp))
 PY
