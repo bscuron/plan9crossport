@@ -137,6 +137,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .diff => return @import("diff.zig").run(io, alloc, args, out),
         .sed => return @import("sed.zig").run(io, alloc, args, out),
         .awk => return @import("awk.zig").run(io, alloc, args, out),
+        .ed => return @import("ed.zig").run(io, alloc, env, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {

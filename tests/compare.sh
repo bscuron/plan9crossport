@@ -421,3 +421,11 @@ compare awk '$1 ~ /^b/,$2 == 9'
 compare awk 'BEGIN {for(i=0;i<4;i++) print i^2}'
 compare awk 'BEGIN{print length("abc"),substr("12345",2,3),index("abc","c")}'
 compare awk 'BEGIN{n=split("x:y:z",t,":"); print n,t[2]}'
+
+printf 'a\nred\nblue\nred\n.\n1ka\ng/red/s/r/R/\n,p\nu\n\047ap\nQ\n' > "$tmp/input"
+compare ed -
+printf 'a\none\ntwo\nthree\n.\n1,2t3\n,n\n2,3m0\n1,2j\n,p\n=\nQ\n' > "$tmp/input"
+compare ed
+printf 'one\ntwo\nthree\n' > "$tmp/created"
+printf '/two/p\n?one?p\n1,2d\np\nq\nq\n' > "$tmp/input"
+compare ed "$tmp/created"

@@ -57,6 +57,7 @@ are separate processes and require an installation of their own.
 | `diff [-acefmnbwr] file1 ... file2` | Compare files or directory trees and emit changes or editing scripts |
 | `sed [-gln] [-e script] [-f scriptfile] [files ...]` | Apply editing commands, addresses, and substitutions |
 | `awk [-F fs] [-v name=value] [-f scriptfile] [program] [files ...]` | Execute pattern-action programs and process records |
+| `ed [-] [-o] [file]` | Edit lines with addresses, marks, substitutions and global commands |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
