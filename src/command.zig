@@ -186,6 +186,7 @@ pub const Command = enum {
     auxpm,
     troff2png,
     hget,
+    fontsrv,
     grep,
     g,
     wc,

@@ -110,6 +110,9 @@ pub const Font = struct {
         return error.FileNotFound;
     }
     pub fn glyph(f: *Font, rune: u21) !?Glyph {
+        return try f.glyphExact(rune) orelse if (rune == 0) null else f.glyphExact(0);
+    }
+    pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
         for (f.ranges) |*r| {
             if (rune < r.low or rune > r.high or r.missing) continue;
             if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {
@@ -128,7 +131,7 @@ pub const Font = struct {
             if (!draw.rectinrect(rect, sf.bits.r)) return error.BadSubfont;
             return .{ .image = sf.bits, .rect = rect, .bearing = @as(i8, @bitCast(ch[4])), .advance = ch[5], .baseline = f.ascent - sf.ascent };
         }
-        return if (rune == 0) null else f.glyph(0);
+        return null;
     }
     pub fn runeWidth(f: *Font, rune: u21) !i32 {
         return if (try f.glyph(rune)) |g| g.advance else 0;
