@@ -15,6 +15,7 @@ fn number(out: *Writer, n: usize) !void {
 }
 pub const Clock = struct {
     tz: Str = "",
+    native_zone: ?std.Io = null,
     name: [3]u8 = "GMT".*,
     speak: bool = false,
 
@@ -32,8 +33,8 @@ pub const Clock = struct {
         y += t[3] / 24 + t[4] / 1440 - 2415020.5;
         clock.name = "GMT".*;
         const seconds = (y - 25567.5) * 86400;
-        if (clock.tz.len != 0 and seconds >= 0 and seconds <= 2.1e9) {
-            const zone = calendar.Zone.lookup(clock.tz, @intFromFloat(seconds));
+        if ((clock.tz.len != 0 or clock.native_zone != null) and seconds >= 0 and seconds <= 2.1e9) {
+            const zone = if (clock.native_zone) |io| calendar.Zone.local(io, null, @intFromFloat(seconds)) else calendar.Zone.lookup(clock.tz, @intFromFloat(seconds));
             clock.name = zone.name;
             y -= @as(f64, @floatFromInt(zone.offset)) / 86400;
         }
