@@ -7,6 +7,10 @@ zig build -Dcopies=false -p "$prefix" "$@"
 test -x "$prefix/bin/9"
 while IFS= read -r name; do
     alias_path=$prefix/bin/$name
-    if [ -L "$alias_path" ] && [ "$(readlink "$alias_path")" = 9 ]; then continue; fi
-    ln -sf 9 "$alias_path"
+    target=9
+    case "$name" in
+        */*) mkdir -p "${alias_path%/*}"; target=../9 ;;
+    esac
+    if [ -L "$alias_path" ] && [ "$(readlink "$alias_path")" = "$target" ]; then continue; fi
+    ln -sf "$target" "$alias_path"
 done < "$prefix/commands"

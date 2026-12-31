@@ -23,7 +23,11 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(.{ .source_dir = b.path("news"), .install_dir = .prefix, .install_subdir = "news" });
     const copies = b.option(bool, "copies", "Install a separate executable for every command") orelse true;
     const suffix = mod.resolved_target.?.result.exeFileExt();
-    const names = std.meta.fieldNames(@import("src/command.zig").Command);
+    const commands = @import("src/command.zig");
+    const base = std.meta.fieldNames(commands.Command);
+    const names = b.allocator.alloc([]const u8, base.len + commands.aliases.len) catch @panic("OOM");
+    for (base, 0..) |name, i| names[i] = name;
+    @memcpy(names[base.len..], &commands.aliases);
     if (!copies) {
         const contents = std.mem.join(b.allocator, "\n", names) catch @panic("OOM");
         const manifest = b.addWriteFiles().add("commands", b.fmt("{s}\n", .{contents}));

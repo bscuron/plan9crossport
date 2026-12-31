@@ -153,3 +153,22 @@ pub const Command = enum {
     sleep,
     time,
 };
+
+pub const aliases = [_][]const u8{
+    "disk/mkfs", "disk/mkext",
+    "fs/32vfs",  "fs/cpiofs",
+    "fs/tapfs",  "fs/tarfs",
+    "fs/tpfs",   "fs/v6fs",
+    "fs/v10fs",  "fs/zipfs",
+};
+
+pub fn lookup(name: []const u8) ?Command {
+    const std = @import("std");
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        for (aliases) |path| {
+            if (std.mem.eql(u8, path, name)) return std.meta.stringToEnum(Command, std.fs.path.basename(name));
+        }
+        return null;
+    }
+    return std.meta.stringToEnum(Command, name);
+}

@@ -203,10 +203,10 @@ cmp "$tmp/ref.data" "$tmp/got.data"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 rm "$tmp/ref" "$tmp/got"
 (cd "$tmp/cdsrc" && "$tarbin" cf "$tmp/created" hello.txt)
-"$nine" tarfs -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
+"$nine" fs/tarfs -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 printf '0707070000000000011006440000070000110000010000000000000000100001200000000015hello.txt\000cd image test' > "$tmp/created"
-"$nine" cpiofs -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
+"$(dirname "$nine")/fs/cpiofs" -i "$tmp/created" < "$tmp/isoreq" > "$tmp/isorep"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 rm "$tmp/created"
 (cd "$tmp/cdsrc" && "$(dirname "$tarbin")/zip" -f "$tmp/created" hello.txt)
@@ -214,11 +214,11 @@ rm "$tmp/created"
 test "$(tail -c 10 "$tmp/isorep")" = 'image test'
 rm "$tmp/created"
 "$ref/disk/mkfs" -av -s "$tmp/cdsrc" "$tmp/lines" > "$tmp/ref" 2> "$tmp/referr"
-"$nine" mkfs -av -s "$tmp/cdsrc" "$tmp/lines" > "$tmp/got" 2> "$tmp/err"
+"$(dirname "$nine")/disk/mkfs" -av -s "$tmp/cdsrc" "$tmp/lines" > "$tmp/got" 2> "$tmp/err"
 cmp "$tmp/ref" "$tmp/got"
 cmp "$tmp/referr" "$tmp/err"
 "$ref/disk/mkext" -h < "$tmp/got" > "$tmp/created" 2> "$tmp/referr"
-"$nine" mkext -h < "$tmp/ref" > "$tmp/got" 2> "$tmp/err"
+"$nine" disk/mkext -h < "$tmp/ref" > "$tmp/got" 2> "$tmp/err"
 cmp "$tmp/created" "$tmp/got"
 cmp "$tmp/referr" "$tmp/err"
 "$nine" mkext -Td "$tmp/copy" < "$tmp/ref" 2> "$tmp/err"
