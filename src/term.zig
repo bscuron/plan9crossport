@@ -484,12 +484,10 @@ const Grid = struct {
     fn caret(g: *const Grid, im: mem.Image, x: i32, y: i32, hold: bool) void {
         const ink: u32 = if (hold) 0x0000ff else 0;
         if (!g.rio) return box(im, d.Rect(x - 1, y, x + 1, y + g.lh), ink);
-        const right = x + g.cw;
         const bottom = y + g.lh;
-        box(im, d.Rect(x, y, right, y + 1), ink);
-        box(im, d.Rect(x, bottom - 1, right, bottom), ink);
         box(im, d.Rect(x, y, x + 1, bottom), ink);
-        box(im, d.Rect(right - 1, y, right, bottom), ink);
+        box(im, d.Rect(x - 1, y, x + 2, y + 3), ink);
+        box(im, d.Rect(x - 1, bottom - 3, x + 2, bottom), ink);
     }
     fn render(g: *Grid, t: *Text, font: *Font, im: mem.Image) !void {
         try g.layout(t);
@@ -1053,7 +1051,7 @@ test "terminal selection search, cut, paste, partial line submission and send" {
     try t.expectEqualStrings("one two\nthreeone\n", out.written());
 }
 
-test "rio terminal uses Lucida bitmap, white page, box cursor and rune scroll bar" {
+test "rio terminal uses Lucida bitmap, white page, I-beam caret and rune scroll bar" {
     const t = std.testing;
     const a = t.allocator;
     var env = Env.init(a);
@@ -1075,8 +1073,9 @@ test "rio terminal uses Lucida bitmap, white page, box cursor and rune scroll ba
     try t.expectEqual(0xffffff, im.pixel(d.Pt(4, 4)));
     try t.expectEqual(0x999999, im.pixel(d.Pt(12, 4)));
     try t.expectEqual(0, im.pixel(d.Pt(left, 1)));
-    try t.expectEqual(0xffffff, im.pixel(d.Pt(left + 1, 2)));
-    try t.expectEqual(0, im.pixel(d.Pt(left + cw - 1, 15)));
+    try t.expectEqual(0, im.pixel(d.Pt(left + 1, 2)));
+    try t.expectEqual(0xffffff, im.pixel(d.Pt(left + 1, 5)));
+    try t.expectEqual(0, im.pixel(d.Pt(left - 1, 15)));
     try text.receive("long first line\nx\ny\nz");
     try grid.render(&text, &font, im);
     try t.expectEqual(0x999999, im.pixel(d.Pt(5, 20)));
