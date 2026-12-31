@@ -800,6 +800,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     try win.openResizable(io, a, &env, "9term", size.w, size.h);
     defer win.close();
     if (windows and rio) win.rio_pointers = true;
+    try win.setCursor(@import("cursor.zig").bigarrow);
     var editor = Editor{ .io = io, .env = &env, .cook = cooked, .scroll = scroll };
     editor.clip.attach(io, &env, &win);
     defer editor.clip.deinit(a);
