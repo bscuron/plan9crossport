@@ -36,6 +36,7 @@ const Command = struct {
     global: bool = false,
     print: u8 = 0,
     file: ?Io.File = null,
+    write_stdout: bool = false,
     map: std.AutoHashMapUnmanaged(u21, u21) = .empty,
 
     fn selected(c: *Command, e: *Editor) !bool {
@@ -152,17 +153,33 @@ const Program = struct {
         return name;
     }
 
-    fn outputFile(p: *Program) !Io.File {
+    fn outputFile(p: *Program, cmd: *Command) !void {
         if (!p.take(' ')) return error.Syntax;
         const name = try p.string("\n", false);
-        if (p.files.get(name)) |file| return file;
+        // Output slot zero belongs to stdout and has an empty name.
+        if (name.len == 0) {
+            cmd.write_stdout = true;
+            return;
+        }
+        if (p.files.get(name)) |file| {
+            cmd.file = file;
+            return;
+        }
+        if (p.files.count() >= 119) {
+            if (cmd.op == 's') {
+                std.debug.print("sed: Too many files in w commands 1\n", .{});
+            } else {
+                std.debug.print("sed: Too many files in w commands 2 \nnfiles = 120; MAXF = 120\n", .{});
+            }
+            return error.CannotCreate;
+        }
         const file = Io.Dir.cwd().createFile(p.io, name, .{}) catch {
             std.debug.print("sed: Cannot create {s}\n", .{name});
             return error.CannotCreate;
         };
         errdefer file.close(p.io);
         try p.files.put(p.a, name, file);
-        return file;
+        cmd.file = file;
     }
 
     // rline ends at an unescaped newline. Only command-line scripts
@@ -217,7 +234,7 @@ const Program = struct {
                     if (!p.take(' ')) return error.Syntax;
                     cmd.value = try p.string("\n", false);
                 },
-                'w' => cmd.file = try p.outputFile(),
+                'w' => try p.outputFile(&cmd),
                 's' => {
                     const delim = try p.delimiter();
                     cmd.re = try p.expression(delim);
@@ -225,7 +242,7 @@ const Program = struct {
                     cmd.global = p.take('g') or p.global;
                     if (p.take('p')) cmd.print = 'p';
                     if (p.take('P')) cmd.print = 'P';
-                    if (p.take('w')) cmd.file = try p.outputFile();
+                    if (p.take('w')) try p.outputFile(&cmd);
                 },
                 'y' => {
                     const delim = try p.delimiter();
@@ -242,7 +259,7 @@ const Program = struct {
                 '=', 'd', 'D', 'g', 'G', 'h', 'H', 'l', 'n', 'N', 'p', 'P', 'q', 'x' => {},
                 else => return error.UnrecognizedCommand,
             }
-            if (cmd.op != '{' and cmd.op != 'a' and cmd.op != 'i' and cmd.op != 'c' and cmd.op != 'r' and cmd.file == null and p.rest.len != 0 and p.rest[0] != ';' and p.rest[0] != '\n') return error.Syntax;
+            if (cmd.op != '{' and cmd.op != 'a' and cmd.op != 'i' and cmd.op != 'c' and cmd.op != 'r' and !cmd.write_stdout and cmd.file == null and p.rest.len != 0 and p.rest[0] != ';' and p.rest[0] != '\n') return error.Syntax;
             if (p.code.items.len >= 511) return error.TooManyCommands;
             try p.code.append(p.a, cmd);
         }
@@ -481,7 +498,16 @@ const Editor = struct {
                 switch (c.op) {
                     '{' => {},
                     '=' => try e.w.print("{d}\n", .{e.input.number}),
-                    'a', 'r' => try e.queue.append(a, c),
+                    'a', 'r' => {
+                        // MAXADDS includes the terminating null entry.
+                        if (e.queue.items.len >= 19) {
+                            std.debug.print("sed: sed: Too many {s} after line {d}\n\n", .{
+                                if (c.op == 'a') "appends" else "reads", e.input.number,
+                            });
+                            return error.TooManyAdds;
+                        }
+                        try e.queue.append(a, c);
+                    },
                     'b' => pc = c.target,
                     't' => if (e.replaced) {
                         pc = c.target;
@@ -519,6 +545,7 @@ const Editor = struct {
                     's', 'w' => {
                         if (c.op == 's' and !try e.substitute(c)) continue;
                         if (c.print != 0) try e.line(if (c.print == 'P') std.mem.sliceTo(e.pattern.items, '\n') else e.pattern.items);
+                        if (c.write_stdout) try e.line(e.pattern.items);
                         if (c.file) |f| {
                             try f.writeStreamingAll(e.p.io, e.pattern.items);
                             try f.writeStreamingAll(e.p.io, "\n");
@@ -587,7 +614,7 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
     p.resolve() catch |err| return p.diagnose(err);
     var e = Editor{ .p = &p, .input = .{ .io = io, .files = args, .stdin = args.len == 0 }, .w = out };
     e.execute() catch |err| switch (err) {
-        error.CannotOpenInput, error.InvalidBackreference => return 1,
+        error.CannotOpenInput, error.TooManyAdds, error.InvalidBackreference => return 1,
         else => return err,
     };
     return 0;
