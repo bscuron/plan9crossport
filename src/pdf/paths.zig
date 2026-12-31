@@ -98,7 +98,7 @@ pub const Path = struct {
                 if (p.state.mode >= 4) for (builder.spans.items) |span| try p.saveSpan(span);
                 if (p.state.mode == 1 or p.state.mode == 5 or p.state.mode == 7) return;
             }
-            return p.pattern(p.state.fill_pattern.?, builder.spans.items);
+            return p.pattern(p.state.fill_pattern.?, builder.spans.items, p.state.fill);
         }
         if (output == .clip) {
             if (builder.spans.items.len > p.clip_budget.*) return error.ClipTooComplex;
@@ -139,31 +139,37 @@ pub const Path = struct {
                 s.fill_space = cs;
                 s.fill = initial;
             } else {
+                s.stroke_pattern = null;
                 s.stroke_space = cs;
                 s.stroke = initial;
             }
             return;
         }
-        if (eq(key, "g") or eq(key, "rg") or eq(key, "k") or eq(key, "sc") or eq(key, "scn")) {
-            s.fill_pattern = null;
-            if (eq(key, "scn") and args.len != 0 and pdf.starts(args[args.len - 1], "/")) {
+        const fill_color = eq(key, "g") or eq(key, "rg") or eq(key, "k") or eq(key, "sc") or eq(key, "scn");
+        const stroke_color = eq(key, "G") or eq(key, "RG") or eq(key, "K") or eq(key, "SC") or eq(key, "SCN");
+        if (fill_color or stroke_color) {
+            const pattern = if (fill_color) &s.fill_pattern else &s.stroke_pattern;
+            const ink = if (fill_color) &s.fill else &s.stroke;
+            const space = if (fill_color) &s.fill_space else &s.stroke_space;
+            pattern.* = null;
+            if ((eq(key, "scn") or eq(key, "SCN")) and args.len != 0 and pdf.starts(args[args.len - 1], "/")) {
                 const table = p.doc.resolve(pdf.get(p.resources, "/Pattern"));
-                const pattern = pdf.get(table, args[args.len - 1]);
-                if (pattern.len == 0) return error.InvalidPattern;
+                const entry = pdf.get(table, args[args.len - 1]);
+                if (entry.len == 0) return error.InvalidPattern;
                 if (args.len > 1) {
-                    const base = s.fill_space orelse return error.UnsupportedColorSpace;
-                    s.fill = try base.shade(args[0 .. args.len - 1]);
+                    const base = space.* orelse return error.UnsupportedColorSpace;
+                    ink.* = try base.shade(args[0 .. args.len - 1]);
                 }
-                s.fill_pattern = pattern;
+                pattern.* = entry;
                 return;
             }
-            if (key[0] != 's') s.fill_space = .{ .samples = if (key[0] == 'g') 1 else if (key[0] == 'r') 3 else 4 };
-            if (s.fill_space) |space| s.fill = try space.shade(args);
-            return;
-        }
-        if (eq(key, "G") or eq(key, "RG") or eq(key, "K") or eq(key, "SC") or eq(key, "SCN")) {
-            if (key[0] != 'S') s.stroke_space = .{ .samples = if (key[0] == 'G') 1 else if (key[0] == 'R') 3 else 4 };
-            if (s.stroke_space) |space| s.stroke = try space.shade(args);
+            switch (std.ascii.toLower(key[0])) {
+                'g' => space.* = .{ .samples = 1 },
+                'r' => space.* = .{ .samples = 3 },
+                'k' => space.* = .{ .samples = 4 },
+                else => {},
+            }
+            if (space.*) |cs| ink.* = try cs.shade(args);
             return;
         }
         if (eq(key, "W") or eq(key, "W*")) {

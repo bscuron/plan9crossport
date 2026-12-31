@@ -66,6 +66,7 @@ fn edge(x: f64, limit: i32) i32 {
 const Pen = struct {
     im: mem.Image,
     mask: clip.Mask,
+    spans: ?*std.ArrayList(clip.Span) = null,
     ink: u8,
     style: Style,
     scale: f64,
@@ -81,9 +82,17 @@ const Pen = struct {
     fn inverse(p: *const Pen, v: XY) XY {
         return .{ .x = (v.x * p.y.y - v.y * p.y.x) / p.det, .y = (v.y * p.x.x - v.x * p.x.y) / p.det };
     }
-    fn put(p: *const Pen, y: i32, left: i32, right: i32) void {
-        if (left >= right) return;
+    fn run(p: *const Pen, y: i32, left: i32, right: i32) !void {
+        if (p.spans) |spans| {
+            if (spans.items.len >= 4 * 1024 * 1024) return error.ClipTooComplex;
+            try spans.append(p.im.a, .{ .y = y, .left = left, .right = right });
+            return;
+        }
         const row = p.im.data[@as(usize, @intCast(y)) * p.im.stride ..];
+        @memset(row[@intCast(left)..@intCast(right)], p.ink);
+    }
+    fn put(p: *const Pen, y: i32, left: i32, right: i32) !void {
+        if (left >= right) return;
         if (p.mask) |runs| {
             var lo: usize = 0;
             var hi = runs.len;
@@ -94,9 +103,9 @@ const Pen = struct {
             }
             for (runs[lo..]) |s| {
                 if (s.y != y or s.left >= right) break;
-                @memset(row[@intCast(@max(s.left, left))..@intCast(@min(s.right, right))], p.ink);
+                try p.run(y, @max(s.left, left), @min(s.right, right));
             }
-        } else @memset(row[@intCast(left)..@intCast(right)], p.ink);
+        } else try p.run(y, left, right);
     }
     // Each primitive is convex and contributes at most one interval per row.
     fn polygon(p: *const Pen, pts: []const XY) !void {
@@ -125,7 +134,7 @@ const Pen = struct {
                 }
                 prev = pt;
             }
-            p.put(y, left, right);
+            try p.put(y, left, right);
         }
     }
     fn disc(p: *const Pen, center: XY) !void {
@@ -234,8 +243,12 @@ pub fn paint(page: anytype, points: []const XY, ends: []const usize) !void {
     if (@abs(det) < 1e-12) return;
     const unit = @sqrt(@abs(det));
     var pen = Pen{ .im = page.raster.image, .ink = @intCast(state.stroke), .mask = state.clip, .style = style, .scale = scale, .x = .{ .x = m.a * scale, .y = m.b * scale }, .y = .{ .x = m.c * scale, .y = m.d * scale }, .det = det, .radius = @max(style.width, 1 / unit) * 0.5 };
+    // Pattern strokes need the union of all dashes, caps and joins.
+    var spans: std.ArrayList(clip.Span) = .empty;
+    defer spans.deinit(pen.im.a);
+    if (state.stroke_pattern != null) pen.spans = &spans;
     // Preserve one-pixel coverage for hairlines, including diagonal edges.
-    const thin = style.pattern.len == 0 and style.cap == 0 and (style.width == 0 or (style.width * scale * @sqrt(m.a * m.a + m.b * m.b) <= 1 and style.width * scale * @sqrt(m.c * m.c + m.d * m.d) <= 1));
+    const thin = state.stroke_pattern == null and style.pattern.len == 0 and style.cap == 0 and (style.width == 0 or (style.width * scale * @sqrt(m.a * m.a + m.b * m.b) <= 1 and style.width * scale * @sqrt(m.c * m.c + m.d * m.d) <= 1));
     var canvas = plot.Canvas.paths(page.raster.image, .{}, scale);
     canvas.clip = state.clip;
     canvas.state.fg = state.stroke;
@@ -247,4 +260,5 @@ pub fn paint(page: anytype, points: []const XY, ends: []const usize) !void {
         } else try pen.section(points[offset..end]);
         offset = end;
     }
+    if (state.stroke_pattern) |ref| try page.pattern(ref, page.mergeSpans(spans.items), state.stroke);
 }
