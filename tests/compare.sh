@@ -61,6 +61,10 @@ for suffix in aa ab; do
     rm "$tmp/ref$suffix" "$tmp/got$suffix"
 done
 test ! -e "$tmp/gotac"
+compare xd
+compare xd -ao -bo -2d -lx -vo
+compare xd -c -R "$tmp/input" src/main.zig
+compare xd -s -S -ad -8
 compare tail -n +2 src/main.zig
 compare tail -2r
 compare tail -c 5
