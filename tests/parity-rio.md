@@ -179,3 +179,13 @@ hidden-window restoration passed on both managers.
   B but closing B leaves focus on the sink. Both managers match this
   sequence too. The fixture uses XWarpPointer because XTest motion
   alone failed to switch roots on this Xvfb build.
+* Windows multiple monitors. Run `sh tests/rio-wine-monitors.sh PREFIX`
+  after installing windows-tests. The fixture runs Xephyr inside a
+  private Xvfb. It verifies the actual Win32 rectangles of three test
+  windows tiled independently in two supplied work areas. That passed
+  on Wine 11.23. The installed controller also checks xshove -s1 and
+  independent tiling on systems exposing two usable monitors. Here
+  Xinerama reported 800×600 and 640×480 heads, but GetMonitorInfoW
+  returned the primary rectangle twice and a zero-width secondary
+  work area. The controller therefore skipped secondary discovery.
+  A physical two-monitor Windows system remains unverified.
