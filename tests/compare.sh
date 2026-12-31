@@ -566,8 +566,11 @@ compare mapd mercator -m -g -b -t "$tmp/notrack"
 compare mapd rectangular 0 -m -b -g -t -
 compare mapd mercator -m -g 30 -l -40 40 -70 70 -b -o 60 30 5 -u -
 compare mapd orthographic -m -g
+printf '0-34\n0+40\n11.2e1 30"north\n-94 25\n " south\n' > "$tmp/input"
+compare mapd rectangular 0deg -m -g -b -d -2 -s12 -t -
+compare mapd rectangular 0 -m -g -b -o 90N 0E -s3 -t -
 printf 'o\nra -8192 -8192 8192 8192\n:cross\nm -10 0\nv 10 0\nm 0 -10\nv 0 10\ncl\n' > "$tmp/created"
-printf '0 0 :cross\n10 20 !cross 2\n12 8 :unknown\n' > "$tmp/input"
+printf '0 0 :cross\n10 20 !cross 2\n20 30:cross\n40 50\n:cross\n12 8 :unknown\n' > "$tmp/input"
 compare mapd rectangular 0 -m -g -b -y "$tmp/created" -t -
 printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
 compare mapd albers 28 45 -m -g 30 -b -t -

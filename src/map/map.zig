@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
+const numeric = @import("../atof.zig");
 const coord = @import("coordinates.zig");
 const Place = coord.Place;
 const Orientation = coord.Orientation;
@@ -30,7 +31,8 @@ fn number(s: Str) !f64 {
 fn values(args: *Args, dest: []f64) !usize {
     var n: usize = 0;
     while (n < dest.len and args.len > 0 and !option(args.*[0])) : (n += 1) {
-        dest[n] = try number(args.*[0]);
+        dest[n] = numeric.atof(args.*[0]);
+        if (!std.math.isFinite(dest[n])) return error.Argument;
         args.* = args.*[1..];
     }
     return n;
@@ -156,20 +158,23 @@ const Map = struct {
                     m.border = false;
                     m.vertex_count = 0;
                     var pair: [2]f64 = undefined;
-                    while (try values(&args, &pair) == 2) {
+                    while (args.len >= 2 and try values(&args, &pair) == 2) {
                         if (m.vertex_count >= 19) return error.TooManyVertices;
                         m.vertices[m.vertex_count] = .{ .x = pair[0], .y = pair[1] };
                         m.vertex_count += 1;
                     }
                 },
-                's' => if (eq(flag, "-s1")) {
-                    m.save_end = true;
-                } else {
-                    m.save_start = true;
+                's' => switch (if (flag.len > 2) flag[2] else 0) {
+                    '1' => m.save_end = true,
+                    0, '2' => m.save_start = true,
+                    else => {},
                 },
                 'd' => {
                     if (args.len > 0 and !option(args[0])) {
-                        m.delta = std.fmt.parseInt(usize, args[0], 10) catch return error.Argument;
+                        const arg = std.mem.trimStart(u8, args[0], &std.ascii.whitespace);
+                        var end: usize = @intFromBool(arg.len > 0 and (arg[0] == '-' or arg[0] == '+'));
+                        while (end < arg.len and std.ascii.isDigit(arg[end])) end += 1;
+                        m.delta = @abs(std.fmt.parseInt(i32, arg[0..end], 10) catch return error.Argument);
                         if (m.delta == 0) return error.Argument;
                         args = args[1..];
                     }
@@ -570,33 +575,40 @@ const Map = struct {
         m.long_lines = true;
         defer m.long_lines = old;
         var latitude: ?f64 = null;
+        // fscanf reads across lines and leaves the first nonnumeric byte
+        // for the label. Delay plotting until we know if this is a symbol.
+        var pending: ?Place = null;
         while (try reader.interface.takeDelimiter('\n')) |text| {
-            var words = std.mem.tokenizeAny(u8, text, " \t\r");
-            while (words.next()) |word| {
-                if (latitude == null) {
-                    if (std.mem.findScalar(u8, "+-.0123456789", word[0]) == null) {
-                        if (conn != 0) {
-                            const label = text[words.index - word.len + @as(usize, @intFromBool(word[0] == '"')) ..];
-                            if (word[0] == ':' or word[0] == '!') {
-                                try m.symbol(label, file.style);
-                                conn = 0;
-                                break;
-                            }
+            var rest = std.mem.trimStart(u8, text, &std.ascii.whitespace);
+            while (rest.len > 0) {
+                const symbol_label = rest[0] == ':' or rest[0] == '!';
+                if (pending) |place| {
+                    conn = try m.plot(place, if (conn == 0 and symbol_label) 3 else conn, false);
+                    pending = null;
+                }
+                if (latitude == null and std.mem.findScalar(u8, "+-.0123456789", rest[0]) == null) {
+                    if (conn != 0) {
+                        if (symbol_label) {
+                            try m.symbol(rest, file.style);
+                        } else {
+                            const label = rest[@intFromBool(rest[0] == '"')..];
                             const quote: Str = if (std.mem.startsWith(u8, label, " ")) "\"" else "";
                             try m.out.print("t {s}{s}{s}\n", .{ quote, label, quote });
                         }
-                        conn = 0;
-                        break;
                     }
-                    latitude = try number(word);
-                } else {
-                    const next = words.peek() orelse "";
-                    const isolated = conn == 0 and next.len > 0 and (next[0] == ':' or next[0] == '!');
-                    conn = try m.plot(.degrees(latitude.?, try number(word)), if (isolated) 3 else conn, false);
-                    latitude = null;
+                    conn = 0;
+                    break;
                 }
+                const token = numeric.prefix(rest, false);
+                const value = try number(token);
+                if (latitude) |lat| {
+                    pending = .degrees(lat, value);
+                    latitude = null;
+                } else latitude = value;
+                rest = std.mem.trimStart(u8, rest[token.len..], &std.ascii.whitespace);
             }
         }
+        if (pending) |place| _ = try m.plot(place, conn, false);
     }
 
     fn data(m: *Map, file: File) !void {
