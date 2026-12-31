@@ -49,6 +49,7 @@ pub const Orientation = struct {
         var latitude = g.lat;
         var longitude: f64 = undefined;
         if (o.pole.lat.sin == 1) {
+            if (o.pole.lon.angle + o.twist == 0) return g;
             longitude = g.lon.angle - (o.pole.lon.angle + o.twist);
         } else {
             const p = o.pole.lat;
