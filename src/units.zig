@@ -307,7 +307,7 @@ fn interact(db: *const Database, in: *Io.Reader, out: *Writer) !void {
     try out.writeByte('\n');
 }
 
-pub fn run(io: Io, gpa: std.mem.Allocator, argv: []const [:0]const u8, out: *Writer) !u8 {
+pub fn run(io: Io, gpa: std.mem.Allocator, root: ?Str, argv: []const [:0]const u8, out: *Writer) !u8 {
     var args = argv;
     var verbose = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -322,11 +322,14 @@ pub fn run(io: Io, gpa: std.mem.Allocator, argv: []const [:0]const u8, out: *Wri
             verbose = true;
         }
     }
-    const source: Str = if (args.len == 0) database else Io.Dir.cwd().readFileAlloc(io, args[0], gpa, .unlimited) catch {
-        try out.print("cant open: {s}\n", .{args[0]});
+    const custom = if (args.len == 0 and root != null) try std.fs.path.join(gpa, &.{ root.?, "lib", "units" }) else null;
+    defer if (custom) |p| gpa.free(p);
+    const path: ?Str = if (args.len > 0) args[0] else custom;
+    const source: Str = if (path) |name| Io.Dir.cwd().readFileAlloc(io, name, gpa, .unlimited) catch {
+        try out.print("cant open: {s}\n", .{name});
         return 1;
-    };
-    defer if (args.len != 0) gpa.free(source);
+    } else database;
+    defer if (path != null) gpa.free(source);
     var db: Database = .{};
     defer db.units.deinit(gpa);
     try db.load(gpa, source, verbose, out);

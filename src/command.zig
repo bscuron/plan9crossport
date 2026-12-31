@@ -25,6 +25,7 @@ pub const Command = enum {
     cmp,
     comm,
     look,
+    fortune,
     join,
     fmt,
     col,

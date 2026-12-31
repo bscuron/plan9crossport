@@ -105,7 +105,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `face` | 5 | Pending |
 | `font` | 3651 | Pending |
 | `include` | 45 | Pending |
-| `lib` | 22 | Partial (embedded words and units, PLAN9 overrides pending) |
+| `lib` | 22 | Partial (words, units and fortunes installed, remaining resources pending) |
 | `lp` | 32 | Pending |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
@@ -169,7 +169,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/file.c` | 1 | Pending |
 | `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/fontsrv` | 9 | Pending |
-| `src/cmd/fortune.c` | 1 | Pending |
+| `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
 | `src/cmd/fossil` | 49 | Pending |
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |

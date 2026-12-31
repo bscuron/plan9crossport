@@ -12,6 +12,10 @@ zig-out/bin/9 cleanname -d /usr/local ../bin
 zig-out/bin/9 wc -lwrbc README.md
 ```
 
+The build installs the reference manuals in `man/` and the word list,
+units database and fortunes in `lib/`. Set `PLAN9` to use data from another
+installation. Without it, these three databases are built into the executable.
+
 The build installs a copy of the same executable under each command name.
 Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
 use the `.exe` suffix.
@@ -40,6 +44,7 @@ are separate processes and require an installation of their own.
 | `cmp [-lsL] file1 file2 [offset1 [offset2]]` | Compare bytes with optional start offsets |
 | `comm [-123] file1 file2` | Merge sorted lines, suppressing selected columns. Use `-` for stdin |
 | `look [-dfinx] [-t c] [string] [file]` | Find matching keys in sorted lines or the embedded Plan 9 word list |
+| `fortune [file]` | Select a random newline-terminated record |
 | `join [options] file1 file2` | Join sorted records on matching fields |
 | `fmt [-j] [-i indent] [-l length] [files ...]` | Wrap paragraphs using rune counts and indentation |
 | `col [-bfx]` | Resolve reverse feeds, half lines, and overstrikes |
