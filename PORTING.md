@@ -97,7 +97,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/vmount` | 1 | Partial (Linux NFS mount arguments, other host adapters pending) |
 | `bin/vwhois` | 1 | Partial (plumb to seemail) |
 | `bin/web` | 1 | Partial (one browser executable, file URLs and remote flags. Windows uses Explorer) |
-| `bin/wintext` | 1 | Partial (Acme, 9term and tmux, live window testing pending) |
+| `bin/wintext` | 1 | Partial (Acme, 9term and tmux, X11 terminal snapshots tested. Native Windows and macOS verification pending) |
 | `bin/wmail` | 1 | Partial (browser and MAILER launch tested with offline stand-ins, native UI validation pending) |
 | `bin/yesterday` | 1 | Partial (select, compare and restore dumps. Host paths and metadata need native testing) |
 | `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
@@ -124,7 +124,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Partial (foreground Linux FUSE 7.23, stdio replay, lookup, read, write, directories, create, remove. Kernel mounts, setattr and rename unverified) |
 | `src/cmd/9pserve.c` | 1 | Partial (Unix or TCP listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
-| `src/cmd/9term` | 22 | Partial (X11, AppKit and Win32 9term, POSIX PTY and Windows ConPTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection, live resizing, middle-button send and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Windows execution, Windows wintext snapshots, complete Acme event handling, menus, completion, terminal escapes and native Windows and macOS runtime verification pending) |
+| `src/cmd/9term` | 22 | Partial (X11, AppKit and Win32 9term, POSIX PTY and Windows ConPTY shell and command sessions, UTF-8 text, line editing, hold, scrolling, selection, live resizing, middle-button send and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Complete Acme event handling, menus, completion, terminal escapes and native Windows and macOS runtime verification pending) |
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
 | `src/cmd/acme` | 37 | Partial (9P window service and optional single-pane X11, AppKit and Win32 editing, main and alternate fonts, tab widths, Unicode addresses, selection, body, tag, event and control files. Get and Put check for unsaved or conflicting changes. Columns, command execution and full control language pending) |

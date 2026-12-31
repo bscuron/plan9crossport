@@ -310,8 +310,38 @@ fn sendSnapshot(io: Io, a: Alloc, stream: Io.net.Stream, data: []u8) Io.Cancelab
     out.interface.writeAll(data) catch return;
     out.interface.flush() catch return;
 }
-fn snapshot(clients: *Io.Group, listener: *Io.net.Server, io: Io, t: *Text, g: *Grid) !void {
-    const stream = try listener.accept(io);
+const post = @import("post9p.zig");
+const Requests = Io.Queue(Io.net.Stream);
+fn listenText(io: Io, a: Alloc, env: *const Env, name: Str) !post.Service {
+    if (windows and env.get("NAMESPACE") == null) {
+        // Use the user's private profile, never a globally shared temp path.
+        const dir = env.get("LOCALAPPDATA") orelse return error.NamespaceNotSet;
+        const path = try std.fs.path.join(a, &.{ dir, "Temp", name });
+        defer a.free(path);
+        return post.listenPath(io, a, path);
+    }
+    return post.listen(io, a, env.get("USER") orelse "none", env, name);
+}
+// The Win32 message pump cannot poll a Unix-domain socket alongside the
+// pseudoconsole. Keep the accept task independent of the mutable terminal.
+fn acceptText(io: Io, listener: *Io.net.Server, requests: *Requests) Io.Cancelable!void {
+    while (true) {
+        const stream = listener.accept(io) catch |err| switch (err) {
+            error.ConnectionAborted => continue,
+            error.Canceled => return error.Canceled,
+            else => return,
+        };
+        requests.putOne(io, stream) catch {
+            stream.close(io);
+            return;
+        };
+    }
+}
+fn drainText(io: Io, requests: *Requests) void {
+    requests.close(io);
+    while (requests.getOneUncancelable(io)) |stream| stream.close(io) else |_| {}
+}
+fn snapshot(clients: *Io.Group, stream: Io.net.Stream, io: Io, t: *Text, g: *Grid) !void {
     errdefer stream.close(io);
     // Copy before sending so the editor can continue while the reader drains.
     const begin = g.lines.items[g.first];
@@ -364,10 +394,16 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     defer win.close();
     var namebuf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&namebuf, "9term-text.{d}", .{std.Thread.getCurrentId()});
-    var service: ?@import("post9p.zig").Service = if (windows) null else @import("post9p.zig").listen(io, a, env.get("USER") orelse "none", &env, name) catch null;
+    var service: ?post.Service = listenText(io, a, &env, name) catch null;
     defer if (service) |*s| s.deinit(io);
+    var queue: [4]Io.net.Stream = undefined;
+    var requests = Requests.init(&queue);
+    defer if (windows) drainText(io, &requests);
     var clients: Io.Group = .init;
     defer clients.cancel(io);
+    if (windows) if (service) |*s| {
+        try clients.concurrent(io, acceptText, .{ io, &s.listener, &requests });
+    };
     try env.put("winid", "");
     if (service) |s| {
         const address = try std.fmt.allocPrint(a, "unix!{s}", .{s.path});
@@ -418,9 +454,18 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             try text.receive(buf[0..n]);
             dirty = true;
         }
-        if (!windows and capture) {
+        if (windows) {
+            var waiting: [1]Io.net.Stream = undefined;
+            if (try requests.get(io, &waiting, 0) != 0) {
+                if (dirty) grid.layout(&text) catch |err| {
+                    waiting[0].close(io);
+                    return err;
+                };
+                try snapshot(&clients, waiting[0], io, &text, &grid);
+            }
+        } else if (capture) {
             if (dirty) try grid.layout(&text);
-            try snapshot(&clients, &service.?.listener, io, &text, &grid);
+            try snapshot(&clients, try service.?.listener.accept(io), io, &text, &grid);
         }
         if (keyboard) switch (try win.event()) {
             .ignored => {
@@ -490,4 +535,41 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     try t.key(fake, 27, true, 20);
     try t.key(fake, 0xf011, false, 20);
     try std.testing.expectEqualStrings("abc \n\x1b[D", writer.written());
+}
+
+test "queued 9term snapshots accept independently of the window pump" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var base: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try std.process.currentPath(io, &base);
+    const path = try std.fs.path.join(a, &.{ base[0..len], t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(path);
+    if (path.len > 92) return error.SkipZigTest;
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("NAMESPACE", path);
+    var server = try listenText(io, a, &env, "view");
+    defer server.deinit(io);
+    var storage: [4]Io.net.Stream = undefined;
+    var requests = Requests.init(&storage);
+    defer drainText(io, &requests);
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, acceptText, .{ io, &server.listener, &requests });
+    const address = try Io.net.UnixAddress.init(server.path);
+    const reader = try address.connect(io);
+    defer reader.close(io);
+    var text = Text{ .a = a };
+    defer text.deinit();
+    try text.receive("first\nnext\nlast");
+    var grid = Grid{ .a = a, .rows = 2, .cols = 80, .tab = 8, .cw = 8, .lh = 12 };
+    defer grid.lines.deinit(a);
+    try grid.layout(&text);
+    try snapshot(&group, try requests.getOne(io), io, &text, &grid);
+    var bytes: [32]u8 = undefined;
+    var r = reader.reader(io, &bytes);
+    try t.expectEqualStrings("next\nlast", try r.interface.take(9));
 }
