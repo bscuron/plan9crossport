@@ -58,6 +58,12 @@ printf 'include payload\nexclude ...\n' >list
 "$nine" vac -x list -e payload -f archive.vac payload dump
 "$nine" unvac -t archive.vac >out
 test "$(cat out)" = payload
+diff=$("$nine" vac -d archive.vac -s payload 2>list)
+grep -q '^0 data bytes written, [1-9]' list
+"$nine" unvac -c "$diff" >out
+cmp payload out
+"$nine" vac -qd archive.vac -s payload >out 2>list
+grep -q '^0 files, 1 files skipped' list
 "$nine" venti/copy -m "$venti" "$dst" "$(cat archive.vac)"
 "$nine" unvac -c -h "$dst" archive.vac >out
 cmp payload out

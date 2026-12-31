@@ -292,7 +292,7 @@ are separate processes and require an installation of their own.
 | `vbackup [-DiVnv] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
 | `vcat [-z] score` | Restore an image to stdout, leaving free blocks sparse in regular files unless given `-z` |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
-| `vac [-Vsv] [-b size] [-e pattern] [-x rules] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
+| `vac [-Vqsv] [-b size] [-d archive] [-e pattern] [-x rules] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
 | `unvac [-TVcdstv] [-h host] archive [file ...]` | List or restore files from a VAC score or score file |
 | `venti/writefile`, `venti/readfile` | Store stdin as a Venti file and retrieve it by its `file:` score |
 | `venti/root`, `venti/mkroot` | Inspect and create Venti root records |
@@ -457,6 +457,10 @@ is 8192 bytes. Use `-i name` to include stdin and `-f` to write a score file.
 Exclude paths with `-e pattern` or load ordered `include pattern` and
 `exclude pattern` lines with `-x rules`. The first matching rule wins.
 `...` matches across path separators. A leading `*` or `?` skips dotfiles.
+With `-d archive`, VAC compares data block scores against the earlier
+archive, reuses matching blocks and records its predecessor in the new root.
+Add `-q` to skip reading files with the same size and modification time.
+This can miss changes when a file is rewritten within the same second.
 
 `plan9.vac.Iterator` reads VAC directories and metadata versions 7 to 9.
 Use `unvac -t` to list, `-tv` for details, `-c` to stream file data to
