@@ -57,10 +57,12 @@ pub const Orientation = struct {
             const s = std.math.clamp(p.sin * g.lat.sin + p.cos * g.lat.cos * lon.cos, -1, 1);
             const c = @sqrt(1 - s * s);
             latitude = .{ .sin = s, .cos = c, .angle = std.math.atan2(s, c) };
-            longitude = std.math.atan2(g.lat.cos * lon.sin, p.sin * g.lat.cos * lon.cos - p.cos * g.lat.sin) - o.twist;
+            longitude = std.math.atan2(g.lat.cos * lon.sin, -(p.cos * g.lat.sin - p.sin * g.lat.cos * lon.cos)) - o.twist;
         }
+        var result = Coordinate.radians(longitude);
         if (longitude > pi) longitude -= 2 * pi else if (longitude < -pi) longitude += 2 * pi;
-        return .{ .lat = latitude, .lon = .radians(longitude) };
+        result.angle = longitude;
+        return .{ .lat = latitude, .lon = result };
     }
 };
 

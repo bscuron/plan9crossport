@@ -1,4 +1,5 @@
 const std = @import("std");
+const conformal = @import("conformal.zig");
 const coords = @import("coordinates.zig");
 const Place = coords.Place;
 const Coord = coords.Coordinate;
@@ -21,6 +22,8 @@ pub const Kind = enum {
     gilbert,
     globular,
     gnomonic,
+    guyou,
+    hex,
     harrison,
     homing,
     lagrange,
@@ -39,7 +42,9 @@ pub const Kind = enum {
     sinusoidal,
     sp_albers,
     sp_mercator,
+    square,
     stereographic,
+    tetra,
     vandergrinten,
     trapezoidal,
 
@@ -53,7 +58,7 @@ pub const Kind = enum {
 
     pub fn cut(kind: Kind) bool {
         return switch (kind) {
-            .azequalarea, .azequidistant, .bicentric, .fisheye, .gnomonic, .harrison, .homing, .lune, .laue, .newyorker, .orthographic, .perspective, .stereographic => false,
+            .guyou, .hex, .tetra, .azequalarea, .azequidistant, .bicentric, .fisheye, .gnomonic, .harrison, .homing, .lune, .laue, .newyorker, .orthographic, .perspective, .stereographic => false,
             else => true,
         };
     }
@@ -132,6 +137,9 @@ pub const Projection = struct {
         const b = self.b;
         const p = self.p;
         switch (self.kind) {
+            .guyou, .square => return conformal.square(g, self.kind == .guyou),
+            .hex => return conformal.hex(g),
+            .tetra => return conformal.tetra(g),
             .albers, .sp_albers => {
                 const e2: f64 = if (self.kind == .albers) 0 else 0.006768657997;
                 const s1 = a.sin * albersNum(a.sin, e2);

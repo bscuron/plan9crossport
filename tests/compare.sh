@@ -219,6 +219,10 @@ compare mapd mercator -m -g 30 -l -40 40 -70 70 -b -o 60 30 5 -u -
 compare mapd orthographic -m -g
 compare mapd albers 28 45 -m -g 30 -b -t -
 compare mapd mecca 30 -m -g
+compare mapd guyou -m -g -b -t -
+compare mapd square -m -g -b -t -
+compare mapd hex -m -g 30 -b
+compare mapd tetra -m -g 30 -b
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
