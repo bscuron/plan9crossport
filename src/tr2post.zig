@@ -9,30 +9,10 @@ const Format = @import("floatfmt.zig").Format;
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
-fn trim(s: Str) Str {
-    return std.mem.trimStart(u8, s, " \t\r");
-}
-fn word(s: *Str) Str {
-    s.* = trim(s.*);
-    const n = std.mem.findAny(u8, s.*, " \t\r") orelse s.len;
-    const value = s.*[0..n];
-    s.* = s.*[n..];
-    return value;
-}
-fn number(s: *Str) !i64 {
-    s.* = trim(s.*);
-    var i: usize = if (s.len != 0 and (s.*[0] == '-' or s.*[0] == '+')) 1 else 0;
-    while (i < s.len and std.ascii.isDigit(s.*[i])) i += 1;
-    const n = try std.fmt.parseInt(i32, s.*[0..i], 10);
-    s.* = s.*[i..];
-    return n;
-}
-fn rune(s: *Str) !Str {
-    const r = utf.decode(s.*) orelse return error.MissingCharacter;
-    const code = s.*[0..r.width];
-    s.* = s.*[r.width..];
-    return code;
-}
+const ditroff = @import("ditroff.zig");
+const word = ditroff.word;
+const trim = ditroff.trim;
+const number = ditroff.number;
 fn selected(pages: Str, n: usize) bool {
     if (n == 0) return false;
     if (pages.len == 0) return true;
@@ -111,13 +91,13 @@ const Document = struct {
         d.start = null;
         if (d.active) try d.out.print(") {d} {d} w\n", .{ p.x, p.y });
     }
-    fn endPage(d: *Document) !void {
+    pub fn endPage(d: *Document) !void {
         try d.finishString();
         d.current = null;
         if (d.active) try d.out.print("cleartomark\nshowpage\nsaveobj restore\n%%EndPage: {d} {d}\n", .{ d.page, d.printed });
         d.active = false;
     }
-    fn startPage(d: *Document) !void {
+    pub fn startPage(d: *Document, _: i64) !void {
         try d.endPage();
         d.page += 1;
         d.active = selected(d.opt.pages, d.page);
@@ -138,7 +118,7 @@ const Document = struct {
             d.current_size = d.size;
         }
     }
-    fn move(d: *Document, x: i64) !void {
+    pub fn move(d: *Document, x: i64) !void {
         const delta = x - d.expected;
         if (d.active and @abs(delta) > 1) {
             if (d.start != null and delta == @divTrunc((try d.fonts.get(d.face)).space * d.size, 10)) try d.glyph(" ") else try d.finishString();
@@ -146,7 +126,7 @@ const Document = struct {
         d.pos.x += x;
         d.expected = 0;
     }
-    fn glyph(d: *Document, key: Str) anyerror!void {
+    pub fn glyph(d: *Document, key: Str) anyerror!void {
         var name = key;
         const f = try d.fonts.get(d.face);
         const g = f.glyph(key) orelse blk: {
@@ -183,7 +163,7 @@ const Document = struct {
         }
         d.expected = @divTrunc(g.width * d.size, 10);
     }
-    fn drawing(d: *Document, line: Str) !void {
+    pub fn drawing(d: *Document, line: Str) !void {
         if (line.len == 0) return error.MissingDrawFunction;
         d.draw = true;
         try d.finishString();
@@ -231,7 +211,7 @@ const Document = struct {
             else => return error.UnknownDrawFunction,
         }
     }
-    fn control(d: *Document, line: Str) !void {
+    pub fn control(d: *Document, line: Str) !void {
         var fields = line;
         const command = word(&fields);
         if (command.len == 0) return;
@@ -273,58 +253,21 @@ const Document = struct {
         }
     }
     fn convert(d: *Document, input: Str) !void {
-        var lines = std.mem.splitScalar(u8, input, '\n');
-        while (lines.next()) |line| {
-            var rest = line;
-            while (rest.len != 0) {
-                const op = rest[0];
-                rest = rest[1..];
-                switch (op) {
-                    's' => d.size = try number(&rest),
-                    'f' => {
-                        const n = try number(&rest);
-                        if (n < 0 or n >= d.fonts.mounted.len) return error.InvalidFont;
-                        d.face = @intCast(n);
-                        _ = try d.fonts.get(d.face);
-                    },
-                    'c' => try d.glyph(try rune(&rest)),
-                    'C' => try d.glyph(word(&rest)),
-                    'N' => _ = try number(&rest),
-                    '0'...'9' => {
-                        if (rest.len == 0 or !std.ascii.isDigit(rest[0])) return error.InvalidMovement;
-                        try d.move((op - '0') * 10 + rest[0] - '0');
-                        rest = rest[1..];
-                        try d.glyph(try rune(&rest));
-                    },
-                    'h' => try d.move(try number(&rest)),
-                    'v', 'H', 'V' => {
-                        try d.finishString();
-                        const n = try number(&rest);
-                        switch (op) {
-                            'v' => d.pos.y += n,
-                            'H' => d.pos.x = n,
-                            else => d.pos.y = n,
-                        }
-                    },
-                    'p' => {
-                        _ = try number(&rest);
-                        try d.startPage();
-                    },
-                    'w', ' ', '\t', '\r' => {},
-                    'x' => {
-                        try d.control(rest);
-                        break;
-                    },
-                    'D' => {
-                        try d.drawing(rest);
-                        break;
-                    },
-                    'n', '#' => break,
-                    else => return error.UnknownTroffFunction,
-                }
-            }
+        try ditroff.convert(d, input);
+    }
+    pub fn numeric(_: *Document, _: i64) !void {}
+    pub fn select(d: *Document, n: i64) !void {
+        if (n < 0 or n >= d.fonts.mounted.len) return error.InvalidFont;
+        d.face = @intCast(n);
+        _ = try d.fonts.get(d.face);
+    }
+    pub fn motion(d: *Document, op: u8, n: i64) !void {
+        try d.finishString();
+        switch (op) {
+            'v' => d.pos.y += n,
+            'H' => d.pos.x = n,
+            else => d.pos.y = n,
         }
-        try d.endPage();
     }
     fn include(d: *Document, path: Str, name: Str) !void {
         const file = try std.fs.path.join(d.fonts.a, &.{ d.fonts.root, path, name });
