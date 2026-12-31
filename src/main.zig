@@ -53,6 +53,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .calendar => return @import("calendar.zig").calendar(io, env, args, out),
         .units => return @import("units.zig").run(io, alloc, args, out),
         .graph => return @import("graph.zig").run(io, alloc, args, out),
+        .hoc => return @import("hoc.zig").run(io, alloc, args, out),
         .cal => return @import("calendar.zig").cal(io, env.get("timezone"), args, out),
         .seq => return @import("seq.zig").run(args, out),
         .ascii => return @import("ascii.zig").run(args, out),
