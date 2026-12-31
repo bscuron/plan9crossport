@@ -43,6 +43,15 @@ compare sum -r src/main.zig
 compare sum -r5 src/main.zig
 compare freq -r
 compare freq -xc "$tmp/input"
+compare tail -n +2 src/main.zig
+compare tail -2r
+compare tail -c 5
+compare tail -c+1024
+compare tail -1b src/main.zig
+compare tail -r src/main.zig
+cat src/main.zig | "$nine" tail -3 > "$tmp/got"
+"$ref/tail" -3 src/main.zig > "$tmp/ref"
+cmp "$tmp/ref" "$tmp/got"
 compare tee -iu "$tmp/created"
 cmp "$tmp/input" "$tmp/created"
 "$nine" tee -a "$tmp/created" < "$tmp/input" > "$tmp/got"

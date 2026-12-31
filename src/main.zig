@@ -102,6 +102,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             const seconds = fs.number(args[0], 10);
             if (seconds > 0) try Io.sleep(io, .fromSeconds(seconds), .awake);
         },
+        .tail => return @import("tail.zig").run(io, alloc, args, out),
         .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, args, out),
         .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, args, out),
     }

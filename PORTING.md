@@ -243,7 +243,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/strings.c` | 1 | Partial |
 | `src/cmd/sum.c` | 1 | Partial |
 | `src/cmd/svgpic` | 18 | Pending |
-| `src/cmd/tail.c` | 1 | Pending |
+| `src/cmd/tail.c` | 1 | Partial (native follow and truncation checks pending) |
 | `src/cmd/tapefs` | 13 | Pending |
 | `src/cmd/tar.c` | 1 | Pending |
 | `src/cmd/tbl` | 24 | Pending |
