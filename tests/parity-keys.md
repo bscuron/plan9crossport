@@ -21,3 +21,18 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   `xyz`. The Zig tests check the same undo boundary, event delivery,
   UTF-8 selections and undo past 1024 independent edits. Upstream's
   history capacity was not measured.
+- **KEY-09, KEY-16** With `Paste` on its own line, type `xyz`, select
+  the run with Undo then Redo, type `k` over it and middle-click Paste.
+  Both editors produced `kxyz` with `rdsel` equal to `xyz`. This checks
+  the replacement snarf and paste selection independently of the desktop
+  clipboard implementation.
+- **KEY-04, KEY-09** After `abcd`, type `xyz` as a new run and press
+  Escape twice. In both editors the body returned to `abcd`. Type `abc`,
+  press Escape, then Ctrl-H. The resulting prefix was `abc`, confirming
+  that Backspace also erased the preceding `d`.
+- **KEY-02, KEY-07, KEY-08, KEY-10** Start with several hundred lines and
+  select a newly typed `abc` with Escape. In the reference editor End,
+  Home, Down and Up all left `rdsel` equal to `abc`. From the first line
+  `abcword abc`, Ctrl-E Ctrl-W left `abcword `. Ctrl-A followed by `yes`
+  prepended `yes`. Moving the insertion point to the start of the next
+  line and typing Ctrl-U removed the preceding newline.
