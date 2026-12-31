@@ -328,3 +328,4 @@ f2
 c'
 n120 0
 """)
+    compare("troff2html", data=b'x font 1 R\nx font 5 CW\nH1044\nf5\ncA54 54 54 f1\ncB\nC"\nC<-\nn120 0\n')

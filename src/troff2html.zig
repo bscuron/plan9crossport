@@ -230,7 +230,7 @@ const Renderer = struct {
     x: i64 = 0,
     start: bool = true,
     paragraph: bool = false,
-    indent: u8 = 0,
+    indent: isize = 0,
     col: usize = 0,
     pending_space: ?u8 = null,
     pending_quote: u21 = 0,
@@ -247,7 +247,7 @@ const Renderer = struct {
     fn newline(r: *Renderer) !void {
         try r.flushQuote();
         try r.w.writeByte('\n');
-        for (0..r.indent) |_| try r.w.writeAll("    ");
+        for (0..@max(0, r.indent)) |_| try r.w.writeAll("    ");
         r.col = 0;
     }
     fn style(r: *Renderer) u8 {
@@ -257,15 +257,21 @@ const Renderer = struct {
             .mono => @backingInt(Attribute.mono),
         };
     }
+    // The converter reserves <+ and <- at the beginning of a string
+    // for indentation changes, including strings from its symbol table.
+    fn markup(r: *Renderer, value: Str) !void {
+        if (value.len >= 2 and value[0] == '<' and (value[1] == '+' or value[1] == '-')) {
+            if (value[1] == '-') r.indent -= 1;
+            try r.newline();
+            try r.w.writeByte('<');
+            try r.w.writeAll(value[2..]);
+            if (value[1] == '+') r.indent += 1;
+            try r.newline();
+        } else try r.w.writeAll(value);
+    }
     fn toggle(r: *Renderer, tag: Attribute, opening: bool) !void {
         switch (tag) {
-            .indent1, .indent2, .indent3 => {
-                if (!opening) r.indent -= 1;
-                try r.newline();
-                try r.w.writeAll(if (opening) "<table border=0 cellpadding=0 cellspacing=0><tr height=2><td><tr><td width=20><td>\n" else "</table>");
-                if (opening) r.indent += 1;
-                try r.newline();
-            },
+            .indent1, .indent2, .indent3 => try r.markup(if (opening) "<+table border=0 cellpadding=0 cellspacing=0><tr height=2><td><tr><td width=20><td>\n" else "<-/table>"),
             .heading => try r.w.writeAll(if (opening) "<p><font size=+1><b>" else "</b></font>"),
             .anchor => if (opening) {
                 try r.w.writeAll("<a href=\"");
@@ -322,11 +328,17 @@ const Renderer = struct {
             r.desired = (r.desired & ~@as(u8, 7)) | ((@as(u8, 1) << level) - 1);
             r.start = false;
         }
+        if (!special and eq(s, " ")) {
+            try r.spaces(r.style());
+            r.pending_space = r.style();
+            return;
+        }
         const entity = find(if (special) &specials else &entities, s);
         try r.spaces(if (entity != null or special) 255 else r.style());
         try r.apply(r.style());
         if (entity != null or special) try r.flushQuote();
-        if (entity) |e| return r.w.writeAll(e);
+        if (entity) |e| return r.markup(e);
+        if (special and eq(s, "\"")) return r.w.writeByte('"');
         if (special) return escape(r.w, s);
         const c = utf.decode(s).?.value;
         if (c == ')') r.desired &= ~@backingInt(Attribute.anchor);
