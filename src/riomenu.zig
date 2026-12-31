@@ -9,12 +9,18 @@ pub const Action = enum { new, reshape, move, delete, hide, restore, desktop, ve
 const Item = struct { label: [255]u8 = undefined, len: u8, action: Action, id: u32 };
 const defaults = [_]Str{ "lucm.latin1.9", "blit", "*-lucidatypewriter-bold-*-14-*-75-*", "*-lucidatypewriter-medium-*-12-*-75-*", "9x15bold", "fixed", "*" };
 
-fn choose(q: X.Query, preferred: ?Str) !Str {
+fn choose(q: X.Query, preferred: *?Str) !Str {
     for (0..defaults.len + 1) |i| {
-        const pattern = if (i == 0) preferred orelse continue else defaults[i - 1];
+        const pattern = if (i == 0) preferred.* orelse continue else defaults[i - 1];
         if (pattern.len > 1024) return error.BadFont;
         const r = try q.ask(49, &.{1 | (@as(u32, @intCast(pattern.len)) << 16)}, pattern);
-        if (X.half(&r.msg, 8) == 0) continue;
+        if (X.half(&r.msg, 8) == 0) {
+            if (i == 0) {
+                std.debug.print("rio: warning: can't load font {s}\n", .{pattern});
+                preferred.* = null;
+            }
+            continue;
+        }
         if (r.data.len == 0 or r.data[0] >= r.data.len) return error.BadFont;
         return r.data[1..][0..r.data[0]];
     }
@@ -34,7 +40,7 @@ pub const Menu = struct {
     widths: [256]u16,
     last: [2]usize = .{ 0, 0 },
 
-    pub fn init(w: *Window, a: std.mem.Allocator, preferred: ?Str) !Menu {
+    pub fn init(w: *Window, a: std.mem.Allocator, preferred: *?Str) !Menu {
         const q = X.Query{ .w = w, .a = a };
         const name = try choose(q, preferred);
         try w.request(45, 0, &.{ w.id + 2, @intCast(name.len) }, name);
