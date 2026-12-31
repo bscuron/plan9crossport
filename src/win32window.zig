@@ -65,6 +65,8 @@ const api = struct {
     extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
     extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
     extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
+    extern "user32" fn ClientToScreen(HWND, *Point) callconv(.winapi) i32;
+    extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
     extern "user32" fn ScreenToClient(HWND, *Point) callconv(.winapi) i32;
     extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
     extern "user32" fn GetMessageTime() callconv(.winapi) i32;
@@ -148,6 +150,11 @@ fn replaceCursor(self: *W, next: ?Handle) void {
         _ = api.DestroyCursor(old);
     }
     self.custom_cursor = next;
+}
+pub fn warp(self: *W, p: @import("draw.zig").Point) void {
+    if (p.x < 0 or p.y < 0 or p.x >= self.width or p.y >= self.height) return;
+    var pt = Point{ .x = p.x, .y = p.y };
+    if (api.ClientToScreen(self.hwnd, &pt) != 0) _ = api.SetCursorPos(pt.x, pt.y);
 }
 pub fn setCursor(self: *W, shape: ?@import("cursor.zig").Cursor2) !void {
     const c = shape orelse return self.replaceCursor(null);

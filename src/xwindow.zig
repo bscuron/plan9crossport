@@ -192,6 +192,13 @@ pub fn request(w: *Window, op: u8, aux: u8, words: []const u32, data: Str) !void
     try out.writeAll(data);
     try out.splatByteAll(0, pad(data.len));
 }
+pub fn warp(w: *Window, p: @import("draw.zig").Point) void {
+    if (p.x < 0 or p.y < 0 or p.x >= w.width or p.y >= w.height) return;
+    const xy = @as(u32, @intCast(p.x)) | (@as(u32, @intCast(p.y)) << 16);
+    // X_WarpPointer with no source window and a destination-relative point.
+    w.request(41, 0, &.{ 0, w.id, 0, 0, xy }, "") catch return;
+    w.output.interface.flush() catch {};
+}
 pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
     const source = w.id + 2;
     const mask = w.id + 3;

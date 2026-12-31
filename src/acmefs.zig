@@ -1564,6 +1564,7 @@ const View = struct {
     top: i32,
     header_heights: [9]i32 = @splat(0),
     target: Image,
+    warp: ?draw.Point = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
     anchor: ?usize = null,
@@ -3504,6 +3505,10 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             if (repaint) try view.paint();
         }
         if (repaint) try x.present(view.target);
+        if (view.warp) |pt| {
+            view.warp = null;
+            x.warp(pt);
+        }
         repaint = false;
     }
 }
