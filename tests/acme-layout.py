@@ -168,13 +168,20 @@ def main(prefix):
     if shutil.which("xrdb"):
         for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),
                                           (266, 17, 12, ["-W", "800x600"])):
-            with acme(prefix, ["-c1", *options], ["one"], dpi=dpi, header=header) as (_, wait, _):
+            with acme(prefix, ["-c1", *options], ["one"], "s\n", dpi=dpi, header=header) as (_, wait, _):
                 border = {17: 2, 18: 3, 34: 4}[header]
                 wait("dpi", lambda im: im.color(border-1, 2*header+10) == "8888cc"
                      and im.color(border, 2*header+10) == "eaffff"
                      and im.color(1, header-1) == "000000"
                      and im.color(box-1, header) == "8888cc"
                      and im.color(box, header) == "eaffff")
+                # The leading s should not show through the caret.
+                scale = 2 if header == 34 else 1
+                x = {17: 16, 18: 23, 34: 32}[header]
+                y = 2 * header + 15 * scale + 1
+                wait("dpi-caret", lambda im: all(
+                    im.color(col, y + dy) == ("000000" if dy < 3*scale or x <= col < x+scale else "ffffea")
+                    for dy in range(8) for col in range(x-scale, x+2*scale)))
     # The private screen is 1280 by 800. The 3:2 limit reduces the
     # default width from 960 to 900. Explicit sizes take precedence.
     for opts, w, h in (([], 900, 600), (["-W", "622x453"], 622, 453)):

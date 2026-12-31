@@ -20,6 +20,7 @@ pub const Palette = struct {
     // A temporary execute or look sweep overlays the primary selection.
     sweep: ?Sweep = null,
     tick_margin: bool = false,
+    tick_scale: i32 = 1,
     back: u32 = 0xffffffff,
     high: u32 = 0xccccffff,
     text: u32 = 0x000000ff,
@@ -219,12 +220,17 @@ pub const Frame = struct {
         if (tick and f.p0 == f.p1) {
             const p = f.pointOfChar(f.p0);
             if (!draw.ptinrect(p, f.r)) return;
-            const x = if (colors.tick_margin) p.x - 1 else @max(f.r.min.x, p.x - 1);
-            const right = @min(x + 3, f.r.max.x);
+            const scale = @max(1, colors.tick_scale);
+            const size = 3 * scale;
+            const x = if (colors.tick_margin) p.x - scale else @max(f.r.min.x, p.x - scale);
+            const right = @min(x + size, f.r.max.x);
             const y = p.y + f.font.height;
-            paint(dst, draw.Rect(x, p.y, right, @min(y, p.y + 3)), colors.text);
-            paint(dst, draw.Rect(x + 1, p.y, @min(right, x + 2), y), colors.text);
-            paint(dst, draw.Rect(x, @max(p.y, y - 3), right, y), colors.text);
+            // libframe copies an opaque caret image. Glyphs underneath it
+            // must not bleed into the gaps beside the vertical stem.
+            paint(dst, draw.Rect(x, p.y, right, y), colors.back);
+            paint(dst, draw.Rect(x, p.y, right, @min(y, p.y + size)), colors.text);
+            paint(dst, draw.Rect(x + scale, p.y, @min(right, x + 2 * scale), y), colors.text);
+            paint(dst, draw.Rect(x, @max(p.y, y - size), right, y), colors.text);
         }
     }
 };
