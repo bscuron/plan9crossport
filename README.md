@@ -159,7 +159,7 @@ are separate processes and require an installation of their own.
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
 | `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
 | `gunzip [-ctvTD] [file ...]` | Extract or list gzip members with CRC checks |
-| `tar {crtx}[PRTfgkmpuvz] [archive] [file ...]` | Create, append, list or extract tar archives with gzip, compress and bzip2 support |
+| `tar {crtx}[PRTfgkmpuvz] [archive] [file ...]` | Create, append, list or extract tar archives with gzip, compress and bzip2 support. Reads Plan 9 and GNU binary member sizes |
 | `compress [-cfnvC] [-b bits] [file ...]` | Encode Unix .Z streams using adaptive LZW. Prompt before replacing files in an interactive terminal. Use `-f` to force replacement |
 | `uncompress [-cfnv] [file ...]` | Decode Unix .Z streams |
 | `zcat [file ...]` | Decode Unix .Z streams to standard output |

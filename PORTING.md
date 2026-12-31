@@ -245,7 +245,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/svgpic` | 18 | Partial (shared layout, numeric and string comparisons, Boolean expressions, numbered places, mixed coordinates, paths, text, block-local names and variables, numeric sprintf labels, shapes, definitions, loops, conditionals and file copy. Clockwise and counterclockwise arcs, radius growth, bounds and arrowheads. Copy thru handles quotes, escapes, named templates and first-field sentinels. Advanced syntax and nested source diagnostics pending) |
 | `src/cmd/tail.c` | 1 | Partial (follow and truncation tested on OpenBSD) |
 | `src/cmd/tapefs` | 13 | Partial (all eight servers on stdio or foreground sockets. zipfs caches one DEFLATE member in memory. Native mounts and testing with historical disk images pending) |
-| `src/cmd/tar.c` | 1 | Partial (gzip, compress and bzip2 filters, no link extraction, extraction always relative and rejects parent traversal, large archives pending) |
+| `src/cmd/tar.c` | 1 | Partial (gzip, compress and bzip2 filters, no link extraction, extraction always relative and rejects parent traversal, Plan 9 and GNU binary member sizes with sparse append verification beyond 4 GiB) |
 | `src/cmd/tbl` | 24 | Partial (basic formats, numeric alignment, boxes. Spans, text blocks and advanced options pending) |
 | `src/cmd/tcs` | 45 | Partial (all named character sets recognized, JIS detection, TUNE combinations, malformed inputs and diagnostics differ) |
 | `src/cmd/tee.c` | 1 | Partial |
