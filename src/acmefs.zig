@@ -464,7 +464,10 @@ const Host = struct {
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
+    // IDs and open 9P fids index windows. Reordering the panes must leave
+    // those identities alone, including the slots for deleted windows.
     windows: std.ArrayList(*Window) = .empty,
+    order: std.ArrayList(*Window) = .empty,
     replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
@@ -497,6 +500,7 @@ const Host = struct {
         for (&h.headers) |*header| if (header.text) |*t| t.deinit(h.a);
         for (h.windows.items) |w| w.deinit(h.a);
         h.windows.deinit(h.a);
+        h.order.deinit(h.a);
         h.replies.deinit(h.a);
     }
     fn get(h: *Host, id: u32) ?*Window {
@@ -514,7 +518,9 @@ const Host = struct {
         w.* = .{ .id = id, .number = number };
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
+        try h.order.ensureUnusedCapacity(h.a, 1);
         try h.windows.append(h.a, w);
+        h.order.appendAssumeCapacity(w);
         h.logWindow(w, "new");
         h.changed = true;
         return w;
@@ -1183,7 +1189,7 @@ const View = struct {
 
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
     const row_text = "Newcol Putall Next Exit Open Look Edit Run Dump";
-    const col_text = "New Cut Paste Snarf Undo Redo Delcol";
+    const col_text = "New Cut Paste Snarf Sort Undo Redo Delcol";
     const menu = " Del Put Get Font |";
     const file_text = menu ++ " Snarf Name ";
     const gutter = 16;
@@ -1218,9 +1224,10 @@ const View = struct {
         v.anchor = null;
     }
     fn cycle(v: *View) void {
-        const n = v.host.windows.items.len;
-        for (0..n) |i| {
-            const w = v.host.windows.items[(v.focus + i) % n];
+        const order = v.host.order.items;
+        const start = if (v.host.get(v.focus)) |current_window| (std.mem.findScalar(*Window, order, current_window) orelse return) + 1 else 0;
+        for (0..order.len) |i| {
+            const w = order[(start + i) % order.len];
             if (!w.deleted) {
                 v.activate(w.id);
                 return;
@@ -1254,7 +1261,7 @@ const View = struct {
         for (0..v.ncol) |i| try out.print("c{d:>11} {s}\n", .{ i, h.headers[i + 1].contents(i + 1) });
         for (0..v.ncol) |i| {
             var ordinal: usize = 0;
-            for (h.windows.items) |w| {
+            for (h.order.items) |w| {
                 if (w.deleted or w.column != i) continue;
                 // Only an active event client may substitute an e record for
                 // its own window. The loader skips these without execution.
@@ -1360,7 +1367,7 @@ const View = struct {
         const col = v.columnAt(i);
         // Reserve room for at least one body line below every file tag.
         const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - 2 * v.top, 2 * v.top)))));
-        for (v.host.windows.items) |w| {
+        for (v.host.order.items) |w| {
             if (w.deleted or w.column != col) continue;
             if (s.len < capacity) {
                 if (w.id == v.columns[col]) s.active = s.len;
@@ -1579,6 +1586,23 @@ const View = struct {
         }
         try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF }, caret);
     }
+    fn sortColumn(v: *View) !void {
+        var list: std.ArrayList(*Window) = .empty;
+        defer list.deinit(v.host.a);
+        const order = v.host.order.items;
+        for (order) |w| if (!w.deleted and w.column == v.selected) try list.append(v.host.a, w);
+        std.mem.sort(*Window, list.items, {}, struct {
+            fn less(_: void, a: *Window, b: *Window) bool {
+                return std.mem.lessThan(u8, a.tag.items[0..a.name_len], b.tag.items[0..b.name_len]);
+            }
+        }.less);
+        var i: usize = 0;
+        for (order) |*entry_ptr| {
+            if (entry_ptr.*.deleted or entry_ptr.*.column != v.selected) continue;
+            entry_ptr.* = list.items[i];
+            i += 1;
+        }
+    }
     fn execute(v: *View, w: *Window, cmd: Str) !void {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
@@ -1612,6 +1636,7 @@ const View = struct {
             return;
         }
         if (eq(cmd, "Next")) return v.cycle();
+        if (eq(cmd, "Sort")) return v.sortColumn();
         if (eq(cmd, "New")) {
             _ = try v.newWindow();
             return;
@@ -1760,6 +1785,7 @@ const View = struct {
         const opened = try h.create(name orelse path);
         errdefer {
             _ = h.windows.pop();
+            _ = h.order.pop();
             opened.deinit(h.a);
         }
         try opened.getFile(h);
@@ -3382,4 +3408,43 @@ test "Acme row and column tag editing preserves body and prompts before running 
     try v.execute(try v.current(), "Delcol");
     try t.expectEqual(1, v.ncol);
     try t.expectEqualStrings(View.col_text, h.headers[2].contents(2));
+}
+
+test "Acme Sort changes one column and its dump without remapping window IDs" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .ncol = 2 };
+    defer v.target.deinit();
+    const last = try h.create("λ");
+    const other = try h.create("another");
+    other.column = 1;
+    const first = try h.create("a");
+    const deleted = try h.create("deleted");
+    deleted.deleted = true;
+    const middle = try h.create("z");
+    v.activate(middle.id);
+    try v.execute(middle, "Sort");
+    try v.paint();
+    const stack = v.stack(0);
+    try t.expectEqualSlices(*Window, &.{ first, middle, last }, stack.windows[0..stack.len]);
+    try t.expectEqual(middle, stack.windows[stack.active]);
+    try t.expectEqual(last, h.get(1).?);
+    try t.expectEqual(other, h.order.items[1]);
+    try t.expectEqual(first, h.get(3).?);
+    try t.expect(h.get(4) == null);
+    v.cycle();
+    try t.expectEqual(last.id, v.focus);
+    var buf = Io.Writer.Allocating.init(a);
+    defer buf.deinit();
+    try v.writeDump(&buf.writer);
+    var dump = try Dump.parse(buf.written());
+    for ([_]*Window{ first, middle, last, other }) |expected| {
+        const record = (try dump.next()).?;
+        try t.expectEqualStrings(expected.tag.items, record.tag);
+    }
+    try t.expect(try dump.next() == null);
 }
