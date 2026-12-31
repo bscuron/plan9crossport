@@ -547,10 +547,11 @@ const Editor = struct {
         if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
-                if (plan.op != 0 and (plan.op != cmd or !std.mem.eql(u8, plan.arg, p.s))) return error.MixedCommands;
-                if (plan.ranges.getLastOrNull()) |last| if (last.end > where.start) return error.Sequence;
+                if (plan.op != 0 and (plan.op != cmd or (cmd != 'r' and cmd != 'w' and !std.mem.eql(u8, plan.arg, p.s)))) return error.MixedCommands;
+                if (plan.ranges.getLastOrNull()) |last| if (cmd != 'w' and last.end > where.start) return error.Sequence;
                 plan.op = cmd;
                 plan.arg = p.s;
+                if (cmd == 'r' or cmd == 'w') try plan.paths.append(e.a, p.s);
                 try plan.ranges.append(e.a, where);
                 return;
             }
@@ -1189,6 +1190,7 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
 // The local Acme command dispatcher executes these ranges only after the
 // entire expression succeeds. Each offset refers to the original buffer.
 pub const AcmeNested = struct {
+    paths: std.ArrayList(Str) = .empty,
     op: u8 = 0,
     arg: Str = "",
     ranges: std.ArrayList(Range) = .empty,

@@ -3102,7 +3102,7 @@ const View = struct {
             for (h.order.items) |w| {
                 if (w.deleted or w.column != i) continue;
                 // Only an active event client may substitute an e record for
-                // its own window. The loader skips these without execution.
+                // its own window. Explicit Load restarts the saved command.
                 const external = w.readers != 0;
                 if (external and w.dump_command == null) continue;
                 const source = if (external) null else seen.get(w.doc);
@@ -4617,7 +4617,7 @@ const View = struct {
             if (f.nested.op == 0) continue;
             if (first) |prev| {
                 const old = buffers[prev].nested;
-                if (old.op != f.nested.op or !eq(old.arg, f.nested.arg)) return error.MixedCommands;
+                if (old.op != f.nested.op or (old.op != 'r' and old.op != 'w' and !eq(old.arg, f.nested.arg))) return error.MixedCommands;
             } else first = i;
             count += 1;
         }
@@ -4627,7 +4627,7 @@ const View = struct {
             switch (nested.op) {
                 'w' => {
                     for (windows.items, buffers) |win, f| {
-                        for (f.nested.ranges.items) |r| try v.editFileIO(win, r, cmd);
+                        for (f.nested.ranges.items, f.nested.paths.items) |r, name| try v.editFileIO(win, r, try std.mem.concat(a, u8, &.{ "w ", name }));
                     }
                     return;
                 },
@@ -4646,17 +4646,25 @@ const View = struct {
                 if (count == 1 and ranges.len == 1) {
                     return v.editFileIO(win, ranges[0], try std.mem.concat(a, u8, &.{ "r ", arg }));
                 }
-                const path = if (arg.len == 0) try win.path() else try v.editPath(win, a, arg);
-                const info = try Io.Dir.cwd().statFile(h.io, path, .{});
-                if (info.kind != .file) return error.NotRegularFile;
-                const file = try Window.readText(h, path);
-                defer h.a.free(file.text);
                 var out = Io.Writer.Allocating.init(a);
                 var pos: usize = 0;
-                for (ranges) |r| {
+                var contents: ?[]u8 = null;
+                defer if (contents) |data| h.a.free(data);
+                var previous_path: Str = "";
+                for (ranges, f.nested.paths.items) |r, name| {
+                    // A loop can use one file thousands of times.
+                    if (contents == null or !eq(name, previous_path)) {
+                        const path = if (name.len == 0) try win.path() else try v.editPath(win, a, name);
+                        const info = try Io.Dir.cwd().statFile(h.io, path, .{});
+                        if (info.kind != .file) return error.NotRegularFile;
+                        const file = try Window.readText(h, path);
+                        if (contents) |data| h.a.free(data);
+                        contents = file.text;
+                        previous_path = name;
+                    }
                     try out.writer.writeAll(f.text[pos..r.start]);
                     const start = out.written().len;
-                    try out.writer.writeAll(file.text);
+                    try out.writer.writeAll(contents.?);
                     f.dot = .{ .start = start, .end = out.written().len };
                     pos = r.end;
                 }
@@ -9551,6 +9559,15 @@ test "Acme X reads each document's relative file before applying any changes" {
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings("one\n", try tmp.dir.readFile(t.io, "exported", &buf));
     try t.expectEqualStrings("two\n", try tmp.dir.readFile(t.io, "sub/exported", &buf));
+    try v.editCommand(x, ",{\n2w bottom\n1w top\n}");
+    try t.expectEqualStrings("one\n", try tmp.dir.readFile(t.io, "top", &buf));
+    try t.expectEqualStrings("end", try tmp.dir.readFile(t.io, "bottom", &buf));
+    try t.expectError(error.FileNotFound, v.editCommand(x, ",{\n1r source\n2r absent\n}"));
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try v.editCommand(x, ",{\n1r source\n2r sub/source\n}");
+    try t.expectEqualStrings("abc\nλ\n", x.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
     try v.editCommand(x, "X/first|second/ e source");
     try t.expectEqualStrings("abc\n", x.doc.body.items);
     try t.expectEqualStrings("λ\n", y.doc.body.items);
