@@ -536,8 +536,8 @@ IPv4 interfaces on port 17034. Use a private Unix socket or loopback
 address for local access. By default the server scans the clump log on startup
 to build an in-memory index and verifies each block on read. With
 `index` and `isect` lines, the writable server also checks the on-disk
-index and optional `bloom` file before listening. This startup check has
-the memory requirements of `checkindex`. There is no HTTP interface.
+index and optional `bloom` file before listening. By default this check
+sorts the clump records in memory. There is no HTTP interface.
 
 Set `mem` or `-C` to cache verified, uncompressed data by score and block
 type. Set `bcmem` or `-B` for a disk block cache divided equally among
@@ -577,10 +577,16 @@ individual buckets unpopulated. Use offline files for formatting.
 
 `buildindex` and `syncindex` write only changed buckets. Both update a
 configured Bloom filter. With `buildindex -i`, only the named sections
-are written and `-b` requests the Bloom update. These commands and
-`checkindex` sort the clump records in memory and require space for the
-Bloom filter. The optional upstream scratch path is unused. All three
-commands require offline regular files.
+are written and `-b` requests the Bloom update. Both commands sort the
+clump records in memory and require space for the Bloom filter.
+
+`checkindex` uses the bounded disk-based check described above. Use
+`-B size` to cache index blocks during random lookups. The cache is
+split evenly across sections. Use `-Z` to skip buckets that should be
+empty. With `-f`, the checker repairs a mismatched Bloom filter after
+checking the index. It always opens index sections read-only. The optional
+upstream scratch path is unused. All three commands require offline
+regular files.
 
 `venti/fmtarenas` overwrites the target file’s arena layout. It preserves
 the first 256 KiB. The default is version 5 with 8192-byte blocks. Version

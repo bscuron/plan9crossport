@@ -192,6 +192,9 @@ cmp original index
 # A missing bucket must stop a paged service before it opens its listener.
 if "$nine" venti/venti -rs -c index -a invalid >out 2>&1; then exit 1; fi
 grep -q 'IndexMismatch' out
+if "$nine" venti/checkindex -f index >out 2>&1; then exit 1; fi
+grep -q 'IndexMismatch' out
+cmp index original
 "$nine" venti/buildindex index.conf
 "$nine" venti/checkindex index.conf
 cp index original
@@ -229,13 +232,24 @@ cp bloom original
 "$nine" venti/fmtbloom -N 8 bloom
 if "$nine" venti/venti -rs -c index -a invalid >out 2>&1; then exit 1; fi
 grep -q 'BloomMismatch' out
-cp original bloom
+if "$nine" venti/checkindex -B 8K index >out 2>&1; then exit 1; fi
+grep -q 'BloomMismatch' out
+"$nine" venti/checkindex -ZfB16K index.conf scratch
+cmp original bloom
+test ! -e scratch
+"$nine" venti/checkindex index
 "$nine" venti/clumpstats index >out
 grep -q '^clumps = [1-9]' out
 "$nine" venti/rdarena -q mirror dst0 >arena
 "$nine" venti/wrarena -v arena >out
 grep -qx "$(cut -d: -f2 archive.vac)" out
 "$nine" venti/wrarena -h /dev/null mirror
+# Reset the arena and filter, leaving only unused buckets in the index.
+"$nine" venti/fmtarenas -a 1M dst mirror
+"$nine" venti/fmtbloom -N 8 bloom
+if "$nine" venti/checkindex index >out 2>&1; then exit 1; fi
+grep -q 'IndexMismatch' out
+"$nine" venti/checkindex -Z index
 "$nine" venti/verifyarena dst
 "$nine" venti/checkarenas -a dst
 "$nine" venti/clumpstats dst.conf >out
