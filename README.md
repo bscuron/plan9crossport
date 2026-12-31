@@ -385,6 +385,10 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   replace just the first three lines. During an Edit filter that replaces
   text, the window’s `editout` file accepts up to 4 MiB of additional
   text. A successful filter inserts it before the command’s output.
+  `Edit B one two` opens named files relative to the current window.
+  `Edit D one two` closes their windows. Use `Edit B <command` or
+  `Edit D <command` to read a list of names from a local command.
+  Press Enter in the Edit prompt to run it.
 - **Run.** Ctrl-R opens the command entry field. You can also select a
   command and its arguments in the body and middle-click the selection.
   Press Enter to run it with rc in the file’s directory. Output appears
