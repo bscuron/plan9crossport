@@ -841,7 +841,7 @@ sh tests/wine.sh zig-out/windows
 ```
 
 The runner creates a private X display and a temporary Wine prefix.
-For screenshots, install the X11 and Xtst libraries and run
+For screenshots, install the X11, Xfixes and Xtst libraries and run
 `python3 tests/rio-visual.py zig-out/windows zig-out/rio-shots`.
 This uses its own authenticated Xvfb display and temporary Wine prefix.
 A small X11 helper acknowledges Wine window requests on that display.
@@ -849,6 +849,8 @@ The test creates two 9term windows, checks rc list expansion in each,
 moves and resizes them, then sweeps a third terminal over the first.
 It verifies the four-pixel preview outlines and active frame colors,
 hides the third terminal, compares every exposed pixel and restores it.
+XFixes records the cursor separately. The test checks that hovering over
+active and inactive terminals keeps the desktop arrow and hotspot.
 The last screenshots show an independent Notepad window before and
 after rio exits.
 

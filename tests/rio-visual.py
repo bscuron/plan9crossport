@@ -35,6 +35,15 @@ class Image:
         return self.row(x, y, 1).hex()
 
 
+class Cursor(C.Structure):
+    _fields_ = [
+        ("x", C.c_short), ("y", C.c_short),
+        ("width", C.c_ushort), ("height", C.c_ushort),
+        ("xhot", C.c_ushort), ("yhot", C.c_ushort),
+        ("serial", C.c_ulong), ("pixels", C.POINTER(C.c_ulong)),
+    ]
+
+
 class XImage(C.Structure):
     _fields_ = [
         ("width", C.c_int), ("height", C.c_int), ("offset", C.c_int),
@@ -110,6 +119,35 @@ class Screen:
         self.display = C.c_void_p(self.x.XOpenDisplay(env["DISPLAY"].encode()))
         if not self.display.value:
             raise RuntimeError("Cannot open private display")
+
+        self.fixes = C.CDLL(find_library("Xfixes"))
+        self.fixes.XFixesGetCursorImage.restype = C.POINTER(Cursor)
+
+    def pointer(self, name):
+        # XGetImage excludes the pointer. Read the composited cursor separately,
+        # ignoring serial numbers since the shell and terminals own distinct handles.
+        raw = self.fixes.XFixesGetCursorImage(self.display)
+        check(raw, "Cannot read cursor from private display")
+        try:
+            cur = raw.contents
+            w, h = cur.width, cur.height
+            data = bytearray()
+            for y in range(h):
+                data.append(0)
+                for x in range(w):
+                    pixel = cur.pixels[y*w+x]
+                    alpha = (pixel >> 24) & 255
+                    for shift in (16, 8, 0):
+                        channel = (pixel >> shift) & 255
+                        data.append(min(255, channel * 255 // alpha) if alpha else 0)
+                    data.append(alpha)
+            header = struct.pack(">2I5B", w, h, 8, 6, 0, 0, 0)
+            png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header)
+            png += png_chunk(b"IDAT", zlib.compress(data)) + png_chunk(b"IEND", b"")
+            (self.output / ("cursor-" + name + ".png")).write_bytes(png)
+            return cur.xhot, cur.yhot, png
+        finally:
+            self.x.XFree(raw)
 
     def move(self, x, y):
         self.xt.XTestFakeMotionEvent(self.display, 0, x, y, C.c_ulong(0))
@@ -221,6 +259,8 @@ def exercise(screen, rio, env, wine, font):
     proc = sp.Popen(command, cwd=cwd, env=env, stdin=sp.DEVNULL)
     time.sleep(2)
     check(proc.poll() is None, "rio exited on startup")
+    screen.move(630, 110)
+    arrow = screen.pointer("desktop")
     desktop = screen.snapshot("01-desktop")
     if grey:
         for x in range(8):
@@ -240,6 +280,8 @@ def exercise(screen, rio, env, wine, font):
         outline = screen.drag(3, x, y, 570, 410, "02-sweep-" + label)
         check_outline(outline, x, y, 570, 410)
         time.sleep(1)
+        screen.move(x + 200, y + 180)
+        check(screen.pointer(label) == arrow, "Hover cursor changed on " + label + " terminal")
         screen.click(1, x + 200, y + 180)
         # Echo the same rc list through file redirection and to the terminal.
         screen.type(f"x=(rio {label}); echo $x>{label}.txt; echo $x\n")
@@ -254,6 +296,8 @@ def exercise(screen, rio, env, wine, font):
         check(expanded, "rc list expansion failed in " + label + " terminal")
         check_frame(shot, x, y, 570, 410, True)
     check_frame(shot, 40, 90, 570, 410, False)
+    screen.move(245, 280)
+    check(screen.pointer("inactive") == arrow, "Hover cursor changed on inactive terminal")
     screen.move(632, 340)
     screen.button(3, True)
     overlay = screen.snapshot("04-menu-over-terminals")
