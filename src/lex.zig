@@ -332,15 +332,16 @@ const preamble =
     \\#define YYLMAX 8192
     \\#endif
     \\#define INITIAL 0
-    \\#define BEGIN yy_start =
-    \\#define YYSTATE yy_start
+    \\static int yysvec[65], *yybgin=yysvec+1;
+    \\#define BEGIN yybgin = yysvec + 1 +
+    \\#define YYSTATE ((int)(yybgin-yysvec-1))
     \\#define ECHO fwrite(yytext,1,yyleng,yyout)
     \\#define yymore() (yy_more=1)
     \\#define REJECT goto yy_reject
     \\#define NLSTATE (yyprevious='\n')
     \\FILE *yyin, *yyout;
     \\char yytext[YYLMAX+1];
-    \\int yyleng, yylineno=1, yyprevious='\n', yy_start;
+    \\int yyleng, yylineno=1, yyprevious='\n';
     \\static int yy_more, yy_push;
     \\static unsigned char yy_saved[YYLMAX];
     \\int yywrap(void);
@@ -356,15 +357,17 @@ const preamble =
     \\}
     \\#define input() yy_input()
     \\#define unput(c) yy_unput(c)
+    \\
+;
+const scanner_start =
+    \\/* After the user declarations, which can replace input and unput. */
     \\static void yyless(int n) {
     \\    if(n<0 || n>yyleng) return;
-    \\    while(yyleng>n) yy_unput((unsigned char)yytext[--yyleng]);
+    \\    while(yyleng>n) unput((unsigned char)yytext[--yyleng]);
     \\    yytext[n]=0;
     \\    if(n) yyprevious=(unsigned char)yytext[n-1];
     \\}
     \\
-;
-const scanner_start =
     \\/* yy_tag[pc] is 0 for inactive, 1 before trailing context, and
     \\ * 2+head length after the context marker. Prefer the longest head
     \\ * when alternative paths meet at the same instruction. */
@@ -407,7 +410,7 @@ const scanner_loop =
     \\    for(;;) {
     \\        yy_base=yy_more ? yyleng : 0;
     \\        yy_limit=YYLMAX+1; yy_skipped=0;
-    \\        yy_prev=yyprevious; yy_mode=yy_start;
+    \\        yy_prev=yyprevious; yy_mode=YYSTATE;
     \\yy_retry:
     \\        yyleng=yy_base; yy_more=0; yy_n=0;
     \\        for(yy_i=0;yy_i<YY_RULES;yy_i++) {
@@ -430,8 +433,9 @@ const scanner_loop =
     \\            }
     \\            if((!yy_n && yyleng>yy_base) || yyleng==yy_limit) break;
     \\            if(yyleng==YYLMAX) { fputs("lex: token too long\n",stderr); return 0; }
-    \\            yy_ch=yy_input();
-    \\            if(yy_ch==EOF) break;
+    \\            yy_ch=input();
+    \\            if(yy_ch<0) break;
+    \\            yy_ch=(unsigned char)yy_ch;
     \\            yytext[yyleng++]=(char)yy_ch;
     \\            yy_m=0;
     \\            for(yy_i=0;yy_i<yy_n;yy_i++) {

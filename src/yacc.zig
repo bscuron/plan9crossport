@@ -89,6 +89,13 @@ const Grammar = struct {
     prologue: Str = "",
     trailer: Str = "",
     union_decl: Str = "",
+    fn needsDefaultType(g: *const Grammar) bool {
+        if (g.union_decl.len != 0) return false;
+        // With typed symbols the grammar may supply a YYSTYPE typedef via
+        // its prologue. A preprocessor guard cannot detect typedefs.
+        for (g.symbols.items) |symbol| if (symbol.tag.len != 0) return false;
+        return true;
+    }
     fn intern(g: *Grammar, s: Str) !usize {
         if (s.len == 0) return error.MissingSymbol;
         if (g.map.get(s)) |id| return id;
@@ -509,7 +516,7 @@ fn declarations(g: *const Grammar, opts: Options, w: *Io.Writer) !void {
         if (!opts.argument) try w.writeAll("extern\tYYSTYPE\tyylval;\n");
     }
     if (opts.argument) {
-        if (g.union_decl.len == 0) try w.writeAll("#ifndef YYSTYPE\n#define YYSTYPE int\n#endif\n");
+        if (g.needsDefaultType()) try w.writeAll("#ifndef YYSTYPE\n#define YYSTYPE int\n#endif\n");
         try w.writeAll("struct Yyarg {\n\tint\tyynerrs;\n\tint\tyyerrflag;\n\tvoid*\targ;\n\tYYSTYPE\tyyval;\n\tYYSTYPE\tyylval;\n};\n\n");
     }
     for (g.symbols.items[3..]) |s| {
@@ -545,7 +552,7 @@ fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer) !
     if (options.stdio) try w.writeAll("#include <stdio.h>\n");
     try w.writeAll(g.prologue);
     try declarations(g, options, w);
-    if (g.union_decl.len == 0 and !options.argument) try w.writeAll("#ifndef YYSTYPE\n#define YYSTYPE int\n#endif\n");
+    if (g.needsDefaultType() and !options.argument) try w.writeAll("#ifndef YYSTYPE\n#define YYSTYPE int\n#endif\n");
     try w.writeAll("#define YYEOFCODE 1\n#define YYERRCODE 2\n#define YYPRIVATE 57344\n#ifndef YYMAXDEPTH\n#define YYMAXDEPTH 150\n#endif\n");
     if (options.argument) {
         try w.writeAll("int yyparse(struct Yyarg *);\n");
@@ -611,7 +618,7 @@ const parser_start =
     \\    for(;;) {
     \\        yyact=yydefault[yystates[yytop]];
     \\        if(!yyact) {
-    \\            if(yychar<0) yychar=YYLEX();
+    \\            if(yychar<0) { yychar=YYLEX(); if(yychar<0) yychar=0; }
     \\            yycode=yytranslate(yychar);
     \\            yyact=yycode<0 ? 0 : yytable[yystates[yytop]][yycode];
     \\        }
