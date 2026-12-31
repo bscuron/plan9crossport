@@ -72,6 +72,21 @@ const Shell = struct {
     env: *const std.process.Environ.Map,
     last: Str = "",
     graphical: bool = false,
+    fn capture(shell: *Shell, io: Io, a: Alloc, name: Str, command: Str, input: ?Str) !@import("editorpipe.zig").Result {
+        var env = try shell.env.clone(a);
+        try env.put("samfile", name);
+        try env.put("%", name);
+        const bin = try std.process.executableDirPathAlloc(io, a);
+        const runner = try std.fs.path.join(a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
+        return @import("editorpipe.zig").capture(io, a, .{
+            .runner = runner,
+            .env = &env,
+            .dir = try std.process.currentPathAlloc(io, a),
+            .command = command,
+            .input = input,
+            .label = "sam",
+        });
+    }
     fn run(shell: *Shell, e: *Editor, op: u8, command: Str, d: Range) !void {
         const io = e.io orelse return error.Command;
         if (command.len != 0) shell.last = try e.a.dupe(u8, command);
@@ -79,19 +94,7 @@ const Shell = struct {
         var arena = std.heap.ArenaAllocator.init(e.scratch);
         defer arena.deinit();
         const a = arena.allocator();
-        var env = try shell.env.clone(a);
-        try env.put("samfile", e.name);
-        try env.put("%", e.name);
-        const bin = try std.process.executableDirPathAlloc(io, a);
-        const runner = try std.fs.path.join(a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
-        const result = try @import("editorpipe.zig").capture(io, a, .{
-            .runner = runner,
-            .env = &env,
-            .dir = try std.process.currentPathAlloc(io, a),
-            .command = shell.last,
-            .input = if (op == '|' or op == '>') e.text[d.start..d.end] else null,
-            .label = "sam",
-        });
+        const result = try shell.capture(io, a, e.name, shell.last, if (op == '|' or op == '>') e.text[d.start..d.end] else null);
         if (result.diagnostics.len != 0) {
             if (shell.graphical) try e.out.writeAll(result.diagnostics) else std.debug.print("{s}", .{result.diagnostics});
         }
@@ -120,6 +123,7 @@ const Editor = struct {
     substitution: ?Range = null,
     scratch: Alloc = std.heap.page_allocator,
     loaded: bool = false,
+    close_warned: bool = false,
     io: ?Io = null,
     name: Str = "",
     saved: ?Str = null,
@@ -130,6 +134,7 @@ const Editor = struct {
     fn checkpoint(e: *Editor, dot: Range) !void {
         try e.history.append(e.a, e.snapshot(dot, if (e.owner) |menu| menu.serial else 0));
         e.redo.clearRetainingCapacity();
+        e.close_warned = false;
     }
     fn latest(e: *Editor, forward: bool) ?usize {
         const entry = (if (forward) e.redo else e.history).getLastOrNull() orelse return null;
@@ -144,6 +149,7 @@ const Editor = struct {
         e.name = target.name;
         e.dot = target.dot;
         e.mark = target.mark;
+        e.close_warned = false;
     }
     fn undo(e: *Editor, forward: bool, n: usize) !void {
         for (0..n) |_| {
@@ -482,6 +488,7 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     const line = try readLine(a, r) orelse return null;
     const trimmed = std.mem.trimEnd(u8, line, " \t");
     if (trimmed.len == 0) return line;
+    if (std.mem.findScalar(u8, "bBD", trimmed[0]) != null) return line;
     // A shell command ending in a, c or i is not a multi-line edit.
     var address = Parser{ .s = trimmed };
     while (address.s.len != 0) {
@@ -569,6 +576,61 @@ const Menu = struct {
         for (m.files.items) |e| if (e.dirty()) return true;
         return false;
     }
+    fn message(m: *Menu, comptime fmt: Str, args: anytype) !void {
+        if (m.shell.graphical) try m.out.print(fmt, args) else std.debug.print(fmt, args);
+    }
+    fn remove(m: *Menu, target: *Editor) !bool {
+        if (target.dirty() and !target.close_warned) {
+            target.close_warned = true;
+            try m.message("?changes to \"{s}\"\n", .{target.name});
+            return false;
+        }
+        for (m.files.items, 0..) |file, i| if (file == target) {
+            _ = m.files.orderedRemove(i);
+            if (m.current == file) m.current = null;
+            return true;
+        };
+        return false;
+    }
+    fn fileList(m: *Menu, op: u8, arg: Str) !void {
+        if (arg.len == 0) {
+            if (op == 'D') {
+                _ = try m.remove(m.current orelse return error.NoFile);
+                return;
+            }
+            return error.Blank;
+        }
+        var arena = std.heap.ArenaAllocator.init(m.scratch);
+        defer arena.deinit();
+        const list = if (arg[0] == '<') blk: {
+            const script = std.mem.trimStart(u8, arg[1..], " \t");
+            if (script.len == 0) return error.Blank;
+            const result = try m.shell.capture(m.io, arena.allocator(), if (m.current) |e| e.name else "", script, null);
+            try m.message("{s}!\n", .{result.diagnostics});
+            if (!result.success) return;
+            break :blk result.out;
+        } else arg;
+        var names = std.mem.tokenizeAny(u8, list, " \t\r\n");
+        var selected: ?*Editor = null;
+        while (names.next()) |name| switch (op) {
+            'D' => if (m.find(name)) |e| {
+                if (!try m.remove(e)) break;
+            } else try m.message("?warning: no such file `{s}'\n", .{name}),
+            'B' => selected = m.find(name) orelse try m.create(try m.a.dupe(u8, name)),
+            'b' => if (m.find(name)) |e| {
+                selected = e;
+                break;
+            },
+            else => unreachable,
+        };
+        if (op == 'D') return;
+        const target = selected orelse {
+            if (op == 'B') return error.Blank;
+            return m.message("?not in menu: \"{s}\"\n", .{list});
+        };
+        m.current = target;
+        if (target.loaded) m.display(target) else m.load(target);
+    }
     fn command(m: *Menu, line: Str) !void {
         m.serial += 1;
         const op = line[0];
@@ -590,22 +652,9 @@ const Menu = struct {
                 m.current = target;
                 try target.command(p.s);
             },
-            'b', 'B' => {
-                const target = if (op == 'B') try m.add(arg) else m.find(arg) orelse {
-                    std.debug.print("?not in menu: \"{s}\"\n", .{arg});
-                    return;
-                };
-                m.current = target;
-                if (target.loaded) m.display(target) else m.load(target);
-            },
-            'D' => {
-                const target = (if (arg.len == 0) m.current else m.find(arg)) orelse return error.NoFile;
-                if (target.dirty()) return error.Changed;
-                for (m.files.items, 0..) |e, i| if (e == target) {
-                    _ = m.files.orderedRemove(i);
-                    if (m.current == target) m.current = null;
-                    break;
-                };
+            'b', 'B', 'D' => {
+                if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Blank;
+                try m.fileList(op, arg);
             },
             'X', 'Y' => {
                 var p = Parser{ .s = arg };
@@ -698,6 +747,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
                 error.Order => "addresses out of order",
                 error.Search => "search",
                 error.NoFile => "no current file",
+                error.Blank => "blank expected",
                 error.ManyFiles => "non-unique match for \"\"",
                 error.FileSearch => "file search",
                 error.Changed => "changes to file",
