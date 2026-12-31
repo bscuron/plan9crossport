@@ -947,6 +947,9 @@ const Host = struct {
     // those identities alone, including the slots for deleted windows.
     windows: std.ArrayList(*Window) = .empty,
     order: std.ArrayList(*Window) = .empty,
+    // One column is laid out at a time under the host lock. Reserve all
+    // three work arrays together before publishing a new window.
+    layout: std.MultiArrayList(struct { window: *Window, weight: i32, measured: i32 }) = .empty,
     replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
@@ -1008,6 +1011,7 @@ const Host = struct {
         for (h.windows.items) |w| w.deinit(h.a);
         h.windows.deinit(h.a);
         h.order.deinit(h.a);
+        h.layout.deinit(h.a);
         h.replies.deinit(h.a);
     }
     fn get(h: *Host, id: u32) ?*Window {
@@ -1033,6 +1037,7 @@ const Host = struct {
         const end = w.tag.items.len;
         w.tag_dot = .{ .start = end, .end = end };
         try h.order.ensureUnusedCapacity(h.a, 1);
+        try h.layout.resize(h.a, h.windows.items.len + 1);
         try h.windows.append(h.a, w);
         h.order.appendAssumeCapacity(w);
         h.logWindow(w, "new");
@@ -2189,7 +2194,7 @@ const View = struct {
         return v.visible() - 1;
     }
     const Stack = struct {
-        windows: [16]*Window = undefined,
+        windows: []*Window,
         len: usize = 0,
         active: usize = 0,
     };
@@ -2198,7 +2203,7 @@ const View = struct {
         return i;
     }
     fn stack(v: *View, i: usize) Stack {
-        var s = Stack{};
+        var s = Stack{ .windows = v.host.layout.items(.window) };
         const col = v.columnAt(i);
         if (v.host.get(v.columns[col])) |active| {
             if (active.column == col and active.zoom == .full) {
@@ -2228,7 +2233,7 @@ const View = struct {
         const y = v.bodyTop(i);
         const height = @max(0, r.max.y - y);
         var index: usize = 0;
-        var weights: [16]i32 = undefined;
+        const weights = v.host.layout.items(.weight);
         for (s.windows[0..s.len], 0..) |member, j| {
             if (member == w) index = j;
             weights[j] = member.weight;
@@ -3965,7 +3970,7 @@ const View = struct {
     // Freeze the current pixel heights before changing one divider. A
     // window's weight measures the space beyond one tag line.
     fn measureStack(v: *View, i: usize, s: Stack) void {
-        var weights: [16]i32 = undefined;
+        const weights = v.host.layout.items(.measured);
         for (s.windows[0..s.len], 0..) |member, j| {
             const r = v.slot(i, member);
             weights[j] = @max(0, (draw.Dy(r) + dividerBefore(j + 1 < s.len) - v.headerHeight(0)) * 10);
@@ -5891,6 +5896,29 @@ test "Acme New, Zerox and opening a file split just one pane" {
     try t.expectEqual(322, v.slot(0, first).min.y);
 }
 
+test "Acme keeps all twenty file tags visible when the column has room" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test", .columns = 1 };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    for (0..20) |_| _ = try h.create("file");
+    v.initialLayout(false);
+    try v.paint();
+    try t.expectEqual(20, v.stack(0).len);
+    var bottom: i32 = 0;
+    for (h.order.items) |w| {
+        const rect = v.slot(0, w);
+        try t.expect(rect.min.y >= bottom);
+        try t.expectEqual(0x8888cc, v.target.pixel(draw.Pt(1, rect.min.y)));
+        try t.expectEqual(w, v.paneWindow(0, rect.min.y + 3));
+        bottom = rect.min.y + font.height + 2;
+    }
+}
+
 test "Acme crowded columns can grow a tag by taking the final line from a neighbour" {
     const t = std.testing;
     const a = t.allocator;
@@ -7299,7 +7327,6 @@ test "Acme file and header tags accept tabs, line breaks and multiline paste" {
     try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "\n\tλ"));
     try t.expectEqualStrings("", w.doc.body.items);
 }
-
 
 test "Acme Kill targets its own live commands by basename and removes their row labels" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
