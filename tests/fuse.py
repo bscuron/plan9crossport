@@ -1,7 +1,9 @@
 """Exercise the FUSE kernel ABI on stdin/stdout, without mounting anything."""
 import os
 from pathlib import Path
+import socket
 import struct
+import sys
 import subprocess
 import tempfile
 import time
@@ -9,7 +11,7 @@ import time
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 pack = struct.pack
 
-def exercise(server):
+def exercise(server, reference=False):
     number = 0
     def request(op, inode=1, body=b"", status=0):
         nonlocal number
@@ -80,6 +82,14 @@ def exercise(server):
     assert request(15, file, pack("<QQIIQQ", new, 75, 7, 0, 0, 0)) == bytes(7)
     request(18, file, pack("<QQQ", new, 0, 0))
     file = number_at(request(1, folder, b"data\0"))
+    # Some LP64 plan9port ramfs builds treat an unchanged 32-bit mode
+    # as all permission bits, including DMAPPEND. Restore it for OTRUNC.
+    mode = struct.unpack_from("<I", request(3, file), 76)[0]
+    if reference and mode != 0o100640:
+        print("reference ramfs changed mode after partial wstat, restoring 0640")
+        request(4, file, setattr_in(1, mode=0o100640))
+    else:
+        assert mode == 0o100640, oct(mode)
     assert number_at(request(4, file, setattr_in(8)), 24) == 0
     request(10, folder, b"data\0")
     request(1, folder, b"data\0", status=-2)
@@ -107,3 +117,22 @@ with tempfile.TemporaryDirectory() as ns:
     finally:
         ram.terminate()
         ram.wait()
+
+if "--reference" in sys.argv:
+    with tempfile.TemporaryDirectory() as ns, socket.socket(socket.AF_UNIX) as listener:
+        sock = os.path.join(ns, "ramfs")
+        listener.bind(sock)
+        listener.listen(1)
+        listener.settimeout(5)
+        bridge = subprocess.Popen([nine, "9pfuse", sock, "-"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE)
+        try:
+            with listener.accept()[0] as conn:
+                # ramfs -i forks and serves the accepted socket until EOF.
+                subprocess.run([Path(os.environ["PLAN9"]) / "bin/ramfs", "-i"],
+                               stdin=conn, stdout=conn, check=True, timeout=5)
+            exercise(bridge, reference=True)
+        finally:
+            if bridge.poll() is None:
+                bridge.terminate()
+            bridge.wait()
