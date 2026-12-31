@@ -97,7 +97,9 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
     const merged: ?Pipe = if (job.stream != null and !Control.windows) try Pipe.open() else null;
     defer if (merged) |pipe| pipe.reader.close(io);
     var writer_open = merged != null;
-    defer if (writer_open) merged.?.writer.close(io);
+    defer if (merged) |pipe| {
+        if (writer_open) pipe.writer.close(io);
+    };
     const output: std.process.SpawnOptions.StdIo = if (merged) |pipe| .{ .file = pipe.writer } else .pipe;
     var child = try std.process.spawn(io, .{
         .argv = if (job.shell) |shell| &.{ shell, "-c", job.command } else &.{ job.runner, "rc", "-c", job.command },
