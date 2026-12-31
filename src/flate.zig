@@ -90,7 +90,7 @@ pub fn deflateDebug(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: us
     if (debug == 0) return deflate(alloc, in, out, level);
     const trace = try alloc.create(@import("flatetrace.zig"));
     defer alloc.destroy(trace);
-    trace.* = .{ .detail = debug >= 3 };
+    trace.* = .{ .detail = debug >= 3, .encoded = debug >= 2 };
     var buf: [8192]u8 = undefined;
     var observed = out.hashed(trace, &buf);
     const stats = try deflate(alloc, in, &observed.writer, level);

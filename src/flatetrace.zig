@@ -2,6 +2,7 @@
 // only with -D and never modifies the compressed bytes.
 const std = @import("std");
 const Trace = @This();
+const model = @import("flatecost.zig");
 const Error = error{ Incomplete, BadCode };
 
 const Bits = struct {
@@ -70,7 +71,7 @@ const Trees = struct {
         const nl = try r.get(5) + 257;
         const nd = try r.get(5) + 1;
         const nc = try r.get(4) + 4;
-        const order = [_]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+        const order = model.order;
         var lens: [19]u8 = @splat(0);
         for (order[0..nc]) |i| lens[i] = @intCast(try r.get(3));
         const table = Codes.init(&lens);
@@ -91,6 +92,19 @@ const Trees = struct {
     }
 };
 
+// Rebuild literal frequencies even when a match references a previous
+// block. A wrapping 15-bit index covers the complete DEFLATE window.
+const History = struct {
+    bytes: [32768]u8 = @splat(0),
+    pos: u15 = 0,
+
+    fn add(h: *History, b: u8, frequencies: *[286]u32) void {
+        h.bytes[h.pos] = b;
+        h.pos +%= 1;
+        frequencies[b] += 1;
+    }
+};
+
 const Report = struct {
     final: bool,
     kind: u32,
@@ -100,25 +114,33 @@ const Report = struct {
     literals: u32 = 0,
     matches: u32 = 0,
     fixed_cost: u64 = 7, // End of block.
-    in_run: bool = false,
+    run: u3 = 0,
+    lit: [286]u32 = @splat(0),
+    dist: [30]u32 = @splat(0),
+    raw: [286]u32 = @splat(0),
 
-    fn literal(s: *Report, byte: u8, show: bool) void {
+    fn literal(s: *Report, byte: u8, show: bool, history: ?*History) void {
         if (show) std.debug.print("\tlit {x:0>2} {c}\n", .{ byte, byte });
-        if (!s.in_run) s.entries += 1;
-        s.in_run = true;
+        if (s.run == 0) s.entries += 1;
+        s.run += 1;
+        if (s.run == 7) s.run = 0;
+        s.lit[byte] += 1;
+        if (history) |h| h.add(byte, &s.raw);
         s.size += 1;
         s.literals += 1;
         s.fixed_cost += fixed(byte);
     }
 
-    fn read(r: *Bits, show: bool) Error!Report {
+    fn read(r: *Bits, show: bool, history: ?*History) Error!Report {
         var s = Report{ .final = try r.get(1) != 0, .kind = try r.get(2) };
+        s.lit[256] = 1;
+        s.raw[256] = 1;
         if (s.kind == 3) return error.BadCode;
         if (s.kind == 0) {
             r.pos = std.mem.alignForward(usize, r.pos, 8);
             const n = try r.get(16);
             if (try r.get(16) != n ^ 0xffff) return error.BadCode;
-            for (0..n) |_| s.literal(@intCast(try r.get(8)), show);
+            for (0..n) |_| s.literal(@intCast(try r.get(8)), show, history);
             return s;
         }
         const tables = try Trees.read(r, s.kind == 2);
@@ -127,7 +149,7 @@ const Report = struct {
             const code = try tables.lit.next(r);
             if (code == 256) return s;
             if (code < 256) {
-                s.literal(@intCast(code), show);
+                s.literal(@intCast(code), show, history);
                 continue;
             }
             if (code > 285) return error.BadCode;
@@ -141,8 +163,16 @@ const Report = struct {
             const distance = 1 + base + try r.get(dbits);
             if (show) std.debug.print("\t<{d}, {d}>\n", .{ distance, length });
             s.size += length;
-            s.entries += 1;
-            s.in_run = false;
+            // A three-byte match with no pending literal run uses one
+            // parse word. Other matches can reuse the pending run word.
+            s.entries += if (s.run == 0 and length != 3) @as(u32, 2) else 1;
+            s.run = 0;
+            s.lit[code] += 1;
+            s.dist[d] += 1;
+            if (history) |h| {
+                const back: u15 = @truncate(distance);
+                for (0..length) |_| h.add(h.bytes[h.pos -% back], &s.raw);
+            }
             s.matches += 1;
             s.extra += lbits + dbits;
             s.fixed_cost += fixed(code) + 5 + lbits + dbits;
@@ -156,6 +186,8 @@ storage: [256 * 1024]u8 = undefined,
 used: usize = 0,
 skip: usize = 0,
 detail: bool,
+encoded: bool = false,
+history: History = .{},
 complete: bool = false,
 failed: bool = false,
 
@@ -174,17 +206,25 @@ fn consume(t: *Trace) void {
     var r = Bits{ .data = t.storage[0..t.used], .pos = t.skip };
     while (!t.complete and r.pos < r.data.len * 8) {
         var next = r;
-        const s = Report.read(&next, false) catch |err| {
+        // A partial block will be retried after another input chunk.
+        var history = t.history;
+        const s = Report.read(&next, false, &history) catch |err| {
             if (err != error.Incomplete or (r.pos < 8 and t.used == t.storage.len)) t.failed = true;
             break;
         };
-        const kind: []const u8 = switch (s.kind) {
-            0 => "stored",
-            1 => "fixed",
-            else => "dynamic",
-        };
-        std.debug.print("block: bytes={d} entries={d} extra bits={d}\n\tuncompressed={d} fixed={d} encoded={d} type={s}\n\tnlit={d} matches={d} eof={d}\n", .{ s.size, s.entries, s.extra, (s.size + 4) * 8, s.fixed_cost, next.pos - r.pos - 3, kind, s.literals, s.matches, @intFromBool(s.final) });
-        if (t.detail) _ = Report.read(&r, true) catch unreachable;
+        t.history = history;
+        const dynamic = model.estimate(&s.lit, &s.dist, s.extra);
+        const literal_only = model.estimate(&s.raw, &@as([30]u32, @splat(0)), 0);
+        std.debug.print("block: bytes={d} entries={d} extra bits={d}\n\tuncompressed={d} fixed={d} dynamic={d} huffman={d}\n\tnlit={d} matches={d} eof={d}\n", .{ s.size, s.entries, s.extra, (s.size + 4) * 8, s.fixed_cost, dynamic, literal_only, s.literals, s.matches, @intFromBool(s.final) });
+        if (t.encoded) {
+            const kind: []const u8 = switch (s.kind) {
+                0 => "stored",
+                1 => "fixed",
+                else => "dynamic",
+            };
+            std.debug.print("\tencoded={d} type={s}\n", .{ next.pos - r.pos - 3, kind });
+        }
+        if (t.detail) _ = Report.read(&r, true, null) catch unreachable;
         r = next;
         t.complete = s.final;
     }
@@ -203,7 +243,7 @@ test "trace reads stored, fixed and dynamic DEFLATE blocks across bit boundaries
     const t = std.testing;
     const stored = "\x01\x03\x00\xfc\xffabc";
     var raw = Bits{ .data = stored, .pos = 0 };
-    const s = try Report.read(&raw, false);
+    const s = try Report.read(&raw, false, null);
     try t.expectEqual(3, s.size);
     try t.expect(s.final);
     var data: [48000]u8 = undefined;
@@ -214,11 +254,28 @@ test "trace reads stored, fixed and dynamic DEFLATE blocks across bit boundaries
         var r = Bits{ .data = compressed[0..n], .pos = 0 };
         var bytes: u64 = 0;
         while (true) {
-            const report = try Report.read(&r, false);
+            const report = try Report.read(&r, false, null);
             bytes += report.size;
             if (report.final) break;
         }
         try t.expectEqual(len, bytes);
         try t.expectEqual(n, (r.pos + 7) / 8);
     }
+}
+
+test "literal-only model follows overlapping copies into a previous block" {
+    // Raw zlib stream with a sync flush after the first eight bytes.
+    const compressed = "JLJNIMK\xcf\x00\x00\x00\x00\xff\xffK$@\x03\x00";
+    var r = Bits{ .data = compressed, .pos = 0 };
+    var history: History = .{};
+    const first = try Report.read(&r, false, &history);
+    try std.testing.expectEqual(8, first.size);
+    const flush = try Report.read(&r, false, &history);
+    try std.testing.expectEqual(0, flush.size);
+    const last = try Report.read(&r, false, &history);
+    try std.testing.expect(last.final);
+    try std.testing.expectEqual(32, last.size);
+    try std.testing.expectEqual(1, last.matches);
+    for ("abcdefgh") |c| try std.testing.expectEqual(4, last.raw[c]);
+    try std.testing.expectEqual(1, last.raw[256]);
 }
