@@ -1,7 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Args = []const [:0]const u8;
-const number = @import("filesystem.zig").number;
+const errorText = @import("metadata.zig").errorText;
 
 fn usage() u8 {
     std.debug.print("usage: read [-m] [-n nlines] [files...]\n", .{});
@@ -20,10 +20,10 @@ pub fn read(io: Io, argv: Args, out: *Io.Writer) !u8 {
             'm' => multi = true,
             'n' => {
                 if (i < flag.len) {
-                    count = number(flag[i..], 10);
+                    count = lineCount(flag[i..]);
                 } else {
                     if (args.len == 0) return usage();
-                    count = number(args[0], 10);
+                    count = lineCount(args[0]);
                     args = args[1..];
                 }
                 break;
@@ -35,14 +35,20 @@ pub fn read(io: Io, argv: Args, out: *Io.Writer) !u8 {
     var status: u8 = 0;
     for (0..@max(args.len, 1)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch |err| {
-            std.debug.print("read: can't open {s}: {s}\n", .{ args[i], @errorName(err) });
+            std.debug.print("read: can't open {s}: {s}\n", .{ args[i], errorText(err) });
             return 1;
         };
         defer if (args.len != 0) file.close(io);
         // Other commands in a shell sequence may share the same stdin.
         var buf: [8192]u8 = undefined;
         var input = file.readerStreaming(io, if (args.len == 0 and !multi) buf[0..1] else &buf);
-        if (try readLines(&input.interface, out, if (multi) null else &count)) status = 1;
+        const eof = readLines(&input.interface, out, if (multi) null else &count) catch |err| {
+            if (err != error.ReadFailed) return err;
+            const path = if (args.len == 0) "<stdin>" else args[i];
+            std.debug.print("read: error reading {s}: {s}\n", .{ path, errorText(input.err orelse err) });
+            return 1;
+        };
+        if (eof) status = 1;
     }
     return status;
 }
