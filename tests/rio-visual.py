@@ -70,12 +70,17 @@ class Screen:
         self.button(button, True)
         self.button(button, False)
 
-    def drag(self, button, x, y, dx, dy):
+    def drag(self, button, x, y, dx, dy, preview=None):
         self.move(x, y)
         self.button(button, True)
         for i in range(1, 8):
             self.move(x + dx * i // 7, y + dy * i // 7)
+        if preview:
+            time.sleep(.15)
+            shot = self.snapshot(preview)
         self.button(button, False)
+        if preview:
+            return shot
 
     def type(self, chars):
         self.x.XKeycodeToKeysym.restype = C.c_ulong
@@ -129,6 +134,16 @@ class Screen:
         return Image(width, height, image)
 
 
+def check_outline(shot, x, y, w, h):
+    # Sample perpendicular to each edge, including one pixel either side.
+    for edge_x, edge_y, dx, dy in ((x, y + h // 2, 1, 0), (x + w - 1, y + h // 2, -1, 0),
+                                   (x + w // 2, y, 0, 1), (x + w // 2, y + h - 1, 0, -1)):
+        for i in range(-1, 5):
+            px, py = edge_x + dx * i, edge_y + dy * i
+            check((shot.color(px, py) == "dd0000") == (0 <= i < 4),
+                  f"Expected a four-pixel red outline at {edge_x},{edge_y}, got {shot.color(px, py)} at {px},{py}")
+
+
 def check_frame(shot, x, y, w, h, active):
     color = "55aaaa" if active else "9eeeee"
     for dx, dy in ((2, h // 2), (w - 2, h // 2), (w // 2, 2), (w // 2, h - 2)):
@@ -152,7 +167,8 @@ def exercise(screen, rio, env, wine):
             check(menu.color(590, 110) == "448844" and menu.color(590, 180) == "e9ffe9",
                   "Missing New selection or menu background")
         screen.button(3, False)
-        screen.drag(3, x, y, 570, 410)
+        outline = screen.drag(3, x, y, 570, 410, "02-sweep-" + label)
+        check_outline(outline, x, y, 570, 410)
         time.sleep(1)
         screen.click(1, x + 200, y + 180)
         # Echo the same rc list through file redirection and to the terminal.
@@ -175,11 +191,13 @@ def exercise(screen, rio, env, wine):
     screen.move(640, 510)
     screen.button(3, False)
     # Button three moves a frame. Button one resizes an edge.
-    screen.drag(3, 330, 92, 20, 110)
+    moving = screen.drag(3, 330, 92, 20, 110, "05-moving")
+    check_outline(moving, 60, 200, 570, 410)
     moved = screen.snapshot("05-moved")
     check_frame(moved, 60, 200, 570, 410, True)
     check_frame(moved, 655, 215, 570, 410, False)
-    screen.drag(1, 1223, 434, -65, 0)
+    resizing = screen.drag(1, 1223, 434, -65, 0, "06-resizing")
+    check_outline(resizing, 655, 215, 505, 410)
     resized = screen.snapshot("06-resized")
     check_frame(resized, 60, 200, 570, 410, False)
     check_frame(resized, 655, 215, 505, 410, True)
@@ -187,7 +205,8 @@ def exercise(screen, rio, env, wine):
     # is 18 pixels high. Drag from New to Reshape, then pick the first terminal.
     screen.drag(3, 950, 100, 0, 18)
     screen.click(3, 320, 310)
-    screen.drag(3, 115, 145, 430, 515)
+    shaping = screen.drag(3, 115, 145, 430, 515, "07-reshaping")
+    check_outline(shaping, 115, 145, 430, 515)
     shaped = screen.snapshot("07-reshaped")
     check_frame(shaped, 115, 145, 430, 515, True)
     # Start a GUI app independently of rio, then verify that rio releases it.
