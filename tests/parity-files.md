@@ -231,5 +231,7 @@ one and two on separate lines, sweep a comma-addressed group with
 1r source and 2r second. Both lines change to their respective file
 contents. With 2w tail followed by 1w head the two exports contain two
 and one respectively, each with a newline. The port tests both orders,
-Undo for a grouped read and a missing second file. Groups that combine
-reads with writes or different shell filters remain open.
+Undo for a grouped read and a missing second file. With 1r source
+followed by 1w head, the reference wrote the original line to head
+and displayed the replacement. The port also tests a subsequent
+2r head in the same group. Distinct shell filters remain open.

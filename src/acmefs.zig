@@ -4617,41 +4617,48 @@ const View = struct {
             if (f.nested.op == 0) continue;
             if (first) |prev| {
                 const old = buffers[prev].nested;
-                if (old.op != f.nested.op or (old.op != 'r' and old.op != 'w' and !eq(old.arg, f.nested.arg))) return error.MixedCommands;
+                const both_files = old.files.items.len != 0 and f.nested.files.items.len != 0;
+                if (!both_files and (old.op != f.nested.op or !eq(old.arg, f.nested.arg))) return error.MixedCommands;
             } else first = i;
             count += 1;
         }
         if (first) |i| {
             const nested = buffers[i].nested;
-            const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
             switch (nested.op) {
-                'w' => {
-                    for (windows.items, buffers) |win, f| {
-                        for (f.nested.ranges.items, f.nested.paths.items) |r, name| try v.editFileIO(win, r, try std.mem.concat(a, u8, &.{ "w ", name }));
-                    }
-                    return;
-                },
+                'r', 'w' => {},
                 'e' => return v.reloadEdit(a, windows.items, buffers),
-                'r' => {},
                 else => {
+                    const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
                     if (count > 1) return Command.launchBatch(h, windows.items, buffers);
                     const ranges = nested.ranges.items;
                     return Command.launchRanges(h, windows.items[i], cmd, ranges[0], null, null, .window, ranges, null);
                 },
             }
             for (windows.items, buffers) |win, *f| {
-                if (f.nested.op != 'r') continue;
-                const ranges = f.nested.ranges.items;
-                const arg = f.nested.arg;
-                if (count == 1 and ranges.len == 1) {
-                    return v.editFileIO(win, ranges[0], try std.mem.concat(a, u8, &.{ "r ", arg }));
+                const ops = f.nested.files.items;
+                if (ops.len == 0) continue;
+                if (count == 1 and ops.len == 1) {
+                    const op = ops[0];
+                    return v.editFileIO(win, op.range, try std.fmt.allocPrint(a, "{c} {s}", .{ op.kind, op.path }));
                 }
                 var out = Io.Writer.Allocating.init(a);
                 var pos: usize = 0;
                 var contents: ?[]u8 = null;
                 defer if (contents) |data| h.a.free(data);
                 var previous_path: Str = "";
-                for (ranges, f.nested.paths.items) |r, name| {
+                var read_any = false;
+                for (ops) |op| {
+                    const name = op.path;
+                    const r = op.range;
+                    if (op.kind == 'w') {
+                        // Writes see the original document. A later read
+                        // must see the just-written contents on disk.
+                        try v.editFileIO(win, r, try std.mem.concat(a, u8, &.{ "w ", name }));
+                        if (contents) |data| h.a.free(data);
+                        contents = null;
+                        continue;
+                    }
+                    read_any = true;
                     // A loop can use one file thousands of times.
                     if (contents == null or !eq(name, previous_path)) {
                         const path = if (name.len == 0) try win.path() else try v.editPath(win, a, name);
@@ -4668,6 +4675,7 @@ const View = struct {
                     f.dot = .{ .start = start, .end = out.written().len };
                     pos = r.end;
                 }
+                if (!read_any) continue;
                 try out.writer.writeAll(f.text[pos..]);
                 f.text = out.written();
             }
@@ -9594,6 +9602,10 @@ test "Acme X reads each document's relative file before applying any changes" {
     try t.expectEqualStrings("one\nend", x.doc.body.items);
     try v.editCommand(x, ",{\n1r source\n2r sub/source\n}");
     try t.expectEqualStrings("abc\nλ\n", x.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try v.editCommand(x, ",{\n1r source\n1w original\n2r original\n}");
+    try t.expectEqualStrings("abc\none\n", x.doc.body.items);
     try x.history(&h, false);
     try t.expectEqualStrings("one\nend", x.doc.body.items);
     try v.editCommand(x, "X/first|second/ e source");
