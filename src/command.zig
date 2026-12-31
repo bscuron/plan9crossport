@@ -165,6 +165,8 @@ pub const Command = enum {
     bayes,
     dblook,
     faces,
+    aliasmail,
+    filter,
     auxpm,
     troff2png,
     grep,
@@ -235,6 +237,8 @@ pub const Command = enum {
 };
 
 pub const aliases = [_][]const u8{
+    "upas/filter",
+    "upas/aliasmail",
     "upas/bayes",
     "upas/addhash",
     "upas/msgtok",

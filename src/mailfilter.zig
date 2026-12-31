@@ -93,3 +93,74 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, cmd: Command, args: []const [:0]
     for (&profiles) |*p| try p.save(io, a, p.name, now);
     return 0;
 }
+
+fn destination(a: Alloc, m: *const mailbox.Message, args: []const [:0]const u8, header: bool, body: bool) !Str {
+    var fields = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
+    _ = fields.next();
+    const from = fields.next() orelse m.field("from");
+    const sender = if (std.mem.cutScalar(u8, from, '!')) |v| v[1] else from;
+    const text = m.raw[m.unixheader.len..];
+    var i: usize = 2;
+    while (i < args.len) : (i += 2) {
+        var re = @import("regexp.zig").compile(a, args[i], .{}) catch continue;
+        defer re.deinit();
+        for ([_]Str{ sender, text }, 0..) |target, j| {
+            if (j != 0 and !header) break;
+            const match = try re.find(target, 0) orelse continue;
+            if (j != 0 and !body and match.groups[0].?.start >= m.header.len) continue;
+            var path = Io.Writer.Allocating.init(a);
+            try match.substitute(target, args[i + 1], &path.writer);
+            return path.written();
+        }
+    }
+    return args[1];
+}
+pub fn filter(io: Io, gpa: Alloc, argv: []const [:0]const u8) !u8 {
+    var args = argv;
+    var header = false;
+    var body = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') : (args = args[1..]) {
+        for (args[0][1..]) |flag| switch (flag) {
+            'b' => {
+                body = true;
+                header = true;
+            },
+            'h' => header = true,
+            else => return error.Usage,
+        };
+    }
+    if (args.len < 2 or args.len % 2 != 0) return error.Usage;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [8192]u8 = undefined;
+    var r = Io.File.stdin().readerStreaming(io, &buf);
+    const bytes = try r.interface.allocRemaining(a, .unlimited);
+    const message = try mailbox.Message.parse(a, bytes, 0);
+    const path = try destination(a, &message, args, header, body);
+    var data = Io.Writer.Allocating.init(a);
+    if (message.unixheader.len > 0) try data.writer.writeAll(message.unixheader) else {
+        const from = std.mem.sliceTo(message.field("from"), ' ');
+        try data.writer.print("From {s} ", .{if (from.len > 0) from else "unknown"});
+        try @import("calendar.zig").writeDate(io, null, Io.Timestamp.now(io, .real).toSeconds(), &data.writer);
+    }
+    const raw = message.raw[message.unixheader.len..];
+    try data.writer.writeAll(try std.mem.replaceOwned(u8, a, raw, "\nFrom ", "\n From "));
+    if (!std.mem.endsWith(u8, raw, "\n")) try data.writer.writeByte('\n');
+    try data.writer.writeByte('\n');
+    const f = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+    defer f.close(io);
+    try io.vtable.fileSeekTo(io.userdata, f, try f.length(io));
+    try f.writeStreamingAll(io, data.written());
+    return 0;
+}
+test "sender and header matches precede body rules in the delivery filter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try mailbox.Message.parse(a, "From host!user Fri\nSubject: news\n\nsales\n", 0);
+    const rules = &.{ "rcvr", "default", "sales", "junk", "news", "newsletter", "^user$", "saved-&" };
+    try std.testing.expectEqualStrings("saved-user", try destination(a, &m, rules, false, false));
+    try std.testing.expectEqualStrings("newsletter", try destination(a, &m, rules, true, false));
+    try std.testing.expectEqualStrings("junk", try destination(a, &m, rules, true, true));
+}
