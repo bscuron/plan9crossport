@@ -10,9 +10,67 @@ const Image = mem.Image;
 const Font = @import("font.zig").Font;
 const Window = @import("window.zig").Window;
 const View = @import("imageview.zig").View;
-const Action = enum { restore, zoom, fit, rotate, upside, next, prev, reverse, discard, write, quit, shrink, jump };
-const labels = [_]Str{ "orig size", "zoom in", "fit window", "rotate 90", "upside down", "next", "prev", "reverse", "discard", "write", "quit" };
+const Action = enum { restore, zoom, fit, rotate, upside, next, prev, reverse, discard, write, quit, copy, shrink, jump, grow };
+const labels = [_]Str{ "orig size", "zoom in", "fit window", "rotate 90", "upside down", "next", "prev", "reverse", "discard", "write", "quit", "zerox" };
 const Menu = @import("viewmenu.zig").Menu;
+const Selection = struct {
+    start: ?d.Point = null,
+    end: d.Point = d.ZP,
+    fn rect(s: Selection, bounds: d.Rectangle) ?d.Rectangle {
+        var r = d.canonrect(d.Rpt(s.start orelse return null, s.end));
+        if (!d.rectclip(&r, bounds) or d.Dx(r) <= 0 or d.Dy(r) <= 0) return null;
+        return r;
+    }
+    fn outline(s: Selection, screen: Image) void {
+        const r = s.rect(screen.r) orelse return;
+        const inner = d.insetrect(r, 1);
+        var y = r.min.y;
+        while (y < r.max.y) : (y += 1) {
+            var x = r.min.x;
+            while (x < r.max.x) : (x += 1) {
+                const p = d.Pt(x, y);
+                if (!d.ptinrect(p, inner)) screen.put(p, screen.pixel(p) ^ 0xffffff);
+            }
+        }
+    }
+    fn scale(n: i32, factor: i32) i32 {
+        return @intCast(@min(std.math.maxInt(i32), @divTrunc(@as(i64, n) * factor + 7, 8)));
+    }
+    fn apply(s: Selection, v: *View, screen: d.Rectangle, image: d.Rectangle) void {
+        var r = s.rect(screen) orelse return;
+        const center = d.divpt(screen.max, 2);
+        const c = d.addpt(center, v.offset);
+        const half = d.divpt(d.Pt(d.Dx(image), d.Dy(image)), 2);
+        const bounds = d.Rect(c.x -| scale(half.x, v.factor), c.y -| scale(half.y, v.factor), c.x +| scale(d.Dx(image) - half.x, v.factor), c.y +| scale(d.Dy(image) - half.y, v.factor));
+        if (!d.rectclip(&r, bounds) or d.Dx(r) <= 0 or d.Dy(r) <= 0) return;
+        const k = @min(512, @min(@divTrunc(d.Dx(screen) * v.factor, d.Dx(r)), @divTrunc(d.Dy(screen) * v.factor, d.Dy(r))));
+        const delta = d.subpt(c, d.divpt(d.addpt(r.min, r.max), 2));
+        v.offset = d.Pt(recenter(delta.x, k, v.factor), recenter(delta.y, k, v.factor));
+        v.factor = k;
+    }
+    fn recenter(n: i32, k: i32, old: i32) i32 {
+        return @intCast(std.math.clamp(@divTrunc(@as(i64, n) * k, old), -0x3fffffff, 0x3fffffff));
+    }
+};
+fn reap(io: Io, proc: std.process.Child) Io.Cancelable!void {
+    var child = proc;
+    _ = child.wait(io) catch {};
+}
+fn zerox(io: Io, a: Alloc, env: *const std.process.Environ.Map, im: Image, children: *Io.Group) !void {
+    const bin = try std.process.executableDirPathAlloc(io, a);
+    defer a.free(bin);
+    const nine = try std.fs.path.join(a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
+    defer a.free(nine);
+    var child = try std.process.spawn(io, .{ .argv = &.{ nine, "page", "-R" }, .environ_map = env, .stdin = .pipe, .stdout = .ignore });
+    errdefer child.kill(io);
+    var buf: [8192]u8 = undefined;
+    var out = child.stdin.?.writerStreaming(io, &buf);
+    try mem.writememimage(im, &out.interface);
+    try out.interface.flush();
+    child.stdin.?.close(io);
+    child.stdin = null;
+    try children.concurrent(io, reap, .{ io, child });
+}
 const Pages = struct {
     offsets: std.ArrayList(usize) = .empty,
     index: usize = 0,
@@ -87,6 +145,9 @@ fn save(io: Io, im: Image, base: Str, n: usize, buf: []u8) !Str {
 }
 pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, title: Str, bytes: Str, args: []const [:0]const u8) !void {
     if (bytes.len == 0) return;
+    var children: Io.Group = .init;
+    defer children.await(io) catch {};
+    var selection: ?Selection = null;
     var pages = Pages{};
     defer pages.offsets.deinit(a);
     try pages.build(a, bytes);
@@ -111,6 +172,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, title: Str, by
     while (true) {
         if (dirty) {
             view.draw(screen, im);
+            if (selection) |sel| sel.outline(screen);
             if (menu) |m| try m.draw(screen, &font, pages.index);
             try win.present(screen);
             dirty = false;
@@ -127,9 +189,11 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, title: Str, by
                 screen = next;
                 view.fit(screen, im);
                 menu = null;
+                selection = null;
                 dirty = true;
             },
             .key => |k| {
+                selection = null;
                 if (k >= '0' and k <= '9') {
                     number = number *| 10 +| (k - '0');
                     continue;
@@ -141,7 +205,9 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, title: Str, by
                     'd' => .discard,
                     'w' => .write,
                     'f', 27 => .fit,
-                    '+', '=' => .zoom,
+                    '+', '=' => .grow,
+                    'z' => .zoom,
+                    'x' => .copy,
                     '_' => .shrink,
                     10 => if (number == 0) .next else .jump,
                     ' ', 'n', 0xf012, 0xf013, 0x80 => .next,
@@ -156,7 +222,16 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, title: Str, by
                 const was = buttons;
                 buttons = (m.buttons & ~@as(u32, 1)) | primary;
                 const p = d.Pt(m.x, m.y);
-                if (menu) |*popup| {
+                if (selection) |*sel| {
+                    sel.end = p;
+                    if (buttons == 2) {
+                        if (sel.start == null) sel.start = p;
+                    } else if (buttons != 0 or sel.start != null) {
+                        if (buttons == 0) sel.apply(&view, screen.r, im.r);
+                        selection = null;
+                    }
+                    dirty = true;
+                } else if (menu) |*popup| {
                     const total = if (popup.button == 4) n else labels.len;
                     if (buttons & 8 != 0) popup.start -|= 1;
                     if (buttons & 16 != 0) popup.start = @min(total - popup.count, popup.start + 1);
@@ -191,7 +266,9 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, title: Str, by
             .quit => return,
             .restore => target = pages.index,
             .fit => view.fit(screen, im),
-            .zoom => view.factor = @min(512, view.factor * 2),
+            .copy => zerox(io, a, env, im, &children) catch |err| try win.label(@errorName(err)),
+            .zoom => selection = .{},
+            .grow => view.factor = @min(512, view.factor * 2),
             .shrink => view.factor = @max(1, @divTrunc(view.factor, 2)),
             .rotate, .upside => {
                 const next = try rotate(a, im, act == .upside);
@@ -268,4 +345,16 @@ test "index compressed blocks without decoding preceding pages" {
     var result = try p.load(t.allocator, stream.written());
     defer result.deinit();
     try t.expectEqual(0xff0000ff, result.rgba(result.r.min));
+}
+
+test "rectangle zoom centers a clipped, reversed drag on a panned image" {
+    const t = std.testing;
+    var view = View{ .offset = d.Pt(10, 0) };
+    const sel = Selection{ .start = d.Pt(60, 50), .end = d.Pt(0, 0) };
+    sel.apply(&view, d.Rect(0, 0, 100, 100), d.Rect(-5, -5, 95, 95));
+    try t.expectEqual(16, view.factor);
+    try t.expectEqual(d.Pt(50, 50), view.offset);
+    const outside = Selection{ .start = d.Pt(-20, -20), .end = d.Pt(-10, -10) };
+    outside.apply(&view, d.Rect(0, 0, 100, 100), d.Rect(-5, -5, 95, 95));
+    try t.expectEqual(16, view.factor);
 }
