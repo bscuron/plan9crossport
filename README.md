@@ -527,6 +527,7 @@ or uncompressed Plan 9 images, including legacy depth headers.
 `memellipse` draws filled and outlined ellipses, including brushed strokes
 on narrow ellipses. `memarc` clips them to angular sectors and `memfillpoly`
 supports odd-even and nonzero winding rules.
+`memline` and `mempoly` draw strokes with square, disc or arrow ends.
 Graphical and offscreen `devdraw` share this rasterizer.
 
 `plan9.draw` supplies half-open rectangles, clipping, replication, scanline
