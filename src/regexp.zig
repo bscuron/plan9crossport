@@ -1,0 +1,291 @@
+// Thompson automaton for the expression syntax in regexp(7).
+const std = @import("std");
+const utf = @import("utf.zig");
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+
+pub const Options = struct {
+    literal: bool = false,
+    dot_newline: bool = false,
+};
+
+pub const Span = struct { start: usize, end: usize };
+pub const Match = struct {
+    groups: [128]?Span = @splat(null),
+
+    pub fn substitute(m: *const Match, input: Str, replacement: Str, out: *std.Io.Writer) !void {
+        var i: usize = 0;
+        while (i < replacement.len) : (i += 1) {
+            const group: usize = switch (replacement[i]) {
+                '&' => 0,
+                '\\' => blk: {
+                    i += 1;
+                    if (i == replacement.len) return;
+                    if (std.ascii.isDigit(replacement[i])) break :blk replacement[i] - '0';
+                    try out.writeByte(replacement[i]);
+                    continue;
+                },
+                else => {
+                    try out.writeByte(replacement[i]);
+                    continue;
+                },
+            };
+            if (m.groups[group]) |s| try out.writeAll(input[s.start..s.end]);
+        }
+    }
+};
+
+const Range = struct { lo: u21, hi: u21 };
+const Class = struct { start: usize, end: usize, negated: bool };
+const Op = union(enum) {
+    char: u21,
+    class: Class,
+    dot,
+    bol,
+    eol,
+    split: usize,
+    open: usize,
+    close: usize,
+    jump,
+    accept,
+};
+const Inst = struct { op: Op, next: usize = undefined };
+const Fragment = struct { start: usize, tail: usize };
+const ParseError = error{ InvalidPattern, TooManyGroups, OutOfMemory };
+
+const Parser = struct {
+    re: Regex,
+    rest: Str,
+    groups: usize = 0,
+
+    fn emit(p: *Parser, op: Op) !usize {
+        const pc = p.re.code.items.len;
+        try p.re.code.append(p.re.alloc, .{ .op = op });
+        return pc;
+    }
+
+    fn link(p: *Parser, pc: usize, dest: usize) void {
+        p.re.code.items[pc].next = dest;
+    }
+
+    fn take(p: *Parser, c: u8) bool {
+        if (p.rest.len == 0 or p.rest[0] != c) return false;
+        p.rest = p.rest[1..];
+        return true;
+    }
+
+    fn rune(p: *Parser) !u21 {
+        _ = p.take('\\');
+        const c = utf.decode(p.rest) orelse return error.InvalidPattern;
+        p.rest = p.rest[c.width..];
+        return c.value;
+    }
+
+    fn class(p: *Parser) !Op {
+        const negated = p.take('^');
+        const start = p.re.ranges.items.len;
+        while (!p.take(']')) {
+            if (p.take('-')) return error.InvalidPattern;
+            const lo = try p.rune();
+            var hi = lo;
+            if (p.take('-')) {
+                if (p.take(']')) return error.InvalidPattern;
+                hi = try p.rune();
+            }
+            try p.re.ranges.append(p.re.alloc, .{ .lo = lo, .hi = hi });
+        }
+        return .{ .class = .{ .start = start, .end = p.re.ranges.items.len, .negated = negated } };
+    }
+
+    fn atom(p: *Parser) ParseError!Fragment {
+        if (!p.re.options.literal and p.take('(')) {
+            p.groups += 1;
+            if (p.groups >= 128) return error.TooManyGroups;
+            const group = p.groups;
+            const start = try p.emit(.{ .open = group });
+            const inner = try p.expression();
+            if (!p.take(')')) return error.InvalidPattern;
+            const tail = try p.emit(.{ .close = group });
+            p.link(start, inner.start);
+            p.link(inner.tail, tail);
+            return .{ .start = start, .tail = tail };
+        }
+        const op: Op = if (p.re.options.literal) .{ .char = try p.rune() } else if (p.take('[')) try p.class() else if (p.take('^')) .bol else if (p.take('$')) .eol else if (p.take('.')) .dot else switch (p.rest[0]) {
+            '*', '+', '?' => return error.InvalidPattern,
+            else => .{ .char = try p.rune() },
+        };
+        const pc = try p.emit(op);
+        return .{ .start = pc, .tail = pc };
+    }
+
+    fn sequence(p: *Parser) ParseError!Fragment {
+        var result: ?Fragment = null;
+        while (p.rest.len != 0) {
+            if (!p.re.options.literal and (p.rest[0] == ')' or p.rest[0] == '|')) break;
+            var item = try p.atom();
+            while (!p.re.options.literal and p.rest.len != 0) {
+                const rep = p.rest[0];
+                if (rep != '+' and rep != '*' and rep != '?') break;
+                p.rest = p.rest[1..];
+                const split = try p.emit(.{ .split = item.start });
+                const tail = if (rep == '?') try p.emit(.jump) else split;
+                if (rep == '?') p.link(split, tail);
+                p.link(item.tail, tail);
+                item = .{ .start = if (rep == '+') item.start else split, .tail = tail };
+            }
+            if (result) |left| {
+                p.link(left.tail, item.start);
+                item.start = left.start;
+            }
+            result = item;
+        }
+        return result orelse error.InvalidPattern;
+    }
+
+    fn expression(p: *Parser) ParseError!Fragment {
+        var left = try p.sequence();
+        while (p.take('|')) {
+            const right = try p.sequence();
+            const split = try p.emit(.{ .split = left.start });
+            p.link(split, right.start);
+            const tail = try p.emit(.jump);
+            p.link(left.tail, tail);
+            p.link(right.tail, tail);
+            left = .{ .start = split, .tail = tail };
+        }
+        return left;
+    }
+};
+
+pub fn compile(alloc: Allocator, pattern: Str, options: Options) ParseError!Regex {
+    var p = Parser{ .re = .{ .alloc = alloc, .options = options }, .rest = pattern };
+    errdefer p.re.deinit();
+    const frag = try p.expression();
+    if (p.rest.len != 0) return error.InvalidPattern;
+    p.link(frag.tail, try p.emit(.accept));
+    p.re.start = frag.start;
+    return p.re;
+}
+
+const Thread = struct { pc: usize, match: Match };
+pub const Regex = struct {
+    alloc: Allocator,
+    options: Options,
+    code: std.ArrayList(Inst) = .empty,
+    ranges: std.ArrayList(Range) = .empty,
+    start: usize = 0,
+
+    pub fn deinit(re: *Regex) void {
+        re.code.deinit(re.alloc);
+        re.ranges.deinit(re.alloc);
+    }
+
+    fn contains(re: *const Regex, class: Class, c: u21) bool {
+        if (class.negated and c == '\n') return false;
+        for (re.ranges.items[class.start..class.end]) |r| {
+            if (r.lo <= c and c <= r.hi) return !class.negated;
+        }
+        return class.negated;
+    }
+
+    /// Return byte offsets in the original UTF-8 input, preserving line anchors.
+    pub fn find(re: *const Regex, input: Str, start: usize) !?Match {
+        return re.search(u8, input, start);
+    }
+
+    /// Return rune offsets when searching a decoded buffer.
+    pub fn findRunes(re: *const Regex, input: []const u21, start: usize) !?Match {
+        return re.search(u21, input, start);
+    }
+
+    fn search(re: *const Regex, comptime T: type, input: []const T, start: usize) !?Match {
+        const alloc = re.alloc;
+        var current: std.ArrayList(Thread) = .empty;
+        defer current.deinit(alloc);
+        var next: std.ArrayList(Thread) = .empty;
+        defer next.deinit(alloc);
+        const visited = try alloc.alloc(usize, re.code.items.len);
+        defer alloc.free(visited);
+        @memset(visited, std.math.maxInt(usize));
+        var best: ?Match = null;
+        var pos = start;
+        while (pos <= input.len) {
+            const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) utf.decode(input[pos..]) else .{ .value = input[pos], .width = 1 };
+            const c = if (rune) |r| r.value else 0;
+            if (best == null) {
+                var initial = Match{};
+                initial.groups[0] = .{ .start = pos, .end = pos };
+                try current.append(alloc, .{ .pc = re.start, .match = initial });
+            }
+            // Earlier starting positions run first. A second visit to the
+            // same instruction cannot improve its future match.
+            std.mem.reverse(Thread, current.items);
+            while (current.pop()) |thread| {
+                var t = thread;
+                while (visited[t.pc] != pos) {
+                    visited[t.pc] = pos;
+                    const inst = re.code.items[t.pc];
+                    t.pc = inst.next;
+                    switch (inst.op) {
+                        .char, .class, .dot => {
+                            if (rune == null) break;
+                            const matches = switch (inst.op) {
+                                .char => |ch| c == ch,
+                                .dot => re.options.dot_newline or c != '\n',
+                                .class => |cl| re.contains(cl, c),
+                                else => unreachable,
+                            };
+                            if (matches) try next.append(alloc, t);
+                            break;
+                        },
+                        .bol => if (pos != 0 and input[pos - 1] != '\n') break,
+                        .eol => if (rune != null and c != '\n') break,
+                        .jump => {},
+                        .split => |other| try current.append(alloc, .{ .pc = other, .match = t.match }),
+                        .open => |i| t.match.groups[i] = .{ .start = pos, .end = pos },
+                        .close => |i| t.match.groups[i].?.end = pos,
+                        .accept => {
+                            t.match.groups[0].?.end = pos;
+                            const s = t.match.groups[0].?;
+                            if (best == null or s.start < best.?.groups[0].?.start or
+                                (s.start == best.?.groups[0].?.start and pos > best.?.groups[0].?.end)) best = t.match;
+                            break;
+                        },
+                    }
+                }
+            }
+            if (rune == null or (best != null and next.items.len == 0)) break;
+            std.mem.swap(std.ArrayList(Thread), &current, &next);
+            pos += rune.?.width;
+        }
+        return best;
+    }
+};
+
+test "leftmost longest, captures and substitution" {
+    var re = try compile(std.testing.allocator, "(ab|a)([0-9]+)?", .{});
+    defer re.deinit();
+    const input = "日ab123a";
+    const m = (try re.find(input, 0)).?;
+    try std.testing.expectEqual(Span{ .start = 3, .end = 8 }, m.groups[0].?);
+    var buf: [80]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try m.substitute(input, "\\2-\\1-&-\\&", &out);
+    try std.testing.expectEqualStrings("123-ab-ab123-&", out.buffered());
+}
+
+test "rune ranges, newline exclusion, offset anchors and nullable loops" {
+    var re = try compile(std.testing.allocator, "^([α-ω]+)[^x]*$", .{});
+    defer re.deinit();
+    const m = (try re.findRunes(&.{ 'α', '\n', 'β', 'γ', 'a', '\n' }, 1)).?;
+    try std.testing.expectEqual(Span{ .start = 2, .end = 5 }, m.groups[0].?);
+    var loop = try compile(std.testing.allocator, "(a?)*", .{});
+    defer loop.deinit();
+    try std.testing.expectEqual(Span{ .start = 0, .end = 3 }, (try loop.find("aaab", 0)).?.groups[0].?);
+}
+
+test "invalid expressions clean up partial programs" {
+    for ([_]Str{ "(", "x)", "[a-]", "[a-z", "a|", "*ab" }) |pattern| {
+        try std.testing.expectError(error.InvalidPattern, compile(std.testing.allocator, pattern, .{}));
+    }
+}
