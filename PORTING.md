@@ -67,7 +67,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
 | `bin/man` | 1 | Partial (indexed paths, terminal pages and troff output. Preview modes and advanced macro layout pending) |
-| `bin/mount` | 1 | Pending |
+| `bin/mount` | 1 | Partial (Linux kernel 9P routing and FUSE fallback, no live mounts tested) |
 | `bin/nobs` | 1 | Partial |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
 | `bin/osxvers` | 1 | Partial (sw_vers on macOS, native test pending) |
@@ -91,10 +91,10 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/troff2png` | 1 | Partial (first page with Times subfonts, PostScript graphics, glyph coverage and exact rasterization pending) |
 | `bin/u` | 1 | Partial (executable, sourcing pending) |
 | `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
-| `bin/unmount` | 1 | Pending |
+| `bin/unmount` | 1 | Partial (host umount and Linux fusermount dispatch, no live unmounts tested) |
 | `bin/upas` | 6 | Partial (msgcat reads rawunix files, local messages and stdin. Profile scripts read local or 9P messages. Updates replace each file separately, concurrent writers and live mailbox changes pending) |
 | `bin/venti` | 1 | Partial (nested command installation) |
-| `bin/vmount` | 1 | Pending |
+| `bin/vmount` | 1 | Partial (Linux NFS mount arguments, other host adapters pending) |
 | `bin/vwhois` | 1 | Partial (plumb to seemail) |
 | `bin/web` | 1 | Partial (one browser executable, file URLs and remote flags. Windows uses Explorer) |
 | `bin/wintext` | 1 | Partial (Acme, 9term and tmux, live window testing pending) |

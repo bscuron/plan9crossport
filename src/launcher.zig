@@ -2,7 +2,7 @@ const std = @import("std");
 const path = std.fs.path;
 const Str = []const u8;
 
-fn execute(io: std.Io, env: *const std.process.Environ.Map, argv: []const Str) !u8 {
+pub fn execute(io: std.Io, env: *const std.process.Environ.Map, argv: []const Str) !u8 {
     var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env });
     defer child.kill(io);
     return switch (try child.wait(io)) {
