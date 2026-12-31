@@ -265,7 +265,7 @@ const Editor = struct {
     fn pipeline(e: *Editor, io: Io, env: *const std.process.Environ.Map, mode: u8, command: Str) !void {
         const source = mode != '<';
         const sink = mode != '>';
-        if (source and e.canvas == null) return error.EmptyCanvas;
+        if (mode == '|' and e.canvas == null) return;
         const bin = try std.process.executableDirPathAlloc(io, e.a);
         defer e.a.free(bin);
         const nine = try std.fs.path.join(e.a, &.{ bin, if (@import("builtin").os.tag == .windows) "9.exe" else "9" });
@@ -279,8 +279,12 @@ const Editor = struct {
         defer child.kill(io);
         // Read and write concurrently. A filter can fill stdout while it
         // is still waiting for input that is larger than the pipe buffer.
-        var task = if (source) try io.concurrent(feed, .{ io, child.stdin.?, e.canvas.? }) else null;
-        if (task != null) child.stdin = null;
+        // An empty canvas still runs an output command with immediate EOF.
+        var task = if (source and e.canvas != null) try io.concurrent(feed, .{ io, child.stdin.?, e.canvas.? }) else null;
+        if (source) {
+            if (task == null) child.stdin.?.close(io);
+            child.stdin = null;
+        }
         defer if (task) |*sender| sender.cancel(io) catch {};
         var result: ?Image = null;
         errdefer if (result) |*im| im.deinit();
@@ -295,9 +299,11 @@ const Editor = struct {
         if (result) |im| try e.replace(im);
     }
     fn write(e: *Editor, io: Io, path: Str) !void {
-        const im = e.canvas orelse return error.EmptyCanvas;
-        const file = try Io.Dir.cwd().createFile(io, path, .{});
+        const file = try Io.Dir.cwd().createFile(io, path, .{
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o660),
+        });
         defer file.close(io);
+        const im = e.canvas orelse return;
         var buf: [8192]u8 = undefined;
         var output = file.writerStreaming(io, &buf);
         try mem.writememimage(im, &output.interface);

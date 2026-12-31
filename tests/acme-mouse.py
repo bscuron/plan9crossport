@@ -213,8 +213,13 @@ def background_paint(screen, cmd, cwd, env):
             pos += size+12
         check(zlib.decompress(b"".join(chunks)), "PNG has no pixel data")
         check(screen.snapshot("paint-export").color(x,y) == "000000", "Popup damaged canvas")
-        screen.type("q\n")
+        # paint.c runs > with EOF and creates w output even with no canvas.
+        # A bidirectional filter on a blank canvas must never start.
+        screen.type("cw empty\n| echo bad > unexpected\n> cat > blank\nq\n")
         check(shell.wait(timeout=10) == 0, "Background Paint failed")
+        for name in ("empty", "blank"):
+            check((cwd / name).read_bytes() == b"", f"Nonempty output for {name}")
+        check(not (cwd / "unexpected").exists(), "Ran filter on missing canvas")
         print("Interactive rc ran paint &, accepted input and waited for Paint")
     finally:
         shell.stdin.close()
