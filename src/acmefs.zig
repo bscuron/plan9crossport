@@ -53,6 +53,7 @@ const Dump = @import("acmedump.zig");
 const Window = struct {
     name_len: usize = 0,
     fixed: bool = false,
+    frame_width: ?i32 = null,
     crlf: bool = false,
     stamp: ?Stamp = null,
     id: u32,
@@ -132,14 +133,17 @@ const Window = struct {
         a.destroy(w);
     }
     fn rename(w: *Window, a: Alloc, name: Str) !void {
-        if (std.mem.indexOfAny(u8, name, "\r\n") != null) return error.BadName;
-        try w.tag.ensureTotalCapacity(a, name.len + 32);
-        if (!eq(w.tag.items[0..w.name_len], name)) w.stamp = null;
+        if (std.mem.indexOfAny(u8, name, "\x00\r\n") != null) return error.BadName;
+        const changed = !eq(w.tag.items[0..w.name_len], name);
+        if (w.tag.items.len == 0) try w.tag.appendSlice(a, View.file_text);
+        try w.tag.replaceRange(a, 0, w.name_len, name);
+        if (changed) w.stamp = null;
         w.name_len = name.len;
-        w.tag.clearRetainingCapacity();
-        try w.tag.appendSlice(a, name);
-        try w.tag.appendSlice(a, View.file_text);
         w.isdir = std.mem.endsWith(u8, name, "/");
+    }
+    fn bar(w: *Window) usize {
+        const commands = w.tag.items[w.name_len..];
+        return if (std.mem.findScalar(u8, commands, '|')) |i| w.name_len + i + 1 else w.tag.items.len;
     }
     fn path(w: *Window) !Str {
         if (w.name_len == 0 or w.isdir) return error.NoFile;
@@ -242,7 +246,7 @@ const Window = struct {
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
-        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ 800, h.fonts[@intFromBool(w.fixed)], @as(u32, @intCast(h.tabs[@intFromBool(w.fixed)])), 0, 0 });
+        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), h.fonts[@intFromBool(w.fixed)], @as(u32, @intCast(h.tabs[@intFromBool(w.fixed)])), @intFromBool(w.revision != 0), @intFromBool(w.revision < w.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -257,6 +261,15 @@ const Window = struct {
                 try w.putFile(h);
             } else if (eq(line, "clean") or eq(line, "dirty")) {
                 w.dirty = eq(line, "dirty");
+                if (w.dirty) w.saved_revision = null else w.resetHistory(h.a);
+            } else if (eq(line, "cleartag")) {
+                w.tag.shrinkRetainingCapacity(w.bar());
+            } else if (eq(line, "menu") or eq(line, "nomenu")) {
+                const menu = if (eq(line, "menu")) View.menu else " Del Snarf |";
+                try w.tag.replaceRange(h.a, w.name_len, w.bar() - w.name_len, menu);
+            } else if (std.mem.startsWith(u8, line, "font ")) {
+                const face = line[5..];
+                if (eq(face, "fix") or eq(face, h.fonts[1])) w.fixed = true else if (eq(face, "var") or eq(face, h.fonts[0])) w.fixed = false else return error.BadFont;
             } else if (eq(line, "dot=addr")) {
                 w.dot = w.addr;
             } else if (eq(line, "addr=dot")) {
@@ -269,6 +282,7 @@ const Window = struct {
                 w.tag.clearAndFree(h.a);
                 w.events.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
+                return;
             } else if (std.mem.startsWith(u8, line, "name ")) try w.rename(h.a, line[5..]) else if (!eq(line, "nomark") and !eq(line, "mark")) return error.BadControl;
         }
     }
@@ -897,7 +911,8 @@ const View = struct {
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
     const row_text = "Newcol Putall Next Exit Open Look Edit Run Dump";
     const col_text = "New Cut Paste Snarf Undo Redo Delcol";
-    const file_text = " Del Put Get Font | Snarf Name ";
+    const menu = " Del Put Get Font |";
+    const file_text = menu ++ " Snarf Name ";
     const gutter = 16;
     const Band = enum { row, column, file };
 
@@ -1319,6 +1334,7 @@ const View = struct {
                 try v.tag(i, .file, w, null);
                 var r = v.slot(i, w);
                 const body = v.bodyArea(i, w);
+                w.frame_width = draw.Dx(body);
                 r.min.y = body.min.y;
                 v.fill(r, 0xffffea);
                 var f = try v.bodyFrame(w, body);
