@@ -85,6 +85,12 @@ compare mtime "$tmp/input"
 test -d "$tmp/d/sub"
 test "$(find "$tmp/d" -perm 0700 | wc -l)" -eq 2
 compare mkdir -p "$tmp/d/sub"
+compare rm -f "$tmp/absent"
+mkdir "$tmp/remove"
+ln -s "$tmp/d" "$tmp/remove/link"
+"$nine" rm -r "$tmp/remove"
+test ! -e "$tmp/remove"
+test -d "$tmp/d/sub"
 if "$nine" mkdir "$tmp/d" 2>/dev/null; then exit 1; fi
 if "$nine" touch -c "$tmp/created" 2>/dev/null; then exit 1; fi
 test ! -e "$tmp/created"

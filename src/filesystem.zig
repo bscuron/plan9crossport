@@ -144,3 +144,56 @@ test "touch creates and updates without truncation" {
     try std.testing.expectEqual(5, stat.size);
     try std.testing.expectEqual(1234567890, stat.mtime.toSeconds());
 }
+
+fn removePath(dir: Io.Dir, io: Io, operand: []const u8, recursive: bool) !void {
+    const base = std.fs.path.basename(operand);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return error.InvalidPath;
+    const path = std.mem.trimEnd(u8, operand, if (@import("builtin").os.tag == .windows) "/\\" else "/");
+    const info = try dir.statFile(io, path, .{ .follow_symlinks = false });
+    if (info.kind != .directory) {
+        if (operand.len != path.len) return error.NotDir;
+        return dir.deleteFile(io, path);
+    }
+    if (!recursive) return dir.deleteDir(io, path);
+    return dir.deleteTree(io, path);
+}
+
+pub fn rm(io: Io, argv: Args) u8 {
+    var force = false;
+    var recursive = false;
+    var args = argv;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const flag = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, flag, "--")) break;
+        for (flag[1..]) |c| switch (c) {
+            'f' => force = true,
+            'r' => recursive = true,
+            else => {
+                std.debug.print("usage: rm [-fr] file ...\n", .{});
+                return 1;
+            },
+        };
+    }
+    var status: u8 = 0;
+    for (args) |path| {
+        removePath(.cwd(), io, path, recursive) catch |err| {
+            if (force) continue;
+            std.debug.print("rm: {s}: {s}\n", .{ path, @errorName(err) });
+            status = 1;
+        };
+    }
+    return status;
+}
+
+test "rm removes empty directories and only descends with -r" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try mkdir(tmp.dir, io, "a/b", .{ .parents = true });
+    try std.testing.expectError(error.InvalidPath, removePath(tmp.dir, io, "a/.", true));
+    try std.testing.expectError(error.DirNotEmpty, removePath(tmp.dir, io, "a", false));
+    try removePath(tmp.dir, io, "a/b", false);
+    try removePath(tmp.dir, io, "a", true);
+    try std.testing.expectError(error.FileNotFound, removePath(tmp.dir, io, "a", true));
+}

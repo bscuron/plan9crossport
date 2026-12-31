@@ -93,6 +93,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
                 try out.print("{s}\n", .{clean(path)});
             }
         },
+        .rm => return fs.rm(io, args),
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
         .read => return @import("lines.zig").read(io, args, out),
         .uniq => return @import("lines.zig").uniq(io, args, out),

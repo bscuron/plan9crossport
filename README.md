@@ -45,6 +45,7 @@ are separate processes and require an installation of their own.
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
+| `rm [-fr] [file ...]` | Remove files or empty directories. Refuse roots, `.` and `..` |
 | `touch [-c] [-t time] files ...` | Set modification time in seconds since the Unix epoch |
 | `mtime file ...` | Print modification times and names |
 | `fsize file ...` | Print file lengths, reporting zero for directories |
