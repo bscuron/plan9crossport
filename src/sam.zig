@@ -72,6 +72,59 @@ const Editor = struct {
     quiet: bool = true,
     substitution: ?Range = null,
     scratch: Alloc = std.heap.page_allocator,
+    io: ?Io = null,
+    name: Str = "",
+    saved: ?Str = null,
+    fn dirty(e: *const Editor) bool {
+        return if (e.saved) |s| !std.mem.eql(u8, s, e.text) else true;
+    }
+    fn status(e: *Editor) void {
+        if (!e.quiet) std.debug.print("{c}-. {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), e.name });
+    }
+    fn fileCommand(e: *Editor, cmd: u8, arg: Str, d: Range) !void {
+        const io = e.io orelse return error.Command;
+        if (cmd == 'n' or cmd == 'f') {
+            if (cmd == 'f' and arg.len != 0 and !std.mem.eql(u8, arg, e.name)) {
+                e.name = arg;
+                e.saved = null;
+            }
+            e.status();
+            return;
+        }
+        const path = if (arg.len != 0) arg else e.name;
+        if (path.len == 0) return error.NoName;
+        const cwd = Io.Dir.cwd();
+        if (cmd == 'w') {
+            const exists = if (cwd.statFile(io, path, .{})) |_| true else |err| if (err == error.FileNotFound) false else return err;
+            const file = try cwd.createFile(io, path, .{});
+            defer file.close(io);
+            const bytes = e.text[d.start..d.end];
+            try file.writeStreamingAll(io, bytes);
+            if (!e.quiet) {
+                std.debug.print("{s}: ", .{path});
+                if (!exists or e.name.len == 0) std.debug.print("(new file) ", .{});
+                if (bytes.len != 0 and bytes[bytes.len - 1] != '\n') std.debug.print("?warning: last char not newline\n", .{});
+                std.debug.print("#{d}\n", .{runeCount(bytes)});
+            }
+            if (e.name.len == 0) e.name = path;
+            if (std.mem.eql(u8, path, e.name) and bytes.len == e.text.len) e.saved = e.text;
+        } else {
+            if (cmd == 'e' and e.dirty()) return error.Changed;
+            const bytes = try cwd.readFileAlloc(io, path, e.a, .unlimited);
+            if (cmd == 'r') {
+                if (!e.quiet) std.debug.print("#{d}\n", .{runeCount(bytes)});
+                try e.change(d, bytes);
+            } else {
+                e.text = bytes;
+                e.saved = bytes;
+                e.name = path;
+                e.dot = span(0, 0);
+                e.mark = e.dot;
+                e.history.clearRetainingCapacity();
+                e.status();
+            }
+        }
+    }
     fn regex(e: *Editor, p: *Parser, delim: u8) !re.Regex {
         const pat = try p.field(e.a, delim, .pattern);
         if (pat.len != 0) e.last = pat;
@@ -175,13 +228,15 @@ const Editor = struct {
             try result.writer.writeAll(e.text[pos..edit.range.start]);
             const start = result.written().len;
             if (e.substitution) |sub| {
-                if (edit.range.start >= sub.start and substart == null) substart = start - (edit.range.start - sub.start);
+                if (edit.range.start >= sub.start and substart == null and start >= edit.range.start - sub.start) substart = start - (edit.range.start - sub.start);
             }
             try result.writer.writeAll(edit.text);
             e.dot = span(start, result.written().len);
             pos = edit.range.end;
         }
-        if (substart) |start| e.dot = span(start, result.written().len + (e.substitution.?.end - pos));
+        if (substart) |start| {
+            if (e.substitution.?.end >= pos) e.dot = span(start, result.written().len + (e.substitution.?.end - pos));
+        }
         try result.writer.writeAll(e.text[pos..]);
         try e.history.append(e.a, .{ .text = e.text, .dot = old });
         e.text = result.written();
@@ -199,6 +254,18 @@ const Editor = struct {
         e.dot = d;
         switch (cmd) {
             0, 'p' => try e.out.writeAll(s),
+            'w', 'e', 'r', 'n', 'f' => {
+                if (depth > 0 and cmd != 'r') return error.Command;
+                try e.fileCommand(cmd, p.s, addr orelse if (cmd == 'w') span(0, e.text.len) else d);
+            },
+            '{' => {
+                while (p.s.len != 0) {
+                    const len = try p.num(0);
+                    if (p.take() != ':' or len > p.s.len) return error.Command;
+                    try e.execute(p.s[0..len], d, depth + 1);
+                    p.s = p.s[len..];
+                }
+            },
             'k' => e.mark = d,
             'd' => try e.change(d, ""),
             'a', 'i', 'c' => {
@@ -290,6 +357,44 @@ const Editor = struct {
     }
 };
 
+fn readLine(a: Alloc, r: *Io.Reader) !?Str {
+    var buf = Io.Writer.Allocating.init(a);
+    const n = try r.streamDelimiterEnding(&buf.writer, '\n');
+    if (r.bufferedLen() > 0) r.toss(1) else if (n == 0) return null;
+    return buf.written();
+}
+fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
+    if (depth > 64) return error.Nesting;
+    const line = try readLine(a, r) orelse return null;
+    const trimmed = std.mem.trimEnd(u8, line, " \t");
+    if (trimmed.len == 0) return line;
+    const op = trimmed[trimmed.len - 1];
+    if (op == '{') {
+        var script = Io.Writer.Allocating.init(a);
+        try script.writer.writeAll(trimmed);
+        while (try readCommand(a, r, depth + 1)) |part| {
+            if (std.mem.eql(u8, std.mem.trim(u8, part, " \t"), "}")) break;
+            try script.writer.print("{d}:", .{part.len});
+            try script.writer.writeAll(part);
+        }
+        return script.written();
+    }
+    if (op != 'a' and op != 'c' and op != 'i') return line;
+    if (trimmed.len > 1 and std.mem.indexOfScalar(u8, "0123456789,+-.$;' /?", trimmed[trimmed.len - 2]) == null) return line;
+    var command = Io.Writer.Allocating.init(a);
+    try command.writer.writeAll(trimmed);
+    try command.writer.writeByte('/');
+    while (try readLine(a, r)) |text| {
+        if (std.mem.eql(u8, text, ".")) break;
+        for (text) |ch| {
+            if (ch == '/' or ch == '\\') try command.writer.writeByte('\\');
+            try command.writer.writeByte(ch);
+        }
+        try command.writer.writeByte('\n');
+    }
+    try command.writer.writeByte('/');
+    return command.written();
+}
 fn usage() u8 {
     std.debug.print("usage: ssam [-n] [-e script] [-f sfile] [ file ... ]\n", .{});
     return 1;
@@ -342,23 +447,17 @@ pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
         if (!stream) break;
     }
     const name: Str = if (args.len != 0) args[0] else "";
-    if (!stream) {
-        std.debug.print(" -. {s}\n", .{name});
-        _ = try reader.interface.streamRemaining(&script.writer);
-    }
-    var e = Editor{ .a = a, .out = out, .text = input.written(), .dot = span(0, if (stream) input.written().len else 0), .scratch = gpa, .quiet = stream };
-    var lines = std.mem.splitScalar(u8, script.written(), '\n');
+    var e = Editor{ .io = io, .name = if (stream) "" else name, .saved = input.written(), .a = a, .out = out, .text = input.written(), .dot = span(0, if (stream) input.written().len else 0), .scratch = gpa, .quiet = stream };
+    e.status();
+    var source = Io.Reader.fixed(script.written());
+    const commands = if (stream) &source else &reader.interface;
     var warned = false;
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
+    while (try readCommand(a, commands, 0)) |raw| {
+        const line = if (raw.len == 0) @as(Str, "+p") else raw;
         if (std.mem.eql(u8, line, "q")) {
-            if (stream or warned or e.history.items.len == 0) break;
+            if (stream or warned or !e.dirty()) break;
             std.debug.print("?changed files\n", .{});
             warned = true;
-            continue;
-        }
-        if (!stream and (std.mem.eql(u8, line, "f") or std.mem.eql(u8, line, "n"))) {
-            std.debug.print("{c}-. {s}\n", .{ @as(u8, if (e.history.items.len == 0) ' ' else '\''), name });
             continue;
         }
         e.command(line) catch |err| {
@@ -366,13 +465,15 @@ pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
                 error.Substitution => "substitution",
                 error.Address => "address range",
                 error.Search => "search",
+                error.Changed => "changes to file",
+                error.NoName => "no file name",
                 else => "command",
             })});
             continue;
         };
         try out.flush();
     }
-    if (!stream and !warned and e.history.items.len != 0) std.debug.print("?changed files\n", .{});
+    if (!stream and !warned and e.dirty()) std.debug.print("?changed files\n", .{});
     if (print) try out.writeAll(e.text);
     return 0;
 }

@@ -226,7 +226,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
 | `src/cmd/rio` | 29 | Pending |
 | `src/cmd/rm.c` | 1 | Partial |
-| `src/cmd/sam` | 26 | Partial (sam -d single-buffer batch edits, addresses, x, y, g, v, substitution and undo. Interactive mode, file commands, compound commands and terminal protocol pending) |
+| `src/cmd/sam` | 26 | Partial (sam -d single-buffer interactive edits, groups, file reads and writes, addressed loops, substitution and undo. Multiple buffers, pipes and terminal protocol pending) |
 | `src/cmd/samterm` | 14 | Pending |
 | `src/cmd/scat` | 18 | Partial (astro, catalogue and name queries, patch decoding, flat, print, keep, drop gamma, expand and offscreen chart output. Chart details, DSS plates and validation with the optional full catalogue pending) |
 | `src/cmd/sed.c` | 1 | Partial (error diagnostics, non-ASCII delimiters, script limits and some label parsing differ) |
