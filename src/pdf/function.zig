@@ -80,6 +80,7 @@ pub const Function = struct {
     limits: [8]f64 = .{ 0, 1, 0, 1, 0, 1, 0, 1 },
     kind: union(enum) {
         samples: Samples,
+        calculator: @import("calculator.zig"),
         power: struct { from: Color, to: Color, exponent: f64 },
         stitch: []const Part,
     },
@@ -131,6 +132,10 @@ pub const Function = struct {
             }
             if (previous != f.domain[1] or bounds.next() != null or encode.next() != null) return error.InvalidShading;
             f.kind = .{ .stitch = pieces.items };
+        } else if (eq(kind, "4")) {
+            if (limits.len == 0 or domain.len == 0) return error.InvalidShading;
+            const obj = doc.objects.get(pdf.ref(reference) orelse return error.MissingStream) orelse return error.MissingStream;
+            f.kind = .{ .calculator = try @import("calculator.zig").parse(p.a, try obj.contents(p.a)) };
         } else return error.UnsupportedShadingFunction;
         return f;
     }
@@ -139,6 +144,7 @@ pub const Function = struct {
         const x = std.math.clamp(input, f.domain[0], f.domain[1]);
         var result: Color = @splat(0);
         switch (f.kind) {
+            .calculator => |calculator| try calculator.eval(x, result[0..f.count]),
             .samples => |*samples| samples.eval((x - f.domain[0]) / (f.domain[1] - f.domain[0]), result[0..f.count]),
             .power => |power| {
                 const t = if (power.exponent == 1) x else std.math.pow(f64, x, power.exponent);

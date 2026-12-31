@@ -760,3 +760,9 @@ test "spot inks use full tint by default and convert through their alternate spa
         "6 0 obj[/DeviceN[/Black]/DeviceGray 7 0 R]endobj\n" ++
         "7 0 obj<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[2]/BitsPerSample 1/Length 1>>stream\n\x80\nendstream\nendobj\n", &.{ 255, 127, 0 });
 }
+
+test "PDF type 4 tint functions branch and clamp using their declared range" {
+    try expectImageRow("/Im Do", "5 0 obj<</Subtype/Image/Width 3/Height 1/BitsPerComponent 8/ColorSpace/Pal/Length 3>>stream\n\x00\x80\xff\nendstream\nendobj\n" ++
+        "6 0 obj[/Separation/Ink/DeviceGray 7 0 R]endobj\n" ++
+        "7 0 obj<</FunctionType 4/Domain[0 1]/Range[.1 .9]>>stream\n{dup .5 gt {dup mul} {1 exch sub} ifelse}\nendstream\nendobj\n", &.{ 230, 64, 230 });
+}
