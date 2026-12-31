@@ -87,3 +87,16 @@ hidden-window restoration passed on both managers.
   the undersized rectangle. Both managers now pass these cases.
   Like upstream, rio associates New with the next window carrying
   WM_CLASS. An unrelated mapping can race a slow launch.
+* RIO-23 to 25 and 29. Click the inactive left border of overlapping
+  Xlib clients. The reference raised it, drew the red outline while
+  held still and left the size unchanged. Pulling it from x=298 to
+  698 crossed its opposite edge and yielded a 146×150 client at
+  (548,100). Zig had returned early on clicks, omitted the outline
+  until motion and canceled pulls across the far edge. A separate
+  XLowerWindow request lowered the client in Zig while the reference
+  ignored it. Both builds passed after the gesture and stacking fixes.
+* RIO-28 and 32. A 50-character hidden client name made the reference
+  menu 458 pixels wide. Zig truncated at 30 bytes and 278 pixels.
+  Shift-Control and button 2 displayed a 647×20 version popup in the
+  reference and a 35×36 desktop menu in the port. The probes now agree.
+  X11 ImageText8 labels are still limited to 255 bytes.

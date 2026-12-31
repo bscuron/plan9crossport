@@ -163,6 +163,7 @@ const Editor = struct {
     limit: ?Range = null,
     acme_address: bool = false,
     acme_edit: bool = false,
+    nested: ?*AcmeNested = null,
     unordered: bool = false,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
@@ -542,6 +543,17 @@ const Editor = struct {
         if (std.mem.findScalar(u8, "efrw", cmd) != null and p.s.len > 0 and !blank) return error.Blank;
         if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
+        if (depth > 0 and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
+            if (e.nested) |plan| {
+                const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
+                if (plan.op != 0 and (plan.op != cmd or !std.mem.eql(u8, plan.arg, p.s))) return error.MixedCommands;
+                if (plan.ranges.getLastOrNull()) |last| if (last.end > where.start) return error.Sequence;
+                plan.op = cmd;
+                plan.arg = p.s;
+                try plan.ranges.append(e.a, where);
+                return;
+            }
+        }
         switch (cmd) {
             0 => if (!e.acme_edit and (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical)) try e.out.writeAll(s),
             'p' => try e.out.writeAll(s),
@@ -1173,6 +1185,14 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
     return .{ .where = where, .command = p.s };
 }
 
+// The local Acme command dispatcher executes these ranges only after the
+// entire expression succeeds. Each offset refers to the original buffer.
+pub const AcmeNested = struct {
+    op: u8 = 0,
+    arg: Str = "",
+    ranges: std.ArrayList(Range) = .empty,
+};
+
 pub const AcmeFile = struct {
     name: Str,
     text: Str,
@@ -1182,7 +1202,7 @@ pub const AcmeFile = struct {
 
 /// Stage changes against existing Acme documents only. The editor owns
 /// file operations and processes. No Editor here has an IO or shell handle.
-pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str) !struct { output: Str, pattern: Str } {
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, nested: ?*AcmeNested) !struct { output: Str, pattern: Str } {
     var output = Io.Writer.Allocating.init(arena);
     const env = std.process.Environ.Map.init(arena);
     var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = previous };
@@ -1193,11 +1213,16 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true };
         try menu.files.append(arena, e);
     }
+    editors[0].nested = nested;
     menu.current = &editors[0];
     var reader = Io.Reader.fixed(script);
     while (try readCommand(arena, &reader, 0)) |cmd| {
         const current = menu.current.?;
         try current.command(cmd);
+        if (nested) |plan| if (plan.op != 0) {
+            for (files, editors) |f, *e| if (e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
+            if (reader.bufferedLen() != 0) return error.MixedCommands;
+        };
     }
     for (files, editors) |*f, *e| {
         f.text = e.text;

@@ -2216,6 +2216,8 @@ const Command = struct {
     collecting: bool = false,
     generation: u64 = 0,
     where: Range = zero,
+    ranges: []const Range = &.{},
+    original: Str = "",
     fn free(job: *Command) void {
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
@@ -2228,6 +2230,9 @@ const Command = struct {
     }
     const Context = enum { window, local, header };
     fn launch(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context) !void {
+        return launchRanges(h, owner, script, address, list, chord_address, context, &.{});
+    }
+    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range) !void {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -2259,9 +2264,15 @@ const Command = struct {
         const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
         if (command.len == 0) return error.InvalidCommand;
         job.where = where;
+        if (ranges.len > 0) {
+            job.ranges = try a.dupe(Range, ranges);
+            job.original = try a.dupe(u8, owner.?.doc.body.items);
+            job.where = .{ .start = ranges[0].start, .end = ranges[ranges.len - 1].end };
+        }
         if (!job.local and (mode == '|' or mode == '>')) job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
         job.replace = !job.local and owner != null and (mode == '|' or mode == '<');
-        const first = script[0 .. std.mem.findAny(u8, script, " \t\r\n") orelse script.len];
+        const label = if (ranges.len != 0) command else script;
+        const first = label[0 .. std.mem.findAny(u8, label, " \t\r\n") orelse label.len];
         job.label = try a.dupe(u8, std.fs.path.basename(first));
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
@@ -2327,6 +2338,36 @@ const Command = struct {
         try h.outputIn(job.id, job.output_dir, bytes);
     }
     fn capture(job: *Command) !Result {
+        if (job.ranges.len == 0) return job.captureOne();
+        const h = job.host;
+        const a = job.arena.allocator();
+        const has_input = job.input != null;
+        var out = Io.Writer.Allocating.init(a);
+        var diagnostics = Io.Writer.Allocating.init(a);
+        var pos = job.where.start;
+        for (job.ranges) |r| {
+            if (has_input) job.input = job.original[r.start..r.end];
+            const result = try job.captureOne();
+            try diagnostics.writer.writeAll(result.diagnostics);
+            if (!result.success) return .{ .diagnostics = diagnostics.written() };
+            if (job.replace) {
+                try out.writer.writeAll(job.original[pos..r.start]);
+                // A child may write to editout as well as stdout.
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                const w = h.get(job.id) orelse return error.NoWindow;
+                if (w.doc.generation != job.generation) return error.SelectionChanged;
+                if (w.edit_output) |*buf| {
+                    try out.writer.writeAll(buf.items);
+                    buf.clearRetainingCapacity();
+                }
+                try out.writer.writeAll(result.out);
+            }
+            pos = r.end;
+        }
+        return .{ .out = out.written(), .diagnostics = diagnostics.written(), .success = true };
+    }
+    fn captureOne(job: *Command) !Result {
         const shell = job.env.get("acmeshell") orelse "";
         return @import("editorpipe.zig").capture(job.host.io, job.arena.allocator(), .{
             .runner = job.bin,
@@ -4022,7 +4063,7 @@ const View = struct {
                 // Never route these through the file or process dispatcher.
                 const line = std.mem.trim(u8, needle, " \t\r\n");
                 if (line.len > 4 and eq(commandWord(line), "Edit"))
-                    return v.editMemory(w, std.mem.trimStart(u8, line[4..], " \t\r\n"));
+                    return v.evaluateEdit(w, std.mem.trimStart(u8, line[4..], " \t\r\n"), false);
                 if (!builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
@@ -4166,9 +4207,9 @@ const View = struct {
     }
     fn editCommand(v: *View, w: *Window, script: Str) !void {
         if (try v.editFileCommand(w, script)) return;
-        try v.editMemory(w, script);
+        try v.evaluateEdit(w, script, true);
     }
-    fn editMemory(v: *View, w: *Window, script: Str) !void {
+    fn evaluateEdit(v: *View, w: *Window, script: Str, local: bool) !void {
         const h = v.host;
         var arena = std.heap.ArenaAllocator.init(h.a);
         defer arena.deinit();
@@ -4185,7 +4226,8 @@ const View = struct {
         }
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
-        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items) catch |err| switch (err) {
+        var nested: sam.AcmeNested = .{};
+        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, if (local) &nested else null) catch |err| switch (err) {
             error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
             error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
             else => return err,
@@ -4194,6 +4236,35 @@ const View = struct {
             try h.edit_pattern.ensureTotalCapacity(h.a, result.pattern.len);
             h.edit_pattern.clearRetainingCapacity();
             h.edit_pattern.appendSliceAssumeCapacity(result.pattern);
+        }
+        if (nested.op != 0) {
+            const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
+            const ranges = nested.ranges.items;
+            if (nested.op == 'r' and ranges.len > 1) {
+                const path = if (nested.arg.len == 0) try w.path() else try v.editPath(w, a, nested.arg);
+                const info = try Io.Dir.cwd().statFile(h.io, path, .{});
+                if (info.kind != .file) return error.NotRegularFile;
+                const file = try Window.readText(h, path);
+                defer h.a.free(file.text);
+                const old = w.doc.body.items;
+                var out = Io.Writer.Allocating.init(a);
+                var pos: usize = 0;
+                for (ranges) |r| {
+                    try out.writer.writeAll(old[pos..r.start]);
+                    try out.writer.writeAll(file.text);
+                    pos = r.end;
+                }
+                try out.writer.writeAll(old[pos..]);
+                var f = buffers[0];
+                f.text = out.written();
+                f.dot = zero;
+                return applyEdit(h, w, f);
+            }
+            if (std.mem.findScalar(u8, "erw", nested.op) != null) {
+                for (ranges) |r| try v.editFileIO(w, r, cmd);
+                return;
+            }
+            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges);
         }
         for (windows.items, buffers) |win, f| {
             if (!eq(win.doc.body.items, f.text) or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
