@@ -29,3 +29,11 @@ during the gesture and checks the effects after release.
   button 3 lookup tests pointer placement and wraparound.
 
 The X11 and Wine checks do not establish native macOS touchpad behavior.
+
+For MOUSE-17 and MOUSE-18, send two button 1 clicks 100 ms apart. Inside
+`<a>hey <b>yo</b></a>`, immediately after the first opening tag, the
+old port returned only `hey` in rdsel. Both editors now return
+`hey <b>yo</b>`. Immediately after the opening guillemet in `«abc def»`
+both return `abc def`. Double-clicking the rio segment of a file tag
+and typing k replaces that word in both editors. The old port inserted
+k into the middle of the word.
