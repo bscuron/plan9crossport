@@ -191,23 +191,15 @@ pub const Number = struct {
             const bits = std.math.log2_int(usize, @abs(base));
             const div = if (@bitSizeOf(usize) == 64) 32 -| bits else bits;
             const places = (k * ratio + k * ratio / 10) / @max(1, div);
-            const odd = base < 0 and k % 2 != 0;
-            const tenth = if (odd) try power(a, 10, k - 1) else undefined;
-            const short = if (base < 0 and k >= 2) try power(a, 10, k - 2 - k % 2) else undefined;
+            if (base < 0) {
+                if (k > 99) return error.InvalidScale;
+                const decimal_digits = try frac.toConst().abs().toStringAlloc(a, 10, .lower);
+                return @import("dcfrac.zig").write(out, decimal_digits, base, k, @max(1, places), fieldWidth(base) - 1);
+            }
             for (0..@max(1, places)) |_| {
                 try frac.mul(&frac, &radix);
-                // With no higher base-100 limbs the sign remains part of
-                // the fractional block and is used in the next product.
-                if (base < 0 and k >= 2 and !frac.isPositive() and frac.toConst().abs().order(short.toConst()) != .gt) {
-                    try digit(out, 0, base, true);
-                    continue;
-                }
                 try quotient.divFloor(&rem, &frac, &factor);
-                var d = try quotient.toInt(i64);
-                // dc removes complete base-100 limbs, then truncates the
-                // remaining decimal digit toward zero at an odd scale.
-                if (odd and d < 0 and rem.order(tenth) != .lt) d += 1;
-                try digit(out, d, base, true);
+                try digit(out, try quotient.toInt(i64), base, true);
                 std.mem.swap(Big, &frac, &rem);
             }
         }
