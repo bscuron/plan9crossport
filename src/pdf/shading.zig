@@ -239,10 +239,9 @@ pub fn paint(p: anytype, key: Str) !void {
     const kind = get(dict, "/ShadingType");
     const radial = eq(kind, "3");
     if (!radial and !eq(kind, "2")) return error.UnsupportedShading;
-    var space = doc.resolve(get(dict, "/ColorSpace"));
-    const spaces = doc.resolve(get(p.resources, "/ColorSpace"));
-    if (get(spaces, space).len != 0) space = doc.resolve(get(spaces, space));
-    const n: usize = if (eq(space, "/DeviceGray")) 1 else if (eq(space, "/DeviceRGB")) 3 else if (eq(space, "/DeviceCMYK")) 4 else return error.UnsupportedColorSpace;
+    const space = try @import("colorspace.zig").resolve(p, get(dict, "/ColorSpace"));
+    if (space.palette != null) return error.UnsupportedColorSpace;
+    const n = space.samples;
     var coords: [6]f64 = undefined;
     try numbers(doc.resolve(get(dict, "/Coords")), coords[0..if (radial) @as(usize, 6) else 4]);
     var g = Gradient{

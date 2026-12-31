@@ -77,6 +77,8 @@ const State = struct {
     mode: u3 = 0,
     fill: u32 = 0,
     stroke: u32 = 0,
+    fill_space: ?@import("colorspace.zig") = .{},
+    stroke_space: ?@import("colorspace.zig") = .{},
     pen: @import("stroke.zig").Style = .{},
     clip: @import("../scanclip.zig").Mask = null,
 };
@@ -743,4 +745,11 @@ test "sampled PDF gradient decodes packed 12-bit values, remaps domain and inter
     var im = try mem.readmemimage(t.allocator, &r);
     defer im.deinit();
     for ([_]u32{ 170, 85, 0, 128, 255 }, 0..) |value, x| try t.expectEqual(value, im.pixel(draw.Pt(@intCast(x), 0)));
+}
+
+test "PDF named ICC colors and calibrated palettes survive graphics state saves" {
+    try expectImageRow("/Pal cs 1 0 0 scn 0 0 .25 1 re f q 0 g .25 0 .25 1 re f Q 0 1 0 sc .5 0 .25 1 re f 0 0 1 scn .75 0 .25 1 re f", "6 0 obj[/ICCBased 7 0 R]endobj\n7 0 obj<</N 3/Alternate/DeviceRGB/Length 0>>stream\n\nendstream\nendobj\n", &.{ 76, 0, 150, 29 });
+    try expectImageRow("/Pal cs 0 0 .5 1 re f 1 scn .5 0 .5 1 re f", "6 0 obj[/Indexed[/CalRGB<</WhitePoint[1 1 1]>>]1<ff0000 00ff00>]endobj\n", &.{ 76, 150 });
+    try expectImageRow("/Im Do", "5 0 obj<</Subtype/Image/Width 2/Height 1/BitsPerComponent 8/ColorSpace/Pal/Length 6>>stream\n\xff\x00\x00\x00\x00\xff\nendstream\nendobj\n" ++
+        "6 0 obj[/ICCBased 7 0 R]endobj\n7 0 obj<</N 3/Length 0>>stream\n\nendstream\nendobj\n", &.{ 76, 29 });
 }
