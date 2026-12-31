@@ -68,7 +68,7 @@ pub const Format = struct {
         // At high precision the original fmt may choose a different final
         // digit from Zig's shortest representation of the same double.
         if (fmt.precision > 200) return error.InvalidFormat;
-        const careful = fmt.precision >= 15 or (fmt.verb == 'f' and @abs(v) >= @import("charstod.zig").powers[14 -| fmt.precision]);
+        const careful = (v != 0 and @abs(v) < std.math.floatMin(f64)) or fmt.precision >= 15 or (fmt.verb == 'f' and @abs(v) >= @import("charstod.zig").powers[14 -| fmt.precision]);
         if (fmt.printf or careful) {
             const decimal = @import("awkfloat.zig");
             const digits = if (fmt.printf) try decimal.render(fmt, buf, @abs(v)) else try decimal.renderPlan9(fmt, buf, @abs(v));

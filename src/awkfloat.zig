@@ -114,6 +114,15 @@ fn scale10(exponent: i32) f64 {
 }
 
 fn readBack(digits: u64, exponent: i32) !f64 {
+    // fmtstrtod rejects a decimal point position below -310. The
+    // formatter keeps trying to increment these tiny candidates.
+    if (exponent == -308) {
+        if (digits < 10_000_000_000_000) return 0;
+        // Round to the full mantissa before ldexp reduces it to subnormal
+        // precision. A single parse to f64 can choose the adjacent value.
+        const scaled: f64 = @floatCast(@as(f128, @floatFromInt(digits)) * (1e-324 * 0x1p64));
+        return scaled * 0x1p-64;
+    }
     var buf: [32]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{d}e{d}", .{ digits, exponent - 16 });
     return std.fmt.parseFloat(f64, text);
@@ -121,8 +130,10 @@ fn readBack(digits: u64, exponent: i32) !f64 {
 
 fn plan9(value: f64) !Decimal {
     if (value == 0) return .zero();
-    if (value < 1e-308) return Decimal.from(value);
     var exp: i32 = @intFromFloat(@as(f64, @floatFromInt(std.math.frexp(value).exponent)) * 0.301029995664);
+    // 10^309 overflows binary64. xdtoa backs up to the last finite
+    // multiplier, retaining leading zeroes for subnormal significands.
+    exp = @max(-308, exp);
     var g = value * scale10(-exp);
     while (g < 1 and exp > -308) {
         exp -= 1;
@@ -155,7 +166,7 @@ fn plan9(value: f64) !Decimal {
         digits = candidate;
     }
     var d = Decimal{};
-    d.n = (try std.fmt.bufPrint(&d.digits, "{d}", .{digits})).len;
+    d.n = (try std.fmt.bufPrint(&d.digits, "{d:0>17}", .{digits})).len;
     d.exp = exp + @as(i32, @intCast(d.n)) - 17;
     return d;
 }
