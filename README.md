@@ -235,7 +235,7 @@ are separate processes and require an installation of their own.
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
 | `9term [-aclsw] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. Use -l for a login shell (on Windows, configure SHELL with a shell accepting -i -l). Use -w for the rio font and layout. rio -s starts 9term with automatic scrolling. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Click in previous output to edit the transcript locally. Click at the end to resume typing input for the child. Ctrl-A and Ctrl-E move to the start and end of the input line. Ctrl-U erases back to the line start and Ctrl-W erases a word. Ctrl-F or Insert completes filenames. The mouse wheel scrolls one line by default. Set `mousescrollsize` to a line count or a percentage such as `50%` for half a page. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
-| `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q then Enter to exit |
+| `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q then Enter to exit. To export, type `> topng > paint_drawing.png` in the purple Cmd box and press Enter. Escape clears the text, then dismisses an empty box |
 | `ico [-dm] [-W size] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) or build an indexed icon collection. With graphics enabled, right-click for write image or write mask and right-click a thumbnail to save it. Scroll to view more icons |
 | `jpg [-39cdefFJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures, paired fields and concatenated field movies, with YCbCr or RGB dithering. Use -F for streaming field pairs. Space pauses or resumes playback and n advances one frame while paused |
 | `yuv` | Convert 8-bit or 10-bit PAL and NTSC Abekas frames |
@@ -1100,7 +1100,8 @@ into the disposable Wine session and passes its filename to rio.
 For Acme, run `python3 tests/acme-mouse.py zig-out` or
 `python3 tests/acme-mouse.py zig-out/windows --wine`. Add `--output DIR`
 to retain screenshots. The test starts Paint from interactive rc,
-checks that the shell remains usable, then exercises Acme scrolling,
+checks that the shell remains usable, verifies the Cmd popup and a PNG
+export, then exercises Acme scrolling,
 right-click searches, middle-button execution, column dragging and Delcol.
 
 Both Rio scripts use private 1280×800 Xvfb sessions and verify

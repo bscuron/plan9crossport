@@ -302,6 +302,139 @@ const Editor = struct {
         try output.interface.flush();
     }
 };
+// paint/eenter.c anchors the baseline area above the initial mouse
+// position. The outer two pixels may be clipped at a window edge.
+const Font = @import("font.zig").Font;
+const Entry = struct {
+    anchor: Point,
+    buf: [1023]u8 = undefined,
+    n: usize = 0,
+    tick: usize = 0,
+    message: ?Str = null,
+    down: bool = false,
+    const Action = enum { edit, submit, cancel };
+
+    fn start(p: Point, key: u32, filename: Str) Entry {
+        var e = Entry{ .anchor = p };
+        const c = if (key == 127) 'q' else key;
+        if (c > 32 and c < 127) e.insert(@intCast(c));
+        if ((c == 'w' or c == 'r') and filename.len != 0) {
+            e.insert(' ');
+            var it = (std.unicode.Utf8View.init(filename) catch return e).iterator();
+            while (it.nextCodepoint()) |r| e.insert(r);
+        }
+        return e;
+    }
+    fn insert(e: *Entry, r: u21) void {
+        var bytes: [4]u8 = undefined;
+        const l = std.unicode.utf8Encode(r, &bytes) catch return;
+        if (e.n + l > e.buf.len) return;
+        std.mem.copyBackwards(u8, e.buf[e.tick + l .. e.n + l], e.buf[e.tick..e.n]);
+        @memcpy(e.buf[e.tick..][0..l], bytes[0..l]);
+        e.tick += l;
+        e.n += l;
+    }
+    fn left(e: *Entry) void {
+        if (e.tick == 0) return;
+        e.tick -= 1;
+        while (e.tick > 0 and e.buf[e.tick] & 0xc0 == 0x80) e.tick -= 1;
+    }
+    fn keypress(e: *Entry, k: u32) Action {
+        if (e.message != null) return .cancel;
+        switch (k) {
+            4, 10 => return .submit,
+            21, 27 => {
+                if (e.n == 0) return .cancel;
+                e.n = 0;
+                e.tick = 0;
+            },
+            1, 0xf00d => e.tick = 0,
+            5, 0xf018 => e.tick = e.n,
+            0xf011 => e.left(),
+            0xf012 => if (e.tick < e.n) {
+                e.tick += std.unicode.utf8ByteSequenceLength(e.buf[e.tick]) catch unreachable;
+            },
+            23 => {
+                while (e.tick != 0) {
+                    e.left();
+                    if (e.tick == 0 or std.mem.findScalar(u8, " !\"#$%&'()*+,-./:;<=>?@`[\\]^{|}~", e.buf[e.tick - 1]) != null) break;
+                }
+                e.n = e.tick;
+            },
+            8 => {
+                const old = e.tick;
+                e.left();
+                std.mem.copyForwards(u8, e.buf[e.tick..], e.buf[old..e.n]);
+                e.n -= old - e.tick;
+            },
+            else => if (k >= 32 and k != 127 and (k & 0xff00) != 0xf000 and (k & 0xff00) != 0xf800 and k <= 0x10ffff) {
+                e.insert(@intCast(k));
+            },
+        }
+        return .edit;
+    }
+    fn box(im: Image, area: d.Rectangle, color: u32) void {
+        var r = area;
+        if (!d.rectclip(&r, im.r)) return;
+        var y = r.min.y;
+        while (y < r.max.y) : (y += 1) {
+            var x = r.min.x;
+            while (x < r.max.x) : (x += 1) im.put(Pt(x, y), color);
+        }
+    }
+    fn bounds(e: *Entry, font: *Font, screen: d.Rectangle) !d.Rectangle {
+        const w = try font.stringWidth(e.message orelse "Cmd ") + try font.stringWidth(e.buf[0..e.n]) + 8;
+        const h = font.height + 8;
+        const x = @min(screen.max.x - w, @max(screen.min.x, e.anchor.x - 4));
+        const y = @min(screen.max.y - h, @max(screen.min.y, e.anchor.y + 4 - h));
+        return d.insetrect(d.Rect(x, y, x + w, y + h), -2);
+    }
+    fn label(im: Image, font: *Font, p: *Point, text: Str, ink: u32) !void {
+        var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+        while (it.nextCodepoint()) |r| {
+            const g = try font.glyph(r) orelse continue;
+            g.render(im, p.*, im.r, ink);
+            p.x += g.advance;
+        }
+    }
+    fn draw(e: *Entry, font: *Font, im: Image) !void {
+        const r = try e.bounds(font, im.r);
+        box(im, r, 0x8888cc);
+        box(im, d.insetrect(r, 2), 0xe2e2f2);
+        var p = d.addpt(r.min, Pt(6, 6));
+        try label(im, font, &p, e.message orelse "Cmd ", 0x8888ccff);
+        if (e.message != null) return;
+        try label(im, font, &p, e.buf[0..e.tick], 0xff);
+        const bottom = p.y + font.height;
+        box(im, d.Rect(p.x - 1, p.y, p.x + 2, p.y + 3), 0);
+        box(im, d.Rect(p.x, p.y, p.x + 1, bottom), 0);
+        box(im, d.Rect(p.x - 1, bottom - 3, p.x + 2, bottom), 0);
+        try label(im, font, &p, e.buf[e.tick..e.n], 0xff);
+    }
+    fn mouse(e: *Entry, font: *Font, screen: d.Rectangle, p: Point, buttons: u32) !Action {
+        const r = try e.bounds(font, screen);
+        if (!d.ptinrect(p, r)) {
+            e.down = false;
+            return .edit;
+        }
+        if (buttons & 7 == 0) return if (e.down) .submit else .edit;
+        e.down = true;
+        var x = r.min.x + 6 + try font.stringWidth("Cmd");
+        if (e.message == null and p.x >= x) {
+            e.down = false;
+            x += try font.runeWidth(' ');
+            var it = std.unicode.Utf8View.initUnchecked(e.buf[0..e.n]).iterator();
+            e.tick = 0;
+            while (it.nextCodepoint()) |c| {
+                x += try font.runeWidth(c);
+                if (x > p.x) break;
+                e.tick = it.i;
+            }
+        }
+        return .edit;
+    }
+};
+
 pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return error.Usage;
     var editor = Editor{ .a = a };
@@ -317,16 +450,61 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
     defer win.close();
     var screen = try Image.init(a, d.Rect(0, 0, width, height), d.XRGB32);
     defer screen.deinit();
-    var cmd: std.ArrayList(u8) = .empty;
-    defer cmd.deinit(a);
+    const spec = env.get("font") orelse "*default*";
+    var font = Font.open(io, a, spec) catch try Font.open(io, a, "*default*");
+    defer font.deinit();
+    var entry: ?Entry = null;
     var dirty = true;
     while (true) {
         if (dirty) {
             editor.present(screen);
+            if (entry) |*e| try e.draw(&font, screen);
             try win.present(screen);
             dirty = false;
         }
-        switch (try win.event()) {
+        const event = try win.event();
+        if (entry) |*e| {
+            const action: ?Entry.Action = switch (event) {
+                .key => |k| e.keypress(k),
+                .mouse => |m| blk: {
+                    editor.last = Pt(m.x, m.y);
+                    if (m.buttons & 7 == 0 and !e.down) continue;
+                    break :blk try e.mouse(&font, screen.r, editor.last, m.buttons);
+                },
+                else => null,
+            };
+            if (action) |act| {
+                dirty = true;
+                if (act == .edit) continue;
+                if (act == .submit and e.n > 0) {
+                    const text = e.buf[0..e.n];
+                    if (std.mem.eql(u8, text, "q")) return 0;
+                    const path = std.mem.trimStart(u8, text[1..], " \t");
+                    if (path.len != 0) {
+                        const result = switch (text[0]) {
+                            'r' => editor.load(io, path),
+                            'w' => editor.write(io, path),
+                            '<', '>', '|' => editor.pipeline(io, env, text[0], path),
+                            else => {},
+                        };
+                        result catch |err| {
+                            entry = .{ .anchor = editor.last, .message = switch (err) {
+                                error.FileNotFound => "No such file or directory",
+                                else => @errorName(err),
+                            } };
+                            continue;
+                        };
+                        if (text[0] == 'r' or text[0] == 'w') {
+                            filename.clearRetainingCapacity();
+                            try filename.appendSlice(a, path);
+                        }
+                    }
+                }
+                entry = null;
+                continue;
+            }
+        }
+        switch (event) {
             .close => return 0,
             .ignored => if (win.takeResize()) |dims| {
                 const next = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
@@ -336,48 +514,11 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                 dirty = true;
             },
             .expose => try win.present(screen),
-            .mouse => |m| if (cmd.items.len == 0) {
+            .mouse => |m| {
                 dirty = try editor.mouse(Pt(m.x, m.y), m.buttons);
             },
             .key => |key| {
-                if (cmd.items.len > 0) {
-                    switch (key) {
-                        27 => cmd.clearRetainingCapacity(),
-                        8, 127 => {
-                            _ = cmd.pop();
-                        },
-                        10 => {
-                            const path = std.mem.trim(u8, cmd.items[1..], " \t");
-                            if (path.len != 0) {
-                                const op = cmd.items[0];
-                                const result = switch (op) {
-                                    'r' => editor.load(io, path),
-                                    'w' => editor.write(io, path),
-                                    else => editor.pipeline(io, env, op, path),
-                                };
-                                result catch |err| {
-                                    try win.label(@errorName(err));
-                                    cmd.clearRetainingCapacity();
-                                    continue;
-                                };
-                                if (op == 'r' or op == 'w') {
-                                    filename.clearRetainingCapacity();
-                                    try filename.appendSlice(a, path);
-                                }
-                                dirty = true;
-                            }
-                            cmd.clearRetainingCapacity();
-                        },
-                        32...126 => if (cmd.items.len < 4096) try cmd.append(a, @intCast(key)),
-                        else => {},
-                    }
-                } else switch (key) {
-                    'q', 127 => return 0,
-                    '<', '>', '|' => try cmd.appendSlice(a, &.{ @intCast(key), ' ' }),
-                    'w', 'r' => {
-                        try cmd.appendSlice(a, &.{ @intCast(key), ' ' });
-                        try cmd.appendSlice(a, filename.items);
-                    },
+                switch (key) {
                     '0'...'9' => editor.brush = @intCast(key - '0'),
                     'f' => editor.brush = 10,
                     'u' => editor.undo(),
@@ -388,10 +529,9 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                         editor.zoom = 1;
                         editor.center();
                     },
-                    else => continue,
+                    else => entry = Entry.start(editor.last, key, filename.items),
                 }
-                try win.label(if (cmd.items.len == 0) "paint" else cmd.items);
-                dirty = cmd.items.len == 0;
+                dirty = true;
             },
         }
     }
@@ -444,4 +584,41 @@ test "odd and narrow window resizes preserve the canvas center and palette bound
         }
         e.present(canvas);
     }
+}
+
+test "Cmd editing keeps UTF-8 boundaries and requires confirmation for q" {
+    const t = std.testing;
+    var e = Entry.start(Pt(80, 50), 'w', "λ.png");
+    try t.expectEqualStrings("w λ.png", e.buf[0..e.n]);
+    _ = e.keypress(1);
+    for (0..3) |_| _ = e.keypress(0xf012);
+    try t.expectEqual(4, e.tick);
+    _ = e.keypress(8);
+    _ = e.keypress('漢');
+    try t.expectEqualStrings("w 漢.png", e.buf[0..e.n]);
+    _ = e.keypress(0xf011);
+    try t.expectEqual(2, e.tick);
+    _ = e.keypress(5);
+    _ = e.keypress(23);
+    try t.expectEqualStrings("w 漢.", e.buf[0..e.n]);
+    try t.expectEqual(.edit, e.keypress(27));
+    try t.expectEqual(.cancel, e.keypress(27));
+    e = Entry.start(Pt(10, 20), 127, "");
+    try t.expectEqualStrings("q", e.buf[0..e.n]);
+    try t.expectEqual(.submit, e.keypress(10));
+}
+
+test "Cmd fits the window, accepts a mouse caret and submits on the label" {
+    const t = std.testing;
+    var f = try Font.openAt(t.io, t.allocator, "src", "*default*");
+    defer f.deinit();
+    var e = Entry.start(Pt(360, 250), '>', "");
+    const area = d.Rect(0, 0, 400, 300);
+    const r = try e.bounds(&f, area);
+    try t.expectEqual(d.Rect(345, 229, 402, 256), r);
+    _ = try e.mouse(&f, area, Pt(388, 240), 1);
+    try t.expectEqual(0, e.tick);
+    try t.expectEqual(.edit, try e.mouse(&f, area, Pt(388, 240), 0));
+    _ = try e.mouse(&f, area, Pt(355, 240), 1);
+    try t.expectEqual(.submit, try e.mouse(&f, area, Pt(355, 240), 0));
 }

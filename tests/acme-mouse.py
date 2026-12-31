@@ -6,6 +6,7 @@ import runpy
 import shutil
 import subprocess as sp
 import time
+import zlib
 
 fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
 check = fixture["check"]
@@ -152,7 +153,42 @@ def background_paint(screen, cmd, cwd, env):
         check(image.color(x, y) == "ffffff", "Missing blank Paint canvas")
         screen.click(1, x, y)
         check(screen.snapshot("paint-dot").color(x, y) == "000000", "Paint did not draw")
-        screen.type("q")
+        # Cmd follows the original eenter geometry with the 9x15 font.
+        def popup(name, text):
+            width = 12 + 9 * (4 + len(text))
+            for _ in range(40):
+                shot = screen.snapshot(name)
+                if shot.row(x-6, y-21, width) == bytes.fromhex("8888cc") * width:
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError("Paint Cmd popup did not fit " + text)
+            check(shot.color(x-3,y-18) == "e2e2f2", "Missing Cmd background")
+            check(shot.color(x+width-12,y-9) == "000000", "Missing Cmd caret")
+            check(bytes.fromhex("000000") in shot.row(x+36,y-9,width-48), "Missing Cmd text")
+
+        screen.type(">")
+        popup("paint-first", ">")
+        command = "> topng > paint_drawing.png"
+        screen.type(command[1:])
+        popup("paint-cmd", command)
+        screen.type("\n")
+        png = cwd / "paint_drawing.png"
+        for _ in range(80):
+            if png.exists() and png.read_bytes().endswith(b"IEND\xaeB`\x82"):
+                break
+            time.sleep(.1)
+        data = png.read_bytes()
+        check(data.startswith(b"\x89PNG\r\n\x1a\n"), "Invalid PNG signature")
+        pos, chunks = 8, []
+        while pos < len(data):
+            size = int.from_bytes(data[pos:pos+4], "big")
+            if data[pos+4:pos+8] == b"IDAT":
+                chunks.append(data[pos+8:pos+8+size])
+            pos += size+12
+        check(zlib.decompress(b"".join(chunks)), "PNG has no pixel data")
+        check(screen.snapshot("paint-export").color(x,y) == "000000", "Popup damaged canvas")
+        screen.type("q\n")
         check(shell.wait(timeout=10) == 0, "Background Paint failed")
         print("Interactive rc ran paint &, accepted input and waited for Paint")
     finally:

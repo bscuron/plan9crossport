@@ -299,6 +299,7 @@ int main(int argc, char **argv){
                 key(d,w,'w');
                 key(d,w,0xff0d);
                 key(d,w,'q');
+                key(d,w,0xff0d);
                 XSync(d,False);
                 return 0;
             }
