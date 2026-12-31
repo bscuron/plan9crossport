@@ -352,7 +352,7 @@ const Text = struct {
         try g.layout(t);
     }
     fn commitLines(t: *Text, session: anytype) !void {
-        const n = (std.mem.lastIndexOfScalar(u21, t.input.items, '\n') orelse return) + 1;
+        const n = (std.mem.lastIndexOfAny(u21, t.input.items, &.{ 4, '\n' }) orelse return) + 1;
         try t.submit(session, n);
     }
     fn submit(t: *Text, session: anytype, n: usize) !void {
@@ -391,10 +391,6 @@ const Text = struct {
         for (begin..stop) |i| try utf.write(&bytes.writer, t.rune(i));
         return bytes.toOwnedSlice();
     }
-    fn commit(t: *Text, session: anytype) !void {
-        try t.submit(session, t.input.items.len);
-        t.cursor = t.output.items.len;
-    }
     fn localKey(t: *const Text, k: u32, cooked: bool) bool {
         if (cooked) return true;
         // ConPTY needs console navigation sequences. On Unix wkeyctl
@@ -408,7 +404,7 @@ const Text = struct {
     }
     fn key(t: *Text, session: anytype, k: u32, local: bool, rows: usize) !void {
         if (!local) {
-            if (!windows and t.input.items.len != 0) try t.commit(session);
+            if (!windows and t.input.items.len != 0) try t.submit(session, t.input.items.len);
             const seq: ?Str = if (!windows) null else switch (k) {
                 0xf011 => "\x1b[D",
                 0xf012 => "\x1b[C",
@@ -486,11 +482,6 @@ const Text = struct {
         }
         const stop = if (history) 0 else t.output.items.len;
         switch (k) {
-            4 => {
-                if (history) return t.insert(4);
-                try t.commit(session);
-                try session.send("\x04");
-            },
             8 => if (t.cursor > stop) t.erase(t.cursor - 1, t.cursor),
             21, 23 => {
                 var start = t.cursor;
@@ -502,8 +493,8 @@ const Text = struct {
                 while (start > stop and t.rune(start - 1) != '\n' and (k == 21 or word(t.rune(start - 1)))) start -= 1;
                 t.erase(start, t.cursor);
             },
-            10 => {
-                try t.insert('\n');
+            4, 10 => {
+                try t.insert(@intCast(k));
                 if (!history and !t.hold) try t.commitLines(session);
             },
             3, 9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
@@ -1226,7 +1217,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 } else if (editing and (k == 6 or k == 0xf014)) {
                     editor.complete(&text, .cwd()) catch {};
                 } else {
-                    if (editing and text.anchor != text.end and (k == 3 or k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
+                    if (editing and text.anchor != text.end and (k == 3 or k == 4 or k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
                         editor.capture(&text) catch {};
                         text.cut();
                     }
