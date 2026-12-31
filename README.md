@@ -220,6 +220,7 @@ are separate processes and require an installation of their own.
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
+| `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vsv] [-b size] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
@@ -442,6 +443,10 @@ optional match with group zero spanning the entire leftmost longest match.
 captures in UTF-8 replacements.
 
 ## Verification
+
+Run `sh tests/venti.sh` on Unix to exercise local arena creation, serving,
+copying a VAC archive between stores and reopening read-only. It uses
+temporary regular files and Unix sockets and requires no external service.
 
 Run `sh tests/compare.sh` from the project root for optional output and exit status comparisons.
 It expects a built plan9port at `../plan9port` or the directory named by
