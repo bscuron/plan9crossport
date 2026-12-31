@@ -81,3 +81,30 @@ unmatched unlock terminated the isolated reference Acme. The port keeps
 returning explicit errors for unbalanced unlock and a second lock from
 the same connection. Invalid control characters in a name leave the old
 file name intact.
+
+## FS-16 and FS-17 win
+
+Run `python3 tests/acme-win.py "$PLAN9"` and repeat with the Zig install
+prefix. Both sessions use private Xvfb, a private namespace and a shell
+that reads lines and responds with got- followed by the line. After typing
+ab and triggering delay output, installed win showed delay before ab.
+Typing cd and Enter then produced got-abcd. B2 on run and Send on a
+selection each added run and got-run to the transcript. Before the fix,
+the port appended delay after ab, dropped the rest of the line and
+showed the B2 response without the clicked command. Send then appended
+run without delivering it to the child. Both implementations now pass
+the same byte-for-byte transcript checks.
+
+## FS-02 local openfd
+
+I ran tests/acme-openfd.py with a fresh scratch window in a private
+namespace, first against installed Acme on Xvfb and then against the port.
+Both returned Ropenfd followed by a Unix descriptor. The same walk fid
+could immediately be reused. The test reads and appends to body, reads
+rdsel, replaces wrsel with UTF-8, receives an event after opening event
+read/write, and reads a descriptor after disconnecting the 9P client.
+
+The Acme service now handles descriptor transfer on supported Unix
+platforms. Windows clients still use ordinary 9P requests. The transport
+test in src/openfd.zig checks the separate control byte and that the
+received descriptor is usable. tests/acme.sh runs the service test.

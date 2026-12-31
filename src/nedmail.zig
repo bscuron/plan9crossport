@@ -13,7 +13,10 @@ const eq = struct {
     }
 }.same;
 pub fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Message {
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/mbox", .{service}, 0);
+    return remoteBox(io, a, env, user, service, "mbox");
+}
+pub fn remoteBox(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: Str) ![]Message {
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ service, name }, 0);
     var listing = Io.Writer.Allocating.init(a);
     const status = try @import("client.zig").run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "ls", "--", path }, &listing.writer);
     if (status != 0) return error.MailboxUnavailable;
@@ -23,8 +26,11 @@ pub fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Mes
     std.mem.sort(usize, ids.items, {}, std.sort.asc(usize));
     var messages: std.ArrayList(Message) = .empty;
     for (ids.items) |id| {
-        const msgpath = try std.fmt.allocPrint(a, "{s}/{d}", .{ path, id });
-        var message = try Message.parse(a, try mail.load(io, a, env, msgpath), 0);
+        const msgpath = try std.fmt.allocPrintSentinel(a, "{s}/{d}/rawunix", .{ path, id }, 0);
+        var raw = Io.Writer.Allocating.init(a);
+        const read_status = try @import("client.zig").run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "read", "--", msgpath }, &raw.writer);
+        if (read_status != 0) return error.MessageUnavailable;
+        var message = try Message.parse(a, raw.written(), 0);
         message.remote_id = id;
         try messages.append(a, message);
     }

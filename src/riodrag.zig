@@ -15,12 +15,47 @@ right: bool = false,
 top: bool = false,
 bottom: bool = false,
 last: ?Rect = null,
+hints: Hints = .{},
+border: i32 = 4,
+
+pub const Hints = struct {
+    min: Point = .{ .x = 0, .y = 0 },
+    max: Point = .{ .x = 65535, .y = 65535 },
+    step: Point = .{ .x = 1, .y = 1 },
+
+    fn pair(data: []const u8, offset: usize) Point {
+        return .{ .x = std.math.clamp(@as(i32, @bitCast(X.word(data, offset))), 0, 65535), .y = std.math.clamp(@as(i32, @bitCast(X.word(data, offset + 4))), 0, 65535) };
+    }
+    pub fn parse(data: []const u8) Hints {
+        var h = Hints{};
+        if (data.len < 60) return h;
+        const flags = X.word(data, 0);
+        // rio uses PBaseSize in preference to PMinSize for both
+        // the minimum and the origin of the resize grid.
+        if (flags & 256 != 0 and data.len >= 68) h.min = pair(data, 60) else if (flags & 16 != 0) h.min = pair(data, 20);
+        if (flags & 32 != 0) h.max = pair(data, 28);
+        if (flags & 64 != 0) h.step = pair(data, 36);
+        return h;
+    }
+    fn snap(length: i32, min: i32, max: i32, step: i32, padding: i32) i32 {
+        const n = @max(0, length - padding - min);
+        return @min(max, min + n - @mod(n, @max(1, step))) + padding;
+    }
+    fn apply(h: Hints, r: *Rect, left: bool, top: bool, padding: i32) void {
+        const width = snap(r.width, h.min.x, h.max.x, h.step.x, padding);
+        const height = snap(r.height, h.min.y, h.max.y, h.step.y, padding);
+        if (left) r.x += r.width - width;
+        if (top) r.y += r.height - height;
+        r.width = width;
+        r.height = height;
+    }
+};
 
 pub fn begin(button: u8, from: Point, g: X.Message) Drag {
     const border: i32 = X.half(&g, 20);
     const original = Rect{ .x = X.signed(&g, 12), .y = X.signed(&g, 14), .width = X.half(&g, 16) + 2 * border, .height = X.half(&g, 18) + 2 * border };
     const direction = orientation(original, from);
-    return .{ .button = button, .from = from, .original = original, .left = direction == .nw or direction == .w or direction == .sw, .right = direction == .ne or direction == .e or direction == .se, .top = direction == .nw or direction == .n or direction == .ne, .bottom = direction == .sw or direction == .s or direction == .se };
+    return .{ .border = border, .button = button, .from = from, .original = original, .left = direction == .nw or direction == .w or direction == .sw, .right = direction == .ne or direction == .e or direction == .se, .top = direction == .nw or direction == .n or direction == .ne, .bottom = direction == .sw or direction == .s or direction == .se };
 }
 fn orientation(r: Rect, p: Point) cursors.Direction {
     return cursors.direction(p.x - r.x, p.y - r.y, r.width, r.height, corner);
@@ -38,7 +73,11 @@ pub fn onBorder(d: Drag, border: i32) bool {
     return x < 0 or y < 0 or x >= r.width - 2 * border or y >= r.height - 2 * border;
 }
 pub fn rect(d: Drag, p: Point) Rect {
-    var r = d.original orelse return .{ .x = @min(d.from.x, p.x), .y = @min(d.from.y, p.y), .width = @intCast(@abs(d.from.x - p.x)), .height = @intCast(@abs(d.from.y - p.y)) };
+    var r = d.original orelse {
+        var sweep = Rect{ .x = @min(d.from.x, p.x), .y = @min(d.from.y, p.y), .width = @intCast(@abs(d.from.x - p.x)), .height = @intCast(@abs(d.from.y - p.y)) };
+        d.hints.apply(&sweep, p.x < d.from.x, p.y < d.from.y, 2 * d.border);
+        return sweep;
+    };
     const dx = p.x - d.from.x;
     const dy = p.y - d.from.y;
     if (d.button == 3) {
@@ -53,6 +92,7 @@ pub fn rect(d: Drag, p: Point) Rect {
             r.height += r.y - p.y;
             r.y = p.y;
         } else if (d.bottom) r.height = p.y - r.y;
+        d.hints.apply(&r, d.left, d.top, 2 * d.border);
     }
     return r;
 }
@@ -63,13 +103,16 @@ pub fn init(w: *Window) !void {
     const gc = w.id + 17;
     for ([_]u32{ src, mask }) |id| try w.request(53, 1, &.{ id, w.root, 16 | (16 << 16) }, "");
     try w.request(55, 0, &.{ gc, src, 0 }, "");
-    for ([_]shapes.Shape{ shapes.target, shapes.aim, shapes.box }, 0..) |shape, index| {
+    for ([_]shapes.Shape{ shapes.target, shapes.aim, shapes.box, shapes.arrow }, 0..) |shape, index| {
         for ([_]u32{ src, mask }, [_][32]u8{ shape.fore, shape.mask }) |id, image| {
             var bits: [64]u8 = @splat(0);
             for (image, 0..) |byte, k| bits[(k / 2) * 4 + k % 2] = if (w.bitmap_msb) @bitReverse(byte) else byte;
             try w.request(72, 2, &.{ id, gc, 16 | (16 << 16), 0, 1 << 8 }, &bits);
         }
-        try w.request(93, 0, &.{ w.id + 12 + @as(u32, @intCast(index)), src, mask, 0, 0xffff0000, 0xffffffff, 7 | (7 << 16) }, "");
+        const cursor_id = if (index == 3) w.id + 33 else w.id + 12 + @as(u32, @intCast(index));
+        const hotspot: u32 = if (index == 3) 0 else 7 | (7 << 16);
+        try w.request(93, 0, &.{ cursor_id, src, mask, 0, 0xffff0000, 0xffffffff, hotspot }, "");
+        if (index == 3) try w.request(2, 0, &.{ w.root, 1 << 14, cursor_id }, "");
     }
     try w.request(60, 0, &.{gc}, "");
     for ([_]u32{ src, mask }) |id| try w.request(54, 0, &.{id}, "");

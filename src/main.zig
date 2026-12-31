@@ -289,6 +289,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .wmail => return @import("mail.zig").wmail(io, alloc, env, args),
         .@"upas/fs" => return @import("mailfs.zig").run(io, alloc, env, user, args, out),
         .msgcat => return @import("mail.zig").msgcat(io, alloc, env, args, out),
+        .Mail => return @import("acmemail.zig").run(io, alloc, env, user, args),
         .nedmail => return @import("nedmail.zig").run(io, alloc, env, user, args, out),
         .mail => if (args.len != 0 and !eq(args[0], "-f") and !eq(args[0], "-c") and !eq(args[0], "-r") and !eq(args[0], "-S") and !eq(args[0], "-n")) return @import("marshal.zig").run(io, alloc, env, user, args, out) else return @import("nedmail.zig").run(io, alloc, env, user, args, out),
         .spam, .unspam, .spambox, .unspambox, .isspam => return @import("mailfilter.zig").run(io, alloc, env, cmd, args, out),

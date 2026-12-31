@@ -6,6 +6,7 @@ const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const p = @import("ninep.zig");
 const lib = @import("lib9p.zig");
+const fdpass = @import("openfd.zig");
 const Msg = p.Message;
 const Range = @import("regexp.zig").Span;
 const zero = Range{ .start = 0, .end = 0 };
@@ -875,7 +876,13 @@ const Window = struct {
             } else if (eq(line, "mark") or eq(line, "nomark")) {
                 w.nomark = eq(line, "nomark");
                 w.join_next = false;
-            } else if (std.mem.startsWith(u8, line, "name ")) try w.changeName(h, line[5..]) else return error.BadControl;
+            } else if (std.mem.startsWith(u8, line, "name ")) {
+                // A name supplied by a 9P client is a label. Mail/mbox/
+                // and similar names do not indicate a directory listing.
+                const directory = w.isdir;
+                try w.changeName(h, line[5..]);
+                w.isdir = directory;
+            } else return error.BadControl;
         }
     }
     fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
@@ -1103,6 +1110,7 @@ const Host = struct {
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
     commands: Io.Group = .init,
+    descriptors: Io.Group = .init,
     active_commands: usize = 0,
     running: ?*Command = null,
     command_env: ?*const std.process.Environ.Map = null,
@@ -1194,6 +1202,7 @@ const Host = struct {
         var next = h.running;
         while (next) |job| : (next = job.next) job.control.stop(h.io);
         h.mutex.unlock(h.io);
+        h.descriptors.cancel(h.io);
         h.commands.cancel(h.io);
         for (h.body_defaults) |path| if (path) |name| h.a.free(name);
         h.clearCollection();
@@ -1450,7 +1459,7 @@ const Host = struct {
         }
         h.changed = true;
     }
-    fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
+    fn session(h: *Host, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
         var s = Session{ .h = h };
         defer {
             h.mutex.lockUncancelable(h.io);
@@ -1612,7 +1621,88 @@ const Session = struct {
             try lib.send(out, frame);
         }
     }
-    fn serve(s: *Session, in: *Io.Reader, out: *Io.Writer) !void {
+    // Once the reply is sent the client may reuse its fid or disconnect.
+    // A private session keeps the open state until the descriptor closes.
+    fn openDescriptor(s: *Session, t: *const Msg, end: *?Io.net.Stream) !Msg {
+        if (t.mode & ~@as(u8, 0x13) != 0) return failure("bad openfd mode");
+        const h = s.h;
+        const ends = fdpass.pair(h.io) catch return failure("cannot create socket pair");
+        var transferred = false;
+        defer if (!transferred) {
+            for (ends) |stream| stream.close(h.io);
+        };
+        var request = t.*;
+        request.kind = .Topen;
+        var reply = try s.dispatch(&request, h.io);
+        if (reply.kind != .Ropen) return reply;
+        const f = s.fids.fetchRemove(t.fid).?.value;
+        h.descriptors.concurrent(h.io, descriptor, .{ h, f, ends[0] }) catch {
+            s.drop(f);
+            return failure("cannot start openfd");
+        };
+        transferred = true;
+        end.* = ends[1];
+        reply.kind = .Ropenfd;
+        // The receiving process fills unixfd from SCM_RIGHTS.
+        return reply;
+    }
+    fn descriptor(h: *Host, fid: Fid, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(h.io);
+        var s = Session{ .h = h };
+        h.mutex.lockUncancelable(h.io);
+        s.fids.put(h.a, 1, fid) catch {
+            s.drop(fid);
+            h.mutex.unlock(h.io);
+            return;
+        };
+        h.mutex.unlock(h.io);
+        defer {
+            h.mutex.lockUncancelable(h.io);
+            defer h.mutex.unlock(h.io);
+            s.reset();
+            s.reply.deinit(h.a);
+        }
+        const mode = fid.mode.?;
+        if (mode == 0 and fid.node.kind != .event and fid.node.kind != .log)
+            return s.copyFromFid(stream) catch {};
+        // For a blocking event/log read, monitor the other direction so
+        // that closing the peer cancels the pending read and drops the fid.
+        var reader = if (mode != 1) h.io.concurrent(copyFromFid, .{ &s, stream }) catch return else null;
+        defer if (reader) |*task| task.cancel(h.io) catch {};
+        var offset: u64 = 0;
+        var buf: [1024]u8 = undefined;
+        while (true) {
+            var buffers = [_][]u8{&buf};
+            const n = stream.read(h.io, &buffers) catch return;
+            if (n == 0 or mode == 0) return;
+            try h.mutex.lock(h.io);
+            defer h.mutex.unlock(h.io);
+            const r = s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = buf[0..n], .offset = offset }, h.io) catch return;
+            if (r.kind != .Rwrite) return;
+            offset += n;
+        }
+    }
+    fn copyFromFid(s: *Session, stream: Io.net.Stream) !void {
+        const h = s.h;
+        defer stream.shutdown(h.io, .send) catch {};
+        var offset: u64 = 0;
+        var buffer: [lib.max_frame]u8 = undefined;
+        var out = stream.writer(h.io, &.{});
+        while (true) {
+            const n = blk: {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                const r = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .offset = offset, .count = lib.max_frame - 24 }, h.io);
+                if (r.kind != .Rread or r.data.len == 0) return;
+                @memcpy(buffer[0..r.data.len], r.data);
+                break :blk r.data.len;
+            };
+            try out.interface.writeAll(buffer[0..n]);
+            offset += n;
+        }
+    }
+    fn serve(s: *Session, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
+        const out = &stream.interface;
         const h = s.h;
         var input: [lib.max_frame]u8 = undefined;
         var output: [lib.max_frame]u8 = undefined;
@@ -1620,6 +1710,8 @@ const Session = struct {
         defer s.pending.deinit(h.a);
         defer if (worker) |*task| task.cancel(h.io) catch {};
         while (try lib.receive(in, input[0..s.limit])) |t| {
+            var descriptor_end: ?Io.net.Stream = null;
+            defer if (descriptor_end) |end| end.close(h.io);
             const frame = blk: {
                 try h.mutex.lock(h.io);
                 defer h.mutex.unlock(h.io);
@@ -1640,11 +1732,17 @@ const Session = struct {
                     },
                     else => {},
                 }
+                if (fdpass.supported and t.kind == .Topenfd) {
+                    var reply = try s.openDescriptor(&t, &descriptor_end);
+                    reply.tag = t.tag;
+                    break :blk try reply.encode(output[0..s.limit]);
+                }
                 break :blk try s.encodeReply(&t, &output);
             };
             try s.send_lock.lock(h.io);
             defer s.send_lock.unlock(h.io);
             try lib.send(out, frame);
+            if (fdpass.supported) if (descriptor_end) |end| try fdpass.send(stream, end);
         }
     }
     fn release(s: *Session, w: *Window) void {
