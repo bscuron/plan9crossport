@@ -11,6 +11,9 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 pub fn dial(io: Io, address: Str) !Io.net.Stream {
+    return dialService(io, address, "9fs");
+}
+pub fn dialService(io: Io, address: Str, default: Str) !Io.net.Stream {
     if (std.mem.startsWith(u8, address, "unix!")) {
         const endpoint = try Io.net.UnixAddress.init(address[5..]);
         return endpoint.connect(io);
@@ -18,9 +21,9 @@ pub fn dial(io: Io, address: Str) !Io.net.Stream {
     var fields = std.mem.splitScalar(u8, address, '!');
     const first = fields.next().?;
     const host = if (eq(first, "tcp")) fields.next() orelse return error.InvalidAddress else first;
-    const service = fields.next() orelse "9fs";
+    const service = fields.next() orelse default;
     if (fields.next() != null) return error.InvalidAddress;
-    const port: u16 = if (eq(service, "9fs")) 564 else try std.fmt.parseInt(u16, service, 10);
+    const port: u16 = if (eq(service, "9fs")) 564 else if (eq(service, "exportfs")) 17007 else try std.fmt.parseInt(u16, service, 10);
     const addr = Io.net.IpAddress.parse(host, port) catch {
         const dns = try Io.net.HostName.init(host);
         return dns.connect(io, port, .{ .mode = .stream });
