@@ -19,7 +19,10 @@ pub fn main(init: std.process.Init) !u8 {
     const name = if (@import("builtin").os.tag == .windows) std.fs.path.stem(file_name) else file_name;
     // libdraw launches DEVDRAW with its own client name in argv[0].
     if (argv.len == 3 and eq(argv[0], argv[1]) and eq(argv[2], "(devdraw)")) return @import("devdraw.zig").run(init.io, init.gpa, init.environ_map, &.{}, out);
-    if (argv.len > 1 and (eq(name, "9") or eq(name, "9term") or eq(name, "9.rc") or eq(name, "win")) and eq(argv[1], @import("pty.zig").helper)) return @import("pty.zig").attach(init.io, init.gpa, argv[2..]);
+    const pty = @import("pty.zig");
+    if (argv.len > 1 and (eq(name, "9") or eq(name, "9term") or eq(name, "9.rc") or eq(name, "win")) and
+        (eq(argv[1], pty.helper) or eq(argv[1], pty.login_helper)))
+        return pty.attach(init.io, init.gpa, init.environ_map, argv[2..], eq(argv[1], pty.login_helper));
     if (@import("builtin").os.tag == .macos) if (try @import("macapp.zig").launch(init, argv)) |result| return result;
     var command = @import("command.zig").lookupExecutable(if (argv.len > 0) argv[0] else "", name);
     var args = if (argv.len > 0) argv[1..] else argv;

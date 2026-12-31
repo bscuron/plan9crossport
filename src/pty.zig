@@ -10,6 +10,7 @@ const Env = std.process.Environ.Map;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
 pub const supported = os == .windows or os == .openbsd or os == .linux or os == .macos or os == .freebsd;
+pub const login_helper = "--9term-attach-login";
 pub const helper = "--9term-attach";
 pub const Size = extern struct { rows: u16, cols: u16, width: u16, height: u16 };
 fn ioctl(fd: posix.fd_t, request: u32, arg: usize) !void {
@@ -59,7 +60,7 @@ const Pair = struct {
         return pair;
     }
 };
-pub fn attach(io: Io, a: Alloc, args: []const [:0]const u8) !u8 {
+pub fn attach(io: Io, a: Alloc, env: *const Env, args: []const [:0]const u8, login: bool) !u8 {
     if (!supported or os == .windows) return error.UnsupportedPlatform;
     if (args.len == 0) return error.Usage;
     if (posix.errno(posix.system.setsid()) != .SUCCESS) return error.Session;
@@ -67,7 +68,26 @@ pub fn attach(io: Io, a: Alloc, args: []const [:0]const u8) !u8 {
     const argv = try a.alloc(Str, args.len);
     defer a.free(argv);
     for (args, 0..) |arg, i| argv[i] = arg;
-    return std.process.replace(io, .{ .argv = argv });
+    if (!login) return std.process.replace(io, .{ .argv = argv });
+    // A login shell sees a leading dash only in argv[0], never in the
+    // pathname used for exec. Keep all explicit command arguments intact.
+    const exe = args[0];
+    argv[0] = try std.fmt.allocPrint(a, "-{s}", .{exe});
+    defer a.free(argv[0]);
+    if (std.mem.indexOfScalar(u8, exe, '/') != null)
+        return std.process.replace(io, .{ .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe } }, .argv = argv });
+    var dirs = std.mem.splitScalar(u8, env.get("PATH") orelse "/bin:/usr/bin", ':');
+    var denied = false;
+    while (dirs.next()) |dir| {
+        const path = try std.fs.path.join(a, &.{ dir, exe });
+        defer a.free(path);
+        switch (std.process.replace(io, .{ .exe = .{ .explicit = .{ .dir = .cwd(), .path = path } }, .argv = argv })) {
+            error.FileNotFound, error.NotDir => continue,
+            error.AccessDenied => denied = true,
+            else => |err| return err,
+        }
+    }
+    return if (denied) error.AccessDenied else error.FileNotFound;
 }
 pub const Session = if (os == .windows) @import("conpty.zig").Session else PosixSession;
 const PosixSession = struct {
@@ -75,6 +95,9 @@ const PosixSession = struct {
     child: std.process.Child,
     io: Io,
     pub fn start(io: Io, a: Alloc, env: *const Env, self: Str, program: Str, command: []const [:0]const u8, size: Size) !Session {
+        return startShell(io, a, env, self, program, command, size, false);
+    }
+    pub fn startShell(io: Io, a: Alloc, env: *const Env, self: Str, program: Str, command: []const [:0]const u8, size: Size, login: bool) !Session {
         if (!supported) return error.UnsupportedPlatform;
         const pair = try Pair.open(io);
         errdefer pair.master.close(io);
@@ -92,8 +115,11 @@ const PosixSession = struct {
         try vars.put("TERM_PROGRAM", program);
         var argv: std.ArrayList(Str) = .empty;
         defer argv.deinit(a);
-        try argv.appendSlice(a, &.{ self, helper });
-        if (command.len == 0) try argv.append(a, env.get("SHELL") orelse "/bin/sh") else for (command) |arg| try argv.append(a, arg);
+        try argv.appendSlice(a, &.{ self, if (login) login_helper else helper });
+        if (command.len == 0) {
+            try argv.append(a, env.get("SHELL") orelse "/bin/sh");
+            if (login) try argv.appendSlice(a, &.{ "-i", "-l" });
+        } else for (command) |arg| try argv.append(a, arg);
         const slave: std.process.SpawnOptions.StdIo = .{ .file = pair.slave };
         const child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &vars, .stdin = slave, .stdout = slave, .stderr = slave });
         return .{ .master = pair.master, .child = child, .io = io };

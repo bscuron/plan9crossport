@@ -703,6 +703,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var env = try environment.clone(a);
     defer env.deinit();
     var size = Size{ .w = 740, .h = 440 };
+    var login = false;
     var cooked = false;
     var scroll = false;
     var i: usize = 0;
@@ -712,6 +713,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         if (std.mem.eql(u8, flags, "-")) break;
         for (flags, 0..) |c, j| switch (c) {
             'a' => {},
+            'l' => login = true,
             'w' => try env.put("PLAN9_RIO", "1"),
             's' => scroll = true,
             'c' => cooked = true,
@@ -768,7 +770,8 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         defer a.free(address);
         try env.put("text9term", address);
     } else try env.put("text9term", "");
-    var session = try pty.Session.start(io, a, &env, self, "9term", args[i..], .{ .cols = cols, .rows = rows, .width = size.w, .height = size.h });
+    const dimensions = pty.Size{ .cols = cols, .rows = rows, .width = size.w, .height = size.h };
+    var session = try pty.Session.startShell(io, a, &env, self, "9term", args[i..], dimensions, login);
     defer session.deinit();
     // An rc connected to ordinary pipes has no console driver to echo
     // completed lines. Keep the typed command in the scrollback ourselves.
