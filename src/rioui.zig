@@ -7,7 +7,7 @@ const HDC = win.HDC;
 const Wide = [*:0]const u16;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const menu_class = wide("Plan9RioMenu");
-pub const Ui = struct { desktop: u8, count: u8, active: ?HWND, hidden: []const HWND };
+pub const Ui = struct { desktop: u8, grey: bool, count: u8, active: ?HWND, hidden: []const HWND };
 const Point = extern struct { x: i32, y: i32 };
 const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
 const Class = extern struct {
@@ -89,6 +89,25 @@ fn fill(dc: HDC, r: Rect, color: u32) void {
     _ = SetDCBrushColor(dc, color);
     _ = FillRect(dc, &r, GetStockObject(18));
 }
+extern "gdi32" fn CreateDIBPatternBrushPt(*const anyopaque, u32) callconv(.winapi) ?Handle;
+extern "gdi32" fn DeleteObject(Handle) callconv(.winapi) i32;
+
+fn paintDesktop(dc: HDC, r: Rect, grey: bool) void {
+    if (grey) {
+        // BITMAPINFOHEADER and two bottom-up rows of 32-bit RGB pixels.
+        const white = 0xffffff;
+        const tile = [_]u32{
+            40,    4,     2, 1 | (32 << 16), 0, 32,    0,     0,     0, 0,
+            white, white, 0, white,          0, white, white, white,
+        };
+        if (CreateDIBPatternBrushPt(&tile, 0)) |brush| {
+            defer _ = DeleteObject(brush);
+            if (FillRect(dc, &r, brush) != 0) return;
+        }
+    }
+    fill(dc, r, 0x4d4d4d);
+}
+
 extern "gdi32" fn SetPixelV(HDC, i32, i32, u32) callconv(.winapi) i32;
 const Font = @import("font.zig").Font;
 threadlocal var menu_font: Font = undefined;
@@ -278,7 +297,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         var r: Rect = undefined;
         if (GetClientRect(host, &r) != 0) {
             if (GetDC(host)) |dc| {
-                fill(dc, r, 0x4d4d4d);
+                paintDesktop(dc, r, ui.grey);
                 _ = ReleaseDC(host, dc);
             }
         }

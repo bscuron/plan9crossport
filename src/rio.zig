@@ -350,10 +350,20 @@ const Manager = struct {
         try w.request(2, 0, &.{ w.root, 1 << 11, 0x18200c }, "");
         (X.Query{ .w = w, .a = m.a }).sync() catch return error.ManagerAlreadyRunning;
         defer m.cleanup() catch {};
-        if (!m.grey) {
-            try w.request(2, 0, &.{ w.root, 2, 0x777777 }, "");
-            try w.request(61, 0, &.{ w.root, 0, 0 }, "");
-        }
+        if (m.grey) {
+            // Tile the root with one staggered black dot per four pixels.
+            const tile = w.id + 6;
+            const gc = w.id + 7;
+            try w.request(53, 24, &.{ tile, w.root, 4 | (2 << 16) }, "");
+            try w.request(55, 0, &.{ gc, tile, 4, 0xffffff }, "");
+            try w.request(70, 0, &.{ tile, gc, 0, 4 | (2 << 16) }, "");
+            try w.request(56, 0, &.{ gc, 4, 0 }, "");
+            try w.request(64, 0, &.{ tile, gc, 0, 2 | (1 << 16) }, "");
+            try w.request(2, 0, &.{ w.root, 1, tile }, "");
+            try w.request(60, 0, &.{gc}, "");
+            try w.request(54, 0, &.{tile}, "");
+        } else try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
+        try w.request(61, 0, &.{ w.root, 0, 0 }, "");
         try Drag.init(w);
         try m.property(m.atoms.number, 6, m.count);
         try m.property(m.atoms.current, 6, 0);
@@ -387,9 +397,8 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (eq(arg, "-help") or eq(arg, "--help")) {
-            std.debug.print("usage: rio [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
-            if (@import("builtin").os.tag == .windows) std.debug.print(
-                "rio manages regular windows on this desktop, including already open applications.\n" ++
+            std.debug.print("usage: rio [-grey] [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
+            if (@import("builtin").os.tag == .windows) std.debug.print("rio manages regular windows on this desktop, including already open applications.\n" ++
                 "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
                 "On a border, drag with left or middle to resize, right to move.\n" ++
                 "Run 'rio restart' to switch to the first desktop and tile windows.\n" ++
@@ -414,7 +423,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             action = if (eq(arg, "exit")) .exit else .restart;
         } else return error.Usage;
     }
-    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a,env, term, font, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
+    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, env, term, font, grey, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var conn: Window = undefined;

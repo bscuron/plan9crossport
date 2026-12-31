@@ -363,7 +363,8 @@ desktop. Rio places a gray background behind applications and gives ordinary
 top-level windows a colored border. It finds windows that were open before
 startup and windows started by other programs. Explorer and the taskbar stay
 running. Minimized, maximized, owned, utility, shell and elevated windows may
-be skipped. The background covers the primary work area.
+be skipped. The background covers the primary work area. Use `-grey`
+for the original staggered black and white dot pattern.
 
 Hold the right mouse button on the background or in the text area of a
 terminal opened by rio. Release over a menu item.
@@ -847,6 +848,7 @@ To compare the Windows build to an installed X11 plan9port, set `PLAN9`
 to its installation root. Run both test sessions and generate a report with
 `sh tests/rio-parity.sh zig-out/windows zig-out/rio-tests`. An optional third
 argument gives the X11 menu font path for a second, pixel-exact check.
+Set `RIO_TEST_GREY=1` to exercise `-grey` on both desktops.
 Each run keeps its own screenshots and HTML reports in a fresh directory.
 
 For separate captures and a report at a fixed path, run the steps individually.
