@@ -276,3 +276,9 @@ The pinned fs.c and mbox.c also use bare addresses in per-header files
 and notification sender attributes, with spaces between addresses.
 Their replyto file falls back to From before Sender. The subject file
 preserves the encoded header value while info and header decode it.
+
+The pinned mbox.c distinguishes MIME-part headers from the full headers
+of an attached RFC 822 letter. tests/acme-mailfs.sh checks the two
+header namespaces, promotion of the letter's From and Subject to a
+bare wrapper, and retention of the last part of a truncated delivery.
+The private plumb UI case also still renders the expected mixed body.
