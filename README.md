@@ -227,6 +227,7 @@ are separate processes and require an installation of their own.
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
 | `quote1`, `quote2` | Find previous commands in the current window and rerun the latest match with rc |
 | `idiff` | Interactively merge two files with diff and rc |
+| `dial [-e] addr` | Connect standard input and output to a TCP or Unix socket |
 | `mnihongo` | Embed Japanese bitmap glyphs as PostScript masks in ditroff streams |
 | `ps`, `psu` | Show process status using host ps or Windows tasklist |
 | `kill`, `slay`, `start`, `stop` | Print proposed signal commands for matching user processes |
