@@ -107,10 +107,35 @@ next B at B 40,50
 .G2
 GRAPH
 compare_diagram grap -l
+cat >"$tmp/input" <<'GRAPH'
+.G1
+coord A x 1,100 y 1,100
+coord B x 1,10 y 1,10
+a=0.3
+ticks right in a at A 10,20 at B 1,2
+grid x from A 10 to 30 by 10 from B 1 to 3
+.G2
+GRAPH
+compare_diagram grap -l
 while IFS= read -r statement; do
     printf '.G1\ncoord x 0,100 y 0,100\n%s\n.G2\n' "$statement" >"$tmp/input"
     compare_diagram grap -l
 done <<'GRAPH'
+ticks bottom at 1,2 at 3,4
+ticks bottom at 2 "hi",4,6 at 7,8
+ticks top at 1,2 bottom at 5,6
+ticks left from 2 to 4 by 1 bottom at 3,6
+ticks bottom in .2 at 1,2 out .3 at 4,5
+ticks top in (1/10) at 1,2
+ticks top down .2 at 3,4 up .1 at 5,6
+ticks left off bottom at 0,1
+ticks bottom left off
+grid x dotted .05 at 1,2 dashed 0 at 2,3
+grid x dotted from 1 to 3 y dashed at 4 "Y",5 "other"
+grid x ticks off from 2 to 4 y from 5 to 6
+grid ticks off x from 2 to 4
+grid x up .5 at 2 "X" down .25 at 5 "Y"
+grid bottom right .3 from 1 to 3
 ticks bottom from 10 to 2 by - 2 "%.1f"
 ticks right from 64 to 1 by / 2 "r=%g"
 ticks bottom from 10 to 80 by * 2
