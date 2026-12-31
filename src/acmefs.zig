@@ -2348,6 +2348,53 @@ const View = struct {
         const minimum = @min(column_base, @divTrunc(width, @as(i32, @intCast(@max(1, widths.len)))));
         return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
+    fn resize(v: *View, next: Image) void {
+        const width = draw.Dx(next.r);
+        const height = draw.Dy(next.r);
+        const old_width = draw.Dx(v.target.r);
+        const old_height = draw.Dy(v.target.r);
+        // rowresize scales the right edge of each old column, then
+        // inserts the border. Keep the final edge at the desktop edge.
+        var widths = v.widths;
+        if (width != old_width and width >= 50 * v.ncol and old_width > 0) {
+            var left: i32 = 0;
+            for (0..v.ncol) |i| {
+                const remaining: i32 = @intCast(v.ncol - 1 - i);
+                const scaled: i32 = @intCast(@divTrunc(@as(i64, v.pane(i).max.x) * width, old_width));
+                const right = if (remaining == 0) width else std.math.clamp(scaled + border, left + 50, width - 50 * remaining);
+                widths[i] = right - left - column_base;
+                left = right;
+            }
+        }
+        // colresize scales the portion below each tag. Non-final bodies
+        // end on complete text lines. The last pane retains all slack.
+        for (0..v.ncol) |i| {
+            const s = v.stack(i);
+            if (s.len < 2) continue;
+            const min_height = v.headerHeight(0);
+            const reserved = min_height * @as(i32, @intCast(s.len + 1));
+            const old_free = old_height - reserved;
+            const new_free = height - reserved;
+            if (old_free <= 0 or new_free < 2 * min_height) continue;
+            const weights = v.host.layout.items(.measured);
+            var left = height - v.bodyTop(i) - min_height * @as(i32, @intCast(s.len));
+            for (s.windows[0 .. s.len - 1], 0..) |member, j| {
+                const old = draw.Dy(v.slot(i, member));
+                const extra: i32 = @intCast(@divTrunc(@as(i64, @max(0, old - min_height)) * new_free, old_free));
+                const tag_height = v.fileHeight(member);
+                const line = v.bodyFont(member).height;
+                const rows = @divTrunc(@max(0, min_height + extra - border - tag_height), line);
+                const used = if (rows == 0) 0 else rows * line + tag_height + border - min_height;
+                weights[j] = @min(used, left) * 10;
+                left -= @min(used, left);
+            }
+            weights[s.len - 1] = left * 10;
+            for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
+        }
+        v.widths = widths;
+        v.target.deinit();
+        v.target = next;
+    }
     fn hitColumn(v: *const View, x: i32) usize {
         for (1..v.visible()) |i| if (x < v.pane(i).min.x) return i - 1;
         return v.visible() - 1;
@@ -4817,8 +4864,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                 .expose => repaint = true,
                 .ignored => if (x.takeResize()) |size| {
                     const resized = try Image.init(h.a, draw.Rect(0, 0, size.w, size.h), draw.XRGB32);
-                    view.target.deinit();
-                    view.target = resized;
+                    view.resize(resized);
                     repaint = true;
                 },
             }
@@ -6151,6 +6197,32 @@ test "Acme square clicks grow, pack to tags and fill one column" {
             },
             else => try t.expectEqualSlices(*Window, &.{ last, middle, first }, v.stack(0).windows[0..3]),
         }
+    }
+}
+
+test "Acme resizing preserves complete rows and redistributes slack into the last pane" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const original = try h.create("one");
+    for (0..100) |_| try original.doc.body.appendSlice(a, "line\n");
+    v.initialLayout(false);
+    try v.execute(original, "Zerox");
+    const first = try v.current();
+    try v.execute(original, "Zerox");
+    const second = try v.current();
+    for ([_]i32{ 1024, 700, 800 }, [_]i32{ 712, 360, 600 }, [_]i32{ 613, 419, 478 }, [_]i32{ 367, 187, 292 }, [_]i32{ 520, 250, 385 }) |w, height, x, y1, y2| {
+        v.resize(try Image.init(a, draw.Rect(0, 0, w, height), draw.XRGB32));
+        try t.expectEqual(x, v.pane(1).min.x);
+        try t.expectEqual(y1, v.slot(0, first).min.y);
+        try t.expectEqual(y2, v.slot(0, second).min.y);
+        try t.expectEqual(height, v.slot(0, second).max.y);
+        try t.expectEqual(0, @mod(draw.Dy(v.bodyArea(0, first)), font.height));
     }
 }
 

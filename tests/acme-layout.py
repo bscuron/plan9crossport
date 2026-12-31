@@ -1,5 +1,6 @@
 """Check Acme layout against the same pixels on plan9port and the Zig port."""
 import argparse
+import ctypes as C
 from contextlib import contextmanager
 from pathlib import Path
 import runpy
@@ -70,6 +71,21 @@ def main(prefix):
         wait("zerox-again", lambda im: tags(im) == [34, 322, 460])
         screen.click(3, 24, 72)
         wait("opened", lambda im: tags(im) == [34, 172, 322, 460])
+
+    with acme(prefix, ["-W", "800x600", "-c2"], ["one"]) as (screen, wait):
+        screen.click(2, 28, 55)
+        wait("before-resize", lambda im: tags(im) == [34, 322])
+        screen.click(2, 28, 55)
+        wait("three-panes", lambda im: tags(im) == [34, 322, 460])
+        screen.move(50, 60)
+        window = C.c_ulong(screen.pointer_state()[2])
+        for width, height, col, y1, y2 in [(1024, 712, 613, 367, 520),
+                                           (700, 360, 419, 187, 250),
+                                           (800, 600, 478, 292, 385)]:
+            screen.x.XResizeWindow(screen.display, window, width, height)
+            screen.x.XSync(screen.display, 0)
+            wait(f"resize-{width}", lambda im: tags(im, height) == [34, y1, y2]
+                 and im.color(col-1, 18) == "000000" and im.color(col, 18) == "8888cc")
 
     with acme(prefix, ["-W", "800x600", "-c1"], [f"file{i}" for i in range(20)]) as (_, wait):
         wait("crowded", lambda im: len(tags(im)) == 20)
