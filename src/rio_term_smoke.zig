@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
     // Exercise both keyboard input and shell environment expansion. A shell
     // which never sees this line stays open and fails the timeout below.
     Sleep(700);
-    for ("if \"%TERM_PROGRAM%\"==\"9term\" exit\r") |c| {
+    for ("if (~ $TERM_PROGRAM 9term) exit\r") |c| {
         if (owner(term) != client or PostMessageW(term, 0x102, c, 0) == 0) return error.KeyFailed;
     }
     for (0..200) |_| {
@@ -71,5 +71,5 @@ pub fn main(init: std.process.Init) !void {
     } else return error.ShellDidNotExit;
     if (owner(manager) != pid or PostMessageW(manager, 0x111, 7, 0) == 0) return error.ExitFailed;
     if (WaitForSingleObject(rio.id.?, 5000) != 0 or !(try rio.wait(init.io)).success()) return error.RioFailed;
-    std.debug.print("rio default 9term and shell input passed\n", .{});
+    std.debug.print("rio default 9term and interactive rc input passed\n", .{});
 }

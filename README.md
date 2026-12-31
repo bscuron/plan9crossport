@@ -327,7 +327,8 @@ be skipped. The background covers the primary work area.
 
 Hold the right mouse button on the background and release over a menu item.
 Choose **New**, then drag with the right button from one corner of the desired
-window to the other. The default program is `9term`. The `-term` option sets a
+window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
+The `-term` option sets a
 different command line. **Move**, **Reshape**, **Hide** and **Delete** first
 ask you to pick a window with the right button. Delete requests a normal
 application close. Restore a hidden window by choosing its title from the menu.
@@ -782,7 +783,7 @@ without a namespace. Only the disposable Wine session and hosted CI desktop
 also run the rio tests. They start an independent client before rio, then test
 tiling, focus, hiding, restoration, desktop switching, client deletion and
 cleanup on exit. A second run opens the default 9term and sends a conditional
-exit command to cmd.exe. Wine results are separate from native Windows checks.
+exit command to rc. Wine results are separate from native Windows checks.
 
 On a Windows desktop, run `zig test src/win32_smoke.zig -luser32 -lgdi32`
 to check color order, scanline orientation, Unicode input, mouse events and
