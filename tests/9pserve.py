@@ -44,7 +44,7 @@ def transferred(path):
         return body.read()
 
 
-def exercise():
+def exercise(use_srv):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, NAMESPACE=tmp, HOME=tmp)
         ns = Path(tmp)
@@ -64,7 +64,11 @@ def exercise():
 
         try:
             start([nine, "ramfs"], "ramfs")
-            start(server + ["-c", f"unix!{ns}/ramfs", f"unix!{ns}/proxy"], "proxy")
+            if use_srv:
+                srv = [sys.argv[1]] if len(sys.argv) > 1 else [nine, "srv"]
+                start(srv + [f"unix!{ns}/ramfs", "proxy"], "proxy")
+            else:
+                start(server + ["-c", f"unix!{ns}/ramfs", f"unix!{ns}/proxy"], "proxy")
             payload = bytes(range(256)) * 73
             request("write", "ramfs/file", payload)
             assert request("readfd", "proxy/file") == payload
@@ -88,5 +92,9 @@ def exercise():
                 child.wait(timeout=5)
 
 
-exercise()
-print("9pserve openfd descriptor reads and writes passed")
+if len(sys.argv) == 1:
+    exercise(False)
+    exercise(True)
+else:
+    exercise(Path(sys.argv[1]).name.endswith("srv"))
+print("9P bridge openfd descriptor reads and writes passed")
