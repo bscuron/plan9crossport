@@ -654,11 +654,13 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     if (RegisterClassW(&cls) == 0) return error.RegisterFrame;
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
-    const default = try std.fmt.allocPrint(a, "\"{s}\\9.exe\" 9term", .{bin});
+    const default = try std.fmt.allocPrint(a, "\"{s}\\9.exe\" 9term \"{s}\\9.exe\" rc -i", .{ bin, bin });
     defer a.free(default);
     var vars = try env.clone(a);
     defer vars.deinit();
     try vars.put("PLAN9_RIO", "1");
+    // Windows PROMPT contains cmd.exe escapes such as $P$G.
+    if (term == null) try vars.put("prompt", "% ");
     const block = try vars.createWindowsBlock(a, .{});
     defer block.deinit(a);
     const dwm = LoadLibraryW(wide("dwmapi.dll"));
