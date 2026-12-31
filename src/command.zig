@@ -19,6 +19,7 @@ pub const Command = enum {
     graph,
     hoc,
     bc,
+    mapd,
     route,
     dc,
     cal,
