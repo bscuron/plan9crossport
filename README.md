@@ -249,7 +249,7 @@ are separate processes and require an installation of their own.
 | `B`, `E` | Open paths at an optional line through the original sam pipe, the graphical sam socket or plumber. E waits for the first file to change. |
 | `bundle` | Generate a self-extracting shell archive of text files |
 | `sam -d`, `ssam` | Apply addressed edits, substitutions, loops and undo across text buffers. Run explicit shell commands and selection filters with bundled rc |
-| `sam` | Resizable file and command panes. Graphical by default on Windows. Escape switches between commands and body editing. In the body, Ctrl-A/C/X/V select, copy, cut and paste. Ctrl-Z undoes, Ctrl-Y redoes and Ctrl-S saves. If another program changed the file, saving warns first. Save again to confirm that revision. Hold the middle button for editing or the right button to manage files |
+| `sam` | Resizable file and command panes. Graphical by default on Windows. Escape switches between commands and body editing. End multiline text with a period on its own line. Ctrl-G cancels pending input. In the body, Ctrl-A/C/X/V select, copy, cut and paste. Ctrl-Z undoes, Ctrl-Y redoes and Ctrl-S saves. If another program changed the file, saving warns first. Save again to confirm that revision. Hold the middle button for editing or the right button to manage files |
 | `samsave` | Save recovered editor text with a prompt or `-f` |
 | `web`, `osxvers` | Launch a browser for links or local files and report the macOS compiler flag |
 | `macargv` | Print file and URL arguments received through AppKit on macOS |
