@@ -110,6 +110,7 @@ def exercise(screen, env, cwd, manager, clients):
         first = (115, 145, 430, 515)
         check_outline(screen.drag(3, *first, "07-reshaping"), *first)
         shaped = capture("07-reshaped", second, first)
+        screen.terminal_button_three(shaped)
         screen.drag(3, 950, 100, 0, -16)
         time.sleep(.6)
         third = (170, 235, 315, 270)
