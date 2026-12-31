@@ -184,7 +184,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |
 | `src/cmd/idiff.c` | 1 | Pending |
-| `src/cmd/import.c` | 1 | Pending |
+| `src/cmd/import.c` | 1 | Partial (SSH import and export, -R remote helper, foreground only, diagnostics to stderr) |
 | `src/cmd/index` | 20 | Partial (make.index in memory. Standalone stages and intermediate files pending) |
 | `src/cmd/ip` | 50 | Pending |
 | `src/cmd/join.c` | 1 | Partial (implements documented -v, uses OpenBSD line length limit) |

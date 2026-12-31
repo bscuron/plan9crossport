@@ -32,6 +32,7 @@ pub const Command = enum {
     @"9p",
     @"9fs",
     srv,
+    import,
     @"9import",
     @"9pserve",
     pic,
