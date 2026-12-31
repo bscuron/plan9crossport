@@ -9,6 +9,7 @@ const Context = struct {
     out: *Io.Writer,
     svg: bool,
     tex: bool = false,
+    pen: i32 = 9,
     variables: layout.Variables = .{},
     macros: @import("pic/expand.zig").Definitions = .{},
     fn process(c: *Context, source: Str, name: Str, depth: usize) anyerror!void {
@@ -54,8 +55,12 @@ const Context = struct {
             var drawing = layout.Layout{ .a = c.a, .vars = &c.variables };
             try drawing.parse(&l, 0);
             if (drawing.objects.items.len != 0) {
-                const d = Device.init(c.out, &drawing, options, c.svg);
-                if (c.tex) try @import("pic/tpic.zig").render(d, drawing.objects.items) else if (c.svg) try @import("pic/svg.zig").render(d, drawing.objects.items) else try @import("pic/troff.zig").render(d, &drawing, line[3..], ending, n + 1);
+                if (c.tex) {
+                    try @import("pic/tpic.zig").render(c.out, &drawing, options, &c.pen);
+                } else {
+                    const d = Device.init(c.out, &drawing, options, c.svg);
+                    if (c.svg) try @import("pic/svg.zig").render(d, drawing.objects.items) else try @import("pic/troff.zig").render(d, &drawing, line[3..], ending, n + 1);
+                }
             }
             if (!c.svg and !c.tex) try c.out.print(".lf {d}\n", .{n + 1});
         }
@@ -116,4 +121,18 @@ test "tpic TeX specials use thousandths of an inch" {
     var c = Context{ .io = std.testing.io, .a = a, .out = &out.writer, .svg = false, .tex = true };
     try c.process(".PS\ncircle\n.PE\n", "-", 0);
     try std.testing.expect(std.mem.find(u8, out.written(), "\\special{ar 250 250 250 250 0.0 6.2832}") != null);
+}
+
+test "tpic carries the pen across pictures and expands dots to solid discs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var c = Context{ .io = std.testing.io, .a = a, .out = &out.writer, .svg = false, .tex = true };
+    try c.process(".PS\n.ps 14\nline dotted .1 right .2\n.PE\n.PS\nbox dashed\n.PE\n", "-", 0);
+    const text = out.written();
+    try std.testing.expectEqual(2, std.mem.count(u8, text, "\\special{pn 14}"));
+    try std.testing.expectEqual(3, std.mem.count(u8, text, "\\special{bk}"));
+    try std.testing.expect(std.mem.find(u8, text, "\\special{ar 100 -2147483648 7 7 0.0 6.2832}") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\\special{pa 99 500}\\special{pa 150 500}") != null);
 }
