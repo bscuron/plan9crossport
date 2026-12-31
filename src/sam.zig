@@ -103,7 +103,10 @@ const Editor = struct {
     limit: ?Range = null,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
-    history: std.ArrayList(struct { text: Str, dot: Range }) = .empty,
+    owner: ?*Menu = null,
+    history: std.ArrayList(Snapshot) = .empty,
+    redo: std.ArrayList(Snapshot) = .empty,
+    saved_name: ?Str = null,
     quiet: bool = true,
     substitution: ?Range = null,
     scratch: Alloc = std.heap.page_allocator,
@@ -111,7 +114,42 @@ const Editor = struct {
     io: ?Io = null,
     name: Str = "",
     saved: ?Str = null,
+    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize };
+    fn snapshot(e: *Editor, dot: Range, serial: usize) Snapshot {
+        return .{ .text = e.text, .name = e.name, .dot = dot, .mark = e.mark, .serial = serial };
+    }
+    fn checkpoint(e: *Editor, dot: Range) !void {
+        try e.history.append(e.a, e.snapshot(dot, if (e.owner) |menu| menu.serial else 0));
+        e.redo.clearRetainingCapacity();
+    }
+    fn latest(e: *Editor, forward: bool) ?usize {
+        const entry = (if (forward) e.redo else e.history).getLastOrNull() orelse return null;
+        return entry.serial;
+    }
+    fn restore(e: *Editor, forward: bool, serial: usize) !void {
+        const src = if (forward) &e.redo else &e.history;
+        const dest = if (forward) &e.history else &e.redo;
+        try dest.append(e.a, e.snapshot(e.dot, serial));
+        const target = src.pop().?;
+        e.text = target.text;
+        e.name = target.name;
+        e.dot = target.dot;
+        e.mark = target.mark;
+    }
+    fn undo(e: *Editor, forward: bool, n: usize) !void {
+        for (0..n) |_| {
+            const serial = e.latest(forward) orelse break;
+            // X and Y visit multiple buffers in one top-level command.
+            // Move those whose next history entry belongs to that command.
+            if (e.owner) |menu| {
+                for (menu.files.items) |other| if (other.latest(forward) == serial) {
+                    try other.restore(forward, serial);
+                };
+            } else try e.restore(forward, serial);
+        }
+    }
     fn dirty(e: *const Editor) bool {
+        if (e.saved_name) |name| if (!std.mem.eql(u8, name, e.name)) return true;
         return if (e.saved) |s| !std.mem.eql(u8, s, e.text) else true;
     }
     fn status(e: *Editor) void {
@@ -121,8 +159,9 @@ const Editor = struct {
         const io = e.io orelse return error.Command;
         if (cmd == 'n' or cmd == 'f') {
             if (cmd == 'f' and arg.len != 0 and !std.mem.eql(u8, arg, e.name)) {
+                try e.checkpoint(e.dot);
+                if (e.saved_name == null) e.saved_name = e.name;
                 e.name = arg;
-                e.saved = null;
             }
             e.status();
             return;
@@ -143,7 +182,10 @@ const Editor = struct {
                 std.debug.print("#{d}\n", .{runeCount(bytes)});
             }
             if (e.name.len == 0) e.name = path;
-            if (std.mem.eql(u8, path, e.name) and bytes.len == e.text.len) e.saved = e.text;
+            if (std.mem.eql(u8, path, e.name) and bytes.len == e.text.len) {
+                e.saved = e.text;
+                e.saved_name = e.name;
+            }
         } else {
             if (cmd == 'e' and e.dirty()) return error.Changed;
             const bytes = try cwd.readFileAlloc(io, path, e.a, .unlimited);
@@ -151,12 +193,13 @@ const Editor = struct {
                 if (!e.quiet) std.debug.print("#{d}\n", .{runeCount(bytes)});
                 try e.change(d, bytes);
             } else {
+                try e.checkpoint(e.dot);
                 e.text = bytes;
                 e.saved = bytes;
+                e.saved_name = path;
                 e.name = path;
                 e.dot = span(0, 0);
                 e.mark = e.dot;
-                e.history.clearRetainingCapacity();
                 e.status();
             }
         }
@@ -287,7 +330,7 @@ const Editor = struct {
             if (e.substitution.?.end >= pos) e.dot = span(start, result.written().len + (e.substitution.?.end - pos));
         }
         try result.writer.writeAll(e.text[pos..]);
-        try e.history.append(e.a, .{ .text = e.text, .dot = old });
+        try e.checkpoint(old);
         e.text = result.written();
         e.mark = span(@min(e.text.len, e.mark.start), @min(e.text.len, e.mark.end));
     }
@@ -344,12 +387,10 @@ const Editor = struct {
             },
             'u' => {
                 if (depth != 0) return error.Command;
-                for (0..try p.num(1)) |_| {
-                    const prev = e.history.pop() orelse break;
-                    e.text = prev.text;
-                    e.dot = prev.dot;
-                    e.mark = span(0, 0);
-                }
+                const forward = p.peek() == '-';
+                if (forward) _ = p.take();
+                p.skip();
+                try e.undo(forward, try p.num(1));
             },
             'g', 'v', 'x', 'y', 's' => {
                 if (cmd == 'x' and (p.peek() == 0 or script[script.len - p.s.len - 1] == ' ' or script[script.len - p.s.len - 1] == '\t')) {
@@ -456,6 +497,7 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     return command.written();
 }
 const Menu = struct {
+    serial: usize = 0,
     shell: Shell,
     a: Alloc,
     io: Io,
@@ -473,7 +515,7 @@ const Menu = struct {
     }
     fn create(m: *Menu, path: Str) !*Editor {
         const e = try m.a.create(Editor);
-        e.* = .{ .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .saved = "", .dot = span(0, 0) };
+        e.* = .{ .owner = m, .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .saved = "", .dot = span(0, 0) };
         var i: usize = 0;
         while (i < m.files.items.len and std.mem.lessThan(u8, m.files.items[i].name, path)) i += 1;
         try m.files.insert(m.a, i, e);
@@ -498,6 +540,7 @@ const Menu = struct {
         return false;
     }
     fn command(m: *Menu, line: Str) !void {
+        m.serial += 1;
         const op = line[0];
         const arg = std.mem.trim(u8, line[1..], " \t");
         switch (op) {
@@ -802,7 +845,8 @@ const Terminal = struct {
         if (t.typing == null) {
             var copy: std.ArrayList(u8) = .empty;
             try copy.appendSlice(e.a, e.text);
-            try e.history.append(e.a, .{ .text = e.text, .dot = e.dot });
+            t.menu.serial += 1;
+            try e.checkpoint(e.dot);
             t.typing = copy;
         }
         try t.typing.?.replaceRange(e.a, d.start, d.end - d.start, bytes);
@@ -898,9 +942,9 @@ const Terminal = struct {
                 if (data.len != 0) try t.insert(e, data);
                 t.typing = null;
             },
-            26, kb.Kcmd + 'z', 19, kb.Kcmd + 's' => {
+            26, kb.Kcmd + 'z', 25, kb.Kcmd + 'y', 19, kb.Kcmd + 's' => {
                 t.typing = null;
-                e.command(if (k == 26 or k == kb.Kcmd + 'z') "u" else "w") catch |err| try t.log.writer.print("?{s}\n", .{@errorName(err)});
+                t.menu.command(if (k == 26 or k == kb.Kcmd + 'z') "u" else if (k == 25 or k == kb.Kcmd + 'y') "u-1" else "w") catch |err| try t.log.writer.print("?{s}\n", .{@errorName(err)});
             },
             kb.Kpgup, kb.Kpgdown => {
                 t.typing = null;
@@ -923,7 +967,7 @@ const Terminal = struct {
         try t.reveal(e);
         return true;
     }
-    const edits = [_]Str{ "cut", "paste", "snarf", "look", "undo" };
+    const edits = [_]Str{ "cut", "paste", "snarf", "look", "undo", "redo" };
     const files = [_]Str{ "new", "close", "write" };
     fn openMenu(t: *Terminal, p: draw.Point, button: u32) !void {
         t.labels.clearRetainingCapacity();
@@ -959,6 +1003,7 @@ const Terminal = struct {
                 1 => 22,
                 2 => 3,
                 4 => 26,
+                5 => 25,
                 else => return,
             });
             return;
@@ -1228,4 +1273,39 @@ test "sam mouse menus edit, cancel, switch and protect dirty files" {
     try t.expectEqual(other, menu.current.?);
     try pick(&term, 4, 1);
     try t.expectEqual(e, menu.current.?);
+}
+
+test "sam undo and redo follow simultaneous edits without overwriting a newer branch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env }, .out = &log.writer };
+    const x = try menu.add("x");
+    const y = try menu.add("y");
+    menu.current = x;
+    x.loaded = true;
+    y.loaded = true;
+    x.quiet = true;
+    y.quiet = true;
+    try menu.command("X ,a/α/");
+    try menu.command("u");
+    try t.expect(!x.dirty() and !y.dirty());
+    try menu.command("u-");
+    try t.expectEqualStrings("α", x.text);
+    try t.expectEqualStrings("α", y.text);
+    menu.current = y;
+    try menu.command(",c/β/");
+    menu.current = x;
+    try menu.command("u");
+    try t.expect(!x.dirty());
+    try t.expectEqualStrings("β", y.text);
+    try menu.command("f foo");
+    try menu.command("u-1");
+    try t.expectEqualStrings("foo", x.name);
+    try menu.command("u");
+    try t.expectEqualStrings("x", x.name);
+    try t.expect(!x.dirty());
 }
