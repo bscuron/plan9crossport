@@ -145,15 +145,41 @@ pub const Pair = struct {
     meta: vt.Entry,
 
     pub fn open(c: *vt.Client, link: vt.Score) !Pair {
-        var root_buf: [vt.Root.size]u8 = undefined;
-        const root = try vt.Root.unpack(try c.read(link, vt.root_type, &root_buf));
-        if (!mem.eql(u8, root.kind, "vac")) return error.NotVac;
-        var buf: [120]u8 = undefined;
-        const b = try c.read(root.link, vt.dir_type, &buf);
-        vt.extend(vt.dir_type, &buf, b.len);
-        const p = Pair{ .data = try vt.Entry.unpack(buf[0..40]), .meta = try vt.Entry.unpack(buf[40..80]) };
-        if (p.data.kind < vt.dir_type or p.meta.kind >= vt.dir_type) return error.BadDirectory;
-        return p;
+        return (try readRoot(c, link)).pair;
+    }
+};
+
+const RootInfo = struct { pair: Pair, meta: [40]u8, blocksize: u32 };
+fn readRoot(c: *vt.Client, link: vt.Score) !RootInfo {
+    var root_buf: [vt.Root.size]u8 = undefined;
+    const root = try vt.Root.unpack(try c.read(link, vt.root_type, &root_buf));
+    if (!mem.eql(u8, root.kind, "vac")) return error.NotVac;
+    var buf: [120]u8 = undefined;
+    const b = try c.read(root.link, vt.dir_type, &buf);
+    vt.extend(vt.dir_type, &buf, b.len);
+    const p = Pair{ .data = try vt.Entry.unpack(buf[0..40]), .meta = try vt.Entry.unpack(buf[40..80]) };
+    if (p.data.kind < vt.dir_type or p.meta.kind >= vt.dir_type) return error.BadDirectory;
+    return .{ .pair = p, .meta = buf[80..120].*, .blocksize = root.blocksize };
+}
+
+/// Root metadata bounds the qid space when composing archives.
+pub const Archive = struct {
+    pair: Pair,
+    maxqid: u64,
+    blocksize: u32,
+
+    pub fn open(a: Alloc, c: *vt.Client, link: vt.Score) !Archive {
+        const root = try readRoot(c, link);
+        const meta = try vt.Entry.unpack(&root.meta);
+        var file = try vt.File.open(a, c, meta, max_block);
+        defer file.close(a);
+        const buf = try a.alloc(u8, meta.dsize);
+        defer a.free(buf);
+        const n = try file.readAt(0, buf);
+        const m = try Meta.init(buf[0..n]);
+        const d = try m.get(0);
+        if (!d.isDir()) return error.BadDirectory;
+        return .{ .pair = root.pair, .maxqid = d.qidmax orelse d.qid, .blocksize = root.blocksize };
     }
 };
 
@@ -246,8 +272,12 @@ pub const Builder = struct {
     data: std.ArrayList(u8) = .empty,
     meta: std.ArrayList(u8) = .empty,
     count: u32 = 0,
+    names: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn deinit(b: *Builder) void {
+        var names = b.names.keyIterator();
+        while (names.next()) |name| b.a.free(name.*);
+        b.names.deinit(b.a);
         b.data.deinit(b.a);
         b.meta.deinit(b.a);
     }
@@ -307,6 +337,9 @@ pub const Builder = struct {
 
     pub fn add(b: *Builder, dir: Dir, entry: vt.Entry, meta: ?vt.Entry) !void {
         if (!validName(dir.name) or dir.isDir() != (meta != null)) return error.BadDirectory;
+        if (b.names.contains(dir.name)) return error.DuplicateName;
+        try b.names.ensureUnusedCapacity(b.a, 1);
+        b.names.putAssumeCapacity(try b.a.dupe(u8, dir.name), {});
         var d = dir;
         d.index = b.count;
         d.gen = entry.gen;
@@ -369,6 +402,7 @@ test "VAC metadata orders prefixes, pages indexes and pads directory blocks" {
     defer b.deinit();
     const e = vt.Entry{ .psize = 500, .dsize = 512, .kind = 0 };
     for ([_]Str{ "a", "aa", "b", "cd", "e", "f", "g", "h", "i", "j", "k", "l", "m" }) |name| try b.add(.{ .name = name, .index = 0, .mode = 0o644 }, e, null);
+    try t.expectError(error.DuplicateName, b.add(.{ .name = "a", .index = 0, .mode = 0o644 }, e, null));
     const m = try Meta.init(b.meta.items[0..512]);
     try t.expectEqualStrings("aa", (try m.get(0)).name);
     try t.expectEqualStrings("a", (try m.get(1)).name);
