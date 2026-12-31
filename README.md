@@ -209,6 +209,7 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `disknfs [-LLRTr] image [udp!host!port]` | Serve a local ext2, FFS or HFS+ image over read-only NFSv3 |
 | `vbackup [-DiVnv] [-m name] [-M mountpoint] [-s seconds] disk [score]` | Back up an ext2, FFS or HFS+ image to Venti and print its mount record |
 | `vcat [-z] score` | Restore an image to stdout, leaving free blocks sparse in regular files unless given `-z` |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
@@ -240,7 +241,13 @@ under `bin/disk/`. The launcher also recognizes these paths, for example
 
 `plan9.sunrpc` supplies bounded XDR encoders and decoders, Sun RPC v2
 calls and replies, AUTH_SYS records and port mapper entries. Decoded
-slices borrow the original packet buffer.
+slices borrow the original packet buffer. `plan9.nfs3.dispatch` handles
+read-only NFSv3 and MOUNTv3 calls on a disk filesystem. `disknfs` serves
+these over loopback UDP, by default on 127.0.0.1 port 2049. Port 0
+chooses an ephemeral port. The startup line reports the root handle and
+resolved endpoint. `-LL` restricts requests to the first local source port.
+Use only on a trusted host. The server accepts client-supplied user and
+group IDs and maps ID zero to the anonymous user or group.
 
 `plan9.venti` packs and unpacks Venti roots and directory entries, including
 large block sizes and legacy empty files. The module also formats block
