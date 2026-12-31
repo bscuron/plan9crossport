@@ -388,7 +388,8 @@ pub fn calendar(io: Io, env: *const std.process.Environ.Map, argv: Args, out: *I
             const line = std.mem.sliceTo(raw, 0);
             for (dates[0..n]) |day| {
                 if (reminder(line[0..@min(line.len, 1023)], day, check_year)) {
-                    try out.print("{s}\n", .{line});
+                    try @import("utf.zig").writeFmtString(out, line);
+                    try out.writeByte('\n');
                     break;
                 }
             }
