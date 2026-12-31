@@ -528,3 +528,18 @@ for charset in unicode-be unicode-le utf1 big5 ujis jis-kanji ms-kanji gb2312 eu
 done
 printf '&eacute; &amp; &#x65e5; &#26412;\n' > "$tmp/input"
 compare tcs -f html
+
+cat > "$tmp/input" <<'HTML'
+<html><head><title>Stuff</title></head><body>
+<h1>Hello</h1><p>First <b>bold</b> word &amp; such.<br>Next.</p>
+<p>Second <a href="link">link</a>. Test<img src="pic" alt="alt">.</p>
+<hr><ul><li>One</li><li>Two</li></ul><p>End</p>
+<div>A</div><div>B</div>
+<table><tr><td>C</td><td>D</td></tr></table>
+<pre>abc  def
+ ghi</pre>tail</body></html>
+HTML
+compare htmlfmt
+compare htmlfmt -a
+compare htmlfmt -l 15
+compare htmlfmt -u https://host/dir/page

@@ -50,6 +50,7 @@ pub const Command = enum {
     delatex,
     cb,
     tcs,
+    htmlfmt,
     grep,
     g,
     wc,
