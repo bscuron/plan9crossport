@@ -388,6 +388,9 @@ printf "x=2; x^3\\nfor(i=1;i<5;i++) print i\\n" > "$tmp/input"
 compare bc
 compare bc -c
 compare bc -s
+printf 'define f(a[],i) {\na[i]=a[i]+10\nreturn(a[i])\n}\nx[2]=7\nf(x[],2)\nx[2]\n' > "$tmp/input"
+compare bc
+compare bc -c
 printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
 compare bc -l
 compare bc -cl

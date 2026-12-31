@@ -136,7 +136,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/auxstats` | 11 | Partial (OpenBSD, Linux and Windows collectors, load only on other BSDs and macOS) |
 | `src/cmd/awk` | 12 | Partial (printf widths, integer precision, flags and CONVFMT. Exact binary64 decimal rounding. Preflight validation of -safe scripts. Extreme precisions, regexp edge cases and diagnostics differ. Explicit shell commands use the host command interpreter) |
 | `src/cmd/basename.c` | 1 | Partial |
-| `src/cmd/bc.y` | 1 | Partial (array arguments, diagnostics, quoting, comments and input boundaries may differ) |
+| `src/cmd/bc.y` | 1 | Partial (array arguments and local arrays supported. Diagnostics, quoting, comments and input boundaries may differ) |
 | `src/cmd/bzip2` | 36 | Partial (bzip2 and bunzip2, encoder uses one frequency model, randomized blocks and debug traces pending) |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (skips lines over 8191 bytes, timezone limitations as for date, host diagnostics differ) |
@@ -150,7 +150,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/core.c` | 1 | Partial (ELF core summaries, Linux NT_PRPSINFO, COREDIR and newest-first listings. Other formats and non-core diagnostics pending) |
 | `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions or GMT fallback, native validation pending) |
 | `src/cmd/db` | 15 | Pending |
-| `src/cmd/dc.c` | 1 | Partial (rc batch escapes, pending diagnostic mode, negative bases and some macro and formatting edge cases) |
+| `src/cmd/dc.c` | 1 | Partial (stacked scalar and array registers, rc batch escapes, pending diagnostic mode, negative bases and some macro and formatting edge cases) |
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |

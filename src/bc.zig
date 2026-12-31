@@ -423,3 +423,33 @@ test "bc emits dc code and evaluates recursive functions and the math library" {
     try s.source(&math, "");
     try std.testing.expectEqualStrings(" 2 dsxs.\nlx 3 ^ps.\n.8414709848\n.1149034849\n3628800\n", out.written());
 }
+
+test "bc copies array arguments and restores recursive automatic arrays" {
+    const gpa = std.testing.allocator;
+    var input = Io.Reader.fixed(
+        \\define f(a[],i) {
+        \\auto b[]
+        \\b[0]=i
+        \\a[i]=a[i]+10
+        \\if(i<=1) return(a[i])
+        \\return(f(a[],i-1)+a[b[0]])
+        \\}
+        \\x[1]=3
+        \\x[2]=7
+        \\b[0]=99
+        \\f(x[],2)
+        \\x[1]
+        \\x[2]
+        \\b[0]
+        \\f(a[],2)
+        \\a[1]
+        \\
+    );
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var machine = Machine{ .io = std.testing.io, .gpa = gpa, .env = &std.process.Environ.Map.init(gpa), .stdin = &input, .out = &out.writer };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine };
+    try s.source(&input, "");
+    try std.testing.expectEqualStrings("30\n3\n7\n99\n20\n0\n", out.written());
+}
