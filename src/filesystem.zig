@@ -72,12 +72,46 @@ fn parse(cmd: Command, args: *Args) !Options {
     return opts;
 }
 
-fn mkdir(cwd: Io.Dir, io: Io, path: []const u8, opts: Options) !void {
+// Some stat backends collapse ENOTDIR into FileNotFound. On a
+// failure distinguish a missing component from a non-directory prefix.
+fn pathError(dir: Io.Dir, io: Io, path: []const u8, err: anyerror) anyerror {
+    if (err != error.FileNotFound) return err;
+    var parts = std.fs.path.componentIterator(path);
+    while (parts.next()) |part| {
+        if (part.path.len == path.len) break;
+        const info = dir.statFile(io, part.path, .{}) catch break;
+        if (info.kind != .directory) return error.NotDir;
+    }
+    return err;
+}
+
+fn fsMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.DirNotEmpty => "Directory not empty",
+        error.PathAlreadyExists => "File exists",
+        error.ReadOnlyFileSystem => "Read-only file system",
+        error.NameTooLong => "File name too long",
+        error.InvalidTime => "Invalid argument",
+        else => metadata.errorText(err),
+    };
+}
+
+fn mkdir(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, failed: *[]const u8) !void {
     const perm: Io.File.Permissions = if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(@intCast(opts.mode));
-    if (!opts.parents) return cwd.createDir(io, path, perm);
-    // Upstream -p accepts any existing final component.
-    if (cwd.statFile(io, path, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
-    _ = try cwd.createDirPathStatus(io, path, perm);
+    if (path.len == 0) return error.FileNotFound;
+    var parts = std.fs.path.componentIterator(path);
+    while (true) {
+        const part = if (opts.parents) (if (parts.next()) |entry| entry.path else return) else path;
+        failed.* = part;
+        // -p accepts any existing final component, including a regular file.
+        // A dangling link fails the existence test and then fails creation.
+        if (cwd.statFile(io, part, .{})) |_| {
+            if (!opts.parents) return error.AlreadyPresent;
+        } else |_| {
+            cwd.createDir(io, part, perm) catch |err| return pathError(cwd, io, part, err);
+        }
+        if (!opts.parents) return;
+    }
 }
 
 // A write-only file handle excludes directories. Request just the
@@ -156,15 +190,16 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
     for (args) |path| {
         switch (cmd) {
             .mkdir, .touch => {
-                const result = if (cmd == .mkdir) mkdir(Io.Dir.cwd(), io, path, opts) else touch(Io.Dir.cwd(), io, path, opts, stamp);
+                var failed: []const u8 = path;
+                const result = if (cmd == .mkdir) mkdir(Io.Dir.cwd(), io, path, opts, &failed) else touch(Io.Dir.cwd(), io, path, opts, stamp);
                 result catch |err| {
                     if (cmd == .mkdir) {
-                        if (err == error.PathAlreadyExists)
+                        if (err == error.AlreadyPresent)
                             std.debug.print("mkdir: {s} already exists\n", .{path})
                         else
-                            std.debug.print("mkdir: can't create {s}: {s}\n", .{ path, metadata.errorText(err) });
+                            std.debug.print("mkdir: can't create {s}: {s}\n", .{ failed, fsMessage(err) });
                     } else {
-                        std.debug.print("touch: {s}: cannot {s}: {s}\n", .{ path, if (opts.existing) "wstat" else "create", metadata.errorText(err) });
+                        std.debug.print("touch: {s}: cannot {s}: {s}\n", .{ path, if (opts.existing) "wstat" else "create", fsMessage(pathError(.cwd(), io, path, err)) });
                     }
                     status = 1;
                 };
@@ -172,9 +207,9 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
             .mtime, .fsize => {
                 const info = metadata.stat(io, Io.Dir.cwd(), path) catch |err| {
                     if (cmd == .mtime)
-                        std.debug.print("stat {s}: {s}\n", .{ path, metadata.errorText(err) })
+                        std.debug.print("stat {s}: {s}\n", .{ path, fsMessage(pathError(.cwd(), io, path, err)) })
                     else
-                        std.debug.print("dirstat {s}: {s}", .{ path, metadata.errorText(err) });
+                        std.debug.print("dirstat {s}: {s}", .{ path, fsMessage(pathError(.cwd(), io, path, err)) });
                     status = 1;
                     continue;
                 };
@@ -195,7 +230,8 @@ test "touch creates and updates without truncation" {
     defer tmp.cleanup();
     const cwd = tmp.dir;
     const path = "a/b/data";
-    try mkdir(cwd, io, std.fs.path.dirname(path).?, .{ .parents = true });
+    var failed: []const u8 = undefined;
+    try mkdir(cwd, io, std.fs.path.dirname(path).?, .{ .parents = true }, &failed);
     const stamp: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = 1234567890 * std.time.ns_per_s } };
     try std.testing.expectError(error.FileNotFound, touch(cwd, io, path, .{ .existing = true }, stamp));
     try touch(cwd, io, path, .{ .time = 1234567890 }, stamp);
@@ -209,6 +245,7 @@ test "touch creates and updates without truncation" {
 }
 
 fn removePath(dir: Io.Dir, io: Io, operand: []const u8, recursive: bool) !void {
+    if (operand.len == 0) return error.FileNotFound;
     const base = std.fs.path.basename(operand);
     if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return error.InvalidPath;
     const path = std.mem.trimEnd(u8, operand, if (@import("builtin").os.tag == .windows) "/\\" else "/");
@@ -242,7 +279,7 @@ pub fn rm(io: Io, argv: Args) u8 {
     for (args) |path| {
         removePath(.cwd(), io, path, recursive) catch |err| {
             if (force) continue;
-            std.debug.print("rm: {s}: {s}\n", .{ path, @errorName(err) });
+            std.debug.print("rm: {s}: {s}\n", .{ path, fsMessage(pathError(.cwd(), io, path, err)) });
             status = 1;
         };
     }
@@ -253,7 +290,8 @@ test "rm removes empty directories and only descends with -r" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
-    try mkdir(tmp.dir, io, "a/b", .{ .parents = true });
+    var failed: []const u8 = undefined;
+    try mkdir(tmp.dir, io, "a/b", .{ .parents = true }, &failed);
     try std.testing.expectError(error.InvalidPath, removePath(tmp.dir, io, "a/.", true));
     try std.testing.expectError(error.DirNotEmpty, removePath(tmp.dir, io, "a", false));
     try removePath(tmp.dir, io, "a/b", false);

@@ -44,3 +44,13 @@ for stamp in ("0", "-1", "-2", "0x10", "010", "4294967296", "1844674407370955161
     check("touch", "-t", stamp, "file", "new", "dir")
 check("touch", "-ct123", "missing", "file")
 check("touch", "-t123", "link")
+for args in (["missing", "file", "dir"], ["dir"], ["file/a"], ["file/"],
+             ["-f", "dir"], ["-rf", "missing"], ["-r", "link"], ["-r", "broken"],
+             ["-r", "dir"], ["--", "file"], [""], [], ["-bad"]):
+    check("rm", *args)
+for args in (["dir"], ["file/a"], ["no/x"], ["broken"], ["-p", "broken"],
+             ["-p", "file"], ["-p", "file/a/b"], ["-p", "a//b/c/"],
+             ["-pm700", "new/x/y"], ["-m755", "new", "dir"], ["-m1000", "bad"]):
+    check("mkdir", *args)
+for cmd in ("mtime", "fsize"):
+    check(cmd, "file/a", "file", "missing", "dir")

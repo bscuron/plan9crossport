@@ -243,6 +243,16 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     if (cwd / "copied data").exists():
         raise RuntimeError("rm left copied data behind")
 
+    run(nine, ["mkdir", "-p", "nested path/a/b"])
+    run(nine, ["mkdir", "-p", "nested path/a/b"])
+    failure = run(nine, ["rm", "missing", "nested path"], status=1)
+    if failure.stderr != (b"rm: missing: No such file or directory\n"
+                         b"rm: nested path: Directory not empty\n"):
+        raise RuntimeError(f"unexpected rm diagnostic: {failure.stderr!r}")
+    run(nine, ["rm", "-rf", "missing", "nested path"])
+    if (cwd / "nested path").exists():
+        raise RuntimeError("recursive rm left directories behind")
+
     def packet(tag, kind, body):
         return struct.pack(">IBB", 6 + len(body), tag, kind) + body
 
