@@ -184,3 +184,5 @@ with tempfile.TemporaryDirectory() as home:
                "f sub i sup 2", "x sub i sub j", "x sub i sup j sup k",
                "x sup 2 over y", "sqrt { x sup 2 + y }"]
     compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in scripts).encode())
+    integrals = ["int sub 0 sup inf x", "int sub alpha", "int sup n", "fat x + fat y"]
+    compare("eqn", data="".join(f".EQ\n{x}\n.EN\n" for x in integrals).encode())
