@@ -247,6 +247,20 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expectEqualStrings("New", created);
 }
 
+// File names are fully visible in Acme. A long native path can wrap
+// across several tag lines before the first body row.
+fn acmeBodyY(h: win.HWND, id: win.HANDLE) !isize {
+    for (0..100) |_| {
+        if (WaitForSingleObject(id, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        for (32..300) |y| {
+            if (GetPixel(dc, 14, @intCast(y)) == 0xeaffff) return @intCast((y + 2) << 16);
+        }
+    }
+    return error.MissingAcmeBody;
+}
+
 test "Acme middle-button command selection applies an addressed edit and saves Unicode text" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
@@ -264,11 +278,12 @@ test "Acme middle-button command selection applies an addressed edit and saves U
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
+    const body_y = try acmeBodyY(h, editor.id.?);
     // Sweep the first line with WM_MBUTTONDOWN, WM_MOUSEMOVE and
     // WM_MBUTTONUP, then confirm the Edit prompt and save with Ctrl-S.
-    try t.expect(PostMessageW(h, 0x207, 16, 17 | (50 << 16)) != 0);
-    try t.expect(PostMessageW(h, 0x200, 16, 280 | (50 << 16)) != 0);
-    try t.expect(PostMessageW(h, 0x208, 0, 280 | (50 << 16)) != 0);
+    try t.expect(PostMessageW(h, 0x207, 16, 17 | body_y) != 0);
+    try t.expect(PostMessageW(h, 0x200, 16, 280 | body_y) != 0);
+    try t.expect(PostMessageW(h, 0x208, 0, 280 | body_y) != 0);
     for ([_]u16{ 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, script ++ "λAlpha\r\n", "middle-button Edit");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
@@ -292,7 +307,7 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    const point = 20 | (50 << 16);
+    const point = 20 | try acmeBodyY(h, editor.id.?);
     try t.expect(PostMessageW(h, 0x204, 2, point) != 0);
     try t.expect(PostMessageW(h, 0x205, 0, point) != 0);
     try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
