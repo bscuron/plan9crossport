@@ -88,6 +88,10 @@ compare mtime "$tmp/input" "$tmp/created"
 cmp "$tmp/ref" "$tmp/got"
 test "$(wc -c < "$tmp/got")" -eq 119
 
+compare seq -w 0 .05 .1
+compare seq 3 -2 -1
+compare seq -f '%.2e%%' 1
+compare seq 999999 1000000
 compare ascii
 compare ascii -8b2
 compare ascii -n é

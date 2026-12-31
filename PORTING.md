@@ -230,7 +230,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/samterm` | 14 | Pending |
 | `src/cmd/scat` | 18 | Pending |
 | `src/cmd/sed.c` | 1 | Pending |
-| `src/cmd/seq.c` | 1 | Pending |
+| `src/cmd/seq.c` | 1 | Partial (finite values, single floating conversion, precision up to 200, rounding and input parsing may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |
 | `src/cmd/sha1sum.c` | 1 | Partial |
 | `src/cmd/sleep.c` | 1 | Partial |
