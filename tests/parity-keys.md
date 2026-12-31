@@ -13,3 +13,11 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   tag box where typing has no effect.
 - **KEY-04** In both editors typing `abcd` and pressing Escape made
   `rdsel` return exactly `abcd`. Typing `y` replaced that selection.
+- **KEY-06, KEY-17** Start with `Undo`, `Redo`, and `word def` on separate
+  lines. Insert `abcd` before `word`. In upstream Acme, middle-clicking
+  Undo removed all four letters. Redo restored and selected `abcd`.
+  Typing `k` and invoking Undo restored the selected `abcd`. Inserting
+  `abcd`, Enter and `xyz` before `word` instead, Undo removed only
+  `xyz`. The Zig tests check the same undo boundary, event delivery,
+  UTF-8 selections and undo past 1024 independent edits. Upstream's
+  history capacity was not measured.

@@ -279,7 +279,8 @@ with tempfile.TemporaryDirectory() as root:
     os.environ["tabstop"]="5"
     scratch=root+"/sample"
     open(scratch,"w").close()
-    p=subprocess.Popen([sys.argv[1],"acme","-c1","-arW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch])
+    # Keep keyboard focus on the 9P show target across window rearrangements.
+    p=subprocess.Popen([sys.argv[1],"acme","-c1","-abrW","800x600","-f","/mnt/font/Fixed/15/font","-F","/mnt/font/Fixed/30a/font",scratch])
     try:
         for _ in range(100):
             if os.path.exists(root+"/acme"): break
