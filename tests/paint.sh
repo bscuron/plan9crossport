@@ -43,6 +43,16 @@ int main(int argc, char **argv){
             Window w=wins[0];
             char *s=0;
             XFetchName(d,w,&s);
+            if(s && argc==2 && !strcmp(s,"9term")){
+                key(d,w,'a');
+                key(d,w,'c');
+                key(d,w,0xff51);
+                key(d,w,'b');
+                key(d,w,0xff53);
+                key(d,w,0xff0d);
+                XSync(d,False);
+                return 0;
+            }
             if(s && argc==2 && !strcmp(s,argv[1])){
                 XWindowAttributes a;
                 XGetWindowAttributes(d,w,&a);
@@ -117,4 +127,14 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             if p.poll() is None: p.kill()
             p.wait()
+    result=tmp+'/term'
+    cmd='test -t 0 && test -t 1 && test -t 2 && read word && echo "$TERM $termprog $word" > "$1"'
+    p=subprocess.Popen([sys.argv[1],"9term","-W","320x240","/bin/sh","-c",cmd,"sh",result])
+    try:
+        subprocess.run([sys.argv[2],"9term"],check=True,timeout=5)
+        assert p.wait(timeout=10)==0
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()
+    assert open(result).read()=='dumb 9term abc\n'
 PY

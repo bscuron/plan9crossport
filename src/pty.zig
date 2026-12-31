@@ -1,0 +1,117 @@
+// A terminal and its controlling child. Re-enter the Zig binary after spawn
+// so session setup runs in a fresh process, outside the fork/exec interval.
+const std = @import("std");
+const builtin = @import("builtin");
+const os = builtin.os.tag;
+const posix = std.posix;
+const Io = std.Io;
+const File = Io.File;
+const Env = std.process.Environ.Map;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+pub const supported = os == .openbsd or os == .linux or os == .macos or os == .freebsd;
+pub const helper = "--9term-attach";
+pub const Size = extern struct { rows: u16, cols: u16, width: u16, height: u16 };
+fn ioctl(fd: posix.fd_t, request: u32, arg: usize) !void {
+    if (posix.errno(posix.system.ioctl(fd, @bitCast(request), arg)) != .SUCCESS) return error.TerminalIoctl;
+}
+fn file(fd: c_int) File {
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+fn cloexec(f: File) !void {
+    if (posix.errno(posix.system.fcntl(f.handle, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC))) != .SUCCESS) return error.CloseOnExec;
+}
+const Pair = struct {
+    master: File,
+    slave: File,
+    fn open(io: Io) !Pair {
+        if (os == .linux) {
+            const master = try Io.Dir.cwd().openFile(io, "/dev/ptmx", .{ .mode = .read_write });
+            errdefer master.close(io);
+            var unlock: c_int = 0;
+            try ioctl(master.handle, posix.T.IOCSPTLCK, @intFromPtr(&unlock));
+            var number: c_uint = 0;
+            try ioctl(master.handle, posix.T.IOCGPTN, @intFromPtr(&number));
+            var buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "/dev/pts/{d}", .{number});
+            return .{ .master = master, .slave = try Io.Dir.cwd().openFile(io, name, .{ .mode = .read_write }) };
+        }
+        const pair = if (os == .openbsd) blk: {
+            const ptm = try Io.Dir.cwd().openFile(io, "/dev/ptm", .{ .mode = .read_write });
+            defer ptm.close(io);
+            var pt: extern struct { cfd: c_int, sfd: c_int, cn: [16]u8, sn: [16]u8 } = undefined;
+            // PTMGET = _IOR('t', 1, struct ptmget)
+            try ioctl(ptm.handle, 0x40287401, @intFromPtr(&pt));
+            break :blk Pair{ .master = file(pt.cfd), .slave = file(pt.sfd) };
+        } else if (os == .macos or os == .freebsd) blk: {
+            const libc = struct {
+                extern "c" fn openpty(*c_int, *c_int, ?[*]u8, ?*const posix.termios, ?*const Size) c_int;
+            };
+            var m: c_int = undefined;
+            var s: c_int = undefined;
+            if (libc.openpty(&m, &s, null, null, null) != 0) return error.OpenPty;
+            break :blk Pair{ .master = file(m), .slave = file(s) };
+        } else return error.UnsupportedPlatform;
+        errdefer pair.master.close(io);
+        errdefer pair.slave.close(io);
+        try cloexec(pair.master);
+        try cloexec(pair.slave);
+        return pair;
+    }
+};
+pub fn attach(io: Io, a: Alloc, args: []const [:0]const u8) !u8 {
+    if (!supported) return error.UnsupportedPlatform;
+    if (args.len == 0) return error.Usage;
+    if (posix.errno(posix.system.setsid()) != .SUCCESS) return error.Session;
+    try ioctl(0, if (os == .linux) posix.T.IOCSCTTY else 0x20007461, 0);
+    const argv = try a.alloc(Str, args.len);
+    defer a.free(argv);
+    for (args, 0..) |arg, i| argv[i] = arg;
+    return std.process.replace(io, .{ .argv = argv });
+}
+pub const Session = struct {
+    master: File,
+    child: std.process.Child,
+    io: Io,
+    pub fn start(io: Io, a: Alloc, env: *const Env, self: Str, program: Str, command: []const [:0]const u8, size: Size) !Session {
+        if (!supported) return error.UnsupportedPlatform;
+        const pair = try Pair.open(io);
+        errdefer pair.master.close(io);
+        defer pair.slave.close(io);
+        try ioctl(pair.slave.handle, if (os == .linux) posix.T.IOCSWINSZ else 0x80087467, @intFromPtr(&size));
+        var attr = try posix.tcgetattr(pair.slave.handle);
+        attr.lflag.ICANON = true;
+        attr.lflag.ECHO = true;
+        attr.oflag.ONLCR = false;
+        try posix.tcsetattr(pair.slave.handle, .NOW, attr);
+        var vars = try env.clone(a);
+        defer vars.deinit();
+        try vars.put("TERM", "dumb");
+        try vars.put("termprog", program);
+        try vars.put("TERM_PROGRAM", program);
+        var argv: std.ArrayList(Str) = .empty;
+        defer argv.deinit(a);
+        try argv.appendSlice(a, &.{ self, helper });
+        if (command.len == 0) try argv.append(a, env.get("SHELL") orelse "/bin/sh") else for (command) |arg| try argv.append(a, arg);
+        const slave: std.process.SpawnOptions.StdIo = .{ .file = pair.slave };
+        const child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &vars, .stdin = slave, .stdout = slave, .stderr = slave });
+        return .{ .master = pair.master, .child = child, .io = io };
+    }
+    pub fn deinit(session: *Session) void {
+        session.master.close(session.io);
+        session.child.kill(session.io);
+    }
+    pub fn send(session: *Session, data: Str) !void {
+        try session.master.writeStreamingAll(session.io, data);
+    }
+    pub fn read(session: *Session, buf: []u8) !usize {
+        return session.master.readStreaming(session.io, &.{buf}) catch |err| switch (err) {
+            error.EndOfStream, error.InputOutput => 0,
+            else => err,
+        };
+    }
+    pub fn cooked(session: *Session) bool {
+        const t = posix.tcgetattr(session.master.handle) catch return false;
+        return t.lflag.ICANON and t.lflag.ECHO;
+    }
+};
