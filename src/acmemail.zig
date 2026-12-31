@@ -20,15 +20,6 @@ fn envelope(m: *const Message) struct { from: Str, date: Str } {
     const sender = words.next() orelse "";
     return .{ .from = if (m.field("from").len > 0) m.field("from") else sender, .date = std.mem.trim(u8, words.rest(), " \t\r\n") };
 }
-fn addresses(out: *Io.Writer, raw: Str) !void {
-    var list = std.mem.tokenizeScalar(u8, raw, ',');
-    var sep: Str = "";
-    while (list.next()) |item| {
-        const address = if (std.mem.cutScalar(u8, item, '<')) |part| std.mem.sliceTo(part[1], '>') else item;
-        try out.print("{s}{s}", .{ sep, std.mem.trim(u8, address, " \t") });
-        sep = ", ";
-    }
-}
 fn date(out: *Io.Writer, raw: Str, year: i64) !void {
     var it = std.mem.tokenizeAny(u8, raw, " \t");
     var fields: [6]Str = undefined;
@@ -73,14 +64,14 @@ fn headers(a: Alloc, out: *Io.Writer, m: *const Message) !void {
     const meta = envelope(m);
     if (meta.from.len != 0) {
         try out.writeAll("From: ");
-        try addresses(out, meta.from);
+        try out.writeAll(try mailbox.addresses(a, meta.from, ", "));
         try out.writeByte('\n');
     }
     if (meta.date.len > 0) try out.print("Date: {s}\n", .{meta.date});
     for ([_]Str{ "to", "cc" }, [_]Str{ "To", "CC" }) |key, label| {
         if (m.field(key).len == 0) continue;
         try out.print("{s}: ", .{label});
-        try addresses(out, m.field(key));
+        try out.writeAll(try mailbox.addresses(a, m.field(key), ", "));
         try out.writeByte('\n');
     }
     if (m.field("subject").len > 0) try out.print("Subject: {s}\n", .{try mailbox.words(a, m.field("subject"))});
@@ -705,14 +696,14 @@ const App = struct {
         if (m) |msg| {
             const reply = msg.field("reply-to");
             const all = std.mem.endsWith(u8, cmd, "all");
-            try out.writeAll("To: ");
-            try addresses(out, if (!all and reply.len > 0) reply else envelope(msg).from);
-            try out.writeByte('\n');
+            const sender = msg.field("sender");
+            const target = if (!all and reply.len != 0) reply else if (!all and sender.len != 0) sender else envelope(msg).from;
+            if (!all or target.len != 0) try out.print("To: {s}\n", .{try mailbox.addresses(a, target, ", ")});
             if (all) {
                 for ([_]Str{ "to", "cc" }, [_]Str{ "To", "CC" }) |key, label| {
                     if (msg.field(key).len == 0) continue;
                     try out.print("{s}: ", .{label});
-                    try addresses(out, msg.field(key));
+                    try out.writeAll(try mailbox.addresses(a, msg.field(key), ", "));
                     try out.writeByte('\n');
                 }
             }

@@ -80,6 +80,23 @@ test ! -e absent
 cp two written
 control 'write written 3'
 { cat two one; printf '\n'; } | cmp - written
+cat >fields <<'MESSAGE'
+From test Mon Jan 02 01:02:03 UTC 2006
+From: "User, New" <joe@example.invalid>
+Sender: relay@example.invalid
+To: "User, Other" <test@example.invalid>, next@example.invalid (team)
+Subject: =?UTF-8?Q?Caf=C3=A9?=
+
+text
+MESSAGE
+rootctl "open fields"
+test "$("$bin/9p" read mail/fields/1/from)" = joe@example.invalid
+test "$("$bin/9p" read mail/fields/1/to)" = 'test@example.invalid next@example.invalid'
+test "$("$bin/9p" read mail/fields/1/replyto)" = joe@example.invalid
+test "$("$bin/9p" read mail/fields/1/subject)" = '=?UTF-8?Q?Caf=C3=A9?='
+"$bin/9p" read mail/fields/1/info | grep -q '^Café$'
+"$bin/9p" read mail/fields/1/header | grep -q '^Subject: Café$'
+rootctl 'close fields'
 echo 'Local upas/fs multiple mailbox open, alias, close and isolated delete passed'
 
 kill "$pid"

@@ -39,27 +39,30 @@ const Tree = struct {
         var digest: [20]u8 = undefined;
         std.crypto.hash.Sha1.hash(m.raw, &digest, .{});
         const disposition = std.mem.sliceTo(m.field("content-disposition"), ';');
+        const from = try mailbox.addresses(a, m.field("from"), " ");
+        const author = try mailbox.addresses(a, m.field("sender"), " ");
+        const reply = try mailbox.addresses(a, m.field("reply-to"), " ");
         const values = [_]struct { Str, Str }{
-            .{ "from", if (m.field("from").len > 0) m.field("from") else sender },
-            .{ "to", m.field("to") },
-            .{ "cc", m.field("cc") },
-            .{ "replyto", m.field("reply-to") },
+            .{ "from", if (from.len > 0) from else sender },
+            .{ "to", try mailbox.addresses(a, m.field("to"), " ") },
+            .{ "cc", try mailbox.addresses(a, m.field("cc"), " ") },
+            .{ "replyto", if (reply.len != 0) reply else if (from.len != 0) from else if (author.len != 0) author else sender },
             .{ "unixdate", date },
             .{ "subject", m.field("subject") },
             .{ "type", m.mime },
             .{ "disposition", if (eq(disposition, "attachment")) "file" else if (eq(disposition, "inline")) "inline" else "" },
             .{ "filename", m.filename },
             .{ "digest", try std.fmt.allocPrint(a, "{x}", .{digest}) },
-            .{ "bcc", m.field("bcc") },
+            .{ "bcc", try mailbox.addresses(a, m.field("bcc"), " ") },
             .{ "inreplyto", m.field("in-reply-to") },
             .{ "date", if (m.field("date").len != 0) m.field("date") else date },
-            .{ "sender", m.field("sender") },
+            .{ "sender", author },
             .{ "messageid", m.field("message-id") },
             .{ "lines", try std.fmt.allocPrint(a, "{d}", .{std.mem.count(u8, m.rawbody, "\n")}) },
         };
         var info = Io.Writer.Allocating.init(a);
         for (values) |kv| {
-            _ = try t.add(dir, kv[0], kv[1]);
+            _ = try t.add(dir, kv[0], if (eq(kv[0], "subject")) m.raw_subject else kv[1]);
             try info.writer.print("{s}\n", .{kv[1]});
         }
         _ = try t.add(dir, "info", info.written());
@@ -93,12 +96,12 @@ const Snapshot = struct {
     }
 };
 
-fn notice(out: *Io.Writer, mount: Str, name: Str, m: *const mailbox.Message, deleted: bool) !void {
+fn notice(a: Alloc, out: *Io.Writer, mount: Str, name: Str, m: *const mailbox.Message, deleted: bool) !void {
     const plumb = @import("plumb.zig");
     var envelope = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
     _ = envelope.next();
     const fallback = envelope.next() orelse "";
-    const sender = if (m.field("from").len != 0) m.field("from") else fallback;
+    const sender = if (m.field("from").len != 0) try mailbox.addresses(a, m.field("from"), " ") else fallback;
     var digest: [20]u8 = undefined;
     std.crypto.hash.Sha1.hash(m.raw, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
@@ -236,7 +239,7 @@ const Store = struct {
                 const id = m.remote_id.?;
                 if (if (deleted) ids.contains(id) else id < prior.next) continue;
                 bytes.clearRetainingCapacity();
-                try notice(&bytes.writer, s.mount, s.name, m, deleted);
+                try notice(a, &bytes.writer, s.mount, s.name, m, deleted);
                 try connection.client.write(offset, bytes.written());
                 offset += bytes.written().len;
             }
@@ -565,7 +568,7 @@ test "mailfs notifies subscribers using the configured mount name and envelope s
     var message = try mailbox.Message.parse(a, "From fixture Mon Jan 02 01:02:03 UTC 2006\nSubject: Test\n\ntext\n", 0);
     message.remote_id = 17;
     var output = Io.Writer.Allocating.init(a);
-    try notice(&output.writer, "Mail/", "mbox", &message, false);
+    try notice(a, &output.writer, "Mail/", "mbox", &message, false);
     var pending: Str = output.written();
     const frame = try @import("plumb.zig").Message.unpack(a, &pending);
     try t.expectEqualStrings("Mail/mbox/17", frame.data);
