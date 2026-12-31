@@ -205,7 +205,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/mtime.c` | 1 | Partial |
 | `src/cmd/namespace.c` | 1 | Partial (explicit namespace required on Windows) |
 | `src/cmd/ndb` | 22 | Partial (ndbquery, ndbipquery, ndbmkdb, ndbmkhash. Host generation and DNS commands pending) |
-| `src/cmd/netfiles` | 10 | Partial (netfileget, netfileput and netfilestat for named 9P services. Acme Netfiles agent supports plumbing, address selection, relative lookups, Get, Put and file creation. Renaming and SFTP fallback pending) |
+| `src/cmd/netfiles` | 10 | Partial (netfileget, netfileput and netfilestat for named 9P services. Acme Netfiles agent supports plumbing, address selection, relative lookups, Get, Put, file creation and tag renaming. SFTP fallback pending) |
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |

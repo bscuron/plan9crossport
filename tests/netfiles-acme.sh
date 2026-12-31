@@ -73,6 +73,17 @@ if test -n "${2:-}"; then
     "$2" acme "$((18+9*${#put}))" 326
     created(){ test "$("$bin/9p" read local/draft 2>/dev/null)" = 'created α'; }
     retry created
+    printf 'name /n/local/a Del b\n' | "$bin/9p" write "acme/$id/ctl"
+    printf ' copy' | "$bin/9p" write "acme/$id/body"
+    tag=$("$bin/9p" read "acme/$id/tag")
+    put=${tag%%Put*}
+    "$2" acme "$((18+9*${#put}))" 326
+    copied(){ test "$("$bin/9p" read 'local/a Del b' 2>/dev/null)" = 'created α copy'; }
+    retry copied
+    created
+    "$bin/plumb" -d netfileedit -a 'addr=#1,#2' '/n/local/a Del b'
+    retry read_equals rdsel r
+    test "$("$bin/9p" read acme/index | grep -c '/n/local/a Del b ')" -eq 1
 fi
 "$bin/plumb" -d netfileedit /n/local
 retry locate /n/local/
