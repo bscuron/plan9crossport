@@ -485,6 +485,24 @@ compare bc -c
 printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
 compare bc -l
 compare bc -cl
+cat > "$tmp/input" <<'BC'
+pr 1
+sc=3
+sq(9)
+le(99)
+ba
+ib
+ob
+12/*x*/34
+1\
+2
+1\z2
+. 3
+di
+quux
+99
+BC
+compare bc -c
 printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
 compare mapd
 compare mapd unknown

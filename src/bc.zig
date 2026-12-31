@@ -17,14 +17,49 @@ fn digit(c: u8) bool {
 
 const Lexer = struct {
     text: Str,
-    fn next(l: *Lexer) !Str {
+    a: Allocator,
+    // Original bc recognizes a reserved word from its first two letters
+    // and consumes the remaining lower-case suffix.
+    fn word(s: Str) Str {
+        if (s.len < 2) return s;
+        for ([_]Str{ "print", "if", "while", "for", "sqrt", "return", "break", "define", "scale", "base", "ibase", "obase", "di", "auto", "length", "quit" }) |key| {
+            if (eq(s[0..2], key[0..2])) return key;
+        }
+        return s;
+    }
+    fn skip(l: *Lexer) !void {
         while (true) {
-            l.text = std.mem.trimStart(u8, l.text, " \t\r");
+            l.text = std.mem.trimStart(u8, l.text, " \t");
             if (std.mem.startsWith(u8, l.text, "/*")) {
                 const end = std.mem.find(u8, l.text[2..], "*/") orelse return error.Syntax;
                 l.text = l.text[end + 4 ..];
-            } else if (std.mem.startsWith(u8, l.text, "\\\n")) l.text = l.text[2..] else break;
+            } else if (l.text.len >= 2 and l.text[0] == '\\') l.text = l.text[2..] else break;
         }
+    }
+    // DIGIT is a separate token in bc.y. Whitespace, comments and
+    // escaped bytes can occur between digits of the same constant.
+    fn constant(l: *Lexer) !Str {
+        var number: std.ArrayList(u8) = .empty;
+        var dot = false;
+        while (true) {
+            const start = l.text;
+            var n: usize = 0;
+            if (start[0] == '_') n += 1;
+            while (n < start.len and digit(start[n])) n += 1;
+            if (!dot and n < start.len and start[n] == '.') {
+                n += 1;
+                dot = true;
+            }
+            l.text = start[n..];
+            try l.skip();
+            const more = l.text.len != 0 and (digit(l.text[0]) or (!dot and l.text[0] == '.'));
+            if (!more and number.items.len == 0) return start[0..n];
+            try number.appendSlice(l.a, start[0..n]);
+            if (!more) return number.items;
+        }
+    }
+    fn next(l: *Lexer) !Str {
+        try l.skip();
         if (l.text.len == 0) return "";
         const text = l.text;
         var i: usize = 1;
@@ -33,12 +68,10 @@ const Lexer = struct {
             i = (std.mem.findScalar(u8, text[1..], '"') orelse return error.Syntax) + 2;
         } else if (std.ascii.isLower(c)) {
             while (i < text.len and std.ascii.isLower(text[i])) i += 1;
+            l.text = text[i..];
+            return word(text[0..i]);
         } else if (digit(c) or c == '.' or c == '_') {
-            while (i < text.len and digit(text[i])) i += 1;
-            if (c != '.' and i < text.len and text[i] == '.') {
-                i += 1;
-                while (i < text.len and digit(text[i])) i += 1;
-            }
+            return l.constant();
         } else if (text.len > 1 and ((text[1] == '=' and std.mem.findScalar(u8, "+-*/%^<>=!", c) != null) or (c == text[1] and (c == '+' or c == '-')))) i = 2;
         l.text = text[i..];
         return text[0..i];
@@ -229,6 +262,7 @@ const Compiler = struct {
         if (p.token.len == 0 or eq(p.token, ";") or eq(p.token, "\n")) return "";
         if (try p.accept("{")) return p.block();
         if (eq(p.token, "for") or eq(p.token, "while") or eq(p.token, "if")) return p.control(try p.take());
+        if (try p.accept("di")) return "fY";
         if (try p.accept("print")) return p.join(&.{ (try p.expr(1)).code, "ps." });
         if (try p.accept("break")) return p.join(&.{ try p.decimal(p.level - p.loop_level), "Q" });
         if (try p.accept("return")) {
@@ -290,7 +324,7 @@ const Session = struct {
         try s.machine.out.flush();
     }
     fn compile(s: *Session, a: Allocator, text: Str) !void {
-        var p = Compiler{ .a = a, .lexer = .{ .text = text }, .silent = s.silent, .next_reg = s.reserved };
+        var p = Compiler{ .a = a, .lexer = .{ .text = text, .a = a }, .silent = s.silent, .next_reg = s.reserved };
         p.token = try p.lexer.next();
         while (p.token.len > 0) {
             if (eq(p.token, "quit")) {
@@ -452,4 +486,17 @@ test "bc copies array arguments and restores recursive automatic arrays" {
     var s = Session{ .machine = &machine };
     try s.source(&input, "");
     try std.testing.expectEqualStrings("30\n3\n7\n99\n20\n0\n", out.written());
+}
+
+test "bc tokenizes reserved prefixes and constants over comments and escapes" {
+    const t = std.testing;
+    var input = Io.Reader.fixed("pr 1\nsc=3\nsq(9)\nle(99)\nba\nib\nob\n12/*x*/34\n1\\\n2\n1\\z2\n. 3\ndi\nquux\n99\n");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine, .compile_only = true };
+    try s.source(&input, "");
+    try t.expectEqualStrings(" 1 ps.\n 3 k\n 9 vps.\n 99 Zps.\nIps.\nIps.\nOps.\n 1234 ps.\n 12 ps.\n 12 ps.\n .3 ps.\nfY\n", out.written());
+    try t.expect(s.quit);
 }
