@@ -164,6 +164,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `mntgen [-D] -s service` | Serve temporary, read-only mount point directories while clients hold their fids |
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
@@ -201,7 +202,10 @@ service accepts unauthenticated attach. Mounting and `-p` remain pending.
 `plan9.lib9p.serve` dispatches one request at a time per stream to a
 callback, checks negotiated message sizes and sets reply tags. Pass a
 mutex to guard mutable state shared by multiple clients. The helper
-releases the lock before writing the encoded reply.
+releases the lock before writing the encoded reply. `plan9.lib9p.DirReader`
+packs whole directory records and tracks the offset of the next read.
+`mntgen -s service` uses this interface to expose a dynamic directory in
+the namespace. Native mounting under `/n` remains pending.
 
 `9pserve` runs in the foreground. It exchanges upstream messages on
 standard input and output unless `-c` selects a Unix socket or TCP address.

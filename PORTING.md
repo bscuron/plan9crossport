@@ -200,7 +200,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/mkdir.c` | 1 | Partial |
 | `src/cmd/mkfile` | 1 | Pending |
 | `src/cmd/mnihongo` | 4 | Pending |
-| `src/cmd/mntgen.c` | 1 | Pending |
+| `src/cmd/mntgen.c` | 1 | Partial (foreground namespace service, no native mount) |
 | `src/cmd/mpm` | 12 | Pending |
 | `src/cmd/mtime.c` | 1 | Partial |
 | `src/cmd/namespace.c` | 1 | Partial (explicit namespace required on Windows) |
@@ -270,7 +270,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
 | `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial |
-| `src/lib9p` | 15 | Partial (framed request dispatch and concurrent namespace socket posting, native mounts and full server API pending) |
+| `src/lib9p` | 15 | Partial (framed request dispatch, directory read offsets and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
 | `src/libacme` | 2 | Partial (window control, file reads and writes, event streams and replies) |

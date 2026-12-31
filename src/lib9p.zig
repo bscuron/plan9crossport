@@ -69,3 +69,42 @@ test "distinguish clean EOF from truncated frame and enforce size" {
     r = .fixed("\x08\x00\x00\x00");
     try t.expectError(error.InvalidLength, receive(&r, &buf));
 }
+
+/// Per-open-directory position. A read at offset zero rewinds. A short
+/// buffer never advances over an entry or splits a stat record.
+pub const DirReader = struct {
+    index: usize = 0,
+    offset: u64 = 0,
+
+    pub fn read(d: *DirReader, offset: u64, buf: []u8, context: anytype, comptime generate: anytype) ![]const u8 {
+        if (offset == 0) d.* = .{} else if (offset != d.offset) return error.BadOffset;
+        var used: usize = 0;
+        while (used < buf.len) {
+            const entry = generate(context, d.index) orelse break;
+            const data = entry.encode(buf[used..]) catch break;
+            used += data.len;
+            d.index += 1;
+        }
+        d.offset += used;
+        return buf[0..used];
+    }
+};
+
+test "directory reads resume only at record boundaries" {
+    const Source = struct {
+        fn generate(_: void, i: usize) ?p.Stat {
+            if (i > 1) return null;
+            return .{ .name = if (i == 0) "a" else "b" };
+        }
+    };
+    var d = DirReader{};
+    var buf: [64]u8 = undefined;
+    const t = std.testing;
+    try t.expectEqual(0, (try d.read(0, buf[0..12], {}, Source.generate)).len);
+    const first = try d.read(0, &buf, {}, Source.generate);
+    try t.expectEqualStrings("a", (try p.Stat.decode(first)).name);
+    try t.expectError(error.BadOffset, d.read(1, &buf, {}, Source.generate));
+    const second = try d.read(first.len, &buf, {}, Source.generate);
+    try t.expectEqualStrings("b", (try p.Stat.decode(second)).name);
+    try t.expectEqual(0, (try d.read(d.offset, &buf, {}, Source.generate)).len);
+}
