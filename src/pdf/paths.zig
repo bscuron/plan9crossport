@@ -119,6 +119,7 @@ pub const Path = struct {
         const a = p.a;
         const s = &p.state;
         const m = s.ctm;
+        if (try s.pen.op(a, key, args)) return;
         if (eq(key, "g") or eq(key, "rg") or eq(key, "k")) {
             s.fill = try color(args);
             return;
@@ -157,18 +158,8 @@ pub const Path = struct {
         if (!stroke and !fill and !eq(key, "n")) return;
         if (key[0] == 's' or key[0] == 'b') try path.close(a);
         try path.end(a);
-        var canvas = plot.Canvas.paths(p.raster.image, .{}, @as(f64, @floatFromInt(p.raster.dpi)) / 72);
-        canvas.clip = s.clip;
         if (fill) try path.runs(p, key[key.len - 1] == '*', false);
-        if (stroke) {
-            canvas.state.fg = s.stroke;
-            var offset: usize = 0;
-            for (path.ends.items) |limit| {
-                canvas.state.pos = path.pts.items[offset];
-                for (path.pts.items[offset + 1 .. limit]) |pt| canvas.vec(pt);
-                offset = limit;
-            }
-        }
+        if (stroke) try @import("stroke.zig").paint(p, path.pts.items, path.ends.items);
         if (path.pending) |odd| try path.runs(p, odd, true);
         path.pending = null;
         path.pts.clearRetainingCapacity();

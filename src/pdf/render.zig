@@ -84,6 +84,7 @@ const State = struct {
     mode: u3 = 0,
     fill: u32 = 0,
     stroke: u32 = 0,
+    pen: @import("stroke.zig").Style = .{},
     clip: @import("../scanclip.zig").Mask = null,
 };
 const Page = struct {
@@ -548,4 +549,44 @@ test "PDF explicit stencil mask with inverted decode and different dimensions" {
 test "PDF matte correction removes the original background before blending" {
     try expectImageRow("0 g 0 0 1 1 re f /Im Do", "5 0 obj<</Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/SMask 6 0 R/Length 1>>stream\n\x9f\nendstream\nendobj\n" ++
         "6 0 obj<</Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/Matte[1]/Length 1>>stream\n\x80\nendstream\nendobj\n", &.{32});
+}
+
+// Expected points are in PDF coordinates, with the origin at bottom left.
+fn expectPathPixels(body: Str, points: []const [3]i32) !void {
+    const t = std.testing;
+    const input = try std.fmt.allocPrint(t.allocator, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 48 32]>>endobj\n3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n{s}\nendstream\nendobj\n", .{body});
+    defer t.allocator.free(input);
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for (points) |pt| try t.expectEqual(@as(u32, @intCast(pt[2])), im.pixel(draw.Pt(pt[0], 31 - pt[1])));
+}
+
+test "PDF pen width, caps, scaling, graphics state and clipping" {
+    try expectPathPixels("8 w 5 6 m 15 6 l S q 1 J 5 16 m 15 16 l S Q q 2 J 5 26 m 15 26 l S Q 23 0 20 32 re W n 2 0 0 1 0 0 cm 4 w .5 G 12 6 m 12 20 l S 16 10 m 23 10 l S", &.{
+        .{ 4, 6, 255 },   .{ 5, 2, 0 },     .{ 14, 9, 0 },    .{ 15, 6, 255 },  .{ 5, 10, 255 },
+        .{ 1, 15, 0 },    .{ 1, 12, 255 },  .{ 18, 16, 0 },   .{ 18, 19, 255 }, .{ 1, 22, 0 },
+        .{ 18, 29, 0 },   .{ 19, 26, 255 }, .{ 22, 6, 255 },  .{ 23, 6, 128 },  .{ 27, 19, 128 },
+        .{ 28, 19, 255 }, .{ 24, 20, 255 }, .{ 31, 10, 255 }, .{ 32, 8, 128 },  .{ 32, 7, 255 },
+        .{ 42, 11, 128 }, .{ 43, 11, 255 },
+    });
+}
+
+test "PDF joins observe miter limits, bevel and round geometry" {
+    try expectPathPixels("8 w 1 8 m 7 8 l 7 20 l S q 1 M 13 8 m 19 8 l 19 20 l S Q 1 j 25 8 m 31 8 l 31 20 l S 2 j 37 8 m 43 8 l 43 20 l S", &.{
+        .{ 10, 4, 0 },   .{ 11, 4, 255 }, .{ 22, 4, 255 }, .{ 21, 5, 255 }, .{ 20, 6, 0 },
+        .{ 34, 4, 255 }, .{ 33, 5, 0 },   .{ 46, 4, 255 }, .{ 45, 5, 255 }, .{ 44, 6, 0 },
+    });
+}
+
+test "PDF dashes carry across segments, restart for subpaths and honor odd arrays" {
+    try expectPathPixels("2 w [3 2] 1 d 2 5 m 9 5 l 9 15 l 2 18 m 16 18 l S [3] 0 d 2 23 m 16 23 l S 1 J [0 5] 0 d 2 28 m 16 28 l S", &.{
+        .{ 2, 4, 0 },  .{ 3, 5, 0 },     .{ 4, 5, 255 }, .{ 5, 5, 255 },  .{ 6, 5, 0 },    .{ 8, 5, 0 },  .{ 8, 6, 255 },  .{ 8, 7, 0 },
+        .{ 2, 18, 0 }, .{ 4, 18, 255 },  .{ 6, 18, 0 },  .{ 8, 18, 0 },   .{ 9, 18, 255 }, .{ 4, 23, 0 }, .{ 5, 23, 255 }, .{ 7, 23, 255 },
+        .{ 8, 23, 0 }, .{ 11, 23, 255 }, .{ 2, 28, 0 },  .{ 3, 28, 255 }, .{ 6, 28, 0 },   .{ 7, 28, 0 }, .{ 8, 28, 255 },
+    });
+    try std.testing.expectError(error.InvalidDash, expectPathPixels("[0 0] 1 d", &.{}));
 }
