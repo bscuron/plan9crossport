@@ -3448,11 +3448,20 @@ const View = struct {
         return v.actionWithArg(w, op, where, external, null);
     }
     fn executeArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value) !void {
+        return v.commandArgument(w, needle, src, .window);
+    }
+    fn commandArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value, context: Command.Context) !void {
         const argtext = src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
         var line = Io.Writer.Allocating.init(v.host.a);
         defer line.deinit();
         try line.writer.print("{s} ", .{needle});
+        if (eq(commandWord(needle), "Local")) {
+            try @import("flags.zig").quote(&line.writer, argtext);
+            const script = std.mem.trimStart(u8, line.written()["Local".len..], " \t");
+            if (script.len != 0) try Command.launch(v.host, w, script, null, null, if (src.location.len == 0) null else src.location, .local);
+            return;
+        }
         if (builtin(commandWord(needle))) {
             try line.writer.writeAll(argtext);
             return v.selectedCommand(w, line.written());
@@ -3460,7 +3469,7 @@ const View = struct {
         try @import("flags.zig").quote(&line.writer, argtext);
         try v.requestEntry(.run, line.written());
         defer v.prompt = .none;
-        Command.startArg(v.host, w, v.entry.items, null, null, if (src.location.len == 0) null else src.location) catch |err| {
+        Command.launch(v.host, w, v.entry.items, null, null, if (src.location.len == 0) null else src.location, context) catch |err| {
             v.warning = @errorName(err);
         };
     }
@@ -4804,6 +4813,57 @@ const View = struct {
         while (hi < text.len and word(text[hi])) hi += 1;
         return .{ .start = lo, .end = hi };
     }
+    // A row or column tag is not the file that happens to be visible
+    // beneath it. Only selection commands use the last selected text.
+    fn headerCommand(v: *View, index: usize, needle: Str, argument: ?Argument) !void {
+        if (index != 0) v.selected = index - 1;
+        const command = commandWord(needle);
+        const selected = if (v.selection_owner) |id| v.host.get(id) else null;
+        if (eq(command, "Delcol")) {
+            if (index != 0) try v.deleteColumn(index - 1);
+            return;
+        }
+        if (eq(command, "Sort")) {
+            if (index != 0) try v.sortColumn();
+            return;
+        }
+        if (eq(command, "Cut") or eq(command, "Snarf") or eq(command, "Paste")) {
+            if (v.selection_header) |i| {
+                if (i > v.ncol) return;
+                v.focusHeader(i);
+            } else if (selected) |w| {
+                v.activate(w.id);
+                if (v.selection_tag) {
+                    v.tagging = true;
+                    v.cursor = w.tag_dot.end;
+                    v.tag_anchor = w.tag_dot.start;
+                }
+            } else return;
+            const keycode: u32 = if (eq(command, "Snarf")) 3 else if (eq(command, "Cut")) 24 else 22;
+            return v.key(keycode);
+        }
+        if (eq(command, "Zerox")) {
+            if (v.selection_header == null) if (selected) |w| try v.execute(w, command);
+            return;
+        }
+        // These commands require an executing window in exec.c.
+        for ([_]Str{ "Del", "Delete", "Get", "Put", "Font", "ID", "Incl", "Look", "Send", "Tab", "Undo", "Redo" }) |name| if (eq(command, name)) return;
+        const owner = if (eq(command, "New") or eq(command, "Local")) null else if (eq(command, "Edit")) selected else v.host.get(v.focus);
+        if (argument) |arg| {
+            const src = try arg.resolve(v.host);
+            defer v.host.a.free(src.location);
+            return v.commandArgument(owner, needle, src, .header);
+        }
+        if (!builtin(command)) {
+            if (owner != null) try v.requestEntry(.run, needle);
+            defer v.prompt = .none;
+            Command.launch(v.host, owner, needle, null, null, null, .header) catch |err| {
+                v.warning = @errorName(err);
+            };
+            return;
+        }
+        return v.selectedCommand(owner, needle);
+    }
     fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
         const s = v.header_sweep.?;
         const w = v.host.get(s.id);
@@ -4847,21 +4907,7 @@ const View = struct {
             const range = executionRange(text, state.dot, .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) });
             const needle = std.mem.trim(u8, text[range.start..range.end], " \t\r\n");
             if (needle.len == 0) return;
-            if (s.index != 0) v.selected = s.index - 1;
-            // Row and column tags have no owning window. In an empty
-            // column the layout owner may belong to another column.
-            const command = commandWord(needle);
-            if (eq(command, "Del") or eq(command, "Delete")) return;
-            if (eq(command, "Delcol")) {
-                if (s.index != 0) try v.deleteColumn(s.index - 1);
-                return;
-            }
-            if (s.argument) |arg| {
-                const src = try arg.resolve(v.host);
-                defer v.host.a.free(src.location);
-                return v.executeArgument(w, needle, src);
-            }
-            return v.selectedCommand(w, needle);
+            return v.headerCommand(s.index, needle, s.argument);
         }
         if (s.argument != null) return;
         if (m.buttons & 1 != 0) {
@@ -6204,6 +6250,37 @@ test "Acme dragging across the file tag selects a command without executing on r
     try v.mouse(.{ .buttons = 0, .x = x + 100, .y = y, .time = 8 });
     try v.key('ψ');
     try t.expectEqualStrings("λ" ++ View.file_text ++ "ψ", w.tag.items);
+}
+
+test "Acme column commands operate on selected text across columns without running file-only actions" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const left = try v.newWindow();
+    try left.doc.body.appendSlice(a, "echo\n");
+    left.dot = .{ .start = 0, .end = 4 };
+    v.selection_owner = left.id;
+    try v.split();
+    const right = try v.current();
+    try right.doc.body.appendSlice(a, "right");
+    right.dot = .{ .start = 0, .end = 5 };
+    try v.headerCommand(2, "Tab 7", null);
+    try v.headerCommand(2, "Delete", null);
+    try t.expect(right.tabstop == null and !right.deleted);
+    try v.headerCommand(2, "Cut", null);
+    try t.expectEqualStrings("\n", left.doc.body.items);
+    try t.expectEqualStrings("right", right.doc.body.items);
+    try v.headerCommand(2, "Paste", null);
+    try t.expectEqualStrings("echo\n", left.doc.body.items);
+    try v.headerCommand(2, "Zerox", null);
+    const copy = try v.current();
+    try t.expect(copy.doc == left.doc and copy.column == left.column);
 }
 
 test "Acme row and column tag editing preserves body and runs on B2 release" {

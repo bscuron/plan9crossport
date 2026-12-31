@@ -30,6 +30,7 @@ All writes and deletes used temporary files.
 | CMD-33, CMD-34, CMD-51 | Run Zerox in a directory. The reference reported the directory path and Zerox illegal. Edit the directory and +Errors bodies. Neither tag showed file commands. Indent ON and OFF printed their settings in +Errors. The Newcol width guard follows rowadd in rows.c. |
 | CMD-15 | Local ran a wrapper in the file directory with winid, samfile, % and acmeaddr absent. Its standard output was discarded and stderr went to bare +Errors. The first Abort in the reference warns that the next invocation will abort the editor. The port intentionally leaves this crash command unimplemented. No second Abort was attempted. |
 | CMD-31, KEY-30 | Look needle immediately selected needle. Look without an argument repeated the search. The port also leaves an empty selection alone as in exec.c. |
+| CMD-18 | Select echo in the left body, create two windows via New in the right column, then B2 Cut in the right column tag. The reference removed echo from the left window. The port test also checks paste, Zerox and file-only commands in a column header. |
 
 Runtime Load restores the saved windows, layout and tags. It resolves paths
 against the saved directory while retaining the running process directory
