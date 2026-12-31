@@ -58,6 +58,11 @@ printf 'include payload\nexclude ...\n' >list
 "$nine" vac -x list -e payload -f archive.vac payload dump
 "$nine" unvac -t archive.vac >out
 test "$(cat out)" = payload
+merged=$("$nine" vac -m archive.vac dump)
+"$nine" unvac -c "$merged" payload >out
+cmp payload out
+"$nine" unvac -c "$merged" dump >out
+cmp dump out
 diff=$("$nine" vac -d archive.vac -s payload 2>list)
 grep -q '^0 data bytes written, [1-9]' list
 "$nine" unvac -c "$diff" >out

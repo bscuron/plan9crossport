@@ -200,6 +200,7 @@ fn previous(a: Alloc, client: *vt.Client, dir: ?vac.Pair) !Previous {
 }
 
 const Create = struct {
+    merge: bool = false,
     quick: bool = false,
     skipfiles: u64 = 0,
     skipdata: u64 = 0,
@@ -273,6 +274,27 @@ const Create = struct {
         return b.store(0, &reader.interface);
     }
 
+    fn mergeArchive(x: *Create, b: *vac.Builder, path: Str) !bool {
+        const score = archiveScore(x.io, path) catch |err| switch (err) {
+            error.NotVac, error.FileTooBig => return false,
+            else => return err,
+        };
+        const archive = try vac.Archive.open(x.a, b.client, score);
+        if (x.verbose) std.debug.print("merging {s}\n", .{path});
+        const offset = try std.math.add(u64, x.qid, 1);
+        x.qid = try std.math.add(u64, offset, archive.maxqid);
+        var it = try vac.Iterator.init(x.a, b.client, archive.pair);
+        defer it.deinit();
+        while (try it.next()) |item| {
+            var d = item.dir;
+            d.qidoffset = try std.math.add(u64, d.qidoffset, offset);
+            d.qidmax = try std.math.add(u64, d.qidmax orelse archive.maxqid, offset);
+            x.qid = @max(x.qid, d.qidmax.?, try std.math.add(u64, d.qid, d.qidoffset));
+            try b.add(d, item.data, if (item.children) |child| child.meta else null);
+        }
+        return true;
+    }
+
     fn add(x: *Create, b: *vac.Builder, path: Str, depth: u16, prior: Previous) !void {
         const info = try metadata.stat(x.io, .cwd(), path);
         const directory = info.kind == .directory;
@@ -283,9 +305,10 @@ const Create = struct {
             return;
         }
         if (!vac.validName(base)) return error.BadName;
+        if (x.merge and info.kind == .file and std.mem.endsWith(u8, path, ".vac") and try x.mergeArchive(b, path)) return;
         if (x.verbose) std.debug.print("{s}{s}\n", .{ path, if (directory) "/" else "" });
         const stamp = metadata.seconds(info, false);
-        x.qid += 1;
+        x.qid = try std.math.add(u64, x.qid, 1);
         const mode: u32 = if (@import("builtin").os.tag == .windows) (if (directory) @as(u32, 0o777) else 0o666) else info.permissions.toMode() & 0o777;
         var d = vac.Dir{ .name = base, .index = 0, .qid = x.qid, .mode = mode, .uid = x.user, .gid = x.user, .mtime = stamp, .ctime = stamp, .atime = metadata.seconds(info, true) };
         var scratch = std.heap.ArenaAllocator.init(x.a);
@@ -341,6 +364,7 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
     var args = argv;
     var host = env.get("venti");
     var diff: ?Str = null;
+    var merge = false;
     var quick = false;
     var rules = Rules{ .a = a };
     defer rules.deinit();
@@ -358,6 +382,7 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
             'v' => verbose = true,
             'V' => debug = true,
             's' => stats = true,
+            'm' => merge = true,
             'q' => quick = true,
             'h', 'i', 'f', 'b', 'x', 'e', 'd' => {
                 const v = try value(arg[end..], &args);
@@ -391,19 +416,19 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
     const scratch = arena.allocator();
     const prev: vt.Score = if (diff) |path| try archiveScore(io, path) else @splat(0);
     const prior = try previous(scratch, root.client, if (diff != null) try vac.Pair.open(root.client, prev) else null);
-    var x = Create{ .quick = quick, .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
+    var x = Create{ .merge = merge, .quick = quick, .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
     if (input) |name| {
         if (!vac.validName(name)) return error.BadName;
         var reader = Io.File.stdin().readerStreaming(io, &.{});
         const e = try root.store(0, &reader.interface);
         const stamp: u32 = @intCast(Io.Timestamp.now(io, .real).toSeconds());
-        x.qid += 1;
+        x.qid = try std.math.add(u64, x.qid, 1);
         try root.add(.{ .name = name, .index = 0, .qid = x.qid, .mode = 0o666, .uid = user, .gid = user, .mtime = stamp, .ctime = stamp, .atime = stamp }, e, null);
         x.nfile += 1;
         x.bytes += e.size;
     }
     for (args) |path| try x.add(&root, path, 0, prior);
-    const link = try root.publish(x.qid + 1, prev);
+    const link = try root.publish(try std.math.add(u64, x.qid, 1), prev);
     var buf: [45]u8 = undefined;
     const line = try std.fmt.bufPrint(&buf, "vac:{x}\n", .{&link});
     if (scorefile) |path| {
