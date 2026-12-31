@@ -776,7 +776,18 @@ const Window = struct {
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try w.syncMenu(h.a);
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.doc.dirty and !w.doc.warned) });
-        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), w.fontName(h), @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
+        if (!verbose) return;
+        const width: u32 = @intCast(@max(0, w.frame_width orelse @as(i32, @intCast(h.size.w))));
+        try out.print("{d:>11} ", .{width});
+        const font = w.fontName(h);
+        // Plan 9 %q quotes whitespace and doubles embedded apostrophes.
+        for (font) |c| {
+            if (c <= ' ' or c == '\'') {
+                try @import("flags.zig").quote(out, font);
+                break;
+            }
+        } else if (font.len == 0) try out.writeAll("''") else try out.writeAll(font);
+        try out.print(" {d:>11} {d:>11} {d:>11} ", .{ @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -793,7 +804,7 @@ const Window = struct {
             } else if (eq(line, "clean") or eq(line, "dirty")) {
                 w.doc.warned = false;
                 w.doc.dirty = eq(line, "dirty");
-                if (w.doc.dirty) w.doc.saved_revision = null else w.resetHistory(h.a);
+                if (!w.doc.dirty) w.resetHistory(h.a);
             } else if (eq(line, "cleartag")) {
                 w.tag.shrinkRetainingCapacity(w.bar());
                 w.tag_dot = zero;
@@ -1601,10 +1612,40 @@ const Session = struct {
         w.ctl_owner = null;
         s.h.ready.broadcast(s.h.io);
     }
+    // Fixed ctl verbs can be concatenated. Only arguments require an
+    // explicit newline, and embedded spaces belong to the argument.
+    fn nextControl(rest: *Str) !Str {
+        const data = rest.*;
+        const line = blk: {
+            for ([_]Str{ "lock", "unlock", "clean", "dirty", "show", "delete", "del", "get", "put", "dot=addr", "addr=dot", "limit=addr", "nomark", "mark", "nomenu", "menu", "cleartag" }) |verb| {
+                if (std.mem.startsWith(u8, data, verb)) break :blk verb;
+            }
+            for ([_]Str{ "name ", "font ", "dump ", "dumpdir " }) |prefix| {
+                if (!std.mem.startsWith(u8, data, prefix)) continue;
+                const end = std.mem.findScalar(u8, data, '\n') orelse return error.BadControl;
+                const arg = data[prefix.len..end];
+                if (arg.len == 0) return error.BadControl;
+                if (std.mem.findScalar(u8, arg, 0) != null) {
+                    if (eq(prefix, "name ")) return error.NullName;
+                    if (eq(prefix, "font ")) return error.NullFont;
+                    if (eq(prefix, "dump ")) return error.NullDump;
+                    return error.NullDumpDir;
+                }
+                if (eq(prefix, "name ")) for (arg) |c| {
+                    if (c < ' ') return error.BadFileChar;
+                };
+                break :blk data[0..end];
+            }
+            return error.BadControl;
+        };
+        rest.* = std.mem.trimStart(u8, data[line.len..], "\n");
+        return line;
+    }
     fn control(s: *Session, f: *Fid, w: *Window, bytes: Str) !void {
         const h = s.h;
-        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
-        while (lines.next()) |line| {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const line = try nextControl(&rest);
             if (eq(line, "lock")) {
                 // The shared server processes one request per connection at
                 // a time. Only another connection can release a busy lock.
@@ -1619,7 +1660,18 @@ const Session = struct {
                 f.locked = false;
             } else {
                 h.changed = true;
-                try w.control(h, line);
+                if (eq(line, "put") or eq(line, "get")) {
+                    const saving = eq(line, "put");
+                    if (saving and w.isdir) continue;
+                    w.control(h, line) catch |err| try h.fileWarning(saving, w.tag.items[0..w.name_len], err);
+                } else if (std.mem.startsWith(u8, line, "font ")) {
+                    try w.fontCommand(h, line[5..]);
+                } else {
+                    // Unlike the local Del command, ctl del checks even
+                    // when the document has another live view.
+                    if (eq(line, "del") and w.otherView() and !try w.canDiscard(h)) return error.Dirty;
+                    try w.control(h, line);
+                }
                 if (w.deleted) return;
             }
         }
@@ -1762,6 +1814,7 @@ const Session = struct {
             .rdsel => return slice(f.snapshot.?, t.offset, buf.len),
             .event => {
                 while (w.events.items.len == 0 and !w.deleted) try h.ready.wait(h.io, &h.mutex);
+                if (w.deleted) return error.Deleted;
                 const len = @min(w.events.items.len, buf.len);
                 @memcpy(buf[0..len], w.events.items[0..len]);
                 w.events.replaceRangeAssumeCapacity(0, len, &.{});
@@ -1841,7 +1894,7 @@ const Session = struct {
             _ = s.fids.remove(t.fid);
             return if (t.kind == .Tclunk) .{ .kind = .Rclunk } else failure("permission denied");
         }
-        if (n.id != 0 and h.get(n.id) == null) return failure("window deleted");
+        if (n.id != 0 and h.get(n.id) == null) return failure("deleted window");
         switch (t.kind) {
             .Twalk => return s.walk(t, f.*),
             .Tstat => return .{ .kind = .Rstat, .stat = try n.stat(h).encode(&s.buf) },
@@ -1897,7 +1950,7 @@ const Session = struct {
             },
             .Tread => {
                 if (f.mode == null or f.mode == 1) return failure("permission denied");
-                return .{ .kind = .Rread, .data = s.read(f, t) catch return failure("read failed") };
+                return .{ .kind = .Rread, .data = s.read(f, t) catch |err| return failure(if (err == error.Deleted) "deleted window" else "read failed") };
             },
             .Twrite => {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
@@ -1914,9 +1967,18 @@ const Session = struct {
                     },
                     .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
                     else => {
-                        const w = h.get(n.id) orelse return failure("window deleted");
+                        const w = h.get(n.id) orelse return failure("deleted window");
                         (if (n.kind == .ctl) s.control(f, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(switch (err) {
                             error.BadControl => "ill-formed control message",
+                            error.NullName => "nulls in file name",
+                            error.NullDump => "nulls in dump string",
+                            error.NullDumpDir => "nulls in dump directory string",
+                            error.NullFont => "nulls in font string",
+                            error.BadFileChar => "bad character in file name",
+                            error.Dirty => "file dirty",
+                            error.Deleted => "deleted window",
+                            error.AlreadyLocked => "window already locked",
+                            error.NotLocked => "window not locked",
                             error.Address, error.Search => "address out of range",
                             error.BadAddress => "bad address syntax",
                             else => @errorName(err),
@@ -6337,6 +6399,40 @@ test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
     try w.history(&h, false);
     try t.expectEqualStrings("Ωbλ", w.doc.body.items);
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme ctl writes require complete string arguments and dirty does not add Put" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    for ([_]Str{ "\nshow", "name x", "font x", "dumpdir x", "dump x", "name \n" }) |invalid|
+        try t.expectError(error.BadControl, s.control(&ctl, w, invalid));
+    try t.expectError(error.BadFileChar, s.control(&ctl, w, "name a\tb\n"));
+    try t.expectError(error.NullName, s.control(&ctl, w, "name a\x00b\n"));
+    try t.expectError(error.NullFont, s.control(&ctl, w, "font a\x00b\n"));
+    try t.expectError(error.NullDump, s.control(&ctl, w, "dump a\x00b\n"));
+    try t.expectError(error.NullDumpDir, s.control(&ctl, w, "dumpdir a\x00b\n"));
+    try s.control(&ctl, w, "cleanshow\n\ndirty");
+    try t.expect(w.show_pending and w.doc.dirty);
+    h.fonts[0] = "/Ben's fonts/path";
+    w.frame_width = 690;
+    var buf: [512]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try w.ctl(&h, &out, true);
+    try t.expect(std.mem.find(u8, out.buffered(), "        690 '/Ben''s fonts/path' ") != null);
+    try t.expect(std.mem.find(u8, w.tag.items, " Put") == null);
+    const peer = try h.zerox(w);
+    try t.expectError(error.Dirty, s.control(&ctl, w, "del"));
+    try t.expect(!w.deleted and !peer.deleted);
+    try s.fids.put(h.a, 1, .{ .node = .{ .id = w.id, .kind = .body }, .mode = 0 });
+    try s.control(&ctl, w, "delete");
+    const reply = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 8 }, h.io);
+    try t.expectEqualStrings("deleted window", reply.ename);
+    try t.expect(!peer.deleted);
 }
 
 test "Acme ctl locks belong to an open fid and release on clunk or disconnect" {
