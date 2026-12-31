@@ -43,7 +43,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | --- | ---: | --- |
 | `.github` | 2 | Partial (native Zig CI for Linux, macOS and Windows with optional Windows desktop checks, weekly action updates. All four jobs passed at [ea73414](https://github.com/bscuron/plan9crossport/actions/runs/52918828721). New master pushes leave the active build running) |
 | `acid` | 24 | Partial (port source, addsrcdir and findsrc helpers, machine-specific initial paths and loaded source lists. Other debugger modules remain) |
-| `bin/9` | 1 | Partial |
+| `bin/9` | 1 | Partial (exports PLAN9 and prepends its bin directory for built-in and external commands, preserves later path entries. Bundled command aliases take precedence) |
 | `bin/9.rc` | 1 | Partial (executable and rc sourcing. Sourced aliases honor rc path order, direct invocation still uses the bundled command table) |
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
 | `bin/9c` | 1 | Partial (GNU and Clang drivers, diagnostic filtering and legacy hosts pending) |

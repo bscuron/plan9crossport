@@ -66,8 +66,8 @@ limit parallel jobs, run `sh tests/dev-build.sh zig-out -j1`. The underlying
 `zig build -Dcopies=false` emits the command list in `zig-out/commands`.
 
 With no arguments, `9` exits successfully. Built-in commands take priority.
-For other names it runs an external program with `PLAN9/bin` first on
-`PATH`, using the installation root when `PLAN9` is unset. External programs
+Both built-in and external commands inherit `PLAN9/bin` first on `PATH`.
+The launcher uses its installation root when `PLAN9` is unset. External programs
 are separate processes and require an installation of their own.
 
 | Command | Behavior |

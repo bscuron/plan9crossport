@@ -39,6 +39,9 @@ pub fn main(init: std.process.Init) !u8 {
         if (args.len == 0) return 0;
         if (@import("command.zig").lookup(args[0]) == null) return @import("launcher.zig").external(init, argv[0], args, false);
     }
+    // Built-in commands and any children they start inherit the same
+    // installation root and PATH as external programs launched via 9.
+    if (eq(name, "9") or invoked == .@"9.rc") try @import("launcher.zig").prepare(init, argv[0], false);
     const status = dispatch(init.io, init.gpa, init.environ_map, argv[0], command, args, out) catch |err| {
         if (err == error.Usage) {
             std.debug.print("usage: 9 command [args...]\ncommands:", .{});
