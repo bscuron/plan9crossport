@@ -129,6 +129,7 @@ are separate processes and require an installation of their own.
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
 | `namespace` | Print the service directory, creating a private display namespace when needed |
 | `plumb` | Send framed messages to the plumber over 9P |
+| `news` | Read or list bulletins and track the last visit in `$HOME/lib/newstime` |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
