@@ -30,6 +30,8 @@ pub const Frame = struct {
     nlines: usize = 0,
     end: Point,
     full: bool = false,
+    // Keep both rune positions addressable in clients that edit DOS files.
+    join_crlf: bool = false,
     pub fn init(a: Alloc, font: *Font, rect: Rect) !Frame {
         var f = Frame{ .a = a, .font = font, .r = rect, .entire = rect, .end = rect.min, .maxtab = @max(1, 8 * try font.runeWidth('0')) };
         try f.setRects(rect);
@@ -70,7 +72,10 @@ pub const Frame = struct {
         const y = pt.y - @mod(pt.y - f.r.min.y, f.font.height);
         for (f.cells.items, 0..) |cell, i| {
             if (cell.point.y > y) return i;
-            if (cell.point.y == y and (cell.rune == '\n' or pt.x < cell.point.x + cell.width)) return i;
+            if (cell.point.y == y and (cell.rune == '\n' or pt.x < cell.point.x + cell.width)) {
+                if (f.join_crlf and cell.rune == '\n' and i != 0 and f.cells.items[i - 1].rune == '\r') return i - 1;
+                return i;
+            }
         }
         return f.count();
     }
@@ -106,6 +111,7 @@ pub const Frame = struct {
             if (p.y >= f.r.max.y) break;
             const width = switch (cell.rune) {
                 '\n' => 0,
+                '\r' => if (f.join_crlf and n + 1 < f.count() and f.cells.items[n + 1].rune == '\n') 0 else try f.font.runeWidth(cell.rune),
                 '\t' => space,
                 else => try f.font.runeWidth(cell.rune),
             };
@@ -137,7 +143,7 @@ pub const Frame = struct {
         paint(dst, f.r, colors.back);
         for (f.cells.items[f.p0..f.p1]) |c| paint(dst, draw.Rpt(c.point, draw.addpt(c.point, draw.Pt(c.width, f.font.height))), colors.high);
         for (f.cells.items, 0..) |c, i| {
-            if (c.rune == '\n' or c.rune == '\t') continue;
+            if (c.rune == '\n' or c.rune == '\t' or (f.join_crlf and c.rune == '\r' and c.width == 0)) continue;
             if (try f.font.glyph(c.rune)) |g| g.render(dst, c.point, f.r, if (f.p0 <= i and i < f.p1) colors.htext else colors.text);
         }
         if (tick and f.p0 == f.p1) {
