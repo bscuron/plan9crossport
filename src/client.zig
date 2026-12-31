@@ -41,6 +41,7 @@ pub const Client = struct {
     tag: u16 = 0,
     fid: u32 = 2,
     debug: bool = false,
+    quiet: bool = false,
 
     /// Forward a request preserving an Rerror for a downstream 9P client.
     pub fn exchange(c: *Client, request: Msg) !Msg {
@@ -63,7 +64,7 @@ pub const Client = struct {
     pub fn call(c: *Client, request: Msg) !Msg {
         const r = try c.exchange(request);
         if (r.kind == .Rerror) {
-            std.debug.print("9p: {s}\n", .{r.ename});
+            if (!c.quiet) std.debug.print("9p: {s}\n", .{r.ename});
             return error.Remote;
         }
         return r;
@@ -139,6 +140,7 @@ const Options = struct {
     debug: bool = false,
     lines: bool = false,
     directory: bool = false,
+    mark_directories: bool = false,
     sort: bool = true,
     time: bool = false,
 };
@@ -166,7 +168,11 @@ fn list(c: *Client, a: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
         }
     }
     if (opts.sort) std.mem.sort(p.Stat, entries.items, opts.time, before);
-    for (entries.items) |d| try printName(out, d.name);
+    for (entries.items) |d| {
+        if (opts.mark_directories) {
+            try out.print("{s}{s}\n", .{ d.name, if (d.mode & 0x80000000 != 0) "/" else "" });
+        } else try printName(out, d.name);
+    }
 }
 fn transfer(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Writer) !void {
     try c.open(switch (opts.operation) {
@@ -371,4 +377,43 @@ test "9P client and ramfs interoperate over a loopback stream" {
     try std.testing.expectEqualStrings(payload[0..4096], try c.read(0));
     try std.testing.expectEqualStrings(payload[4096..], try c.read(4096));
     _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
+}
+
+/// Netfiles helpers for services already posted in the local 9P namespace.
+pub fn netfile(io: Io, alloc: std.mem.Allocator, user: Str, env: *const std.process.Environ.Map, cmd: @import("command.zig").Command, argv: Args, out: *Io.Writer) !u8 {
+    const directory = cmd == .netfileget and argv.len != 0 and eq(argv[0], "-d");
+    const args = argv[@intFromBool(directory)..];
+    if (args.len != 2) {
+        std.debug.print("usage: {s}{s} system path\n", .{ @tagName(cmd), if (cmd == .netfileget) " [-d]" else "" });
+        return 1;
+    }
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+    if (args[0].len == 0 or eq(args[0], ".") or eq(args[0], "..") or std.mem.findAny(u8, args[0], "/\\") != null) return error.InvalidService;
+    const path = try std.fs.path.join(a, &.{ ns, args[0] });
+    const address = try std.fmt.allocPrint(a, "unix!{s}", .{path});
+    const opts = Options{ .address = address, .operation = if (directory) .ls else if (cmd == .netfileput) .write else .read, .mark_directories = directory };
+    if (cmd == .netfilestat) {
+        var session: Session = undefined;
+        try session.connect(io, address, user, "", false);
+        defer session.close(io);
+        const c = &session.client;
+        c.quiet = true;
+        c.walk(args[1]) catch |err| switch (err) {
+            error.Remote, error.PartialWalk => {
+                try out.writeAll("nonexistent\n");
+                return 0;
+            },
+            else => return err,
+        };
+        const stat = try c.stat();
+        try out.writeAll(if (stat.mode & 0x80000000 != 0) "directory\n" else "file\n");
+        _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
+    } else execute(io, a, user, opts, args[1], out) catch |err| {
+        if (err != error.Remote) std.debug.print("{s}: {s}\n", .{ @tagName(cmd), @errorName(err) });
+        return 1;
+    };
+    return 0;
 }
