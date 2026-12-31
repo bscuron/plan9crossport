@@ -6,7 +6,7 @@ const server = @import("ramfs.zig");
 const Disk = @import("diskfs.zig").Disk;
 const Entry = server.ImageEntry;
 const Sector = [2048]u8;
-const Format = enum { iso9660, joliet, plan9, ridge };
+const Format = enum { iso9660, joliet, plan9, ridge, sierra };
 const Options = struct { plan9: bool = true, joliet: bool = true, rock: bool = true, lengths: bool = false };
 
 fn number(p: Str) u32 {
@@ -30,6 +30,26 @@ fn counted(a: Allocator, p: *Str) !Str {
     defer p.* = p.*[1 + n ..];
     return a.dupe(u8, p.*[1..][0..@min(n, 27)]);
 }
+
+// ISO file units are runs of logical blocks separated by fixed gaps.
+// Reads can start or end anywhere inside a unit.
+const Interleaved = struct {
+    disk: Disk,
+    start: u64,
+    unit: u32,
+    gap: u32,
+
+    fn read(raw: *anyopaque, offset: u64, dst: []u8) !void {
+        const f: *const Interleaved = @ptrCast(@alignCast(raw));
+        var done: usize = 0;
+        while (done < dst.len) {
+            const pos = offset + done;
+            const n = @min(dst.len - done, f.unit - pos % f.unit);
+            try f.disk.read(f.start + pos + (pos / f.unit) * f.gap, dst[done..][0..n]);
+            done += n;
+        }
+    }
+};
 
 const Image = struct {
     disk: Disk,
@@ -75,8 +95,10 @@ const Image = struct {
     }
 
     fn record(self: *Image, r: Str, parent: usize, root: bool) !Entry {
-        if (r.len < 34 or r[32] == 0 or r[32] > r.len - 33 or r[26] != 0 or r[27] != 0 or r[25] & 0x80 != 0) return error.BadRecord;
-        const directory = r[25] & 2 != 0;
+        if (r.len < 34 or r[32] == 0 or r[32] > r.len - 33) return error.BadRecord;
+        const flags = if (self.format == .sierra) r[24] else r[25];
+        if (flags & 0x80 != 0) return error.BadRecord;
+        const directory = flags & 2 != 0;
         const date = stamp(r[18..]);
         const lba = number(r[2..]);
         const size = number(r[10..]);
@@ -92,6 +114,15 @@ const Image = struct {
             .mtime = date,
             .length = size,
         } };
+        if (self.format != .sierra and (r[26] != 0 or r[27] != 0)) {
+            if (directory or r[26] == 0 or r[1] != 0) return error.BadInterleave;
+            const unit = @as(u32, r[26]) * self.block;
+            const gap = @as(u32, r[27]) * self.block;
+            if (size != 0 and off + size + (@as(u64, size - 1) / unit) * gap > self.disk.size) return error.ShortImage;
+            const f = try self.a.create(Interleaved);
+            f.* = .{ .disk = self.disk, .start = off, .unit = unit, .gap = gap };
+            entry.reader = .{ .context = f, .read = Interleaved.read };
+        }
         if (root) {
             if (!directory or size < 34) return error.BadRecord;
             return entry;
@@ -134,6 +165,15 @@ const Image = struct {
         var root: ?Entry = null;
         for (16..116) |i| {
             try self.load(i * 2048, &buf);
+            if (std.mem.eql(u8, buf[9..15], "CDROM\x01")) {
+                if (buf[8] == 255) break;
+                if (buf[8] != 1) continue;
+                self.format = .sierra;
+                self.block = std.mem.readInt(u16, buf[136..138], .little);
+                if (self.block != 512 and self.block != 1024 and self.block != 2048) return error.BadBlockSize;
+                root = try self.record(buf[180..214], 0, true);
+                continue;
+            }
             if (!std.mem.eql(u8, buf[1..7], "CD001\x01")) continue;
             if (buf[0] == 255) break;
             if (buf[0] == 1) {
@@ -185,6 +225,7 @@ pub fn plan9Entries(a: Allocator, disk: Disk) ![]Entry {
     var image = Image{ .disk = disk, .a = a };
     try image.index(.{ .joliet = false, .rock = false, .lengths = true });
     if (image.format != .plan9 or image.block != 2048) return error.NotPlan9Iso;
+    for (image.entries.items) |entry| if (entry.reader != null) return error.BadInterleave;
     return image.entries.items;
 }
 
@@ -224,4 +265,64 @@ pub fn run(io: Io, a: Allocator, user: Str, env: *const std.process.Environ.Map,
     const host = server.Image{ .allocator = a, .disk = disk, .entries = image.entries.items, .fold = image.format != .plan9 and image.format != .ridge, .debug = debug };
     try host.serve(user, env, if (stdio) null else args[i], out);
     return 0;
+}
+
+test "High Sierra descriptor and flag offsets" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var data: [20 * 2048]u8 = @splat(0);
+    const pvd = data[16 * 2048 ..];
+    @memcpy(pvd[8..15], "\x01CDROM\x01");
+    @memcpy(pvd[2048 + 8 .. 2048 + 15], "\xffCDROM\x01");
+    std.mem.writeInt(u16, pvd[136..138], 2048, .little);
+    const root = pvd[180..214];
+    root[0] = 34;
+    root[2] = 18;
+    root[11] = 8;
+    root[24] = 2;
+    root[32] = 1;
+    const rec = data[18 * 2048 ..];
+    rec[0] = 40;
+    rec[2] = 19;
+    rec[10] = 3;
+    rec[32] = 6;
+    @memcpy(rec[33..39], "TEST;1");
+    @memcpy(data[19 * 2048 ..][0..3], "xyz");
+    var image = Image{ .a = arena.allocator(), .disk = Disk.memory(t.io, &data) };
+    try image.index(.{});
+    try t.expectEqual(2, image.entries.items.len);
+    const e = image.entries.items[1];
+    try t.expectEqualStrings("test", e.stat.name);
+    try t.expectEqualStrings("sierra", e.stat.gid);
+    try t.expectEqualStrings("xyz", data[e.offset..][0..e.stat.length]);
+}
+
+test "interleaved ISO partial reads span multiple gaps" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var data: [6 * 512]u8 = @splat('!');
+    @memset(data[512..1024], 'a');
+    @memset(data[1536..2048], 'b');
+    @memset(data[2560..3072], 'c');
+    var record_bytes: [34]u8 = @splat(0);
+    record_bytes[0] = 34;
+    record_bytes[2] = 1;
+    record_bytes[11] = 6;
+    record_bytes[26] = 1;
+    record_bytes[27] = 1;
+    record_bytes[32] = 1;
+    record_bytes[33] = 'a';
+    var image = Image{ .a = arena.allocator(), .disk = Disk.memory(t.io, &data), .block = 512 };
+    const e = try image.record(&record_bytes, 0, false);
+    var bytes: [516]u8 = undefined;
+    try e.reader.?.read(e.reader.?.context, 510, &bytes);
+    try t.expectEqualStrings("aa", bytes[0..2]);
+    try t.expect(std.mem.allEqual(u8, bytes[2..514], 'b'));
+    try t.expectEqualStrings("cc", bytes[514..]);
+    image.disk.size -= 1;
+    try t.expectError(error.ShortImage, image.record(&record_bytes, 0, false));
+    record_bytes[26] = 0;
+    try t.expectError(error.BadInterleave, image.record(&record_bytes, 0, false));
 }
