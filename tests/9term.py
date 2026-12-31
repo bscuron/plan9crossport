@@ -130,7 +130,15 @@ def chords(screen, cwd):
         check([x for x in range(17, 100) if im.color(x, 16) == "cccccc"] == list(range(17, 44)),
               "Repeated paste should leave a single selected copy")
     screen.button(1, False)
-    screen.type("z\n")
+    # Neither Right at the end nor Ctrl-A at the input boundary can
+    # move the caret. The pasted text should still be selected.
+    right = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(0xff53))
+    for down in (1, 0):
+        screen.xt.XTestFakeKeyEvent(screen.display, right, down, C.c_ulong(20))
+    control(screen, "a")
+    screen.type("z")
+    control(screen, "e")
+    screen.type("\n")
     for _ in range(50):
         if (cwd / "typed").exists() and (cwd / "typed").read_bytes() == b"z\n":
             return
