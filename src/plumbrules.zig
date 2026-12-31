@@ -14,9 +14,18 @@ const Test = struct { field: Str, op: Str, value: Str };
 const Rule = struct { actions: std.ArrayList(Test) = .empty, tests: std.ArrayList(Test) = .empty, port: Str = "" };
 const Context = struct {
     msg: Message,
+    click: ?@import("regexp.zig").Span = null,
+    consumed: bool = false,
     file: Str = "",
     dir: Str = "",
     groups: [10]Str = @splat(""),
+    fn drop(c: *Context, key: Str) bool {
+        for (c.msg.attrs.items, 0..) |attr, i| if (eq(attr.name, key)) {
+            _ = c.msg.attrs.orderedRemove(i);
+            return true;
+        };
+        return false;
+    }
     fn get(c: *const Context, key: Str) ?Str {
         if (eq(key, "src")) return c.msg.src;
         if (eq(key, "dst")) return c.msg.dst;
@@ -55,6 +64,16 @@ pub const Rules = struct {
                 while (i < value.len and (std.ascii.isAlphanumeric(value[i]) or value[i] == '_')) i += 1;
                 if (i != begin) {
                     const key = value[begin..i];
+                    if (ctx) |context| {
+                        if (eq(key, "attr")) {
+                            try context.msg.packAttrs(&out.writer);
+                            continue;
+                        }
+                        if ((eq(key, "file") and context.file.len == 0) or (eq(key, "dir") and context.dir.len == 0)) {
+                            try out.writer.writeAll(try std.fs.path.resolve(a, &.{ context.msg.wdir, context.msg.data }));
+                            continue;
+                        }
+                    }
                     const dynamic = if (ctx) |context| context.get(key) else null;
                     try out.writer.writeAll(dynamic orelse r.vars.get(key) orelse "");
                     continue;
@@ -165,21 +184,45 @@ pub const Rules = struct {
             if (set.port.len != 0) try r.port(set.port);
         };
     }
-    fn apply(r: *const Rules, a: Alloc, c: *Context, t: Test) !bool {
-        const arg = try r.expand(a, t.value, c);
-        const value = c.get(t.field) orelse "";
-        if (eq(t.op, "is")) return eq(value, arg);
-        if (eq(t.op, "matches")) {
-            var regex = try @import("regexp.zig").compile(a, arg, .{});
-            defer regex.deinit();
-            const match = try regex.find(value, 0) orelse return false;
+    fn matchData(a: Alloc, c: *Context, value: Str, pattern: Str, click: ?Str) !bool {
+        var matcher = try @import("regexp.zig").EditorMatcher.init(a, pattern, .{});
+        defer matcher.deinit();
+        var offset: usize = 0;
+        // The installed plumber advances byte offsets by whole UTF-8
+        // characters until it reaches or passes the supplied click.
+        var point: usize = 0;
+        if (click) |raw| {
+            const target = std.fmt.parseInt(usize, raw, 10) catch 0;
+            while (point < value.len and point < target) point += @import("utf.zig").decode(value[point..]).?.width;
+        }
+        while (offset <= point) {
+            const match = try matcher.find(value[offset..], 0) orelse return false;
             const full = match.groups[0] orelse return false;
-            if (full.start != 0 or full.end != value.len) return false;
-            for (&c.groups, 0..) |*part, i| part.* = if (match.groups[i]) |g| value[g.start..g.end] else "";
+            const start = offset + full.start;
+            const end = offset + full.end;
+            if (click != null) {
+                if (start > point) return false;
+                if (end < point) {
+                    offset = start + @import("utf.zig").decode(value[start..]).?.width;
+                    continue;
+                }
+                if (c.click) |old| if (old.start != start or old.end != end) return false;
+                c.click = .{ .start = start, .end = end };
+                c.consumed = true;
+            } else if (start != 0 or end != value.len) return false;
+            for (&c.groups, 0..) |*part, i| part.* = if (match.groups[i]) |g| value[offset + g.start .. offset + g.end] else "";
             return true;
         }
+        return false;
+    }
+    fn apply(r: *const Rules, a: Alloc, c: *Context, t: Test) !bool {
+        const arg = try r.expand(a, t.value, if (eq(t.op, "is") or eq(t.op, "matches")) null else c);
+        const value = c.get(t.field) orelse "";
+        if (eq(t.op, "is")) return eq(value, arg);
+        if (eq(t.op, "matches")) return matchData(a, c, value, arg, if (eq(t.field, "data")) c.msg.lookup("click") else null);
         if (eq(t.op, "isfile") or eq(t.op, "isdir")) {
-            const file = try std.fs.path.resolve(a, &.{ c.msg.wdir, if (arg.len != 0) arg else value });
+            const path = if (eq(t.field, "arg")) arg else if (eq(t.field, "data") or eq(t.field, "wdir")) value else return false;
+            const file = try std.fs.path.resolve(a, &.{ c.msg.wdir, path });
             const stat = Io.Dir.cwd().statFile(r.io, file, .{}) catch return false;
             if (eq(t.op, "isdir")) {
                 if (stat.kind != .directory) return false;
@@ -191,18 +234,14 @@ pub const Rules = struct {
             return true;
         }
         if (eq(t.op, "set")) {
-            if (eq(t.field, "data")) c.msg.data = arg else if (eq(t.field, "wdir")) c.msg.wdir = arg else if (eq(t.field, "type")) c.msg.kind = arg else if (eq(t.field, "src")) c.msg.src = arg else if (eq(t.field, "dst")) c.msg.dst = arg else return false;
+            if (eq(t.field, "data")) {
+                c.msg.data = arg;
+                c.click = null;
+            } else if (eq(t.field, "wdir")) c.msg.wdir = arg else if (eq(t.field, "type")) c.msg.kind = arg else if (eq(t.field, "src")) c.msg.src = arg else if (eq(t.field, "dst")) c.msg.dst = arg else return false;
             return true;
         }
         if (eq(t.field, "attr")) {
-            if (eq(t.op, "add")) try c.msg.addAttrs(a, arg) else if (eq(t.op, "delete")) {
-                for (c.msg.attrs.items, 0..) |attr, i| {
-                    if (eq(attr.name, arg)) {
-                        _ = c.msg.attrs.orderedRemove(i);
-                        break;
-                    }
-                }
-            } else return false;
+            if (eq(t.op, "add")) try c.msg.addAttrs(a, arg) else if (eq(t.op, "delete")) return c.drop(arg) else return false;
             return true;
         }
         return false;
@@ -243,6 +282,8 @@ pub const Rules = struct {
                 if (!try r.apply(a, &c, t)) break;
             } else {
                 if (c.msg.dst.len == 0) c.msg.dst = rule.port;
+                if (c.consumed) _ = c.drop("click");
+                if (c.click) |span| c.msg.data = c.msg.data[span.start..span.end];
                 for (rule.actions.items) |action| {
                     if (!eq(action.op, "to")) return .{ .context = c, .command = action.value, .hold = eq(action.op, "client") };
                 }
@@ -282,4 +323,34 @@ test "client arguments preserve spaces and apostrophes from captures" {
     const args = try choice.arguments(&rules, a);
     try std.testing.expectEqual(4, args.len);
     for (args, [_]Str{ "editor", "one word", "it's", "two words 'quoted'" }) |got, want| try std.testing.expectEqualStrings(want, got);
+}
+
+test "successive click matches agree on a span and explicit data set wins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rules = Rules{ .a = a, .io = std.testing.io, .dir = "" };
+    try rules.parse("data matches '[a-z]+'\ndata matches 'ight'\nplumb to wrong\n\n" ++
+        "data matches '[a-z]+'\ndata matches '(right)'\ndata set new:$1\nplumb to edit\n", 0);
+    var m = Message{ .data = "left,right" };
+    try m.addAttrs(a, "click=8 old=keep");
+    const result = try rules.route(a, m);
+    try std.testing.expectEqualStrings("edit", result.dst);
+    try std.testing.expectEqualStrings("new:right", result.data);
+    try std.testing.expectEqualStrings("keep", result.lookup("old").?);
+    try std.testing.expect(result.lookup("click") == null);
+    try std.testing.expectEqualStrings("8", m.lookup("click").?);
+}
+
+test "installed plumber advances the click to a complete rune boundary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rules = Rules{ .a = a, .io = std.testing.io, .dir = "" };
+    try rules.parse("data matches '[a-z]+'\nplumb to edit\n", 0);
+    var m = Message{ .data = "ééé,right" };
+    try m.addAttrs(a, "click=5");
+    try std.testing.expectError(error.NoMatch, rules.route(a, m));
+    m.attrs.items[0].value = "7";
+    try std.testing.expectEqualStrings("right", (try rules.route(a, m)).data);
 }

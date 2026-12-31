@@ -175,3 +175,10 @@ temporary recorder. Both the installed and Zig plumbers pass quoted text,
 message data and regexp captures as separate arguments. A `plumb client`
 action queues the synthetic request for the first subscriber to its port.
 No external viewer or mail transport runs in this test.
+
+Both plumbers rewrite `left,right` with `click=8` to `right`. The
+capture becomes a word attribute, the old attribute is preserved and the
+click marker disappears. An additional installed-client probe with
+`ééé,right` and `click=5` found no match for ASCII words. The unit tests
+preserve the reference's offset rounding at UTF-8 boundaries and check
+that chained expressions must cover the same span.

@@ -168,6 +168,19 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock
         responses((117, 24, data(b"Mail\ncapture\n\ntext\n\n15\nhold local data")))
         print("Local start arguments and held client delivery passed")
 
+        walk_rules(22)
+        rpc(112, 8, pack("<IB", 22, 1))
+        write_rules(22, b"data matches '([a-z]+)'\nattr add word=$1\nplumb to click\n\n")
+        rpc(120, 12, pack("<I", 22))
+        rpc(110, 2, pack("<IIH", 1, 23, 1) + string(b"click"))
+        rpc(112, 3, pack("<IB", 23, 0))
+        read(23, 25)
+        clicked = b"acme\n\n/tmp\ntext\nold=keep click=8\n10\nleft,right"
+        request(118, 26, pack("<IQI", 4, 0, len(clicked)) + clicked)
+        result = b"acme\nclick\n/tmp\ntext\nold=keep word=right\n5\nright"
+        responses((117, 25, data(result)), (119, 26, pack("<I", len(clicked))))
+        print("Click capture and attribute rewriting passed")
+
         if hasattr(socket, "SCM_RIGHTS"):
             def openfd(leaf, mode):
                 rpc(110, 2, pack("<IIH", 1, 20, 1) + string(leaf))

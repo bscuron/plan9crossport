@@ -112,7 +112,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Installed verbatim (local and root-servers) |
 | `news` | 1 | Partial (sample bulletin installed) |
-| `plumb` | 3 | Partial (rule matching, captures, file checks, start and client launch. Click expansion pending) |
+| `plumb` | 3 | Partial (rule matching, captures, file checks, start and client launch, click expansion and attribute rewriting. More rule combinations need differential coverage) |
 | `postscript` | 503 | Installed verbatim (fonts, prologues and troff tables) |
 | `proto` | 1 | Installed (allproto verbatim) |
 | `root files` | 11 | Partial (Zig build, license and installation instructions. Basic rcmain defaults and profiles. Legacy configure and full startup behavior incomplete) |
