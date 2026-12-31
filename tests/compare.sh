@@ -54,6 +54,13 @@ compare sum -r src/main.zig
 compare sum -r5 src/main.zig
 compare freq -r
 compare freq -xc "$tmp/input"
+printf 'a\nb\nc\nd\ntrailing' | "$ref/split" -l2 -f "$tmp/ref"
+printf 'a\nb\nc\nd\ntrailing' | "$nine" split -n 2 -f "$tmp/got"
+for suffix in aa ab; do
+    cmp "$tmp/ref$suffix" "$tmp/got$suffix"
+    rm "$tmp/ref$suffix" "$tmp/got$suffix"
+done
+test ! -e "$tmp/gotac"
 compare tail -n +2 src/main.zig
 compare tail -2r
 compare tail -c 5

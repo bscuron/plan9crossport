@@ -25,6 +25,7 @@ pub const Command = enum {
     freq,
     tee,
     tail,
+    split,
     mkdir,
     touch,
     mtime,

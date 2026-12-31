@@ -238,12 +238,12 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/snarfer` | 5 | Pending |
 | `src/cmd/sort.c` | 1 | Pending |
 | `src/cmd/spell` | 4 | Pending |
-| `src/cmd/split.c` | 1 | Pending |
+| `src/cmd/split.c` | 1 | Partial (pattern matching awaits libregexp) |
 | `src/cmd/srv.c` | 1 | Pending |
 | `src/cmd/strings.c` | 1 | Partial |
 | `src/cmd/sum.c` | 1 | Partial |
 | `src/cmd/svgpic` | 18 | Pending |
-| `src/cmd/tail.c` | 1 | Partial (native follow and truncation checks pending) |
+| `src/cmd/tail.c` | 1 | Partial (follow and truncation tested on OpenBSD) |
 | `src/cmd/tapefs` | 13 | Pending |
 | `src/cmd/tar.c` | 1 | Pending |
 | `src/cmd/tbl` | 24 | Pending |
