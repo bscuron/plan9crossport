@@ -102,7 +102,7 @@ compare troff
 # Exercise the installed section 1 macros and fonts, including page breaks,
 # measured option labels, examples, nested font changes and empty paragraphs.
 export PLAN9="$(cd "$ref/.." && pwd)"
-for name in echo basename comm calendar hget look plot sleep tail cat seq p wintext; do
+for name in echo basename comm tbl calendar hget look plot sleep tail cat seq p wintext; do
     "$ref/man" -n 1 "$name" >"$tmp/want"
     "$nine" man -n 1 "$name" >"$tmp/have"
     cmp "$tmp/want" "$tmp/have"
@@ -139,3 +139,27 @@ compare troff
 python3 tests/manual-pages.py acme.1 db.1 dc.1 eqn.1 tbl.1 9p.3 allocimage.3 \
     auth.3 authsrv.3 html.3 memlayer.3 ndb.3 rsa.3 man.7 mpictures.7 ms.7 plot.7 venti.8 \
     pic.1 sort.1 tr.1 draw.3 ip.3 mousescrollsize.3 venti-file.3 getflags.8
+python3 tests/manual-pages.py --compact ip.3 draw.3 getflags.8
+# The fallback also works when the local section has no INDEX.
+mkdir -p "$tmp/man/man1"
+printf '.TH SAMPLE 1\n.SH NAME\nsample\n' >"$tmp/man/man1/sample.1"
+test "$(PLAN9="$tmp" "$nine" man -w 1 sample)" = "$tmp/man/man1/sample.1"
+rm "$tmp/man/man1/sample.1"
+rmdir "$tmp/man/man1" "$tmp/man"
+# Device mounts can be aliased or remounted after text output.
+cat >"$tmp/in" <<'ROFF'
+.fp 1 R LuxiSans
+.fp 2 X LuxiSans-Oblique
+.fp 5 L LuxiMono
+.ps 9
+.ft X
+.nf
+A short line of text
+.ft R
+The quick brown fox jumps over the lazy dog.
+.ft L
+Hello world
+.fp 5 L CW
+Hello world
+ROFF
+compare troff

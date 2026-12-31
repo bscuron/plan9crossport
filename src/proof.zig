@@ -252,6 +252,18 @@ pub fn render(a: Alloc, data: Str, ppi: i32, out: *Io.Writer) !void {
 pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var options: Options = .{};
     const i = try options.parse(args);
+    var buf: [8192]u8 = undefined;
+    const file = if (i == args.len or eq(args[i], "-")) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
+    defer if (i != args.len and !eq(args[i], "-")) file.close(io);
+    var reader = file.readerStreaming(io, &buf);
+    const data = try reader.interface.allocRemaining(gpa, .unlimited);
+    defer gpa.free(data);
+    return display(io, gpa, env, options, data, out);
+}
+pub fn show(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, data: Str, out: *Io.Writer) !u8 {
+    return display(io, gpa, env, .{}, data, out);
+}
+fn display(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, options: Options, data: Str, out: *Io.Writer) !u8 {
     const bin = try std.process.executableDirPathAlloc(io, gpa);
     defer gpa.free(bin);
     const default = try std.fs.path.join(gpa, &.{ bin, "../font" });
@@ -261,12 +273,6 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: []cons
     var preview = Preview.init(gpa, options, out);
     if (book) |*b| preview.book = b;
     defer preview.deinit();
-    var buf: [8192]u8 = undefined;
-    const file = if (i == args.len or eq(args[i], "-")) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
-    defer if (i != args.len and !eq(args[i], "-")) file.close(io);
-    var reader = file.readerStreaming(io, &buf);
-    const data = try reader.interface.allocRemaining(gpa, .unlimited);
-    defer gpa.free(data);
     if (@import("window.zig").enabled(env)) {
         var pages: std.ArrayList(i64) = .empty;
         defer pages.deinit(gpa);

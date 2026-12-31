@@ -60,7 +60,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
     switch (cmd) {
         .u, .@"u.rc", .@"9.rc" => return error.Usage,
         .usage, .getflags => return @import("flags.zig").run(io, alloc, env, cmd, args, out),
-        .man, .lookman => return @import("manual.zig").run(io, alloc, env.get("PLAN9"), cmd == .lookman, args, out),
+        .man, .lookman => return @import("manual.zig").run(io, alloc, env, cmd == .lookman, args, out),
         .sig => return @import("manual.zig").sig(io, alloc, env.get("PLAN9"), args, out),
         .news => return @import("news.zig").run(io, alloc, env, args, out),
         .mk2make, .make2mk => return @import("mkconvert.zig").run(io, alloc, args, out, cmd == .mk2make),
