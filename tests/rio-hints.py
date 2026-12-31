@@ -89,7 +89,7 @@ def exercise(manager, kind=None):
             return geom, "IsViewable" in out
 
         try:
-            if kind and kind != "gestures":
+            if kind in ("App", "Term", "TinyTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -114,6 +114,36 @@ def exercise(manager, kind=None):
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
+            if kind == "labels":
+                probe("a"*50, 250, 300)
+                s.move(640, 380)
+
+                def check_size(tag, width, height):
+                    shot = s.snapshot(tag)
+                    xs = [x for x in range(1280) if shot.color(x, 380) == "88cc88"]
+                    ys = [y for y in range(800) if shot.color(640, y) == "88cc88"]
+                    assert xs[-1]-xs[0]+1 == width and ys[-1]-ys[0]+1 == height, (xs, ys)
+
+                codes = [s.x.XKeysymToKeycode(s.display, C.c_ulong(code))
+                         for code in (0xffe1, 0xffe3)]
+                for code in codes:
+                    s.xt.XTestFakeKeyEvent(s.display, code, 1, C.c_ulong(10))
+                s.button(2, True)
+                check_size("version", 647, 20)
+                s.button(2, False)
+                for code in codes:
+                    s.xt.XTestFakeKeyEvent(s.display, code, 0, C.c_ulong(10))
+                s.move(640, 380)
+                s.button(3, True)
+                s.move(640, 444)
+                s.button(3, False)
+                s.click(3, 350, 350)
+                s.move(640, 380)
+                s.button(3, True)
+                check_size("long-label", 458, 100)
+                s.move(1000, 500)
+                s.button(3, False)
+                return
             if kind == "gestures":
                 a = probe("a", 300, 100)
                 b = probe("b", 375, 190)
@@ -214,5 +244,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in ("gestures", None, "App", "Term", "TinyTerm"):
+    for kind in ("labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

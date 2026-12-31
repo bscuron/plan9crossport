@@ -11,6 +11,7 @@ const X = @import("xclient.zig");
 const Window = @import("xwindow.zig");
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
+const version = "rio version 1.0, Copyright (c) 1994-1996 David Hogan, (c) 2004 Russ Cox";
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -145,6 +146,7 @@ const Manager = struct {
             if (@popCount(state & 0x1f00) > 1) return;
             switch (item.action) {
                 .new => m.terminal() catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)}),
+                .version => {},
                 .desktop => try m.changeDesktop(@intCast(item.id)),
                 .restore => {
                     for (m.screens) |*screen| {
@@ -199,7 +201,7 @@ const Manager = struct {
             try m.focus(id, true);
         }
     }
-    fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point) !void {
+    fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point, modifiers: u16) !void {
         if (m.menu.n != 0) return;
         if (m.pending) |action| {
             if (button != 3 or m.drag != null) {
@@ -262,6 +264,11 @@ const Manager = struct {
             if (button == 4 or button == 5) {
                 if (button == 4 and m.desktop > 0) try m.changeDesktop(m.desktop - 1);
                 if (button == 5 and m.desktop + 1 < m.count) try m.changeDesktop(m.desktop + 1);
+            } else if (button == 2 and modifiers & 5 == 5) {
+                // Shift-Control and button 2 display rio's version.
+                m.menu.start(2, 0);
+                m.menu.add(version, .version, 0);
+                try m.menu.open(p.x, p.y);
             } else if (button == 3 or (button == 2 and m.count > 1)) {
                 try m.popup(button, p);
             }
@@ -536,7 +543,7 @@ const Manager = struct {
                     }
                 }
                 switch (msg[0] & 127) {
-                    4 => try m.press(msg[1], m.frame.owner(m.w, X.word(msg, 12)), m.frame.owner(m.w, X.word(msg, 16)), p),
+                    4 => try m.press(msg[1], m.frame.owner(m.w, X.word(msg, 12)), m.frame.owner(m.w, X.word(msg, 16)), p, X.half(msg, 28)),
                     5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28)),
                     else => {
                         const target = X.word(msg, 12);
@@ -719,7 +726,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             return 0;
         }
         if (eq(arg, "-version")) {
-            std.debug.print("rio version 1.0, Copyright (c) 1994-1996 David Hogan, (c) 2004 Russ Cox\n", .{});
+            std.debug.print(version ++ "\n", .{});
             return 0;
         } else if (eq(arg, "-term") or eq(arg, "-font")) {
             i += 1;
