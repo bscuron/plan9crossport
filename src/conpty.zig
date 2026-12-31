@@ -15,6 +15,7 @@ const Close = *const fn (Handle) callconv(.winapi) void;
 const api = struct {
     extern "kernel32" fn GetModuleHandleW([*:0]const u16) callconv(.winapi) ?win.HMODULE;
     extern "kernel32" fn GetProcAddress(win.HMODULE, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn SetHandleInformation(Handle, u32, u32) callconv(.winapi) i32;
     extern "kernel32" fn CreatePipe(*Handle, *Handle, ?*anyopaque, u32) callconv(.winapi) i32;
     extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
     extern "kernel32" fn InitializeProcThreadAttributeList(?*anyopaque, u32, u32, *usize) callconv(.winapi) i32;
@@ -56,15 +57,20 @@ pub const Session = struct {
     input: Handle,
     output: Handle,
     child: Handle,
-    console: Handle,
-    close: Close,
-    resize_fn: Resize,
+    console: ?Handle,
+    close: ?Close,
+    resize_fn: ?Resize,
     io: Io,
     pub fn start(io: Io, a: Alloc, env: *const Env, _: Str, program: Str, command: []const [:0]const u8, size: @import("pty.zig").Size) !Session {
         const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernel32.dll")) orelse return error.NoKernel;
-        const create: Create = @ptrCast(api.GetProcAddress(module, "CreatePseudoConsole") orelse return error.ConPtyUnavailable);
-        const resize_fn: Resize = @ptrCast(api.GetProcAddress(module, "ResizePseudoConsole") orelse return error.ConPtyUnavailable);
-        const close: Close = @ptrCast(api.GetProcAddress(module, "ClosePseudoConsole") orelse return error.ConPtyUnavailable);
+        const create: ?Create = @ptrCast(api.GetProcAddress(module, "CreatePseudoConsole"));
+        const resize_fn: ?Resize = @ptrCast(api.GetProcAddress(module, "ResizePseudoConsole"));
+        const close: ?Close = @ptrCast(api.GetProcAddress(module, "ClosePseudoConsole"));
+        // Wine accepts the pseudoconsole attribute but sends output to
+        // the host's stdout. Use ordinary pipes there and on older hosts.
+        const ntdll = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("ntdll.dll"));
+        const wine = if (ntdll) |dll| api.GetProcAddress(dll, "wine_get_version") != null else false;
+        const pipes = wine or create == null or resize_fn == null or close == null;
         var input: Handle = undefined;
         var reader: Handle = undefined;
         if (api.CreatePipe(&reader, &input, null, 0) == 0) return error.InputPipe;
@@ -75,9 +81,8 @@ pub const Session = struct {
         if (api.CreatePipe(&output, &writer, null, 0) == 0) return error.OutputPipe;
         defer _ = api.CloseHandle(writer);
         errdefer _ = api.CloseHandle(output);
-        var console: Handle = undefined;
-        if (create(.{ .x = @intCast(size.cols), .y = @intCast(size.rows) }, reader, writer, 0, &console) < 0) return error.CreatePseudoConsole;
-        errdefer close(console);
+        var console: ?Handle = null;
+        errdefer if (console) |h| close.?(h);
         var n: usize = 0;
         _ = api.InitializeProcThreadAttributeList(null, 1, 0, &n);
         if (n == 0) return error.AttributeList;
@@ -85,10 +90,24 @@ pub const Session = struct {
         defer a.free(attributes);
         if (api.InitializeProcThreadAttributeList(attributes.ptr, 1, 0, &n) == 0) return error.AttributeList;
         defer api.DeleteProcThreadAttributeList(attributes.ptr);
-        const pseudo_console = 0x00020016;
-        if (api.UpdateProcThreadAttribute(attributes.ptr, 0, pseudo_console, console, @sizeOf(Handle), null, null) == 0) return error.AttachConsole;
         var startup = Startup{ .base = std.mem.zeroes(win.STARTUPINFOW), .attributes = attributes.ptr };
         startup.base.cb = @sizeOf(Startup);
+        var handles = [_]Handle{ reader, writer };
+        if (pipes) {
+            for (handles) |h| if (api.SetHandleInformation(h, 1, 1) == 0) return error.PipeInheritance;
+            const handle_list = 0x00020002;
+            if (api.UpdateProcThreadAttribute(attributes.ptr, 0, handle_list, &handles, @sizeOf(@TypeOf(handles)), null, null) == 0) return error.AttachPipes;
+            startup.base.dwFlags = win.STARTF_USESTDHANDLES;
+            startup.base.hStdInput = reader;
+            startup.base.hStdOutput = writer;
+            startup.base.hStdError = writer;
+        } else {
+            var h: Handle = undefined;
+            if (create.?(.{ .x = @intCast(size.cols), .y = @intCast(size.rows) }, reader, writer, 0, &h) < 0) return error.CreatePseudoConsole;
+            console = h;
+            const pseudo_console = 0x00020016;
+            if (api.UpdateProcThreadAttribute(attributes.ptr, 0, pseudo_console, h, @sizeOf(Handle), null, null) == 0) return error.AttachConsole;
+        }
         const line = try commandLine(a, command, env);
         defer a.free(line);
         var vars = try env.clone(a);
@@ -99,17 +118,18 @@ pub const Session = struct {
         const block = try vars.createWindowsBlock(a, .{});
         defer block.deinit(a);
         var process: win.PROCESS.INFORMATION = undefined;
-        if (!win.kernel32.CreateProcessW(null, line.ptr, null, null, .FALSE, .{ .extended_startupinfo_present = true, .create_unicode_environment = true }, block.slice.ptr, null, &startup.base, &process).toBool()) return error.CreateProcess;
+        if (!win.kernel32.CreateProcessW(null, line.ptr, null, null, if (pipes) .TRUE else .FALSE, .{ .create_no_window = pipes, .extended_startupinfo_present = true, .create_unicode_environment = true }, block.slice.ptr, null, &startup.base, &process).toBool()) return error.CreateProcess;
         _ = api.CloseHandle(process.hThread);
         return .{ .io = io, .child = process.hProcess, .input = input, .output = output, .console = console, .close = close, .resize_fn = resize_fn };
     }
     pub fn resize(s: *Session, size: @import("pty.zig").Size) !void {
-        if (s.resize_fn(s.console, .{ .x = @intCast(size.cols), .y = @intCast(size.rows) }) < 0) return error.ResizePseudoConsole;
+        const console = s.console orelse return;
+        if (s.resize_fn.?(console, .{ .x = @intCast(size.cols), .y = @intCast(size.rows) }) < 0) return error.ResizePseudoConsole;
     }
     pub fn deinit(s: *Session) void {
         _ = api.CloseHandle(s.input);
         _ = api.CloseHandle(s.output);
-        s.close(s.console);
+        if (s.console) |h| s.close.?(h);
         _ = api.CloseHandle(s.child);
     }
     fn write(s: *Session, bytes: Str) !void {
@@ -124,7 +144,7 @@ pub const Session = struct {
         var iter = std.mem.splitScalar(u8, bytes, '\n');
         try s.write(iter.first());
         while (iter.next()) |part| {
-            try s.write("\r");
+            try s.write(if (s.console == null) "\r\n" else "\r");
             try s.write(part);
         }
     }
@@ -145,8 +165,8 @@ pub const Session = struct {
             try Io.sleep(s.io, .fromMilliseconds(10), .awake);
         }
     }
-    pub fn cooked(_: *Session) bool {
-        return false;
+    pub fn cooked(s: *Session) bool {
+        return s.console == null;
     }
 };
 test "Windows process arguments preserve spaces, quotes and trailing slashes" {
@@ -158,13 +178,27 @@ test "Windows process arguments preserve spaces, quotes and trailing slashes" {
     }
     try std.testing.expectEqualStrings("example.exe \"\" \"a b\\\\\" \"a\\\\\\\"b\" plain\\", out.buffered());
 }
-test "ConPTY child output and terminal environment on Windows" {
+test "Windows terminal child output and environment" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const t = std.testing;
     var env = Env.init(t.allocator);
     defer env.deinit();
     var child = try Session.start(t.io, t.allocator, &env, "", "9term", &.{ "cmd.exe", "/d", "/q", "/c", "echo", "%TERM_PROGRAM%" }, .{ .rows = 25, .cols = 80, .width = 720, .height = 440 });
     defer child.deinit();
+    try expectOutput(&child, "9term");
+}
+test "send a command through Windows terminal input" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    var child = try Session.start(t.io, t.allocator, &env, "", "9term", &.{ "cmd.exe", "/d", "/q" }, .{ .rows = 25, .cols = 80, .width = 720, .height = 440 });
+    defer child.deinit();
+    try child.send("echo from-%TERM_PROGRAM%\nexit\n");
+    try expectOutput(&child, "from-9term");
+}
+fn expectOutput(child: *Session, expected: Str) !void {
+    const t = std.testing;
     var result = Io.Writer.Allocating.init(t.allocator);
     defer result.deinit();
     const start = Io.Timestamp.now(t.io, .awake);
@@ -177,7 +211,7 @@ test "ConPTY child output and terminal environment on Windows" {
         const n = try child.read(&buf);
         if (n == 0) break;
         try result.writer.writeAll(buf[0..n]);
-        if (std.mem.find(u8, result.written(), "9term") != null) return;
+        if (std.mem.find(u8, result.written(), expected) != null) return;
     }
     return error.NoConsoleOutput;
 }
