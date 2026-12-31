@@ -15,7 +15,7 @@ cleanup() {
             wait "$pid" 2>/dev/null || :
         fi
     done
-    rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
+    rm -f "$tmp"/commands "$tmp"/console "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac "$tmp"/dated.vac \
         "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena \
         "$tmp"/original2 "$tmp"/index2 "$tmp"/index.sock "$tmp"/bounded.sock "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
@@ -115,7 +115,7 @@ cmp disk out
 # multi-block file data through its namespace service.
 dd if=/dev/zero of=fs bs=1048576 count=2 2>/dev/null
 "$nine" fossil/flfmt fs
-"$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open' \
+"$nine" fossil/fossil -c 'fsys main config fs' -c "fsys main venti $venti" -c 'fsys main open' \
     -c 'create /active/blob adm adm 644' -c 'wstat /active/blob - - - - 8200' \
     -c 'snap -a -d /archive/first' -c 'wstat /active/blob - - - - 32' -c 'snap -a'
 last=$("$nine" fossil/last fs)
@@ -136,17 +136,30 @@ exported=$("$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open -r'
 "$nine" unvac -c "$exported" payload >out
 cmp payload out
 export NAMESPACE="$tmp"
-"$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open -r' -c 'srv fossil.sock' &
+mkfifo commands
+"$nine" fossil/fossil -t -c "fsys main config fs $dst" -c 'fsys main open -r' -c 'srv fossil.sock' <commands >console &
 fs_pid=$!
+exec 3>commands
 wait_socket fossil.sock
-"$nine" 9p -A main read fossil.sock/payload >out
-cmp payload out
-kill "$fs_pid"
-wait "$fs_pid" 2>/dev/null || :
-fs_pid=
+# Redial during service. A failed replacement must leave the session usable.
+printf 'fsys main venti %s\nventi\nventi unix!%s/missing.sock\nepoch\n' "$venti" "$tmp" >&3
+i=0
+while ! grep -q 'low 1 hi 1' console; do
+    i=$((i+1))
+    test "$i" -lt 100 || exit 1
+    sleep .05
+done
+test "$(grep -c '^error:' console)" -eq 1
+# Remove the first server so the read requires the replacement.
 kill "$dst_pid"
 wait "$dst_pid" 2>/dev/null || :
 dst_pid=
+"$nine" 9p -A main read fossil.sock/payload >out
+cmp payload out
+printf 'quit\n' >&3
+exec 3>&-
+wait "$fs_pid"
+fs_pid=
 dd if=/dev/zero of=mirror bs=1048576 count=3 2>/dev/null
 "$nine" venti/fmtarenas -a 1M dst mirror
 "$nine" venti/mirrorarenas dst mirror 0-

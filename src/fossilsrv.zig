@@ -123,6 +123,7 @@ const Settings = struct {
     volume: Str = "main",
     service: ?Str = null,
     host: ?Str = null,
+    redial: bool = false,
     debug: bool = false,
     stdio: bool = false,
     offline: bool = false,
@@ -142,9 +143,10 @@ const Settings = struct {
     check: bool = false,
 
     fn pending(o: *Settings) bool {
-        return o.show_times or o.check or o.export_path != null or o.edits.items.len != 0 or o.queries.items.len != 0;
+        return (o.redial and o.opened) or o.show_times or o.check or o.export_path != null or o.edits.items.len != 0 or o.queries.items.len != 0;
     }
     fn clear(o: *Settings) void {
+        o.redial = false;
         o.show_times = false;
         o.check = false;
         o.export_path = null;
@@ -180,6 +182,14 @@ const Settings = struct {
             return;
         }
         if (o.halted and !eq(cmd, "check")) return error.Halted;
+        if (eq(cmd, "venti")) {
+            if (o.path == null) return error.MissingPath;
+            if (o.offline) return error.Offline;
+            if (words.next()) |host| o.host = try o.keep(host);
+            if (words.next() != null) return error.BadConfig;
+            o.redial = o.opened;
+            return;
+        }
         if (eq(cmd, "unconfig")) {
             if (o.opened or o.service != null) return error.AlreadyOpen;
             if (o.path == null or words.next() != null) return error.BadConfig;
@@ -350,6 +360,26 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     }
 }
 
+// Session contains pointers into its own read/write buffers. Keep each
+// connection at a stable address while negotiating a possible replacement.
+const Remote = struct {
+    session: ?*vt.Session = null,
+
+    fn dial(remote: *Remote, io: Io, a: Alloc, host: Str) !*vt.Client {
+        const session = try a.create(vt.Session);
+        errdefer a.destroy(session);
+        try session.connect(io, host);
+        remote.session = session;
+        return &session.client;
+    }
+    fn close(remote: *Remote, io: Io, a: Alloc) void {
+        const session = remote.session orelse return;
+        session.close(io);
+        a.destroy(session);
+        remote.session = null;
+    }
+};
+
 const Console = struct {
     io: Io,
     a: Alloc,
@@ -359,6 +389,7 @@ const Console = struct {
     env: *const std.process.Environ.Map,
     catalog: ?*Catalog = null,
     live: ?*Live = null,
+    remote: ?*Remote = null,
 
     fn posted(raw: *anyopaque, state: ?ram.Control.State) anyerror!void {
         const c: *Console = @ptrCast(@alignCast(raw));
@@ -383,7 +414,7 @@ const Console = struct {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (eq(line, "exit") or eq(line, "quit")) break;
             if (eq(line, "help")) {
-                try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nsrv name stat label block df epoch sync check halt unhalt vac create remove wstat snap snapclean snaptime close unconfig exit\n");
+                try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nsrv name venti [address] stat label block df epoch sync check halt unhalt vac create remove wstat snap snapclean snaptime close unconfig exit\n");
                 continue;
             }
             if (line.len == 0 or line[0] == '#') continue;
@@ -410,6 +441,7 @@ const Console = struct {
                 if (!o.opened) return;
                 c.active(state) catch |err| {
                     o.schedule = before.schedule;
+                    o.host = before.host;
                     try out.print("error: {s}\n", .{@errorName(err)});
                 };
             } else if (o.service != null) {
@@ -418,6 +450,7 @@ const Console = struct {
                 try out.writeAll("error: MissingPath\n");
             } else if (o.pending() or (!before.opened and o.opened)) {
                 _ = execute(c.io, c.a, c.user, c.env, o, out) catch |err| {
+                    o.host = before.host;
                     if (!before.opened) o.opened = false;
                     try out.print("error: {s}\n", .{@errorName(err)});
                     continue;
@@ -429,12 +462,23 @@ const Console = struct {
     fn active(c: *Console, state: ?ram.Control.State) !void {
         const o = c.o;
         const cat = c.catalog.?;
+        // Connect before locking. Existing clients continue to use the
+        // previous session until the new handshake has succeeded.
+        var replacement = Remote{};
+        defer replacement.close(c.io, c.a);
+        const client = if (o.redial) try replacement.dial(c.io, c.a, o.host orelse c.env.get("venti") orelse return error.NoVentiAddress) else null;
         const mutex = if (state) |s| s.mutex else &cat.lock;
         if (!o.halted) try mutex.lock(c.io);
         defer if (!o.halted) mutex.unlock(c.io);
+        if (state) |s| if (s.failed.*) return error.StorageUnavailable;
+        if (client) |new_client| {
+            std.mem.swap(Remote, &replacement, c.remote.?);
+            cat.reader.client = new_client;
+            if (c.live) |live| live.client = new_client;
+            return;
+        }
         if (state) |s| {
             const live = c.live.?;
-            if (s.failed.*) return error.StorageUnavailable;
             if (o.schedule.archive != null and live.client == null) return error.NoVentiAddress;
             if (o.edits.items.len != 0) try live.edit(o.edits.items, s);
             // Retain scheduler bookkeeping when updating the policy.
@@ -570,14 +614,12 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     defer d.close();
     var im = try fs.Image.open(d);
     if (o.terminal and o.service == null and !o.pending()) return 0;
-    var session: vt.Session = undefined;
+    var remote = Remote{};
+    defer remote.close(io, a);
     const host = o.host orelse env.get("venti");
-    const online = !o.offline and host != null;
-    if (online) try session.connect(io, host.?);
-    defer if (online) session.close(io);
-    if (online) for (o.edits.items) |*action| {
-        action.client = &session.client;
-    };
+    if (o.redial and host == null) return error.NoVentiAddress;
+    const client = if (!o.offline and host != null) try remote.dial(io, a, host.?) else null;
+    for (o.edits.items) |*action| action.client = client;
     var state = if (editing or writable) try writes.Editor.open(a, im) else null;
     defer if (state) |*editor| editor.deinit();
     if (state) |*editor| {
@@ -589,9 +631,9 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     var cache = try disk.Cache.init(a, d, h.block_size, @min(o.cache, h.end));
     defer cache.deinit();
     im.disk = cache.disk();
-    var cat = Catalog{ .io = io, .a = a, .arena = alloc, .reader = .{ .image = im, .client = if (online) &session.client else null }, .scratch = try alloc.alloc(u8, h.block_size) };
+    var cat = Catalog{ .io = io, .a = a, .arena = alloc, .reader = .{ .image = im, .client = client }, .scratch = try alloc.alloc(u8, h.block_size) };
     try reports(a, o, &cat.reader, out);
-    var console = Console{ .io = io, .a = a, .o = o, .out = out, .user = user, .env = env, .catalog = &cat };
+    var console = Console{ .io = io, .a = a, .o = o, .out = out, .user = user, .env = env, .catalog = &cat, .remote = &remote };
     const control: ?ram.Control = if (o.terminal) .{ .context = &console, .run = Console.posted } else null;
     if (report) {
         try out.flush();
@@ -599,8 +641,8 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     }
     if (writable) {
         const editor = &state.?;
-        if (o.schedule.archive != null and !online) return error.NoVentiAddress;
-        var live = Live{ .editor = editor, .client = if (online) &session.client else null, .zone = o.zone, .schedule = o.schedule };
+        if (o.schedule.archive != null and client == null) return error.NoVentiAddress;
+        var live = Live{ .editor = editor, .client = client, .zone = o.zone, .schedule = o.schedule };
         console.live = &live;
         var backend = ram.Persistence{ .control = control, .context = &live, .tick = if (o.terminal or o.schedule.enabled()) Live.tick else null, .commit = commit, .volume = o.volume, .user = user };
         try backend.serve(io, a, editor.nodes.items, editor.qid, env, o.service, o.debug, out);
