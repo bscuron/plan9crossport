@@ -17,6 +17,8 @@ pub const Entry = struct {
     value: u64 = 0,
     parent: ?usize,
     alias: Str = "",
+    generation: usize = 0,
+    anonymous: bool = false,
     children: std.ArrayList(usize) = .empty,
     pub fn aggregate(e: Entry) bool {
         return e.tag == T.structure_type or e.tag == T.union_type or e.tag == T.class_type;
