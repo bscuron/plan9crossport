@@ -68,6 +68,7 @@ app: Id,
 window: Id,
 view: Id,
 rep: Id,
+custom_cursor: Id = nil,
 width: u16,
 height: u16,
 buttons: u32 = 0,
@@ -79,11 +80,12 @@ closed: bool = false,
 resizable: bool = false,
 pending_size: ?@import("xwindow.zig").Size = null,
 
-fn bitmap(o: Objc, width: u16, height: u16) !Id {
+fn bitmap(o: Objc, width: u16, height: u16, alpha: bool) !Id {
+    const channels: isize = if (alpha) 4 else 3;
     const rgb = o.string("NSDeviceRGBColorSpace");
     defer o.release(rgb);
     const ctor: *const fn (Id, Id, Id, isize, isize, isize, isize, u8, u8, Id, isize, isize) callconv(.c) Id = @ptrCast(@alignCast(o.send));
-    const rep = ctor(o.alloc("NSBitmapImageRep"), o.selector("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"), nil, width, height, 8, 3, 0, 0, rgb, @as(isize, width) * 3, 24);
+    const rep = ctor(o.alloc("NSBitmapImageRep"), o.selector("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"), nil, width, height, 8, channels, @intFromBool(alpha), 0, rgb, @as(isize, width) * channels, channels * 8);
     if (rep == nil) return error.NoBitmap;
     return rep;
 }
@@ -107,7 +109,7 @@ pub fn takeResize(w: *Cocoa) ?@import("xwindow.zig").Size {
     w.pending_size = null;
     const pool = w.o.pool();
     defer w.o.drain(pool);
-    const rep = bitmap(w.o, size.w, size.h) catch return null;
+    const rep = bitmap(w.o, size.w, size.h, false) catch return null;
     w.o.release(w.rep);
     w.rep = rep;
     w.width = size.w;
@@ -137,7 +139,7 @@ pub fn create(w: *Cocoa, title: Str, width: u16, height: u16, resizable: bool) !
     defer o.release(view);
     o.msg(void, window, "setContentView:", .{view});
     o.msg(void, window, "setAcceptsMouseMovedEvents:", .{@as(u8, 1)});
-    const rep = try bitmap(o, width, height);
+    const rep = try bitmap(o, width, height, false);
     errdefer o.release(rep);
     w.* = .{ .o = o, .app = app, .window = window, .view = view, .rep = rep, .width = width, .height = height, .resizable = resizable };
     try w.label(title);
@@ -150,8 +152,58 @@ pub fn close(w: *Cocoa) void {
     const pool = w.o.pool();
     defer w.o.drain(pool);
     w.o.msg(void, w.window, "close", .{});
+    w.o.release(w.custom_cursor);
     w.o.release(w.rep);
     w.o.release(w.window);
+}
+const Cursor = @import("cursor.zig").Cursor2;
+
+fn rgbaCursor(dst: [*]u8, stride: usize, c: Cursor) void {
+    for (0..32) |y| for (0..32) |x| {
+        const mask = @as(u8, 128) >> @intCast(x % 8);
+        const byte = y * 4 + x / 8;
+        const black = c.set[byte] & mask != 0;
+        const white = c.clr[byte] & mask != 0;
+        const pixel = dst[y * stride + 4 * x ..][0..4];
+        @memset(pixel[0..3], if (white and !black) 255 else 0);
+        pixel[3] = if (black or white) 255 else 0;
+    };
+}
+pub fn setCursor(w: *Cocoa, shape: ?Cursor) !void {
+    const o = w.o;
+    const pool = o.pool();
+    defer o.drain(pool);
+    var next: Id = nil;
+    if (shape) |c| {
+        const rep = try bitmap(o, 32, 32, true);
+        defer o.release(rep);
+        const data = o.msg(?[*]u8, rep, "bitmapData", .{}) orelse return error.NoBitmap;
+        const stride = o.msg(usize, rep, "bytesPerRow", .{});
+        if (stride < 128) return error.NoBitmap;
+        rgbaCursor(data, stride, c);
+        const image = o.msg(Id, o.alloc("NSImage"), "initWithSize:", .{Size{ .width = 32, .height = 32 }});
+        if (image == nil) return error.NoImage;
+        defer o.release(image);
+        o.msg(void, image, "addRepresentation:", .{rep});
+        const hot = Point{ .x = @floatFromInt(std.math.clamp(0 -| c.offset.x, 0, 31)), .y = @floatFromInt(std.math.clamp(0 -| c.offset.y, 0, 31)) };
+        next = o.msg(Id, o.alloc("NSCursor"), "initWithImage:hotSpot:", .{ image, hot });
+        if (next == nil) return error.NoCursor;
+    }
+    const rect = Rect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(w.width), .height = @floatFromInt(w.height) } };
+    o.msg(void, w.view, "discardCursorRects", .{});
+    if (next != nil) o.msg(void, w.view, "addCursorRect:cursor:", .{ rect, next });
+    o.msg(void, if (next != nil) next else o.msg(Id, o.class("NSCursor"), "arrowCursor", .{}), "set", .{});
+    o.release(w.custom_cursor);
+    w.custom_cursor = next;
+}
+
+test "cursor bitmap keeps transparent, black and white pixels separate" {
+    var pixels: [32 * 132]u8 = undefined;
+    var c: Cursor = std.mem.zeroes(Cursor);
+    c.clr[4] = 0x60;
+    c.set[4] = 0x20;
+    rgbaCursor(&pixels, 132, c);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255 }, pixels[132..144]);
 }
 pub fn label(w: *Cocoa, text: Str) !void {
     const pool = w.o.pool();

@@ -41,6 +41,11 @@ pub const Window = union(enum) {
             inline else => |*window| try window.label(text),
         }
     }
+    pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
+        switch (w.*) {
+            inline else => |*window| try window.setCursor(shape),
+        }
+    }
     pub fn present(w: *Window, im: Image) !void {
         switch (w.*) {
             inline else => |*window| try window.present(im),
