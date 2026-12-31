@@ -88,3 +88,16 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   was `Del Snarf Undo Put |`. The next body keystroke preserved the
   restored menu. An additional unit test checks `nomenu` and a custom
   suffix following the bar.
+- **FS-09** With a 9P reader holding `1/event`, button 3 on `buf->len,`
+  gave flag 2 followed by flag 0 and `buf`. The same click on `foo.c,`
+  and `foo.c:2:5:` gave flags 7 then 5, and the full temporary path with
+  either no suffix or `:2`. An address alone (`:2`) gave flags 3 then 1.
+  Both editors now produce these flags and expansions. The rune
+  coordinates still refer to the shorter original text.
+- **FS-10, FS-11** No change needed for genuine event replies. On the
+  installed binaries, sweeping `Tab 3` gave flag 1. Replying with the
+  original gesture set the tab width to 27 pixels. A reply for
+  `echo harmless` produced `harmless` in the directory's `+Errors`.
+  Selecting `buf` via `addr` and `dot=addr` and returning the event
+  for `Send` appended `buf` and a newline. All three matched plan9port.
+  The port's protections for unobserved or stale gestures remain.
