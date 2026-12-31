@@ -97,37 +97,62 @@ const Editor = struct {
         for (e.history.items) |*item| if (item.*) |*im| im.deinit();
         e.history.deinit(e.a);
     }
-    fn remember(e: *Editor) !void {
+    // Each drag saves only the area of each segment. As in paint.c,
+    // restore up to sixteen patches per u, stopping at a stroke marker.
+    fn push(e: *Editor, item: ?Image) !void {
         try e.history.ensureUnusedCapacity(e.a, 1);
-        while (e.history.items.len != 0 and (e.history.items.len >= 1024 or e.bytes >= 64 * 1024 * 1024)) {
+        const size = if (item) |im| im.data.len else 0;
+        while (e.history.items.len != 0 and (e.history.items.len >= 1024 or e.bytes + size > 64 * 1024 * 1024)) {
             var expired = e.history.orderedRemove(0);
             if (expired) |*im| {
                 e.bytes -= im.data.len;
                 im.deinit();
             }
         }
-        if (e.canvas) |im| e.bytes += im.data.len;
-        e.history.appendAssumeCapacity(e.canvas);
+        e.bytes += size;
+        e.history.appendAssumeCapacity(item);
+    }
+    fn remember(e: *Editor) !void {
+        try e.push(null);
+        try e.push(e.canvas);
         e.canvas = null;
     }
-    fn undo(e: *Editor) void {
-        if (e.history.items.len == 0) return;
-        if (e.canvas) |*im| im.deinit();
-        e.canvas = e.history.pop().?;
-        if (e.canvas) |im| e.bytes -= im.data.len;
+    fn save(e: *Editor, r: d.Rectangle, mark: bool) !void {
+        const im = e.canvas.?;
+        var patch = try Image.init(e.a, r, im.chan);
+        errdefer patch.deinit();
+        try mem.memimagedraw(patch, r, im, r.min, null, d.ZP, .S);
+        if (mark) try e.push(null);
+        try e.push(patch);
     }
-    fn expand(e: *Editor, r: d.Rectangle, save: bool) !void {
+    fn undo(e: *Editor) !void {
+        for (0..16) |_| {
+            var patch = (e.history.pop() orelse return) orelse return;
+            e.bytes -= patch.data.len;
+            if (e.canvas == null or e.canvas.?.chan != patch.chan) {
+                if (e.canvas) |*im| im.deinit();
+                e.canvas = patch;
+            } else {
+                defer patch.deinit();
+                try e.expand(patch.r);
+                try mem.memimagedraw(e.canvas.?, patch.r, patch, patch.r.min, null, d.ZP, .S);
+            }
+        }
+    }
+    fn expand(e: *Editor, r: d.Rectangle) !void {
         var area = r;
         if (e.canvas) |im| {
             d.combinerect(&area, im.r);
-            if (!save and d.eqrect(area, im.r)) return;
+            if (d.eqrect(area, im.r)) return;
         }
         if (@as(i64, d.Dx(area)) * d.Dy(area) > 64 * 1024 * 1024) return error.CanvasTooLarge;
         var fresh = try Image.init(e.a, area, if (e.canvas) |im| im.chan else d.XRGB32);
         errdefer fresh.deinit();
         fresh.fill((colors[e.back] << 8) | 255);
-        if (e.canvas) |im| try mem.memimagedraw(fresh, im.r, im, im.r.min, null, Pt(0, 0), .S);
-        if (save) try e.remember() else if (e.canvas) |*im| im.deinit();
+        if (e.canvas) |*im| {
+            try mem.memimagedraw(fresh, im.r, im.*, im.r.min, null, Pt(0, 0), .S);
+            im.deinit();
+        }
         e.canvas = fresh;
     }
     fn center(e: *Editor) void {
@@ -175,7 +200,7 @@ const Editor = struct {
                 e.back = color;
                 return true;
             }
-            try e.expand(e.canvas.?.r, true);
+            try e.save(e.canvas.?.r, true);
             const im = e.canvas.?;
             try flood(e.a, im, target, mem.encode(im.chan, (colors[color] << 8) | 255));
         } else {
@@ -183,7 +208,8 @@ const Editor = struct {
             if (!start and d.eqpt(target, from)) return false;
             var r = d.insetrect(d.canonrect(d.Rpt(from, target)), -e.brush);
             r.max = d.addpt(r.max, Pt(1, 1));
-            try e.expand(r, start);
+            try e.expand(r);
+            try e.save(r, start);
             const im = e.canvas.?;
             try stroke(im, from, target, e.brush, colors[color]);
         }
@@ -497,7 +523,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                 switch (key) {
                     '0'...'9' => editor.brush = @intCast(key - '0'),
                     'f' => editor.brush = 10,
-                    'u' => editor.undo(),
+                    'u' => try editor.undo(),
                     'c' => if (editor.canvas != null) try editor.remember(),
                     '+' => editor.setZoom(editor.zoom * 2),
                     '-' => editor.setZoom(@divTrunc(editor.zoom, 2)),
@@ -525,16 +551,19 @@ test "drag expands in every direction and one undo reverts the entire stroke" {
     _ = try e.mouse(p, 2);
     _ = try e.mouse(p, 0);
     try t.expectEqual(0xffffff, e.canvas.?.pixel(Pt(0, 0)));
-    e.undo();
+    try e.undo();
     try t.expectEqual(0, e.canvas.?.pixel(Pt(0, 0)));
-    e.undo();
-    try t.expect(e.canvas == null);
+    try e.undo();
+    try t.expectEqual(d.Rect(-9, -1, 2, 5), e.canvas.?.r);
+    try t.expectEqual(0xffffff, e.canvas.?.pixel(Pt(-8, 3)));
+    try t.expectEqual(0xffffff, e.canvas.?.pixel(Pt(0, 0)));
+    try t.expectEqual(0, e.bytes);
 }
 test "flood fill respects barriers and zoom pins the cursor to canvas coordinates" {
     const t = std.testing;
     var e = Editor{ .a = t.allocator, .brush = 10 };
     defer e.deinit();
-    try e.expand(d.Rect(-3, -4, 4, 3), false);
+    try e.expand(d.Rect(-3, -4, 4, 3));
     try stroke(e.canvas.?, Pt(0, -4), Pt(0, 2), 0, 0);
     const p = d.addpt(e.origin, Pt(-2, -2));
     _ = try e.mouse(p, 1);
@@ -597,4 +626,18 @@ test "Cmd fits the window, accepts a mouse caret and submits on the label" {
     try t.expectEqual(.edit, try e.mouse(&f, area, Pt(388, 240), 0));
     _ = try e.mouse(&f, area, Pt(355, 240), 1);
     try t.expectEqual(.submit, try e.mouse(&f, area, Pt(355, 240), 0));
+}
+
+test "Paint restores a long drag in sixteen-patch batches" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator, .brush = 0 };
+    defer e.deinit();
+    for (0..18) |i| _ = try e.mouse(d.addpt(e.origin, Pt(@intCast(i), 0)), 1);
+    try e.undo();
+    const im = e.canvas.?;
+    try t.expectEqual(0, im.pixel(Pt(1, 0)));
+    try t.expectEqual(0xffffff, im.pixel(Pt(2, 0)));
+    try e.undo();
+    try t.expectEqual(0xffffff, im.pixel(Pt(1, 0)));
+    try t.expectEqual(0, e.history.items.len);
 }
