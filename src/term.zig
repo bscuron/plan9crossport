@@ -47,6 +47,7 @@ const Text = struct {
     local_echo: bool = false,
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
+    dropped: usize = 0,
     show: ?usize = null,
     escape: enum { none, esc, csi, osc, osc_end } = .none,
     cr: bool = false,
@@ -264,6 +265,8 @@ const Text = struct {
             const dropped = t.output.items.len - keep;
             std.mem.copyForwards(u21, t.output.items[0..keep], t.output.items[dropped..]);
             t.output.items.len = keep;
+            t.dropped += dropped;
+            if (t.show) |*at| at.* -|= dropped;
             t.cursor -|= dropped;
             t.anchor -|= dropped;
             t.end -|= dropped;
@@ -507,13 +510,19 @@ const Grid = struct {
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
     fn layout(g: *Grid, t: *Text) !void {
+        // wresize keeps the first visible rune, even partway through
+        // a wrapped line. Account for scrollback removed since the last frame.
+        const origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
+        if (t.dropped != 0 and origin == 0) t.top = 0;
+        t.dropped = 0;
         g.lines.clearRetainingCapacity();
         try g.lines.append(g.a, 0);
         var x: usize = 0;
         for (0..t.len()) |i| {
             const c = t.rune(i);
             x += if (c == '\t') g.tab - x % g.tab else 1;
-            if (c == '\n' or x >= g.cols) {
+            if (c == '\n' or x >= g.cols or i + 1 == origin) {
+                if (i + 1 == origin) t.top = g.lines.items.len;
                 try g.lines.append(g.a, i + 1);
                 x = 0;
             }
@@ -1346,6 +1355,31 @@ test "9term only follows visible host output, leaving space after the last row" 
     try grid.layout(&text);
     try t.expectEqual(299, grid.first);
     try t.expect(grid.visible(text.output.items.len));
+}
+
+test "9term keeps the first visible rune while wrapping and trimming history" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 2, .cols = 10, .tab = 4, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try text.receive("abcdefgh\nijklmnop\nqrstuvwx");
+    try grid.layout(&text);
+    text.top = 1;
+    grid.cols = 5;
+    try grid.layout(&text);
+    try t.expectEqual(2, grid.first);
+    try t.expectEqual(9, grid.lines.items[grid.first]);
+    text.top += 1;
+    grid.cols = 10;
+    try grid.layout(&text);
+    try grid.layout(&text);
+    try t.expectEqual(14, grid.lines.items[grid.first]);
+    text.output.replaceRangeAssumeCapacity(0, 9, &.{});
+    text.dropped = 9;
+    try grid.layout(&text);
+    try t.expectEqual(5, grid.lines.items[grid.first]);
+    try t.expectEqual('n', text.rune(grid.lines.items[grid.first]));
 }
 
 test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
