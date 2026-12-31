@@ -72,7 +72,7 @@ are separate processes and require an installation of their own.
 
 | Command | Behavior |
 | --- | --- |
-| `rc [-iIlp] [-c command] [script] [arg ...]` | Run interactive or batch commands with login profiles, synchronized `path` and `PATH`, filename expansion, lists, functions, conditionals, loops, pipelines and file redirection |
+| `rc [-iIlp] [-c command] [script] [arg ...]` | Run interactive or batch commands with login profiles, synchronized `path` and `PATH`, filename expansion, lists, functions, conditionals, loops, pipelines and file redirection. Use `paint &` to start Paint in the background and `wait $apid` to wait for it. Bare `wait` waits for all background jobs |
 | `p [-lines] [file ...]` | Page text on the controlling terminal, with q and !command |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
 | `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
@@ -337,11 +337,18 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   by file name. Middle-click `Zerox` for a second view of the same file.
   Views share edits and undo history, with independent selections and
   scroll positions. Drag the square on a column or file tag to
-  resize it. Drag a file square across columns to move the file.
+  resize it. The box cursor tracks the drag. The layout changes on release.
+  Press another mouse button to cancel. Drag a file square across columns
+  to move the file. Middle-click `Delcol` to close that column and its
+  windows. Check any modified-file warnings in `+Errors` before repeating
+  the command. An open event, address or data client can prevent closure.
   Left-click a file square to grow the window. Middle-click to leave
   only the other tags visible or right-click to fill the column.
   Left-click the square again to bring back the other windows.
-  The mouse wheel scrolls the pane under the pointer one line at a time.
+  Hold the left or right button on the scrollbar to scroll up or down
+  repeatedly. The distance from the top sets the step. Drag with the
+  middle button for absolute positioning. The mouse wheel scrolls the
+  pane under the pointer one line at a time.
   Set `mousescrollsize` to a line count or a percentage such as `50%`
   for half the visible lines. Over a file tag, wheel up to collapse the
   tag to one line or down to expand it.
@@ -355,13 +362,14 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   a command in red. Release to use it or press the right button while
   dragging to cancel. To pass a body selection as an argument, hold
   the middle button on the command, click the left button and release
-  both. The selection may come from another file. External commands
-  without an event client require confirmation in Run.
+  both. The selection may come from another file. A local
+  middle-button release can run a command immediately, so check the
+  selected text first. Replayed 9P events cannot launch external commands.
   Press Enter or Escape while editing the tag to return to the body.
   The blue square marks a modified file. Acme adds `Undo`, `Redo` and
   `Put` to the tag when available. A discard warning appears in `+Errors`.
   Repeat the command to discard the edits, or use `Put` to save first.
-- **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle
+- **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-P to cycle
   buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
   press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
   or reload. Right-click a directory entry to open it. Ctrl-O and
@@ -372,19 +380,23 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
 - **Text.** Double-click a word, a line boundary or inside paired brackets
   to select text. Right-click a word to look it up or drag with the right
   button to look up a phrase highlighted in green. Hold Shift to search
-  backwards. Click another button during the drag to cancel the lookup.
+  backwards. Acme places the pointer on the match so you can right-click
+  again without moving the mouse. Click another button during the drag
+  to cancel the lookup.
   Hold the left button and click the middle or right button to cut or
-  paste. Ctrl-A/C/X/V select all, copy, cut and paste. Ctrl-Z/Y undo
-  and redo.
+  paste. Ctrl-A and Ctrl-E go to the beginning and end of the line.
+  Ctrl-W erases a word and Ctrl-U erases to the start of the line.
+  Ctrl-F or Insert completes a path. Up and Down scroll a third of a page.
+  Ctrl-B/C/X/V select all, copy, cut and paste. Ctrl-Z/Y undo and redo.
 - **Selected commands.** Select and middle-click `Tab 8` to set a view's
   tab width or `Indent on` to enable autoindent. Uppercase `ON` and
   `OFF` apply to all windows. `ID` prints the window path in `+Errors`.
   `Send` appends the selection or clipboard to the current file and adds
   a final newline if needed. Use `Incl dir` to add a directory for
   right-click lookups of angle-bracket names such as `<stdio.h>`.
-- **Look and Edit.** Ctrl-F searches forward for literal text and wraps.
+- **Look and Edit.** Ctrl-L searches forward for literal text and wraps.
   Middle-click `Look` to find the next occurrence of the current selection.
-  Ctrl-E or `Edit` accepts one sam command, such as
+  Ctrl-G or `Edit` accepts one sam command, such as
   `,s/old/new/g`. Enter applies it as one undoable change. Escape cancels.
   You can also confirm an addressed filter such as `1,3|sort` to
   replace just the first three lines. During an Edit filter that replaces
@@ -393,15 +405,15 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   `Edit B one two` opens named files relative to the current window.
   `Edit D one two` closes their windows. Use `Edit B <command` or
   `Edit D <command` to read a list of names from a local command.
-  Press Enter in the Edit prompt to run it.
+  In the Edit prompt, press Enter to run the command.
   `Edit f` reports the name and status. Use `Edit f newname` to rename
   a file and `Edit b name` to switch files. `Edit u2` undoes two changes
   and `Edit u-2` redoes them. `Edit e file` loads a file, `Edit 2r file`
   replaces line two with its contents and `Edit 2w copy` writes just line
   two to a new file. Exports refuse to overwrite an existing file.
-- **Run.** Ctrl-R opens the command entry field. You can also select a
-  command and its arguments in the body and middle-click the selection.
-  Press Enter to run it with rc in the file’s directory. Output appears
+- **Run.** Ctrl-R opens the command entry field. Press Enter to run it
+  with rc in the file’s directory. You can also select a command and its
+  arguments in the body and middle-click to run it directly. Output appears
   in `+Errors`. Commands inherit `winid`, `samfile` and `acmeaddr`.
   Prefix a command with `>` to send the selection, `<` to replace the
   selection with command output, or `|` for both. For example, `|sort`
@@ -1060,7 +1072,13 @@ append `--font /usr/X11R6/lib/X11/fonts/75dpi/lutBS14-ISO8859-1.pcf.gz`
 to the `rio-visual.py` command on systems with that font. This copies it
 into the disposable Wine session and passes its filename to rio.
 
-Both scripts use private 1280×800 Xvfb sessions and verify
+For Acme, run `python3 tests/acme-mouse.py zig-out` or
+`python3 tests/acme-mouse.py zig-out/windows --wine`. Add `--output DIR`
+to retain screenshots. The test starts Paint from interactive rc,
+checks that the shell remains usable, then exercises Acme scrolling,
+right-click searches, middle-button execution, column dragging and Delcol.
+
+Both Rio scripts use private 1280×800 Xvfb sessions and verify
 interactive rc output. The reference script runs the installed rio with
 `-term '9term -w rc -i'` and records xshove coordinates in `geometry.json`.
 Both scripts check button three in 9term text, then open New on the
