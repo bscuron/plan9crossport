@@ -11,6 +11,7 @@ fn eq(a: Str, b: Str) bool {
 }
 
 ink: u8 = 0,
+tpic: @import("dvitpic.zig") = .{},
 stack: std.ArrayList(u8) = .empty,
 width: i32,
 height: i32,

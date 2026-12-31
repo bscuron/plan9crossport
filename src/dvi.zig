@@ -309,7 +309,9 @@ const Frame = struct {
             171...234 => frame.font_id = op - 171,
             235...238 => frame.font_id = try field(src, op - 234, false),
             239...242 => {
-                try specials.apply(a, try Special.read(src, op));
+                const data = try Special.read(src, op);
+                try specials.apply(a, data);
+                try specials.tpic.apply(r, units(pos.h, scale, r.dpi), units(pos.v, scale, r.dpi), data);
                 r.ink = specials.ink;
             },
             else => return error.InvalidDviCommand,
@@ -338,6 +340,8 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
     if (dpi < 1 or dpi > 9600) return error.InvalidResolution;
     var specials = Special{ .width = @divTrunc(17 * dpi, 2), .height = 11 * dpi };
     defer specials.stack.deinit(a);
+    specials.tpic.mag = @as(f64, @floatFromInt(mag)) / 1000;
+    defer specials.tpic.points.deinit(a);
     var page: ?Raster = null;
     defer if (page) |*r| r.deinit();
     while (true) {
@@ -347,6 +351,7 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
             139 => {
                 if (page != null) return error.NestedPage;
                 try src.discardAll(44);
+                specials.tpic.clear();
                 frame.pos = .{};
                 frame.font_id = -1;
                 const bg = specials.layout(src, dpi) catch |err| switch (err) {
@@ -493,4 +498,25 @@ test "DVI nested virtual fonts use local font sizes, isolated motion and outer w
     };
     try tmp.dir.writeFile(t.io, .{ .sub_path = "outer.vf", .data = vf ++ "\x01A\x08\x00\x00\x8d\xf8" });
     try t.expectError(error.UnbalancedVirtualCharacter, render(t.allocator, doc, 100, &bytes.writer, search));
+}
+
+test "DVI tpic specials render shaded circles, thick paths and splines relative to the cursor" {
+    const t = std.testing;
+    const pre = "\xf7\x02\x00\x03\xe0\x30\x00\x00\x00\x64\x00\x00\x03\xe8\x00";
+    const bop = "\x8b" ++ @as([44]u8, @splat(0));
+    const data = pre ++ bop ++ special("pn 40") ++ special("sh") ++ special("ar 250 250 250 250 0.0 6.2832") ++
+        "\x8f\x3c" ++ special("pa 0 0") ++ special("pa 500 0") ++ special("fp") ++
+        special("pn 10") ++ special("pa 0 500") ++ special("pa 250 0") ++ special("pa 500 500") ++ special("sp") ++ "\x8c\xf8";
+    var bytes = Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    try render(t.allocator, data, 100, &bytes.writer, null);
+    var reader = Io.Reader.fixed(bytes.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    try t.expectEqual(128, im.pixel(d.Pt(125, 125)));
+    try t.expectEqual(0, im.pixel(d.Pt(150, 125)));
+    try t.expectEqual(255, im.pixel(d.Pt(155, 125)));
+    for (98..102) |y| try t.expectEqual(0, im.pixel(d.Pt(185, @intCast(y))));
+    try t.expectEqual(255, im.pixel(d.Pt(185, 102)));
+    try t.expectEqual(0, im.pixel(d.Pt(185, 113)));
 }
