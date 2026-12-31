@@ -348,7 +348,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mk9660, .dump9660 => return @import("iso9660.zig").run(io, alloc, env, cmd == .mk9660, args),
         .tail => return @import("tail.zig").run(io, alloc, args, out),
         .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, if (direct != null) self else argv[0], args, out),
-        .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, args, out),
+        .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, if (direct != null) self else @tagName(cmd), args, out),
     }
     return 0;
 }
@@ -423,15 +423,24 @@ fn report(out: *Io.Writer, flags: [5]bool, values: [5]u64, name: ?Str) !void {
     try out.writeByte('\n');
 }
 
-fn files(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
+fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var flags: [5]bool = @splat(false);
     while (cmd != .cat and args.len > 0 and option(args[0])) {
         const arg = args[0];
         args = args[1..];
         if (eq(arg, "--")) break;
-        if (cmd != .wc) return error.Usage;
-        for (arg[1..]) |c| flags[std.mem.findScalar(u8, "lwrbc", c) orelse return error.Usage] = true;
+        if (cmd != .wc) {
+            std.debug.print("usage: {s} [file...]\n", .{@tagName(cmd)});
+            return 1;
+        }
+        for (arg[1..]) |c| {
+            const index = std.mem.findScalar(u8, "lwrbc", c) orelse {
+                std.debug.print("Usage: {s} [-lwrbc] [file ...]\n", .{program});
+                return 1;
+            };
+            flags[index] = true;
+        }
     }
     if (std.mem.findScalar(bool, &flags, true) == null) flags = .{ true, true, false, false, true };
     var total: [5]u64 = @splat(0);
@@ -439,9 +448,14 @@ fn files(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
     for (0..@max(1, args.len)) |i| {
         const name: ?Str = if (args.len == 0) null else args[i];
         const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
-            std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(cmd), n, @errorName(err) });
-            if (cmd == .cat) return 1;
-            if (cmd == .wc) status = 1;
+            const message = @import("metadata.zig").errorText(err);
+            if (cmd == .wc) {
+                std.debug.print("{s}: {s}\n", .{ n, message });
+                status = 1;
+            } else {
+                std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(cmd), n, message });
+                if (cmd == .cat) return 1;
+            }
             continue;
         } else Io.File.stdin();
         defer if (name != null) file.close(io);
@@ -452,9 +466,17 @@ fn files(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
         while (true) {
             const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
                 error.EndOfStream => break,
+                error.Canceled => return err,
                 else => {
-                    std.debug.print("{s}: {s}: {s}\n", .{ @tagName(cmd), name orelse "<stdin>", @errorName(err) });
-                    return 1;
+                    // wc reports the partial counts. The digest tools finish
+                    // the bytes read so far, exactly as in their sum routines.
+                    const message = @import("metadata.zig").errorText(err);
+                    if (cmd == .cat) {
+                        std.debug.print("cat: error reading {s}: {s}\n", .{ name orelse "<stdin>", message });
+                        return 1;
+                    }
+                    if (cmd == .wc) std.debug.print("{s}: {s}\n", .{ name orelse "<nil>", message });
+                    break;
                 },
             };
             const data = buf[0..n];
