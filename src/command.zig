@@ -2,6 +2,7 @@ pub const Command = enum {
     ramfs,
     @"9p",
     date,
+    calendar,
     cal,
     seq,
     ascii,

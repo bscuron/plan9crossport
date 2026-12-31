@@ -43,6 +43,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, args, out),
         .date => return @import("calendar.zig").date(io, env.get("timezone"), args, out),
+        .calendar => return @import("calendar.zig").calendar(io, env, args, out),
         .cal => return @import("calendar.zig").cal(io, env.get("timezone"), args, out),
         .seq => return @import("seq.zig").run(args, out),
         .ascii => return @import("ascii.zig").run(args, out),

@@ -213,3 +213,137 @@ test "date accepts base prefixes, pre-epoch and leap day timestamps" {
         try std.testing.expectEqualStrings(case[1], out.buffered());
     }
 }
+
+fn isMonth(s: Str, month: usize) bool {
+    const name = months[month - 1];
+    return std.ascii.eqlIgnoreCase(s, name[0..3]) or std.ascii.eqlIgnoreCase(s, name);
+}
+
+fn exactNumber(s: Str, value: usize) bool {
+    return s.len != 0 and (s.len == 1 or s[0] != '0') and std.mem.findNone(u8, s, "0123456789") == null and numeric(s) == value;
+}
+
+fn matchYear(rest: Str, year: i64) bool {
+    // -y tests immediately after one separator. A second separator or a
+    // punctuation suffix prevents the following number from being a year.
+    if (rest.len == 0) return false;
+    const text = rest[1..];
+    if (text.len == 0) return false;
+    const end = std.mem.findNone(u8, text, "0123456789") orelse text.len;
+    if (end == 0 or (end < text.len and text[end] != ' ' and text[end] != '\t')) return true;
+    return exactNumber(text[0..end], @intCast(year)) or exactNumber(text[0..end], @intCast(@mod(year, 100)));
+}
+
+fn reminder(line: Str, day: Civil, check_year: bool) bool {
+    var words = std.mem.tokenizeAny(u8, line, " \t");
+    var prev: Str = "";
+    while (words.next()) |word| {
+        const matches = if (std.mem.cutScalar(u8, word, '/')) |parts|
+            exactNumber(parts[0], day.month) and exactNumber(parts[1], day.day)
+        else
+            (isMonth(prev, day.month) and exactNumber(word, day.day)) or
+                (exactNumber(prev, day.day) and isMonth(word, day.month));
+        if (matches and (!check_year or matchYear(line[words.index..], day.year))) return true;
+        prev = word;
+    }
+    return false;
+}
+
+fn patterns(out: *Io.Writer, day: Civil, check_year: bool) !void {
+    var name: [32]u8 = undefined;
+    const full = std.ascii.lowerString(&name, months[day.month - 1]);
+    var buf: [64]u8 = undefined;
+    const mo = if (full.len == 3) full else try std.fmt.bufPrint(&buf, "{s}({s})?", .{ full[0..3], full[3..] });
+    var suffix: [128]u8 = undefined;
+    const year: Str = if (check_year) try std.fmt.bufPrint(&suffix, "((({d}|{d})( |\t|$))|[^0-9]|([0-9]+[^0-9 \t]))", .{ day.year, @mod(day.year, 100) }) else "";
+    try out.print("(^| |\t)(({s}( |\t)+)|({d}/)){d}( |\t|$){s}\n", .{ mo, day.month, day.day, year });
+    try out.print("(^| |\t){d}( |\t)+({s})( |\t|$){s}\n", .{ day.day, mo, year });
+}
+
+fn usage() u8 {
+    std.debug.print("usage: calendar [-y] [-d] [files ...]\n", .{});
+    return 1;
+}
+
+pub fn calendar(io: Io, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var check_year = false;
+    var debug = false;
+    var ahead: i32 = 0;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const flag = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, flag, "--")) break;
+        for (flag[1..], 2..) |c, i| switch (c) {
+            'y' => check_year = true,
+            'd' => debug = true,
+            'p' => {
+                const s = if (i < flag.len) flag[i..] else blk: {
+                    if (args.len == 0) return usage();
+                    const arg = args[0];
+                    args = args[1..];
+                    break :blk arg;
+                };
+                ahead = std.fmt.parseInt(i32, s, 10) catch 0;
+                break;
+            },
+            else => return usage(),
+        };
+    }
+    const now = Io.Timestamp.now(io, .real).toSeconds();
+    const zone_path = env.get("timezone");
+    var dates: [5]Civil = undefined;
+    var n: usize = 0;
+    while (n < 4) {
+        const t = now + @as(i64, @intCast(n)) * 86400;
+        dates[n] = Civil.fromSeconds(t, Zone.local(io, zone_path, t));
+        const weekday = dates[n].weekday;
+        n += 1;
+        if (n >= 2 and weekday != 0 and weekday != 6) break;
+    }
+    if (ahead != 0) {
+        const t = now + (ahead *% 86400);
+        dates[n] = Civil.fromSeconds(t, Zone.local(io, zone_path, t));
+        n += 1;
+    }
+    if (debug) for (dates[0..n]) |day| try patterns(out, day, check_year);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..@max(1, args.len)) |i| {
+        const path: Str = if (args.len > 0) args[i] else try std.fmt.bufPrint(&path_buf, "{s}/lib/calendar", .{env.get("HOME") orelse ""});
+        const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+            std.debug.print("calendar: can't open {s}: {s}\n", .{ path, @errorName(err) });
+            return 1;
+        };
+        defer file.close(io);
+        var buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(io, &buf);
+        while (true) {
+            const line = reader.interface.takeSentinel('\n') catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.StreamTooLong => {
+                    _ = reader.interface.discardDelimiterInclusive('\n') catch break;
+                    continue;
+                },
+                else => return err,
+            };
+            for (dates[0..n]) |day| {
+                if (reminder(line[0..@min(line.len, 1023)], day, check_year)) {
+                    try out.print("{s}\n", .{line});
+                    break;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+test "calendar date boundaries, abbreviations, and year matching" {
+    const day = Civil.fromSeconds(951782400, .{});
+    try std.testing.expect(reminder("event 29 Feb 2000", day, true));
+    try std.testing.expect(reminder("2/29 tomorrow", day, true));
+    try std.testing.expect(reminder("FEBRUARY\t29", day, false));
+    try std.testing.expect(!reminder("2/29 1996", day, true));
+    try std.testing.expect(!reminder("02/29", day, false));
+    try std.testing.expect(!reminder("Feb 29", day, true));
+    try std.testing.expect(reminder("Feb 29  1996", day, true));
+}

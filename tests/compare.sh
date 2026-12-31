@@ -72,6 +72,7 @@ compare date -n 0x1234
 compare date -u 0
 compare date -u 951782400
 compare date -u -- -1
+compare calendar -ydp 10 "$tmp/input"
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
