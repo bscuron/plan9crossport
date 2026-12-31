@@ -112,6 +112,25 @@ def main(prefix):
         screen.click(1, 5, 39)
         positions("restore", {0: [34, 568, 585]}, (6, 41), [2, 1, 3])
 
+    # MOUSE-28. Closing the most recent copy returns to the launch point.
+    body = "Zerox\nDel\none\n" + "a\n"*50
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"], body) as (screen, wait, ninep):
+        screen.click(2, 28, 55)
+        positions("copy", {0: [34, 322]}, (15, 340), [2])
+        screen.click(2, 28, 358)
+        positions("return", {0: [34]}, (28, 55), [1])
+
+    # Otherwise the next file moves up and its Del becomes the new target.
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one", "three", "four"], body) as (screen, wait, ninep):
+        screen.click(2, 28, 358)
+        wait("move-up", lambda im: tags(im) == [34, 322] and screen.pointer_state()[1] == 333)
+        assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1, 3]
+        # The x coordinate depends on the private directory's name.
+        screen.button(2, True)
+        screen.button(2, False)
+        wait("click-del", lambda im: tags(im) == [34])
+        assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1]
+
     # devdraw reads Xft.dpi only in the absence of explicit geometry.
     if shutil.which("xrdb"):
         for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),

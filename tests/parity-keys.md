@@ -236,3 +236,19 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   at a chosen height, the column limits at x=94 and 580 and moving a
   populated column with buttons 2 and 3. The column gestures already
   agreed in the original comparison.
+- **MOUSE-28** Repeated the window creation and closing sequence from
+  `cols.c` with button 2 on `Zerox` at (28,55). The port previously kept
+  the pointer over that command and then at (28,358) after clicking
+  `Del` in the copy. Both editors now move to (15,340) in the copy and
+  back to (28,55) on closing it. Closing the middle of three initial
+  files moves the last file up to y=322, previously y=416. Pressing
+  and releasing button 2 again without moving now executes `Del` in
+  that file. The test uses the real tag layout since the temporary
+  directory name affects the x coordinate.
+- **KEY-03** In both builds, with an empty line and neighbouring file
+  `pumpkin` and directory `zebra`, typing `pum` Ctrl-F produced
+  `pumpkin `. Typing `zeb` Insert next yielded `pumpkin zebra/`.
+  This used XTest and the actual X11 Insert keysym.
+- **MOUSE-05** Skipped native touchpad testing. A private macOS AppKit
+  desktop was unavailable. **MOUSE-22, MOUSE-30, MOUSE-31** describe
+  port-specific additions. No reference equivalence asserted for those.
