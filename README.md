@@ -534,6 +534,13 @@ a rendezvous. Channels in the same `Domain` can exchange different payload
 types in one `alt` call. Null alternatives are disabled. A nonblocking call
 returns null if no transfer is possible.
 
+`plan9.Display.open(io, allocator, &.{ "9", "devdraw" }, env, "800x600", "Title")`
+starts a synchronous display connection. Pass null for the inherited
+environment. Use `loadImage`, `flush` and `unloadImage` for packed pixel
+transfers. Raw command and snarf replies are borrowed until the next
+request. Call `close` when done. Run `zig test src/drawclient_test.zig`
+after installation to exercise the offscreen server.
+
 `plan9.memdraw.Image` holds packed scanlines. `readmemimage` reads compressed
 or uncompressed Plan 9 images, including legacy depth headers.
 `memellipse` draws filled and outlined ellipses, including brushed strokes
