@@ -41,3 +41,14 @@ with tempfile.TemporaryDirectory() as directory:
     check("uniq", ".")
     check("uniq", "missing")
     check("uniq", "rows", "extra")
+
+    Path(directory, "empty").write_bytes(b"")
+    Path(directory, "numbers").write_bytes(b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n")
+    for count in ("0", "-2", "2", "010", "09", "0x2", "2more", "4294967298"):
+        check("read", "-n", count, data=records)
+        check("read", "-n" + count, "numbers", "rows")
+    check("read", "-m", "rows", "numbers")
+    check("read", "-n2", "empty", "numbers")
+    check("read", "rows", "missing")
+    for path in (".", "rows/subfile", "missing", "-"):
+        check("read", path)
