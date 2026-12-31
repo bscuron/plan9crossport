@@ -418,6 +418,9 @@ Ctrl-C and Delete insert their bytes as in plan9port.
   and `Edit u-2` redoes them. `Edit e file` loads a file, `Edit 2r file`
   replaces line two with its contents and `Edit 2w copy` writes just line
   two to the named file, overwriting its contents if it exists.
+  Grouped reads, writes and filters run in order. Addresses refer to the
+  original text. Undo reverses the buffer changes across matching windows.
+  Files already written to disk keep their new contents.
 - **Run.** Select a command and its arguments in the body and middle-click to run it directly. Output appears
   in `+Errors`. Window commands get `winid` and `samfile`. An argument chord also sets `acmeaddr`.
   Prefix a command with `>` to send the selection, `<` to replace the

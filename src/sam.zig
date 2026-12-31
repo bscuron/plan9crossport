@@ -547,24 +547,16 @@ const Editor = struct {
         if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
-                if (cmd == 'r' or cmd == 'w') {
-                    if (plan.op != 0 and plan.op != 'r' and plan.op != 'w') return error.MixedCommands;
-                    if (cmd == 'r') {
-                        if (plan.replacement_end > where.start) return error.Sequence;
-                        plan.replacement_end = where.end;
-                    }
-                    try plan.files.append(e.a, .{ .kind = cmd, .range = where, .path = p.s });
-                    plan.op = cmd;
-                    return;
-                }
-                if (plan.files.items.len != 0 or (plan.op != 0 and (cmd == 'e' or plan.op == 'e'))) return error.MixedCommands;
-                // Sending a selection to a process does not edit it. Its
-                // address can overlap or precede earlier replacements.
-                if (cmd != '>') {
+                if (plan.op != 0 and (cmd == 'e' or plan.op == 'e')) return error.MixedCommands;
+                // Exports do not edit the source. Only replacements have
+                // to be ordered by offset in the original document.
+                if (cmd != '>' and cmd != 'w') {
                     if (plan.replacement_end > where.start) return error.Sequence;
                     plan.replacement_end = where.end;
                 }
-                if (plan.op == 0 or (plan.op == '>' and cmd != '>')) {
+                // Keep a shell command as the running job's label, even
+                // when the first operation in the group is file I/O.
+                if (plan.op == 0 or (!plan.hasShell() and std.mem.findScalar(u8, "<>|", cmd) != null)) {
                     plan.op = cmd;
                     plan.arg = p.s;
                 }
@@ -1207,8 +1199,9 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
 // entire expression succeeds. Each offset refers to the original buffer.
 pub const AcmeNested = struct {
     pub const Filter = struct { where: Range, command: Str, op: u8 };
-    const FileOp = struct { kind: u8, range: Range, path: Str };
-    files: std.ArrayList(FileOp) = .empty,
+    pub fn hasShell(plan: AcmeNested) bool {
+        return plan.op == '<' or plan.op == '>' or plan.op == '|';
+    }
     replacement_end: usize = 0,
     op: u8 = 0,
     arg: Str = "",

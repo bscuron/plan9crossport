@@ -105,3 +105,5 @@ def multi_file(command, first, second):
 multi_file("Edit X/file|second/ 1r source", b"xx", b"xx")
 multi_file("Edit X/file|second/ 1|tr a-z A-Z", b"ONE", b"TWO")
 multi_file("Edit X/file|second/ ,{\n1>cat\n1|tr a-z A-Z\n1>cat\n}", b"ONE", b"TWO")
+multi_file("Edit X/file|second/ ,{\n1w saved\n1<tr a-z A-Z < saved\n}", b"ONE", b"TWO")
+multi_file("Edit X/file|second/ ,{\n1>tr a-z A-Z > source\n1r source\n}", b"ONE", b"TWO")
