@@ -2388,7 +2388,7 @@ const Command = struct {
         if (ranges.len > 0) {
             const copies = try a.alloc(Filter, ranges.len);
             for (ranges, copies, 0..) |item, *copy, i| {
-                if (item.command.len == 0 and item.op != 'r' and item.op != 'w') return error.InvalidCommand;
+                if (item.command.len == 0 and item.op != 'r' and item.op != 'w' and item.op != 'c') return error.InvalidCommand;
                 if (std.mem.findScalar(u8, item.command, 0) != null) return error.InvalidCommand;
                 const text = if (i != 0 and eq(copies[i - 1].command, item.command)) copies[i - 1].command else try a.dupe(u8, item.command);
                 copy.* = .{ .op = item.op, .where = item.where, .command = text };
@@ -2516,6 +2516,12 @@ const Command = struct {
         var pos = job.where.start;
         for (job.ranges) |item| {
             const r = item.where;
+            if (item.op == 'c') {
+                try out.writer.writeAll(job.original[pos..r.start]);
+                try out.writer.writeAll(item.command);
+                pos = r.end;
+                continue;
+            }
             if (item.op == 'r' or item.op == 'w') {
                 // Execute at this point in the command stream, so a later
                 // filter can consume a write and a read sees shell effects.
@@ -4682,7 +4688,7 @@ const View = struct {
                 var contents: ?[]u8 = null;
                 defer if (contents) |data| h.a.free(data);
                 var previous_path: Str = "";
-                var read_any = false;
+                var replaced = false;
                 for (ops) |op| {
                     const name = op.command;
                     const r = op.where;
@@ -4694,9 +4700,9 @@ const View = struct {
                         contents = null;
                         continue;
                     }
-                    read_any = true;
+                    replaced = true;
                     // A loop can use one file thousands of times.
-                    if (contents == null or !eq(name, previous_path)) {
+                    if (op.op == 'r' and (contents == null or !eq(name, previous_path))) {
                         const path = if (name.len == 0) try win.path() else try v.editPath(win, a, name);
                         const info = try Io.Dir.cwd().statFile(h.io, path, .{});
                         if (info.kind != .file) return error.NotRegularFile;
@@ -4707,11 +4713,11 @@ const View = struct {
                     }
                     try out.writer.writeAll(f.text[pos..r.start]);
                     const start = out.written().len;
-                    try out.writer.writeAll(contents.?);
+                    try out.writer.writeAll(if (op.op == 'c') op.command else contents.?);
                     f.dot = .{ .start = start, .end = out.written().len };
                     pos = r.end;
                 }
-                if (!read_any) continue;
+                if (!replaced) continue;
                 try out.writer.writeAll(f.text[pos..]);
                 f.text = out.written();
             }
@@ -10554,4 +10560,35 @@ test "Acme mixed file and shell groups share original addresses and a single und
     var buf: [32]u8 = undefined;
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, "never", &buf));
     try t.expectError(error.Sequence, v.editCommand(w, ",{\n2r saved\n1|cat\n}"));
+}
+
+test "Acme groups stage substitutions, deletions and insertions around external edits" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "first" });
+    defer a.free(path);
+    const w = try h.create(path);
+    const body = "one\ntwo\nthree\n";
+    try w.doc.body.appendSlice(a, body);
+    try v.editCommand(w, ",{\n1s/o/Ω/\n1w original\n2r original\n3d\n}");
+    try t.expectEqualStrings("Ωne\none\n", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings(body, w.doc.body.items);
+    try t.expectError(error.Sequence, v.editCommand(w, ",{\n2d\n1w never\n1r original\n}"));
+    var buf: [16]u8 = undefined;
+    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, "never", &buf));
+    if (@import("builtin").os.tag == .windows) return;
+    try v.editCommand(w, ",{\n1i/λ/\n2|tr a-z A-Z\n3d\n}");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("λone\nTWO\n", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings(body, w.doc.body.items);
 }

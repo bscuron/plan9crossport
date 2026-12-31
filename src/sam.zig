@@ -437,6 +437,9 @@ const Editor = struct {
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
         if (d.start == d.end and s.len == 0) return;
+        if (e.nested) |plan| {
+            if (plan.op != 0) return plan.append(e.a, 'c', d, s);
+        }
         if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) {
             if (!e.acme_edit) return error.Sequence;
             if (!e.unordered) try e.out.writeAll("warning: changes out of sequence\n");
@@ -547,20 +550,17 @@ const Editor = struct {
         if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
-                if (plan.op != 0 and (cmd == 'e' or plan.op == 'e')) return error.MixedCommands;
-                // Exports do not edit the source. Only replacements have
-                // to be ordered by offset in the original document.
-                if (cmd != '>' and cmd != 'w') {
-                    if (plan.replacement_end > where.start) return error.Sequence;
-                    plan.replacement_end = where.end;
-                }
+                // Move earlier literal changes into the deferred stream
+                // only when this group actually needs file or shell I/O.
+                for (e.changes.items) |edit| try plan.append(e.a, 'c', edit.range, edit.text);
+                e.changes.clearRetainingCapacity();
+                try plan.append(e.a, cmd, where, p.s);
                 // Keep a shell command as the running job's label, even
                 // when the first operation in the group is file I/O.
                 if (plan.op == 0 or (!plan.hasShell() and std.mem.findScalar(u8, "<>|", cmd) != null)) {
                     plan.op = cmd;
                     plan.arg = p.s;
                 }
-                try plan.ranges.append(e.a, .{ .op = cmd, .where = where, .command = p.s });
                 return;
             }
         }
@@ -1199,6 +1199,16 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
 // entire expression succeeds. Each offset refers to the original buffer.
 pub const AcmeNested = struct {
     pub const Filter = struct { where: Range, command: Str, op: u8 };
+    fn append(plan: *AcmeNested, a: Alloc, op: u8, where: Range, operand: Str) !void {
+        if (plan.op == 'e' or (op == 'e' and plan.ranges.items.len != 0)) return error.MixedCommands;
+        // Exports can overlap replacements. Other addresses must be
+        // ordered within the original text, before any side effects run.
+        if (op != '>' and op != 'w') {
+            if (plan.replacement_end > where.start) return error.Sequence;
+            plan.replacement_end = where.end;
+        }
+        try plan.ranges.append(a, .{ .op = op, .where = where, .command = operand });
+    }
     pub fn hasShell(plan: AcmeNested) bool {
         return plan.op == '<' or plan.op == '>' or plan.op == '|';
     }
