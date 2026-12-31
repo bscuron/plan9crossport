@@ -16,12 +16,26 @@ The build installs a copy of the same executable under each command name.
 Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
 use the `.exe` suffix.
 
+With no arguments, `9` exits successfully. Built-in commands take priority.
+For other names it runs an external program with `PLAN9/bin` first on
+`PATH`, using the installation root when `PLAN9` is unset. External programs
+are separate processes and require an installation of their own.
+
 | Command | Behavior |
 | --- | --- |
+| `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
+| `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
 | `echo [-n] [text ...]` | Join arguments with spaces |
 | `basename [-d] path [suffix]` | Extract a filename or directory |
 | `cleanname [-d pwd] name ...` | Simplify slash-separated paths lexically |
 | `cat [file ...]` | Copy bytes in order |
+| `read [-m] [-n nlines] [file ...]` | Read one line by default, with status 1 on an empty read |
+| `uniq [-cdu] [-fields] [+bytes] [file]` | Filter adjacent matching newline-terminated records |
+| `zerotrunc` | Copy standard input up to the first zero byte |
+| `cmp [-lsL] file1 file2 [offset1 [offset2]]` | Compare bytes with optional start offsets |
+| `comm [-123] file1 file2` | Merge sorted lines, suppressing selected columns. Use `-` for stdin |
+| `look [-dfinx] [-t c] [string] [file]` | Find matching keys in sorted lines or the embedded Plan 9 word list |
+| `join [options] file1 file2` | Join sorted records on matching fields |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
 | `md5sum [file ...]` | Print an MD5 checksum per input |
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |
@@ -35,6 +49,11 @@ use the `.exe` suffix.
 | `touch [-c] [-t time] files ...` | Set modification time in seconds since the Unix epoch |
 | `mtime file ...` | Print modification times and names |
 | `fsize file ...` | Print file lengths, reporting zero for directories |
+| `cal [month] [year]` | Print a month or year with the 1752 calendar change |
+| `date [-un] [seconds]` | Print a local time, GMT time, or Unix timestamp |
+| `calendar [-yd] [-p days] [file ...]` | Select reminders for today, tomorrow, and the next working day over weekends |
+| `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
+| `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
 | `unutf` | Print one hexadecimal value per rune on standard input |
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
@@ -83,6 +102,16 @@ to share storage, `unique()` before modifying shared data, and `deinit()`
 to release each reference. `InputStack` follows nested `#include` directives
 relative to the directory passed to its initializer. It reports excessive
 nesting as an error at 32 open files.
+
+## Regular expressions
+
+`plan9.regexp.compile(allocator, pattern, .{})` builds a Plan 9 regular
+expression. Call `deinit()` on the result when done. Options include
+`.literal` and `.dot_newline`. Use `find(input, start)` for UTF-8 byte
+offsets or `findRunes(input, start)` for rune offsets. Both return an
+optional match with group zero spanning the entire leftmost longest match.
+`match.substitute(input, replacement, writer)` expands `&` and numbered
+captures in UTF-8 replacements.
 
 ## Verification
 

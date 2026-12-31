@@ -18,7 +18,11 @@ pub fn main(init: std.process.Init) !u8 {
     const name = if (argv.len > 0) std.fs.path.stem(argv[0]) else "";
     const command = std.meta.stringToEnum(Command, name);
     const args = if (argv.len > 0) argv[1..] else argv;
-    const status = dispatch(init.io, init.gpa, init.environ_map.get("USER") orelse init.environ_map.get("USERNAME") orelse "none", init.environ_map.get("NAMESPACE"), command, args, out) catch |err| {
+    if (command == null and eq(name, "9")) {
+        if (args.len == 0) return 0;
+        if (std.meta.stringToEnum(Command, args[0]) == null) return @import("launcher.zig").external(init, argv[0], args);
+    }
+    const status = dispatch(init.io, init.gpa, init.environ_map, command, args, out) catch |err| {
         if (err == error.Usage) {
             std.debug.print("usage: 9 command [args...]\ncommands:", .{});
             for (std.meta.fieldNames(Command)) |field| std.debug.print(" {s}", .{field});
@@ -30,7 +34,9 @@ pub fn main(init: std.process.Init) !u8 {
     return status;
 }
 
-fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct: ?Command, argv: Args, out: *Io.Writer) !u8 {
+fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, direct: ?Command, argv: Args, out: *Io.Writer) !u8 {
+    const user = env.get("USER") orelse env.get("USERNAME") orelse "none";
+    const namespace = env.get("NAMESPACE");
     var args = argv;
     const cmd = direct orelse blk: {
         if (args.len == 0) return error.Usage;
@@ -38,8 +44,14 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct
         break :blk std.meta.stringToEnum(Command, argv[0]) orelse return error.Usage;
     };
     switch (cmd) {
+        .usage, .getflags => return @import("flags.zig").run(io, alloc, env, cmd, args, out),
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, args, out),
+        .date => return @import("calendar.zig").date(io, env.get("timezone"), args, out),
+        .calendar => return @import("calendar.zig").calendar(io, env, args, out),
+        .cal => return @import("calendar.zig").cal(io, env.get("timezone"), args, out),
+        .seq => return @import("seq.zig").run(args, out),
+        .ascii => return @import("ascii.zig").run(args, out),
         .unicode => return @import("text.zig").unicode(args, out),
         .unutf => return @import("text.zig").unutf(io, out),
         .strings => return @import("text.zig").strings(io, args, out),
@@ -82,6 +94,16 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct
             }
         },
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
+        .read => return @import("lines.zig").read(io, args, out),
+        .uniq => return @import("lines.zig").uniq(io, args, out),
+        .zerotrunc => {
+            var buf: [4096]u8 = undefined;
+            var input = Io.File.stdin().readerStreaming(io, &buf);
+            _ = try input.interface.streamDelimiterEnding(out, 0);
+        },
+        .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
+        .look => return @import("look.zig").run(io, args, out),
+        .join => return @import("join.zig").run(io, args, out),
         .sleep => {
             if (args.len == 0) return 0;
             const seconds = fs.number(args[0], 10);
@@ -241,7 +263,7 @@ test "command output" {
     for (cases) |case| {
         var buf: [256]u8 = undefined;
         var out = Io.Writer.fixed(&buf);
-        try std.testing.expectEqual(0, try dispatch(std.testing.io, std.testing.allocator, "test", null, null, case[0], &out));
+        try std.testing.expectEqual(0, try dispatch(std.testing.io, std.testing.allocator, &std.process.Environ.Map.init(std.testing.allocator), null, case[0], &out));
         try std.testing.expectEqualStrings(case[1], out.buffered());
     }
 }

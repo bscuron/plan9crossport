@@ -43,7 +43,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | --- | ---: | --- |
 | `.github` | 2 | Pending |
 | `acid` | 24 | Pending |
-| `bin/9` | 1 | Pending |
+| `bin/9` | 1 | Partial |
 | `bin/9.rc` | 1 | Pending |
 | `bin/9ar` | 1 | Pending |
 | `bin/9c` | 1 | Pending |
@@ -105,7 +105,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `face` | 5 | Pending |
 | `font` | 3651 | Pending |
 | `include` | 45 | Pending |
-| `lib` | 22 | Pending |
+| `lib` | 22 | Partial (look embeds lib/words, no PLAN9 override yet) |
 | `lp` | 32 | Pending |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
@@ -129,7 +129,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/acidtypes` | 8 | Pending |
 | `src/cmd/acme` | 37 | Pending |
 | `src/cmd/acmeevent.c` | 1 | Pending |
-| `src/cmd/ascii.c` | 1 | Pending |
+| `src/cmd/ascii.c` | 1 | Partial (diagnostic prefix differs, native validation pending) |
 | `src/cmd/astro` | 32 | Pending |
 | `src/cmd/auth` | 67 | Pending |
 | `src/cmd/auxclog.c` | 1 | Pending |
@@ -138,17 +138,17 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/basename.c` | 1 | Partial |
 | `src/cmd/bc.y` | 1 | Pending |
 | `src/cmd/bzip2` | 36 | Pending |
-| `src/cmd/cal.c` | 1 | Pending |
-| `src/cmd/calendar.c` | 1 | Pending |
+| `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
+| `src/cmd/calendar.c` | 1 | Partial (skips lines over 8191 bytes, timezone limitations as for date, host diagnostics differ) |
 | `src/cmd/cat.c` | 1 | Partial |
 | `src/cmd/cb` | 5 | Pending |
 | `src/cmd/cleanname.c` | 1 | Partial |
-| `src/cmd/cmp.c` | 1 | Pending |
+| `src/cmd/cmp.c` | 1 | Partial |
 | `src/cmd/col.c` | 1 | Pending |
-| `src/cmd/comm.c` | 1 | Pending |
+| `src/cmd/comm.c` | 1 | Partial |
 | `src/cmd/compress` | 2 | Pending |
 | `src/cmd/core.c` | 1 | Pending |
-| `src/cmd/date.c` | 1 | Pending |
+| `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions or GMT fallback, native validation pending) |
 | `src/cmd/db` | 15 | Pending |
 | `src/cmd/dc.c` | 1 | Pending |
 | `src/cmd/dd.c` | 1 | Pending |
@@ -173,7 +173,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/fossil` | 49 | Pending |
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
-| `src/cmd/getflags.c` | 1 | Pending |
+| `src/cmd/getflags.c` | 1 | Partial |
 | `src/cmd/grap` | 15 | Pending |
 | `src/cmd/graph` | 5 | Pending |
 | `src/cmd/grep` | 6 | Pending |
@@ -187,11 +187,11 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/import.c` | 1 | Pending |
 | `src/cmd/index` | 20 | Pending |
 | `src/cmd/ip` | 50 | Pending |
-| `src/cmd/join.c` | 1 | Pending |
+| `src/cmd/join.c` | 1 | Partial (implements documented -v, uses OpenBSD line length limit) |
 | `src/cmd/jpg` | 32 | Pending |
 | `src/cmd/lex` | 8 | Pending |
 | `src/cmd/listen1.c` | 1 | Pending |
-| `src/cmd/look.c` | 1 | Pending |
+| `src/cmd/look.c` | 1 | Partial |
 | `src/cmd/lp` | 8 | Pending |
 | `src/cmd/ls.c` | 1 | Pending |
 | `src/cmd/map` | 50 | Pending |
@@ -221,7 +221,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/proof` | 7 | Pending |
 | `src/cmd/ramfs.c` | 1 | Partial |
 | `src/cmd/rc` | 29 | Pending |
-| `src/cmd/read.c` | 1 | Pending |
+| `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Pending |
 | `src/cmd/resample.c` | 1 | Pending |
 | `src/cmd/rio` | 29 | Pending |
@@ -230,7 +230,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/samterm` | 14 | Pending |
 | `src/cmd/scat` | 18 | Pending |
 | `src/cmd/sed.c` | 1 | Pending |
-| `src/cmd/seq.c` | 1 | Pending |
+| `src/cmd/seq.c` | 1 | Partial (finite values, single floating conversion, precision up to 200, rounding and input parsing may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |
 | `src/cmd/sha1sum.c` | 1 | Partial |
 | `src/cmd/sleep.c` | 1 | Partial |
@@ -257,18 +257,18 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/troff` | 28 | Pending |
 | `src/cmd/troff2html` | 3 | Pending |
 | `src/cmd/unicode.c` | 1 | Partial |
-| `src/cmd/uniq.c` | 1 | Pending |
+| `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Pending |
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Pending |
-| `src/cmd/usage.c` | 1 | Pending |
+| `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |
 | `src/cmd/venti` | 90 | Pending |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Pending |
-| `src/cmd/zerotrunc.c` | 1 | Pending |
+| `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial |
 | `src/lib9p` | 15 | Pending |
 | `src/lib9pclient` | 20 | Partial |
@@ -296,7 +296,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libmux` | 6 | Pending |
 | `src/libndb` | 23 | Pending |
 | `src/libplumb` | 5 | Pending |
-| `src/libregexp` | 16 | Pending |
+| `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |
 | `src/libsec` | 65 | Pending |
 | `src/libsunrpc` | 17 | Pending |
 | `src/libthread` | 25 | Pending |

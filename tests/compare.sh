@@ -4,20 +4,40 @@ set -eu
 ref=${PLAN9:-../plan9port}/bin
 nine=${NINE:-zig-out/bin/9}
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
+trap 'rm -f "$tmp/err" "$tmp/referr" "$tmp/lines" "$tmp/ref" "$tmp/got" "$tmp/input" "$tmp/created"; rmdir "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
 printf 'a\rb\t\342\202\254\n\000\377\360\237\230\200\302' > "$tmp/input"
 compare() {
     cmd=$1
     shift
     expected=0
     actual=0
-    "$ref/$cmd" "$@" < "$tmp/input" > "$tmp/ref" || expected=$?
-    "$nine" "$cmd" "$@" < "$tmp/input" > "$tmp/got" || actual=$?
+    "$ref/$cmd" "$@" < "$tmp/input" > "$tmp/ref" 2>"$tmp/referr" || expected=$?
+    "$nine" "$cmd" "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err" || actual=$?
     test "$expected" = "$actual" || { echo "$cmd status $actual, expected $expected" >&2; exit 1; }
     cmp "$tmp/ref" "$tmp/got" || { echo "failed $cmd $*" >&2; exit 1; }
+    cmp "$tmp/referr" "$tmp/err"
+    actual=0
+    "$(dirname "$nine")/$cmd" "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err" || actual=$?
+    test "$expected" = "$actual"
+    cmp "$tmp/ref" "$tmp/got"
+    cmp "$tmp/referr" "$tmp/err"
 }
+"$nine"
+test "$(PLAN9="$tmp" "$nine" sh -c 'echo "$PLAN9 ${PATH%%:*}"')" = "$tmp $tmp/bin"
+actual=0
+"$nine" sh -c 'exit 23' || actual=$?
+test "$actual" = 23
 compare echo -n a '' b
 compare echo
+compare zerotrunc
+compare read
+compare read -m
+compare read -n2 "$tmp/input" "$tmp/input"
+printf "a x\nb x\nc y\nc y\nz" > "$tmp/lines"
+for mode in -c -d -u -s; do
+    compare uniq "$mode" -1 "$tmp/lines"
+    compare uniq "$mode" +1 "$tmp/lines"
+done
 compare basename -d /foo
 compare basename /a/b.txt .txt
 compare cleanname -d /a/b ../c /x //x/./y/..
@@ -99,6 +119,22 @@ compare mtime "$tmp/input" "$tmp/created"
 cmp "$tmp/ref" "$tmp/got"
 test "$(wc -c < "$tmp/got")" -eq 119
 
+compare cal sept 1752
+compare cal feb 1900
+compare cal 2024
+compare date -n 0x1234
+compare date -u 0
+compare date -u 951782400
+compare date -u -- -1
+compare calendar -ydp 10 "$tmp/input"
+compare seq -w 0 .05 .1
+compare seq 3 -2 -1
+compare seq -f '%.2e%%' 1
+compare seq 999999 1000000
+compare ascii
+compare ascii -8b2
+compare ascii -n é
+compare ascii -dt 65 66 255
 compare unicode -n 'A日😀' 'λ'
 compare unicode 0041 65e5 1f600
 compare unicode -t 0x41 0 10ffff
@@ -106,5 +142,47 @@ compare unicode 0030-0039 1f600-1f601
 printf 'abcdef\000123456\000日本語の文字\n\377bad\302' > "$tmp/input"
 compare unutf
 compare strings
-compare strings IDEA.md "$tmp/input"
+compare strings README.md "$tmp/input"
 compare strings src/main.zig
+
+printf 'a\na\nc\nd\n' > "$tmp/input"
+printf 'a\nb\nc\nd\n' > "$tmp/created"
+compare cmp -L "$tmp/input" "$tmp/created"
+compare cmp -s "$tmp/input" "$tmp/created"
+compare cmp -l "$tmp/input" "$tmp/created"
+compare cmp "$tmp/input" "$tmp/created" 0x4 04
+compare cmp "$tmp/input" "$tmp/created" 2
+compare comm - "$tmp/created"
+compare comm -11 -2 "$tmp/input" "$tmp/created"
+compare comm -3 "$tmp/input" "$tmp/created"
+
+compare look aardv
+compare look -x AARDVARK
+printf 'a\nA-b\nabacus\nb\nc\n' > "$tmp/created"
+compare look -df ab "$tmp/created"
+compare look -dft- a "$tmp/created"
+compare look -fx z "$tmp/created"
+printf 'ab\nb\nz\n' > "$tmp/input"
+compare look -idf "$tmp/created"
+printf '%s\n' -3 -2.1 0 1 2 2.00 23 > "$tmp/input"
+compare look -n 02 "$tmp/input"
+(
+    export flagfmt='a,b,c from to' args='files ...'
+    compare getflags -acfoo "it's" 'x y' ''
+    compare getflags -c missing
+    compare getflags -z
+    expected=0
+    actual=0
+    "$ref/usage" bin/tool 2>"$tmp/ref" || expected=$?
+    "$nine" usage bin/tool 2>"$tmp/got" || actual=$?
+    test "$expected" = "$actual"
+    cmp "$tmp/ref" "$tmp/got"
+)
+
+printf 'a one\na two\nb three\nd four\n' > "$tmp/input"
+printf 'a x\na y\nc z\nd w\n' > "$tmp/created"
+compare join "$tmp/input" "$tmp/created"
+compare join -a1 -a2 -e NA -o 0,1.2,2.2 - "$tmp/created"
+printf 'one:a\ntwo:a\nthree:b\n' > "$tmp/input"
+printf 'a:x\nb:y\nc:z\n' > "$tmp/created"
+compare join -t: -1 2 -a2 -o 0 1.1 2.2 "$tmp/input" "$tmp/created"
