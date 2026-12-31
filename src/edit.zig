@@ -71,3 +71,31 @@ test "editor line address follows the cleaned path" {
     defer arena.deinit();
     try std.testing.expectEqualStrings("/work/file:22", try location(arena.allocator(), "/work/src", "../file", ":22"));
 }
+
+pub fn save(io: Io, args: Args, out: *Io.Writer) !u8 {
+    if (args.len == 0) return 1;
+    const force = args.len >= 2 and std.mem.eql(u8, args[1], "-f");
+    if (!force and args.len >= 2 and args[1].len != 0) return 0;
+    try out.print("{s}{s}\n", .{ args[0], if (force) @as(Str, "") else "?" });
+    try out.flush();
+    if (!force) {
+        const tty = try Io.Dir.cwd().openFile(io, if (@import("builtin").os.tag == .windows) "CONIN$" else "/dev/tty", .{});
+        defer tty.close(io);
+        var buf: [128]u8 = undefined;
+        var r = tty.readerStreaming(io, &buf);
+        const initial = r.interface.takeByte() catch return 0;
+        if (initial != '\n') while (true) {
+            if ((r.interface.takeByte() catch break) == '\n') break;
+        };
+        if (initial != 'Y' and initial != 'y') return 0;
+    }
+    const file = try Io.Dir.cwd().createFile(io, args[0], .{});
+    defer file.close(io);
+    var ib: [8192]u8 = undefined;
+    var ob: [8192]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &ib);
+    var output = Io.File.Writer.initStreaming(file, io, &ob);
+    _ = try input.interface.streamRemaining(&output.interface);
+    try output.interface.flush();
+    return 0;
+}

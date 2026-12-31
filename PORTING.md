@@ -54,7 +54,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/Getdir` | 1 | Partial (literal directory tags, no shell evaluation) |
 | `bin/adict` | 1 | Pending |
 | `bin/awd` | 1 | Partial |
-| `bin/bundle` | 1 | Pending |
+| `bin/bundle` | 1 | Partial (shell quoting added for special names, newline names rejected) |
 | `bin/disk` | 1 | Pending |
 | `bin/doctype` | 1 | Partial (also accepts standard input) |
 | `bin/fossil` | 1 | Pending |
@@ -77,7 +77,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/psv` | 1 | Pending |
 | `bin/quote1` | 1 | Pending |
 | `bin/quote2` | 1 | Pending |
-| `bin/samsave` | 1 | Pending |
+| `bin/samsave` | 1 | Partial (force and terminal confirmation) |
 | `bin/sig` | 1 | Pending |
 | `bin/slay` | 1 | Pending |
 | `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
