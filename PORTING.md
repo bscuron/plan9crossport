@@ -1,0 +1,306 @@
+# Plan 9 port inventory
+
+## Active goal
+
+Continue working until the entire plan9port distribution is ported to Zig
+without external dependencies. Preserve the original behavior on Windows,
+BSD, Linux, macOS and other supported hosts. Replace platform-specific code
+with portable implementations or native backends where required.
+
+Use every row below as part of the scope. Account for each program in grouped
+directories, each library API, scripts, manual pages, build tools and data.
+Keep the goal open while any functionality, integration or target validation
+remains outstanding. Track known differences alongside the affected component.
+A passing subset of commands or a successful cross-build is an intermediate
+result. Completion requires behavioral verification against the reference and
+native tests across the target systems.
+
+## Reference
+
+Reference revision `5eb5c9fab5b89313c0ccc53e0fe48bddeb9fd33e` of plan9port.
+The table groups all 7,459 tracked paths by command source, command subtree,
+library, script or distribution directory. A directory can produce several
+programs. File counts measure source scope only.
+
+**Partial** means part of the group has a Zig implementation and behavioral tests.
+**Pending** includes data, manuals and build machinery that still need review
+for inclusion or adaptation. Retain data formats and user-facing syntax.
+The new Zig build and launcher do not implement all functions of upstream bin/9.
+
+## Compatibility checks
+
+* Exercise both direct invocation and the launcher. Compare standard output,
+  standard error, exit status and file effects with the reference executable.
+* Keep Plan 9 path syntax in text operations. Use host filesystem calls for
+  opening files. Test drive paths, UNC paths, symlinks and Unicode filenames
+  on hosts that support them.
+* Keep platform differences in shared modules. Process creation, pipes,
+  environment, signals, namespaces, networking, graphics, clipboard and
+  input need native implementations before dependent programs can be verified.
+* Run native tests on each OS. A cross-build checks compilation and linking only.
+
+| Reference path or group | Files | Status |
+| --- | ---: | --- |
+| `.github` | 2 | Pending |
+| `acid` | 24 | Pending |
+| `bin/9` | 1 | Pending |
+| `bin/9.rc` | 1 | Pending |
+| `bin/9ar` | 1 | Pending |
+| `bin/9c` | 1 | Pending |
+| `bin/9fs` | 1 | Pending |
+| `bin/9l` | 1 | Pending |
+| `bin/B` | 1 | Pending |
+| `bin/E` | 1 | Pending |
+| `bin/Getdir` | 1 | Pending |
+| `bin/adict` | 1 | Pending |
+| `bin/awd` | 1 | Pending |
+| `bin/bundle` | 1 | Pending |
+| `bin/disk` | 1 | Pending |
+| `bin/doctype` | 1 | Pending |
+| `bin/fossil` | 1 | Pending |
+| `bin/fs` | 1 | Pending |
+| `bin/g` | 1 | Pending |
+| `bin/ipso` | 1 | Pending |
+| `bin/kill` | 1 | Pending |
+| `bin/label` | 1 | Pending |
+| `bin/lc` | 1 | Pending |
+| `bin/lookman` | 1 | Pending |
+| `bin/macedit` | 1 | Pending |
+| `bin/man` | 1 | Pending |
+| `bin/mount` | 1 | Pending |
+| `bin/nobs` | 1 | Pending |
+| `bin/nroff` | 1 | Pending |
+| `bin/osxvers` | 1 | Pending |
+| `bin/ps` | 1 | Pending |
+| `bin/psfonts` | 1 | Pending |
+| `bin/psu` | 1 | Pending |
+| `bin/psv` | 1 | Pending |
+| `bin/quote1` | 1 | Pending |
+| `bin/quote2` | 1 | Pending |
+| `bin/samsave` | 1 | Pending |
+| `bin/sig` | 1 | Pending |
+| `bin/slay` | 1 | Pending |
+| `bin/soelim` | 1 | Pending |
+| `bin/spell` | 1 | Pending |
+| `bin/src` | 1 | Pending |
+| `bin/ssam` | 1 | Pending |
+| `bin/stack` | 1 | Pending |
+| `bin/start` | 1 | Pending |
+| `bin/stop` | 1 | Pending |
+| `bin/tref` | 1 | Pending |
+| `bin/troff2png` | 1 | Pending |
+| `bin/u` | 1 | Pending |
+| `bin/u.rc` | 1 | Pending |
+| `bin/unmount` | 1 | Pending |
+| `bin/upas` | 6 | Pending |
+| `bin/venti` | 1 | Pending |
+| `bin/vmount` | 1 | Pending |
+| `bin/vwhois` | 1 | Pending |
+| `bin/web` | 1 | Pending |
+| `bin/wintext` | 1 | Pending |
+| `bin/wmail` | 1 | Pending |
+| `bin/yesterday` | 1 | Pending |
+| `dict` | 1 | Pending |
+| `dist` | 54 | Pending |
+| `face` | 5 | Pending |
+| `font` | 3651 | Pending |
+| `include` | 45 | Pending |
+| `lib` | 22 | Pending |
+| `lp` | 32 | Pending |
+| `mac` | 10 | Pending |
+| `mail` | 8 | Pending |
+| `man` | 337 | Pending |
+| `ndb` | 2 | Pending |
+| `news` | 1 | Pending |
+| `plumb` | 3 | Pending |
+| `postscript` | 503 | Pending |
+| `proto` | 1 | Pending |
+| `root files` | 11 | Pending |
+| `sky` | 4 | Pending |
+| `src build files` | 12 | Pending |
+| `src/cmd/9660` | 20 | Pending |
+| `src/cmd/9660srv` | 9 | Pending |
+| `src/cmd/9import.c` | 1 | Pending |
+| `src/cmd/9p.c` | 1 | Partial |
+| `src/cmd/9pfuse` | 7 | Pending |
+| `src/cmd/9pserve.c` | 1 | Pending |
+| `src/cmd/9term` | 22 | Pending |
+| `src/cmd/acid` | 14 | Pending |
+| `src/cmd/acidtypes` | 8 | Pending |
+| `src/cmd/acme` | 37 | Pending |
+| `src/cmd/acmeevent.c` | 1 | Pending |
+| `src/cmd/ascii.c` | 1 | Pending |
+| `src/cmd/astro` | 32 | Pending |
+| `src/cmd/auth` | 67 | Pending |
+| `src/cmd/auxclog.c` | 1 | Pending |
+| `src/cmd/auxstats` | 11 | Pending |
+| `src/cmd/awk` | 12 | Pending |
+| `src/cmd/basename.c` | 1 | Partial |
+| `src/cmd/bc.y` | 1 | Pending |
+| `src/cmd/bzip2` | 36 | Pending |
+| `src/cmd/cal.c` | 1 | Pending |
+| `src/cmd/calendar.c` | 1 | Pending |
+| `src/cmd/cat.c` | 1 | Partial |
+| `src/cmd/cb` | 5 | Pending |
+| `src/cmd/cleanname.c` | 1 | Partial |
+| `src/cmd/cmp.c` | 1 | Pending |
+| `src/cmd/col.c` | 1 | Pending |
+| `src/cmd/comm.c` | 1 | Pending |
+| `src/cmd/compress` | 2 | Pending |
+| `src/cmd/core.c` | 1 | Pending |
+| `src/cmd/date.c` | 1 | Pending |
+| `src/cmd/db` | 15 | Pending |
+| `src/cmd/dc.c` | 1 | Pending |
+| `src/cmd/dd.c` | 1 | Pending |
+| `src/cmd/delatex.lx` | 1 | Pending |
+| `src/cmd/deroff.c` | 1 | Pending |
+| `src/cmd/devdraw` | 29 | Pending |
+| `src/cmd/dial.c` | 1 | Pending |
+| `src/cmd/dict` | 28 | Pending |
+| `src/cmd/diff` | 6 | Pending |
+| `src/cmd/disk` | 3 | Pending |
+| `src/cmd/draw` | 13 | Pending |
+| `src/cmd/du.c` | 1 | Pending |
+| `src/cmd/echo.c` | 1 | Partial |
+| `src/cmd/ed.c` | 1 | Pending |
+| `src/cmd/eqn` | 26 | Pending |
+| `src/cmd/faces` | 7 | Pending |
+| `src/cmd/factor.c` | 1 | Pending |
+| `src/cmd/file.c` | 1 | Pending |
+| `src/cmd/fmt.c` | 1 | Pending |
+| `src/cmd/fontsrv` | 9 | Pending |
+| `src/cmd/fortune.c` | 1 | Pending |
+| `src/cmd/fossil` | 49 | Pending |
+| `src/cmd/freq.c` | 1 | Pending |
+| `src/cmd/fsize.c` | 1 | Partial |
+| `src/cmd/getflags.c` | 1 | Pending |
+| `src/cmd/grap` | 15 | Pending |
+| `src/cmd/graph` | 5 | Pending |
+| `src/cmd/grep` | 6 | Pending |
+| `src/cmd/gzip` | 7 | Pending |
+| `src/cmd/hget.c` | 1 | Pending |
+| `src/cmd/hist.c` | 1 | Pending |
+| `src/cmd/hoc` | 7 | Pending |
+| `src/cmd/htmlfmt` | 5 | Pending |
+| `src/cmd/htmlroff` | 28 | Pending |
+| `src/cmd/idiff.c` | 1 | Pending |
+| `src/cmd/import.c` | 1 | Pending |
+| `src/cmd/index` | 20 | Pending |
+| `src/cmd/ip` | 50 | Pending |
+| `src/cmd/join.c` | 1 | Pending |
+| `src/cmd/jpg` | 32 | Pending |
+| `src/cmd/lex` | 8 | Pending |
+| `src/cmd/listen1.c` | 1 | Pending |
+| `src/cmd/look.c` | 1 | Pending |
+| `src/cmd/lp` | 8 | Pending |
+| `src/cmd/ls.c` | 1 | Pending |
+| `src/cmd/map` | 50 | Pending |
+| `src/cmd/md5sum.c` | 1 | Partial |
+| `src/cmd/mk` | 33 | Pending |
+| `src/cmd/mkdir.c` | 1 | Partial |
+| `src/cmd/mkfile` | 1 | Pending |
+| `src/cmd/mnihongo` | 4 | Pending |
+| `src/cmd/mntgen.c` | 1 | Pending |
+| `src/cmd/mpm` | 12 | Pending |
+| `src/cmd/mtime.c` | 1 | Partial |
+| `src/cmd/namespace.c` | 1 | Pending |
+| `src/cmd/ndb` | 22 | Pending |
+| `src/cmd/netfiles` | 10 | Pending |
+| `src/cmd/netkey.c` | 1 | Pending |
+| `src/cmd/news.c` | 1 | Pending |
+| `src/cmd/p.c` | 1 | Pending |
+| `src/cmd/page` | 15 | Pending |
+| `src/cmd/paint` | 3 | Pending |
+| `src/cmd/pbd.c` | 1 | Pending |
+| `src/cmd/pic` | 20 | Pending |
+| `src/cmd/plot` | 38 | Pending |
+| `src/cmd/plumb` | 7 | Pending |
+| `src/cmd/postscript` | 86 | Pending |
+| `src/cmd/pr.c` | 1 | Pending |
+| `src/cmd/primes.c` | 1 | Pending |
+| `src/cmd/proof` | 7 | Pending |
+| `src/cmd/ramfs.c` | 1 | Partial |
+| `src/cmd/rc` | 29 | Pending |
+| `src/cmd/read.c` | 1 | Pending |
+| `src/cmd/readcons.c` | 1 | Pending |
+| `src/cmd/resample.c` | 1 | Pending |
+| `src/cmd/rio` | 29 | Pending |
+| `src/cmd/rm.c` | 1 | Pending |
+| `src/cmd/sam` | 26 | Pending |
+| `src/cmd/samterm` | 14 | Pending |
+| `src/cmd/scat` | 18 | Pending |
+| `src/cmd/sed.c` | 1 | Pending |
+| `src/cmd/seq.c` | 1 | Pending |
+| `src/cmd/sftpcache.c` | 1 | Pending |
+| `src/cmd/sha1sum.c` | 1 | Partial |
+| `src/cmd/sleep.c` | 1 | Partial |
+| `src/cmd/smugfs` | 16 | Pending |
+| `src/cmd/snarfer` | 5 | Pending |
+| `src/cmd/sort.c` | 1 | Pending |
+| `src/cmd/spell` | 4 | Pending |
+| `src/cmd/split.c` | 1 | Pending |
+| `src/cmd/srv.c` | 1 | Pending |
+| `src/cmd/strings.c` | 1 | Partial |
+| `src/cmd/sum.c` | 1 | Pending |
+| `src/cmd/svgpic` | 18 | Pending |
+| `src/cmd/tail.c` | 1 | Pending |
+| `src/cmd/tapefs` | 13 | Pending |
+| `src/cmd/tar.c` | 1 | Pending |
+| `src/cmd/tbl` | 24 | Pending |
+| `src/cmd/tcs` | 45 | Pending |
+| `src/cmd/tee.c` | 1 | Pending |
+| `src/cmd/test.c` | 1 | Pending |
+| `src/cmd/time.c` | 1 | Pending |
+| `src/cmd/touch.c` | 1 | Partial |
+| `src/cmd/tpic` | 21 | Pending |
+| `src/cmd/tr.c` | 1 | Pending |
+| `src/cmd/troff` | 28 | Pending |
+| `src/cmd/troff2html` | 3 | Pending |
+| `src/cmd/unicode.c` | 1 | Partial |
+| `src/cmd/uniq.c` | 1 | Pending |
+| `src/cmd/units.y` | 1 | Pending |
+| `src/cmd/unutf.c` | 1 | Partial |
+| `src/cmd/upas` | 133 | Pending |
+| `src/cmd/usage.c` | 1 | Pending |
+| `src/cmd/vac` | 17 | Pending |
+| `src/cmd/vbackup` | 28 | Pending |
+| `src/cmd/venti` | 90 | Pending |
+| `src/cmd/wc.c` | 1 | Partial |
+| `src/cmd/xd.c` | 1 | Pending |
+| `src/cmd/yacc.c` | 1 | Pending |
+| `src/cmd/zerotrunc.c` | 1 | Pending |
+| `src/lib9` | 180 | Partial |
+| `src/lib9p` | 15 | Pending |
+| `src/lib9pclient` | 20 | Partial |
+| `src/libString` | 19 | Pending |
+| `src/libacme` | 2 | Pending |
+| `src/libauth` | 22 | Pending |
+| `src/libauthsrv` | 17 | Pending |
+| `src/libavl` | 2 | Pending |
+| `src/libbin` | 3 | Pending |
+| `src/libbio` | 22 | Partial |
+| `src/libcomplete` | 3 | Pending |
+| `src/libdisk` | 6 | Pending |
+| `src/libdiskfs` | 18 | Pending |
+| `src/libdraw` | 61 | Pending |
+| `src/libflate` | 14 | Pending |
+| `src/libframe` | 11 | Pending |
+| `src/libgeometry` | 7 | Pending |
+| `src/libhtml` | 9 | Pending |
+| `src/libhttpd` | 20 | Pending |
+| `src/libip` | 25 | Pending |
+| `src/libmach` | 74 | Pending |
+| `src/libmemdraw` | 29 | Pending |
+| `src/libmemlayer` | 13 | Pending |
+| `src/libmp` | 38 | Pending |
+| `src/libmux` | 6 | Pending |
+| `src/libndb` | 23 | Pending |
+| `src/libplumb` | 5 | Pending |
+| `src/libregexp` | 16 | Pending |
+| `src/libsec` | 65 | Pending |
+| `src/libsunrpc` | 17 | Pending |
+| `src/libthread` | 25 | Pending |
+| `src/libventi` | 34 | Pending |
+| `tmac` | 47 | Pending |
+| `troff` | 139 | Pending |
+| `unix` | 53 | Pending |

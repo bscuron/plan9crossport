@@ -1,0 +1,348 @@
+const std = @import("std");
+const p = @import("ninep.zig");
+const Io = std.Io;
+const Str = []const u8;
+const Msg = p.Message;
+const Args = []const [:0]const u8;
+const Operation = enum { read, write, create, rm, stat, ls, rdwr };
+const capacity = 8192 + 24;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn dial(io: Io, address: Str) !Io.net.Stream {
+    if (std.mem.startsWith(u8, address, "unix!")) {
+        const endpoint = try Io.net.UnixAddress.init(address[5..]);
+        return endpoint.connect(io);
+    }
+    var fields = std.mem.splitScalar(u8, address, '!');
+    const first = fields.next().?;
+    const host = if (eq(first, "tcp")) fields.next() orelse return error.InvalidAddress else first;
+    const service = fields.next() orelse "9fs";
+    if (fields.next() != null) return error.InvalidAddress;
+    const port: u16 = if (eq(service, "9fs")) 564 else try std.fmt.parseInt(u16, service, 10);
+    const addr = Io.net.IpAddress.parse(host, port) catch {
+        const dns = try Io.net.HostName.init(host);
+        return dns.connect(io, port, .{ .mode = .stream });
+    };
+    return addr.connect(io, .{ .mode = .stream });
+}
+
+// Single outstanding request. The result borrows frame until the next call.
+pub const Client = struct {
+    reader: *Io.Reader,
+    writer: *Io.Writer,
+    frame: [capacity]u8 = undefined,
+    limit: u32 = capacity,
+    unit: u32 = 4096,
+    tag: u16 = 0,
+    debug: bool = false,
+
+    pub fn call(c: *Client, request: Msg) !Msg {
+        var t = request;
+        t.tag = if (t.kind == .Tversion) p.notag else c.tag;
+        c.tag = if (c.tag == p.notag - 1) 0 else c.tag + 1;
+        if (c.debug) std.debug.print("9p -> {s} {d}\n", .{ @tagName(t.kind), t.tag });
+        try c.writer.writeAll(try t.encode(c.frame[0..c.limit]));
+        try c.writer.flush();
+        try c.reader.readSliceAll(c.frame[0..4]);
+        const size = std.mem.readInt(u32, c.frame[0..4], .little);
+        if (size < 7 or size > c.limit) return error.InvalidLength;
+        try c.reader.readSliceAll(c.frame[4..size]);
+        const r = try Msg.decode(c.frame[0..size]);
+        if (c.debug) std.debug.print("9p <- {s} {d}\n", .{ @tagName(r.kind), r.tag });
+        if (r.tag != t.tag) return error.InvalidTag;
+        if (r.kind == .Rerror) {
+            std.debug.print("9p: {s}\n", .{r.ename});
+            return error.Remote;
+        }
+        if (@backingInt(r.kind) != @backingInt(t.kind) + 1) return error.UnexpectedReply;
+        return r;
+    }
+    pub fn mount(c: *Client, user: Str, aname: Str) !void {
+        const r = try c.call(.{ .kind = .Tversion, .msize = capacity, .version = "9P2000" });
+        if (!eq(r.version, "9P2000") or r.msize <= 24 or r.msize > capacity) return error.BadVersion;
+        c.limit = r.msize;
+        c.unit = @min(4096, c.limit - 24);
+        _ = try c.call(.{ .kind = .Tattach, .fid = 1, .uname = user, .aname = aname });
+    }
+    pub fn walk(c: *Client, path: Str) !void {
+        var it = std.mem.tokenizeScalar(u8, path, '/');
+        var t = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2 };
+        while (it.next()) |part| {
+            if (eq(part, ".")) continue;
+            if (t.nwalk == p.max_walk) {
+                if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
+                t.fid = 2;
+                t.nwalk = 0;
+            }
+            t.names[t.nwalk] = part;
+            t.nwalk += 1;
+        }
+        if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
+    }
+    fn open(c: *Client, mode: u8) !void {
+        const r = try c.call(.{ .kind = .Topen, .fid = 2, .mode = mode });
+        if (r.iounit != 0) c.unit = @min(c.unit, r.iounit);
+    }
+    fn read(c: *Client, offset: u64) !Str {
+        const r = try c.call(.{ .kind = .Tread, .fid = 2, .offset = offset, .count = c.unit });
+        if (r.data.len > c.unit) return error.InvalidLength;
+        return r.data;
+    }
+    fn write(c: *Client, offset: u64, bytes: Str) !void {
+        var pos: usize = 0;
+        while (true) {
+            const data = bytes[pos..][0..@min(bytes.len - pos, c.unit)];
+            const r = try c.call(.{ .kind = .Twrite, .fid = 2, .offset = offset + pos, .data = data });
+            if (r.count != data.len) return error.ShortWrite;
+            pos += data.len;
+            if (pos == bytes.len) break;
+        }
+    }
+    fn stat(c: *Client) !p.Stat {
+        const r = try c.call(.{ .kind = .Tstat, .fid = 2 });
+        return p.Stat.decode(r.stat);
+    }
+};
+
+fn printStat(out: *Io.Writer, d: p.Stat) !void {
+    try out.print("'{s}' '{s}' '{s}' '{s}' q ({x:0>16} {d} ", .{ d.name, d.uid, d.gid, d.muid, d.qid.path, d.qid.version });
+    for ("dalA", [_]u8{ 128, 64, 32, 8 }) |ch, flag| if (d.qid.kind & flag != 0) try out.writeByte(ch);
+    try out.print(") m 0{o} at {d} mt {d} l {d} t {d} d {d}\n", .{ d.mode, d.atime, d.mtime, d.length, d.kind, d.dev });
+}
+fn printName(out: *Io.Writer, name: Str) !void {
+    const quoted = for (name) |ch| {
+        if (ch <= ' ' or ch == '\'') break true;
+    } else name.len == 0;
+    if (quoted) try out.writeByte('\'');
+    for (name) |ch| {
+        if (ch == '\'') try out.writeByte(ch);
+        try out.writeByte(ch);
+    }
+    if (quoted) try out.writeByte('\'');
+    try out.writeByte('\n');
+}
+const Options = struct {
+    operation: Operation,
+    address: Str,
+    aname: Str = "",
+    debug: bool = false,
+    lines: bool = false,
+    directory: bool = false,
+    sort: bool = true,
+    time: bool = false,
+};
+fn before(time: bool, a: p.Stat, b: p.Stat) bool {
+    if (time) return a.mtime < b.mtime;
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+fn list(c: *Client, a: std.mem.Allocator, opts: Options, out: *Io.Writer) !void {
+    const info = try c.stat();
+    if (opts.directory or info.mode & 0x80000000 == 0) return printName(out, info.name);
+    try c.open(0);
+    var entries: std.ArrayList(p.Stat) = .empty;
+    var offset: u64 = 0;
+    while (true) {
+        const data = try c.read(offset);
+        if (data.len == 0) break;
+        offset += data.len;
+        var rest = try a.dupe(u8, data);
+        while (rest.len > 0) {
+            if (rest.len < 2) return error.InvalidLength;
+            const len = 2 + @as(usize, std.mem.readInt(u16, rest[0..2], .little));
+            if (len > rest.len) return error.InvalidLength;
+            try entries.append(a, try p.Stat.decode(rest[0..len]));
+            rest = rest[len..];
+        }
+    }
+    if (opts.sort) std.mem.sort(p.Stat, entries.items, opts.time, before);
+    for (entries.items) |d| try printName(out, d.name);
+}
+fn transfer(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Writer) !void {
+    try c.open(switch (opts.operation) {
+        .read => 0,
+        .write => 17,
+        .rdwr => 2,
+        else => unreachable,
+    });
+    var offset: u64 = 0;
+    var buf: [4096]u8 = undefined;
+    if (opts.operation == .read) {
+        while (true) {
+            const data = try c.read(offset);
+            if (data.len == 0) return;
+            try out.writeAll(data);
+            try out.flush();
+            offset += data.len;
+        }
+    }
+    if (opts.lines or opts.operation == .rdwr) {
+        var input = Io.File.stdin().readerStreaming(io, &buf);
+        var record = Io.Writer.Allocating.init(a);
+        defer record.deinit();
+        while (true) {
+            if (opts.operation == .rdwr) {
+                const data = try c.read(0);
+                try out.print("{s}\n", .{data});
+                try out.flush();
+                offset = data.len;
+            }
+            const line = try nextLine(&input.interface, &record, opts.lines) orelse break;
+            try c.write(offset, line);
+            offset += line.len;
+        }
+        if (opts.operation == .rdwr) return;
+    } else while (true) {
+        const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch |err| if (err == error.EndOfStream) break else return err;
+        try c.write(offset, buf[0..n]);
+        offset += n;
+    }
+    if (offset == 0) try c.write(0, "");
+}
+fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, out: *Io.Writer) !void {
+    const stream = try dial(io, opts.address);
+    defer stream.close(io);
+    var rb: [capacity]u8 = undefined;
+    var wb: [capacity]u8 = undefined;
+    var input = stream.reader(io, &rb);
+    var output = stream.writer(io, &wb);
+    var c = Client{ .reader = &input.interface, .writer = &output.interface, .debug = opts.debug };
+    try c.mount(user, opts.aname);
+    if (opts.operation == .create) {
+        const parts = std.mem.cutScalarLast(u8, path, '/') orelse .{ "", path };
+        try c.walk(parts[0]);
+        _ = try c.call(.{ .kind = .Tcreate, .fid = 2, .name = parts[1], .perm = 0o666 });
+    } else {
+        try c.walk(path);
+        switch (opts.operation) {
+            .rm => {
+                _ = try c.call(.{ .kind = .Tremove, .fid = 2 });
+                return;
+            },
+            .ls => try list(&c, a, opts, out),
+            .stat => try printStat(out, try c.stat()),
+            .read, .write, .rdwr => try transfer(io, a, &c, opts, out),
+            .create => unreachable,
+        }
+    }
+    _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
+}
+pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, argv: Args, out: *Io.Writer) !u8 {
+    var opts = Options{ .operation = .ls, .address = "" };
+    var args = argv;
+    while (args.len > 0 and std.mem.startsWith(u8, args[0], "-")) {
+        const flag = args[0];
+        args = args[1..];
+        if (eq(flag, "-n")) continue;
+        if (eq(flag, "-D")) {
+            opts.debug = true;
+            continue;
+        }
+        if (args.len == 0) return error.Usage;
+        if (eq(flag, "-a")) opts.address = args[0] else if (eq(flag, "-A")) opts.aname = args[0] else return error.Usage;
+        args = args[1..];
+    }
+    if (args.len == 0) return error.Usage;
+    opts.operation = std.meta.stringToEnum(Operation, args[0]) orelse return error.Usage;
+    args = args[1..];
+    while (args.len > 0 and std.mem.startsWith(u8, args[0], "-")) {
+        if (eq(args[0], "--")) {
+            args = args[1..];
+            break;
+        }
+        for (args[0][1..]) |flag| {
+            if (opts.operation == .write and flag == 'l') opts.lines = true else if (opts.operation == .ls) switch (flag) {
+                'd' => opts.directory = true,
+                'n' => opts.sort = false,
+                't' => opts.time = true,
+                else => return error.Usage,
+            } else return error.Usage;
+        }
+        args = args[1..];
+    }
+    if (args.len == 0 and opts.operation == .ls) args = &.{"."};
+    if (args.len == 0 or (args.len != 1 and opts.operation != .ls and opts.operation != .rm and opts.operation != .create)) return error.Usage;
+    var status: u8 = 0;
+    for (args) |path| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var options = opts;
+        var remote: Str = path;
+        if (opts.address.len == 0) {
+            const ns = namespace orelse return error.NamespaceNotSet;
+            const parts = std.mem.cutScalar(u8, path, '/') orelse .{ path, "" };
+            const endpoint = try std.fs.path.join(arena.allocator(), &.{ ns, parts[0] });
+            options.address = try std.fmt.allocPrint(arena.allocator(), "unix!{s}", .{endpoint});
+            remote = parts[1];
+        }
+        execute(io, arena.allocator(), user, options, remote, out) catch |err| {
+            if (err != error.Remote) std.debug.print("9p: {s}: {s}\n", .{ path, @errorName(err) });
+            status = 1;
+        };
+    }
+    return status;
+}
+
+fn nextLine(reader: *Io.Reader, record: *Io.Writer.Allocating, keep_newline: bool) !?Str {
+    record.clearRetainingCapacity();
+    const len = try reader.streamDelimiterEnding(&record.writer, '\n');
+    if (reader.seek != reader.end) {
+        reader.toss(1);
+        if (keep_newline) try record.writer.writeByte('\n');
+    } else if (len == 0) return null;
+    return record.written();
+}
+
+test "line mode preserves empty lines and unterminated input" {
+    var input = Io.Reader.fixed("\nabc\nlast");
+    var result = Io.Writer.Allocating.init(std.testing.allocator);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("\n", (try nextLine(&input, &result, true)).?);
+    try std.testing.expectEqualStrings("abc", (try nextLine(&input, &result, false)).?);
+    try std.testing.expectEqualStrings("last", (try nextLine(&input, &result, true)).?);
+    try std.testing.expect((try nextLine(&input, &result, true)) == null);
+}
+
+fn serveTestPeer(io: Io, stream: Io.net.Stream) !void {
+    defer stream.close(io);
+    var rb: [capacity]u8 = undefined;
+    var wb: [capacity]u8 = undefined;
+    var reader = stream.reader(io, &rb);
+    var writer = stream.writer(io, &wb);
+    try @import("ramfs.zig").serve(io, std.testing.allocator, "tester", &reader.interface, &writer.interface, false);
+}
+
+test "9P client and ramfs interoperate over a loopback stream" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    var live = true;
+    defer if (live) stream.close(io);
+    const peer = try listener.accept(io);
+    var server = io.concurrent(serveTestPeer, .{ io, peer }) catch |err| {
+        peer.close(io);
+        return err;
+    };
+    defer {
+        stream.close(io);
+        live = false;
+        server.await(io) catch |err| std.debug.panic("server failed: {s}", .{@errorName(err)});
+    }
+    var rb: [capacity]u8 = undefined;
+    var wb: [capacity]u8 = undefined;
+    var reader = stream.reader(io, &rb);
+    var writer = stream.writer(io, &wb);
+    var c = Client{ .reader = &reader.interface, .writer = &writer.interface };
+    try c.mount("tester", "");
+    try c.walk("file");
+    try c.open(2);
+    const payload: [5000]u8 = @splat(120);
+    try c.write(0, &payload);
+    try std.testing.expectEqual(5000, (try c.stat()).length);
+    try std.testing.expectEqualStrings(payload[0..4096], try c.read(0));
+    try std.testing.expectEqualStrings(payload[4096..], try c.read(4096));
+    _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
+}

@@ -1,0 +1,369 @@
+const std = @import("std");
+const p = @import("ninep.zig");
+const Msg = p.Message;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+const Io = std.Io;
+const max_frame = 8192 + 24;
+const max_size = 512 * 1024 * 1024;
+const dir = 0x80000000;
+const append = 0x40000000;
+const exclusive = 0x20000000;
+const denied = "permission denied";
+const missing = "file does not exist";
+const badfid = "bad fid";
+const opened = "file already open for I/O";
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const Node = struct {
+    parent: usize,
+    stat: p.Stat,
+    data: std.ArrayList(u8) = .empty,
+    opens: usize = 0,
+
+    fn init(a: Alloc, parent: usize, stat: p.Stat) !Node {
+        var s = stat;
+        s.name = try a.dupe(u8, s.name);
+        errdefer a.free(s.name);
+        s.uid = try a.dupe(u8, s.uid);
+        errdefer a.free(s.uid);
+        s.gid = try a.dupe(u8, s.gid);
+        errdefer a.free(s.gid);
+        s.muid = try a.dupe(u8, s.muid);
+        return .{ .parent = parent, .stat = s };
+    }
+    fn deinit(n: *Node, a: Alloc) void {
+        for ([_]Str{ n.stat.name, n.stat.uid, n.stat.gid, n.stat.muid }) |s| a.free(s);
+        n.data.deinit(a);
+    }
+    fn isDir(n: *const Node) bool {
+        return n.stat.mode & dir != 0;
+    }
+    fn permits(n: *const Node, user: Str, bit: u32) bool {
+        return n.stat.mode & bit != 0 or (eq(n.stat.gid, user) and n.stat.mode & (bit << 3) != 0) or
+            (eq(n.stat.uid, user) and n.stat.mode & (bit << 6) != 0);
+    }
+    fn resize(n: *Node, a: Alloc, len: usize) !void {
+        const old = n.data.items.len;
+        try n.data.resize(a, len);
+        if (len > old) @memset(n.data.items[old..], 0);
+        n.stat.length = len;
+    }
+};
+
+const Fid = struct { id: u32, user: Str, index: usize, mode: ?u8 = null };
+const Server = struct {
+    a: Alloc,
+    nodes: []?Node,
+    fids: std.ArrayList(Fid) = .empty,
+    next_path: u64 = 1,
+    limit: u32 = max_frame,
+    scratch: [max_frame]u8 = undefined,
+
+    fn init(a: Alloc, user: Str, now: u32) !Server {
+        const nodes = try a.alloc(?Node, 2048);
+        @memset(nodes, null);
+        var s = Server{ .a = a, .nodes = nodes };
+        errdefer s.deinit();
+        nodes[0] = try Node.init(a, 0, .{ .name = ".", .mode = dir | 0o775, .qid = .{ .kind = 0x80 }, .uid = user, .gid = user, .muid = user, .mtime = now, .atime = now });
+        nodes[1] = try Node.init(a, 0, .{ .name = "file", .mode = 0o666, .qid = .{ .path = 1 }, .uid = user, .gid = user, .muid = user, .mtime = now, .atime = now });
+        return s;
+    }
+    fn deinit(s: *Server) void {
+        for (s.nodes) |*node| if (node.*) |*n| n.deinit(s.a);
+        s.a.free(s.nodes);
+        for (s.fids.items) |f| s.a.free(f.user);
+        s.fids.deinit(s.a);
+    }
+    fn lookup(s: *Server, id: u32) ?usize {
+        for (s.fids.items, 0..) |f, i| if (f.id == id) return i;
+        return null;
+    }
+    fn bind(s: *Server, id: u32, index: usize, user: Str) !void {
+        const copy = try s.a.dupe(u8, user);
+        errdefer s.a.free(copy);
+        try s.fids.append(s.a, .{ .id = id, .index = index, .user = copy });
+    }
+    fn child(s: *Server, parent: usize, name: Str) ?usize {
+        for (s.nodes, 0..) |node, i| if (node) |n| {
+            if (n.parent == parent and eq(n.stat.name, name)) return i;
+        };
+        return null;
+    }
+    fn close(s: *Server, i: usize, remove: bool, now: u32) ?Str {
+        const f = s.fids.swapRemove(i);
+        defer s.a.free(f.user);
+        if (f.index >= s.nodes.len) return if (remove) missing else null;
+        const n = &s.nodes[f.index].?;
+        if (f.mode != null) n.opens -= 1;
+        if (!remove and (f.mode orelse 0) & 64 == 0) return null;
+        const parent = &s.nodes[n.parent].?;
+        if (f.index == 0 or !parent.permits(f.user, 2)) return denied;
+        if (n.isDir()) for (s.nodes) |node| if (node) |other| {
+            if (other.parent == f.index) return "directory not empty";
+        };
+        parent.stat.mtime = now;
+        n.deinit(s.a);
+        s.nodes[f.index] = null;
+        // A recycled slot must never turn an old fid into a different file.
+        for (s.fids.items) |*other| {
+            if (other.index == f.index) other.index = s.nodes.len;
+        }
+        return null;
+    }
+    fn walk(s: *Server, t: *const Msg, r: *Msg, f: *Fid, now: u32) !?Str {
+        if (f.mode != null) return opened;
+        if (t.newfid != t.fid and s.lookup(t.newfid) != null) return badfid;
+        var index = f.index;
+        for (t.names[0..t.nwalk]) |name| {
+            const node = &s.nodes[index].?;
+            if (!node.isDir()) return "not a directory";
+            node.stat.atime = now;
+            if (!eq(name, ".")) {
+                if (!s.nodes[node.parent].?.permits(f.user, 1)) return denied;
+                index = if (eq(name, "..")) node.parent else s.child(index, name) orelse break;
+            }
+            r.qids[r.nwalk] = s.nodes[index].?.stat.qid;
+            r.nwalk += 1;
+        }
+        if (r.nwalk != t.nwalk) return if (r.nwalk == 0) missing else null;
+        if (t.newfid == t.fid) f.index = index else try s.bind(t.newfid, index, f.user);
+        return null;
+    }
+    fn create(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node, now: u32) !?Str {
+        if (f.mode != null) return opened;
+        if (!n.isDir()) return "not a directory";
+        if (!n.permits(f.user, 2)) return denied;
+        if (eq(t.name, ".") or eq(t.name, "..")) return "illegal name";
+        if (s.child(f.index, t.name) != null) return "file in use";
+        const idx = for (s.nodes, 0..) |slot, i| {
+            if (slot == null) break i;
+        } else return "no free ram resources";
+        const mask: u32 = if (t.perm & dir != 0) 0o777 else 0o666;
+        const mode = t.perm & (n.stat.mode | ~mask);
+        r.qid = .{ .path = s.next_path, .kind = if (mode & dir != 0) 0x80 else 0 };
+        s.next_path += 1;
+        s.nodes[idx] = try Node.init(s.a, f.index, .{ .mode = mode, .name = t.name, .qid = r.qid, .uid = f.user, .gid = n.stat.gid, .muid = n.stat.muid, .mtime = now, .atime = now });
+        n.stat.mtime = now;
+        f.index = idx;
+        f.mode = t.mode;
+        s.nodes[idx].?.opens = 1;
+        r.iounit = s.limit - 24;
+        return null;
+    }
+    fn open(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node) !?Str {
+        if (f.mode != null) return opened;
+        if (n.stat.mode & exclusive != 0 and n.opens > 0) return "exclusive use file already open";
+        if (n.isDir()) {
+            if (t.mode != 0) return denied;
+            r.qid = n.stat.qid;
+            return null;
+        }
+        if (t.mode & 64 != 0 and !s.nodes[n.parent].?.permits(f.user, 2)) return denied;
+        const mode = t.mode & 3;
+        const trunc = t.mode & 16 != 0;
+        if ((mode == 1 or mode == 2 or trunc) and !n.permits(f.user, 2)) return denied;
+        if ((mode == 0 or mode == 2) and !n.permits(f.user, 4)) return denied;
+        if (mode == 3 and !n.permits(f.user, 1)) return denied;
+        if (trunc and n.stat.mode & append == 0) {
+            try n.resize(s.a, 0);
+            n.stat.qid.version +%= 1;
+        }
+        r.qid = n.stat.qid;
+        r.iounit = s.limit - 24;
+        f.mode = t.mode;
+        n.opens += 1;
+        return null;
+    }
+    fn read(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node, now: u32) void {
+        const count = @min(t.count, s.limit - 11);
+        if (!n.isDir()) {
+            if (t.offset >= n.stat.length) return;
+            n.stat.atime = now;
+            const start: usize = @intCast(t.offset);
+            r.data = n.data.items[start..][0..@min(count, n.data.items.len - start)];
+            return;
+        }
+        var skip = t.offset;
+        var used: usize = 0;
+        for (s.nodes[1..]) |node| {
+            const child_node = node orelse continue;
+            if (child_node.parent != f.index) continue;
+            const record = child_node.stat.encode(s.scratch[used..]) catch break;
+            if (skip != 0) {
+                skip -|= record.len;
+                continue;
+            }
+            if (used + record.len > count) break;
+            used += record.len;
+        }
+        r.data = s.scratch[0..used];
+    }
+    fn wstat(s: *Server, t: *const Msg, f: *Fid, n: *Node, now: u32) !?Str {
+        const changes = p.Stat.decode(t.stat) catch return "bad stat";
+        const parent = &s.nodes[n.parent].?;
+        const resize = changes.length != std.math.maxInt(u64) and changes.length != n.stat.length;
+        const rename = changes.name.len != 0 and !eq(changes.name, n.stat.name);
+        const chmod = changes.mode != std.math.maxInt(u32) and changes.mode != n.stat.mode;
+        const chgrp = changes.gid.len != 0 and !eq(changes.gid, n.stat.gid);
+        if (resize and !n.permits(f.user, 2)) return denied;
+        if (resize and changes.length >= max_size) return "write too big";
+        if (rename and !parent.permits(f.user, 2)) return denied;
+        if (rename and s.child(n.parent, changes.name) != null) return "file exists";
+        if (!eq(f.user, n.stat.uid)) {
+            if (chmod and !eq(f.user, n.stat.gid)) return "not owner";
+            if (chgrp and !(eq(f.user, n.stat.gid) and eq(f.user, changes.gid))) return "not owner";
+        }
+        const name = if (rename) try s.a.dupe(u8, changes.name) else null;
+        errdefer if (name) |v| s.a.free(v);
+        const group = if (chgrp) try s.a.dupe(u8, changes.gid) else null;
+        errdefer if (group) |v| s.a.free(v);
+        if (resize) try n.resize(s.a, @intCast(changes.length));
+        if (name) |v| {
+            s.a.free(n.stat.name);
+            n.stat.name = v;
+        }
+        if (group) |v| {
+            s.a.free(n.stat.gid);
+            n.stat.gid = v;
+        }
+        if (chmod) n.stat.mode = (changes.mode & 0x7fffffff) | (n.stat.mode & dir);
+        parent.stat.mtime = now;
+        return null;
+    }
+    fn handle(s: *Server, t: *const Msg, r: *Msg, now: u32) !?Str {
+        if (@backingInt(t.kind) & 1 != 0 or t.kind == .Topenfd) return "bad fcall type";
+        r.kind = @fromBackingInt(@intCast(@backingInt(t.kind) + 1));
+        switch (t.kind) {
+            .Tversion => {
+                while (s.fids.items.len > 0) _ = s.close(s.fids.items.len - 1, false, now);
+                if (!std.mem.startsWith(u8, t.version, "9P2000")) return "unknown 9P version";
+                if (t.msize < 24) return "message too small";
+                s.limit = @min(t.msize, max_frame);
+                r.msize = s.limit;
+                r.version = "9P2000";
+                return null;
+            },
+            .Tauth => return "ramfs: no authentication required",
+            .Tflush => return null,
+            .Tattach => {
+                if (s.lookup(t.fid) != null) return badfid;
+                try s.bind(t.fid, 0, if (t.uname.len == 0) "none" else t.uname);
+                r.qid = s.nodes[0].?.stat.qid;
+                return null;
+            },
+            else => {},
+        }
+        const index = s.lookup(t.fid) orelse return badfid;
+        if (t.kind == .Tclunk or t.kind == .Tremove) return s.close(index, t.kind == .Tremove, now);
+        const f = &s.fids.items[index];
+        if (f.index >= s.nodes.len) return missing;
+        const n = &s.nodes[f.index].?;
+        switch (t.kind) {
+            .Twalk => return s.walk(t, r, f, now),
+            .Tcreate => return s.create(t, r, f, n, now),
+            .Topen => return s.open(t, r, f, n),
+            .Tread => s.read(t, r, f, n, now),
+            .Twrite => {
+                if (n.isDir()) return "file is a directory";
+                const off = if (n.stat.mode & append != 0) n.stat.length else t.offset;
+                if (off +| t.data.len >= max_size) return "write too big";
+                const start: usize = @intCast(off);
+                const end = start + t.data.len;
+                if (end > n.data.items.len) try n.resize(s.a, end);
+                @memcpy(n.data.items[start..end], t.data);
+                n.stat.qid.version +%= 1;
+                n.stat.mtime = now;
+                r.count = @intCast(t.data.len);
+            },
+            .Tstat => r.stat = n.stat.encode(&s.scratch) catch return "stat too large",
+            .Twstat => return s.wstat(t, f, n, now),
+            else => return "bad fcall type",
+        }
+        return null;
+    }
+    fn respond(s: *Server, t: *const Msg, now: u32) !Msg {
+        var r = Msg{ .kind = .Rerror, .tag = t.tag };
+        if (try s.handle(t, &r, now)) |reason| return .{ .kind = .Rerror, .tag = t.tag, .ename = reason };
+        return r;
+    }
+};
+
+fn seconds(io: Io) u32 {
+    return @intCast(Io.Timestamp.now(io, .real).toSeconds());
+}
+
+pub fn run(io: Io, a: Alloc, user: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var stdio = false;
+    var debug = false;
+    for (args) |arg| {
+        if (!std.mem.startsWith(u8, arg, "-")) return error.Usage;
+        for (arg[1..]) |flag| switch (flag) {
+            'i' => stdio = true,
+            'D' => debug = true,
+            else => return error.Usage,
+        };
+    }
+    if (!stdio) {
+        std.debug.print("ramfs: only standard I/O service (-i) is implemented\n", .{});
+        return 1;
+    }
+    var buf: [max_frame]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buf);
+    try serve(io, a, user, &input.interface, out, debug);
+    return 0;
+}
+
+pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
+    var s = try Server.init(a, user, seconds(io));
+    defer s.deinit();
+    var input: [max_frame]u8 = undefined;
+    var output: [max_frame]u8 = undefined;
+    while (true) {
+        input[0] = in.takeByte() catch |err| if (err == error.EndOfStream) return else return err;
+        try in.readSliceAll(input[1..4]);
+        const size = std.mem.readInt(u32, input[0..4], .little);
+        if (size < 7 or size > s.limit) return error.InvalidLength;
+        try in.readSliceAll(input[4..size]);
+        const t = Msg.decode(input[0..size]) catch continue;
+        var r = try s.respond(&t, seconds(io));
+        if (debug) std.debug.print("ramfs {d}: {s} -> {s}\n", .{ t.tag, @tagName(t.kind), @tagName(r.kind) });
+        const frame = r.encode(output[0..s.limit]) catch {
+            r = .{ .kind = .Rerror, .tag = t.tag, .ename = "too large" };
+            try out.writeAll(try r.encode(&output));
+            try out.flush();
+            continue;
+        };
+        try out.writeAll(frame);
+        try out.flush();
+    }
+}
+
+test "ramfs sparse writes, stat update, rename, removal and fid lifetime" {
+    const expect = std.testing.expectEqual;
+    const strings = std.testing.expectEqualStrings;
+    var s = try Server.init(std.testing.allocator, "u", 1);
+    defer s.deinit();
+    try expect(.Rversion, (try s.respond(&.{ .kind = .Tversion, .version = "9P2000", .msize = 8192 }, 1)).kind);
+    try expect(.Rattach, (try s.respond(&.{ .kind = .Tattach, .fid = 1, .uname = "u" }, 1)).kind);
+    try expect(.Rwalk, (try s.respond(&.{ .kind = .Twalk, .fid = 1, .newfid = 2 }, 1)).kind);
+    try expect(.Rcreate, (try s.respond(&.{ .kind = .Tcreate, .fid = 2, .name = "abc", .mode = 2, .perm = 0o666 }, 1)).kind);
+    try expect(2, (try s.respond(&.{ .kind = .Twrite, .fid = 2, .offset = 3, .data = "xy" }, 2)).count);
+    try strings("\x00\x00\x00xy", (try s.respond(&.{ .kind = .Tread, .fid = 2, .count = 32 }, 2)).data);
+    const stat = try p.Stat.decode((try s.respond(&.{ .kind = .Tstat, .fid = 2 }, 3)).stat);
+    try expect(5, stat.length);
+    try expect(2, stat.mtime);
+    var buf: [512]u8 = undefined;
+    const change = p.Stat{ .name = "other", .mode = 0o644, .length = 4 };
+    try expect(.Rwstat, (try s.respond(&.{ .kind = .Twstat, .fid = 2, .stat = try change.encode(&buf) }, 4)).kind);
+    var walk_req = Msg{ .kind = .Twalk, .fid = 1, .newfid = 3, .nwalk = 1 };
+    walk_req.names[0] = "other";
+    try expect(1, (try s.respond(&walk_req, 4)).nwalk);
+    try expect(.Rremove, (try s.respond(&.{ .kind = .Tremove, .fid = 3 }, 5)).kind);
+    try strings(missing, (try s.respond(&.{ .kind = .Tstat, .fid = 2 }, 6)).ename);
+    try expect(.Rclunk, (try s.respond(&.{ .kind = .Tclunk, .fid = 2 }, 7)).kind);
+    try strings(badfid, (try s.respond(&.{ .kind = .Tstat, .fid = 2 }, 8)).ename);
+}

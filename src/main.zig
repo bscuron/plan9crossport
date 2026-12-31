@@ -1,0 +1,250 @@
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Args = []const [:0]const u8;
+const Command = @import("command.zig").Command;
+const fs = @import("filesystem.zig");
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const alloc = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(alloc);
+    var buf: [8192]u8 = undefined;
+    var stdout: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    const out = &stdout.interface;
+    const name = if (argv.len > 0) std.fs.path.stem(argv[0]) else "";
+    const command = std.meta.stringToEnum(Command, name);
+    const args = if (argv.len > 0) argv[1..] else argv;
+    const status = dispatch(init.io, init.gpa, init.environ_map.get("USER") orelse init.environ_map.get("USERNAME") orelse "none", init.environ_map.get("NAMESPACE"), command, args, out) catch |err| {
+        if (err == error.Usage) {
+            std.debug.print("usage: 9 command [args...]\ncommands:", .{});
+            for (std.meta.fieldNames(Command)) |field| std.debug.print(" {s}", .{field});
+            std.debug.print("\n", .{});
+        } else std.debug.print("9: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    try out.flush();
+    return status;
+}
+
+fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct: ?Command, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    const cmd = direct orelse blk: {
+        if (args.len == 0) return error.Usage;
+        args = argv[1..];
+        break :blk std.meta.stringToEnum(Command, argv[0]) orelse return error.Usage;
+    };
+    switch (cmd) {
+        .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
+        .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, args, out),
+        .unicode => return @import("text.zig").unicode(args, out),
+        .unutf => return @import("text.zig").unutf(io, out),
+        .strings => return @import("text.zig").strings(io, args, out),
+        .echo => {
+            const no_newline = args.len > 0 and eq(args[0], "-n");
+            if (no_newline) args = args[1..];
+            for (args, 0..) |arg, i| {
+                if (i != 0) try out.writeByte(' ');
+                try out.writeAll(arg);
+            }
+            if (!no_newline) try out.writeByte('\n');
+        },
+        .basename => {
+            const dir = args.len > 0 and eq(args[0], "-d");
+            if (dir) args = args[1..];
+            if (args.len < 1 or args.len > 2) return error.Usage;
+            const path = args[0];
+            var result: Str = if (std.mem.cutScalarLast(u8, path, '/')) |parts| (if (dir) parts[0] else parts[1]) else if (dir) "." else path;
+            if (!dir and args.len == 2 and std.mem.endsWith(u8, result, args[1])) result = result[0 .. result.len - args[1].len];
+            try out.print("{s}\n", .{result});
+        },
+        .cleanname => {
+            var dir: ?Str = null;
+            while (args.len > 0 and option(args[0])) {
+                const flag = args[0];
+                args = args[1..];
+                if (eq(flag, "--")) break;
+                if (flag[1] != 'd') return error.Usage;
+                if (flag.len > 2) dir = flag[2..] else {
+                    if (args.len == 0) return error.Usage;
+                    dir = args[0];
+                    args = args[1..];
+                }
+            }
+            if (args.len == 0) return error.Usage;
+            for (args) |arg| {
+                const path = if (dir != null and !std.mem.startsWith(u8, arg, "/")) try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir.?, arg }) else try alloc.dupe(u8, arg);
+                defer alloc.free(path);
+                try out.print("{s}\n", .{clean(path)});
+            }
+        },
+        .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
+        .sleep => {
+            if (args.len == 0) return 0;
+            const seconds = fs.number(args[0], 10);
+            if (seconds > 0) try Io.sleep(io, .fromSeconds(seconds), .awake);
+        },
+        .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, args, out),
+    }
+    return 0;
+}
+
+fn option(arg: Str) bool {
+    return arg.len > 1 and arg[0] == '-';
+}
+
+fn clean(path: []u8) Str {
+    const root: usize = @intFromBool(std.mem.startsWith(u8, path, "/"));
+    var end = root;
+    var floor = root;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (eq(part, ".")) continue;
+        const parent = eq(part, "..");
+        if (parent and end > floor) {
+            end = std.mem.findScalarLast(u8, path[floor..end], '/') orelse 0;
+            end += floor;
+            continue;
+        }
+        if (parent and root != 0) continue;
+        if (end > root) {
+            path[end] = '/';
+            end += 1;
+        }
+        @memmove(path[end..][0..part.len], part);
+        end += part.len;
+        if (parent) floor = end;
+    }
+    return if (end == 0) "." else path[0..end];
+}
+
+const Counter = struct {
+    values: [5]u64 = @splat(0),
+    word: bool = false,
+    pending: u8 = 0,
+
+    fn update(self: *Counter, bytes: Str) void {
+        self.values[4] += bytes.len;
+        for (bytes) |c| {
+            // Mirror wc.c's statec4 table, which accepts only 80..97 here.
+            if (self.pending != 0 and c >= 0x80 and c <= (if (self.pending == 3) @as(u8, 0x97) else 0xbf)) {
+                self.pending -= 1;
+                continue;
+            }
+            self.values[0] += @intFromBool(c == '\n');
+            const word = c != ' ' and c != '\t' and c != '\n';
+            self.values[1] += @intFromBool(word and !self.word);
+            self.word = word;
+            self.values[2] += 1;
+            self.values[3] += @intFromBool(self.pending != 0 or (c >= 0x80 and c < 0xc0) or c >= 0xf8);
+            self.pending = switch (c) {
+                0xc0...0xdf => 1,
+                0xe0...0xef => 2,
+                0xf0...0xf7 => 3,
+                else => 0,
+            };
+        }
+    }
+};
+
+fn report(out: *Io.Writer, flags: [5]bool, values: [5]u64, name: ?Str) !void {
+    var first = true;
+    for (flags, values) |enabled, value| {
+        if (!enabled) continue;
+        if (!first) try out.writeByte(' ');
+        try out.print("{d:>7}", .{value});
+        first = false;
+    }
+    if (name) |n| try out.print(" {s}", .{n});
+    try out.writeByte('\n');
+}
+
+fn files(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var flags: [5]bool = @splat(false);
+    while (cmd != .cat and args.len > 0 and option(args[0])) {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        if (cmd != .wc) return error.Usage;
+        for (arg[1..]) |c| flags[std.mem.findScalar(u8, "lwrbc", c) orelse return error.Usage] = true;
+    }
+    if (std.mem.findScalar(bool, &flags, true) == null) flags = .{ true, true, false, false, true };
+    var total: [5]u64 = @splat(0);
+    var status: u8 = 0;
+    for (0..@max(1, args.len)) |i| {
+        const name: ?Str = if (args.len == 0) null else args[i];
+        const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
+            std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(cmd), n, @errorName(err) });
+            if (cmd == .cat) return 1;
+            if (cmd == .wc) status = 1;
+            continue;
+        } else Io.File.stdin();
+        defer if (name != null) file.close(io);
+        var count: Counter = .{};
+        var md5 = std.crypto.hash.Md5.init(.{});
+        var sha = std.crypto.hash.Sha1.init(.{});
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => {
+                    std.debug.print("{s}: {s}: {s}\n", .{ @tagName(cmd), name orelse "<stdin>", @errorName(err) });
+                    return 1;
+                },
+            };
+            const data = buf[0..n];
+            switch (cmd) {
+                .wc => count.update(data),
+                .cat => {
+                    try out.writeAll(data);
+                    try out.flush();
+                },
+                .md5sum => md5.update(data),
+                .sha1sum => sha.update(data),
+                else => unreachable,
+            }
+        }
+        switch (cmd) {
+            .wc => {
+                count.values[3] += @intFromBool(count.pending != 0);
+                try report(out, flags, count.values, name);
+                for (&total, count.values) |*t, v| t.* += v;
+            },
+            .md5sum, .sha1sum => {
+                if (cmd == .md5sum) try out.print("{x}", .{md5.finalResult()}) else try out.print("{x}", .{sha.finalResult()});
+                if (name) |n| try out.print("\t{s}", .{n});
+                try out.writeByte('\n');
+            },
+            else => {},
+        }
+    }
+    if (cmd == .wc and args.len > 1) try report(out, flags, total, "total");
+    return status;
+}
+
+test "command output" {
+    const cases = [_]struct { Args, Str }{
+        .{ &.{ "echo", "-n", "a", "", "b" }, "a  b" },
+        .{ &.{ "basename", "-d", "/file" }, "\n" },
+        .{ &.{ "basename", "dir/日.txt", ".txt" }, "日\n" },
+        .{ &.{ "cleanname", "", "a/b/../..", "//../a/./b/", "../a/../../c" }, ".\n.\n/a/b\n../../c\n" },
+        .{ &.{ "cleanname", "-d", "/a/b", "../c", "/x" }, "/a/c\n/x\n" },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try std.testing.expectEqual(0, try dispatch(std.testing.io, std.testing.allocator, "test", null, null, case[0], &out));
+        try std.testing.expectEqualStrings(case[1], out.buffered());
+    }
+}
+
+test "wc preserves partial runes and words across reads" {
+    var count: Counter = .{};
+    count.update("a\rB \xe2");
+    count.update("\x82\xac\n\xff");
+    try std.testing.expectEqual([5]u64{ 1, 3, 7, 1, 9 }, count.values);
+}

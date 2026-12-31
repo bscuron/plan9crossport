@@ -1,0 +1,115 @@
+const std = @import("std");
+const Io = std.Io;
+const utf = @import("utf.zig");
+const Str = []const u8;
+const Args = []const [:0]const u8;
+
+fn hex(arg: Str) ?u21 {
+    const digits = if (std.mem.startsWith(u8, arg, "0x") or std.mem.startsWith(u8, arg, "0X")) arg[2..] else arg;
+    if (digits.len == 0) return null;
+    for (digits) |c| if (!std.ascii.isHex(c)) return null;
+    const value = std.fmt.parseInt(u21, digits, 16) catch return null;
+    return if (value > utf.max) null else value;
+}
+fn invalid(arg: Str, range: bool) u8 {
+    std.debug.print("unicode: bad {s} {s}\n", .{ if (range) "range" else "unicode value", arg });
+    return 1;
+}
+pub fn unicode(argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var numbers = false;
+    var text = false;
+    while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        for (arg[1..]) |flag| switch (flag) {
+            'n' => numbers = true,
+            't' => text = true,
+            else => {},
+        };
+    }
+    if (args.len == 0) {
+        std.debug.print("usage: unicode {{ [-t] hex hex ... | hexmin-hexmax ... | [-n] char ... }}\n", .{});
+        return 1;
+    }
+    const range = !numbers and std.mem.findScalar(u8, args[0], '-') != null;
+    if (args[0].len != 0 and !std.ascii.isHex(args[0][0])) numbers = true;
+    for (args) |arg| {
+        if (range) {
+            const pair = std.mem.cutScalar(u8, arg, '-') orelse return invalid(arg, true);
+            const lo = hex(pair[0]) orelse return invalid(arg, true);
+            const hi = hex(pair[1]) orelse return invalid(arg, true);
+            if (lo > hi) return invalid(arg, true);
+            var value = lo;
+            while (value <= hi) : (value += 1) {
+                try out.print("{x:0>4} ", .{value});
+                try utf.write(out, value);
+                try out.writeByte(if (value == hi or (value - lo) % 8 == 7) '\n' else '\t');
+            }
+        } else if (numbers) {
+            var rest: Str = arg;
+            while (utf.decode(rest)) |rune| {
+                if (rune.value == 0x80 and rest[0] != 0x80) {
+                    std.debug.print("unicode: invalid utf string {s}\n", .{arg});
+                    return 1;
+                }
+                try out.print("{x:0>4}\n", .{rune.value});
+                rest = rest[rune.width..];
+            }
+        } else {
+            const value = hex(arg) orelse return invalid(arg, false);
+            try utf.write(out, value);
+            if (!text) try out.writeByte('\n');
+        }
+    }
+    return 0;
+}
+pub fn unutf(io: Io, out: *Io.Writer) !u8 {
+    var buf: [8192]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buf);
+    while (try utf.read(&input.interface)) |rune| try out.print("0x{x}\n", .{rune.value});
+    return 0;
+}
+fn span(out: *Io.Writer, start: u64, values: []const u21) !void {
+    if (values.len < 6) return;
+    try out.print("{d:>8}: ", .{start});
+    for (values) |v| try utf.write(out, v);
+    try out.writeAll(if (values.len == 69) " ...\n" else "\n");
+}
+fn scan(io: Io, file: Io.File, out: *Io.Writer) !void {
+    var buf: [8192]u8 = undefined;
+    var input = file.readerStreaming(io, &buf);
+    var values: [69]u21 = undefined;
+    var count: usize = 0;
+    var pos: u64 = 0;
+    var start: u64 = 0;
+    while (try utf.read(&input.interface)) |rune| {
+        const value = rune.value;
+        if ((value >= ' ' and value < 0x7f) or value > 0xa0) {
+            // Upstream uses byte offset zero as the unset marker.
+            if (start == 0) start = pos;
+            values[count] = value;
+            count += 1;
+            pos += rune.width;
+            if (count < values.len) continue;
+        } else pos += rune.width;
+        try span(out, start, values[0..count]);
+        count = 0;
+        start = 0;
+    }
+    try span(out, start, values[0..count]);
+}
+pub fn strings(io: Io, args: Args, out: *Io.Writer) !u8 {
+    if (args.len == 0) try scan(io, .stdin(), out);
+    if (args.len > 1) for (args) |name| try out.print("{s}:\n", .{name});
+    for (args) |name| {
+        const file = Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
+            std.debug.print("open: {s}\n", .{@errorName(err)});
+            continue;
+        };
+        defer file.close(io);
+        try scan(io, file, out);
+    }
+    return 0;
+}

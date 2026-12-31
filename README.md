@@ -1,0 +1,88 @@
+# plan9crossport
+
+A partial Zig port of plan9port. The executable uses Zig's standard library
+and native OS facilities. Building it requires no checkout of plan9port or
+third-party packages. Tested with Zig 0.17.1+be248cc1f on x86-64 OpenBSD.
+
+```sh
+zig build
+zig build test
+zig-out/bin/9 echo hello
+zig-out/bin/9 cleanname -d /usr/local ../bin
+zig-out/bin/9 wc -lwrbc README.md
+```
+
+The build installs a copy of the same executable under each command name.
+Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
+use the `.exe` suffix.
+
+| Command | Behavior |
+| --- | --- |
+| `echo [-n] [text ...]` | Join arguments with spaces |
+| `basename [-d] path [suffix]` | Extract a filename or directory |
+| `cleanname [-d pwd] name ...` | Simplify slash-separated paths lexically |
+| `cat [file ...]` | Copy bytes in order |
+| `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
+| `md5sum [file ...]` | Print an MD5 checksum per input |
+| `sha1sum [file ...]` | Print a SHA-1 checksum per input |
+| `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
+| `touch [-c] [-t time] files ...` | Set modification time in seconds since the Unix epoch |
+| `mtime file ...` | Print modification times and names |
+| `fsize file ...` | Print file lengths, reporting zero for directories |
+| `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
+| `unutf` | Print one hexadecimal value per rune on standard input |
+| `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
+| `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |
+| `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
+| `sleep [seconds]` | Wait for an integer number of seconds |
+
+`cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
+use native host paths. The two path manipulation commands always interpret
+slashes using Plan 9 conventions. Diagnostics and exit codes can differ from
+upstream. Upstream `fsize` returns 1 even on success, and this port preserves that status.
+Windows uses inherited permissions and does not enforce `mkdir -m` mode bits.
+See [the source inventory](PORTING.md) for the full remaining scope.
+
+## 9P services
+
+`zig-out/bin/ramfs -i` reads binary requests from stdin and writes replies
+to stdout. The initial root contains an empty file named `file`. A session
+lasts until EOF. Service posting, mounting and private mode remain pending.
+
+The client supports `read`, `write [-l]`, `rdwr`, `create`, `rm`, `stat`, and
+`ls [-dnt]`. For an existing local service, for example, run
+
+```sh
+zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls /
+zig-out/bin/9p -n -a 'unix!/path/to/socket' read file
+```
+
+Without `-a`, set `NAMESPACE` and pass `service/path`. Automatic namespace
+creation from DISPLAY is pending. The client currently uses unauthenticated
+attach only. Use it with trusted services. Authenticated mounts, descriptor
+passing, `con`, and long listings remain pending. The codec supports the
+base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
+
+## Verification
+
+Run `sh tests/compare.sh` from the project root for optional output and exit status comparisons.
+It expects a built plan9port at `../plan9port` or the directory named by
+`PLAN9`. The Zig tests run independently and use an ephemeral loopback TCP socket.
+
+Cross-compile into separate output directories with e.g.
+
+```sh
+zig build -Dtarget=x86_64-linux -p zig-out/linux
+zig build -Dtarget=x86_64-windows -p zig-out/windows
+zig build -Dtarget=aarch64-macos -p zig-out/macos
+zig build -Dtarget=x86_64-freebsd -p zig-out/freebsd
+```
+
+The port follows plan9port’s src/cmd, src/lib9 and src/lib9pclient implementations.
+See LICENSE and LICENSE.utf for upstream notices.
+
+
+Native tests have run on OpenBSD. Windows, Linux, macOS and FreeBSD have
+cross-compiled with `-Doptimize=ReleaseSmall`. NetBSD x86-64 type-checks,
+but Zig on this host passes incompatible `--execute-only` and `--no-rosegment`
+flags when linking the NetBSD libc stub.

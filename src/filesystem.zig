@@ -1,0 +1,142 @@
+const std = @import("std");
+const Io = std.Io;
+const Command = @import("command.zig").Command;
+const Args = []const [:0]const u8;
+
+// Like strtoul, stop at the first non-digit. Base zero accepts octal and hex.
+pub fn number(text: []const u8, base: u8) u32 {
+    var digits = std.mem.trimStart(u8, text, " \t\r\n");
+    if (std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
+    var radix = base;
+    if (radix == 0) {
+        radix = 10;
+        if (std.mem.startsWith(u8, digits, "0")) radix = 8;
+        if (digits.len >= 2 and digits[0] == '0' and (digits[1] == 'x' or digits[1] == 'X')) {
+            digits = digits[2..];
+            radix = 16;
+        }
+    }
+    var result: u32 = 0;
+    for (digits) |c| {
+        const d = std.fmt.charToDigit(c, radix) catch break;
+        result = result *| radix +| d;
+    }
+    return result;
+}
+
+const Options = struct {
+    parents: bool = false,
+    mode: u32 = 0o777,
+    existing: bool = false,
+    time: ?u32 = null,
+};
+
+fn parse(cmd: Command, args: *Args) !Options {
+    var opts: Options = .{};
+    while (args.len > 0) {
+        const arg = args.*[0];
+        if (arg.len < 2 or arg[0] != '-') break;
+        args.* = args.*[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        for (arg[1..], 2..) |flag, next| {
+            switch (flag) {
+                'p' => if (cmd == .mkdir) {
+                    opts.parents = true;
+                } else return error.Usage,
+                'c' => if (cmd == .touch) {
+                    opts.existing = true;
+                } else return error.Usage,
+                'm', 't' => {
+                    const value = if (next < arg.len) arg[next..] else blk: {
+                        if (args.len == 0) return error.Usage;
+                        const v = args.*[0];
+                        args.* = args.*[1..];
+                        break :blk v;
+                    };
+                    if (cmd == .mkdir and flag == 'm') {
+                        opts.mode = number(value, 8);
+                        if (opts.mode > 0o777 or std.mem.startsWith(u8, value, "-")) return error.Usage;
+                    } else if (cmd == .touch and flag == 't') opts.time = number(value, 0) else return error.Usage;
+                    break;
+                },
+                else => return error.Usage,
+            }
+        }
+    }
+    if (args.len == 0 and (cmd == .touch or cmd == .fsize)) return error.Usage;
+    return opts;
+}
+
+fn mkdir(cwd: Io.Dir, io: Io, path: []const u8, opts: Options) !void {
+    const perm: Io.File.Permissions = if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(@intCast(opts.mode));
+    if (!opts.parents) return cwd.createDir(io, path, perm);
+    // Upstream -p accepts any existing final component.
+    if (cwd.statFile(io, path, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
+    _ = try cwd.createDirPathStatus(io, path, perm);
+}
+
+fn touch(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, stamp: Io.File.SetTimestamp) !void {
+    // Some std.Io implementations treat ENOENT from setTimestamps as unexpected.
+    _ = cwd.statFile(io, path, .{}) catch |err| {
+        if (opts.existing or err != error.FileNotFound) return err;
+        const f = try cwd.createFile(io, path, .{ .truncate = false });
+        defer f.close(io);
+        if (opts.time != null) try f.setTimestamps(io, .{ .modify_timestamp = stamp });
+        return;
+    };
+    // Zig's Windows backend implements timestamps only on open handles.
+    if (@import("builtin").os.tag == .windows) {
+        const file = try cwd.openFile(io, path, .{ .mode = .write_only });
+        defer file.close(io);
+        return file.setTimestamps(io, .{ .modify_timestamp = stamp });
+    }
+    try cwd.setTimestamps(io, path, .{ .modify_timestamp = stamp });
+}
+
+pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    const opts = try parse(cmd, &args);
+    const seconds: i64 = opts.time orelse Io.Timestamp.now(io, .real).toSeconds();
+    const stamp: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = @as(i96, seconds) * std.time.ns_per_s } };
+    // fsize.c returns from p9main, so lib9 main.c calls exits("main").
+    var status: u8 = @intFromBool(cmd == .fsize);
+    for (args) |path| {
+        switch (cmd) {
+            .mkdir, .touch => {
+                const result = if (cmd == .mkdir) mkdir(Io.Dir.cwd(), io, path, opts) else touch(Io.Dir.cwd(), io, path, opts, stamp);
+                result catch |err| {
+                    std.debug.print("{s}: {s}: {s}\n", .{ @tagName(cmd), path, @errorName(err) });
+                    status = 1;
+                };
+            },
+            .mtime, .fsize => {
+                const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+                    std.debug.print("{s}: {s}: {s}\n", .{ @tagName(cmd), path, @errorName(err) });
+                    status = 1;
+                    continue;
+                };
+                if (cmd == .mtime) try out.print("{d:>11} {s}\n", .{ @as(u32, @truncate(@as(u64, @bitCast(info.mtime.toSeconds())))), path }) else try out.print("{s}: {d}\n", .{ path, if (info.kind == .directory) 0 else info.size });
+            },
+            else => unreachable,
+        }
+    }
+    return status;
+}
+
+test "touch creates and updates without truncation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = tmp.dir;
+    const path = "a/b/data";
+    try mkdir(cwd, io, std.fs.path.dirname(path).?, .{ .parents = true });
+    const stamp: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = 1234567890 * std.time.ns_per_s } };
+    try std.testing.expectError(error.FileNotFound, touch(cwd, io, path, .{ .existing = true }, stamp));
+    try touch(cwd, io, path, .{ .time = 1234567890 }, stamp);
+    try std.testing.expectEqual(1234567890, (try cwd.statFile(io, path, .{})).mtime.toSeconds());
+    try cwd.writeFile(io, .{ .sub_path = path, .data = "hello" });
+    try touch(cwd, io, path, .{ .existing = true }, stamp);
+    const stat = try cwd.statFile(io, path, .{});
+    try std.testing.expectEqual(5, stat.size);
+    try std.testing.expectEqual(1234567890, stat.mtime.toSeconds());
+}
