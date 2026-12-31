@@ -92,6 +92,77 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as sock
         read(2, 17)
         responses((117, 17, data(msg[8:])))
         print("Concurrent private plumber subscriptions, flush, send and split reads passed")
+
+        def walk_rules(fid):
+            rpc(110, 2, pack("<IIH", 1, fid, 1) + string(b"rules"))
+
+        def rules_text():
+            walk_rules(9)
+            rpc(112, 3, pack("<IB", 9, 0))
+            read(9, 4, 5000)
+            contents = receive()[2][4:]
+            rpc(120, 5, pack("<I", 9))
+            return contents
+
+        def write_rules(fid, content):
+            rpc(118, 11, pack("<IQI", fid, 0, len(content)) + content)
+
+        walk_rules(10)
+        rpc(112, 7, pack("<IB", 10, 1))
+        walk_rules(11)
+        try:
+            rpc(112, 8, pack("<IB", 11, 2))
+        except RuntimeError as error:
+            if b"file already open" not in error.args[0]:
+                raise
+        else:
+            raise AssertionError("concurrent rules writers")
+        write_rules(10, b"x = image\n\ntype is text\nplumb to next\n")
+        prefix = (b"plan9=" + os.fsencode(root) + b"\n\nx=image\n\n"
+                  b"plumb to showmail\nplumb to image\n")
+        if rules_text() != prefix + b"\n":
+            raise AssertionError("partial rule published before close")
+        rpc(120, 12, pack("<I", 10))
+        prefix += b"plumb to next\n"
+        if rules_text() != prefix + b"\ntype\tis\ttext\nplumb\tto\tnext\n\n":
+            raise AssertionError("incomplete rules after close")
+        read(3, 21)
+        rpc(112, 8, pack("<IB", 11, 17))
+        if rules_text() != prefix + b"\n":
+            raise AssertionError("truncate did not retain ports and variables")
+        write_rules(11, b"data is demo\nplumb to im")
+        write_rules(11, b"age\n\n")
+        if rules_text() != prefix + b"\ndata\tis\tdemo\nplumb\tto\timage\n\n":
+            raise AssertionError("fragmented rule was not installed")
+        rpc(120, 12, pack("<I", 11))
+        sent = deliver(4, 22, b"", b"demo")
+        routed = sent.replace(b"Mail\n\n", b"Mail\nimage\n", 1)
+        responses((117, 21, data(routed)), (119, 22, pack("<I", len(sent))))
+        print("Live rules, exclusive writes and port retention passed")
+
+        if hasattr(socket, "SCM_RIGHTS"):
+            def openfd(leaf, mode):
+                rpc(110, 2, pack("<IIH", 1, 20, 1) + string(leaf))
+                reply = rpc(98, 3, pack("<IB", 20, mode))
+                byte, ancillary, flags, _ = sock.recvmsg(1, socket.CMSG_SPACE(4))
+                if len(reply) != 21 or len(byte) != 1 or flags & socket.MSG_CTRUNC:
+                    raise AssertionError("incomplete Ropenfd")
+                if len(ancillary) != 1 or ancillary[0][:2] != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    raise AssertionError("missing local descriptor")
+                return struct.unpack_from("i", ancillary[0][2])[0]
+
+            with os.fdopen(openfd(b"rules", 0), "rb") as rules_file:
+                if rules_file.read() != rules_text():
+                    raise AssertionError("rules via openfd")
+            with socket.socket(fileno=openfd(b"image", 0)) as reader, \
+                    socket.socket(fileno=openfd(b"send", 1)) as sender:
+                reader.settimeout(4)
+                # The descriptors outlive the 9P session and reuse fid 20.
+                sock.close()
+                sender.sendall(sent)
+                if reader.recv(len(routed), socket.MSG_WAITALL) != routed:
+                    raise AssertionError("plumber openfd delivery")
+            print("Plumber local descriptor read, write and fid reuse passed")
     finally:
         plumber.terminate()
         plumber.wait(timeout=4)
