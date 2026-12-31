@@ -888,3 +888,9 @@ compare awk 'function fill(x){split("red:blue",x,":")} BEGIN{fill(a);print a[2]}
 )
 
 compare adict -z
+compare readcons
+compare readcons -z
+printf 'one\ntwo\nunfinished' > "$tmp/input"
+printf 'saved\n' > "$tmp/created"
+"$nine" auxclog - "$tmp/created" < "$tmp/input"
+test "$(cut -c22- "$tmp/created" | tail -2)" = "$(printf 'one\ntwo')"

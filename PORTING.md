@@ -132,7 +132,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/ascii.c` | 1 | Partial (diagnostic prefix differs, native validation pending) |
 | `src/cmd/astro` | 32 | Partial (positions, events, occultations, local time. Equal-time event order, extreme dates and malformed input may differ. Upstream satellite list is empty) |
 | `src/cmd/auth` | 67 | Pending |
-| `src/cmd/auxclog.c` | 1 | Pending |
+| `src/cmd/auxclog.c` | 1 | Partial (append timestamped complete lines, retry failed writes. Diagnostics differ) |
 | `src/cmd/auxstats` | 11 | Pending |
 | `src/cmd/awk` | 12 | Partial (redirections, pipes, getline, system and some formatting and regexp features pending) |
 | `src/cmd/basename.c` | 1 | Partial |
@@ -222,7 +222,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
 | `src/cmd/rc` | 29 | Partial (batch execution, job control, glob expansion and interactive mode pending) |
 | `src/cmd/read.c` | 1 | Partial |
-| `src/cmd/readcons.c` | 1 | Pending |
+| `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
 | `src/cmd/rio` | 29 | Pending |
 | `src/cmd/rm.c` | 1 | Partial |
