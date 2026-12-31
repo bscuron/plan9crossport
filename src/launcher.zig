@@ -12,7 +12,19 @@ fn execute(io: std.Io, env: *const std.process.Environ.Map, argv: []const Str) !
     };
 }
 
-pub fn external(init: std.process.Init, argv0: Str, args: []const [:0]const u8) !u8 {
+pub fn reorder(a: std.mem.Allocator, old: Str, bin: Str, unix: bool) !Str {
+    var parts: std.ArrayList(Str) = .empty;
+    if (!unix) try parts.append(a, bin);
+    var dirs = std.mem.splitScalar(u8, old, path.delimiter);
+    while (dirs.next()) |dir| {
+        if (!std.mem.eql(u8, dir, bin)) try parts.append(a, dir);
+    }
+    if (unix) try parts.append(a, bin);
+    return std.mem.join(a, &.{path.delimiter}, parts.items);
+}
+
+pub fn external(init: std.process.Init, argv0: Str, args: []const [:0]const u8, unix: bool) !u8 {
+    if (args.len == 0) return 0;
     const a = init.arena.allocator();
     const env = init.environ_map;
     const io = init.io;
@@ -24,23 +36,39 @@ pub fn external(init: std.process.Init, argv0: Str, args: []const [:0]const u8) 
     if (configured.len == 0) try env.put("PLAN9", root);
     const bin = try path.join(a, &.{ root, "bin" });
     const old = env.get("PATH") orelse "";
-    var dirs = std.mem.splitScalar(u8, old, path.delimiter);
-    if (!std.mem.eql(u8, dirs.first(), bin)) {
-        try env.put("PATH", try std.fmt.allocPrint(a, "{s}{c}{s}", .{ bin, path.delimiter, old }));
-    }
+    const adjusted = try reorder(a, old, bin, unix);
+    try env.put("PATH", adjusted);
     const argv = try a.alloc(Str, args.len);
     for (args, 0..) |arg, i| argv[i] = arg;
-    // Zig searches the parent PATH. Try the added directory explicitly.
+    // Spawn searches the parent PATH, so resolve the adjusted order first.
     if (path.dirname(args[0]) == null) {
-        argv[0] = try path.join(a, &.{ bin, args[0] });
-        if (execute(io, env, argv)) |code| return code else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
+        var dirs = std.mem.splitScalar(u8, adjusted, path.delimiter);
+        var denied = false;
+        while (dirs.next()) |dir| {
+            argv[0] = try path.join(a, &.{ if (dir.len == 0) "." else dir, args[0] });
+            if (execute(io, env, argv)) |code| return code else |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                error.AccessDenied => {
+                    denied = true;
+                    continue;
+                },
+                else => return err,
+            }
         }
-        argv[0] = args[0];
+        std.debug.print("{s}: {s}: {s}\n", .{ if (unix) @as(Str, "u") else "9", args[0], if (denied) @as(Str, "permission denied") else "not found" });
+        return if (denied) 126 else 127;
     }
     return execute(io, env, argv) catch |err| {
         std.debug.print("9: {s}: {s}\n", .{ args[0], @errorName(err) });
         return if (err == error.FileNotFound) 127 else 126;
     };
+}
+
+test "move the Plan 9 bin directory without duplicating it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const sep = &[_]u8{path.delimiter};
+    const old = try std.mem.join(arena.allocator(), sep, &.{ "p", "u", "p", "local" });
+    const next = try reorder(arena.allocator(), old, "p", true);
+    try std.testing.expectEqualStrings(try std.mem.join(arena.allocator(), sep, &.{ "u", "local", "p" }), next);
 }

@@ -1,0 +1,353 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+const Number = @import("decimal.zig").Number;
+
+const Value = union(enum) {
+    number: Number,
+    text: Str,
+
+    fn dispose(v: *Value, gpa: Allocator) void {
+        switch (v.*) {
+            .text => |s| gpa.free(s),
+            .number => |*n| n.deinit(),
+        }
+    }
+    fn clone(v: Value, a: Allocator) !Value {
+        return switch (v) {
+            .text => |s| .{ .text = try a.dupe(u8, s) },
+            .number => |n| .{ .number = try n.clone(a) },
+        };
+    }
+    fn num(v: Value) !Number {
+        return switch (v) {
+            .number => |n| n,
+            .text => error.ExpectedNumber,
+        };
+    }
+};
+
+const Stack = std.ArrayList(Value);
+pub const Machine = struct {
+    io: Io,
+    env: *const std.process.Environ.Map,
+    tail_call: ?[]u8 = null,
+    gpa: Allocator,
+    stdin: *Io.Reader,
+    out: *Io.Writer,
+    stack: Stack = .empty,
+    registers: [256]Stack = @splat(.empty),
+    arrays: std.AutoHashMapUnmanaged(u32, Value) = .empty,
+    input_base: usize = 10,
+    output_base: usize = 10,
+    scale: usize = 0,
+    quit: usize = 0,
+
+    fn clear(m: *Machine, stack: *Stack) void {
+        for (stack.items) |*v| v.dispose(m.gpa);
+        stack.clearRetainingCapacity();
+    }
+
+    pub fn deinit(m: *Machine) void {
+        m.clear(&m.stack);
+        m.stack.deinit(m.gpa);
+        for (&m.registers) |*r| {
+            m.clear(r);
+            r.deinit(m.gpa);
+        }
+        var it = m.arrays.valueIterator();
+        while (it.next()) |v| v.dispose(m.gpa);
+        m.arrays.deinit(m.gpa);
+    }
+
+    fn push(m: *Machine, v: Value) !void {
+        try m.stack.ensureUnusedCapacity(m.gpa, 1);
+        m.stack.appendAssumeCapacity(try v.clone(m.gpa));
+    }
+    fn integer(m: *Machine, a: Allocator, n: anytype) !void {
+        try m.push(.{ .number = try Number.integer(a, n) });
+    }
+    fn top(m: *Machine) !Value {
+        return m.stack.getLastOrNull() orelse error.Empty;
+    }
+    fn pop(m: *Machine, a: Allocator) !Value {
+        var v = m.stack.pop() orelse return error.Empty;
+        defer v.dispose(m.gpa);
+        return v.clone(a);
+    }
+    fn popInt(m: *Machine, a: Allocator) !i64 {
+        const n = try (try m.pop(a)).num();
+        return n.int(a);
+    }
+    fn pair(m: *Machine, a: Allocator) ![2]Number {
+        if (m.stack.items.len < 2) return error.Empty;
+        const b = try (try m.pop(a)).num();
+        const left = try (try m.pop(a)).num();
+        return .{ left, b };
+    }
+
+    fn print(m: *Machine, a: Allocator, v: Value) !void {
+        switch (v) {
+            .text => |s| try m.out.print("{s}\n", .{s}),
+            .number => |n| try n.print(a, m.out, m.output_base, m.scale),
+        }
+    }
+
+    fn number(m: *Machine, a: Allocator, in: *Io.Reader, c: u8) !void {
+        var s: std.ArrayList(u8) = .empty;
+        try s.append(a, c);
+        var dot = c == '.';
+        while (in.peekByte()) |b| {
+            if (b == '\\') {
+                in.toss(1);
+                _ = try in.takeByte();
+                continue;
+            }
+            if (b == '.' and !dot) dot = true else if (!(std.ascii.isDigit(b) or (b >= 'A' and b <= 'F'))) break;
+            try s.append(a, b);
+            in.toss(1);
+        } else |err| if (err != error.EndOfStream) return err;
+        try m.push(.{ .number = try Number.parse(a, s.items, m.input_base) });
+    }
+
+    fn string(m: *Machine, a: Allocator, in: *Io.Reader) !void {
+        var depth: usize = 0;
+        var s: std.ArrayList(u8) = .empty;
+        while (true) {
+            const c = try in.takeByte();
+            if (c == ']') {
+                if (depth == 0) break;
+                depth -= 1;
+            } else if (c == '[') depth += 1;
+            try s.append(a, c);
+        }
+        try m.push(.{ .text = s.items });
+    }
+
+    fn register(m: *Machine, a: Allocator, cmd: u8, key: u8) !void {
+        const r = &m.registers[key];
+        switch (cmd) {
+            's', 'S' => {
+                if (cmd == 's') if (r.pop()) |v| {
+                    var old = v;
+                    old.dispose(m.gpa);
+                };
+                try r.ensureUnusedCapacity(m.gpa, 1);
+                const v = m.stack.pop() orelse return m.out.writeAll(if (cmd == 's') "save:args\n" else "save: args\n");
+                r.appendAssumeCapacity(v);
+            },
+            'l' => {
+                if (r.getLastOrNull()) |v| try m.push(v) else try m.integer(a, 0);
+            },
+            'L' => {
+                try m.stack.ensureUnusedCapacity(m.gpa, 1);
+                m.stack.appendAssumeCapacity(r.pop() orelse return m.out.writeAll("L?\n"));
+            },
+            ':', ';' => {
+                const index = try m.popInt(a);
+                if (index < 0) return m.out.writeAll("neg index\n");
+                if (index >= 2048) return m.out.writeAll("index too big\n");
+                const address = @as(u32, key) * 2048 + @as(u32, @intCast(index));
+                if (cmd == ':') {
+                    if (m.stack.items.len == 0) return error.Empty;
+                    const entry = try m.arrays.getOrPut(m.gpa, address);
+                    if (entry.found_existing) entry.value_ptr.dispose(m.gpa);
+                    entry.value_ptr.* = m.stack.pop().?;
+                } else if (m.arrays.get(address)) |v| try m.push(v) else try m.integer(a, 0);
+            },
+            else => unreachable,
+        }
+    }
+
+    fn registerKey(in: *Io.Reader) !u8 {
+        const c = try in.takeByte();
+        if (c != '<') return c;
+        var n: u8 = 0;
+        while (true) {
+            const d = try in.takeByte();
+            if (d == '>') return n;
+            if (!std.ascii.isDigit(d)) return error.ExpectedNumber;
+            n = n *% 10 +% (d - '0');
+        }
+    }
+
+    fn macro(m: *Machine, value: Value, depth: usize, caller: *Io.Reader) anyerror!void {
+        if (value != .text) return;
+        // A final conditional call is dc's loop instruction. Reuse its frame
+        // so a bc while loop can run for more than the maximum nesting depth.
+        if (depth != 0 and caller.bufferedLen() == 0) {
+            m.tail_call = try m.gpa.dupe(u8, value.text);
+            return;
+        }
+        if (depth >= 100) return m.out.writeAll("nesting depth\n");
+        var source = value.text;
+        var owned: ?[]u8 = null;
+        defer if (owned) |s| m.gpa.free(s);
+        while (true) {
+            var reader = Io.Reader.fixed(source);
+            try m.execute(&reader, depth + 1);
+            const next = m.tail_call orelse return;
+            m.tail_call = null;
+            if (owned) |s| m.gpa.free(s);
+            source = next;
+            owned = next;
+        }
+    }
+
+    pub fn program(m: *Machine, code: Str) !void {
+        var reader = Io.Reader.fixed(code);
+        try m.execute(&reader, 0);
+    }
+
+    fn command(m: *Machine, a: Allocator, in: *Io.Reader, cmd: u8, depth: usize) anyerror!void {
+        switch (cmd) {
+            ' ', '\n' => {},
+            '0'...'9', 'A'...'F', '.', '_' => try m.number(a, in, cmd),
+            '+', '-', '*', '/', '%', '^' => {
+                const pair_ = try m.pair(a);
+                const result = pair_[0].binary(a, cmd, pair_[1], m.scale) catch |err| {
+                    if (err == error.FractionalExponent) try m.push(.{ .number = pair_[0] });
+                    if (err == error.DivZero) try m.push(.{ .number = pair_[1] });
+                    return err;
+                };
+                try m.push(.{ .number = result });
+            },
+            'v' => {
+                const n = try (try m.pop(a)).num();
+                try m.push(.{ .number = try n.sqrt(a, m.scale) });
+            },
+            'z' => try m.integer(a, m.stack.items.len),
+            'X', 'Z' => {
+                const v = try m.pop(a);
+                if (v == .text) try m.integer(a, v.text.len) else try m.integer(a, if (cmd == 'X') v.number.scale else try v.number.length(a));
+            },
+            'k', 'o', 'i' => {
+                const n = try m.popInt(a);
+                if (n < 0 or n > std.math.maxInt(u31)) return m.out.writeAll("invalid base or scale\n");
+                if (cmd == 'k' and n > 99) return m.out.writeAll("scale too big\n");
+                const setting: usize = @intCast(n);
+                if (cmd == 'i') m.input_base = setting else if (cmd == 'o') m.output_base = setting else m.scale = setting;
+            },
+            'I' => try m.integer(a, m.input_base),
+            'O' => try m.integer(a, m.output_base),
+            'K' => try m.integer(a, m.scale),
+            'c' => m.clear(&m.stack),
+            'd', 'f', 'p' => {
+                const v = m.top() catch return m.out.writeAll("empty stack\n");
+                if (cmd == 'd') return m.push(v);
+                if (cmd == 'p') return m.print(a, v);
+                var i = m.stack.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    try m.print(a, m.stack.items[i]);
+                }
+            },
+            'P' => {
+                const v = try m.pop(a);
+                if (v == .text) try m.out.writeAll(v.text) else {
+                    var x = @abs(try v.number.int(a));
+                    while (x % 100 != 0) : (x /= 100) try m.out.writeByte(@intCast(x % 100));
+                }
+            },
+            's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, try registerKey(in)),
+            '[' => try m.string(a, in),
+            'x' => try m.macro(try m.pop(a), depth, in),
+            '?' => {
+                if (try m.stdin.takeDelimiter('\n')) |line| try m.macro(.{ .text = try a.dupe(u8, line) }, depth, in);
+            },
+            'q' => m.quit = 2,
+            'Q' => {
+                const n = try m.popInt(a);
+                if (n < 0) return m.out.writeAll("neg Q\n");
+                if (n > depth) return m.out.writeAll("readstk?\n");
+                m.quit = @intCast(n);
+            },
+            '<', '>', '=', '!' => {
+                if (cmd == '!' and std.mem.findScalar(u8, "<>=", try in.peekByte()) == null) {
+                    const line = try in.takeDelimiter('\n') orelse "";
+                    const code = try a.dupeSentinel(u8, line, 0);
+                    _ = @import("rc.zig").run(m.io, m.gpa, m.env, &.{ "-c", code }, m.out) catch |err| {
+                        std.debug.print("dc: rc: {s}\n", .{@errorName(err)});
+                    };
+                    return m.out.writeAll("!\n");
+                }
+                const op = if (cmd == '!') try in.takeByte() else cmd;
+                const key = try registerKey(in);
+                const pair_ = try m.pair(a);
+                const order = try pair_[1].order(a, pair_[0]);
+                const pass = switch (op) {
+                    '<' => order == .lt,
+                    '>' => order == .gt,
+                    else => order == .eq,
+                };
+                if (pass != (cmd == '!')) {
+                    const v = m.registers[key].getLastOrNull() orelse return;
+                    try m.macro(try v.clone(a), depth, in);
+                }
+            },
+            else => try m.out.print("{o} is unimplemented\n", .{cmd}),
+        }
+    }
+
+    fn execute(m: *Machine, in: *Io.Reader, depth: usize) !void {
+        while (m.quit == 0) {
+            try m.out.flush();
+            const cmd = in.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
+            var scratch = std.heap.ArenaAllocator.init(m.gpa);
+            defer scratch.deinit();
+            m.command(scratch.allocator(), in, cmd, depth) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.Empty => try m.out.writeAll("stack empty\n"),
+                error.ExpectedNumber => try m.out.writeAll("expected number\n"),
+                error.DivZero => try m.out.writeAll("divide by 0\n"),
+                error.SqrtOfNegativeNumber => try m.out.writeAll("sqrt of neg number\n"),
+                error.FractionalExponent => try m.out.writeAll("exp not an integer\n"),
+                error.ExponentTooBig, error.TargetTooSmall, error.NegativeIntoUnsigned => try m.out.writeAll("exp too big\n"),
+                else => return err,
+            };
+        }
+        if (depth != 0 and m.quit != 0) m.quit -= 1;
+    }
+};
+
+pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var buf: [8192]u8 = undefined;
+    var stdin = Io.File.stdin().readerStreaming(io, &buf);
+    var m = Machine{ .io = io, .env = env, .gpa = gpa, .stdin = &stdin.interface, .out = out };
+    defer m.deinit();
+    if (args.len != 0) {
+        const file = Io.Dir.cwd().openFile(io, args[0], .{}) catch {
+            std.debug.print("dc: can't open file {s}\n", .{args[0]});
+            return 1;
+        };
+        defer file.close(io);
+        var file_buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(io, &file_buf);
+        try m.execute(&reader.interface, 0);
+    }
+    try m.execute(&stdin.interface, 0);
+    return 0;
+}
+
+test "dc registers, factorial macro, precision and conversions" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("[la1+dsa*pla10>y]sy\n0sa1\nlyx\nc 4k 2vp 1 3/p 0k 16o 255p\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, 0);
+    try std.testing.expectEqualStrings("1\n2\n6\n24\n120\n720\n5040\n40320\n362880\n3628800\n1.4142\n.3333\nff\n", out.written());
+}
+
+test "dc extended register numbers, tail calls and rc commands" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("0sa[la1+dsa200><128>]s<128>l<128>xlap\n!echo done\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, 0);
+    try std.testing.expectEqualStrings("200\ndone\n!\n", out.written());
+}

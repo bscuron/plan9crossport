@@ -44,7 +44,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `.github` | 2 | Pending |
 | `acid` | 24 | Pending |
 | `bin/9` | 1 | Partial |
-| `bin/9.rc` | 1 | Pending |
+| `bin/9.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/9ar` | 1 | Pending |
 | `bin/9c` | 1 | Pending |
 | `bin/9fs` | 1 | Pending |
@@ -53,22 +53,22 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/E` | 1 | Pending |
 | `bin/Getdir` | 1 | Pending |
 | `bin/adict` | 1 | Pending |
-| `bin/awd` | 1 | Pending |
+| `bin/awd` | 1 | Partial |
 | `bin/bundle` | 1 | Pending |
 | `bin/disk` | 1 | Pending |
-| `bin/doctype` | 1 | Pending |
+| `bin/doctype` | 1 | Partial (also accepts standard input) |
 | `bin/fossil` | 1 | Pending |
 | `bin/fs` | 1 | Pending |
-| `bin/g` | 1 | Pending |
+| `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
 | `bin/ipso` | 1 | Pending |
 | `bin/kill` | 1 | Pending |
-| `bin/label` | 1 | Pending |
-| `bin/lc` | 1 | Pending |
-| `bin/lookman` | 1 | Pending |
+| `bin/label` | 1 | Partial |
+| `bin/lc` | 1 | Partial |
+| `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Pending |
-| `bin/man` | 1 | Pending |
+| `bin/man` | 1 | Partial (indexed paths and raw source, formatters pending) |
 | `bin/mount` | 1 | Pending |
-| `bin/nobs` | 1 | Pending |
+| `bin/nobs` | 1 | Partial |
 | `bin/nroff` | 1 | Pending |
 | `bin/osxvers` | 1 | Pending |
 | `bin/ps` | 1 | Pending |
@@ -80,8 +80,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/samsave` | 1 | Pending |
 | `bin/sig` | 1 | Pending |
 | `bin/slay` | 1 | Pending |
-| `bin/soelim` | 1 | Pending |
-| `bin/spell` | 1 | Pending |
+| `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
+| `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
 | `bin/src` | 1 | Pending |
 | `bin/ssam` | 1 | Pending |
 | `bin/stack` | 1 | Pending |
@@ -89,34 +89,34 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/stop` | 1 | Pending |
 | `bin/tref` | 1 | Pending |
 | `bin/troff2png` | 1 | Pending |
-| `bin/u` | 1 | Pending |
-| `bin/u.rc` | 1 | Pending |
+| `bin/u` | 1 | Partial (executable, sourcing pending) |
+| `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/unmount` | 1 | Pending |
 | `bin/upas` | 6 | Pending |
 | `bin/venti` | 1 | Pending |
 | `bin/vmount` | 1 | Pending |
 | `bin/vwhois` | 1 | Pending |
 | `bin/web` | 1 | Pending |
-| `bin/wintext` | 1 | Pending |
+| `bin/wintext` | 1 | Partial (Acme, 9term and tmux, live window testing pending) |
 | `bin/wmail` | 1 | Pending |
 | `bin/yesterday` | 1 | Pending |
-| `dict` | 1 | Pending |
+| `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
 | `dist` | 54 | Pending |
 | `face` | 5 | Pending |
 | `font` | 3651 | Pending |
 | `include` | 45 | Pending |
-| `lib` | 22 | Partial (look embeds lib/words, no PLAN9 override yet) |
+| `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
 | `lp` | 32 | Pending |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
-| `man` | 337 | Pending |
+| `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Pending |
 | `news` | 1 | Pending |
-| `plumb` | 3 | Pending |
+| `plumb` | 3 | Partial (rules installed, execution pending) |
 | `postscript` | 503 | Pending |
 | `proto` | 1 | Pending |
 | `root files` | 11 | Pending |
-| `sky` | 4 | Pending |
+| `sky` | 4 | All four pinned files installed. Optional external scat database is separate |
 | `src build files` | 12 | Pending |
 | `src/cmd/9660` | 20 | Partial (mk9660 and dump9660 -M, uses actual sector count, incremental dumps, Rock Ridge, boot and conformant renaming pending) |
 | `src/cmd/9660srv` | 9 | Partial (stdio -s -f, ISO, Joliet, Plan 9 and Rock Ridge names and modes, no service posting, attach paths, High Sierra or interleaving) |
@@ -128,60 +128,60 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
 | `src/cmd/acme` | 37 | Pending |
-| `src/cmd/acmeevent.c` | 1 | Pending |
+| `src/cmd/acmeevent.c` | 1 | Partial |
 | `src/cmd/ascii.c` | 1 | Partial (diagnostic prefix differs, native validation pending) |
-| `src/cmd/astro` | 32 | Pending |
+| `src/cmd/astro` | 32 | Partial (positions, events, occultations, local time. Equal-time event order, extreme dates and malformed input may differ. Upstream satellite list is empty) |
 | `src/cmd/auth` | 67 | Pending |
 | `src/cmd/auxclog.c` | 1 | Pending |
 | `src/cmd/auxstats` | 11 | Pending |
-| `src/cmd/awk` | 12 | Pending |
+| `src/cmd/awk` | 12 | Partial (redirections, pipes, getline, system, ENVIRON, array arguments and some formatting and regexp features pending) |
 | `src/cmd/basename.c` | 1 | Partial |
-| `src/cmd/bc.y` | 1 | Pending |
+| `src/cmd/bc.y` | 1 | Partial (array arguments, diagnostics, quoting, comments and input boundaries may differ) |
 | `src/cmd/bzip2` | 36 | Partial (bzip2 and bunzip2, encoder uses one frequency model, randomized blocks and debug traces pending) |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (skips lines over 8191 bytes, timezone limitations as for date, host diagnostics differ) |
 | `src/cmd/cat.c` | 1 | Partial |
-| `src/cmd/cb` | 5 | Pending |
+| `src/cmd/cb` | 5 | Partial (initializer nesting, comments, whitespace and long-line wrapping may differ) |
 | `src/cmd/cleanname.c` | 1 | Partial |
 | `src/cmd/cmp.c` | 1 | Partial |
-| `src/cmd/col.c` | 1 | Pending |
+| `src/cmd/col.c` | 1 | Partial |
 | `src/cmd/comm.c` | 1 | Partial |
 | `src/cmd/compress` | 2 | Partial (interactive overwrite and ownership pending) |
 | `src/cmd/core.c` | 1 | Pending |
 | `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions or GMT fallback, native validation pending) |
 | `src/cmd/db` | 15 | Pending |
-| `src/cmd/dc.c` | 1 | Pending |
+| `src/cmd/dc.c` | 1 | Partial (rc batch escapes, pending diagnostic mode, negative bases and some macro and formatting edge cases) |
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
-| `src/cmd/delatex.lx` | 1 | Pending |
-| `src/cmd/deroff.c` | 1 | Pending |
+| `src/cmd/delatex.lx` | 1 | Partial |
+| `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
 | `src/cmd/devdraw` | 29 | Pending |
 | `src/cmd/dial.c` | 1 | Pending |
-| `src/cmd/dict` | 28 | Pending |
-| `src/cmd/diff` | 6 | Pending |
+| `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
+| `src/cmd/diff` | 6 | Partial |
 | `src/cmd/disk` | 3 | Pending |
-| `src/cmd/draw` | 13 | Pending |
+| `src/cmd/draw` | 13 | Partial (mc fixed-width text and crop, sub-byte alignment may differ, terminal sizing and other draw commands pending) |
 | `src/cmd/du.c` | 1 | Partial (directory identity uses the host inode without device number) |
 | `src/cmd/echo.c` | 1 | Partial |
-| `src/cmd/ed.c` | 1 | Pending |
+| `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, error and shell behavior differ) |
 | `src/cmd/eqn` | 26 | Pending |
 | `src/cmd/faces` | 7 | Pending |
 | `src/cmd/factor.c` | 1 | Pending |
+| `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/file.c` | 1 | Partial (host device types and rare headers need further checks) |
-| `src/cmd/fmt.c` | 1 | Pending |
 | `src/cmd/fontsrv` | 9 | Pending |
-| `src/cmd/fortune.c` | 1 | Pending |
+| `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
 | `src/cmd/fossil` | 49 | Pending |
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
 | `src/cmd/getflags.c` | 1 | Partial |
 | `src/cmd/grap` | 15 | Pending |
-| `src/cmd/graph` | 5 | Pending |
-| `src/cmd/grep` | 6 | Pending |
+| `src/cmd/graph` | 5 | Partial (4096 marks per axis, 65536 overlays, empty input and malformed values differ) |
+| `src/cmd/grep` | 6 | Partial (uses libregexp, malformed input and diagnostics may differ) |
 | `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip implemented, debug tracing and ZIP64 writing pending) |
 | `src/cmd/hget.c` | 1 | Pending |
 | `src/cmd/hist.c` | 1 | Pending |
-| `src/cmd/hoc` | 7 | Pending |
-| `src/cmd/htmlfmt` | 5 | Pending |
+| `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
+| `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Pending |
 | `src/cmd/idiff.c` | 1 | Pending |
 | `src/cmd/import.c` | 1 | Pending |
@@ -194,7 +194,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/look.c` | 1 | Partial |
 | `src/cmd/lp` | 8 | Pending |
 | `src/cmd/ls.c` | 1 | Partial (Windows owner and permission mappings incomplete, Unix names from local account files only) |
-| `src/cmd/map` | 50 | Pending |
+| `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. map feature wrapper and track symbols. mapdemo, MAPPROG, some clipping and syntax cases pending) |
 | `src/cmd/md5sum.c` | 1 | Partial |
 | `src/cmd/mk` | 33 | Pending |
 | `src/cmd/mkdir.c` | 1 | Partial |
@@ -203,41 +203,41 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/mntgen.c` | 1 | Pending |
 | `src/cmd/mpm` | 12 | Pending |
 | `src/cmd/mtime.c` | 1 | Partial |
-| `src/cmd/namespace.c` | 1 | Pending |
+| `src/cmd/namespace.c` | 1 | Partial (explicit namespace required on Windows) |
 | `src/cmd/ndb` | 22 | Pending |
 | `src/cmd/netfiles` | 10 | Pending |
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Pending |
-| `src/cmd/p.c` | 1 | Pending |
+| `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
 | `src/cmd/page` | 15 | Pending |
 | `src/cmd/paint` | 3 | Pending |
 | `src/cmd/pbd.c` | 1 | Pending |
 | `src/cmd/pic` | 20 | Pending |
 | `src/cmd/plot` | 38 | Pending |
-| `src/cmd/plumb` | 7 | Pending |
+| `src/cmd/plumb` | 7 | Partial (plumb sender, plumber service pending) |
 | `src/cmd/postscript` | 86 | Pending |
-| `src/cmd/pr.c` | 1 | Pending |
+| `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Pending |
 | `src/cmd/ramfs.c` | 1 | Partial |
-| `src/cmd/rc` | 29 | Pending |
+| `src/cmd/rc` | 29 | Partial (batch execution, job control, glob expansion and interactive mode pending) |
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Pending |
-| `src/cmd/resample.c` | 1 | Pending |
+| `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
 | `src/cmd/rio` | 29 | Pending |
-| `src/cmd/rm.c` | 1 | Pending |
+| `src/cmd/rm.c` | 1 | Partial |
 | `src/cmd/sam` | 26 | Pending |
 | `src/cmd/samterm` | 14 | Pending |
 | `src/cmd/scat` | 18 | Pending |
-| `src/cmd/sed.c` | 1 | Pending |
+| `src/cmd/sed.c` | 1 | Partial (error diagnostics, non-ASCII delimiters, script limits and some label parsing differ) |
 | `src/cmd/seq.c` | 1 | Partial (finite values, single floating conversion, precision up to 200, rounding and input parsing may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |
 | `src/cmd/sha1sum.c` | 1 | Partial |
 | `src/cmd/sleep.c` | 1 | Partial |
 | `src/cmd/smugfs` | 16 | Pending |
 | `src/cmd/snarfer` | 5 | Pending |
-| `src/cmd/sort.c` | 1 | Pending |
-| `src/cmd/spell` | 4 | Pending |
+| `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
+| `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial |
 | `src/cmd/srv.c` | 1 | Pending |
 | `src/cmd/strings.c` | 1 | Partial |
@@ -247,18 +247,18 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tapefs` | 13 | Pending |
 | `src/cmd/tar.c` | 1 | Partial (gzip only, no link extraction, extraction always relative and rejects parent traversal, large archives pending) |
 | `src/cmd/tbl` | 24 | Pending |
-| `src/cmd/tcs` | 45 | Pending |
+| `src/cmd/tcs` | 45 | Partial (all named character sets recognized, JIS detection, TUNE combinations, malformed inputs and diagnostics differ) |
 | `src/cmd/tee.c` | 1 | Partial |
-| `src/cmd/test.c` | 1 | Pending |
-| `src/cmd/time.c` | 1 | Pending |
+| `src/cmd/test.c` | 1 | Partial |
+| `src/cmd/time.c` | 1 | Partial (uses host search path, Windows CPU counters and signal behavior pending) |
 | `src/cmd/touch.c` | 1 | Partial |
 | `src/cmd/tpic` | 21 | Pending |
-| `src/cmd/tr.c` | 1 | Pending |
+| `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
 | `src/cmd/troff` | 28 | Pending |
 | `src/cmd/troff2html` | 3 | Pending |
 | `src/cmd/unicode.c` | 1 | Partial |
 | `src/cmd/uniq.c` | 1 | Partial |
-| `src/cmd/units.y` | 1 | Pending |
+| `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Pending |
 | `src/cmd/usage.c` | 1 | Partial |
@@ -273,29 +273,29 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/lib9p` | 15 | Pending |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
-| `src/libacme` | 2 | Pending |
+| `src/libacme` | 2 | Partial (event streams and replies) |
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
 | `src/libavl` | 2 | Partial |
-| `src/libbin` | 3 | Pending |
+| `src/libbin` | 3 | Partial (aligned allocation, growth and release, shrinking rejected) |
 | `src/libbio` | 22 | Partial |
 | `src/libcomplete` | 3 | Partial |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2. FFS, HFS, Venti and NFS wire integration pending) |
-| `src/libdraw` | 61 | Pending |
+| `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors and palette, display protocol pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Pending |
-| `src/libgeometry` | 7 | Pending |
-| `src/libhtml` | 9 | Pending |
+| `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
+| `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Pending |
 | `src/libip` | 25 | Pending |
 | `src/libmach` | 74 | Pending |
-| `src/libmemdraw` | 29 | Pending |
+| `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion and compressed image I/O) |
 | `src/libmemlayer` | 13 | Pending |
 | `src/libmp` | 38 | Pending |
 | `src/libmux` | 6 | Pending |
 | `src/libndb` | 23 | Pending |
-| `src/libplumb` | 5 | Pending |
+| `src/libplumb` | 5 | Partial (message framing and attributes) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |
 | `src/libsec` | 65 | Pending |
 | `src/libsunrpc` | 17 | Pending |

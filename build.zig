@@ -14,8 +14,18 @@ pub fn build(b: *std.Build) void {
     });
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     b.installArtifact(exe);
+    b.installDirectory(.{ .source_dir = b.path("src/sky"), .install_dir = .prefix, .install_subdir = "sky" });
+    b.installDirectory(.{ .source_dir = b.path("src/data"), .install_dir = .prefix, .install_subdir = "lib" });
+    b.installDirectory(.{ .source_dir = b.path("man"), .install_dir = .prefix, .install_subdir = "man", .exclude_extensions = &.{ "mkfile", "mkindex", "secindex" } });
+    b.installDirectory(.{ .source_dir = b.path("plumb"), .install_dir = .prefix, .install_subdir = "plumb" });
+    const copies = b.option(bool, "copies", "Install a separate executable for every command") orelse true;
     const suffix = mod.resolved_target.?.result.exeFileExt();
-    for (std.meta.fieldNames(@import("src/command.zig").Command)) |name| {
+    const names = std.meta.fieldNames(@import("src/command.zig").Command);
+    if (!copies) {
+        const contents = std.mem.join(b.allocator, "\n", names) catch @panic("OOM");
+        const manifest = b.addWriteFiles().add("commands", b.fmt("{s}\n", .{contents}));
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(manifest, .prefix, "commands").step);
+    } else for (names) |name| {
         const file = b.addInstallFileWithDir(exe.getEmittedBin(), .bin, b.fmt("{s}{s}", .{ name, suffix }));
         b.getInstallStep().dependOn(&file.step);
     }

@@ -46,7 +46,7 @@ pub fn owner(path: []const u8) ?Owner {
             var info: std.c.Stat = undefined;
             const name = std.posix.toPosixPath(path) catch return null;
             if (std.c.fstatat(std.posix.AT.FDCWD, &name, &info, 0) != 0) return null;
-            return .{ .uid = info.uid, .gid = info.gid, .generation = if (@hasField(std.c.Stat, "gen")) info.gen else 0 };
+            return .{ .uid = info.uid, .gid = info.gid, .generation = if (@hasField(std.c.Stat, "gen")) @truncate(info.gen) else 0 };
         },
         else => return null,
     }

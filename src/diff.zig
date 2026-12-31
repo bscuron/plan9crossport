@@ -1,0 +1,300 @@
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+
+const Line = struct {
+    text: Str,
+    key: Str,
+};
+
+fn lines(a: Allocator, text: Str, whitespace: u8) ![]Line {
+    var result: std.ArrayList(Line) = .empty;
+    var rest = text;
+    while (rest.len != 0) {
+        const n = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+        const raw = std.mem.sliceTo(rest[0..@min(4095, n)], 0);
+        rest = rest[@min(rest.len, n + 1)..];
+        var key = raw;
+        if (whitespace != 0) {
+            const buf = try a.alloc(u8, raw.len);
+            var used: usize = 0;
+            var space = false;
+            for (raw) |c| {
+                if (std.ascii.isWhitespace(c)) {
+                    space = true;
+                    continue;
+                }
+                if (space and whitespace == 'b') {
+                    buf[used] = ' ';
+                    used += 1;
+                }
+                space = false;
+                buf[used] = c;
+                used += 1;
+            }
+            key = buf[0..used];
+        }
+        try result.append(a, .{ .text = raw, .key = key });
+    }
+    return result.items;
+}
+
+const Range = struct {
+    start: usize,
+    end: usize,
+
+    fn label(r: Range, w: *Io.Writer, delim: u8) !void {
+        if (r.start == r.end) return w.print("{d}", .{r.start});
+        try w.print("{d}", .{r.start + 1});
+        if (r.end > r.start + 1) try w.print("{c}{d}", .{ delim, r.end });
+    }
+
+    fn print(r: Range, w: *Io.Writer, source: []const Line, prefix: Str) !void {
+        for (source[r.start..r.end]) |line| try w.print("{s}{s}\n", .{ prefix, line.text });
+    }
+};
+const Change = struct { old: Range, new: Range };
+const Candidate = struct { x: usize, y: usize, previous: ?usize };
+
+// Compute a longest common subsequence over matching pairs. Process the
+// second file's occurrences in reverse so each first-file line is used once.
+fn changes(a: Allocator, x: []const Line, y: []const Line) ![]Change {
+    var prefix: usize = 0;
+    var xe = x.len;
+    var ye = y.len;
+    while (prefix < @min(xe, ye) and std.mem.eql(u8, x[prefix].key, y[prefix].key)) prefix += 1;
+    while (prefix < @min(xe, ye) and std.mem.eql(u8, x[xe - 1].key, y[ye - 1].key)) {
+        xe -= 1;
+        ye -= 1;
+    }
+    var index: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+    for (y[prefix..ye], prefix..) |line, j| {
+        const slot = try index.getOrPut(a, line.key);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(a, j);
+    }
+    var chain: std.ArrayList(Candidate) = .empty;
+    var ends: std.ArrayList(usize) = .empty;
+    for (x[prefix..xe], prefix..) |line, i| {
+        const found = index.get(line.key) orelse continue;
+        var n = found.items.len;
+        while (n != 0) {
+            n -= 1;
+            const j = found.items[n];
+            var lo: usize = 0;
+            var hi = ends.items.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (chain.items[ends.items[mid]].y < j) lo = mid + 1 else hi = mid;
+            }
+            if (lo < ends.items.len and chain.items[ends.items[lo]].y == j) continue;
+            const pos = chain.items.len;
+            try chain.append(a, .{ .x = i, .y = j, .previous = if (lo == 0) null else ends.items[lo - 1] });
+            if (lo == ends.items.len) try ends.append(a, pos) else ends.items[lo] = pos;
+        }
+    }
+    var list: std.ArrayList(Change) = .empty;
+    var last = ends.pop();
+    while (true) {
+        const xs = if (last) |k| chain.items[k].x + 1 else prefix;
+        const ys = if (last) |k| chain.items[k].y + 1 else prefix;
+        if (xs != xe or ys != ye) try list.append(a, .{
+            .old = .{ .start = xs, .end = xe },
+            .new = .{ .start = ys, .end = ye },
+        });
+        const k = last orelse break;
+        xe = xs - 1;
+        ye = ys - 1;
+        last = chain.items[k].previous;
+    }
+    std.mem.reverse(Change, list.items);
+    return list.items;
+}
+
+const Pair = struct {
+    old: []const Line,
+    new: []const Line,
+    x: Str,
+    y: Str,
+    out: *Io.Writer,
+
+    fn display(p: Pair, c: Change, mode: u8) !void {
+        const w = p.out;
+        const verb: u8 = if (c.old.start == c.old.end) 'a' else if (c.new.start == c.new.end) 'd' else 'c';
+        if (mode == 'n') try w.print("{s}:", .{p.x});
+        if (mode == 'f') try w.writeByte(verb);
+        try c.old.label(w, if (mode == 'f') ' ' else ',');
+        if (mode == 'n') try w.print(" {c} {s}:", .{ verb, p.y }) else if (mode != 'f') try w.writeByte(verb);
+        const normal = mode == 0 or mode == 'n';
+        if (normal) try c.new.label(w, ',');
+        try w.writeByte('\n');
+        if (normal) {
+            try c.old.print(w, p.old, "< ");
+            if (verb == 'c') try w.writeAll("---\n");
+        }
+        try c.new.print(w, p.new, if (normal) "> " else "");
+        if (!normal and verb != 'd') try w.writeAll(".\n");
+    }
+
+    fn context(p: Pair, edits: []const Change, all: bool) !void {
+        const w = p.out;
+        var i: usize = 0;
+        while (i < edits.len) {
+            var j = i + 1;
+            while (j < edits.len and (all or edits[j].old.start < edits[j - 1].old.end + 6)) j += 1;
+            const old = Range{ .start = if (all) 0 else edits[i].old.start -| 3, .end = if (all) p.old.len else @min(p.old.len, edits[j - 1].old.end + 3) };
+            const new = Range{ .start = if (all) 0 else edits[i].new.start -| 3, .end = if (all) p.new.len else @min(p.new.len, edits[j - 1].new.end + 3) };
+            try w.print("{s}:", .{p.x});
+            try old.label(w, ',');
+            try w.print(" - {s}:", .{p.y});
+            try new.label(w, ',');
+            try w.writeByte('\n');
+            var at = old.start;
+            for (edits[i..j]) |change| {
+                try (Range{ .start = at, .end = change.old.start }).print(w, p.old, "  ");
+                try change.old.print(w, p.old, "- ");
+                try change.new.print(w, p.new, "+ ");
+                at = change.old.end;
+            }
+            try (Range{ .start = at, .end = old.end }).print(w, p.old, "  ");
+            i = j;
+        }
+    }
+};
+
+fn binary(bytes: Str) bool {
+    var sample = bytes[0..@min(1024, bytes.len)];
+    while (sample.len > 4) {
+        const c = @import("utf.zig").decode(sample).?;
+        if (c.value == 0 or (c.value > 127 and c.value <= 160)) return true;
+        sample = sample[c.width..];
+    }
+    return false;
+}
+
+fn less(_: void, a: Str, b: Str) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+const Diff = struct {
+    io: Io,
+    alloc: Allocator,
+    out: *Io.Writer,
+    mode: u8 = 0,
+    blank: u8 = 0,
+    multiple: bool = false,
+    recurse: bool = false,
+    changed: bool = false,
+    seen: std.AutoHashMapUnmanaged([2]Io.File.INode, void) = .empty,
+
+    fn files(d: *Diff, a: Allocator, x: Str, y: Str) !void {
+        const left = try Io.Dir.cwd().readFileAlloc(d.io, x, a, .unlimited);
+        const right = try Io.Dir.cwd().readFileAlloc(d.io, y, a, .unlimited);
+        if (std.mem.eql(u8, left, right)) return;
+        if (binary(left) or binary(right)) {
+            // Upstream's binary comparison reports differences without changing status.
+            try d.out.print("binary files {s} {s} differ\n", .{ x, y });
+            return;
+        }
+        const p = Pair{ .old = try lines(a, left, d.blank), .new = try lines(a, right, d.blank), .x = x, .y = y, .out = d.out };
+        const edits = try changes(a, p.old, p.new);
+        if (edits.len == 0) return;
+        d.changed = true;
+        if (d.multiple) {
+            try d.out.writeAll("diff ");
+            if (d.mode != 0) try d.out.print("-{c} ", .{d.mode});
+            try d.out.print("{s} {s}\n", .{ x, y });
+        }
+        if (d.mode == 'c' or d.mode == 'a') return p.context(edits, d.mode == 'a');
+        if (d.mode == 'e') std.mem.reverse(Change, edits);
+        for (edits) |change| try p.display(change, d.mode);
+    }
+
+    fn names(d: *Diff, a: Allocator, path: Str) ![]Str {
+        var dir = try Io.Dir.cwd().openDir(d.io, path, .{ .iterate = true });
+        defer dir.close(d.io);
+        var it = dir.iterate();
+        var list: std.ArrayList(Str) = .empty;
+        while (try it.next(d.io)) |e| try list.append(a, try a.dupe(u8, e.name));
+        std.mem.sort(Str, list.items, {}, less);
+        return list.items;
+    }
+
+    fn compare(d: *Diff, x: Str, y: Str, nested: bool) anyerror!void {
+        var arena = std.heap.ArenaAllocator.init(d.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const xs = try Io.Dir.cwd().statFile(d.io, x, .{});
+        const ys = try Io.Dir.cwd().statFile(d.io, y, .{});
+        if (xs.kind != .directory or ys.kind != .directory) {
+            const left = if (xs.kind == .directory) try std.fs.path.join(a, &.{ x, std.fs.path.basename(y) }) else x;
+            const right = if (ys.kind == .directory) try std.fs.path.join(a, &.{ y, std.fs.path.basename(x) }) else y;
+            return d.files(a, left, right);
+        }
+        d.multiple = true;
+        if (nested and !d.recurse) return d.out.print("Common subdirectories: {s} and {s}\n", .{ x, y });
+        const pair = [2]Io.File.INode{ xs.inode, ys.inode };
+        if ((try d.seen.getOrPut(d.alloc, pair)).found_existing) return;
+        defer _ = d.seen.remove(pair);
+        var l = try d.names(a, x);
+        var r = try d.names(a, y);
+        while (l.len != 0 or r.len != 0) {
+            const cmp = if (l.len == 0) std.math.Order.gt else if (r.len == 0) std.math.Order.lt else std.mem.order(u8, l[0], r[0]);
+            if (cmp == .eq) {
+                try d.compare(try std.fs.path.join(a, &.{ x, l[0] }), try std.fs.path.join(a, &.{ y, r[0] }), true);
+            } else if (d.mode == 0 or d.mode == 'n') {
+                try d.out.print("Only in {s}: {s}\n", .{ if (cmp == .lt) x else y, if (cmp == .lt) l[0] else r[0] });
+            }
+            if (cmp != .gt) l = l[1..];
+            if (cmp != .lt) r = r[1..];
+        }
+    }
+};
+
+pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var d = Diff{ .io = io, .alloc = alloc, .out = out };
+    defer d.seen.deinit(alloc);
+    var args = argv;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        for (args[0][1..]) |c| switch (c) {
+            'a', 'c', 'e', 'f', 'n' => d.mode = c,
+            'b', 'w' => d.blank = c,
+            'r' => {
+                d.recurse = true;
+                d.multiple = true;
+            },
+            'm' => d.multiple = true,
+            else => {
+                std.debug.print("Usage: diff [ -acefmnbwr ] file1 ... file2\n", .{});
+                return 1;
+            },
+        };
+        args = args[1..];
+    }
+    if (args.len < 2) return error.Usage;
+    const target = args[args.len - 1];
+    if (args.len > 2) {
+        const info = try Io.Dir.cwd().statFile(io, target, .{});
+        if (info.kind != .directory) return error.Usage;
+        d.multiple = true;
+    }
+    for (args[0 .. args.len - 1]) |path| d.compare(path, target, false) catch |err| {
+        if (err == error.WriteFailed or err == error.OutOfMemory) return err;
+        std.debug.print("diff: {s} {s}: {s}\n", .{ path, target, @errorName(err) });
+        if (!d.multiple) return 1;
+    };
+    return @intFromBool(d.changed);
+}
+
+test "diff prunes common ends and emits middle insertions and deletions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    const p = Pair{ .old = try lines(a, "a\nx\nb\nc\n", 0), .new = try lines(a, "a\nb\ny\nc\n", 0), .x = "left", .y = "right", .out = &w };
+    const edits = try changes(a, p.old, p.new);
+    for (edits) |c| try p.display(c, 0);
+    try std.testing.expectEqualStrings("2d1\n< x\n3a3\n> y\n", w.buffered());
+}

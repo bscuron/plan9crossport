@@ -1,0 +1,132 @@
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Args = []const [:0]const u8;
+
+fn starts(s: Str, prefix: Str) bool {
+    return std.mem.startsWith(u8, s, prefix);
+}
+
+const Form = struct {
+    const Tag = enum { refer, prefer, list, tped, dag, ideal, grap, chem, dformat, pic, tbl, eqn, man, ms, mm, bits, pictures };
+    tags: std.EnumSet(Tag) = .empty,
+
+    fn add(f: *Form, s: Str) void {
+        if (std.mem.find(u8, s, "$LIST") != null) f.tags.insert(.list);
+        if (std.mem.find(u8, s, "|reference") != null) f.tags.insert(.prefer);
+        if (!starts(s, ".")) return;
+        if (std.mem.eql(u8, s, ".P")) f.tags.insert(.mm);
+        if (starts(s, ".TH") and s.len >= 6) f.tags.insert(.man);
+        if (starts(s, ".begin ") and starts(std.mem.trimStart(u8, s[7..], " "), "dformat")) f.tags.insert(.dformat);
+        const requests = [_]struct { Str, Tag }{
+            .{ ".[", .refer }, .{ ".PP", .ms }, .{ ".LP", .ms }, .{ ".EQ", .eqn }, .{ ".TS", .tbl }, .{ ".PS", .pic }, .{ ".IS", .ideal }, .{ ".GS", .tped }, .{ ".G1", .grap }, .{ ".GD", .dag }, .{ ".cstart", .chem }, .{ ".BM", .bits }, .{ ".BP", .pictures }, .{ ".PI", .pictures },
+        };
+        for (requests) |r| if (starts(s, r[0])) f.tags.insert(r[1]);
+    }
+
+    fn print(f: *Form, out: *Io.Writer, names: Str, nroff: bool, dev: Str, options: usize) !void {
+        const t = f.tags;
+        var files = names;
+        if (t.contains(.refer)) {
+            try out.print("{s}{s}{s}| ", .{ if (t.contains(.list)) @as(Str, "refer -e ") else "refer ", files, if (t.contains(.list)) @as(Str, " ") else "" });
+            files = "";
+        } else if (t.contains(.prefer)) {
+            try out.print("cat {s}| prefer{s}| ", .{ files, if (nroff) @as(Str, " -n") else "" });
+            files = "";
+        }
+        for ([_]Tag{ .dag, .grap, .chem, .dformat }) |tag| if (t.contains(tag)) f.tags.insert(.pic);
+        for ([_]Tag{ .tped, .dag, .ideal, .grap, .chem, .dformat, .pic, .tbl }) |tag| {
+            if (!f.tags.contains(tag)) continue;
+            try out.print("{s} {s} | ", .{ if (tag == .ideal) "ideal -q" else @tagName(tag), files });
+            files = "";
+        }
+        if (t.contains(.eqn)) {
+            try out.print("{s} {s} {s} | ", .{ if (nroff) @as(Str, "neqn") else "eqn", dev, files });
+            files = "";
+        }
+        try out.writeAll(if (nroff) "nroff " else "troff ");
+        if (t.contains(.man)) try out.writeAll("-man") else if (t.contains(.ms)) try out.writeAll("-ms") else if (t.contains(.mm)) try out.writeAll("-mm");
+        if (t.contains(.bits)) try out.writeAll("-mbits");
+        if (t.contains(.pictures)) try out.writeAll(" -mpictures");
+        try out.writeByte(' ');
+        for (0..options) |_| try out.writeAll(" $1");
+        try out.print(" {s} {s}\n", .{ dev, files });
+    }
+};
+
+fn include(io: Io, a: std.mem.Allocator, out: *Io.Writer, source: Str, depth: usize) anyerror!bool {
+    if (source.len == 0 or (source[0] != '.' and source[0] != '\'')) {
+        try out.print("{s}\n", .{source});
+        return false;
+    }
+    var line = source;
+    var i: usize = 1;
+    while (i + 1 < source.len) : (i += 1) {
+        if (source[i - 1] != '\\' and starts(source[i..], "\\\"")) {
+            line = source[0..i];
+            break;
+        }
+    }
+    const body = std.mem.trimStart(u8, line[1..], " \t");
+    var parts = std.mem.tokenizeAny(u8, body, " \t");
+    const cmd = parts.next() orelse "";
+    const nx = std.mem.eql(u8, cmd, "nx");
+    if (nx or std.mem.eql(u8, cmd, "so")) {
+        if (depth >= 64) return error.IncludeDepth;
+        if (parts.next()) |path| _ = try scan(io, a, out, path, null, depth + 1);
+        return nx;
+    }
+    try out.print("{c}{s}\n", .{ source[0], body });
+    return false;
+}
+
+fn scan(io: Io, a: std.mem.Allocator, out: *Io.Writer, path: ?Str, form: ?*Form, depth: usize) anyerror!bool {
+    const file = if (path) |name| try Io.Dir.cwd().openFile(io, name, .{}) else Io.File.stdin();
+    defer if (path != null) file.close(io);
+    var buf: [4096]u8 = undefined;
+    var input = file.readerStreaming(io, &buf);
+    const r = &input.interface;
+    var record = Io.Writer.Allocating.init(a);
+    defer record.deinit();
+    while (true) {
+        record.clearRetainingCapacity();
+        const n = try r.streamDelimiterEnding(&record.writer, '\n');
+        if (r.seek != r.end) r.toss(1) else if (n == 0) break;
+        if (form) |f| f.add(record.written()) else if (try include(io, a, out, record.written(), depth)) return true;
+    }
+    return false;
+}
+
+pub fn run(io: Io, a: std.mem.Allocator, argv: Args, detect: bool, out: *Io.Writer) !u8 {
+    var args = argv;
+    var nroff = false;
+    var dev: Str = "";
+    var options: usize = 0;
+    while (detect and args.len > 0 and starts(args[0], "-")) {
+        if (std.mem.eql(u8, args[0], "-n")) nroff = true else if (std.mem.eql(u8, args[0], "-T")) dev = "-T" else options += 1;
+        args = args[1..];
+    }
+    var form = Form{};
+    for (0..@max(args.len, 1)) |i| {
+        if (try scan(io, a, out, if (args.len > 0) args[i] else null, if (detect) &form else null, 0)) break;
+    }
+    if (detect) {
+        var names = Io.Writer.Allocating.init(a);
+        defer names.deinit();
+        for (args, 0..) |name, i| {
+            if (i > 0) try names.writer.writeByte(' ');
+            try names.writer.writeAll(name);
+        }
+        try form.print(out, names.written(), nroff, dev, options);
+    }
+    return 0;
+}
+
+test "grap implies pic before tables and equations" {
+    var f = Form{};
+    for ([_]Str{ ".G1", ".TS", ".EQ", ".PP" }) |s| f.add(s);
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try f.print(&out, "a", false, "", 0);
+    try std.testing.expectEqualStrings("grap a | pic  | tbl  | eqn   | troff -ms   \n", out.buffered());
+}

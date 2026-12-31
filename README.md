@@ -12,9 +12,19 @@ zig-out/bin/9 cleanname -d /usr/local ../bin
 zig-out/bin/9 wc -lwrbc README.md
 ```
 
+The build installs the reference manuals in `man/` and the word list,
+units database and fortunes in `lib/`. Set `PLAN9` to use data from another
+installation. Without it, these three databases are built into the executable.
+
 The build installs a copy of the same executable under each command name.
 Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
 use the `.exe` suffix.
+
+For native Unix development, `sh tests/dev-build.sh` installs one executable
+and relative symlinks for all command names. Use a private build directory
+because the script replaces command files there. To choose a prefix and
+limit parallel jobs, run `sh tests/dev-build.sh zig-out -j1`. The underlying
+`zig build -Dcopies=false` emits the command list in `zig-out/commands`.
 
 With no arguments, `9` exits successfully. Built-in commands take priority.
 For other names it runs an external program with `PLAN9/bin` first on
@@ -23,19 +33,46 @@ are separate processes and require an installation of their own.
 
 | Command | Behavior |
 | --- | --- |
+| `rc [-c command] [script] [arg ...]` | Run batch commands with lists, functions, conditionals, loops, pipelines and file redirection |
+| `p [-lines] [file ...]` | Page text on the controlling terminal, with q and !command |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
 | `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
+| `man [-w] [section ...] name ...` | Find indexed pages. Prints source until troff is available, or paths with `-w` |
+| `soelim [file ...]` | Expand troff .so and .nx requests |
+| `doctype [-n] [file ...]` | Detect troff preprocessors and print a pipeline |
+| `lookman key ...` | Search manual keywords by prefix, intersecting results. Retains upstream status 1 |
+| `9.rc command [arg ...]` | Run with the same precedence as `9` |
+| `u command [arg ...]`, `u.rc command [arg ...]` | Search for host commands before Plan 9 commands |
 | `echo [-n] [text ...]` | Join arguments with spaces |
 | `basename [-d] path [suffix]` | Extract a filename or directory |
 | `cleanname [-d pwd] name ...` | Simplify slash-separated paths lexically |
 | `cat [file ...]` | Copy bytes in order |
 | `read [-m] [-n nlines] [file ...]` | Read one line by default, with status 1 on an empty read |
 | `uniq [-cdu] [-fields] [+bytes] [file]` | Filter adjacent matching newline-terminated records |
+| `tr [-cds] set1 [set2]` | Translate, delete or squeeze runes with ranges and octal or hex escapes |
 | `zerotrunc` | Copy standard input up to the first zero byte |
 | `cmp [-lsL] file1 file2 [offset1 [offset2]]` | Compare bytes with optional start offsets |
 | `comm [-123] file1 file2` | Merge sorted lines, suppressing selected columns. Use `-` for stdin |
 | `look [-dfinx] [-t c] [string] [file]` | Find matching keys in sorted lines or the embedded Plan 9 word list |
+| `fortune [file]` | Select a random newline-terminated record |
 | `join [options] file1 file2` | Join sorted records on matching fields |
+| `fmt [-j] [-i indent] [-l length] [files ...]` | Wrap paragraphs using rune counts and indentation |
+| `col [-bfx]` | Resolve reverse feeds, half lines, and overstrikes |
+| `sort [options] [files ...]` | Sort or check lines with numeric, text, month and field keys |
+| `pr [options] [files ...]` | Paginate files in columns with headers and line numbering |
+| `diff [-acefmnbwr] file1 ... file2` | Compare files or directory trees and emit changes or editing scripts |
+| `sed [-gln] [-e script] [-f scriptfile] [files ...]` | Apply editing commands, addresses, and substitutions |
+| `awk [-F fs] [-v name=value] [-f scriptfile] [program] [files ...]` | Execute pattern-action programs and process records |
+| `ed [-] [-o] [file]` | Edit lines with addresses, marks, substitutions and global commands |
+| `deroff [-wi_] [-m mode] [files ...]` | Strip troff requests and produce plain text or words |
+| `delatex [files ...]` | Extract words from TeX and LaTeX files |
+| `cb [-sj] [-l width] [files ...]` | Indent C source and optionally normalize spacing |
+| `tcs [-clsv] [-f from] [-t to] [files ...]` | Convert character sets with Plan 9 mapping tables |
+| `htmlfmt [-a] [-u url] [-c charset] [-l width] [files ...]` | Render HTML as wrapped text with optional URLs |
+| `spell [-abcvx] [-f dictionary] [files ...]` and `sprog [-abcCvx] [-f dictionary]` | Check roff text or one word per line with embedded American and British spelling tables. |
+| `dict [-Dk] [-d dict] [-c command] [word]` and `mkindex -d dict` | Search indexed dictionaries or generate headword offsets under `$dictpath` or `$PLAN9/dict`. Supports simple Russian, Webster, Roget, slang and movie records with partial formatting. |
+| `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
+| `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
 | `md5sum [file ...]` | Print an MD5 checksum per input |
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |
@@ -46,6 +83,11 @@ are separate processes and require an installation of their own.
 | `dd [-if file] [-of file] [-bs size] [-count n] [-conv list] ...` | Copy, reblock and convert records |
 | `du [-asfntuq] [-b blocksize] [file ...]` | Report disk use, byte counts, timestamps or qid paths |
 | `ls [-dlmnpqrstuFQ] [file ...]` | List files with Plan 9 quoting, ordering and metadata |
+| `lc [ls options] [file ...]` | List names in columns |
+| `mc [-] [-width] [-t] [file ...]` | Arrange lines in columns, defaulting to 80 characters |
+| `crop [-i n] [-x n] [-y n] [-r x0 y0 x1 y1] [-b r g b] [-c r g b] [-t x y] [file]` | Crop, pad or translate a Plan 9 image |
+| `resample [-x size] [-y size] [-a size] [file]` | Resize Plan 9 images using dimensions or percentages |
+| `nobs [file ...]` | Remove overstruck characters |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
 | `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
 | `gunzip [-ctvTD] [file ...]` | Extract or list gzip members with CRC checks |
@@ -63,25 +105,42 @@ are separate processes and require an installation of their own.
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |
+| `rm [-fr] [file ...]` | Remove files or empty directories. Refuse roots, `.` and `..` |
+| `test expression` | Evaluate string, numeric, file and time predicates. Plan 9 mode bits and console tests return false |
 | `touch [-c] [-t time] files ...` | Set modification time in seconds since the Unix epoch |
 | `mtime file ...` | Print modification times and names |
 | `fsize file ...` | Print file lengths, reporting zero for directories |
 | `cal [month] [year]` | Print a month or year with the 1752 calendar change |
 | `date [-un] [seconds]` | Print a local time, GMT time, or Unix timestamp |
 | `calendar [-yd] [-p days] [file ...]` | Select reminders for today, tomorrow, and the next working day over weekends |
+| `units [-v] [file]` | Convert dimensional expressions with the embedded units database or a custom file |
+| `graph [options]` | Generate plot instructions from data, including overlays and logarithmic scales |
+| `hoc [file ...] [-e expression]` | Evaluate floating point expressions, functions and control flow |
+| `dc [file]` | Run a reverse Polish desk calculator with decimal scales, registers and macros |
+| `bc [-cls] [file ...]` | Compile arithmetic expressions, loops and functions to dc or execute them with the math library |
+| `map projection [parameters] [-f features ...] [options]` | Select map feature files using MAPDIR |
+| `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
+| `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
+| `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
 | `unutf` | Print one hexadecimal value per rune on standard input |
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
+| `namespace` | Print the service directory, creating a private display namespace when needed |
+| `plumb` | Send framed messages to the plumber over 9P |
+| `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
+| `wintext` | Read an Acme body, 9term stream or tmux pane |
+| `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
+| `time command [arg ...]` | Report child CPU and elapsed time on standard error |
 
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret
 slashes using Plan 9 conventions. Diagnostics and exit codes can differ from
-upstream. Upstream `fsize` returns 1 even on success, and this port preserves that status.
+upstream. Upstream `fsize`, `route` and `mapd` return 1 even on success, and this port preserves that status.
 Windows uses inherited permissions and does not enforce `mkdir -m` mode bits.
 See [the source inventory](PORTING.md) for the full remaining scope.
 
@@ -99,13 +158,25 @@ zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls /
 zig-out/bin/9p -n -a 'unix!/path/to/socket' read file
 ```
 
-Without `-a`, set `NAMESPACE` and pass `service/path`. Automatic namespace
-creation from DISPLAY is pending. The client currently uses unauthenticated
+Without `-a`, pass `service/path`. Set `NAMESPACE` explicitly on Windows. On
+Unix, an unset `NAMESPACE` defaults to a private directory based on `DISPLAY`.nThe client currently uses unauthenticated
 attach only. Use it with trusted services. Authenticated mounts, descriptor
 passing, `con`, and long listings remain pending. The codec supports the
 base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
+
+`plan9.memdraw.Image` holds packed scanlines. `readmemimage` reads compressed
+or uncompressed Plan 9 images, including legacy depth headers.
+
+`plan9.draw` supplies half-open rectangles, clipping, replication, scanline
+sizes, channel descriptors and Plan 9 palette conversion.
+
+`plan9.geometry` provides homogeneous points, planes, quaternions,n4×4 matrices and transformation stacks.
+`invertmat` returns the determinant and leaves the adjoint for singular input.
+
+`plan9.Bin` groups aligned allocations for release with `binfree`. Use
+`binalloc` and `bingrow` with the zero-fill flag when initializing new bytes.
 
 The build exports the `plan9` module rooted at `src/plan9.zig`. It includes
 an intrusive AVL tree, filename completion, extensible strings, rune I/O,

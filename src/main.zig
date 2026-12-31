@@ -13,14 +13,24 @@ pub fn main(init: std.process.Init) !u8 {
     const alloc = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(alloc);
     var buf: [8192]u8 = undefined;
-    var stdout: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    var stdout: Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
     const out = &stdout.interface;
-    const name = if (argv.len > 0) std.fs.path.stem(argv[0]) else "";
-    const command = std.meta.stringToEnum(Command, name);
-    const args = if (argv.len > 0) argv[1..] else argv;
+    const file_name = if (argv.len > 0) std.fs.path.basename(argv[0]) else "";
+    const name = if (@import("builtin").os.tag == .windows) std.fs.path.stem(file_name) else file_name;
+    var command = std.meta.stringToEnum(Command, name);
+    var args = if (argv.len > 0) argv[1..] else argv;
+    const invoked = if (command == null and args.len > 0) std.meta.stringToEnum(Command, args[0]) else command;
+    if (invoked == .u or invoked == .@"u.rc" or invoked == .@"9.rc") {
+        const sub = if (command == null) args[1..] else args;
+        if (invoked != .@"9.rc") return @import("launcher.zig").external(init, argv[0], sub, true);
+        if (sub.len == 0) return 0;
+        if (std.meta.stringToEnum(Command, sub[0]) == null) return @import("launcher.zig").external(init, argv[0], sub, false);
+        args = sub;
+        command = null;
+    }
     if (command == null and eq(name, "9")) {
         if (args.len == 0) return 0;
-        if (std.meta.stringToEnum(Command, args[0]) == null) return @import("launcher.zig").external(init, argv[0], args);
+        if (std.meta.stringToEnum(Command, args[0]) == null) return @import("launcher.zig").external(init, argv[0], args, false);
     }
     const status = dispatch(init.io, init.gpa, init.environ_map, command, args, out) catch |err| {
         if (err == error.Usage) {
@@ -44,11 +54,30 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         break :blk std.meta.stringToEnum(Command, argv[0]) orelse return error.Usage;
     };
     switch (cmd) {
+        .u, .@"u.rc", .@"9.rc" => return error.Usage,
         .usage, .getflags => return @import("flags.zig").run(io, alloc, env, cmd, args, out),
+        .man, .lookman => return @import("manual.zig").run(io, alloc, env.get("PLAN9"), cmd == .lookman, args, out),
+        .soelim, .doctype => return @import("roff.zig").run(io, alloc, args, cmd == .doctype, out),
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
-        .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, args, out),
+        .namespace => return @import("namespace.zig").run(io, alloc, user, env, args, out),
+        .plumb => return @import("plumb.zig").run(io, alloc, user, env, args),
+        .acmeevent => return @import("acme.zig").run(io, out),
+        .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
+        .label, .awd => return @import("label.zig").run(io, alloc, env, args, cmd == .awd),
+        .rc => return @import("rc.zig").run(io, alloc, env, args, out),
+        .p => return @import("pager.zig").run(io, alloc, env, args, out),
+        .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, env.get("DISPLAY"), args, out),
+        .astro => return @import("astro.zig").run(io, alloc, env, args, out),
         .date => return @import("calendar.zig").date(io, env.get("timezone"), args, out),
         .calendar => return @import("calendar.zig").calendar(io, env, args, out),
+        .units => return @import("units.zig").run(io, alloc, env.get("PLAN9"), args, out),
+        .graph => return @import("graph.zig").run(io, alloc, args, out),
+        .hoc => return @import("hoc.zig").run(io, alloc, args, out),
+        .bc => return @import("bc.zig").run(io, alloc, env, args, out),
+        .map => return @import("map/map.zig").wrapper(io, alloc, env, args, out),
+        .mapd => return @import("map/map.zig").run(io, alloc, env, args, out),
+        .route => return @import("map/route.zig").run(args, out),
+        .dc => return @import("dc.zig").run(io, alloc, env, args, out),
         .cal => return @import("calendar.zig").cal(io, env.get("timezone"), args, out),
         .seq => return @import("seq.zig").run(args, out),
         .ascii => return @import("ascii.zig").run(args, out),
@@ -93,17 +122,38 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
                 try out.print("{s}\n", .{clean(path)});
             }
         },
+        .rm => return fs.rm(io, args),
+        .@"test" => return @import("testcmd.zig").run(io, args),
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
         .read => return @import("lines.zig").read(io, args, out),
         .uniq => return @import("lines.zig").uniq(io, args, out),
+        .tr => return @import("tr.zig").run(io, alloc, args, out),
         .zerotrunc => {
             var buf: [4096]u8 = undefined;
             var input = Io.File.stdin().readerStreaming(io, &buf);
             _ = try input.interface.streamDelimiterEnding(out, 0);
         },
         .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
-        .look => return @import("look.zig").run(io, args, out),
+        .look => return @import("look.zig").run(io, alloc, env.get("PLAN9"), args, out),
+        .fortune => return @import("fortune.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .join => return @import("join.zig").run(io, args, out),
+        .fmt => return @import("fmt.zig").run(io, alloc, env.get("tabstop"), args, out),
+        .col => return @import("col.zig").run(io, alloc, args, out),
+        .sort => return @import("sort.zig").run(io, alloc, env.get("TMPDIR") orelse env.get("TEMP") orelse ".", args, out),
+        .pr => return @import("pr.zig").run(io, alloc, env.get("timezone"), args, out),
+        .diff => return @import("diff.zig").run(io, alloc, args, out),
+        .sed => return @import("sed.zig").run(io, alloc, args, out),
+        .awk => return @import("awk.zig").run(io, alloc, args, out),
+        .ed => return @import("ed.zig").run(io, alloc, env, args, out),
+        .deroff => return @import("deroff.zig").run(io, alloc, args, out),
+        .delatex => return @import("delatex.zig").run(io, alloc, args, out),
+        .cb => return @import("cb.zig").run(io, alloc, args, out),
+        .tcs => return @import("tcs.zig").run(io, alloc, args, out),
+        .htmlfmt => return @import("htmlfmt.zig").run(io, alloc, args, out),
+        .spell, .sprog => return @import("spell.zig").run(io, alloc, args, out, cmd == .spell),
+        .dict, .mkindex => return @import("dict.zig").run(io, alloc, env, args, out, cmd == .mkindex),
+        .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
+        .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {
             if (args.len == 0) return 0;
             const seconds = fs.number(args[0], 10);
@@ -114,6 +164,16 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .dd => return @import("dd.zig").run(io, alloc, args, out),
         .du => return @import("du.zig").run(io, alloc, args, out),
         .ls => return @import("ls.zig").run(io, alloc, env.get("timezone"), args, out),
+        .mc, .lc => return @import("columns.zig").run(io, alloc, env.get("timezone"), cmd == .lc, args, out),
+        .crop => return @import("crop.zig").run(io, alloc, args, out),
+        .resample => return @import("resample.zig").run(io, alloc, args, out),
+        .nobs => {
+            const sed_args = try alloc.alloc([:0]const u8, args.len + 1);
+            defer alloc.free(sed_args);
+            sed_args[0] = "s/.\x08//g";
+            @memcpy(sed_args[1..], args);
+            return @import("sed.zig").run(io, alloc, sed_args, out);
+        },
         .file => return @import("file.zig").run(io, alloc, args, out),
         .gzip, .gunzip => return @import("gzip.zig").run(io, alloc, env.get("timezone"), cmd == .gunzip, args, out),
         .tar => return @import("tar.zig").run(io, alloc, env.get("timezone"), args, out),

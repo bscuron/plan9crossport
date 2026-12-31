@@ -18,7 +18,7 @@ compare() {
     cmp "$tmp/referr" "$tmp/err"
     actual=0
     "$(dirname "$nine")/$cmd" "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err" || actual=$?
-    test "$expected" = "$actual"
+    test "$expected" = "$actual" || { echo "direct $cmd returned $actual, expected $expected" >&2; exit 1; }
     cmp "$tmp/ref" "$tmp/got"
     cmp "$tmp/referr" "$tmp/err"
 }
@@ -27,8 +27,49 @@ test "$(PLAN9="$tmp" "$nine" sh -c 'echo "$PLAN9 ${PATH%%:*}"')" = "$tmp $tmp/bi
 actual=0
 "$nine" sh -c 'exit 23' || actual=$?
 test "$actual" = 23
+compare u sh -c 'echo ok'
+test "$("$(dirname "$nine")/9.rc" echo ok)" = ok
+test "$(PLAN9="$tmp" "$nine" u.rc sh -c 'echo "${PATH##*:}"')" = "$tmp/bin"
 compare echo -n a '' b
 compare echo
+(
+    export PLAN9="$(cd "$ref/.." && pwd)"
+    compare man -w echo 9p
+    compare man -w 1 basename
+    compare lookman unicode
+    compare lookman file system
+    export PATH="$PLAN9/bin:$PATH"
+    compare doctype man/man1/echo.1
+    printf ".G1\n.EQ\n.TS\n.PP\n" > "$tmp/lines"
+    compare doctype -n "$tmp/lines"
+    printf ".so %s\n.nx %s\nignored\n" "$tmp/lines" "$tmp/lines" > "$tmp/created"
+    compare soelim "$tmp/created"
+    rm -f "$tmp/created"
+)
+compare rc -c 'echo hello | cat'
+compare rc -c 'x=(a b); echo $x $#x $x(2)'
+compare rc -c 'fn f { echo $1 }; for(i in a b) f $i'
+compare rc -c 'if (~ a a) echo yes; if not echo no'
+compare rc -c 'echo hello > $1; echo there >> $1; cat < $1' "$tmp/lines"
+compare rc -c 'exit 2'
+compare rc -c 'x=`{echo a b}; echo $#x $x; echo `{echo hello | cat}'
+compare rc -c 'cd /; pwd'
+compare rc -c 'shift; echo $*' a b c
+(
+    export PLAN9="$(cd "$ref/.." && pwd)"
+    export PATH="$PLAN9/bin:$PATH"
+    printf "aa\nbb\nc\nd\ne\n" > "$tmp/lines"
+    compare mc -6 "$tmp/lines"
+    compare lc README.md build.zig
+    printf "xx\bZ\n" > "$tmp/lines"
+    compare nobs "$tmp/lines"
+)
+(
+    export NAMESPACE="$tmp/directory"
+    compare namespace
+    unset NAMESPACE DISPLAY
+    compare namespace
+)
 compare zerotrunc
 compare read
 compare read -m
@@ -186,12 +227,30 @@ rm "$tmp/created"
 compare wc -lwrbc
 compare wc -rb "$tmp/input" src/main.zig
 compare sleep 0
+compare time
+"$nine" time /bin/echo timed > "$tmp/got" 2> "$tmp/err"
+test "$(cat "$tmp/got")" = timed
+grep -q "r .* /bin/echo timed" "$tmp/err"
 compare fsize . "$tmp/input"
 compare mtime "$tmp/input"
 "$nine" mkdir -pm700 "$tmp/d/sub"
 test -d "$tmp/d/sub"
 test "$(find "$tmp/d" -perm 0700 | wc -l)" -eq 2
 compare mkdir -p "$tmp/d/sub"
+compare rm -f "$tmp/absent"
+compare test 010 -eq 0x8
+compare test ! -d "$tmp/input" -a -s "$tmp/input"
+compare test -e "$tmp/absent" -o -r "$tmp/input"
+compare test -n x -a "(" -z "" -o -f . ")"
+compare test -w "$tmp/input"
+compare test -x .
+compare test "$tmp/input" -ot "$tmp/input"
+compare test bad operator
+mkdir "$tmp/remove"
+ln -s "$tmp/d" "$tmp/remove/link"
+"$nine" rm -r "$tmp/remove"
+test ! -e "$tmp/remove"
+test -d "$tmp/d/sub"
 if "$nine" mkdir "$tmp/d" 2>/dev/null; then exit 1; fi
 if "$nine" touch -c "$tmp/created" 2>/dev/null; then exit 1; fi
 test ! -e "$tmp/created"
@@ -230,6 +289,48 @@ compare date -u 0
 compare date -u 951782400
 compare date -u -- -1
 compare calendar -ydp 10 "$tmp/input"
+printf "inch\\ncm\\n3 meters²\\ncm²\\n32 °F\\n°C\\n" > "$tmp/input"
+compare units -v
+compare units src/data/units
+printf "1 2 start\\n10 200 end\\n" > "$tmp/input"
+compare graph -x l -y l -g 1
+printf "0 1 2\\n1 2 3\\n2 4 8\\n" > "$tmp/input"
+compare graph -o 2 -m -1 -p rb
+compare hoc -e "x=2" -e "x^3" -e "_+1"
+compare hoc -e "func fac(n) if(n<=1) return 1 else return n*fac(n-1)" -e "fac(10)"
+compare hoc -e "for(i=1;i<=3;i++) print i"
+printf "10k 3vp 1 3/p 1.5 2^p 2 _3^p 2 3%%p\\n" > "$tmp/input"
+compare dc
+printf "[la1+dsa*pla10>y]sy\\n0sa1\\nlyx\\n" > "$tmp/input"
+compare dc
+printf "x=2; x^3\\nfor(i=1;i<5;i++) print i\\n" > "$tmp/input"
+compare bc
+compare bc -c
+compare bc -s
+printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
+compare bc -l
+compare bc -cl
+printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
+compare mapd rectangular 0 -m -b -g -t -
+compare mapd mercator -m -g 30 -l -40 40 -70 70 -b -o 60 30 5 -u -
+compare mapd orthographic -m -g
+printf 'o\nra -8192 -8192 8192 8192\n:cross\nm -10 0\nv 10 0\nm 0 -10\nv 0 10\ncl\n' > "$tmp/created"
+printf '0 0 :cross\n10 20 !cross 2\n12 8 :unknown\n' > "$tmp/input"
+compare mapd rectangular 0 -m -g -b -y "$tmp/created" -t -
+printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
+compare mapd albers 28 45 -m -g 30 -b -t -
+compare mapd mecca 30 -m -g
+compare mapd guyou -m -g -b -t -
+compare mapd square -m -g -b -t -
+compare mapd hex -m -g 30 -b
+compare mapd tetra -m -g 30 -b
+printf '2024 4 8 0 0\n40 74 0\n' > "$tmp/input"
+compare astro -dl
+compare astro -djpl
+compare astro -dlsmop
+compare astro -dl -e sun moon
+compare astro -dlo
+compare astro -dl -c 2 -C .25
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
@@ -259,6 +360,9 @@ compare comm - "$tmp/created"
 compare comm -11 -2 "$tmp/input" "$tmp/created"
 compare comm -3 "$tmp/input" "$tmp/created"
 
+printf "only one\nignored" > "$tmp/lines"
+compare fortune "$tmp/lines"
+compare fortune "$tmp/missing"
 compare look aardv
 compare look -x AARDVARK
 printf 'a\nA-b\nabacus\nb\nc\n' > "$tmp/created"
@@ -289,3 +393,218 @@ compare join -a1 -a2 -e NA -o 0,1.2,2.2 - "$tmp/created"
 printf 'one:a\ntwo:a\nthree:b\n' > "$tmp/input"
 printf 'a:x\nb:y\nc:z\n' > "$tmp/created"
 compare join -t: -1 2 -a2 -o 0 1.1 2.2 "$tmp/input" "$tmp/created"
+
+printf 'Foo12\na.b\nother\nfoo23' > "$tmp/input"
+printf '^foo[0-9]+$\n*a.b\n' > "$tmp/created"
+compare grep -in '^foo[0-9]+$'
+compare grep -e 'foo' -e 'other'
+compare grep -ivf "$tmp/created" "$tmp/input"
+compare grep -n '*a.b' "$tmp/input" "$tmp/created"
+compare grep -cl 'Foo' "$tmp/input" "$tmp/created"
+compare grep -L 'notfound' "$tmp/input" "$tmp/created"
+compare grep -q 'Foo'
+compare grep -hvn 'other' "$tmp/input" "$tmp/created"
+
+printf '日本 語\nother   text\n\n\tfoo\n    bar\n\n\nend' > "$tmp/input"
+compare fmt -l 10
+compare fmt -ji 2 -w8 "$tmp/input" "$tmp/input"
+tabstop=4 compare fmt -i3 -l20
+
+printf 'ab\r12\b3\tword\n\0337xy\nmore\0339half\0338next\n' > "$tmp/input"
+compare col
+compare col -bx
+compare col -f
+
+printf 'Zulu:9\nalpha:10\nBeta:-2\nalpha:2\nZulu:9\n' > "$tmp/input"
+compare sort
+compare sort -ur
+compare sort -f -t: -k2,2n -k1,1
+compare sort -l2 -T "$tmp" -t: +1nr -2
+compare sort -c
+printf 'Apr\nJAN\nmar\nOCT\nunknown\n' > "$tmp/input"
+compare sort -M
+printf '1e3\n3.4\n-23\n0\n.123\n0.003\n' > "$tmp/input"
+compare sort -g
+compare sort -n
+printf 'aabbbcλλ日本\n' > "$tmp/input"
+compare tr 'a-c' 'A-C'
+compare tr -d 'a-c'
+compare tr -ds 'b' 'acλ'
+compare tr -cs 'a-c' '\012'
+compare tr -s 'a-c\x03bb' 'XY'
+compare tr -cd '日λ'
+
+printf 'a\nb\nc\nd\ne\n' > "$tmp/input"
+printf 'A\nB\nC\n' > "$tmp/created"
+compare pr -t -2b
+compare pr -t -a2 -s:
+compare pr -t -n:2 -o3
+compare pr -l12 -h title "$tmp/input"
+compare pr -t -l3 -2 -s:
+compare pr -tm "$tmp/input" "$tmp/created"
+
+printf 'a\nb\nx\ny\nz\n' > "$tmp/input"
+printf 'a\nc\nd\nx\nz\nend\n' > "$tmp/created"
+compare diff "$tmp/input" "$tmp/created"
+for option in -m -n -e -f -a -c; do
+    compare diff "$option" "$tmp/input" "$tmp/created"
+done
+printf ' a  b\n\tc\n' > "$tmp/input"
+printf ' a\tb \n c\n' > "$tmp/created"
+compare diff -b "$tmp/input" "$tmp/created"
+compare diff -w "$tmp/input" "$tmp/created"
+
+printf 'one\ntwo\nthree\nFOUR\naab ab\n' > "$tmp/input"
+compare sed -n '2,4p'
+compare sed '1d; $s/(a+)(b)/\2-\1/g'
+compare sed -n '/two/,/FOUR/{ p; =; }'
+compare sed -g 's/[aeiou]/X/'
+compare sed 'y/oe/OE/'
+compare sed -n '1h; 2,3H; 4{ x; p; }'
+compare sed -n 'N; s/\n/:/p'
+compare sed -e '1q' "$tmp/input"
+compare sed -n -e 's/o/O/g; t print' -e 'd' -e ':print; p'
+compare sed '2a\
+appended'
+compare sed '2,4c\
+changed'
+
+printf 'red 3\nblue 2\nred 9\n' > "$tmp/input"
+compare awk '{ print NR, NF, $1, $2 * 3 }'
+compare awk '/red/ {sum += $2} END {print sum}'
+compare awk -v start=2 'NR>=start {print $NF}'
+compare awk 'BEGIN {OFS=":"} {a[$1]+=$2} END {print a["red"],a["blue"]}'
+compare awk 'function square(x) {return x*x} {printf "%s=%03d\n",$1,square($2)}'
+compare awk '{gsub(/e/,"E",$1); print}'
+compare awk '$1 ~ /^b/,$2 == 9'
+compare awk 'BEGIN {for(i=0;i<4;i++) print i^2}'
+compare awk 'BEGIN{print length("abc"),substr("12345",2,3),index("abc","c")}'
+compare awk 'BEGIN{n=split("x:y:z",t,":"); print n,t[2]}'
+
+printf 'a\nred\nblue\nred\n.\n1ka\ng/red/s/r/R/\n,p\nu\n\047ap\nQ\n' > "$tmp/input"
+compare ed -
+printf 'a\none\ntwo\nthree\n.\n1,2t3\n,n\n2,3m0\n1,2j\n,p\n=\nQ\n' > "$tmp/input"
+compare ed
+printf 'one\ntwo\nthree\n' > "$tmp/created"
+printf '/two/p\n?one?p\n1,2d\np\nq\nq\n' > "$tmp/input"
+compare ed "$tmp/created"
+
+cat > "$tmp/input" <<'ROFF'
+.TH NAME 1
+.SH NAME
+.B bold words
+.I italic
+.PP
+Hello, world. \fIThis\fP example shows an_object and co\%operate.
+.EQ
+delim $$
+.EN
+inline $ignored$ equation
+.PS
+box "drawing title"
+.PE
+ROFF
+compare deroff
+compare deroff -w
+compare deroff -_
+compare deroff -ms
+
+cat > "$tmp/input" <<'TEX'
+\documentclass[letter]{article}
+\begin{document}
+A hy\-phen isn't ABC test@example.com \(hidden\) word % ignored
+\cite{ignored} \textbf{printed} \verb+ignored text+
+\end{document}
+TEX
+compare delatex
+compare delatex "$tmp/input" "$tmp/input"
+
+cat > "$tmp/input" <<'CSOURCE'
+#include <u.h>
+int f(int a,int b){if(a){x=1;y=2;}else{x=3;}return a+b;}
+void g(){puts("};");return;}
+CSOURCE
+compare cb
+compare cb -s
+compare cb -j "$tmp/input"
+printf '%11s %11d %11d %11d %11d ' k8 0 0 6 4 > "$tmp/input"
+printf 'abcdefabcdefabcxyzabcxyz' >> "$tmp/input"
+compare crop -i 1
+compare crop -r -1 -1 9 7 -b 255 255 255
+"$nine" crop -t 1 1 < "$tmp/input" > "$tmp/lines"
+compare crop -x 1 "$tmp/lines"
+compare resample -x 3
+compare resample -a 150%
+compare resample -x 9 -y 7 "$tmp/lines"
+
+printf 'abc\200\351\n' > "$tmp/input"
+compare tcs -f windows-1252
+compare tcs -f iso-8859-1 -t html
+compare tcs -l
+compare tcs -lv
+printf 'café 日本語 中文\n' > "$tmp/input"
+for charset in unicode-be unicode-le utf1 big5 ujis jis-kanji ms-kanji gb2312 euc-k ascii html; do
+    compare tcs -s -t "$charset"
+done
+printf '&eacute; &amp; &#x65e5; &#26412;\n' > "$tmp/input"
+compare tcs -f html
+
+cat > "$tmp/input" <<'HTML'
+<html><head><title>Stuff</title></head><body>
+<h1>Hello</h1><p>First <b>bold</b> word &amp; such.<br>Next.</p>
+<p>Second <a href="link">link</a>. Test<img src="pic" alt="alt">.</p>
+<hr><ul><li>One</li><li>Two</li></ul><p>End</p>
+<div>A</div><div>B</div>
+<table><tr><td>C</td><td>D</td></tr></table>
+<pre>abc  def
+ ghi</pre>tail</body></html>
+HTML
+compare htmlfmt
+compare htmlfmt -a
+compare htmlfmt -l 15
+compare htmlfmt -u https://host/dir/page
+printf 'data\000with\nbytes' > "$tmp/input"
+: > "$tmp/created"
+compare plumb -p "$tmp/created" -i
+test ! -s "$tmp/created"
+compare plumb -p "$tmp/absent" text
+compare plumb -i file
+
+printf 'MI1 2 0 1 好\nMX7 7 10 0 \nMX3 7 0 4 test\nMA0 3 0 3 a b\nML0 5 0 5 f:#12\n' > "$tmp/input"
+compare acmeevent
+for event in 'MX0 2 0 256 ' 'MX0 2 0 2 x' 'MX0 2 a' 'MX0 2 0 2 xy'; do
+    printf %s "$event" > "$tmp/input"
+    compare acmeevent
+done
+printf 'words\nspelling\nmisspelled\nwrongg\n123rd\nking\nrunning\nhello\ncolour\ncolor\n' > "$tmp/input"
+compare sprog -v
+compare sprog -C
+compare sprog -b
+compare spell
+printf '1:2:cat\n1:3:zzxxxyyy\n' > "$tmp/input"
+compare sprog -a
+(
+    unset winid text9term TMUX
+    compare wintext
+)
+compare awd -bad
+(
+    export dictpath="$tmp"
+    trap 'rm -f "$tmp/re" "$tmp/reindex" "$tmp/pgw" "$tmp/pgwindex" "$tmp/roget" "$tmp/rogetindex"' EXIT
+    printf 'cat\tcat definition\ndog\tdog definition\n' > "$tmp/re"
+    printf 'cat\t0\ncat\t0\ndog\t19\n' > "$tmp/reindex"
+    printf '<p><hw>Cat</hw> animal <sn>1</sn> <def>A cat.</def></p>\n<p><hw>Dog</hw> another </p>\n' > "$tmp/pgw"
+    printf 'cat\t0\ndog\t56\n' > "$tmp/pgwindex"
+    printf '1. Existence. -- N. existence; being.\n2. Truth. -- N. truth; fact.\n' > "$tmp/roget"
+    printf 'existence\t0\ntruth\t38\n' > "$tmp/rogetindex"
+    compare dict -d pgw -k
+    compare dict -d roget -k
+    for d in re roget pgw; do
+        compare dict -d "$d" -c '/.*/H'
+        compare dict -d "$d" -c '/.*/A'
+        compare dict -d "$d" '.*'
+    done
+    printf '/cat/\n\n.+p\n' > "$tmp/input"
+    compare dict -d re
+    test "$("$nine" mkindex -d re)" = "$(printf '0\tcat\n19\tdog\n')"
+)

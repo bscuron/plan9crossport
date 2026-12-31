@@ -3,10 +3,10 @@ const Io = std.Io;
 const epoch = std.time.epoch;
 const Str = []const u8;
 const Args = []const [:0]const u8;
-const months = [_]Str{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+pub const months = [_]Str{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
 const heading = " S  M Tu  W Th  F  S";
 
-const Zone = struct {
+pub const Zone = struct {
     offset: i32 = 0,
     name: [3]u8 = "GMT".*,
 
@@ -17,7 +17,7 @@ const Zone = struct {
     }
 
     // Like lib9, use the initial block of 32-bit transitions in TZif v1 and v2.
-    fn lookup(data: Str, seconds: i64) Zone {
+    pub fn lookup(data: Str, seconds: i64) Zone {
         if (data.len < 44 or !std.mem.startsWith(u8, data, "TZif") or (data[4] != 0 and data[4] != '2')) return .{};
         const times: usize = std.mem.readInt(u32, data[32..36], .big);
         const types: usize = std.mem.readInt(u32, data[36..40], .big);
@@ -190,6 +190,14 @@ pub fn date(io: Io, zone_path: ?Str, argv: Args, out: *Io.Writer) !u8 {
         return 0;
     }
     const zone: Zone = if (gmt) .{} else Zone.local(io, zone_path, now);
+    return formatDate(now, zone, out);
+}
+
+pub fn writeDate(io: Io, zone_path: ?Str, now: i64, out: *Io.Writer) !void {
+    _ = try formatDate(now, Zone.local(io, zone_path, now), out);
+}
+
+fn formatDate(now: i64, zone: Zone, out: *Io.Writer) !u8 {
     const civil = Civil.fromSeconds(now, zone);
     // lib9's asctime emits only 19xx or 20xx, even for post-2099 dates.
     const year = @as(i64, if (civil.year >= 2000) 2000 else 1900) + @mod(civil.year, 100);

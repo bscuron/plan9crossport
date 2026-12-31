@@ -1,0 +1,248 @@
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn any(s: Str, set: []const Str) bool {
+    for (set) |key| if (eq(s, key)) return true;
+    return false;
+}
+fn word(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 128;
+}
+
+const Token = struct {
+    text: Str,
+    gap: Str,
+    kind: enum { atom, comment, directive, operator },
+};
+
+fn scan(a: Allocator, input: Str) ![]Token {
+    var tokens: std.ArrayList(Token) = .empty;
+    var i: usize = 0;
+    while (i < input.len) {
+        const start = i;
+        while (i < input.len and std.ascii.isWhitespace(input[i])) i += 1;
+        if (i == input.len) break;
+        const begin = i;
+        const rest = input[begin..];
+        const c = input[i];
+        i += 1;
+        var kind: @FieldType(Token, "kind") = .operator;
+        if (c == '#' or std.mem.startsWith(u8, rest, "//")) {
+            kind = if (c == '#') .directive else .comment;
+            while (i < input.len) : (i += 1) {
+                if (input[i] == '\n' and input[i - 1] != '\\') break;
+            }
+        } else if (std.mem.startsWith(u8, rest, "/*")) {
+            kind = .comment;
+            i = if (std.mem.find(u8, rest[2..], "*/")) |end| begin + end + 4 else input.len;
+        } else if (c == '"' or c == '\'') {
+            kind = .atom;
+            while (i < input.len) {
+                const next = input[i];
+                i += 1;
+                if (next == c) break;
+                if (next == '\\' and i < input.len) i += 1;
+            }
+        } else if (word(c)) {
+            kind = .atom;
+            while (i < input.len and word(input[i])) i += 1;
+        } else {
+            for ([_]Str{ "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--", "->" }) |op| {
+                if (std.mem.startsWith(u8, rest, op)) {
+                    i = begin + op.len;
+                    break;
+                }
+            }
+        }
+        try tokens.append(a, .{ .text = input[begin..i], .gap = input[start..begin], .kind = kind });
+    }
+    return tokens.items;
+}
+
+fn control(s: Str) bool {
+    return any(s, &.{ "if", "for", "while", "switch" });
+}
+fn dataType(s: Str) bool {
+    return any(s, &.{ "int", "float", "double", "long", "short", "char", "unsigned" });
+}
+fn binary(s: Str, prev: Str) bool {
+    if (any(s, &.{ "*", "&", "-" })) return prev.len > 0 and !dataType(prev) and !eq(prev, "return") and (word(prev[0]) or any(prev, &.{ ")", "]" }));
+    return any(s, &.{ "+", "/", "%", "|", "^", "=", "<", ">", "?", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||" });
+}
+
+const Style = struct {
+    strict: bool = false,
+    join: bool = false,
+    limit: usize = 2048,
+
+    fn format(style: Style, a: Allocator, input: Str, w: *Io.Writer) !void {
+        const tokens = try scan(a, input);
+        var depth: usize = 0;
+        var extra: usize = 0;
+        var parens: usize = 0;
+        var do_depth: std.ArrayList(usize) = .empty;
+        var cond = false;
+        var in_case = false;
+        var conditional = false;
+        var column: usize = 0;
+        var prev: Str = "";
+        var prev_binary = false;
+        var break_line = false;
+        var more_tabs = false;
+        var previous_function = false;
+        for (tokens, 0..) |t, index| {
+            const s = t.text;
+            const next = if (index + 1 < tokens.len) tokens[index + 1].text else "";
+            const newlines = std.mem.countScalar(u8, t.gap, '\n');
+            const gap = t.gap[0 .. std.mem.findScalar(u8, t.gap, '\n') orelse t.gap.len];
+            const op = binary(s, prev) or (eq(s, ":") and conditional);
+            const brace = eq(s, "{");
+            const closing = eq(s, "}");
+            const case = any(s, &.{ "case", "default" });
+            const continued = newlines > 0 and !break_line and depth > 0 and !closing and !brace and !eq(prev, "else") and !eq(prev, "do");
+            var split = break_line or newlines != 0;
+            if (continued and style.join) split = false;
+            if (style.strict and brace and depth > 0 and eq(prev, ")")) split = false;
+            if (closing) {
+                depth -|= 1;
+                extra = 0;
+                split = true;
+            }
+            if (t.kind == .comment and newlines == 0 and !eq(prev, "{")) split = false;
+            if (split and column != 0) {
+                if (break_line or !style.strict) try w.writeAll(gap);
+                try w.writeByte('\n');
+                if (previous_function) try w.writeAll("\n\n") else if (newlines > 1) try w.splatByteAll('\n', newlines - 1);
+                column = 0;
+            }
+            if (more_tabs and !brace and !eq(s, "if") and !closing) extra += 1;
+            more_tabs = false;
+            previous_function = false;
+            break_line = false;
+            const indent = if (t.kind == .directive) 0 else (depth + extra) -| @as(usize, @intFromBool(case));
+            var spacing: Str = "";
+            if (column != 0) {
+                spacing = if (newlines != 0) " " else gap;
+                if (eq(prev, "}") and any(s, &.{ "else", "while" })) spacing = " ";
+                if (style.strict) {
+                    if (dataType(prev) and parens == 0 and !dataType(s) and !eq(s, ")")) spacing = "\t" else if (control(prev) or any(prev, &.{ "else", "do", ",", ";" }) or op or prev_binary or brace) spacing = " " else if (any(s, &.{ ";", ",", ")", "]", "." }) or any(prev, &.{ "(", "[", ".", "->" })) spacing = "";
+                }
+                if (column + s.len + spacing.len > style.limit and spacing.len != 0 and column > indent * 8 + 4) {
+                    try w.writeByte('\n');
+                    try w.splatByteAll('\t', indent);
+                    try w.writeAll("    ");
+                    column = indent * 8 + 4;
+                    spacing = "";
+                }
+            } else {
+                try w.splatByteAll('\t', indent);
+                column = indent * 8;
+                if (continued and !style.join) {
+                    try w.writeAll("    ");
+                    column += 4;
+                    if (style.strict and op) spacing = " ";
+                }
+            }
+            try w.writeAll(spacing);
+            try w.writeAll(s);
+            column += spacing.len + s.len;
+            if (case) in_case = true;
+            if (eq(s, "?")) conditional = true;
+            if (eq(s, "(")) {
+                if (parens == 0) cond = control(prev);
+                parens += 1;
+            } else if (eq(s, ")")) {
+                parens -|= 1;
+                if (parens == 0) {
+                    if (style.strict and depth == 0 and eq(next, "{")) break_line = true;
+                    if (cond and !eq(next, "{") and !eq(next, ";") and (style.strict or (index + 1 < tokens.len and std.mem.findScalar(u8, tokens[index + 1].gap, '\n') != null))) {
+                        break_line = true;
+                        more_tabs = true;
+                    }
+                    cond = false;
+                }
+            } else if (brace) {
+                depth += 1;
+                if (eq(prev, "do")) try do_depth.append(a, depth);
+                break_line = true;
+            } else if (closing) {
+                const loop = do_depth.getLastOrNull() == depth + 1;
+                if (loop) _ = do_depth.pop();
+                break_line = !any(next, &.{ ";", ",", "else" }) and !(loop and eq(next, "while"));
+                previous_function = style.strict and depth == 0 and break_line;
+            } else if (eq(s, ";") and parens == 0) {
+                break_line = true;
+                extra = 0;
+            } else if (eq(s, ":")) {
+                if (!conditional) {
+                    break_line = true;
+                    in_case = false;
+                }
+                conditional = false;
+            } else if (eq(s, "else") and !any(next, &.{ "if", "{" }) and style.strict) {
+                try w.writeByte(' ');
+                break_line = true;
+                more_tabs = true;
+            } else if (t.kind == .directive or t.kind == .comment) break_line = true;
+            prev = s;
+            prev_binary = op and !in_case;
+        }
+        if (column != 0) try w.writeByte('\n');
+        if (previous_function) try w.writeAll("\n\n");
+    }
+};
+
+pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var style = Style{};
+    var args = argv;
+    while (args.len > 0 and args[0].len >= 2 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        switch (arg[1]) {
+            's' => style.strict = true,
+            'j' => style.join = true,
+            'l' => {
+                const value = if (arg.len > 2) arg[2..] else blk: {
+                    if (args.len == 0) return error.Usage;
+                    const v = args[0];
+                    args = args[1..];
+                    break :blk v;
+                };
+                const n = @import("filesystem.zig").number(value, 10);
+                style.limit = n - (n +| 5) / 10;
+            },
+            else => {
+                std.debug.print("cb: illegal option {c}\n", .{arg[1]});
+                return 1;
+            },
+        }
+    }
+    var buf: [8192]u8 = undefined;
+    for (0..@max(args.len, 1)) |i| {
+        const f = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch {
+            std.debug.print("cb: cannot open input file {s}\n", .{args[i]});
+            return 1;
+        };
+        defer if (args.len != 0) f.close(io);
+        var r = f.readerStreaming(io, &buf);
+        const data = try r.interface.allocRemaining(alloc, .unlimited);
+        defer alloc.free(data);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        try style.format(arena.allocator(), data, out);
+    }
+    return 0;
+}
+
+test "cb preserves braces in string literals while indenting blocks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [256]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try (Style{}).format(arena.allocator(), "void f(){puts(\"};\");return;}\n", &w);
+    try std.testing.expectEqualStrings("void f(){\n\tputs(\"};\");\n\treturn;\n}\n", w.buffered());
+}

@@ -119,7 +119,7 @@ const Dictionary = struct {
     }
 };
 
-pub fn run(io: Io, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var args = argv;
     var o = Options{};
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -163,21 +163,25 @@ pub fn run(io: Io, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     }
     var buf: [8192]u8 = undefined;
     var file_reader: Io.File.Reader = undefined;
-    var words = Io.Reader.fixed(@embedFile("words"));
+    var words = Io.Reader.fixed(@embedFile("data/words"));
     var d = Dictionary{ .reader = &words, .size = words.end };
     defer if (d.file) |f| f.file.close(io);
-    if (args.len > 0) {
-        const file = Io.Dir.cwd().openFile(io, args[0], .{}) catch {
-            std.debug.print("look: can't open {s}\n", .{args[0]});
+    if (args.len == 0) {
+        o.fold = true;
+        o.directory = true;
+    }
+    const custom = if (args.len == 0 and root != null) try std.fs.path.join(alloc, &.{ root.?, "lib", "words" }) else null;
+    defer if (custom) |p| alloc.free(p);
+    const path: ?[]const u8 = if (args.len > 0) args[0] else custom;
+    if (path) |name| {
+        const file = Io.Dir.cwd().openFile(io, name, .{}) catch {
+            std.debug.print("look: can't open {s}\n", .{name});
             return 1;
         };
         file_reader = file.reader(io, &buf);
         d.file = &file_reader;
         d.reader = &file_reader.interface;
         d.size = try file_reader.getSize();
-    } else {
-        o.fold = true;
-        o.directory = true;
     }
     if (!o.interactive) return @intFromBool(!try d.lookup(o, raw[0..n], out));
     var stdin_buf: [8192]u8 = undefined;

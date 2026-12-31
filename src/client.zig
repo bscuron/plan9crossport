@@ -81,16 +81,16 @@ pub const Client = struct {
         }
         if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
     }
-    fn open(c: *Client, mode: u8) !void {
+    pub fn open(c: *Client, mode: u8) !void {
         const r = try c.call(.{ .kind = .Topen, .fid = 2, .mode = mode });
         if (r.iounit != 0) c.unit = @min(c.unit, r.iounit);
     }
-    fn read(c: *Client, offset: u64) !Str {
+    pub fn read(c: *Client, offset: u64) !Str {
         const r = try c.call(.{ .kind = .Tread, .fid = 2, .offset = offset, .count = c.unit });
         if (r.data.len > c.unit) return error.InvalidLength;
         return r.data;
     }
-    fn write(c: *Client, offset: u64, bytes: Str) !void {
+    pub fn write(c: *Client, offset: u64, bytes: Str) !void {
         var pos: usize = 0;
         while (true) {
             const data = bytes[pos..][0..@min(bytes.len - pos, c.unit)];
@@ -200,15 +200,32 @@ fn transfer(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Wr
     }
     if (offset == 0) try c.write(0, "");
 }
+/// A mounted connection. Keep its address stable until close.
+pub const Session = struct {
+    stream: Io.net.Stream,
+    rb: [capacity]u8,
+    wb: [capacity]u8,
+    input: Io.net.Stream.Reader,
+    output: Io.net.Stream.Writer,
+    client: Client,
+
+    pub fn connect(s: *Session, io: Io, address: Str, user: Str, aname: Str, debug: bool) !void {
+        s.stream = try dial(io, address);
+        errdefer s.stream.close(io);
+        s.input = s.stream.reader(io, &s.rb);
+        s.output = s.stream.writer(io, &s.wb);
+        s.client = .{ .reader = &s.input.interface, .writer = &s.output.interface, .debug = debug };
+        try s.client.mount(user, aname);
+    }
+    pub fn close(s: *Session, io: Io) void {
+        s.stream.close(io);
+    }
+};
 fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, out: *Io.Writer) !void {
-    const stream = try dial(io, opts.address);
-    defer stream.close(io);
-    var rb: [capacity]u8 = undefined;
-    var wb: [capacity]u8 = undefined;
-    var input = stream.reader(io, &rb);
-    var output = stream.writer(io, &wb);
-    var c = Client{ .reader = &input.interface, .writer = &output.interface, .debug = opts.debug };
-    try c.mount(user, opts.aname);
+    var session: Session = undefined;
+    try session.connect(io, opts.address, user, opts.aname, opts.debug);
+    defer session.close(io);
+    const c = &session.client;
     if (opts.operation == .create) {
         const parts = std.mem.cutScalarLast(u8, path, '/') orelse .{ "", path };
         try c.walk(parts[0]);
@@ -220,15 +237,15 @@ fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, ou
                 _ = try c.call(.{ .kind = .Tremove, .fid = 2 });
                 return;
             },
-            .ls => try list(&c, a, opts, out),
+            .ls => try list(c, a, opts, out),
             .stat => try printStat(out, try c.stat()),
-            .read, .write, .rdwr => try transfer(io, a, &c, opts, out),
+            .read, .write, .rdwr => try transfer(io, a, c, opts, out),
             .create => unreachable,
         }
     }
     _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
 }
-pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?Str, argv: Args, out: *Io.Writer) !u8 {
     var opts = Options{ .operation = .ls, .address = "" };
     var args = argv;
     while (args.len > 0 and std.mem.startsWith(u8, args[0], "-")) {
@@ -270,7 +287,7 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, argv: Args,
         var options = opts;
         var remote: Str = path;
         if (opts.address.len == 0) {
-            const ns = namespace orelse return error.NamespaceNotSet;
+            const ns = try @import("namespace.zig").getns(io, arena.allocator(), user, namespace, display);
             const parts = std.mem.cutScalar(u8, path, '/') orelse .{ path, "" };
             const endpoint = try std.fs.path.join(arena.allocator(), &.{ ns, parts[0] });
             options.address = try std.fmt.allocPrint(arena.allocator(), "unix!{s}", .{endpoint});
