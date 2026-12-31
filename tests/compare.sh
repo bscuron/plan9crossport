@@ -670,3 +670,12 @@ printf 'before\n.EQ\nx + y = 3\n.EN\nafter\n.EQ\nx over y\n.EN\n.EQ\nsqrt { x su
 compare eqn
 printf 'Inline $x+y$ and $alpha beta$.\n' > "$tmp/input"
 compare eqn '-d$$'
+
+printf 'P3\n# colors\n3 1\n15\n15 0 0  0 15 0  0 0 15\n' > "$tmp/input"
+compare ppm -9
+compare ppm -t
+compare ppm -kc
+printf 'P4\n8 2\n\377\200' > "$tmp/input"
+compare ppm -3
+printf 'P6\n2 1\n255\nabcxyz' > "$tmp/input"
+compare ppm -ce "$tmp/input"

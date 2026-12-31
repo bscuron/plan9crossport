@@ -188,7 +188,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/index` | 20 | Partial (make.index in memory. Standalone stages and intermediate files pending) |
 | `src/cmd/ip` | 50 | Pending |
 | `src/cmd/join.c` | 1 | Partial (implements documented -v, uses OpenBSD line length limit) |
-| `src/cmd/jpg` | 32 | Partial (toppm output, image viewers and other codecs pending) |
+| `src/cmd/jpg` | 32 | Partial (ppm and toppm file conversion, image viewers and other codecs pending) |
 | `src/cmd/lex` | 8 | Pending |
 | `src/cmd/listen1.c` | 1 | Pending |
 | `src/cmd/look.c` | 1 | Partial |
