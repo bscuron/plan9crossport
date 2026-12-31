@@ -2,6 +2,8 @@
 pub const html = @import("html.zig");
 pub const plumb = @import("plumb.zig");
 pub const acme = @import("acme.zig");
+pub const ip = @import("ip.zig");
+pub const ndb = @import("ndb.zig");
 pub const regexp = @import("regexp.zig");
 pub const string = @import("string.zig");
 pub const memdraw = @import("memdraw.zig");
@@ -28,6 +30,8 @@ test {
     _ = html;
     _ = plumb;
     _ = acme;
+    _ = ip;
+    _ = ndb;
     _ = diskfs;
     _ = disk;
     _ = flate;

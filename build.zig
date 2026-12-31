@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     b.installArtifact(exe);
     b.installDirectory(.{ .source_dir = b.path("tmac"), .install_dir = .prefix, .install_subdir = "tmac" });
+    b.installDirectory(.{ .source_dir = b.path("ndb"), .install_dir = .prefix, .install_subdir = "ndb" });
     b.installDirectory(.{ .source_dir = b.path("src/troff"), .install_dir = .prefix, .install_subdir = "troff" });
     b.installDirectory(.{ .source_dir = b.path("lp"), .install_dir = .prefix, .install_subdir = "lp", .exclude_extensions = &.{"lpdaemonl"} });
     b.installDirectory(.{ .source_dir = b.path("postscript"), .install_dir = .prefix, .install_subdir = "postscript" });
