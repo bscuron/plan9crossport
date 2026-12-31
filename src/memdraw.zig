@@ -528,3 +528,96 @@ const Brush = struct {
         }
     }
 };
+
+const Crossing = struct {
+    x: i32,
+    direction: i32,
+    fn less(_: void, l: Crossing, r: Crossing) bool {
+        return l.x < r.x;
+    }
+};
+
+/// Intersect each scanline at pixel centers, with half-open vertical edges.
+/// A winding mask of 1 chooses odd-even, -1 chooses nonzero winding.
+pub fn memfillpoly(dst: Image, points: []const P, wind: i32, src: Image, sp: P, op: Op) !void {
+    if (points.len < 3 or wind == 0) return;
+    const crossings = try dst.a.alloc(Crossing, points.len);
+    defer dst.a.free(crossings);
+    var low = points[0].y;
+    var high = low;
+    for (points) |p| {
+        low = @min(low, p.y);
+        high = @max(high, p.y);
+    }
+    var y = @max(low, dst.clipr.min.y, dst.r.min.y);
+    const first_row = y;
+    const end = @min(high, dst.clipr.max.y, dst.r.max.y);
+    const offset = draw.subpt(sp, points[0]);
+    while (y < end) : (y += 1) {
+        var n: usize = 0;
+        var prev = points[points.len - 1];
+        for (points) |p| {
+            defer prev = p;
+            if ((prev.y > y) == (p.y > y)) continue;
+            const dx = @as(i64, p.x) - prev.x;
+            const dy = @as(i64, p.y) - prev.y;
+            // libmemdraw truncates the initial intersection toward zero,
+            // then carries a positive remainder down the entire edge.
+            const initial = 2 * (@as(i64, @max(first_row, @min(prev.y, p.y))) - @min(prev.y, p.y)) + 1;
+            const bias: i64 = if ((dx < 0) != (dy < 0) and @rem(initial * dx, dy) != 0) 1 else 0;
+            const x2 = bias + 2 * @as(i64, prev.x) + @divFloor((2 * (@as(i64, y) - prev.y) + 1) * dx, dy);
+            crossings[n] = .{ .x = @intCast((x2 + 1) >> 1), .direction = if (dy > 0) 1 else -1 };
+            n += 1;
+        }
+        std.mem.sortUnstable(Crossing, crossings[0..n], {}, Crossing.less);
+        var count: i32 = 0;
+        var start: i32 = 0;
+        for (crossings[0..n]) |c| {
+            if (count & wind == 0) start = c.x;
+            count += c.direction;
+            if (count & wind == 0 and start < c.x) try memimagedraw(dst, draw.Rect(start, y, c.x, y + 1), src, draw.Pt(start + offset.x, y + offset.y), null, draw.ZP, op);
+        }
+    }
+}
+
+fn ray(angle: i32, radius: i32) P {
+    const theta = std.math.degreesToRadians(@as(f64, @floatFromInt(angle)));
+    const x: i32 = @intFromFloat(@round(1024 * @cos(theta)));
+    const y: i32 = @intFromFloat(@round(1024 * @sin(theta)));
+    return draw.Pt(x * radius, y * radius);
+}
+
+pub fn memarc(dst: Image, center: P, a: i32, b: i32, t: i32, src: Image, sp: P, alpha: i32, sweep: i32, op: Op) !void {
+    if (@abs(sweep) >= 360) return memellipse(dst, center, a, b, t, src, sp, op);
+    if (a < 0 or b < 0 or @max(a, b, t) > 500000) return error.InvalidEllipse;
+    const pad = @max(t, 0);
+    var bounds = draw.Rect(center.x - a - pad, center.y - b - pad, center.x + a + pad + 1, center.y + b + pad + 1);
+    if (!draw.rectclip(&bounds, dst.r) or !draw.rectclip(&bounds, dst.clipr)) return;
+    const start = @mod(-@mod(alpha, 360) - @max(sweep, 0), 360);
+    const finish = start + @as(i32, @intCast(@abs(sweep)));
+    const radius = @divTrunc(@max(a, b) + pad + 1024, 1024);
+    const m = radius * 1024;
+    const corners = [_]P{ draw.Pt(m, m), draw.Pt(-m, m), draw.Pt(-m, -m), draw.Pt(m, -m) };
+    var points: [8]P = undefined;
+    points[0] = center;
+    points[1] = draw.addpt(center, ray(start, radius));
+    var n: usize = 2;
+    var q = @divTrunc(start, 90);
+    while (q <= @divTrunc(finish, 90)) : (q += 1) {
+        points[n] = draw.addpt(center, corners[@intCast(q & 3)]);
+        n += 1;
+    }
+    points[n] = draw.addpt(center, ray(finish, radius));
+    var white = try Image.init(dst.a, draw.Rect(0, 0, 1, 1), draw.GREY1);
+    defer white.deinit();
+    white.repl = true;
+    white.clipr = bounds;
+    white.fill(0xffffffff);
+    var wedge = try Image.init(dst.a, bounds, draw.GREY1);
+    defer wedge.deinit();
+    try memfillpoly(wedge, points[0 .. n + 1], -1, white, center, .S);
+    var mask = try Image.init(dst.a, bounds, draw.GREY1);
+    defer mask.deinit();
+    try memellipse(mask, center, a, b, t, wedge, center, .S);
+    try memimagedraw(dst, bounds, src, draw.addpt(sp, draw.subpt(bounds.min, center)), mask, bounds.min, op);
+}

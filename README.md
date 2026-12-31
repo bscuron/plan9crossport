@@ -516,7 +516,9 @@ returns null if no transfer is possible.
 `plan9.memdraw.Image` holds packed scanlines. `readmemimage` reads compressed
 or uncompressed Plan 9 images, including legacy depth headers.
 `memellipse` draws filled and outlined ellipses, including brushed strokes
-on narrow ellipses. Graphical and offscreen `devdraw` share this rasterizer.
+on narrow ellipses. `memarc` clips them to angular sectors and `memfillpoly`
+supports odd-even and nonzero winding rules.
+Graphical and offscreen `devdraw` share this rasterizer.
 
 `plan9.draw` supplies half-open rectangles, clipping, replication, scanline
 sizes, channel descriptors and Plan 9 palette conversion.

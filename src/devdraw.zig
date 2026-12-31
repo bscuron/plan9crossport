@@ -51,6 +51,13 @@ fn copyPixels(dst: Image, src: Image, r: Rect) void {
         }
     }
 }
+fn coord(r: *Io.Reader, previous: i32) !i32 {
+    const low = try r.takeByte();
+    if (low & 128 == 0) return previous + @as(i32, @as(i7, @bitCast(@as(u7, @truncate(low)))));
+    const high = try r.takeInt(u16, .little);
+    return @as(i23, @bitCast((@as(u23, high) << 7) | (low & 127)));
+}
+
 pub const Device = struct {
     a: Alloc,
     images: std.AutoHashMapUnmanaged(u32, Image) = .empty,
@@ -255,6 +262,25 @@ pub const Device = struct {
                     if (n > 11) return error.BadOperator;
                     d.op = @fromBackingInt(@intCast(n));
                 },
+                'P' => {
+                    const dst = try d.image(try number(&r));
+                    const n = @as(usize, try r.takeInt(u16, .little)) + 1;
+                    const winding = try r.takeInt(i32, .little);
+                    _ = try number(&r);
+                    _ = try number(&r);
+                    const src = try d.image(try number(&r));
+                    const sp = try point(&r);
+                    const vertices = try d.a.alloc(Point, n);
+                    defer d.a.free(vertices);
+                    var last = draw.ZP;
+                    for (vertices) |*p| {
+                        last = draw.Pt(try coord(&r, last.x), try coord(&r, last.y));
+                        p.* = last;
+                    }
+                    const op = d.op;
+                    d.op = .SoverD;
+                    try mem.memfillpoly(dst.*, vertices, winding, src.*, sp, op);
+                },
                 'e', 'E' => {
                     const dst = try d.image(try number(&r));
                     const src = try d.image(try number(&r));
@@ -268,7 +294,11 @@ pub const Device = struct {
                     const sweep = try r.takeInt(i32, .little);
                     const op = d.op;
                     d.op = .SoverD;
-                    if (alpha >> 31 != 0 and @abs(sweep) < 360) return error.UnsupportedArc;
+                    if (alpha >> 31 != 0) {
+                        const angle: i32 = @bitCast(if (alpha & 0x40000000 == 0) alpha & 0x7fffffff else alpha);
+                        try mem.memarc(dst.*, center, a, b, if (cmd == 'E') -1 else t, src.*, sp, angle, sweep, op);
+                        continue;
+                    }
                     try mem.memellipse(dst.*, center, a, b, if (cmd == 'E') -1 else t, src.*, sp, op);
                 },
                 'd' => {
