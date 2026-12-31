@@ -729,3 +729,18 @@ test "PDF Unicode fallback agrees across Differences, ToUnicode, MacRoman and Wi
     }
     try t.expect(different > 30 and ink > 30);
 }
+
+test "sampled PDF gradient decodes packed 12-bit values, remaps domain and interpolates" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 5 1]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Shading<</A 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n/A sh\nendstream\nendobj\n" ++
+        "5 0 obj<</ShadingType 2/ColorSpace/DeviceGray/Coords[.5 0 4.5 0]/Domain[-2 2]/Function 6 0 R>>endobj\n" ++
+        "6 0 obj<</FunctionType 0/Domain[-2 2]/Range[0 1]/Size[3]/BitsPerSample 12/Encode[2 0]/Decode[1 0]/Filter/ASCIIHexDecode>>stream\n000FFF5550>\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_]u32{ 170, 85, 0, 128, 255 }, 0..) |value, x| try t.expectEqual(value, im.pixel(draw.Pt(@intCast(x), 0)));
+}
