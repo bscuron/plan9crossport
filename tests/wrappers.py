@@ -232,3 +232,13 @@ with tempfile.TemporaryDirectory() as home:
         ("tab(:); l c r", "a:T{\nfoo\nT}:z"),
     ]
     compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in blocks).encode())
+    vertical = [
+        ("l l, ^ l, l l", "A\tB\n\tC\nD\tE"),
+        ("r l", "A\tB\n\\^\tC\n\\^\tD"),
+        ("l l l, ^ ^ l", "a\tb\tc\n\t\td"),
+        ("lb l, ^t l", "A\tB\n\tC"),
+        ("n l, ^ l, n l", "3.5\tB\n\tC\n10.5\tD"),
+        ("l l, ^ l", "T{\nA\nT}\tB\n\tC"),
+        ("l r, l ^", "A\tB\nC\nD"),
+    ]
+    compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in vertical).encode())

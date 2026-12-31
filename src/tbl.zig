@@ -53,14 +53,24 @@ fn splitPoint(s: Str) ?usize {
     }
     return pos;
 }
-const Format = struct { minimum: Str = "", even: bool = false, kind: u8 = 'l', font: Str = "", gap: ?usize = null, bar: bool = false };
+const Format = struct { alignment: u8 = 0, minimum: Str = "", even: bool = false, kind: u8 = 'l', font: Str = "", gap: ?usize = null, bar: bool = false };
 const diversions = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWYXZ0123456789";
 const untext = ".35\n.nf\n.ll \\n(34u\n";
 const Cell = struct {
     block: u8 = 0,
+    continued: bool = false,
+    top: bool = false,
+    reserve: u8 = 0,
     fmt: Format,
     text: Str,
     after: ?Str = null,
+    fn offset(cell: Cell, out: *Io.Writer, index: usize, opening: bool, split: bool) !void {
+        if (!cell.continued) return;
+        const name: u8 = 'a' + @as(u8, @intCast(index));
+        try out.print("\\v'{s}(\\n(\\*(#du-\\n(^{c}u", .{ if (opening) @as(Str, "-") else "", name });
+        if (cell.fmt.alignment == 0 and !(opening and split)) try out.print("-((\\n(#-u-\\n(^{c}u)/2u)", .{name});
+        try out.writeByte('\'');
+    }
     fn decorated(cell: Cell, out: *Io.Writer, part: Str, measuring: bool) !void {
         if (part.len == 0) return;
         if (cell.fmt.font.len > 0) {
@@ -154,6 +164,7 @@ const Table = struct {
             }
             if (cols.items.len == 0) continue;
             const f = &cols.items[cols.items.len - 1];
+            if (c == 't' or c == 'd') f.alignment = c;
             if (c == 'e') f.even = true;
             if (c == 'w') {
                 const start = i + 1;
@@ -243,6 +254,50 @@ const Table = struct {
         }
         try t.rows.append(t.a, .{ .cells = cells });
     }
+    // tbl moves a vertically spanning value to the final row, retaining
+    // its original format and the row marks needed to position the value.
+    fn spans(t: *Table, terminal_output: bool) !void {
+        for (0..t.cols.len) |j| {
+            var previous: ?usize = null;
+            var i: usize = 0;
+            while (i < t.rows.items.len) : (i += 1) {
+                if (t.rows.items[i].cells.len == 0) continue;
+                const cell = t.rows.items[i].cells[j];
+                if (cell.fmt.kind != '^' and !eq(cell.text, "\\^")) {
+                    previous = i;
+                    continue;
+                }
+                const start = previous orelse return error.BadFormat;
+                var end = i;
+                while (end + 1 < t.rows.items.len) {
+                    const next = t.rows.items[end + 1];
+                    if (next.cells.len == 0) break;
+                    if (next.cells[j].fmt.kind != '^' and !eq(next.cells[j].text, "\\^")) break;
+                    end += 1;
+                }
+                const value = t.rows.items[start].cells[j];
+                const alignment = t.rows.items[end].cells[j].fmt.alignment;
+                var target = end;
+                if (terminal_output) target = switch (alignment) {
+                    't' => start,
+                    'd' => end,
+                    else => start + (end - start) / 2,
+                };
+                for (t.rows.items[start .. end + 1], start..) |row, k| {
+                    if (row.cells.len == 0) continue;
+                    var dst = &row.cells[j];
+                    const position = dst.fmt.alignment;
+                    dst.* = if (k == target) value else .{ .fmt = value.fmt, .text = "", .reserve = value.block };
+                    dst.fmt.alignment = position;
+                    dst.top = k == start;
+                    dst.continued = k != start;
+                }
+                previous = end;
+                i = end;
+            }
+        }
+    }
+
     // Keep explicit lines of a diverted cell in their column on a terminal.
     fn blockLines(t: *Table) !void {
         var rows: std.ArrayList(Row) = .empty;
@@ -272,6 +327,7 @@ const Table = struct {
     // For man -n, resolve the same tab stops and decimal alignment in
     // terminal columns without emitting typesetter field-control requests.
     fn terminal(t: *Table) !void {
+        try t.spans(true);
         if (t.blocks > 0) try t.blockLines();
         const width = @import("manmacros.zig").terminalWidth;
         const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0 };
@@ -384,6 +440,11 @@ const Table = struct {
             }
             try out.writeAll(".in +\\n(37u\n");
             if (cell.fmt.font.len > 0) try out.print("\\f{s}", .{cell.fmt.font});
+            if (cell.continued) {
+                const column: u8 = 'a' + @as(u8, @intCast(i));
+                try out.print(".sp |\\n(^{c}u\n", .{column});
+                if (cell.fmt.alignment == 0) try out.print(".nr 38 \\n(#-u-\\n(^{c}-\\n({c}|+1v\n.if \\n(38>0 .sp \\n(38u/2u\n", .{ column, cell.block });
+            }
             try out.print(".{c}+\n.in -\\n(37u\n", .{cell.block});
             if (cell.fmt.font.len > 0) try out.writeAll("\\fP");
             try out.writeAll(".mk 32\n.if \\n(32>\\n(31 .nr 31 \\n(32\n");
@@ -398,6 +459,7 @@ const Table = struct {
         for (t.cols) |col| try out.print(" {s}", .{col.right});
         try out.writeByte('\n');
         if (t.blocks > 0) try t.capture();
+        try t.spans(false);
         var sep: usize = 0;
         var even = false;
         for (t.cols, 0..) |*col, i| {
@@ -513,15 +575,21 @@ const Table = struct {
                 if (row.raw[0] == '.') try out.print("{s}\n", .{row.raw}) else try rule(out, row.raw[0] == '=');
                 continue;
             }
-            if (t.all and i > 0) try rule(out, false);
             var has_blocks = false;
-            for (row.cells) |cell| if (cell.block != 0) {
-                has_blocks = true;
-                try out.print(".ne \\n({c}|u+\\n(.Vu\n", .{cell.block});
+            var spanned = false;
+            for (row.cells) |cell| {
+                spanned = spanned or cell.top or cell.continued;
+                has_blocks = has_blocks or cell.block != 0;
+                const reserve = if (cell.block != 0) cell.block else cell.reserve;
+                if (reserve != 0) try out.print(".ne \\n({c}|u+\\n(.Vu\n", .{reserve});
+            }
+            if (spanned) try out.writeAll(".nr #^ \\n(\\*(#du\n.nr #- \\n(#^\n");
+            if (has_blocks) for (row.cells, 0..) |cell, j| if (cell.block != 0) {
+                const origin = [_]u8{ '^', 'a' + @as(u8, @intCast(j)) };
+                const pos: Str = if (cell.continued) &origin else "#^";
+                try out.print(".if (\\n({c}|+\\n({s}-1v)>\\n(#- .nr #- +(\\n({c}|+\\n({s}-\\n(#--1v)\n", .{ cell.block, pos, cell.block, pos });
             };
-            if (has_blocks) for (row.cells) |cell| if (cell.block != 0) {
-                try out.print(".if (\\n({c}|+\\n(#^-1v)>\\n(#- .nr #- +(\\n({c}|+\\n(#^-\\n(#--1v)\n", .{ cell.block, cell.block });
-            };
+            if (t.all and i > 0) try rule(out, false);
             try out.writeAll(".ta ");
             for (row.cells, t.cols, 0..) |cell, col, j| {
                 if (row.continues(j)) continue;
@@ -535,16 +603,21 @@ const Table = struct {
             try out.writeAll("\n.nr 35 1m\n");
             if (i < 2) try out.writeAll(".nr 31 \\n(.f\n");
             try out.writeAll("\\&");
-            for (row.cells, t.cols) |cell, col| {
+            for (row.cells, t.cols, 0..) |cell, col, j| {
                 if (cell.fmt.kind == 's') continue;
                 try out.print("\\h'|\\n({s}u'", .{if (cell.after != null and !col.left_used) col.mid else col.left});
+                try cell.offset(out, j, true, cell.after != null and col.left_used);
                 if (cell.after) |right| {
                     if (col.left_used) try cell.field(out, cell.text, 'r');
                     if (col.right_used) try cell.field(out, right, 'l');
-                } else if (col.used) try cell.field(out, if (cell.block != 0) "" else cell.text, if (cell.fmt.kind == 'n') 'c' else cell.fmt.kind);
+                } else if (col.used or cell.top or cell.continued) try cell.field(out, if (cell.block != 0) "" else cell.text, if (cell.fmt.kind == 'n') 'c' else cell.fmt.kind);
+                try cell.offset(out, j, false, false);
             }
             try out.writeByte('\n');
             if (has_blocks) try t.placeBlocks(row);
+            if (spanned) for (row.cells, 0..) |cell, j| if (cell.top) {
+                try out.print(".nr ^{c} \\n(#^u\n", .{@as(u8, 'a') + @as(u8, @intCast(j))});
+            };
         }
         try out.writeAll(".fc\n.nr T. 1\n.T# 1\n");
         if (t.center) try out.writeAll(".in \\n(#Iu\n");
@@ -647,4 +720,12 @@ test "terminal text blocks preserve column positions on continuation lines" {
     const result = try terminalManual(a, ".TS\ntab(:);l l r.\nT{\nx\nyy\nT}:T{\nfoo\nz\nT}:123\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&x    foo   123\n\\&yy   z\n.fi\n", result);
     try std.testing.expectError(error.UnclosedBlock, terminalManual(a, ".TS\nl.\nT{\nabc\n.TE\n"));
+}
+
+test "center vertically spanned terminal fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(".nf\n\\&    B\n\\&A   C\n\\&    D\n.fi\n", try terminalManual(a, ".TS\nl l, ^ l.\nA\tB\n\tC\n\tD\n.TE\n"));
+    try std.testing.expectError(error.BadFormat, terminalManual(a, ".TS\n^ l.\n\tbad\n.TE\n"));
 }
