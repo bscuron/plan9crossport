@@ -426,6 +426,9 @@ compare grap -l
     printf 'p1\ns10\nf1\nx X PI:720:0:4320:600:%s:1i,2i,0,0:ltoa90\n' "$tmp/lines" > "$tmp/input"
     compare tr2post
 )
+compare netfileget
+compare netfileput
+compare netfilestat
 compare primes
 compare primes -1
 compare primes 3 1
