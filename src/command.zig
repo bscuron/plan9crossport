@@ -1,4 +1,7 @@
 pub const Command = enum {
+    u,
+    @"u.rc",
+    @"9.rc",
     usage,
     man,
     soelim,

@@ -34,6 +34,8 @@ are separate processes and require an installation of their own.
 | `soelim [file ...]` | Expand troff .so and .nx requests |
 | `doctype [-n] [file ...]` | Detect troff preprocessors and print a pipeline |
 | `lookman key ...` | Search manual keywords by prefix, intersecting results. Retains upstream status 1 |
+| `9.rc command [arg ...]` | Run with the same precedence as `9` |
+| `u command [arg ...]`, `u.rc command [arg ...]` | Search for host commands before Plan 9 commands |
 | `echo [-n] [text ...]` | Join arguments with spaces |
 | `basename [-d] path [suffix]` | Extract a filename or directory |
 | `cleanname [-d pwd] name ...` | Simplify slash-separated paths lexically |

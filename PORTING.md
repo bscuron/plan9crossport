@@ -44,7 +44,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `.github` | 2 | Pending |
 | `acid` | 24 | Pending |
 | `bin/9` | 1 | Partial |
-| `bin/9.rc` | 1 | Pending |
+| `bin/9.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/9ar` | 1 | Pending |
 | `bin/9c` | 1 | Pending |
 | `bin/9fs` | 1 | Pending |
@@ -89,8 +89,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/stop` | 1 | Pending |
 | `bin/tref` | 1 | Pending |
 | `bin/troff2png` | 1 | Pending |
-| `bin/u` | 1 | Pending |
-| `bin/u.rc` | 1 | Pending |
+| `bin/u` | 1 | Partial (executable, sourcing pending) |
+| `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/unmount` | 1 | Pending |
 | `bin/upas` | 6 | Pending |
 | `bin/venti` | 1 | Pending |

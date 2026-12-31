@@ -18,7 +18,7 @@ compare() {
     cmp "$tmp/referr" "$tmp/err"
     actual=0
     "$(dirname "$nine")/$cmd" "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err" || actual=$?
-    test "$expected" = "$actual"
+    test "$expected" = "$actual" || { echo "direct $cmd returned $actual, expected $expected" >&2; exit 1; }
     cmp "$tmp/ref" "$tmp/got"
     cmp "$tmp/referr" "$tmp/err"
 }
@@ -27,6 +27,9 @@ test "$(PLAN9="$tmp" "$nine" sh -c 'echo "$PLAN9 ${PATH%%:*}"')" = "$tmp $tmp/bi
 actual=0
 "$nine" sh -c 'exit 23' || actual=$?
 test "$actual" = 23
+compare u sh -c 'echo ok'
+test "$("$(dirname "$nine")/9.rc" echo ok)" = ok
+test "$(PLAN9="$tmp" "$nine" u.rc sh -c 'echo "${PATH##*:}"')" = "$tmp/bin"
 compare echo -n a '' b
 compare echo
 (
