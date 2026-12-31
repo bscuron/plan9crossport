@@ -85,9 +85,12 @@ const Window = struct {
     revision: usize = 0,
     generation: u64 = 0,
     saved_revision: ?usize = 0,
+    nomark: bool = false,
+    join_next: bool = false,
 
     const Change = struct {
         at: usize,
+        continued: bool = false,
         before: Str,
         after: Buffer,
         fn free(c: Change, a: Alloc) void {
@@ -99,9 +102,11 @@ const Window = struct {
         for (w.changes.items) |change| change.free(a);
         w.changes.clearRetainingCapacity();
         w.revision = 0;
+        w.join_next = false;
         w.saved_revision = if (w.dirty) null else 0;
     }
     fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
+        w.join_next = false;
         return w.replaceFrom(h, where, data, 'K');
     }
     fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
@@ -116,24 +121,34 @@ const Window = struct {
             w.saved_revision = null;
         };
         while (w.changes.items.len > w.revision) w.changes.pop().?.free(h.a);
-        if (w.revision >= 1024) {
-            w.changes.orderedRemove(0).free(h.a);
-            w.revision -= 1;
-            if (w.saved_revision) |n| w.saved_revision = if (n == 0) null else n - 1;
+        const continued = w.join_next and w.revision > 0 and w.saved_revision != w.revision;
+        w.join_next = false;
+        if (w.revision >= 1024 and !continued) {
+            // Trim only on an undo boundary. A long nomark batch must
+            // remain reversible even if it spans the history limit.
+            var discard: usize = 1;
+            while (discard < w.revision and w.changes.items[discard].continued) discard += 1;
+            for (w.changes.items[0..discard]) |c| c.free(h.a);
+            w.changes.replaceRangeAssumeCapacity(0, discard, &.{});
+            w.revision -= discard;
+            if (w.saved_revision) |n| w.saved_revision = if (n < discard) null else n - discard;
         }
-        w.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = Buffer.fromOwnedSlice(new) });
+        w.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued });
         w.revision += 1;
     }
     fn history(w: *Window, h: *Host, redo: bool) !void {
-        if (if (redo) w.revision >= w.changes.items.len else w.revision == 0) return;
-        const c = w.changes.items[if (redo) w.revision else w.revision - 1];
-        const from = if (redo) c.before else c.after.items;
-        const to = if (redo) c.after.items else c.before;
-        try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
-        const pos = c.at + to.len;
-        w.dot = .{ .start = pos, .end = pos };
-        w.revision = if (redo) w.revision + 1 else w.revision - 1;
-        w.dirty = w.saved_revision != w.revision;
+        w.join_next = false;
+        while (if (redo) w.revision < w.changes.items.len else w.revision != 0) {
+            const c = w.changes.items[if (redo) w.revision else w.revision - 1];
+            const from = if (redo) c.before else c.after.items;
+            const to = if (redo) c.after.items else c.before;
+            try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
+            const pos = c.at + to.len;
+            w.dot = .{ .start = pos, .end = pos };
+            w.revision = if (redo) w.revision + 1 else w.revision - 1;
+            w.dirty = w.saved_revision != w.revision;
+            if (if (redo) w.revision == w.changes.items.len or !w.changes.items[w.revision].continued else !c.continued) break;
+        }
     }
     fn deinit(w: *Window, a: Alloc) void {
         w.resetHistory(a);
@@ -298,7 +313,10 @@ const Window = struct {
                 w.events.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
                 return;
-            } else if (std.mem.startsWith(u8, line, "name ")) try w.rename(h.a, line[5..]) else if (!eq(line, "nomark") and !eq(line, "mark")) return error.BadControl;
+            } else if (eq(line, "mark") or eq(line, "nomark")) {
+                w.nomark = eq(line, "nomark");
+                w.join_next = false;
+            } else if (std.mem.startsWith(u8, line, "name ")) try w.rename(h.a, line[5..]) else return error.BadControl;
         }
     }
     fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
@@ -314,15 +332,18 @@ const Window = struct {
         h.ready.broadcast(h.io);
     }
     fn edit(w: *Window, h: *Host, where: Range, text: Str) !void {
-        try w.editFrom(h, where, text, 'F');
-        w.resetHistory(h.a);
+        if (where.start == where.end and text.len == 0) return;
+        try w.replaceFrom(h, where, text, 'F');
+        w.join_next = w.nomark;
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
+        const queued = w.events.items.len;
+        errdefer w.events.shrinkRetainingCapacity(queued);
         const q0 = if (w.readers == 0) 0 else runes(w.body.items[0..where.start]);
         if (w.readers != 0 and where.start != where.end) try w.notify(h, source, 'D', q0, q0 + runes(w.body.items[where.start..where.end]), "");
+        if (w.readers != 0 and text.len != 0) try w.notify(h, source, 'I', q0, q0 + runes(text), text);
         try w.body.replaceRange(h.a, where.start, where.end - where.start, text);
         w.generation +%= 1;
-        if (text.len != 0) try w.notify(h, source, 'I', q0, q0 + runes(text), text);
         for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
             if (pos.* >= where.start) pos.* = where.start + text.len + (pos.* -| where.end);
         }
@@ -500,7 +521,8 @@ const Host = struct {
             break :blk out;
         };
         const pos = w.body.items.len;
-        try w.edit(h, .{ .start = pos, .end = pos }, bytes);
+        try w.editFrom(h, .{ .start = pos, .end = pos }, bytes, 'F');
+        w.resetHistory(h.a);
         w.dirty = false;
         w.saved_revision = w.revision;
         w.origin = pos;
@@ -533,6 +555,7 @@ const Fid = struct {
             f.snapshot = try h.a.dupe(u8, w.body.items[w.dot.start..w.dot.end]);
             return;
         }
+        w.join_next = false;
         f.marked = w.dot.start != w.dot.end;
         try w.replaceFrom(h, w.dot, "", 'F');
         f.output = w.dot;
@@ -2789,4 +2812,35 @@ test "Acme log readers track separate offsets and start with new events" {
     try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 2, .count = 99 }, h.io)).data);
     try t.expectEqualStrings("w λ\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
     try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
+}
+
+test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.write(&h, .body, "ab");
+    try w.write(&h, .ctl, "nomark");
+    try w.write(&h, .body, "λ");
+    try w.write(&h, .addr, "#0,#1");
+    try w.write(&h, .data, "Ω");
+    try w.write(&h, .ctl, "mark");
+    try w.write(&h, .body, "Z");
+    try t.expectEqualStrings("ΩbλZ", w.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("Ωbλ", w.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("ab", w.body.items);
+    try w.history(&h, false);
+    try t.expect(!w.dirty);
+    try w.history(&h, true);
+    try w.history(&h, true);
+    try t.expectEqualStrings("Ωbλ", w.body.items);
+    try w.control(&h, "clean");
+    try t.expectEqual(0, w.changes.items.len);
+    try w.control(&h, "nomark");
+    for (0..1025) |_| try w.write(&h, .body, "x");
+    try w.history(&h, false);
+    try t.expectEqualStrings("Ωbλ", w.body.items);
+    try t.expect(!w.dirty);
 }
