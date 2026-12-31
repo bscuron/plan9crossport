@@ -81,4 +81,8 @@ jobs:
         shell: python
         run: |
           import subprocess, sys
-          sys.exit(subprocess.call([sys.executable, "tests/ci.py", "zig", "build", "test", "-j2"]))
+          command = [sys.executable, "tests/ci.py", "zig", "build", "test", "-j2"]
+          if sys.platform == "win32":
+              # Have Zig report the stalled test and resume the suite before the job timeout.
+              command.extend(["--test-timeout", "60s"])
+          sys.exit(subprocess.call(command))
