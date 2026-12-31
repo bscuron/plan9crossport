@@ -81,6 +81,7 @@ pub const Command = enum {
     @"venti/fmtbloom",
     @"venti/mirrorarenas",
     @"venti/wrarena",
+    @"venti/fixarenas",
     @"venti/checkarenas",
     @"venti/findscore",
     @"venti/clumpstats",

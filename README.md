@@ -282,7 +282,8 @@ are separate processes and require an installation of their own.
 | `venti/fmtbloom [-n blocks] [-N hashes] [-s size] file` | Initialize a Bloom filter with a block count or hash count |
 | `venti/mirrorarenas [-Fv] source destination [ranges]` | Mirror selected arenas between matching regular-file partitions |
 | `venti/conf [-w] image [config]` | Read or replace the configuration stored in a partition |
-| `venti/checkarenas [-av] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
+| `venti/fixarenas [-fv] [-a arenasize] [-b blocksize] file [ranges]` | Inspect or rebuild partition maps, clump directories and counters |
+| `venti/checkarenas [-afv] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
 | `venti/findscore [-v] file score` | Locate a block score in arena directories |
 | `venti/clumpstats config` | Count clumps by length and Venti type |
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
@@ -489,8 +490,18 @@ the first 256 KiB. The default is version 5 with 8192-byte blocks. Version
 pre-sized regular file. Raw devices and symlink targets are rejected.
 
 `plan9.ventiArena` reads version 3 partition maps and version 4 and 5
-arena headers and trailers. `venti/checkarenas` always scans complete
-logs and never repairs a partition. Run it on an idle partition.
+arena headers and trailers. `venti/fixarenas` scans a standalone arena
+or a contiguous partition with intact headers and trailers. It reports
+differences by default. Use `-f` to write the reconstructed partition map,
+reverse directories and counters to an offline regular file. Ranges select
+arena numbers, with `none` limiting repair to the map. The size options
+check the recorded geometry. `checkarenas -f` repairs directories and
+counters by arena name. Both commands validate the selected logs before
+writing and refuse clump corruption, truncation or changes to sealed arenas.
+Back up the file first. Use offline `syncindex` after recovering clumps.
+
+`venti/checkarenas` scans complete logs and defaults to read-only mode.
+Run it on an idle partition.
 `venti/mirrorarenas` overwrites the selected arenas in the destination.
 Both partitions must have matching arena names, sizes and versions.
 Use `0,2-4` for an inclusive list of indices or omit the range to select

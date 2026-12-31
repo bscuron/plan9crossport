@@ -125,6 +125,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"venti/fmtbloom" => return @import("ventiindexcmd.zig").fmtBloom(io, alloc, args),
         .@"venti/mirrorarenas" => return @import("ventimove.zig").mirror(io, alloc, args),
         .@"venti/wrarena" => return @import("ventimove.zig").writeArena(io, alloc, env, args, out),
+        .@"venti/fixarenas" => return @import("ventirepair.zig").run(io, alloc, args),
         .@"venti/checkarenas", .@"venti/findscore", .@"venti/clumpstats" => return @import("ventidirectory.zig").run(io, alloc, cmd, args, out),
         .@"venti/printarena" => return @import("ventiarena.zig").printArena(io, alloc, args, out),
         .@"venti/dump", .@"venti/copy", .@"venti/readlist" => return @import("ventiwalk.zig").run(io, alloc, env, cmd, args, out),
