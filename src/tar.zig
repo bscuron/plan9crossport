@@ -167,7 +167,7 @@ const Archive = struct {
     opts: Options,
     out: *Io.Writer,
     bytes: u64 = 0,
-    identities: []Io.File.INode,
+    identities: []meta.Identity,
     passwd: Str = "",
     groups: Str = "",
 
@@ -210,10 +210,9 @@ const Archive = struct {
             return;
         };
         if (info.kind == .directory) {
-            if (depth == a.identities.len or std.mem.findScalar(Io.File.INode, a.identities[0..depth], info.inode) != null) return error.DirectoryCycle;
-            a.identities[depth] = info.inode;
             const dir = try cwd.openDir(a.io, path, .{ .iterate = true });
             defer dir.close(a.io);
+            try meta.Identity.init(dir.handle, info.inode).enter(a.identities, depth);
             try a.writeHeader(path, info);
             var it = dir.iterate();
             while (try it.next(a.io)) |entry| {
@@ -291,7 +290,7 @@ fn writeStream(io: Io, alloc: std.mem.Allocator, opts: Options, target: *Io.Writ
     const encoder = if (zip) try alloc.create(flate.Compress) else null;
     defer if (encoder) |enc| alloc.destroy(enc);
     if (encoder) |enc| enc.* = try .init(target, window, .gzip, .default);
-    var ancestors: [128]Io.File.INode = undefined;
+    var ancestors: [128]meta.Identity = undefined;
     var a: Archive = .{ .io = io, .alloc = alloc, .opts = opts, .out = if (encoder) |enc| &enc.writer else target, .bytes = pos, .identities = &ancestors };
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
