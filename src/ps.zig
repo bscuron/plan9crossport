@@ -215,15 +215,20 @@ pub fn stack(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: []co
         }
     }
     const extra = args[@min(args.len, 1)..];
-    const argv = try a.alloc(Str, 4 + extra.len);
+    const argv = try a.alloc(Str, 5 + extra.len);
     const dir = try std.process.executableDirPathAlloc(io, a);
+    // stack still needs the full external debugger. Keep a configured
+    // Plan 9 installation ahead of a host db of the same name.
+    const root = env.get("PLAN9") orelse "";
+    const bin = if (root.len != 0) try std.fs.path.join(a, &.{ root, "bin" }) else dir;
     argv[0] = try std.fs.path.join(a, &.{ dir, if (windows) "9.exe" else "9" });
-    argv[1] = "db";
-    argv[2] = "-q";
-    for (extra, 4..) |arg, i| argv[i] = arg;
+    argv[1] = "u";
+    argv[2] = if (std.mem.eql(u8, dir, bin)) "db" else try std.fs.path.join(a, &.{ bin, if (windows) "db.exe" else "db" });
+    argv[3] = "-q";
+    for (extra, 5..) |arg, i| argv[i] = arg;
     var status: u8 = 0;
     for (targets.items) |target| {
-        argv[3] = target;
+        argv[4] = target;
         var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe });
         defer child.kill(io);
         const input = child.stdin.?;

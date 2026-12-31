@@ -269,6 +269,7 @@ are separate processes and require an installation of their own.
 | `mount`, `unmount`, `vmount` | Choose Linux 9P, FUSE or read-only NFS mounting tools. Native mount privileges may be needed |
 | `vmount0 [-v] [-h hexhandle] address mountpoint` | Mount a read-only NFSv3 export by file handle on Linux, OpenBSD, FreeBSD or NetBSD. Use an IPv4 host or `udp!host!port` or `tcp!host!port` (default UDP port 2049). Requires mount privileges. Kernel mounts remain untested |
 | `mnihongo` | Embed Japanese bitmap glyphs as PostScript masks in ditroff streams |
+| `db [-q] [file]` | Read-only file and expression display. Read an ELF load address with `0x1000?8b`, print an expression with `1+2*3=D` or quit with `$q`. Other files use byte offsets. |
 | `stack [pid or name or core] [arguments ...]` | Request a stack trace from an installed Plan 9 `db`. Defaults to `core` |
 | `ps`, `psu` | Show process status using host ps or Windows tasklist |
 | `kill`, `slay`, `start`, `stop` | Print proposed signal commands for matching user processes |

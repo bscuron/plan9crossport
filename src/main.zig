@@ -92,6 +92,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .acmeevent => return @import("acme.zig").run(io, out),
         .idiff => return @import("diff.zig").interactive(io, alloc, env, args, out),
         .dial => return @import("dial.zig").run(io, alloc, args, out),
+        .db => return @import("db.zig").run(io, alloc, args, out),
         .acid => return @import("acid.zig").run(io, alloc, args, out),
         .acidtypes => return @import("acidtypes.zig").run(io, alloc, args, out),
         .auxstats => return @import("auxstats.zig").run(io, env, args, out),
