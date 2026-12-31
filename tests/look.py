@@ -69,3 +69,24 @@ with tempfile.TemporaryDirectory() as directory:
         for command in ((nine, "look"), (nine.with_name("look"),)):
             p = subprocess.run([*command, *args, dictionary], capture_output=True, timeout=10)
             assert (p.returncode, p.stdout, p.stderr) == (int(not expected), line if expected else b"", b"")
+
+    check(b"", "a", directory)
+    check(b"a\nb\nc\n", "-i", directory)
+
+if Path("/dev/stdin").exists():
+    # On a pipe Bseek's -1 base causes the rewind to begin one byte
+    # into the first line. No second complete line means no match.
+    for data in (b"", b"alpha\n", b"alpha\nbeta", b"alpha\nbeta\n", b"aaa\nbbb\nccc\n"):
+        for key in ("", "a", "b"):
+            check(data, key, "/dev/stdin")
+    check(b"aaa\naaa\nbbb\n", "-x", "aa", "/dev/stdin")
+    check(b"abc\nzzz\n", "b", "/dev/stdin")
+
+    # The reference can repeat a failed seek indefinitely for later keys.
+    # The port performs a single scan and must terminate.
+    for command in ((nine, "look"), (nine.with_name("look"),)):
+        p = subprocess.run([*command, "c", "/dev/stdin"], input=b"a\nb\nc\n",
+                           capture_output=True, timeout=5)
+        assert (p.returncode, p.stdout, p.stderr) == (0, b"c\n", b"")
+if Path("/dev/null").exists():
+    check(b"", "x", "/dev/null")
