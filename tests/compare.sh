@@ -377,6 +377,15 @@ printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
 compare bc -l
 compare bc -cl
 printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
+compare mapd
+compare mapd unknown
+compare mapd gall
+compare mapd mercator -v
+compare mapd mercator -m -l 30 20
+compare mapd mercator -m -w 30 20
+compare mapd mercator -m -p 1 2
+compare mapd mercator -m -b 10 0 10 45 10 90
+compare mapd mercator -m -g -b -t "$tmp/notrack"
 compare mapd rectangular 0 -m -b -g -t -
 compare mapd mercator -m -g 30 -l -40 40 -70 70 -b -o 60 30 5 -u -
 compare mapd orthographic -m -g

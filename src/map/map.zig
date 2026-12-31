@@ -149,14 +149,15 @@ const Map = struct {
                 'r' => m.flip = true,
                 'x' => m.unbounded = true,
                 'v' => {
-                    if (m.projection.limb() == null) return error.Argument;
+                    if (m.projection.limb() == null) return error.InvalidLimb;
                     m.reverse_sheet = true;
                 },
                 'b' => {
                     m.border = false;
+                    m.vertex_count = 0;
                     var pair: [2]f64 = undefined;
                     while (try values(&args, &pair) == 2) {
-                        if (m.vertex_count >= 19) return error.Argument;
+                        if (m.vertex_count >= 19) return error.TooManyVertices;
                         m.vertices[m.vertex_count] = .{ .x = pair[0], .y = pair[1] };
                         m.vertex_count += 1;
                     }
@@ -174,7 +175,7 @@ const Map = struct {
                     }
                 },
                 'y' => {
-                    if (args.len == 0) return error.Argument;
+                    if (args.len == 0 or option(args[0])) continue;
                     try parseSymbols(m, args[0]);
                     args = args[1..];
                 },
@@ -205,8 +206,8 @@ const Map = struct {
                 'c' => {
                     _ = try values(&args, &m.center);
                 },
-                'p' => if (try values(&args, &m.position) != 3 or m.position[2] <= 0) return error.Argument,
-                else => return error.Argument,
+                'p' => if (try values(&args, &m.position) != 3 or m.position[2] <= 0) return error.IncompletePosition,
+                else => {},
             }
         }
         if (use_default) try m.files.append(m.a, .{ .name = env.get("MAP") orelse "world", .color = "z" });
@@ -215,8 +216,14 @@ const Map = struct {
             b[0] = @max(-90, b[0]);
             b[1] = @min(90, b[1]);
             if (b[2] > b[3] and b != &m.window) b[3] += 360;
-            if (b[1] <= b[0] or b[3] <= b[2] or b[3] - b[2] > 360 or @abs(b[2]) > 540) return error.Argument;
+            if (b == &m.window and (b[2] > 180 or b[3] < -180)) return error.InvalidWindow;
+            if (b[1] <= b[0] or b[3] <= b[2] or b[3] - b[2] > 360 or @abs(b[2]) > 540)
+                return if (b == &m.window) error.InvalidWindow else error.InvalidLimits;
         }
+        var pole = orientation[0];
+        if (pole > 90) pole = 180 - pole;
+        if (pole < -90) pole = -180 - pole;
+        if (@abs(pole) > 90) return error.InvalidOrientation;
         if ((m.projection.kind == .sp_mercator or m.projection.kind == .sp_albers) and @abs(orientation[0]) != 90) return error.Tilt;
         if (!oriented) orientation[2] = (m.limits[2] + m.limits[3]) / 2;
         m.orientation = .init(orientation[0], orientation[1], orientation[2]);
@@ -283,9 +290,9 @@ const Map = struct {
                 }
             }
         } else {
-            if (m.vertex_count < 2) return error.Argument;
+            if (m.vertex_count < 2) return error.InvalidPolygon;
             for (m.vertices[0..m.vertex_count]) |*v| {
-                v.* = m.sample(v.x, v.y, false) orelse return error.Argument;
+                v.* = m.sample(v.x, v.y, false) orelse return error.InvisibleVertex;
                 xmin = @min(xmin, v.x);
                 xmax = @max(xmax, v.x);
                 ymin = @min(ymin, v.y);
@@ -297,6 +304,17 @@ const Map = struct {
                 m.vertices[3] = .{ .x = m.vertices[2].x, .y = m.vertices[0].y };
                 m.vertex_count = 4;
             }
+            // The clipping test requires a convex polygon with no collinear
+            // consecutive vertices. Validate after projecting the corners.
+            var turn: f64 = 0;
+            const n = m.vertex_count;
+            for (m.vertices[0..n], 0..) |a, i| {
+                const b = m.vertices[(i + 1) % n];
+                const c = m.vertices[(i + 2) % n];
+                const cross = (a.x - b.x) * (c.y - b.y) - (a.y - b.y) * (c.x - b.x);
+                if (@abs(cross) <= fuzz or turn * cross < 0) return error.InvalidPolygon;
+                turn = cross;
+            }
         }
         if (xmax <= xmin or ymax <= ymin) return error.EmptyMap;
         m.scale = 2 / @max(xmax - xmin, ymax - ymin);
@@ -305,9 +323,9 @@ const Map = struct {
         if (m.position[2] != 0) {
             const lat = m.position[0];
             const lon = m.position[1];
-            const from = m.sample(lat - 0.5, lon, true) orelse return error.Argument;
-            const to = m.sample(lat + 0.5, lon, true) orelse return error.Argument;
-            const center = m.sample(lat, lon, true) orelse return error.Argument;
+            const from = m.sample(lat - 0.5, lon, true) orelse return error.InvalidPosition;
+            const to = m.sample(lat + 0.5, lon, true) orelse return error.InvalidPosition;
+            const center = m.sample(lat, lon, true) orelse return error.InvalidPosition;
             m.scale = 2 / (m.position[2] * std.math.hypot(to.x - from.x, to.y - from.y));
             m.xcenter = center.x;
             m.ycenter = center.y;
@@ -539,7 +557,10 @@ const Map = struct {
 
     fn track(m: *Map, file: File) !void {
         const stdin = eq(file.name, "-");
-        const input = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(m.io, file.name, .{});
+        const input = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(m.io, file.name, .{}) catch {
+            std.debug.print("\r\ncan't find track {s}\n", .{file.name});
+            return error.Missing;
+        };
         defer if (!stdin) input.close(m.io);
         var buf: [8192]u8 = undefined;
         var reader = input.readerStreaming(m.io, &buf);
@@ -638,11 +659,11 @@ const Map = struct {
 };
 
 pub fn draw(io: Io, a: Allocator, env: *const std.process.Environ.Map, args: Args, out: *Io.Writer) !void {
-    if (args.len == 0) return error.Argument;
-    const kind = std.meta.stringToEnum(Kind, args[0]) orelse return error.InvalidProjection;
+    if (args.len == 0) return error.MissingProjection;
+    const kind = std.meta.stringToEnum(Kind, args[0]) orelse return error.UnknownProjection;
     var rest = args[1..];
     var params: [2]f64 = @splat(0);
-    if (try values(&rest, params[0..kind.params()]) != kind.params()) return error.Argument;
+    if (try values(&rest, params[0..kind.params()]) != kind.params()) return error.MissingParameters;
     var m = Map{ .a = a, .io = io, .out = out, .projection = try Projection.init(kind, params[0], params[1]) };
     try m.options(env, rest);
     try m.prepare();
@@ -658,7 +679,30 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: Ar
     defer arena.deinit();
     draw(io, arena.allocator(), env, args, out) catch |err| {
         if (err == error.WriteFailed) return err;
+        if (err == error.UnknownProjection) {
+            std.debug.print("projections:\n", .{});
+            inline for (@typeInfo(Kind).@"enum".field_names) |name| {
+                const n = comptime @field(Kind, name).params();
+                std.debug.print(name ++ (if (n == 0) "" else if (n == 1) " p0" else " p0 p1") ++ "\n", .{});
+            }
+            return 1;
+        }
+        if (err == error.MissingParameters) {
+            const kind = std.meta.stringToEnum(Kind, args[0]).?;
+            std.debug.print("{s} needs {d} params\n", .{ args[0], kind.params() });
+            return 1;
+        }
         if (err != error.Missing) std.debug.print("map: \r\n{s}\n", .{switch (err) {
+            error.MissingProjection => "usage: map projection params options",
+            error.IncompletePosition => "incomplete positioning",
+            error.InvalidPosition => "unreasonable position",
+            error.InvalidLimb => "-v does not apply here",
+            error.InvalidWindow => "unreasonable window",
+            error.InvalidLimits => "unreasonable limits",
+            error.InvalidOrientation => "unreasonable orientation",
+            error.InvalidPolygon => "improper clipping polygon",
+            error.InvisibleVertex => "invisible clipping vertex",
+            error.TooManyVertices => "too many clipping vertices",
             error.Tilt => "can't tilt the spheroid",
             error.EmptyMap => "map seems to be empty",
             error.InvalidProjection => "unreasonable projection parameters",
