@@ -87,7 +87,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/stack` | 1 | Pending |
 | `bin/start` | 1 | Pending |
 | `bin/stop` | 1 | Pending |
-| `bin/tref` | 1 | Pending |
+| `bin/tref` | 1 | Partial (inputfile assignments and reference substitution) |
 | `bin/troff2png` | 1 | Pending |
 | `bin/u` | 1 | Partial (executable, sourcing pending) |
 | `bin/u.rc` | 1 | Partial (executable, sourcing pending) |

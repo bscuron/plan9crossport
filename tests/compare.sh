@@ -624,3 +624,6 @@ compare awd -bad
     "$ref/news" -a > "$tmp/ref"
     cmp "$tmp/ref" "$tmp/got"
 )
+printf '... Rx 3 first\n... Rx 5 second\nText\n.Rf first   punctuation\n.Rf unknown\n.Rf second\n' > "$tmp/input"
+compare tref
+compare tref inputfile=sample "$tmp/input"
