@@ -12,14 +12,22 @@ if os.name == "posix":
     resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
 
 
-def render(command, page, device):
+def render(command, page, device, converter):
     if device is not None:
         return subprocess.run(command, input=device, env=env, capture_output=True, timeout=30)
-    options = ["-n", page.suffix[1:], "--", page.stem] if args.compact else ["-N", "-man", page]
-    return subprocess.run(
+    if args.compact or args.typeset or args.preview:
+        options = ["-n" if args.compact else "-t", page.suffix[1:], "--", page.stem]
+    else:
+        options = ["-N", "-man", page]
+    output = subprocess.run(
         [*command, *options], env=env, stdin=subprocess.DEVNULL,
         capture_output=True, timeout=30,
     )
+    if args.preview and not output.returncode:
+        html = subprocess.run(converter, input=output.stdout, env=env, capture_output=True, timeout=30)
+        html.stderr = output.stderr + html.stderr
+        return html
+    return output
 
 
 def difference(a, b):
@@ -34,6 +42,8 @@ def difference(a, b):
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--html", action="store_true", help="compare troff2html on identical reference man -t streams")
+mode.add_argument("--typeset", action="store_true", help="compare man -t device output")
+mode.add_argument("--preview", action="store_true", help="compare the complete man -t | troff2html pipeline")
 mode.add_argument("--compact", action="store_true", help="compare man -n lookup and formatting by section")
 parser.add_argument("--report", action="store_true", help="report known formatting differences without failing")
 parser.add_argument("pages", nargs="*", help="manual names, for example sleep.1 or 9p.3")
@@ -51,7 +61,7 @@ if not pages:
     parser.error("no manual pages found, set PLAN9 to the pinned installation")
 
 equal = failed = skipped = mismatches = 0
-tool = "troff2html" if args.html else "man" if args.compact else "troff"
+tool = "troff2html" if args.html else "man" if args.compact or args.typeset or args.preview else "troff"
 for page in pages:
     device = None
     if args.html:
@@ -64,9 +74,9 @@ for page in pages:
             skipped += 1
             continue
         device = source.stdout
-    want = render([root / "bin" / tool], page, device)
-    actual = render([nine, tool], page, device)
-    direct = render([nine.with_name(tool)], page, device)
+    want = render([root / "bin" / tool], page, device, [root / "bin" / "troff2html"])
+    actual = render([nine, tool], page, device, [nine, "troff2html"])
+    direct = render([nine.with_name(tool)], page, device, [nine.with_name("troff2html")])
     if actual.returncode or direct.returncode or (actual.stdout, actual.stderr) != (direct.stdout, direct.stderr):
         print(page.name, "Zig failed or invocations disagreed", actual.stderr[:200], direct.stderr[:200])
         failed += 1
