@@ -96,13 +96,16 @@ pub const Font = struct {
         return openLocal(io, gpa, file);
     }
     pub fn openLocal(io: Io, gpa: Alloc, path: Str) !Font {
+        return openIndex(io, gpa, path, 0);
+    }
+    pub fn openIndex(io: Io, gpa: Alloc, path: Str, index: usize) !Font {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
-        if (std.ascii.endsWithIgnoreCase(path, ".ttf")) {
+        if (std.ascii.endsWithIgnoreCase(path, ".ttf") or std.ascii.endsWithIgnoreCase(path, ".ttc") or std.ascii.endsWithIgnoreCase(path, ".otf")) {
             const Ttf = @import("ttf.zig");
             const t = try a.create(Ttf);
-            t.* = try Ttf.open(io, a, path);
+            t.* = try Ttf.open(io, a, path, index);
             const ranges = try a.alloc(Range, t.blocks.count());
             var iter = t.blocks.iterator(.{});
             for (ranges) |*r| {
