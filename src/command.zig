@@ -71,4 +71,5 @@ pub const Command = enum {
     tr,
     zerotrunc,
     sleep,
+    time,
 };
