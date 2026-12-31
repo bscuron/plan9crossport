@@ -73,11 +73,7 @@ def check_recovery(screen, env, cwd, action):
                                        cwd=cwd, env=env, timeout=4)
                 assert data == b"first line\nunsaved note\n", data
                 assert (cwd / "file").read_bytes() == b"first line\n"
-<<<<<<< HEAD
-                print("Acme hangup, atomic replacement and dirty file and win reload passed")
-=======
-                print(f"Acme {action}, atomic replacement and dirty reload passed")
->>>>>>> 80f1d43
+                print(f"Acme {action}, atomic replacement and dirty file and win reload passed")
         finally:
             if child is not None:
                 child.terminate()
