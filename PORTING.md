@@ -146,7 +146,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/cmp.c` | 1 | Partial |
 | `src/cmd/col.c` | 1 | Partial |
 | `src/cmd/comm.c` | 1 | Partial |
-| `src/cmd/compress` | 2 | Partial (interactive overwrite and ownership pending) |
+| `src/cmd/compress` | 2 | Implemented compress, uncompress and zcat with interactive overwrite, atomic output, timestamps and best-effort Unix ownership |
 | `src/cmd/core.c` | 1 | Partial (ELF core summaries, Linux NT_PRPSINFO, COREDIR and newest-first listings. Other formats and non-core diagnostics pending) |
 | `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions or GMT fallback, native validation pending) |
 | `src/cmd/db` | 15 | Pending |
