@@ -19,8 +19,17 @@ during the gesture and checks the effects after release.
   and a location ending in `:#16,#20`. The old port sent an empty
   argument and `:#17`. A selection in the file tag supplied the selected
   text and an empty location in the reference. Both cases now produce
-  the corresponding argument and location records. File name resolution
-  for compound paths remains to be checked.
+  the corresponding argument and location records.
+  For a second comparison, enter `Undo`, `./two`, `./two:10`,
+  `missing/file`, `word`, `./two.txt` and `./thing.o` on separate lines
+  in `one`, with `two` and `two.txt` present. Repeat the gesture with
+  the insertion point at x=42 on each line. The reference returned
+  the absolute names for both forms of `two` and for `two.txt`, where
+  the port returned `two` each time. The new events match, including
+  the source ranges `one:#5,#10`, `one:#11,#19` and `one:#38,#47`.
+  Selecting the full `./two:10` first gave the same result. Both editors
+  returned the individual words `missing`, `word` and `thing` for the
+  other lines.
 * MOUSE-07, MOUSE-10 and MOUSE-26. The desktop script sweeps an rc
   command and checks that the redirected file appears only after release.
   It also exercises Newcol, checks the divider while dragging and after
