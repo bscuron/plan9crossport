@@ -1375,14 +1375,7 @@ const Terminal = struct {
                 try t.labels.append(a, if (e.name.len == 0) "(unnamed)" else e.name);
             }
         }
-        var popup = @import("viewmenu.zig").Menu.open(t.image, p, button, 0, 0, t.labels.items, t.font);
-        var width: i32 = 110;
-        for (t.labels.items) |item| width = @max(width, 8 + try t.font.stringWidth(item));
-        width = @min(width, t.image.r.max.x);
-        popup.rect.min.x = std.math.clamp(p.x - @divTrunc(width, 2), 0, t.image.r.max.x - width);
-        popup.rect.max.x = popup.rect.min.x + width;
-        popup.hit(p);
-        t.popup = popup;
+        t.popup = @import("viewmenu.zig").Menu.open(t.image, p, button, 0, 0, t.labels.items, t.font);
     }
     fn choose(t: *Terminal, button: u32, index: usize) !void {
         const menu = t.menu;
