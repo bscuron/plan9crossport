@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !u8 {
     const name = if (argv.len > 0) std.fs.path.stem(argv[0]) else "";
     const command = std.meta.stringToEnum(Command, name);
     const args = if (argv.len > 0) argv[1..] else argv;
-    const status = dispatch(init.io, init.gpa, init.environ_map.get("USER") orelse init.environ_map.get("USERNAME") orelse "none", init.environ_map.get("NAMESPACE"), command, args, out) catch |err| {
+    const status = dispatch(init.io, init.gpa, init.environ_map, command, args, out) catch |err| {
         if (err == error.Usage) {
             std.debug.print("usage: 9 command [args...]\ncommands:", .{});
             for (std.meta.fieldNames(Command)) |field| std.debug.print(" {s}", .{field});
@@ -30,7 +30,9 @@ pub fn main(init: std.process.Init) !u8 {
     return status;
 }
 
-fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct: ?Command, argv: Args, out: *Io.Writer) !u8 {
+fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, direct: ?Command, argv: Args, out: *Io.Writer) !u8 {
+    const user = env.get("USER") orelse env.get("USERNAME") orelse "none";
+    const namespace = env.get("NAMESPACE");
     var args = argv;
     const cmd = direct orelse blk: {
         if (args.len == 0) return error.Usage;
@@ -38,6 +40,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct
         break :blk std.meta.stringToEnum(Command, argv[0]) orelse return error.Usage;
     };
     switch (cmd) {
+        .usage, .getflags => return @import("flags.zig").run(io, alloc, env, cmd, args, out),
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, args, out),
         .seq => return @import("seq.zig").run(args, out),
@@ -249,7 +252,7 @@ test "command output" {
     for (cases) |case| {
         var buf: [256]u8 = undefined;
         var out = Io.Writer.fixed(&buf);
-        try std.testing.expectEqual(0, try dispatch(std.testing.io, std.testing.allocator, "test", null, null, case[0], &out));
+        try std.testing.expectEqual(0, try dispatch(std.testing.io, std.testing.allocator, &std.process.Environ.Map.init(std.testing.allocator), null, case[0], &out));
         try std.testing.expectEqualStrings(case[1], out.buffered());
     }
 }

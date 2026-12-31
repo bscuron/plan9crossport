@@ -1,4 +1,6 @@
 pub const Command = enum {
+    usage,
+    getflags,
     ramfs,
     @"9p",
     seq,

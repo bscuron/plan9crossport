@@ -127,3 +127,15 @@ printf 'ab\nb\nz\n' > "$tmp/input"
 compare look -idf "$tmp/created"
 printf '%s\n' -3 -2.1 0 1 2 2.00 23 > "$tmp/input"
 compare look -n 02 "$tmp/input"
+(
+    export flagfmt='a,b,c from to' args='files ...'
+    compare getflags -acfoo "it's" 'x y' ''
+    compare getflags -c missing
+    compare getflags -z
+    expected=0
+    actual=0
+    "$ref/usage" bin/tool 2>"$tmp/ref" || expected=$?
+    "$nine" usage bin/tool 2>"$tmp/got" || actual=$?
+    test "$expected" = "$actual"
+    cmp "$tmp/ref" "$tmp/got"
+)
