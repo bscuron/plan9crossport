@@ -181,7 +181,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/hget.c` | 1 | Pending |
 | `src/cmd/hist.c` | 1 | Pending |
 | `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
-| `src/cmd/htmlfmt` | 5 | Pending |
+| `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Pending |
 | `src/cmd/idiff.c` | 1 | Pending |
 | `src/cmd/import.c` | 1 | Pending |
@@ -286,7 +286,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Pending |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
-| `src/libhtml` | 9 | Pending |
+| `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Pending |
 | `src/libip` | 25 | Pending |
 | `src/libmach` | 74 | Pending |
