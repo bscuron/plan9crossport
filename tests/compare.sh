@@ -653,3 +653,7 @@ compare mk -n -f "$tmp/created"
 compare mk -f "$tmp/created" O=three.o all
 compare mk -f "$tmp/created" README.md
 compare mk -f "$tmp/created" absent-target
+printf 'before\n.EQ\nx + y = 3\n.EN\nafter\n.EQ\nx over y\n.EN\n.EQ\nsqrt { x sup 2 + y }\n.EN\n' > "$tmp/input"
+compare eqn
+printf 'Inline $x+y$ and $alpha beta$.\n' > "$tmp/input"
+compare eqn '-d$$'
