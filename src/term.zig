@@ -423,6 +423,7 @@ const Text = struct {
         };
     }
     fn key(t: *Text, session: anytype, k: u32, local: bool, rows: usize) !void {
+        if (k == 0) return;
         if (!local) {
             const seq: ?Str = if (!windows) null else switch (k) {
                 0xf011 => "\x1b[D",
@@ -517,8 +518,9 @@ const Text = struct {
                 try t.insert(@intCast(k));
                 if (!history and !t.hold) try t.commitLines(session);
             },
-            3, 9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
-            else => {},
+            // wkeyctl inserts any remaining character literally, including
+            // control bytes that belong to the child's line discipline.
+            else => if (k <= utf.max) try t.insert(@intCast(k)),
         }
     }
 };
@@ -1244,7 +1246,11 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 } else if (editing and (k == 6 or k == 0xf014)) {
                     editor.complete(&text, .cwd()) catch {};
                 } else {
-                    if (editing and text.anchor != text.end and (k == 3 or k == 4 or k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
+                    const replace = switch (k) {
+                        0, 1, 5, 27, 127, 0x80, 0xf000...0xf8ff => false,
+                        else => k <= utf.max,
+                    };
+                    if (editing and text.anchor != text.end and replace) {
                         editor.capture(&text) catch {};
                         text.cut();
                     }

@@ -232,7 +232,8 @@ def raw_input(prefix, custom_interrupt=False):
 
 def held_input(prefix, raw_send=False):
     with private_display(prefix) as (screen, env, cwd):
-        script = "stty raw -echo; /bin/dd bs=1 count=5 of=typed 2>/dev/null; wintext >seen"
+        controls = b"\x02\x0c\x16\x1a\x18\x12\x14\x10"
+        script = f"stty raw -echo; /bin/dd bs=1 count={len(controls)+5} of=typed 2>/dev/null; wintext >seen"
         if raw_send:
             script = "stty raw -echo; echo run; /bin/dd bs=1 count=8 of=typed 2>/dev/null; wintext >seen"
         proc = sp.Popen([prefix / "bin/9term", "-s" if raw_send else "-cs", "-W", "740x440", "/bin/sh", "-c",
@@ -260,6 +261,9 @@ def held_input(prefix, raw_send=False):
                 screen.move(300, 215)  # Send
                 screen.button(2, False)
             else:
+                # These Ctrl combinations have no 9term editing function.
+                for key in "blvzxrtp":
+                    control(screen, key)
                 screen.type("ab")
                 control(screen, "d")
                 screen.type("c")
@@ -268,7 +272,7 @@ def held_input(prefix, raw_send=False):
             screen.escape()
             if not raw_send:
                 time.sleep(.3)
-                check(typed.read_bytes() == b"ab\x04", "Release should send only through Ctrl-D")
+                check(typed.read_bytes() == controls + b"ab\x04", "Release should send only through Ctrl-D")
                 screen.type("\n")
             for _ in range(50):
                 if (cwd / "seen").exists() and (cwd / "seen").read_bytes():
@@ -278,14 +282,14 @@ def held_input(prefix, raw_send=False):
                 check(typed.read_bytes() == b"ab\ncrun\n", "Raw Send preceded editable input")
                 check((cwd / "seen").read_bytes() == b"run\nab\nc", "Raw Send was echoed")
             else:
-                check(typed.read_bytes() == b"ab\x04c\n", "Wrong input after Ctrl-D")
+                check(typed.read_bytes() == controls + b"ab\x04c\n", "Wrong input after Ctrl-D")
                 check((cwd / "seen").read_bytes() == typed.read_bytes(), "Ctrl-D lost from wintext")
         finally:
             if not (cwd / "seen").exists() and proc.poll() is None:
                 # Finish dd even on a failed check so the listener can close.
-                screen.type("12345678\n")
+                screen.type("1234567890123\n")
                 screen.escape()
-                screen.type("12345678\n")
+                screen.type("1234567890123\n")
             finish(proc, cwd)
 
 
