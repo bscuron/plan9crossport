@@ -278,3 +278,16 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   the four names are editor commands, bare `Edit` opens a prompt and
   Shift with buttons 1 and 2 behaves like the unmodified buttons.
   The unit test exercises both modes with the same button sequences.
+
+### CMD-24 graphical close
+
+On a private Xvfb instance the reference editor advertised WM_TAKE_FOCUS
+and _9WM_LOSE_FOCUS. It ignored two WM_DELETE_WINDOW messages.
+Destroying its X window or disconnecting its own X client as rio Delete
+does each caused exit status 1 and a fresh acme.dump, including the
+unsaved text. The old port exited 0 on destruction and 1 on disconnection
+without saving in either case. [The recovery test](acme-recovery.py)
+now verifies both cases alongside SIGHUP on both installations. It
+reloads each session and checks the original file was never modified.
+The ordinary Exit command and Windows close request still use the dirty
+window checks while the UI is available.
