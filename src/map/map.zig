@@ -637,7 +637,7 @@ const Map = struct {
     }
 };
 
-fn draw(io: Io, a: Allocator, env: *const std.process.Environ.Map, args: Args, out: *Io.Writer) !void {
+pub fn draw(io: Io, a: Allocator, env: *const std.process.Environ.Map, args: Args, out: *Io.Writer) !void {
     if (args.len == 0) return error.Argument;
     const kind = std.meta.stringToEnum(Kind, args[0]) orelse return error.InvalidProjection;
     var rest = args[1..];

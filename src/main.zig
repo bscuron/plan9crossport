@@ -183,6 +183,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .hoc => return @import("hoc.zig").run(io, alloc, args, out),
         .bc => return @import("bc.zig").run(io, alloc, env, args, out),
         .map => return @import("map/map.zig").wrapper(io, alloc, env, args, out),
+        .mapdemo => return @import("mapdemo.zig").run(io, alloc, env, args, out),
         .mapd => return @import("map/map.zig").run(io, alloc, env, args, out),
         .route => return @import("map/route.zig").run(args, out),
         .dc => return @import("dc.zig").run(io, alloc, env, args, out),
