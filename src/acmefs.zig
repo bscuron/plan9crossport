@@ -2326,6 +2326,20 @@ const Command = struct {
         return launchRanges(h, owner, script, address, list, chord_address, context, &.{}, null);
     }
     fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !void {
+        const job = try prepare(h, owner, script, address, list, chord_address, context, ranges, directory);
+        errdefer job.discard();
+        try h.commands.concurrent(h.io, worker, .{job});
+    }
+    fn discard(job: *Command) void {
+        const h = job.host;
+        if (job.is_filter) {
+            if (h.get(job.id)) |w| w.endFilter(h.a);
+        }
+        if (job.collecting) h.clearCollection();
+        job.unlink();
+        job.free();
+    }
+    fn prepare(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !*Command {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -2387,8 +2401,7 @@ const Command = struct {
         h.running = job;
         h.active_commands += 1;
         h.changed = true;
-        errdefer job.unlink();
-        try h.commands.concurrent(h.io, worker, .{job});
+        return job;
     }
     fn unlink(job: *Command) void {
         const h = job.host;
@@ -2561,6 +2574,72 @@ const Command = struct {
         const data = try std.mem.concat(job.arena.allocator(), u8, &.{ warning, result.out, result.diagnostics });
         try h.outputIn(job.id, job.output_dir, data);
     }
+    // X and Y run the filter once per matching document. Keep the
+    // processes ordered, without holding the editor mutex while they run.
+    const BatchItem = struct { job: *Command, result: Result = .{} };
+    fn launchBatch(h: *Host, windows: []const *Window, documents: []const @import("sam.zig").AcmeFile) !void {
+        var batch: std.ArrayList(BatchItem) = .empty;
+        errdefer {
+            for (batch.items) |item| item.job.discard();
+            batch.deinit(h.a);
+        }
+        try batch.ensureTotalCapacity(h.a, windows.len);
+        for (windows, documents) |win, file| {
+            const n = file.nested;
+            if (n.op == 0) continue;
+            const cmd = try std.fmt.allocPrint(h.a, "{c} {s}", .{ n.op, n.arg });
+            defer h.a.free(cmd);
+            const ranges = n.ranges.items;
+            const job = try prepare(h, win, cmd, ranges[0], null, null, .window, ranges, null);
+            batch.appendAssumeCapacity(.{ .job = job });
+        }
+        try h.commands.concurrent(h.io, batchWorker, .{ h, batch });
+    }
+    fn batchWorker(h: *Host, jobs: std.ArrayList(BatchItem)) Io.Cancelable!void {
+        var batch = jobs;
+        var complete = true;
+        var buf: [256]u8 = undefined;
+        for (batch.items) |*item| {
+            item.result = item.job.capture() catch |err| .{
+                .status = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n",
+            };
+            if (!item.result.success) {
+                complete = false;
+                break;
+            }
+        }
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        defer {
+            for (batch.items) |item| item.job.discard();
+            batch.deinit(h.a);
+        }
+        // Check every source before committing any changes.
+        for (batch.items) |item| {
+            const job = item.job;
+            const w = h.get(job.id);
+            if (job.control.stopped or w == null or w.?.doc.generation != job.generation) {
+                complete = false;
+                h.outputIn(job.id, job.output_dir, if (job.control.stopped) "Edit: command stopped\n" else "Edit: buffer changed\n") catch {};
+                break;
+            }
+        }
+        h.edit_serial += 1;
+        for (batch.items) |item| {
+            const job = item.job;
+            var result = item.result;
+            if (!complete) result.success = false;
+            const w = h.get(job.id);
+            const before = if (w) |win| win.doc.revision else 0;
+            job.publish(result) catch |err| {
+                std.debug.print("acme: {s}\n", .{@errorName(err)});
+                continue;
+            };
+            if (complete and job.replace and w.?.doc.revision > before)
+                w.?.doc.changes.items[w.?.doc.revision - 1].edit_group = h.edit_serial;
+        }
+    }
+
     fn worker(job: *Command) Io.Cancelable!void {
         defer job.free();
         const h = job.host;
@@ -4481,18 +4560,21 @@ const View = struct {
         // Collect the operands per file. Addresses in each file refer to
         // its original contents, even when an earlier read changes length.
         var reads = false;
+        var processes: usize = 0;
         var other: ?usize = null;
         for (buffers, 0..) |f, i| {
             if (f.nested.op == 0) continue;
             if (f.nested.op == 'r') {
                 reads = true;
             } else {
-                if (other != null) return error.MixedCommands;
+                if (std.mem.findScalar(u8, "<>|", f.nested.op) != null) processes += 1;
+                if (other) |prev| if (buffers[prev].nested.op != f.nested.op or !eq(buffers[prev].nested.arg, f.nested.arg) or processes == 0) return error.MixedCommands;
                 other = i;
             }
         }
         if (other) |i| {
             if (reads) return error.MixedCommands;
+            if (processes > 1) return Command.launchBatch(h, windows.items, buffers);
             const nested = buffers[i].nested;
             const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
             const ranges = nested.ranges.items;
@@ -9275,6 +9357,34 @@ test "Acme overtyping snarfs, Paste selects, Backspace and Escape cut" {
     try v.key(27);
     try t.expectEqualStrings("aβ", w.doc.body.items);
     try t.expectEqualStrings("ψ", try v.clip.read(a));
+}
+
+test "Acme X filters run in sequence and undo across all matching files" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const x = try h.create("first");
+    const y = try h.create("second");
+    try x.doc.body.appendSlice(a, "one\nend");
+    try y.doc.body.appendSlice(a, "two\nend");
+    try v.editCommand(x, "X/first|second/ 1|printf '%s' $winid");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("1end", x.doc.body.items);
+    try t.expectEqualStrings("2end", y.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try t.expectEqualStrings("two\nend", y.doc.body.items);
+    try v.editCommand(x, "X/first|second/ 1|echo changed; test $winid = 1");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try t.expectEqualStrings("two\nend", y.doc.body.items);
+    try t.expect(x.edit_output == null and y.edit_output == null and h.running == null);
 }
 
 test "Acme X reads each document's relative file before applying any changes" {
