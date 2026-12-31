@@ -11,12 +11,24 @@ pub const Window = union(enum) {
     pub const Event = Cocoa.Event;
     pub const Mouse = Cocoa.Mouse;
     pub fn open(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
+        return w.create(io, a, env, title, width, height, false);
+    }
+    pub fn openResizable(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
+        return w.create(io, a, env, title, width, height, true);
+    }
+    pub fn takeResize(w: *Window) ?X.Size {
+        return switch (w.*) {
+            .x11 => |*win| win.takeResize(),
+            .cocoa => |*win| win.takeResize(),
+        };
+    }
+    fn create(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16, resizable: bool) !void {
         if (std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11")) {
             w.* = .{ .x11 = undefined };
             try w.x11.open(io, a, env, title, width, height);
         } else {
             w.* = .{ .cocoa = undefined };
-            try w.cocoa.open(title, width, height);
+            try w.cocoa.create(title, width, height, resizable);
         }
     }
     pub fn close(w: *Window) void {

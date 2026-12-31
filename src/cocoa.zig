@@ -19,6 +19,7 @@ const Objc = struct {
     class: *const fn (Z) callconv(.c) Id,
     selector: *const fn (Z) callconv(.c) Id,
     send: *const anyopaque,
+    send_rect: *const anyopaque,
     mode: Id,
     fn load() !Objc {
         var lib = try std.DynLib.open("/usr/lib/libobjc.A.dylib");
@@ -28,6 +29,7 @@ const Objc = struct {
             .class = lib.lookup(@FieldType(Objc, "class"), "objc_getClass") orelse return error.NoRuntime,
             .selector = lib.lookup(@FieldType(Objc, "selector"), "sel_registerName") orelse return error.NoRuntime,
             .send = lib.lookup(*const anyopaque, "objc_msgSend") orelse return error.NoRuntime,
+            .send_rect = lib.lookup(*const anyopaque, if (@import("builtin").cpu.arch == .x86_64) "objc_msgSend_stret" else "objc_msgSend") orelse return error.NoRuntime,
             .mode = (foundation.lookup(*const Id, "NSDefaultRunLoopMode") orelse return error.NoRunLoop).*,
         };
     }
@@ -73,8 +75,48 @@ queue: [128]Event = undefined,
 head: usize = 0,
 count: usize = 0,
 closed: bool = false,
+resizable: bool = false,
+pending_size: ?@import("xwindow.zig").Size = null,
 
+fn bitmap(o: Objc, width: u16, height: u16) !Id {
+    const rgb = o.string("NSDeviceRGBColorSpace");
+    defer o.release(rgb);
+    const ctor: *const fn (Id, Id, Id, isize, isize, isize, isize, u8, u8, Id, isize, isize) callconv(.c) Id = @ptrCast(@alignCast(o.send));
+    const rep = ctor(o.alloc("NSBitmapImageRep"), o.selector("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"), nil, width, height, 8, 3, 0, 0, rgb, @as(isize, width) * 3, 24);
+    if (rep == nil) return error.NoBitmap;
+    return rep;
+}
+fn checkSize(w: *Cocoa) void {
+    if (!w.resizable) return;
+    // NSRect is returned indirectly via objc_msgSend_stret on Intel Macs.
+    const bounds: *const fn (Id, Id) callconv(.c) Rect = @ptrCast(@alignCast(w.o.send_rect));
+    const size = bounds(w.view, w.o.selector("bounds")).size;
+    if (!(size.width >= 1 and size.width <= 8192 and size.height >= 1 and size.height <= 8192)) return;
+    const width: u16 = @intFromFloat(size.width);
+    const height: u16 = @intFromFloat(size.height);
+    if (width == w.width and height == w.height) {
+        w.pending_size = null;
+        return;
+    }
+    if (w.pending_size == null) w.push(.ignored);
+    w.pending_size = .{ .w = width, .h = height };
+}
+pub fn takeResize(w: *Cocoa) ?@import("xwindow.zig").Size {
+    const size = w.pending_size orelse return null;
+    w.pending_size = null;
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    const rep = bitmap(w.o, size.w, size.h) catch return null;
+    w.o.release(w.rep);
+    w.rep = rep;
+    w.width = size.w;
+    w.height = size.h;
+    return size;
+}
 pub fn open(w: *Cocoa, title: Str, width: u16, height: u16) !void {
+    return w.create(title, width, height, false);
+}
+pub fn create(w: *Cocoa, title: Str, width: u16, height: u16, resizable: bool) !void {
     if (runtime == null) runtime = try Objc.load();
     const o = runtime.?;
     const pool = o.pool();
@@ -85,7 +127,7 @@ pub fn open(w: *Cocoa, title: Str, width: u16, height: u16) !void {
     _ = o.msg(u8, app, "setActivationPolicy:", .{@as(isize, 0)});
     if (o.msg(u8, app, "isRunning", .{}) == 0) o.msg(void, app, "finishLaunching", .{});
     const rect = Rect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(width), .height = @floatFromInt(height) } };
-    const window = o.msg(Id, o.alloc("NSWindow"), "initWithContentRect:styleMask:backing:defer:", .{ rect, @as(usize, 7), @as(usize, 2), @as(u8, 0) });
+    const window = o.msg(Id, o.alloc("NSWindow"), "initWithContentRect:styleMask:backing:defer:", .{ rect, @as(usize, if (resizable) 15 else 7), @as(usize, 2), @as(u8, 0) });
     if (window == nil) return error.NoWindow;
     o.msg(void, window, "setReleasedWhenClosed:", .{@as(u8, 0)});
     errdefer o.release(window);
@@ -94,13 +136,9 @@ pub fn open(w: *Cocoa, title: Str, width: u16, height: u16) !void {
     defer o.release(view);
     o.msg(void, window, "setContentView:", .{view});
     o.msg(void, window, "setAcceptsMouseMovedEvents:", .{@as(u8, 1)});
-    const rgb = o.string("NSDeviceRGBColorSpace");
-    defer o.release(rgb);
-    const ctor: *const fn (Id, Id, Id, isize, isize, isize, isize, u8, u8, Id, isize, isize) callconv(.c) Id = @ptrCast(@alignCast(o.send));
-    const rep = ctor(o.alloc("NSBitmapImageRep"), o.selector("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"), nil, width, height, 8, 3, 0, 0, rgb, @as(isize, width) * 3, 24);
-    if (rep == nil) return error.NoBitmap;
+    const rep = try bitmap(o, width, height);
     errdefer o.release(rep);
-    w.* = .{ .o = o, .app = app, .window = window, .view = view, .rep = rep, .width = width, .height = height };
+    w.* = .{ .o = o, .app = app, .window = window, .view = view, .rep = rep, .width = width, .height = height, .resizable = resizable };
     try w.label(title);
     o.msg(void, window, "center", .{});
     o.msg(void, window, "makeKeyAndOrderFront:", .{nil});
@@ -236,6 +274,7 @@ pub fn waitEvent(w: *Cocoa, ms: i32) !bool {
             break;
         }
         w.dispatch(e);
+        w.checkSize();
         o.msg(void, w.app, "updateWindows", .{});
         if (o.msg(u8, w.window, "isVisible", .{}) == 0 and o.msg(u8, w.window, "isMiniaturized", .{}) == 0) w.closed = true;
     }
@@ -280,6 +319,15 @@ pub fn verifyPixels(w: *Cocoa, x: usize, y: usize, expected: *const [3]u8) !void
     const data = w.o.msg(?[*]u8, w.rep, "bitmapData", .{}) orelse return error.NoBitmap;
     const row = w.o.msg(usize, w.rep, "bytesPerRow", .{});
     try std.testing.expectEqualSlices(u8, expected, data[row * y + x * 3 ..][0..3]);
+}
+pub fn verifyResize(w: *Cocoa, width: u16, height: u16) !void {
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    w.o.msg(void, w.window, "setContentSize:", .{Size{ .width = @floatFromInt(width), .height = @floatFromInt(height) }});
+    w.checkSize();
+    const actual = w.takeResize() orelse return error.NoResize;
+    try std.testing.expectEqual(width, actual.w);
+    try std.testing.expectEqual(height, actual.h);
 }
 pub fn requestClose(w: *Cocoa) void {
     const pool = w.o.pool();

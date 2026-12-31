@@ -7,7 +7,7 @@ test "AppKit bitmap presentation, title and close event" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const t = std.testing;
     var window: Cocoa = undefined;
-    try window.open("Plan 9 display test", 251, 129);
+    try window.create("Plan 9 display test", 251, 129, true);
     defer window.close();
     var im = try mem.Image.init(t.allocator, draw.Rect(0, 0, 251, 129), draw.XRGB32);
     defer im.deinit();
@@ -19,6 +19,12 @@ test "AppKit bitmap presentation, title and close event" {
     try window.label("Plan 9 λ");
     try t.expect((try window.event()) == .expose);
     _ = try window.waitEvent(10);
+    try window.verifyResize(380, 230);
+    var large = try mem.Image.init(t.allocator, draw.Rect(0, 0, 380, 230), draw.XRGB32);
+    defer large.deinit();
+    large.put(draw.Pt(367, 213), 0x00ff00);
+    try window.present(large);
+    try window.verifyPixels(367, 213, &.{ 0, 255, 0 });
     window.requestClose();
     for (0..20) |_| {
         if (try window.waitEvent(50) and (try window.event()) == .close) return;
