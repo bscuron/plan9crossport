@@ -512,6 +512,13 @@ pub const Editor = struct {
             var node = slot orelse continue;
             const parent = if (i == 0) 0 else indices[node.parent];
             const index = if (i == 0) 0 else e.find(parent, node.stat.name) orelse blk: {
+                // A console wstat can rename an object with outstanding fids.
+                // Match within its parent because snapshots may repeat qids.
+                for (e.nodes.items[1..], 1..) |old_slot, old_index| {
+                    const old = old_slot orelse continue;
+                    if (old.parent == parent and old.stat.qid.path == node.stat.qid.path)
+                        break :blk old_index;
+                }
                 while (next < nodes.len and e.nodes.items[next] != null) next += 1;
                 if (next == nodes.len) return error.TooManyFiles;
                 next += 1;

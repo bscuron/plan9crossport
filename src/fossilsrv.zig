@@ -53,10 +53,36 @@ const Live = struct {
     client: ?*vt.Client,
     zone: ?Str,
     schedule: Schedule,
+    fn edit(live: *Live, actions: []writes.Action, state: ram.Control.State) !void {
+        const e = live.editor;
+        for (actions) |*action| action.client = live.client;
+        // Stage each command privately so a failed multi-path remove
+        // cannot leave partial edits in a connected client's view.
+        var staged = try writes.Editor.open(e.a, e.im);
+        defer staged.deinit();
+        var failure: ?anyerror = null;
+        staged.apply(actions) catch |err| {
+            failure = err;
+        };
+        {
+            // A failed archive upload may have committed a local snapshot.
+            // Reload the published root or stop accepting further writes.
+            errdefer state.failed.* = true;
+            if (failure != null) {
+                var current = try writes.Editor.open(e.a, try fs.Image.open(e.im.disk));
+                defer current.deinit();
+                try e.adopt(&current);
+            } else try e.adopt(&staged);
+            state.next_path.* = e.qid;
+        }
+        if (failure) |err| return err;
+    }
+
     fn tick(raw: *anyopaque, now: u32) !u64 {
         const live: *Live = @ptrCast(@alignCast(raw));
         const e = live.editor;
         const s = &live.schedule;
+        if (!s.enabled()) return e.qid;
         const minute = now / 60;
         if (s.last == minute) return e.qid;
         const first = s.last == 0;
@@ -107,6 +133,8 @@ const Settings = struct {
     edits: std.ArrayList(writes.Action) = .empty,
     queries: std.ArrayList(Query) = .empty,
     terminal: bool = false,
+    input: ?*Io.Reader = null,
+    tty: bool = false,
     cache: usize = 1000,
     export_path: ?Str = null,
     check: bool = false,
@@ -129,11 +157,10 @@ const Settings = struct {
         const first = words.next() orelse return;
         if (first[0] == '#') return;
         if (eq(first, "srv")) {
-            if (o.terminal) return error.UnsupportedCommand;
             var name = words.next() orelse return error.BadService;
             if (eq(name, "-A")) name = words.next() orelse return error.BadService;
             if (o.service != null or name[0] == '-' or words.next() != null) return error.BadService;
-            o.service = name;
+            o.service = try o.keep(name);
             return;
         }
         const cmd = if (eq(first, "fsys")) blk: {
@@ -180,6 +207,7 @@ const Settings = struct {
             if (words.next()) |host| o.host = try o.keep(host);
             if (words.next() != null) return error.BadConfig;
         } else if (eq(cmd, "open")) {
+            if (o.opened) return error.AlreadyOpen;
             if (o.path == null) return error.MissingPath;
             while (words.next()) |flag| {
                 if (eq(flag, "-c")) {
@@ -280,40 +308,111 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     }
     if (args.len != 0) return error.Usage;
     if (!o.terminal) return execute(io, a, user, env, &o, out);
-    if (o.stdio or o.service != null) return error.Usage;
-    if (o.pending()) _ = try execute(io, a, user, env, &o, out);
-    o.clear();
+    if (o.stdio) return error.Usage;
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    const tty = try Io.File.stdin().isTty(io);
+    o.input = &input.interface;
+    o.tty = try Io.File.stdin().isTty(io);
+    if (o.service == null and o.pending()) _ = try execute(io, a, user, env, &o, out);
     while (true) {
-        if (tty) try out.print("{s}: ", .{if (o.opened) o.volume else "prompt"});
-        try out.flush();
-        const raw = try input.interface.takeDelimiter('\n') orelse break;
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (eq(line, "exit") or eq(line, "quit")) break;
-        if (eq(line, "help")) {
-            try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nstat df epoch sync check vac create remove wstat snap snapclean snaptime close exit\n");
-            continue;
+        if (o.service == null) {
+            o.clear();
+            var console = Console{ .io = io, .a = a, .o = &o, .out = out, .user = user, .env = env };
+            try console.loop(null);
+            if (o.service == null) return 0;
         }
-        if (line.len == 0 or line[0] == '#') continue;
-        defer o.clear();
-        const was_open = o.opened;
-        const before = o;
-        o.command(line, null) catch |err| {
-            o = before;
-            try out.print("error: {s}\n", .{@errorName(err)});
-            continue;
-        };
-        if (o.pending() or (!was_open and o.opened)) {
-            _ = execute(io, a, user, env, &o, out) catch |err| {
-                if (!was_open) o.opened = false;
+        _ = try execute(io, a, user, env, &o, out);
+        if (o.opened) return 0;
+        o.service = null;
+    }
+}
+
+const Console = struct {
+    io: Io,
+    a: Alloc,
+    o: *Settings,
+    out: *Io.Writer,
+    user: Str,
+    env: *const std.process.Environ.Map,
+    catalog: ?*Catalog = null,
+    live: ?*Live = null,
+
+    fn posted(raw: *anyopaque, state: ?ram.Control.State) anyerror!void {
+        const c: *Console = @ptrCast(@alignCast(raw));
+        c.o.clear();
+        try c.loop(state);
+    }
+
+    fn loop(c: *Console, state: ?ram.Control.State) anyerror!void {
+        const o = c.o;
+        const out = c.out;
+        while (true) {
+            if (o.tty) try out.print("{s}: ", .{if (o.opened) o.volume else "prompt"});
+            try out.flush();
+            const raw = try o.input.?.takeDelimiter('\n') orelse break;
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (eq(line, "exit") or eq(line, "quit")) break;
+            if (eq(line, "help")) {
+                try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nsrv name stat df epoch sync check vac create remove wstat snap snapclean snaptime close exit\n");
+                continue;
+            }
+            if (line.len == 0 or line[0] == '#') continue;
+            defer o.clear();
+            const before = o.*;
+            o.command(line, null) catch |err| {
+                o.* = before;
                 try out.print("error: {s}\n", .{@errorName(err)});
                 continue;
             };
+            if (c.catalog != null) {
+                if (!o.opened) return;
+                c.active(state) catch |err| {
+                    o.schedule = before.schedule;
+                    try out.print("error: {s}\n", .{@errorName(err)});
+                };
+            } else if (o.service != null) {
+                if (o.opened) return;
+                o.service = null;
+                try out.writeAll("error: MissingPath\n");
+            } else if (o.pending() or (!before.opened and o.opened)) {
+                _ = execute(c.io, c.a, c.user, c.env, o, out) catch |err| {
+                    if (!before.opened) o.opened = false;
+                    try out.print("error: {s}\n", .{@errorName(err)});
+                    continue;
+                };
+            }
         }
     }
-    return 0;
+
+    fn active(c: *Console, state: ?ram.Control.State) !void {
+        const o = c.o;
+        const cat = c.catalog.?;
+        const mutex = if (state) |s| s.mutex else &cat.lock;
+        try mutex.lock(c.io);
+        defer mutex.unlock(c.io);
+        if (state) |s| {
+            const live = c.live.?;
+            if (s.failed.*) return error.StorageUnavailable;
+            if (o.schedule.archive != null and live.client == null) return error.NoVentiAddress;
+            if (o.edits.items.len != 0) try live.edit(o.edits.items, s);
+            // Retain scheduler bookkeeping when updating the policy.
+            o.schedule.last = live.schedule.last;
+            o.schedule.cleaned = live.schedule.cleaned;
+            live.schedule = o.schedule;
+            cat.reader.image = live.editor.im;
+        }
+        try reports(c.a, o, &cat.reader, c.out);
+    }
+};
+
+fn reports(a: Alloc, o: *Settings, reader: *fs.Reader, out: *Io.Writer) !void {
+    if (o.show_times) try o.schedule.show(out);
+    for (o.queries.items) |q| try q.runQuery(a, reader, o.volume, out);
+    if (o.check) try @import("fossilcheck.zig").check(a, reader.*, false, out);
+    if (o.export_path) |path| {
+        const score = try fs.exportVac(a, reader, path);
+        try out.print("vac:{x}\n", .{&score});
+    }
 }
 
 const Query = struct {
@@ -401,7 +500,7 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     const d = try @import("ventimove.zig").locked(io, o.path.?, editing or writable);
     defer d.close();
     var im = try fs.Image.open(d);
-    if (o.terminal and !o.pending()) return 0;
+    if (o.terminal and o.service == null and !o.pending()) return 0;
     var session: vt.Session = undefined;
     const online = !o.offline and o.host != null;
     if (online) try session.connect(io, o.host.?);
@@ -421,13 +520,9 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     defer cache.deinit();
     im.disk = cache.disk();
     var cat = Catalog{ .io = io, .a = a, .arena = alloc, .reader = .{ .image = im, .client = if (online) &session.client else null }, .scratch = try alloc.alloc(u8, h.block_size) };
-    if (o.show_times) try o.schedule.show(out);
-    for (o.queries.items) |q| try q.runQuery(a, &cat.reader, o.volume, out);
-    if (o.check) try @import("fossilcheck.zig").check(a, cat.reader, false, out);
-    if (o.export_path) |path| {
-        const score = try fs.exportVac(a, &cat.reader, path);
-        try out.print("vac:{x}\n", .{&score});
-    }
+    try reports(a, o, &cat.reader, out);
+    var console = Console{ .io = io, .a = a, .o = o, .out = out, .user = user, .env = env, .catalog = &cat };
+    const control: ?ram.Control = if (o.terminal) .{ .context = &console, .run = Console.posted } else null;
     if (report) {
         try out.flush();
         if (o.service == null) return 0;
@@ -436,14 +531,15 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
         const editor = &state.?;
         if (o.schedule.archive != null and !online) return error.NoVentiAddress;
         var live = Live{ .editor = editor, .client = if (online) &session.client else null, .zone = o.zone, .schedule = o.schedule };
-        var backend = ram.Persistence{ .context = &live, .tick = if (o.schedule.enabled()) Live.tick else null, .commit = commit, .volume = o.volume, .user = user };
+        console.live = &live;
+        var backend = ram.Persistence{ .control = control, .context = &live, .tick = if (o.terminal or o.schedule.enabled()) Live.tick else null, .commit = commit, .volume = o.volume, .user = user };
         try backend.serve(io, a, editor.nodes.items, editor.qid, env, o.service, o.debug, out);
         return 0;
     }
     const root = try cat.reader.root(cat.scratch);
     try cat.items.append(alloc, .{ .parent = 0, .offset = 0, .stat = .{ .name = "/", .mode = 0x80000000 | 0o555, .uid = "adm", .gid = "adm", .qid = .{ .path = 1, .kind = 0x80 } } });
     try cat.visit(0, root, 0, 0);
-    const image = ram.Image{ .allocator = a, .disk = d, .entries = cat.items.items, .name = "fossil", .debug = o.debug, .enforce_permissions = true, .preserve_qids = true, .volume = o.volume };
+    const image = ram.Image{ .control = control, .allocator = a, .disk = d, .entries = cat.items.items, .name = "fossil", .debug = o.debug, .enforce_permissions = true, .preserve_qids = true, .volume = o.volume };
     try image.serve(user, env, o.service, out);
     return 0;
 }
@@ -492,4 +588,17 @@ test "scheduled Fossil snapshots preserve open file slots and fire once per minu
     try t.expectEqual(2, node.opens);
     try t.expectEqual(qid, node.stat.qid.path);
     try t.expectEqualStrings("test", node.stat.name);
+    var failed = false;
+    var next = editor.qid;
+    var mutex: Io.Mutex = .init;
+    const state = ram.Control.State{ .mutex = &mutex, .next_path = &next, .failed = &failed };
+    var rename = [_]writes.Action{.{ .op = "wstat", .args = "/active/test renamed - - - -" }};
+    try live.edit(&rename, state);
+    var invalid = [_]writes.Action{.{ .op = "remove", .args = "/active/renamed /missing" }};
+    try t.expectError(error.FileNotFound, live.edit(&invalid, state));
+    try t.expect(!failed);
+    try t.expectEqual(editor.qid, next);
+    try t.expectEqual(2, node.opens);
+    try t.expectEqual(qid, node.stat.qid.path);
+    try t.expectEqualStrings("renamed", node.stat.name);
 }

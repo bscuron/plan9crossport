@@ -11,7 +11,7 @@ cleanup() {
         kill "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
     fi
-    rm -f "$tmp/scheduled" "$tmp/fsreopen" "$tmp/fsmutable" "$tmp/payload" "$tmp/image" "$tmp/conf" "$tmp/out" "$tmp/fstest"
+    rm -f "$tmp/console" "$tmp/commands" "$tmp/live" "$tmp/inspect" "$tmp/scheduled" "$tmp/fsreopen" "$tmp/fsmutable" "$tmp/payload" "$tmp/image" "$tmp/conf" "$tmp/out" "$tmp/fstest"
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -155,11 +155,50 @@ grep -q '^error: ReadOnly$' out
 grep -q 'main sync: wrote 0 blocks' out
 
 grep -q 'snaptime -a none -s 15 -t 1440' out
+# Keep the console open while another process uses the same service.
+mkfifo commands
+"$nine" fossil/fossil -t -c 'fsys main config image' -c 'open -V' -c 'srv live' <commands >console &
+pid=$!
+exec 3>commands
+wait_for_output() {
+    i=0
+    while ! grep -q "$1" console; do
+        kill -0 "$pid"
+        i=$((i+1))
+        test "$i" -lt 100 || exit 1
+        sleep .05
+    done
+}
+printf 'create /active/work/posted %s %s 664\nstat /active/work/posted\n' "$user" "$user" >&3
+wait_for_output 'stat /active/work/posted posted'
+"$nine" 9p write live/work/posted <payload
+printf 'wstat /active/work/posted moved - - - -\nstat /active/work/moved\n' >&3
+wait_for_output "stat /active/work/moved moved .* 664 $(wc -c <payload | tr -d ' ')$"
+"$nine" 9p read live/work/moved >out
+cmp payload out
+printf 'remove /active/work/moved /missing\nsnap -d /snapshot/posted\nepoch\n' >&3
+wait_for_output 'hi 5'
+grep -q '^error: FileNotFound$' console
+"$nine" 9p -A main read live/snapshot/posted/work/moved >out
+cmp payload out
+printf 'close\nopen -rV\nsrv inspect\nremove /active/work/moved\nstat /active/work/moved\n' >&3
+wait_for_output '^error: ReadOnly$'
+test ! -S live
+"$nine" 9p read inspect/work/moved >out
+cmp payload out
+printf 'quit\n' >&3
+exec 3>&-
+wait "$pid"
+pid=
+test ! -S inspect
+"$nine" fossil/flchk -f -v image >out
+grep -q 'lost=0(0.0%)' out
+
 "$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -V' \
     -c 'snaptime -s 1' -c 'srv scheduled' &
 pid=$!
 i=0
-until test -S scheduled && "$nine" 9p -A main ls scheduled/snapshot/ >out && test -s out; do
+until test -S scheduled && "$nine" 9p -A main ls scheduled/snapshot/ >out && grep -q '^[0-9]' out; do
     i=$((i+1))
     test "$i" -lt 100 || exit 1
     sleep .1
