@@ -385,13 +385,19 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
 
+`plan9.thread.Channel(T)` uses caller-owned storage. Pass an empty slice for
+a rendezvous. Channels in the same `Domain` can exchange different payload
+types in one `alt` call. Null alternatives are disabled. A nonblocking call
+returns null if no transfer is possible.
+
 `plan9.memdraw.Image` holds packed scanlines. `readmemimage` reads compressed
 or uncompressed Plan 9 images, including legacy depth headers.
 
 `plan9.draw` supplies half-open rectangles, clipping, replication, scanline
 sizes, channel descriptors and Plan 9 palette conversion.
 
-`plan9.geometry` provides homogeneous points, planes, quaternions,n4×4 matrices and transformation stacks.
+`plan9.geometry` provides homogeneous points, planes, quaternions,
+4×4 matrices and transformation stacks.
 `invertmat` returns the determinant and leaves the adjoint for singular input.
 
 `plan9.Bin` groups aligned allocations for release with `binfree`. Use
