@@ -1578,7 +1578,7 @@ const View = struct {
     // Remember the active file in each column, even when a resize hides it.
     columns: [8]u32 = @splat(0),
     widths: [8]i32 = @splat(1000),
-    drag: ?struct { band: Band, id: u32, offset: i32, start: draw.Point, button: u32 } = null,
+    drag: ?struct { band: Band, id: u32, column: usize, offset: i32, start: draw.Point, button: u32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
     warning: Str = "",
@@ -3143,21 +3143,57 @@ const View = struct {
             }
         }
     }
+    // The Plan 9 box cursor has a clear centre, a black six-pixel frame
+    // and a two-pixel white outline. Both drag gestures use the same shape.
+    const box_cursor: @import("cursor.zig").Cursor2 = blk: {
+        var shape: @import("cursor.zig").Cursor2 = .{ .offset = draw.Pt(-15, -15), .clr = undefined, .set = undefined };
+        for (0..32) |y| {
+            const edge = @min(y, 31 - y);
+            std.mem.writeInt(u32, shape.clr[4 * y ..][0..4], if (edge < 10) 0xffffffff else 0xffc003ff, .big);
+            std.mem.writeInt(u32, shape.set[4 * y ..][0..4], if (edge < 2) 0 else if (edge < 8) 0x3ffffffc else 0x3f0000fc, .big);
+        }
+        break :blk shape;
+    };
+    fn beginDrag(v: *View, i: usize, m: XWindow.Mouse) bool {
+        if (m.buttons != 1 and m.buttons != 2 and m.buttons != 4) return false;
+        const pane_rect = v.pane(i);
+        if (m.x < pane_rect.min.x or m.x >= pane_rect.min.x + 12 or m.y < pane_rect.min.y) return false;
+        const start = draw.Pt(m.x, m.y);
+        if (m.y < v.bodyTop(i)) {
+            v.drag = .{ .band = .column, .id = 0, .column = i, .button = m.buttons, .start = start, .offset = m.x - pane_rect.min.x };
+        } else {
+            const w = v.paneWindow(i, m.y) orelse return false;
+            const top = v.slot(i, w).min.y;
+            if (m.y < top or m.y >= top + v.fileHeight(w)) return false;
+            v.drag = .{ .band = .file, .id = w.id, .column = i, .button = m.buttons, .start = start, .offset = m.y - top };
+        }
+        return true;
+    }
     fn dragTag(v: *View, m: XWindow.Mouse) void {
         const drag = v.drag orelse return;
-        const released = m.buttons & drag.button == 0;
-        if (released) v.drag = null;
-        const w = v.host.get(drag.id) orelse return;
-        const i = @min(w.column, v.visible() - 1);
+        // As in coldragwin and rowdragcol, keep geometry and focus unchanged
+        // while held. Any other button cancels the entire gesture.
+        if (m.buttons == drag.button) return;
+        v.drag = null;
+        if (m.buttons != 0) {
+            v.chord = true;
+            return;
+        }
+        const i = drag.column;
+        if (i >= v.visible()) return;
+        const click = @abs(m.x - drag.start.x) < 5 and @abs(m.y - drag.start.y) < 5;
         if (drag.band == .column) {
+            if (click) return;
             if (i == 0) return;
             const start = v.pane(i - 1).min.x;
             const end = v.pane(i).max.x + @as(i32, @intFromBool(i + 1 < v.visible()));
             adjust(&v.widths[i - 1], &v.widths[i], end - start, m.x - start - drag.offset, 160);
             return;
         }
-        if (@abs(m.x - drag.start.x) < 5 and @abs(m.y - drag.start.y) < 5) {
-            if (!released or m.buttons != 0) return;
+        const w = v.host.get(drag.id) orelse return;
+        if (w.column != v.columnAt(i)) return;
+        v.activate(w.id);
+        if (click) {
             w.zoom = switch (drag.button) {
                 4 => .full,
                 2 => .tags,
@@ -3183,11 +3219,9 @@ const View = struct {
         w.zoom = .normal;
         const destination = v.columnAt(v.hitColumn(m.x));
         if (destination != w.column) {
-            if (released) {
-                w.column = destination;
-                w.weight = 1000;
-                v.activate(w.id);
-            }
+            w.column = destination;
+            w.weight = 1000;
+            v.activate(w.id);
             return;
         }
         const s = v.stack(i);
@@ -3286,6 +3320,7 @@ const View = struct {
             }
             return;
         }
+        if (v.drag != null) return v.dragTag(m);
         if (v.sweep != null) return v.sweepMouse(m);
         if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
         if (pressed != 0) {
@@ -3307,7 +3342,6 @@ const View = struct {
             return v.tag(col, .file, owner, draw.Pt(@max(left, @min(m.x, rect.max.x - 1)), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
         }
         if (m.buttons & 1 == 0) v.anchor = null;
-        if (v.drag != null) return v.dragTag(m);
         if (m.buttons == 0) v.chord = false;
         if (m.buttons & 1 != 0 and pressed & 6 != 0 and v.anchor != null) {
             v.chord = true;
@@ -3316,6 +3350,7 @@ const View = struct {
         if (v.chord) return;
         if (pressed & ~@as(u32, 1) != 0) v.last_click = null;
         const i = v.hitColumn(m.x);
+        if (pressed != 0 and v.beginDrag(i, m)) return;
         if (pressed != 0 and m.y >= v.headerHeight(0)) {
             if (v.paneWindow(i, m.y)) |pane_window| {
                 // Selecting a collapsed window restores its previous height.
@@ -3340,10 +3375,7 @@ const View = struct {
         const text = w.doc.body.items;
         if (m.y < v.slot(i, w).min.y + v.fileHeight(w) and v.anchor == null) {
             const band: Band = if (m.y < v.headerHeight(0)) .row else if (m.y < v.bodyTop(i)) .column else .file;
-            const rect = v.area(i, band, w);
-            if ((band == .file and pressed & 7 != 0 or band == .column and pressed & 1 != 0) and m.x < rect.min.x + 12) {
-                v.drag = .{ .start = draw.Pt(event.x, event.y), .button = pressed & 7, .band = band, .id = w.id, .offset = if (band == .column) m.x - rect.min.x else m.y - rect.min.y };
-            } else if (pressed & 7 != 0) {
+            if (pressed & 7 != 0) {
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
             }
             return;
@@ -3411,6 +3443,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     const io = h.io;
     var repaint = true;
     var pending: usize = 0;
+    var box = false;
     while (true) {
         const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds()))) try x.event() else .ignored;
         {
@@ -3430,7 +3463,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                 },
                 .mouse => |m| {
                     try view.mouse(m);
-                    repaint = true;
+                    if (view.drag == null) repaint = true;
                 },
                 .close => {
                     // WM_CLOSE leaves the HWND intact until we destroy it.
@@ -3453,6 +3486,10 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             if (h.replies.items.len != 0) view.replay() catch |err| {
                 view.warning = @errorName(err);
             };
+            if (box != (view.drag != null)) {
+                box = view.drag != null;
+                try x.setCursor(if (box) View.box_cursor else null);
+            }
             if (view.closing) return;
             if (view.scroll_hold != null and try view.repeatScroll(Io.Timestamp.now(io, .awake).toMilliseconds())) repaint = true;
             if (h.changed) repaint = true;
@@ -3710,10 +3747,14 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try v.key('b');
     try v.mouse(.{ .buttons = 1, .x = 405, .y = v.top + 4, .time = 1 });
     try v.mouse(.{ .buttons = 1, .x = 525, .y = v.top + 4, .time = 2 });
+    try t.expectEqual(400, v.pane(1).min.x);
+    try t.expect(v.drag != null);
     try v.mouse(.{ .buttons = 0, .x = 525, .y = v.top + 4, .time = 3 });
     try t.expectEqual(520, v.pane(1).min.x);
     const y = v.slot(1, lower).min.y + 4;
     try v.mouse(.{ .buttons = 1, .x = 525, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 1, .x = 525, .y = y - 80, .time = 5 });
+    try t.expectEqual(y - 4, v.slot(1, lower).min.y);
     try v.mouse(.{ .buttons = 0, .x = 525, .y = y - 80, .time = 5 });
     const changed = v.slot(1, lower).min.y;
     try t.expect(@abs(changed - (y - 84)) <= 1);
@@ -5318,4 +5359,33 @@ test "scrollbar repeats after debounce without mouse motion and stops on button 
     try t.expectEqual(206, w.origin);
     try v.mouse(.{ .buttons = 0, .x = 30, .y = y, .time = 10 });
     try t.expectEqual(zero, w.dot);
+}
+
+
+test "Acme cancels tag drags on extra buttons without changing focus or opening empty panes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const first = try v.newWindow();
+    const second = try v.newWindow();
+    v.ncol = 2;
+    for ([_]u32{ 1, 2, 4 }) |button| {
+        for ([_]i32{ 405, 5 }, [_]i32{ v.top + 5, 2 * v.top + 5 }) |x, y| {
+            try v.mouse(.{ .buttons = button, .x = x, .y = y, .time = 1 });
+            try t.expect(v.drag != null);
+            try v.mouse(.{ .buttons = button, .x = 550, .y = y, .time = 2 });
+            try v.mouse(.{ .buttons = button | 3, .x = 550, .y = y, .time = 3 });
+            try t.expect(v.drag == null);
+            try v.mouse(.{ .buttons = 0, .x = 550, .y = y, .time = 4 });
+            try t.expectEqual(400, v.pane(1).min.x);
+            try t.expectEqual(0, first.column);
+            try t.expectEqual(second.id, v.focus);
+            try t.expectEqual(2, h.windows.items.len);
+        }
+    }
 }
