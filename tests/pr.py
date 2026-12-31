@@ -120,3 +120,16 @@ for options, limit in (("-t2 -l2 -w5", 17), ("-t2 -l2 -w6", 20),
 for data in (b"\b" * 20, b"a\b" * 10, b"x" * 4096, b"\r" * 17,
              b"a\n" * 4 + b"\t" * 17, b"\t" * 9 + b"\n" + b"\t" * 8):
     check(data + b"\n", "-t2 -l2 -w5")
+
+# pr.c uses Bungetc after reading the first rune. Only buffered down
+# columns lose the leading bytes of a multibyte rune, once per file.
+for rune in ("å", "漢", "🍅"):
+    for options in ("-t2", "-t2b -s:", "-ta2 -s:", "-t"):
+        check(f"{rune}first\nsecond{rune}\n".encode(), options)
+        check(f"x{rune}first\n{rune}second\n".encode(), options)
+        check(rune.encode(), options)
+
+# A balanced final page containing just an incomplete line has no rows.
+# Padding still applies to the preceding complete odd page.
+for options in ("-t2b -l2 -s: -p", "-t2b -l2 -s: -p -f", "-t2b -l2 -s: -p +2"):
+    check(b"1\n2\n3\n4\npartial", options)
