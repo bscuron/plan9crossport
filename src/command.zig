@@ -5,6 +5,7 @@ pub const Command = enum {
     @"9p",
     date,
     calendar,
+    units,
     cal,
     seq,
     ascii,

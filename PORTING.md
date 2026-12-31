@@ -105,7 +105,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `face` | 5 | Pending |
 | `font` | 3651 | Pending |
 | `include` | 45 | Pending |
-| `lib` | 22 | Partial (look embeds lib/words, no PLAN9 override yet) |
+| `lib` | 22 | Partial (embedded words and units, PLAN9 overrides pending) |
 | `lp` | 32 | Pending |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
@@ -258,7 +258,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/troff2html` | 3 | Pending |
 | `src/cmd/unicode.c` | 1 | Partial |
 | `src/cmd/uniq.c` | 1 | Partial |
-| `src/cmd/units.y` | 1 | Pending |
+| `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Pending |
 | `src/cmd/usage.c` | 1 | Partial |
