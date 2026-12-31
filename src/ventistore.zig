@@ -250,11 +250,17 @@ const Store = struct {
         return .{ .arena = arena, .offset = stats.used };
     }
 
-    pub fn write(s: *Store, kind: u8, data: Str) !Score {
+    fn prepare(s: *Store, kind: u8, data: Str) !Key {
         if (s.readonly) return error.ReadOnly;
-        if (data.len == 0) return vt.empty;
         if (data.len > 56 * 1024 or kind > vt.root_type) return error.BadBlock;
-        const key = Key{ .score = vt.score(data), .kind = vt.toDisk(kind) };
+        return .{ .score = vt.score(data), .kind = vt.toDisk(kind) };
+    }
+    pub fn write(s: *Store, kind: u8, data: Str) !Score {
+        const key = try s.prepare(kind, data);
+        if (data.len == 0) return vt.empty;
+        return s.commit(kind, data, key);
+    }
+    fn commit(s: *Store, kind: u8, data: Str, key: Key) !Score {
         try s.lock.lock(s.io);
         defer s.lock.unlock(s.io);
         if (s.failed) return error.WriteFailed;
@@ -293,6 +299,69 @@ const Store = struct {
     }
 };
 
+// Queue only owned payloads. Admission is serialized so a full queue
+// cannot leave an unbounded number of allocated blocks waiting to enter.
+const Queued = struct {
+    const Request = union(enum) {
+        block: struct { key: Key, kind: u8, data: []u8 },
+        barrier: *Io.Event,
+    };
+    store: *Store,
+    pending: Io.Queue(Request),
+    admission: Io.Mutex = .init,
+    failed: Io.Event = .unset,
+
+    fn worker(q: *Queued) void {
+        const s = q.store;
+        while (q.pending.getOneUncancelable(s.io)) |request| switch (request) {
+            .block => |b| {
+                defer s.a.free(b.data);
+                if (q.failed.isSet()) continue;
+                _ = s.commit(b.kind, b.data, b.key) catch |err| {
+                    if (!@import("builtin").is_test) std.debug.print("venti: queued write failed: {t}\n", .{err});
+                    q.failed.set(s.io);
+                };
+            },
+            .barrier => |event| event.set(s.io),
+        } else |_| {}
+    }
+    fn finish(q: *Queued, task: *Io.Future(void)) void {
+        q.pending.close(q.store.io);
+        task.await(q.store.io);
+    }
+    pub fn write(q: *Queued, kind: u8, data: Str) !Score {
+        const s = q.store;
+        const key = try s.prepare(kind, data);
+        try q.admission.lock(s.io);
+        defer q.admission.unlock(s.io);
+        if (q.failed.isSet()) return error.WriteFailed;
+        if (data.len == 0) return vt.empty;
+        const bytes = try s.a.dupe(u8, data);
+        errdefer s.a.free(bytes);
+        try q.pending.putOne(s.io, .{ .block = .{ .key = key, .kind = kind, .data = bytes } });
+        return key.score;
+    }
+    // Every read and sync must see all earlier acknowledged writes, even
+    // when issued by another session. Keep the event alive until signaled.
+    fn drain(q: *Queued) !void {
+        var event: Io.Event = .unset;
+        try q.pending.putOne(q.store.io, .{ .barrier = &event });
+        event.waitUncancelable(q.store.io);
+    }
+    pub fn read(q: *Queued, link: Score, kind: u8, buf: []u8) !Str {
+        try q.drain();
+        return q.store.read(link, kind, buf);
+    }
+    pub fn sync(q: *Queued) !void {
+        try q.drain();
+        if (q.failed.isSet()) return error.WriteFailed;
+        try q.store.sync();
+    }
+    fn session(q: *Queued, in: *Io.Reader, out: *Io.Writer) !void {
+        try @import("ventisrv.zig").serve(q.store.a, in, out, q, 65535, q.store.verbose);
+    }
+};
+
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -302,6 +371,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     var config: Str = "venti.conf";
     var address: ?Str = null;
     var readonly = false;
+    var queued = false;
     var lump_bytes: ?u64 = null;
     var block_bytes: ?u64 = null;
     var index_bytes: ?u64 = null;
@@ -313,6 +383,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         if (arg.len < 2 or arg[0] != '-') return error.Usage;
         for (arg[1..], 2..) |flag, end| switch (flag) {
             's' => {},
+            'w' => queued = true,
             'd' => store.verbose = true,
             'r' => readonly = true,
             'c', 'a', 'B', 'C', 'I' => {
@@ -340,7 +411,11 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         var fields = std.mem.tokenizeAny(u8, line, " \t\r");
         const key = fields.next() orelse continue;
         if (key[0] == '#') continue;
-        if (eq(key, "queuewrites")) continue;
+        if (eq(key, "queuewrites")) {
+            if (fields.next()) |extra| if (extra[0] != '#') return error.BadConfig;
+            queued = true;
+            continue;
+        }
         const v = fields.next() orelse return error.BadConfig;
         if (eq(key, "isect") or eq(key, "bloom")) indexed = true;
         if (eq(key, "arenas")) try paths.append(a, v) else if (eq(key, "addr")) {
@@ -361,7 +436,13 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     if (indexed and (!readonly or store.paged)) store.online = try @import("ventiindexcmd.zig").Online.open(io, a, bytes, store.volumes.items, readonly, index_bytes);
     var listener = try @import("post9p.zig").Listener.init(io, a, address orelse "tcp!*!venti");
     defer listener.deinit(io);
-    try listener.run(io, &store, Store.session);
+    if (queued and !readonly) {
+        var requests: [16]Queued.Request = undefined;
+        var q = Queued{ .store = &store, .pending = .init(&requests) };
+        var task = try io.concurrent(Queued.worker, .{&q});
+        defer q.finish(&task);
+        try listener.run(io, &q, Queued.session);
+    } else try listener.run(io, &store, Store.session);
     return 0;
 }
 
@@ -446,4 +527,56 @@ test "full Venti arenas are sealed before the next arena is used" {
         _ = try store.write(0, "after seal");
         try t.expectEqual(before, arenas[0].tail);
     }
+}
+
+test "queued Venti writes own data, drain for reads and sync, then finish on close" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(t.io, "part", .{ .read = true });
+        defer file.close(t.io);
+        try file.setLength(t.io, 2 * 1024 * 1024);
+        _ = try (va.Layout{ .block = 512 }).format(t.io, t.allocator, file, "local");
+    }
+    var requests: [2]Queued.Request = undefined;
+    {
+        var s = Store{ .io = t.io, .a = t.allocator, .readonly = false };
+        defer s.deinit();
+        try s.load(tmp.dir, "part");
+        var q = Queued{ .store = &s, .pending = .init(&requests) };
+        var data = "block".*;
+        const key = try q.write(0, &data);
+        @memset(&data, 0);
+        var task = try t.io.concurrent(Queued.worker, .{&q});
+        defer q.finish(&task);
+        var buf: [10]u8 = undefined;
+        try t.expectEqualStrings("block", try q.read(key, 0, &buf));
+        for (0..8) |i| {
+            data[0] = @intCast(i);
+            try t.expectEqual(vt.score(&data), try q.write(0, &data));
+        }
+        try q.sync();
+        try t.expectEqual(9, s.index.count());
+        _ = try q.write(0, "last");
+    }
+    var r = Store{ .io = t.io, .a = t.allocator };
+    defer r.deinit();
+    try r.load(tmp.dir, "part");
+    try t.expectEqual(10, r.index.count());
+    var buf: [10]u8 = undefined;
+    try t.expectEqualStrings("last", try r.read(vt.score("last"), 0, &buf));
+}
+
+test "queued Venti reports failed write on sync and rejects later writes" {
+    const t = std.testing;
+    var s = Store{ .io = t.io, .a = t.allocator, .readonly = false };
+    defer s.deinit();
+    var requests: [1]Queued.Request = undefined;
+    var q = Queued{ .store = &s, .pending = .init(&requests) };
+    var task = try t.io.concurrent(Queued.worker, .{&q});
+    defer q.finish(&task);
+    _ = try q.write(0, "no arenas");
+    try t.expectError(error.WriteFailed, q.sync());
+    try t.expectError(error.WriteFailed, q.write(0, "next"));
 }
