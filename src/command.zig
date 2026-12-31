@@ -70,6 +70,7 @@ pub const Command = enum {
     file,
     ls,
     mc,
+    crop,
     lc,
     nobs,
     du,

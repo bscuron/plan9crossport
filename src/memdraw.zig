@@ -265,10 +265,17 @@ const Compressor = struct {
     }
 };
 
+fn coordinate(out: *Io.Writer, n: i32) !void {
+    var buf: [12]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
+    try out.print("{s:>11} ", .{s});
+}
+
 pub fn writememimage(im: Image, out: *Io.Writer) !void {
     var buf: [8]u8 = undefined;
     const desc = draw.chantostr(&buf, im.chan) orelse return error.InvalidChannel;
-    try out.print("compressed\n{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ desc, im.r.min.x, im.r.min.y, im.r.max.x, im.r.max.y });
+    try out.print("compressed\n{s:>11} ", .{desc});
+    for ([_]i32{ im.r.min.x, im.r.min.y, im.r.max.x, im.r.max.y }) |n| try coordinate(out, n);
     const limit = @max(6000, 2 * im.stride);
     var block = Io.Writer.Allocating.init(im.a);
     defer block.deinit();
@@ -288,7 +295,8 @@ pub fn writememimage(im: Image, out: *Io.Writer) !void {
             offset += im.stride;
         }
         if (block.writer.end == 0) return error.ScanlineOverrun;
-        try out.print("{d:>11} {d:>11} ", .{ y, block.writer.end });
+        try coordinate(out, y);
+        try out.print("{d:>11} ", .{block.writer.end});
         try out.writeAll(block.written());
     }
 }

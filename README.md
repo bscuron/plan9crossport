@@ -75,6 +75,7 @@ are separate processes and require an installation of their own.
 | `ls [-dlmnpqrstuFQ] [file ...]` | List files with Plan 9 quoting, ordering and metadata |
 | `lc [ls options] [file ...]` | List names in columns |
 | `mc [-] [-width] [-t] [file ...]` | Arrange lines in columns, defaulting to 80 characters |
+| `crop [-i n] [-x n] [-y n] [-r x0 y0 x1 y1] [-b r g b] [-c r g b] [-t x y] [file]` | Crop, pad or translate a Plan 9 image |
 | `nobs [file ...]` | Remove overstruck characters |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
 | `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
