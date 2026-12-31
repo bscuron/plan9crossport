@@ -117,6 +117,32 @@ void main(int argc, char **argv){
         freeimage(canvas);
         freememimage(reference);
     }
+    {
+        uchar values[256];
+        Image *base=allocimage(display,Rect(0,0,8,8),screen->chan,0,DBlack);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *lower=allocwindow(s,Rect(1,1,6,6),Refbackup,DWhite);
+        Image *upper=allocwindow(s,Rect(2,2,7,7),Refbackup,DBlack);
+        if(!lower || !upper)sysfatal("windows: %r");
+        if(unloadimage(base,base->r,values,256)!=256 || values[108] || values[36]!=255)
+            sysfatal("stack");
+        bottomwindow(upper);
+        if(unloadimage(base,base->r,values,256)!=256 || values[108]!=255)
+            sysfatal("bottom");
+        topwindow(upper);
+        if(unloadimage(base,base->r,values,256)!=256 || values[108])
+            sysfatal("top");
+        if(originwindow(upper,Pt(-2,-2),Pt(5,4))<0)
+            sysfatal("origin: %r");
+        if(unloadimage(base,base->r,values,256)!=256 || values[108]!=255 || values[148])
+            sysfatal("move");
+        freeimage(upper);
+        if(unloadimage(base,base->r,values,256)!=256 || values[148]!=255)
+            sysfatal("expose");
+        freeimage(lower);
+        freescreen(s);
+        freeimage(base);
+    }
     freeimage(src);
     freeimage(im);
     closedisplay(display);

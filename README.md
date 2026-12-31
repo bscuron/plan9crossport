@@ -557,7 +557,8 @@ or uncompressed Plan 9 images, including legacy depth headers.
 on narrow ellipses. `memarc` clips them to angular sectors and `memfillpoly`
 supports odd-even and nonzero winding rules.
 `memline` and `mempoly` draw strokes with square, disc or arrow ends.
-Graphical and offscreen `devdraw` share this rasterizer.
+Graphical and offscreen `devdraw` share this rasterizer. They composite
+memory-backed windows in stacking order on flush and readback.
 
 `plan9.draw` supplies half-open rectangles, clipping, replication, scanline
 sizes, channel descriptors and Plan 9 palette conversion.

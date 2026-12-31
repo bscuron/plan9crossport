@@ -67,7 +67,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
             }
             if(!faces && s && !strcmp(s,acme?"acme":"Zig test")){
                 XImage *im=XGetImage(d,w,0,0,10,10,AllPlanes,ZPixmap);
-                if(acme || XGetPixel(im,5,5)==0xff0000){
+                if(acme || (XGetPixel(im,5,5)==0xff0000 && XGetPixel(im,1,1)==0x0000ff)){
                     XEvent e={0};
                     e.xkey.type=KeyPress;
                     e.xkey.window=w;
@@ -110,7 +110,12 @@ try:
     assert reply()==bytes([1,15])
     send(2,32)
     send(3,2)
-    pixels=b'y'+struct.pack("<5I",0,0,0,10,10)+bytes([0,0,255,0])*100+b'v'
+    def window(i,rect,color):
+        return b'b'+struct.pack("<IIBIB9I",i,1,0,0x68081828,0,*rect,*rect,color)
+    pixels=b'A'+struct.pack("<IIIB",1,0,0,0)
+    pixels+=window(1,(0,0,10,10),0x0000ffff)
+    pixels+=window(2,(3,3,9,9),0xffffffff)
+    pixels+=b'y'+struct.pack("<5I",2,3,3,9,9)+bytes([0,0,255,0])*36+b'v'
     send(4,22,size(pixels))
     assert reply()==bytes([4,23])+struct.pack(">I",len(pixels))
     subprocess.run([sys.argv[2]],check=True)
