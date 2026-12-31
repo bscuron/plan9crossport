@@ -53,10 +53,18 @@ fn defaultShell(env: *const Env, wine: bool) Str {
     }
     return env.get("COMSPEC") orelse "cmd.exe";
 }
-fn commandLine(a: Alloc, cmd: []const [:0]const u8, env: *const Env, wine: bool) ![:0]u16 {
+fn commandLine(a: Alloc, cmd: []const [:0]const u8, env: *const Env, wine: bool, login: bool) ![:0]u16 {
     var bytes = Io.Writer.Allocating.init(a);
     defer bytes.deinit();
-    if (cmd.len == 0) try argument(&bytes.writer, defaultShell(env, wine)) else for (cmd, 0..) |arg, i| {
+    if (cmd.len == 0) {
+        const shell = defaultShell(env, wine);
+        try argument(&bytes.writer, shell);
+        // COMSPEC has no Unix login mode. Pass the flags only to an
+        // explicitly configured shell with a compatible interface.
+        if (login and env.get("SHELL") != null and std.mem.eql(u8, env.get("SHELL").?, shell) and
+            !std.ascii.eqlIgnoreCase(std.fs.path.stem(std.fs.path.basenameWindows(shell)), "cmd"))
+            try bytes.writer.writeAll(" -i -l");
+    } else for (cmd, 0..) |arg, i| {
         if (i != 0) try bytes.writer.writeByte(' ');
         try argument(&bytes.writer, arg);
     }
@@ -75,6 +83,9 @@ pub const Session = struct {
     resize_fn: ?Resize,
     io: Io,
     pub fn start(io: Io, a: Alloc, env: *const Env, _: Str, program: Str, command: []const [:0]const u8, size: @import("pty.zig").Size) !Session {
+        return startShell(io, a, env, "", program, command, size, false);
+    }
+    pub fn startShell(io: Io, a: Alloc, env: *const Env, _: Str, program: Str, command: []const [:0]const u8, size: @import("pty.zig").Size, login: bool) !Session {
         const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernel32.dll")) orelse return error.NoKernel;
         const create: ?Create = @ptrCast(api.GetProcAddress(module, "CreatePseudoConsole"));
         const resize_fn: ?Resize = @ptrCast(api.GetProcAddress(module, "ResizePseudoConsole"));
@@ -132,7 +143,7 @@ pub const Session = struct {
             const pseudo_console = 0x00020016;
             if (api.UpdateProcThreadAttribute(attributes.ptr, 0, pseudo_console, h, @sizeOf(Handle), null, null) == 0) return error.AttachConsole;
         }
-        const line = try commandLine(a, command, env, wine);
+        const line = try commandLine(a, command, env, wine, login);
         defer a.free(line);
         var vars = try env.clone(a);
         defer vars.deinit();
@@ -280,4 +291,17 @@ test "interactive rc keeps the 9term pipe workflow" {
     try std.testing.expect(interactiveRc(&.{ "9.exe", "rc", "-i" }));
     try std.testing.expect(!interactiveRc(&.{ "9.exe", "rc", "-c", "echo ok" }));
     try std.testing.expect(!interactiveRc(&.{"cmd.exe"}));
+}
+
+test "login flags apply to the configured shell only" {
+    const a = std.testing.allocator;
+    var env = Env.init(a);
+    defer env.deinit();
+    try env.put("SHELL", "sh.exe");
+    const line = try commandLine(a, &.{}, &env, false, true);
+    defer a.free(line);
+    try std.testing.expect(std.mem.endsWith(u16, line, std.unicode.utf8ToUtf16LeStringLiteral(" -i -l")));
+    const explicit = try commandLine(a, &.{"sh.exe"}, &env, false, true);
+    defer a.free(explicit);
+    try std.testing.expect(!std.mem.endsWith(u16, explicit, std.unicode.utf8ToUtf16LeStringLiteral(" -i -l")));
 }

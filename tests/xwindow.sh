@@ -16,7 +16,14 @@ cat >"$tmp/probe.c" <<'C'
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <stdio.h>
 int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(argv[1],"faces"); int step=0;
+    if(getenv("TERM_PROBE_ARGS")){
+        FILE *f=fopen(getenv("TERM_PROBE_ARGS"),"w");
+        if(!f || !isatty(0)) return 23;
+        for(int i=0;i<argc;i++) fprintf(f,"%s\n",argv[i]);
+        return fclose(f)!=0;
+    }
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d), parent, *wins;
@@ -146,6 +153,18 @@ cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -lXfixes -o "$tmp/
 kill -0 "$server"
 PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
 import subprocess,struct,sys,signal,os,tempfile,time
+with tempfile.TemporaryDirectory() as root:
+    target = os.path.join(root, "args")
+    probe = os.path.abspath(sys.argv[2])
+    env = dict(os.environ, SHELL=probe, TERM_PROBE_ARGS=target,
+               PATH=os.path.dirname(probe) + os.pathsep + os.environ["PATH"])
+    for args, expected in [([], ["-" + probe, "-i", "-l"]),
+                           (["probe", "two words"], ["-probe", "two words"])]:
+        subprocess.run([sys.argv[1], "9term", "-l", *args], env=env, check=True, timeout=8)
+        with open(target) as f:
+            actual = f.read().splitlines()
+        assert actual == expected, (actual, expected)
+        os.unlink(target)
 signal.alarm(20)
 p=subprocess.Popen([sys.argv[1],"devdraw"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
 def size(s):
