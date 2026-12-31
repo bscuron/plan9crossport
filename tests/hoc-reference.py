@@ -26,6 +26,9 @@ cases = [
     "return 8", "if(0) return 7", "if(0) {\nreturn 7\n}",
     "proc p() return 8\np()", "func f() print 1\nf()",
     "func f(sin) return sin", "func sin(x) return x",
+    "p+=3\np", "i-=2\ni", "i*=2\ni", "i/=4\ni", "i%=2\ni",
+    "x=1\nx/=0\nx", "x/=0\nx", "int(2e10)", 'print "unclosed',
+    "q=3\nfunc f(q,q) return q\nf(1,2)\nq",
     "print 42,unknown()", "print 42,1/0",
 ]
 

@@ -84,6 +84,7 @@ const Node = struct {
 const Function = struct {
     procedure: bool,
     params: []const Str,
+    shadowed: []const usize,
     body: *Node,
 };
 
@@ -268,17 +269,24 @@ const Parser = struct {
 
     fn definition(p: *Parser, procedure: bool) !Function {
         var params: std.ArrayList(Str) = .empty;
+        var seen: std.StringHashMapUnmanaged(usize) = .empty;
+        defer seen.deinit(p.machine.gpa);
+        var shadowed: std.ArrayList(usize) = .empty;
         try p.expect("(");
         if (!try p.accept(")")) {
             while (true) {
-                try params.append(p.lexer.arena, try p.ident());
+                const param = try p.ident();
+                if (try seen.fetchPut(p.machine.gpa, param, params.items.len)) |previous| {
+                    try shadowed.append(p.lexer.arena, previous.value);
+                }
+                try params.append(p.lexer.arena, param);
                 if (!try p.accept(",")) break;
             }
             try p.expect(")");
         }
         const body = try p.statement();
         if (p.token.kind != .end) return error.Syntax;
-        return .{ .procedure = procedure, .params = params.items, .body = body };
+        return .{ .procedure = procedure, .params = params.items, .shadowed = shadowed.items, .body = body };
     }
 };
 
@@ -298,7 +306,7 @@ fn builtin(name: Str, x: f64) !?f64 {
         .log10 => @log10(x),
         .exp => @exp(x),
         .sqrt => @sqrt(x),
-        .int => (if (x < -2147483648 or x > 2147483647) return error.Domain else @trunc(x)),
+        .int => (if (x < -2147483648 or x > 2147483647) return error.IntDomain else @trunc(x)),
         .abs => @abs(x),
     };
     if (std.math.isNan(value)) return error.Domain;
@@ -345,7 +353,11 @@ const Machine = struct {
     fn variable(m: *Machine, key: Str) ?*f64 {
         var scope = m.scope;
         while (scope) |frame| {
-            for (frame.names, frame.values) |name, *v| if (eq(name, key)) return v;
+            var i = frame.names.len;
+            while (i != 0) {
+                i -= 1;
+                if (eq(frame.names[i], key)) return &frame.values[i];
+            }
             scope = frame.parent;
         }
         return m.vars.getPtr(key);
@@ -376,6 +388,9 @@ const Machine = struct {
         if (values.len == 1) if (try builtin(name, values[0])) |value| return value;
         const function = m.functions.get(name) orelse return error.Syntax;
         if (args.len != function.params.len) return error.Arity;
+        // hoc binds and restores formals left to right. With repeated names
+        // the last binding wins, and the penultimate value survives the call.
+        for (function.shadowed) |i| try m.set(function.params[i], values[i]);
         var frame = Frame{ .names = function.params, .values = values, .parent = m.scope };
         m.scope = &frame;
         defer m.scope = frame.parent;
@@ -432,8 +447,14 @@ const Machine = struct {
                 const key = c[0].name;
                 var value = try m.eval(c[1]);
                 if (n.name.len == 2) {
-                    const old = try m.get(key);
-                    value = if (n.name[0] == '%') try binary("%", @trunc(old), @trunc(value)) else try binary(n.name[0..1], old, value);
+                    // Compound assignments operate directly on a symbol's
+                    // zero-initialized value, including floating point /=.
+                    const old = if (m.variable(key)) |ptr| ptr.* else 0;
+                    value = switch (n.name[0]) {
+                        '%' => try binary("%", @trunc(old), @trunc(value)),
+                        '/' => old / value,
+                        else => try binary(n.name[0..1], old, value),
+                    };
                 }
                 try m.set(key, value);
                 return value;
@@ -520,13 +541,14 @@ const Machine = struct {
             error.Undefined => std.debug.print("undefined variable {s}", .{m.context}),
             error.DivZero => std.debug.print("division by zero", .{}),
             error.Nesting => std.debug.print("stack too deep", .{}),
+            error.IntDomain => std.debug.print("argument out of domain", .{}),
             error.Domain => std.debug.print("{s} argument out of domain", .{m.context}),
             error.Range => std.debug.print("{s} result out of range", .{m.context}),
             error.Arity => std.debug.print("{s} called with wrong number of arguments", .{m.context}),
             error.NoValue => std.debug.print("{s} (func) returns no value", .{m.context}),
             error.ProcedureValue => std.debug.print("{s} (proc) returns value", .{m.context}),
             error.ReturnOutside => std.debug.print("return used outside definition", .{}),
-            error.MissingQuote => std.debug.print("missing quote", .{}),
+            error.MissingQuote => std.debug.print("missing quote ", .{}),
             error.NonNumber => std.debug.print("non-number read into {s}", .{m.context}),
             else => std.debug.print("syntax error", .{}),
         }
@@ -654,6 +676,7 @@ const Source = struct {
                     if (c == '}') braces -|= 1;
                 }
             }
+            if (quoted) return text.written();
             if (braces == 0 and !escaped) return text.written();
             try text.writer.writeByte('\n');
         }
@@ -746,4 +769,24 @@ test "hoc decimal input and lib9 round-trip formatting" {
     defer out.deinit();
     try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
     try std.testing.expectEqualStrings("1.2345678901234566\n8.21351234778027e-134\n8.809635794747038e+160\n", out.written());
+}
+
+test "hoc compound assignments and repeated formal bindings" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed(
+        \\p+=3
+        \\p
+        \\x=1
+        \\x/=0
+        \\x
+        \\q=3
+        \\func f(q,q) return q
+        \\f(1,2)
+        \\q
+        \\
+    );
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
+    try std.testing.expectEqualStrings("3\n+Inf\n2\n1\n", out.written());
 }
