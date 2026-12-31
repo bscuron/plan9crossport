@@ -88,6 +88,9 @@ compare mtime "$tmp/input" "$tmp/created"
 cmp "$tmp/ref" "$tmp/got"
 test "$(wc -c < "$tmp/got")" -eq 119
 
+compare cal sept 1752
+compare cal feb 1900
+compare cal 2024
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1
