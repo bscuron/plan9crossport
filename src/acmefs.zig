@@ -572,6 +572,24 @@ const Window = struct {
     fn putFile(w: *Window, h: *Host) !void {
         return w.saveFile(h, try w.path(), false);
     }
+    fn trimSpaces(w: *Window, h: *Host) !void {
+        // Delete backwards to keep earlier offsets valid. One Undo restores
+        // all the whitespace removed by this Put, including at EOF.
+        var pos = w.doc.body.items.len;
+        var first = true;
+        while (true) {
+            const body = w.doc.body.items;
+            const end = if (pos < body.len and pos > 0 and body[pos - 1] == '\r') pos - 1 else pos;
+            const start = std.mem.trimEnd(u8, body[0..end], " \t").len;
+            if (start < end) {
+                w.join_next = !first;
+                defer w.join_next = false;
+                try w.replaceFrom(h, .{ .start = start, .end = end }, "", 'K');
+                first = false;
+            }
+            pos = std.mem.findScalarLast(u8, w.doc.body.items[0..start], '\n') orelse break;
+        }
+    }
     fn saveFile(w: *Window, h: *Host, name: Str, automatic: bool) !void {
         const same = eq(name, w.tag.items[0..w.name_len]);
         const disk = Stamp.get(h.io, name);
@@ -579,6 +597,7 @@ const Window = struct {
             try h.warn("no auto-Put of {s}: No such file or directory\n", .{name});
             return;
         }
+        if (w.indent orelse h.autoindent) try w.trimSpaces(h);
         if (same) if (disk) |now| {
             const prev = w.doc.stamp;
             if (prev == null or (!std.meta.eql(prev.?.stamp, now) and !prev.?.sameContents(h, name, now))) {
@@ -6467,4 +6486,29 @@ test "Acme Get elides NUL, replaces malformed UTF-8, and compares the original d
     w.doc.stamp.?.stamp.mtime -= 1;
     try w.putFile(&h);
     try t.expectEqualStrings("AB�C\n", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Acme autoindent Put trims spaces and tabs as one undo group and keeps line endings" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test", .autoindent = true };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const original = " spaces   \nxx\t\t\n \r\nend  ";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = original });
+    const w = try h.create(path);
+    try w.getFile(&h);
+    try w.putFile(&h);
+    try t.expectEqualStrings(" spaces\nxx\n\r\nend", w.doc.body.items);
+    try t.expect(!w.doc.dirty);
+    try w.history(&h, false);
+    try t.expectEqualStrings(original, w.doc.body.items);
+    try t.expect(w.doc.dirty);
+    w.indent = false;
+    try w.putFile(&h);
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings(original, try tmp.dir.readFile(t.io, "file", &buf));
 }
