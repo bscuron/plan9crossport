@@ -20,6 +20,12 @@ The build installs a copy of the same executable under each command name.
 Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
 use the `.exe` suffix.
 
+For native Unix development, `sh tests/dev-build.sh` installs one executable
+and relative symlinks for all command names. Use a private build directory
+because the script replaces command files there. To choose a prefix and
+limit parallel jobs, run `sh tests/dev-build.sh zig-out -j1`. The underlying
+`zig build -Dcopies=false` emits the command list in `zig-out/commands`.
+
 With no arguments, `9` exits successfully. Built-in commands take priority.
 For other names it runs an external program with `PLAN9/bin` first on
 `PATH`, using the installation root when `PLAN9` is unset. External programs
