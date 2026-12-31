@@ -65,6 +65,7 @@ pub const Command = enum {
     dict,
     mkindex,
     @"make.index",
+    tbl,
     grep,
     g,
     wc,

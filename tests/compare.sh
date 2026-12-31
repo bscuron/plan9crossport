@@ -636,3 +636,9 @@ cmp src/index-test.txt "$tmp/got"
 printf '... Rx 3 first\n... Rx 5 second\nText\n.Rf first   punctuation\n.Rf unknown\n.Rf second\n' > "$tmp/input"
 compare tref
 compare tref inputfile=sample "$tmp/input"
+printf 'before\n.TS\nl n r.\nx\t4\ta\ny\t12\tworld\n.TE\nafter\n' > "$tmp/input"
+compare tbl
+printf '.TS\nallbox;\nl l.\na\tb\nxx\t12.3\n.TE\n' > "$tmp/input"
+compare tbl
+printf '.TS\ncenter,expand,tab(:);\nlB rI.\na:b\n_\nxx:12.3\n.TE\n' > "$tmp/input"
+compare tbl

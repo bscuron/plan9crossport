@@ -1,0 +1,362 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+// Register order and roff requests emitted by Plan 9 tbl.
+
+const regs = [_]Str{ "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "4q", "4r", "4s", "4t", "4u", "4v", "4w", "4x", "4y", "4z", "4;", "4.", "4a", "4b", "4c", "4d", "4e", "4f", "4g", "4h", "4i", "4j", "4k", "4l", "4m", "4n", "4o", "4p", "5a", "5b", "5c", "5d", "5e", "5f", "5g", "5h", "5i", "5j", "5k", "5l", "5m", "5n", "5o", "5p", "5q", "5r", "5s", "5t", "5u", "5v", "5w", "5x" };
+const prologue =
+    \\.if \n+(b.=1 .nr d. \n(.c-\n(c.-1
+    \\.de 35
+    \\.ps \n(.s
+    \\.vs \n(.vu
+    \\.in \n(.iu
+    \\.if \n(.u .fi
+    \\.if \n(.j .ad
+    \\.if \n(.j=0 .na
+    \\..
+    \\.nf
+    \\.nr #~ 0
+    \\.if \n(.T .if n .nr #~ 0.6n
+    \\.ds #d .d
+    \\.if \(ts\n(.z\(ts\(ts .ds #d nl
+    \\.fc
+    \\.nr 33 \n(.s
+    \\
+;
+const tailMacro =
+    \\.eo
+    \\.de T#
+    \\.nr 35 1m
+    \\.ds #d .d
+    \\.if \(ts\n(.z\(ts\(ts .ds #d nl
+    \\.mk ##
+    \\.nr ## -1v
+    \\.ls 1
+    \\
+;
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn starts(a: Str, b: Str) bool {
+    return std.mem.startsWith(u8, a, b);
+}
+fn any(s: Str, c: u8) bool {
+    return std.mem.findScalar(u8, s, c) != null;
+}
+fn splitPoint(s: Str) ?usize {
+    if (std.mem.findLast(u8, s, "\\&")) |i| return i;
+    var pos: ?usize = null;
+    for (s, 0..) |c, i| {
+        if (std.ascii.isDigit(c)) pos = i + 1;
+        if (c == '.' and ((i > 0 and std.ascii.isDigit(s[i - 1])) or (i + 1 < s.len and std.ascii.isDigit(s[i + 1])))) return i;
+    }
+    return pos;
+}
+const Format = struct { kind: u8 = 'l', font: Str = "", gap: ?usize = null, bar: bool = false };
+const Cell = struct {
+    fmt: Format,
+    text: Str,
+    after: ?Str = null,
+    fn decorated(cell: Cell, out: *Io.Writer, part: Str, measuring: bool) !void {
+        if (part.len == 0) return;
+        if (cell.fmt.font.len > 0) {
+            try out.writeAll("\\f");
+            if (cell.fmt.font.len > 1) try out.writeByte('(');
+            try out.writeAll(cell.fmt.font);
+        }
+        try out.writeAll(part);
+        if (cell.fmt.font.len > 0) try out.writeAll(if (measuring) "\\fP" else "\\f\\n(31");
+    }
+    fn measure(cell: Cell, out: *Io.Writer, part: Str, reg: Str) !void {
+        if (part.len == 0) return;
+        try out.writeAll(".nr 38 \\w\x02");
+        try cell.decorated(out, part, true);
+        try out.print("\x02\n.if \\n({s}<\\n(38 .nr {s} \\n(38\n", .{ reg, reg });
+    }
+    fn field(cell: Cell, out: *Io.Writer, part: Str, justify: u8) !void {
+        try out.writeByte(2);
+        if (justify != 'l') try out.writeByte(3);
+        try cell.decorated(out, part, false);
+        if (justify != 'r') try out.writeByte(3);
+        try out.writeByte(2);
+    }
+};
+const Row = struct { cells: []Cell = &.{}, raw: Str = "" };
+const Column = struct { left: Str, mid: Str, right: Str, used: bool = false, left_used: bool = false, right_used: bool = false, doubled: bool = false, bar: bool = false, gap: usize };
+const lineRule = "\\h'|0'\\s\\n(33\\l'|\\n(TWu\\(ul'\\s0";
+fn rule(out: *Io.Writer, double: bool) !void {
+    try out.writeAll(".nr 36 \\n(.v\n.vs \\n(.vu-\\n(.sp\n");
+    try out.writeAll(if (double) "\\v'-1p'" ++ lineRule ++ "\\v'2p'" ++ lineRule ++ "\\v'-1p'" else lineRule);
+    try out.writeAll("\n.vs \\n(36u\n");
+}
+const Table = struct {
+    a: Allocator,
+    out: *Io.Writer,
+    box: bool = false,
+    all: bool = false,
+    center: bool = false,
+    expand: bool = false,
+    tab: u8 = '\t',
+    formats: std.ArrayList([]Format) = .empty,
+    rows: std.ArrayList(Row) = .empty,
+    cols: []Column = &.{},
+    rules: usize = 0,
+    fn options(t: *Table, s: Str) void {
+        var tokens = std.mem.tokenizeAny(u8, s, " ,\t");
+        while (tokens.next()) |v| {
+            if (eq(v, "center") or eq(v, "centre")) t.center = true;
+            if (eq(v, "expand")) t.expand = true;
+            if (eq(v, "allbox")) t.all = true;
+            if (eq(v, "box") or eq(v, "frame") or t.all) t.box = true;
+            if (starts(v, "tab(") and v.len >= 6) t.tab = v[4];
+        }
+    }
+    fn format(t: *Table, s: Str) !void {
+        var cols: std.ArrayList(Format) = .empty;
+        var bar = false;
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            const c = std.ascii.toLower(s[i]);
+            if (any("lrcnas^_-=", c)) {
+                try cols.append(t.a, .{ .kind = c, .bar = bar });
+                bar = false;
+                continue;
+            }
+            if (c == '|') {
+                bar = true;
+                continue;
+            }
+            if (cols.items.len == 0) continue;
+            const f = &cols.items[cols.items.len - 1];
+            if (c == 'b' or c == 'i') f.font = if (c == 'b') "3" else "2";
+            if (c == 'f' and i + 1 < s.len) {
+                i += 1;
+                if (s[i] == '(') {
+                    const end = std.mem.findScalar(u8, s[i..], ')') orelse return error.BadFormat;
+                    f.font = s[i + 1 .. i + end];
+                    i += end;
+                } else f.font = s[i .. i + 1];
+            }
+            if (std.ascii.isDigit(c)) {
+                const begin = i;
+                while (i + 1 < s.len and std.ascii.isDigit(s[i + 1])) i += 1;
+                f.gap = try std.fmt.parseInt(u16, s[begin .. i + 1], 10);
+            }
+        }
+        if (cols.items.len == 0) return;
+        if (t.cols.len == 0) {
+            const q = cols.items.len + 1;
+            if (q * 3 > regs.len) return error.TooManyColumns;
+            t.cols = try t.a.alloc(Column, cols.items.len);
+            for (t.cols, 0..) |*col, j| col.* = .{ .left = regs[j], .mid = regs[q + j], .right = regs[2 * q + j], .gap = if (j + 1 == t.cols.len) 2 else 3 };
+        }
+        if (cols.items.len != t.cols.len) return error.BadFormat;
+        for (t.cols, cols.items) |*col, f| {
+            if (f.gap) |gap| col.gap = gap;
+            col.bar = col.bar or f.bar;
+        }
+        try t.formats.append(t.a, cols.items);
+    }
+    fn add(t: *Table, s: Str, index: *usize) !void {
+        if (eq(s, "_") or eq(s, "=") or (s.len > 1 and s[0] == '.' and !std.ascii.isDigit(s[1]))) {
+            if (s[0] != '.') t.rules += 1;
+            try t.rows.append(t.a, .{ .raw = s });
+            return;
+        }
+        if (t.formats.items.len == 0) return error.BadFormat;
+        const formats = t.formats.items[@min(index.*, t.formats.items.len - 1)];
+        index.* += 1;
+        const cells = try t.a.alloc(Cell, t.cols.len);
+        var parts = std.mem.splitScalar(u8, s, t.tab);
+        for (cells, formats, t.cols) |*cell, f, *col| {
+            const part = if (f.kind == 's') "" else parts.next() orelse "";
+            cell.* = .{ .text = part, .fmt = f };
+            if (f.kind == 'n' or f.kind == 'a') {
+                const cut = if (f.kind == 'a') @as(?usize, 0) else splitPoint(part);
+                if (cut) |pos| {
+                    cell.text = part[0..pos];
+                    cell.after = part[pos..];
+                    col.left_used = col.left_used or pos != 0;
+                    col.right_used = col.right_used or pos < part.len;
+                    continue;
+                }
+            }
+            col.used = col.used or part.len != 0;
+        }
+        try t.rows.append(t.a, .{ .cells = cells });
+    }
+    fn widths(t: *Table) !void {
+        const out = t.out;
+        try out.writeAll(prologue);
+        try out.writeAll(".rm");
+        for (t.cols) |col| try out.print(" {s}", .{col.right});
+        try out.writeByte('\n');
+        var sep: usize = 0;
+        for (t.cols, 0..) |*col, i| {
+            try out.print(".nr {s} 0\n", .{col.right});
+            for (t.rows.items) |row| {
+                if (row.cells.len == 0) continue;
+                const cell = row.cells[i];
+                if (cell.after) |right| {
+                    if (!col.doubled) {
+                        try out.writeAll(".nr 31 0\n.nr 32 0\n");
+                        col.doubled = true;
+                    }
+                    try cell.measure(out, cell.text, "31");
+                    try cell.measure(out, right, "32");
+                } else try cell.measure(out, cell.text, col.right);
+            }
+            try out.print(".{s}\n.rm {s}\n", .{ col.right, col.right });
+            if (col.doubled) try out.print(".nr {s} \\n(31\n.nr 38 \\n({s}+\\n(32\n.if \\n(38>\\n({s} .nr {s} \\n(38\n.if \\n(38<\\n({s} .nr {s} +(\\n({s}-\\n(38)/2\n", .{ col.mid, col.mid, col.right, col.right, col.right, col.mid, col.right });
+            if (t.box or i + 1 < t.cols.len) sep += col.gap;
+        }
+        if (t.expand) {
+            try out.writeAll(".nr 38 0");
+            for (t.cols) |col| try out.print("+\\n({s}", .{col.right});
+            try out.print("\n.nr 38 \\n(.l-\\n(38\n.nr 38 \\n(38/{d}\n.if \\n(38<0 .nr 38 0\n", .{sep});
+        } else try out.writeAll(".nr 38 1n\n");
+        var prev: Str = regs[(t.cols.len + 1) * 2 - 1];
+        try out.print(".nr {s} 0\n", .{prev});
+        var gap: usize = if (t.box or t.cols[0].bar) 2 else 0;
+        for (t.cols) |col| {
+            try out.print(".nr {s} \\n({s}+(({d}*\\n(38)/2)\n.nr {s} +\\n({s}\n", .{ col.left, prev, gap, col.right, col.left });
+            if (col.doubled) try out.print(".nr {s} +\\n({s}\n", .{ col.mid, col.left });
+            gap = col.gap * 2;
+            prev = col.right;
+        }
+        try out.print(".nr TW \\n({s}\n", .{prev});
+        if (t.box) try out.print(".nr TW +(({d}*\\n(38)/2)\n", .{gap / 2});
+    }
+    fn vertical(t: *Table, i: usize, mark: u8) !void {
+        const out = t.out;
+        try out.print(".if \\n(#{c}>=0 .sp -1\n.if \\n(#{c}>=0 \\h'", .{ mark, mark });
+        if (i == 0) try out.writeAll("|0") else if (i == t.cols.len) try out.writeAll("|\\n(TWu") else try out.print("(|\\n({s}u+|\\n({s}u)/2u", .{ t.cols[i].left, t.cols[i - 1].right });
+        try out.print("'\\s\\n(33\\h'-\\n(#~u'\\L'|\\n(#{c}u-1v'\\s0\\v'\\n(\\*(#du-\\n(#{c}u+1v'", .{ mark, mark });
+        if (i != t.cols.len) try out.writeAll("\\h'|\\n(TWu'");
+        try out.writeByte('\n');
+    }
+    fn emit(t: *Table, file: Str, begin: usize, end: usize, te: Str) !void {
+        if (t.cols.len == 0) return error.BadFormat;
+        const out = t.out;
+        try t.widths();
+        try out.print(".if t .if (\\n(TW+\\n(.o)>7.65i .tm Table at line {d} file {s} is too wide - \\n(TW units\n", .{ end, file });
+        if (t.center) try out.writeAll(".nr #I \\n(.i\n.in +(\\n(.lu-\\n(TWu-\\n(.iu)/2u\n");
+        if (t.box) try out.print(".ne {d}v+{d}p\n", .{ t.rows.items.len - t.rules, t.rules * 2 });
+        try out.writeAll(".fc \x02 \x03\n.nr #T 0-1\n.nr #a 0-1\n");
+        var mark: u8 = if (t.box) 'a' else 0;
+        if (mark == 0) for (t.cols) |col| {
+            if (col.bar) {
+                mark = 'b';
+                break;
+            }
+        };
+        if (mark != 0) try out.print(".nr #{c} 0-1\n", .{mark});
+        try out.writeAll(tailMacro);
+        if (mark != 0) try out.print(".if \\n(#T>=0 .nr #{c} \\n(#T\n", .{mark});
+        if (t.box) try out.writeAll(".if \\n(T. .vs \\n(.vu-\\n(.sp\n.if \\n(T. " ++ lineRule ++ "\n.if \\n(T. .vs\n");
+        for (t.cols, 0..) |col, j| if (col.bar or (j == 0 and t.box) or t.all) {
+            try t.vertical(j, mark);
+        };
+        if (t.box) try t.vertical(t.cols.len, mark);
+        try out.writeAll(".ls\n..\n.ec\n");
+        if (t.box) try rule(out, false);
+        if (mark != 0) try out.print(".mk #{c}\n", .{mark});
+        for (t.rows.items, 0..) |row, i| {
+            if (row.raw.len > 0) {
+                if (row.raw[0] == '.') try out.print("{s}\n", .{row.raw}) else try rule(out, row.raw[0] == '=');
+                continue;
+            }
+            if (t.all and i > 0) try rule(out, false);
+            try out.writeAll(".ta ");
+            for (row.cells, t.cols) |cell, col| {
+                if (cell.after != null and col.left_used) try out.print("\\n({s}u ", .{col.mid});
+                if (if (cell.after != null) col.right_used else col.used or col.left_used) try out.print("\\n({s}u ", .{col.right});
+            }
+            try out.writeAll("\n.nr 35 1m\n");
+            if (i < 2) try out.writeAll(".nr 31 \\n(.f\n");
+            try out.writeAll("\\&");
+            for (row.cells, t.cols) |cell, col| {
+                if (cell.fmt.kind == 's') continue;
+                try out.print("\\h'|\\n({s}u'", .{if (cell.after != null and !col.left_used) col.mid else col.left});
+                if (cell.after) |right| {
+                    if (col.left_used) try cell.field(out, cell.text, 'r');
+                    if (col.right_used) try cell.field(out, right, 'l');
+                } else if (col.used) try cell.field(out, cell.text, if (cell.fmt.kind == 'n') 'c' else cell.fmt.kind);
+            }
+            try out.writeByte('\n');
+        }
+        try out.writeAll(".fc\n.nr T. 1\n.T# 1\n");
+        if (t.center) try out.writeAll(".in \\n(#Iu\n");
+        try out.writeAll(".35\n");
+        if (mark != 0) try out.print(".nr #{c} 0\n", .{mark});
+        try out.print("{s}\n.if \\n-(b.=0 .nr c. \\n(.c-\\n(d.-{d}\n", .{ te, end - begin });
+    }
+};
+pub fn process(a: Allocator, input: Str, file: Str, out: *Io.Writer) !void {
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    var line: usize = 0;
+    while (lines.next()) |s| {
+        if (s.len == 0 and lines.index == null) break;
+        line += 1;
+        try out.print("{s}\n", .{s});
+        if (!starts(s, ".TS")) continue;
+        const start = line;
+        var t = Table{ .a = a, .out = out };
+        var specs = true;
+        var row: usize = 0;
+        while (lines.next()) |raw| {
+            line += 1;
+            var text = raw;
+            if (starts(text, ".TE")) {
+                try t.emit(file, start, line, text);
+                break;
+            }
+            if (starts(text, ".T&")) {
+                specs = true;
+                t.formats.clearRetainingCapacity();
+                row = 0;
+                continue;
+            }
+            if (specs) {
+                if (line == start + 1) if (std.mem.findScalar(u8, text, ';')) |semi| {
+                    t.options(text[0..semi]);
+                    text = text[semi + 1 ..];
+                };
+                text = std.mem.trim(u8, text, " \t");
+                if (text.len == 0) continue;
+                if (text[text.len - 1] == '.') {
+                    specs = false;
+                    text = text[0 .. text.len - 1];
+                }
+                var forms = std.mem.splitScalar(u8, text, ',');
+                while (forms.next()) |f| try t.format(f);
+            } else try t.add(text, &row);
+        } else return error.MissingTableEnd;
+    }
+}
+pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    const paths: []const [:0]const u8 = if (argv.len == 0) &.{"-"} else argv;
+    for (paths) |path| {
+        if (path.len > 1 and path[0] == '-') continue;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (argv.len > 0) try out.print(".ds f. {s}\n.lf 1 {s}\n", .{ path, path });
+        const input = if (eq(path, "-")) blk: {
+            var buf: [8192]u8 = undefined;
+            var reader = Io.File.stdin().readerStreaming(io, &buf);
+            break :blk try reader.interface.allocRemaining(a, .unlimited);
+        } else try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+        try process(a, input, if (argv.len == 0) "Input" else path, out);
+    }
+    return 0;
+}
+test "table formatting, numeric fields and missing terminator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = Io.Writer.Allocating.init(arena.allocator());
+    try process(arena.allocator(), ".TS\ncenter,tab(:);\nl n.\nx:1.2\n.TE\n", "Input", &w.writer);
+    try std.testing.expect(std.mem.find(u8, w.written(), "\x02\x031\x02\x02.2\x03\x02") != null);
+    try std.testing.expectError(error.MissingTableEnd, process(arena.allocator(), ".TS\nl.\n", "Input", &w.writer));
+}
