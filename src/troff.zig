@@ -227,6 +227,8 @@ const Formatter = struct {
     stopped: bool = false,
     fuel: usize = 1000000,
     manual: bool = false,
+    manuscript: bool = false,
+    footer: Str = "",
     html: ?@import("htmlroff.zig").Renderer = null,
     fn terminal(f: *Formatter) bool {
         return f.d.mode == .terminal;
@@ -673,7 +675,13 @@ const Formatter = struct {
             var r = Io.File.stdin().readerStreaming(f.io, &buf);
             break :blk try r.interface.allocRemaining(f.d.a, .unlimited);
         } else try Io.Dir.cwd().readFileAlloc(f.io, path, f.d.a, .unlimited);
-        if (depth == 0 and f.manual) {
+        if (depth == 0 and f.manuscript) {
+            const ms = try @import("msmacros.zig").Manuscript.parse(f.io, f.d.a, input, f.terminal(), f.html != null);
+            f.length = if (f.terminal()) 60 else 4320;
+            f.footer = ms.footer;
+            if (f.html) |*html| html.face = 0;
+            try f.process(ms.body, depth);
+        } else if (depth == 0 and f.manual) {
             if (f.html != null) {
                 const page = try @import("manmacros.zig").Page.parse(f.d.a, input, false);
                 try f.strings.put(f.d.a, "9", f.root);
@@ -684,6 +692,14 @@ const Formatter = struct {
     fn finish(f: *Formatter) !void {
         try f.appendWord();
         try f.flush(false);
+        if (f.terminal() and f.footer.len != 0 and f.d.y < 62) {
+            try f.d.space(62 - f.d.y, 10);
+            f.center = 1;
+            f.indent = 0;
+            f.length = 60;
+            f.style = .{};
+            try f.text(f.footer);
+        }
         try f.d.pageEnd(true);
     }
 };
@@ -728,6 +744,8 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
             },
             'm' => if (starts(arg[2..], "an")) {
                 f.manual = true;
+            } else if (eq(arg[2..], "s")) {
+                f.manuscript = true;
             } else try packages.append(a, try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, arg[2..] })),
             'n' => f.d.page = try std.fmt.parseInt(i64, arg[2..], 10),
             else => return error.Usage,
@@ -777,6 +795,8 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, ar
                 } else return error.Usage;
                 if (flag == 'm' and starts(param, "an")) {
                     f.manual = true;
+                } else if (flag == 'm' and eq(param, "s")) {
+                    f.manuscript = true;
                 } else if (flag == 'm') try f.file(try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, param }), 0) else if (param.len > 0) try f.regs.put(a, param[0..1], f.value(param[1..], 'u'));
                 break;
             },

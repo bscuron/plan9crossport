@@ -833,3 +833,9 @@ compare ssam 's/a/X/
 p'
 printf '1,2=\n,x/a/c/X/\n,p\nu\n,p\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines"
+printf '.LP\nPlain\n.PP\nSecond\n' > "$tmp/input"
+compare troff -ms
+compare troff -N -ms
+compare htmlroff -ms
+printf '.PP\nOne\n.SH\nHeader\n.LP\nBody\n' > "$tmp/input"
+compare troff -ms
