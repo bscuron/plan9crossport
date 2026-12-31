@@ -499,6 +499,11 @@ compare bc -c
 printf "scale=10; s(1); c(1); a(1); j(2,1); e(1); l(2)\\n" > "$tmp/input"
 compare bc -l
 compare bc -cl
+printf '~a=3\n~a=4\n~a+1\n~a\nif(1) ~a=7\n~a\nif(0) quit\n8\n' > "$tmp/input"
+compare bc
+compare bc -c
+printf 'return 3\nif(1) return 2\nreturn\n' > "$tmp/input"
+compare bc -c
 cat > "$tmp/input" <<'BC'
 pr 1
 sc=3
