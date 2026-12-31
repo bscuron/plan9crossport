@@ -17,7 +17,7 @@ check_outline = visual["check_outline"]
 check_frame = visual["check_frame"]
 
 
-def exercise(screen, env, cwd, manager):
+def exercise(screen, env, cwd, manager, clients):
     original = Path(env["PLAN9"]) / "bin/rio"
     rio = manager.resolve() if manager else original
     # Original rio grabs the server while tracking the red sweep outline.
@@ -44,7 +44,13 @@ def exercise(screen, env, cwd, manager):
         return shot
 
     options = ["-grey"] if os.environ.get("RIO_TEST_GREY") == "1" else []
-    proc = sp.Popen([rio, *options, "-virtuals", "2", "-term", "9term -w rc -i"], cwd=cwd, env=env, stdin=sp.DEVNULL)
+    launch = env.copy()
+    if clients:
+        # Exercise rio's built-in New command. A PTY makes rc interactive.
+        launch.update(PLAN9=str(rio.parent.parent), SHELL=str(rio.with_name("rc")), prompt="% ")
+    else:
+        options.extend(["-term", "9term -w rc -i"])
+    proc = sp.Popen([rio, *options, "-virtuals", "2"], cwd=cwd, env=launch, stdin=sp.DEVNULL)
     try:
         time.sleep(1)
         check(proc.poll() is None, "X11 rio failed to start")
@@ -75,7 +81,7 @@ def exercise(screen, env, cwd, manager):
                 capture("04-pair", first, second)
             else:
                 visual["desktops"](screen, capture("03-first", first), background)
-            check(expanded, "Original rc list expansion failed in " + label + " terminal")
+            check(expanded, "rc list expansion failed in " + label + " terminal")
         screen.move(632, 340)
         screen.button(3, True)
         screen.snapshot("04-menu-over-terminals")
@@ -135,8 +141,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--plan9", type=Path, default=os.environ.get("PLAN9"))
+    parser.add_argument("--clients", action="store_true", help="use the manager’s installed 9term and rc")
     parser.add_argument("--manager", type=Path, help="test another X11 rio with the same reference clients")
     args = parser.parse_args()
+    if args.clients and (not args.manager or not all(args.manager.with_name(name).is_file() for name in ("rc", "9term"))):
+        parser.error("--clients requires --manager and its companion rc and 9term")
     if not args.plan9 or not all((args.plan9 / "bin" / name).is_file() for name in
                                  ("rio", "9term", "devdraw", "rc", "xshove")):
         parser.error("Set PLAN9 or --plan9 to the original plan9port installation")
@@ -168,7 +177,7 @@ def main():
                 raise RuntimeError("Private display not ready")
             screen = Screen(env, args.output)
             try:
-                exercise(screen, env, cwd, args.manager)
+                exercise(screen, env, cwd, args.manager, args.clients)
             finally:
                 screen.x.XCloseDisplay(screen.display)
         finally:

@@ -711,7 +711,8 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         i += 1;
         if (std.mem.eql(u8, flags, "-")) break;
         for (flags, 0..) |c, j| switch (c) {
-            'a', 'w' => {},
+            'a' => {},
+            'w' => try env.put("PLAN9_RIO", "1"),
             's' => scroll = true,
             'c' => cooked = true,
             'f', 'W' => {

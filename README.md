@@ -233,7 +233,7 @@ are separate processes and require an installation of their own.
 | `xshove [-s screen] [window rectangle]` | List local X11 or Windows applications and adjust matching windows by ID, class or instance. Windows uses outer window bounds. With `-s`, screen 0 is primary and coordinates are relative to the selected display. Without it, coordinates span the desktop |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
 | `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
-| `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Ctrl-F or Insert completes filenames. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
+| `9term [-ascw] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. Use -w for the rio font and layout. rio -s starts 9term with automatic scrolling. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Ctrl-F or Insert completes filenames. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
 | `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q to exit |
 | `ico [-dm] [-W size] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) or build an indexed icon collection. With graphics enabled, right-click for write image or write mask and right-click a thumbnail to save it. Scroll to view more icons |
 | `jpg [-39cdefFJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures, paired fields and concatenated field movies, with YCbCr or RGB dithering |
@@ -950,7 +950,8 @@ argument gives the X11 menu font path for a second, pixel-exact check.
 Set `RIO_TEST_GREY=1` to exercise `-grey` on both desktops.
 Set `RIO_X11_MANAGER=zig-out/bin/rio` to also test Zig's X11 window manager
 using the same original 9term clients and check every pixel against the
-installed manager. Each run writes screenshots and HTML reports to its own
+installed manager. Set `RIO_X11_CLIENTS=1` alongside it to repeat
+the test with the Zig 9term, rc and their installed fonts. Each run writes screenshots and HTML reports to its own
 directory.
 
 For separate captures and a report at a fixed path, run the steps individually.

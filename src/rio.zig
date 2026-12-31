@@ -63,6 +63,7 @@ const Manager = struct {
     desktop: u8 = 0,
     count: u8,
     grey: bool,
+    scrolling: bool,
     menu: Menu,
     term: ?Str,
     env: *const std.process.Environ.Map,
@@ -100,7 +101,7 @@ const Manager = struct {
         } else {
             const path = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "9term" });
             const size = try std.fmt.allocPrint(a, "{d}x{d}", .{ r.width, r.height });
-            _ = std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ path, "-w", "-W", size } }) catch try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "xterm", "-ut" } });
+            _ = std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ path, if (m.scrolling) "-ws" else "-w", "-W", size } }) catch try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "xterm", "-ut" } });
         }
         m.new_rect = r;
     }
@@ -487,6 +488,7 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
 pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     var count: u8 = 1;
     var grey = false;
+    var scrolling = false;
     var term: ?Str = null;
     var font: ?Str = null;
     var action: ?Result = null;
@@ -494,7 +496,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (eq(arg, "-help") or eq(arg, "--help")) {
-            std.debug.print("usage: rio [-grey] [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
+            std.debug.print("usage: rio [-s] [-grey] [-font file] [-term command] [-virtuals count] [exit | restart]\n", .{});
             if (@import("builtin").os.tag == .windows) std.debug.print("rio manages regular windows on this desktop, including already open applications.\n" ++
                 "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
                 "On a border, drag with left or middle to resize, right to move.\n" ++
@@ -515,12 +517,12 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             count = try std.fmt.parseInt(u8, args[i], 10);
             if (count > 12) count = 4;
             count = @max(count, 1);
-        } else if (eq(arg, "-grey")) grey = true else if (eq(arg, "-s")) continue else if (eq(arg, "exit") or eq(arg, "restart")) {
+        } else if (eq(arg, "-grey")) grey = true else if (eq(arg, "-s")) scrolling = true else if (eq(arg, "exit") or eq(arg, "restart")) {
             if (action != null) return error.Usage;
             action = if (eq(arg, "exit")) .exit else .restart;
         } else return error.Usage;
     }
-    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, env, term, font, grey, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
+    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, env, term, font, grey, scrolling, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var conn: Window = undefined;
@@ -544,7 +546,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             errdefer screen.events.close();
             try screen.queries.openScreen(io, a, env, n);
             errdefer screen.queries.close();
-            screen.manager = .{ .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), font) };
+            screen.manager = .{ .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), font) };
             try screen.manager.start();
             started += 1;
         }
