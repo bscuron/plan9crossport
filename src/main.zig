@@ -81,6 +81,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .idiff => return @import("diff.zig").interactive(io, alloc, env, args, out),
         .mnihongo => return @import("mnihongo.zig").run(io, alloc, env.get("PLAN9"), out),
         .ps, .psu, .kill, .slay, .start, .stop => return @import("ps.zig").run(io, alloc, env, cmd, args, out),
+        .hist, .yesterday => return @import("history.zig").run(io, alloc, env, cmd == .hist, args, out),
         .pbd => {
             var path: [512]u8 = undefined;
             const n = std.process.currentPath(io, &path) catch 0;

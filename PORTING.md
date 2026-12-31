@@ -99,7 +99,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/web` | 1 | Partial (one browser executable, file URLs and remote flags. Windows uses Explorer) |
 | `bin/wintext` | 1 | Partial (Acme, 9term and tmux, live window testing pending) |
 | `bin/wmail` | 1 | Partial (browser and MAILER launch tested with offline stand-ins, native UI validation pending) |
-| `bin/yesterday` | 1 | Pending |
+| `bin/yesterday` | 1 | Partial (select, compare and restore dumps. Host paths and metadata need native testing) |
 | `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
 | `dist` | 54 | Pending |
 | `face` | 5 | Installed verbatim (machine aliases, dictionaries and unknown icon) |
@@ -179,7 +179,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/grep` | 6 | Partial (uses libregexp, malformed input and diagnostics may differ) |
 | `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip implemented, debug tracing and ZIP64 writing pending) |
 | `src/cmd/hget.c` | 1 | Partial (HTTP only. Alternate network mounts, authentication, cookies, TLS, FTP and retry logic pending) |
-| `src/cmd/hist.c` | 1 | Pending |
+| `src/cmd/hist.c` | 1 | Partial (file versions, dated searches and diffs. Forced scans end at gaps beyond ten days) |
 | `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
 | `src/cmd/htmlfmt` | 5 | Partial (complex forms, table layout and malformed markup differ) |
 | `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |

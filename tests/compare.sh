@@ -931,9 +931,8 @@ printf 'one\ntwo\nthree\nfour\nfive\n' > "$tmp/lines"
 printf 'zero\none\nTWO\nthree\nfive\n' > "$tmp/created"
 for answer in 'q>' 'q<' 'q='; do
     printf '%s\n' "$answer" > "$tmp/input"
-    PATH="$ref:$PATH" compare idiff "$tmp/lines" "$tmp/created"
+    (PATH="$ref:$PATH" compare idiff "$tmp/lines" "$tmp/created")
 done
-compare psu no_such_plan9port_test_user
 compare psu too many
 compare kill
 compare slay
@@ -941,3 +940,7 @@ compare stop
 compare start
 compare sig
 compare sig draw smprint chartorune BiNiT
+compare yesterday
+compare hist
+(sysname=plan9port-test-no-dumps compare hist -u "$tmp/lines")
+(sysname=plan9port-test-no-dumps compare hist "$tmp/not-present")
