@@ -210,3 +210,12 @@ test also deletes one entry through the private control file and checks
 the notification, menu and remaining bytes. The default notification
 prefix is /mail/fs. The -m option selects another prefix. The port can
 combine closely spaced changes into the difference between two snapshots.
+
+I passed `Mail -o` an existing temporary archive and set PLAN9 to a
+temporary tree with the recording stub as its only marshal. The installed
+Mail appends an mbox envelope, From and Date, Include lines, MIME headers,
+the outgoing message and attachment markers. A body line starting with
+From gains a space only in the archive. The Zig Mail tests compare both
+streams. The port writes only to an explicitly named existing regular
+archive after the configured helper succeeds. Rejecting the draft or
+leaving the helper unconfigured does not append a record.

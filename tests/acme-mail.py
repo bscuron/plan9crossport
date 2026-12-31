@@ -191,7 +191,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         recorder.chmod(0o700)
         if mode != "unconfigured":
             env["PLAN9_MAIL_MARSHAL"] = str(recorder)
-        mail = start("9", "Mail")
+        archive = cwd / "outgoing"
+        archive.write_bytes(b"original\n")
+        mail = start("9", "Mail", "-o", str(archive))
         env.pop("PLAN9_MAIL_MARSHAL", None)
         wait_for(lambda: "Mail/mbox/" in read("index"), "missing mailbox")
         expected = "".join(f"{i}/\tNew User <joe@example.invalid>\tMon 02 Jan 2006 \n\tDemo {i}\n"
@@ -240,7 +242,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
             screen.click(2, 16 + (read(number + "/tag").index("Del") + 1)*9, y-9)
             wait_for(lambda: name not in read("index"), "Del did not close " + name)
 
-        write("4/body", b"hello offline")
+        write("4/body", b"hello offline\nFrom some line")
         draft = read("4/body")
         y = bottom("post")
         screen.click(2, 16 + (read("4/tag").index("Post") + 2)*9, y-9)
@@ -252,6 +254,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
                   "failed Post changed the draft")
             check(read("2/body") == saved, "failed Post marked the original")
             check((cwd / "input").exists() == (mode == "reject"), "wrong recorder invocation")
+            check(archive.read_bytes() == b"original\n", "failed Post wrote an archive copy")
             print("Mail Post retained the draft with helper mode", mode)
             raise SystemExit(0)
         wait_for(lambda: "Reply1-R " in read("4/tag"), "Post did not rename the draft")
@@ -261,7 +264,15 @@ with fixture["private_display"](root) as (screen, env, cwd):
         check((cwd / "args").read_text().splitlines() ==
               ["-8", "-R", "Mail/mbox/2/", "-A", "Mail/mbox/2/raw"], "marshal arguments")
         check((cwd / "input").read_bytes() ==
-              b"To: joe@example.invalid\nSubject: Re: Demo 2\n\nhello offline\n\n", "marshal stdin")
+              b"To: joe@example.invalid\nSubject: Re: Demo 2\n\nhello offline\nFrom some line\n\n", "marshal stdin")
+        lines = archive.read_text().splitlines(keepends=True)
+        check(lines[0] == "original\n" and lines[1].startswith("From rio "), "outgoing envelope")
+        date = lines[1][len("From rio "):]
+        check("".join(lines[2:]) == (
+            "From: rio\nDate: " + date + "Include: Mail/mbox/2/raw\n"
+            'Content-Type: text/plain; charset="UTF-8"\nContent-Transfer-Encoding: 8bit\n'
+            "To: joe@example.invalid\nSubject: Re: Demo 2\n\nhello offline\n From some line\n\n"
+            "=====> Include: Mail/mbox/2/raw\n\n"), "incorrect outgoing copy")
         saved = saved.replace("[saved]", "[saved]\t[replied]")
         wait_for(lambda: read("2/body") == saved, "Post did not mark the original")
         close_window("4", "Mail/mbox/Reply1")

@@ -170,6 +170,7 @@ const App = struct {
     message_arena: std.heap.ArenaAllocator,
     env: *const std.process.Environ.Map,
     service: Str,
+    outgoing: ?Str,
     short: u8,
     mail_address: Str,
     plumber: Str,
@@ -673,7 +674,7 @@ const App = struct {
         var snapshot = Io.Writer.Allocating.init(a);
         try w.read("body", &snapshot.writer);
         const source = if (draft_info.reply) |id| try std.fmt.allocPrint(a, "{s}{d}/", .{ app.name, id }) else null;
-        @import("mailpost.zig").run(app.io, a, app.env, source, snapshot.written()) catch |err| {
+        const sent = @import("mailpost.zig").run(app.io, a, app.env, source, snapshot.written()) catch |err| {
             const why: Str = switch (err) {
                 error.Canceled => return error.Canceled,
                 error.DeliveryUnavailable => "delivery is unavailable",
@@ -683,6 +684,11 @@ const App = struct {
                 else => "marshal failed",
             };
             return w.write("errors", try std.fmt.allocPrint(a, "Mail: {s}. Draft kept open.\n", .{why}));
+        };
+        // A local archiving failure must never invite a duplicate Post.
+        if (app.outgoing) |path| sent.archive(app.io, a, app.env, app.user, path) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            try w.write("errors", "Mail: Post succeeded but the outgoing copy could not be saved\n");
         };
         var current = Io.Writer.Allocating.init(a);
         try w.read("body", &current.writer);
@@ -804,15 +810,16 @@ const App = struct {
 
 pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, args: []const [:0]const u8) !u8 {
     var service: Str = "mail";
+    var outgoing: ?Str = null;
     var name: Str = "mbox";
     var short: u8 = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const opt = args[i];
-        if (eq(opt, "-s")) short = 1 else if (eq(opt, "-S")) short = 2 else if (eq(opt, "-n")) {
+        if (eq(opt, "-s")) short = 1 else if (eq(opt, "-S")) short = 2 else if (eq(opt, "-n") or eq(opt, "-o")) {
             i += 1;
             if (i == args.len) return error.Usage;
-            service = args[i];
+            if (eq(opt, "-n")) service = args[i] else outgoing = args[i];
         } else if (i + 1 == args.len and !std.mem.startsWith(u8, opt, "-")) name = opt else return error.Usage;
     }
     for ([_]Str{ service, name }) |part| if (!@import("post9p.zig").validName(part) or std.mem.findAny(u8, part, "\r\n!") != null) return error.BadServiceName;
@@ -824,6 +831,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         .message_arena = .init(gpa),
         .env = env,
         .service = service,
+        .outgoing = outgoing,
         .short = short,
         .io = io,
         .allocator = gpa,
