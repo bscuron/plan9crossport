@@ -78,6 +78,12 @@ const Cell = struct {
         if (cell.fmt.alignment == 0 and !(opening and split)) try out.print("-((\\n(#-u-\\n(^{c}u)/2u)", .{name});
         try out.writeByte('\'');
     }
+    fn stroke(cell: Cell) u8 {
+        if (any("_-=", cell.fmt.kind)) return if (cell.fmt.kind == '=') @as(u8, '=') else '_';
+        if (cell.block != 0) return 0;
+        const value = if (starts(cell.text, "\\")) cell.text[1..] else cell.text;
+        return if (value.len == 1 and any("_=", value[0])) value[0] else 0;
+    }
     fn decorated(cell: Cell, out: *Io.Writer, part: Str, measuring: bool) !void {
         if (part.len == 0) return;
         if (cell.fmt.font.len > 0) {
@@ -107,6 +113,18 @@ const Cell = struct {
 const Row = struct {
     cells: []Cell = &.{},
     raw: Str = "",
+    fn fullRule(row: Row) bool {
+        return eq(row.raw, "_") or eq(row.raw, "=");
+    }
+    fn rulesOnly(row: Row) bool {
+        var found = false;
+        for (row.cells) |cell| {
+            if (cell.stroke() != 0) {
+                found = true;
+            } else if (cell.text.len != 0 or cell.after != null or cell.block != 0) return false;
+        }
+        return found;
+    }
     fn continues(row: Row, i: usize) bool {
         return i + 1 < row.cells.len and row.cells[i + 1].fmt.kind == 's';
     }
@@ -261,6 +279,20 @@ const Table = struct {
             return;
         }
         if (t.formats.items.len == 0) return error.BadFormat;
+        while (index.* + 1 < t.formats.items.len) {
+            const form = t.formats.items[index.*];
+            const kind = form[0].kind;
+            if (!any("_-=", kind)) break;
+            for (form) |entry| {
+                if (entry.kind != kind) break;
+            } else {
+                try t.rows.append(t.a, .{ .raw = if (kind == '=') "=" else "_" });
+                t.rules += 1;
+                index.* += 1;
+                continue;
+            }
+            break;
+        }
         const formats = t.formats.items[@min(index.*, t.formats.items.len - 1)];
         index.* += 1;
         const cells = try t.a.alloc(Cell, t.cols.len);
@@ -519,7 +551,7 @@ const Table = struct {
             for (t.rows.items) |row| {
                 if (row.cells.len == 0 or row.continues(i)) continue;
                 const cell = row.cells[i];
-                if (cell.block != 0) continue;
+                if (cell.block != 0 or starts(cell.text, "\\R") or any("_-=", cell.fmt.kind)) continue;
                 if (cell.after) |right| {
                     if (!col.doubled) {
                         try out.writeAll(".nr 31 0\n.nr 32 0\n");
@@ -588,20 +620,44 @@ const Table = struct {
         try out.print(".nr TW \\n({s}\n", .{prev});
         if (t.box) try out.print(".nr TW +(({d}*\\n(38)/2)\n", .{gap / 2});
     }
-    fn horizontal(t: *Table, double: bool, edge: enum { top, bottom, inside }) !void {
+    const Segment = struct { first: usize, last: usize, short: bool };
+    fn partial(t: *Table, row: Row, i: usize, full: bool) !void {
+        const cell = row.cells[i];
+        const short = starts(cell.text, "\\");
+        if (!short and i != 0 and row.cells[i - 1].stroke() == cell.stroke()) return;
+        var last = i;
+        while (last + 1 < row.cells.len and (row.continues(last) or (!short and row.cells[last + 1].stroke() == cell.stroke()))) last += 1;
+        if (!full) try t.out.writeAll("\\v'-.5m'");
+        try t.horizontal(cell.stroke() == '=', .inside, .{ .first = i, .last = last, .short = short });
+        if (!full) try t.out.writeAll("\\v'+.5m'");
+    }
+    fn horizontal(t: *Table, double: bool, edge: enum { top, bottom, inside }, segment: ?Segment) !void {
         const out = t.out;
         if (double) try out.writeAll("\\v'-1p'");
         for (0..@as(usize, if (double) 2 else 1)) |pass| {
             if (pass != 0) try out.writeAll("\\v'2p'");
             const adjust = t.doublebox and double and edge != .inside;
             const outer = (edge == .top) == (pass == 0);
-            try out.writeAll("\\h'|0'");
+            if (segment) |part| {
+                if (part.short) {
+                    try out.print("\\h'|\\n({s}u'", .{t.cols[part.first].left});
+                } else if (part.first != 0) {
+                    try out.print("\\h'(|\\n({s}u+|\\n({s}u)/2u'", .{ t.cols[part.first].left, t.cols[part.first - 1].right });
+                } else try out.writeAll("\\h'|0'");
+            } else try out.writeAll("\\h'|0'");
             if (adjust) try out.writeAll(if (outer) "\\h'-1p'" else "\\h'1p'");
             try out.writeAll("\\s\\n(33");
             if (t.linesize.len != 0) try out.writeAll("\\v'-\\n(33p/6u'");
-            try out.writeAll("\\l'|\\n(TWu");
+            if (segment) |part| {
+                if (part.short) {
+                    try out.print("\\l'|\\n({s}u", .{t.cols[part.last].right});
+                } else if (part.last + 1 < t.cols.len) {
+                    try out.print("\\l'(|\\n({s}u+|\\n({s}u)/2u", .{ t.cols[part.last].right, t.cols[part.last + 1].left });
+                } else try out.writeAll("\\l'|\\n(TWu");
+            } else try out.writeAll("\\l'|\\n(TWu");
             if (adjust) try out.writeAll(if (outer) "+1p" else "-1p");
-            try out.writeAll("\\(ul'");
+            if (segment == null or !segment.?.short) try out.writeAll("\\(ul");
+            try out.writeByte('\'');
             if (t.linesize.len != 0) try out.writeAll("\\v'\\n(33p/6u'");
             try out.writeAll("\\s0");
         }
@@ -609,7 +665,7 @@ const Table = struct {
     }
     fn rule(t: *Table, double: bool, top: bool) !void {
         try t.out.writeAll(".nr 36 \\n(.v\n.vs \\n(.vu-\\n(.sp\n");
-        try t.horizontal(double, if (top) .top else .inside);
+        try t.horizontal(double, if (top) .top else .inside, null);
         try t.out.writeAll("\n.vs \\n(36u\n");
     }
     fn vertical(t: *Table, i: usize, mark: u8) !void {
@@ -618,6 +674,7 @@ const Table = struct {
         if (i == 0) try out.writeAll("|0") else if (i == t.cols.len) try out.writeAll("|\\n(TWu") else try out.print("(|\\n({s}u+|\\n({s}u)/2u", .{ t.cols[i].left, t.cols[i - 1].right });
         try out.writeByte('\'');
         const double = t.doublebox and (i == 0 or i == t.cols.len);
+        const leading: Str = if (t.rows.items.len > 0 and (t.rows.items[0].fullRule() or t.rows.items[0].rulesOnly())) "\\n(35u" else "1v";
         for (0..@as(usize, if (double) 2 else 1)) |pass| {
             const outer = (i == 0) == (pass == 0);
             if (double) {
@@ -626,9 +683,9 @@ const Table = struct {
             }
             try out.writeAll("\\s\\n(33");
             if (t.linesize.len != 0) try out.writeAll("\\v'-\\n(33p/6u'");
-            try out.print("\\h'-\\n(#~u'\\L'|\\n(#{c}u-1v", .{mark});
+            try out.print("\\h'-\\n(#~u'\\L'|\\n(#{c}u-{s}", .{ mark, leading });
             if (double) try out.writeAll(if (outer) "-2p" else "+2p");
-            try out.print("'\\s0\\v'\\n(\\*(#du-\\n(#{c}u+1v", .{mark});
+            try out.print("'\\s0\\v'\\n(\\*(#du-\\n(#{c}u+{s}", .{ mark, leading });
             if (double) try out.writeAll(if (outer) "+1p" else "-1p");
             try out.writeByte('\'');
             if (t.linesize.len != 0) try out.writeAll("\\v'\\n(33p/6u'");
@@ -642,7 +699,13 @@ const Table = struct {
         try t.widths();
         try out.print(".if t .if (\\n(TW+\\n(.o)>7.65i .tm Table at line {d} file {s} is too wide - \\n(TW units\n", .{ end, file });
         if (t.center) try out.writeAll(".nr #I \\n(.i\n.in +(\\n(.lu-\\n(TWu-\\n(.iu)/2u\n");
-        if (t.box) try out.print(".ne {d}v+{d}p\n", .{ t.rows.items.len - t.rules, t.rules * 2 });
+        if (t.box) {
+            var count: usize = 0;
+            for (t.rows.items) |row| if (row.cells.len > 0) {
+                count += 1;
+            };
+            try out.print(".ne {d}v+{d}p\n", .{ count, t.rules * 2 });
+        }
         try out.writeAll(".fc \x02 \x03\n.nr #T 0-1\n.nr #a 0-1\n");
         var mark: u8 = if (t.box) 'a' else 0;
         if (mark == 0) for (t.cols) |col| {
@@ -654,9 +717,9 @@ const Table = struct {
         if (mark != 0) try out.print(".nr #{c} 0-1\n", .{mark});
         try out.writeAll(tailMacro);
         if (mark != 0) try out.print(".if \\n(#T>=0 .nr #{c} \\n(#T\n", .{mark});
-        if (t.box) {
+        if (t.box and (t.rows.items.len == 0 or !t.rows.items[t.rows.items.len - 1].fullRule())) {
             try out.writeAll(".if \\n(T. .vs \\n(.vu-\\n(.sp\n.if \\n(T. ");
-            try t.horizontal(t.doublebox, .bottom);
+            try t.horizontal(t.doublebox, .bottom, null);
             try out.writeAll("\n.if \\n(T. .vs\n");
         }
         for (t.cols, 0..) |col, j| if (col.bar or (j == 0 and t.box) or t.all) {
@@ -688,7 +751,7 @@ const Table = struct {
             if (t.all and i > 0) try t.rule(false, false);
             try out.writeAll(".ta ");
             for (row.cells, t.cols, 0..) |cell, col, j| {
-                if (row.continues(j)) continue;
+                if (row.continues(j) or any("_-=", cell.fmt.kind)) continue;
                 if (cell.fmt.kind == 's') {
                     try out.print("\\n({s}u ", .{col.right});
                     continue;
@@ -696,12 +759,21 @@ const Table = struct {
                 if (cell.after != null and col.left_used) try out.print("\\n({s}u ", .{col.mid});
                 if (if (cell.after != null) col.right_used else col.used or col.left_used) try out.print("\\n({s}u ", .{col.right});
             }
-            try out.writeAll("\n.nr 35 1m\n");
+            const full = row.rulesOnly();
+            try out.writeAll(if (full) "\n.nr 36 \\n(.v\n.vs \\n(.vu-\\n(.sp\n.nr 35 \\n(.vu\n" else "\n.nr 35 1m\n");
             if (i < 2) try out.writeAll(".nr 31 \\n(.f\n");
             try out.writeAll("\\&");
             for (row.cells, t.cols, 0..) |cell, col, j| {
                 if (cell.fmt.kind == 's') continue;
                 try out.print("\\h'|\\n({s}u'", .{if (cell.after != null and !col.left_used) col.mid else col.left});
+                if (cell.stroke() != 0) {
+                    try t.partial(row, j, full);
+                    continue;
+                }
+                if (starts(cell.text, "\\R")) {
+                    try out.print("\\l'|\\n({s}u\\&{s}'", .{ col.right, cell.text[2..] });
+                    continue;
+                }
                 try cell.offset(out, j, true, cell.after != null and col.left_used);
                 if (cell.after) |right| {
                     if (col.left_used) try cell.field(out, cell.text, 'r');
@@ -710,6 +782,7 @@ const Table = struct {
                 try cell.offset(out, j, false, false);
             }
             try out.writeByte('\n');
+            if (full) try out.writeAll(".vs \\n(36u\n");
             if (has_blocks) try t.placeBlocks(row);
             if (spanned) for (row.cells, 0..) |cell, j| if (cell.top) {
                 try out.print(".nr ^{c} \\n(#^u\n", .{@as(u8, 'a') + @as(u8, @intCast(j))});
@@ -752,7 +825,8 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, terminal: bool) 
                 if (terminal) try t.terminal() else try t.emit(file, start, line, text);
                 break;
             }
-            if (starts(text, ".T&")) {
+            if (starts(text, ".T&") or starts(text, ".TC")) {
+                if (!terminal) try t.rows.append(t.a, .{ .raw = text });
                 specs = true;
                 t.formats.clearRetainingCapacity();
                 row = 0;
