@@ -55,7 +55,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .units => return @import("units.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .graph => return @import("graph.zig").run(io, alloc, args, out),
         .hoc => return @import("hoc.zig").run(io, alloc, args, out),
-        .dc => return @import("dc.zig").run(io, alloc, args, out),
+        .dc => return @import("dc.zig").run(io, alloc, env, args, out),
         .cal => return @import("calendar.zig").cal(io, env.get("timezone"), args, out),
         .seq => return @import("seq.zig").run(args, out),
         .ascii => return @import("ascii.zig").run(args, out),
