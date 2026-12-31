@@ -48,3 +48,19 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
     } else return error.NoClose;
     try t.expect(key and button);
 }
+
+extern "user32" fn SetWindowPos(win.HWND, ?win.HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
+test "native resize updates the client frame" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var w: Window = undefined;
+    try w.openResizable(t.io, t.allocator, &env, "Resize test", 256, 128);
+    defer w.close();
+    try t.expect(SetWindowPos(w.hwnd, null, 0, 0, 560, 410, 6) != 0);
+    const actual = w.takeResize() orelse return error.NoResize;
+    try t.expect(actual.w > 256 and actual.h > 128);
+    var frame = try @import("memdraw.zig").Image.init(t.allocator, draw.Rect(0, 0, actual.w, actual.h), draw.XRGB32);
+    defer frame.deinit();
+    try w.present(frame);
+}

@@ -10,6 +10,7 @@ const Handle = win.HANDLE;
 const Coord = extern struct { x: i16, y: i16 };
 const Startup = extern struct { base: win.STARTUPINFOW, attributes: *anyopaque };
 const Create = *const fn (Coord, Handle, Handle, u32, *Handle) callconv(.winapi) i32;
+const Resize = *const fn (Handle, Coord) callconv(.winapi) i32;
 const Close = *const fn (Handle) callconv(.winapi) void;
 const api = struct {
     extern "kernel32" fn GetModuleHandleW([*:0]const u16) callconv(.winapi) ?win.HMODULE;
@@ -57,10 +58,12 @@ pub const Session = struct {
     child: Handle,
     console: Handle,
     close: Close,
+    resize_fn: Resize,
     io: Io,
     pub fn start(io: Io, a: Alloc, env: *const Env, _: Str, program: Str, command: []const [:0]const u8, size: @import("pty.zig").Size) !Session {
         const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernel32.dll")) orelse return error.NoKernel;
         const create: Create = @ptrCast(api.GetProcAddress(module, "CreatePseudoConsole") orelse return error.ConPtyUnavailable);
+        const resize_fn: Resize = @ptrCast(api.GetProcAddress(module, "ResizePseudoConsole") orelse return error.ConPtyUnavailable);
         const close: Close = @ptrCast(api.GetProcAddress(module, "ClosePseudoConsole") orelse return error.ConPtyUnavailable);
         var input: Handle = undefined;
         var reader: Handle = undefined;
@@ -98,7 +101,10 @@ pub const Session = struct {
         var process: win.PROCESS.INFORMATION = undefined;
         if (!win.kernel32.CreateProcessW(null, line.ptr, null, null, .FALSE, .{ .extended_startupinfo_present = true, .create_unicode_environment = true }, block.slice.ptr, null, &startup.base, &process).toBool()) return error.CreateProcess;
         _ = api.CloseHandle(process.hThread);
-        return .{ .io = io, .child = process.hProcess, .input = input, .output = output, .console = console, .close = close };
+        return .{ .io = io, .child = process.hProcess, .input = input, .output = output, .console = console, .close = close, .resize_fn = resize_fn };
+    }
+    pub fn resize(s: *Session, size: @import("pty.zig").Size) !void {
+        if (s.resize_fn(s.console, .{ .x = @intCast(size.cols), .y = @intCast(size.rows) }) < 0) return error.ResizePseudoConsole;
     }
     pub fn deinit(s: *Session) void {
         _ = api.CloseHandle(s.input);

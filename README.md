@@ -21,14 +21,14 @@ Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows,
 `PLAN9_DISPLAY=win32` for native Win32 windows. This enables interactive
 `devdraw`, `sam`, `acme`, `faces` and document viewers. `paint` launches a
 window directly. The Windows backend displays top-down 32-bit memory images
-through GDI and uses the Win32 message queue for input. Its client size is
-fixed. Graphical devdraw exchanges Unicode text with the Windows clipboard.
+through GDI and uses the Win32 message queue for input. Client sizes are
+fixed except in `9term`. Graphical devdraw exchanges Unicode text with the Windows clipboard.
 Windows builds have been cross-compiled only. Without `NAMESPACE`,
 graphical Acme on Windows runs without its 9P service. `9term` uses
-a Unix PTY or Windows ConPTY. X11 resizing adjusts the PTY rows and columns.
+a Unix PTY or Windows ConPTY. Resizing `9term` updates the PTY rows and columns.
 On macOS, `9term` and `paint` default to AppKit.
 The macOS backend loads system frameworks at runtime and uses fixed-size
-windows. Command-W and Command-Q close the window. Desktop behavior remains
+windows except in `9term`. Command-W and Command-Q close the window. Desktop behavior remains
 untested on macOS. Run `zig test src/cocoa_smoke.zig` on a logged-in Mac
 to exercise AppKit presentation and window closure.
 

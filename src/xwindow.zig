@@ -64,6 +64,7 @@ fn authorization(io: Io, a: Alloc, env: *const Env, display: Str) !Str {
 pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16) !void {
     return w.create(io, gpa, env, title, width, height, true, 0);
 }
+pub const openResizable = open;
 pub fn openHidden(w: *Window, io: Io, gpa: Alloc, env: *const Env) !void {
     return w.create(io, gpa, env, "", 1, 1, false, 0);
 }

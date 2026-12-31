@@ -360,7 +360,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var screen = try mem.Image.init(a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
     defer screen.deinit();
     var win: Window = undefined;
-    try win.open(io, a, &env, "9term", size.w, size.h);
+    try win.openResizable(io, a, &env, "9term", size.w, size.h);
     defer win.close();
     var namebuf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&namebuf, "9term-text.{d}", .{std.Thread.getCurrentId()});
@@ -423,7 +423,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             try snapshot(&clients, &service.?.listener, io, &text, &grid);
         }
         if (keyboard) switch (try win.event()) {
-            .ignored => if (@hasDecl(Window, "takeResize")) {
+            .ignored => {
                 if (win.takeResize()) |dims| {
                     const frame = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
                     screen.deinit();

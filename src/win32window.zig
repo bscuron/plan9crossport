@@ -74,22 +74,44 @@ first: usize = 0,
 count: usize = 0,
 high: ?u16 = null,
 closing: bool = false,
+resizable: bool = false,
+pending_size: ?Size = null,
+const Size = struct { w: u16, h: u16 };
+pub fn takeResize(self: *W) ?Size {
+    const size = self.pending_size orelse return null;
+    self.pending_size = null;
+    self.width = size.w;
+    self.height = size.h;
+    return size;
+}
+fn onSize(self: *W, width: u16, height: u16) void {
+    if (!self.resizable or width == 0 or height == 0 or width > 8192 or height > 8192) return;
+    const notify = self.pending_size == null;
+    self.pending_size = if (width == self.width and height == self.height) null else .{ .w = width, .h = height };
+    if (notify and self.pending_size != null) self.push(.ignored);
+}
 // The applications run one message loop and own one top-level window on
 // each GUI thread. Keep the Window at a stable address until close.
 threadlocal var active: ?*W = null;
 
 pub fn open(self: *W, _: Io, a: Alloc, _: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
+    return self.create(a, title, width, height, false);
+}
+pub fn openResizable(self: *W, _: Io, a: Alloc, _: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
+    return self.create(a, title, width, height, true);
+}
+fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resizable: bool) !void {
     if (active != null) return error.WindowAlreadyOpen;
     const name = try std.unicode.wtf8ToWtf16LeAllocZ(a, title);
     defer a.free(name);
     const instance = api.GetModuleHandleW(null) orelse return error.NoModule;
     const class = Class{ .instance = instance, .cursor = api.LoadCursorW(null, @ptrFromInt(32512)) };
     if (api.RegisterClassW(&class) == 0 and @backingInt(win.GetLastError()) != 1410) return error.RegisterClassFailed;
-    // A fixed client rectangle, caption, minimize button and system menu.
-    const style = 0x10ca0000;
+    // Add a sizing border and maximize button only for clients that reflow.
+    const style: u32 = if (resizable) 0x10cf0000 else 0x10ca0000;
     var r = Rect{ .left = 0, .top = 0, .right = width, .bottom = height };
     if (api.AdjustWindowRect(&r, style, 0) == 0) return error.InvalidRectangle;
-    self.* = .{ .a = a, .width = width, .height = height };
+    self.* = .{ .a = a, .width = width, .height = height, .resizable = resizable };
     active = self;
     errdefer active = null;
     self.hwnd = api.CreateWindowExW(0, class_name, name, style, std.math.minInt(i32), 0, r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;
@@ -153,6 +175,10 @@ fn buttons(flags: usize) u32 {
 fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
     switch (id) {
+        5 => { // WM_SIZE, excluding minimized zero-sized windows
+            const coords: usize = @bitCast(l);
+            if (w != 1) self.onSize(@truncate(coords), @truncate(coords >> 16));
+        },
         0x10 => self.closing = true,
         0x0f => {
             _ = api.ValidateRect(hwnd, null);
@@ -232,4 +258,19 @@ test "Windows input maps mouse buttons, negative coordinates, private keys and s
     try t.expectEqual(0x1f680, w.pending[0].key);
     try t.expectEqual(10, w.pending[1].key);
     try t.expectEqual(40, @sizeOf(Bitmap));
+}
+
+test "only resizable Win32 clients consume coalesced sizes" {
+    const t = std.testing;
+    var w = W{ .a = t.allocator, .width = 200, .height = 150 };
+    w.onSize(300, 200);
+    try t.expect(w.takeResize() == null);
+    w.resizable = true;
+    w.onSize(310, 220);
+    w.onSize(400, 250);
+    w.onSize(0, 0);
+    try t.expectEqual(1, w.count);
+    try t.expectEqual(Size{ .w = 400, .h = 250 }, w.takeResize().?);
+    try t.expectEqual(400, w.width);
+    try t.expect(w.takeResize() == null);
 }
