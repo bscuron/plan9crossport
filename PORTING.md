@@ -255,7 +255,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tpic` | 21 | Pending |
 | `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
 | `src/cmd/troff` | 28 | Partial (UTF device output, terminal output, simple macros, strings and registers. Advanced layout, traps, diversions, hyphenation and requests pending) |
-| `src/cmd/troff2html` | 3 | Pending |
+| `src/cmd/troff2html` | 3 | Partial (UTF device, manual links, entities, indentation. Nested attributes and diagnostic parity pending) |
 | `src/cmd/unicode.c` | 1 | Partial |
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |

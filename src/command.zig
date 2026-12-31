@@ -74,6 +74,7 @@ pub const Command = enum {
     eqn,
     troff,
     nroff,
+    troff2html,
     grep,
     g,
     wc,
