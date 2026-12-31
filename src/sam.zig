@@ -572,24 +572,34 @@ fn readLine(a: Alloc, r: *Io.Reader) !?Str {
     if (r.bufferedLen() > 0) r.toss(1) else if (n == 0) return null;
     return buf.written();
 }
-fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
-    if (depth > 64) return error.Nesting;
-    const line = try readLine(a, r) orelse return null;
+const Continuation = enum { done, group, text };
+fn continuation(a: Alloc, line: Str) !Continuation {
     const trimmed = std.mem.trimEnd(u8, line, " \t");
-    if (trimmed.len == 0) return line;
-    if (std.mem.findScalar(u8, "bBD", trimmed[0]) != null or std.mem.startsWith(u8, trimmed, "cd")) return line;
+    if (trimmed.len == 0) return .done;
+    if (std.mem.findScalar(u8, "bBD", trimmed[0]) != null or std.mem.startsWith(u8, trimmed, "cd")) return .done;
     // A shell command ending in a, c or i is not a multi-line edit.
     var address = Parser{ .s = trimmed };
     while (address.s.len != 0) {
         switch (address.take()) {
             ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
             '/', '?' => |delim| _ = try address.field(a, delim, .pattern),
-            '!', '|', '<', '>', 'e', 'f', 'r', 'w', 'b', 'B', 'D' => return line,
+            '!', '|', '<', '>', 'e', 'f', 'r', 'w', 'b', 'B', 'D' => return .done,
             else => break,
         }
     }
     const op = trimmed[trimmed.len - 1];
-    if (op == '{') {
+    if (op == '{') return .group;
+    if (op != 'a' and op != 'c' and op != 'i') return .done;
+    if (trimmed.len > 1 and std.mem.indexOfScalar(u8, "0123456789,+-.$;' /?", trimmed[trimmed.len - 2]) == null) return .done;
+    return .text;
+}
+fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
+    if (depth > 64) return error.Nesting;
+    const line = try readLine(a, r) orelse return null;
+    const trimmed = std.mem.trimEnd(u8, line, " \t");
+    const kind = try continuation(a, line);
+    if (kind == .done) return line;
+    if (kind == .group) {
         var script = Io.Writer.Allocating.init(a);
         try script.writer.writeAll(trimmed);
         while (try readCommand(a, r, depth + 1)) |part| {
@@ -599,8 +609,6 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
         }
         return script.written();
     }
-    if (op != 'a' and op != 'c' and op != 'i') return line;
-    if (trimmed.len > 1 and std.mem.indexOfScalar(u8, "0123456789,+-.$;' /?", trimmed[trimmed.len - 2]) == null) return line;
     var command = Io.Writer.Allocating.init(a);
     try command.writer.writeAll(trimmed);
     try command.writer.writeByte('/');
@@ -995,6 +1003,9 @@ const Terminal = struct {
     image: Image,
     log: *Io.Writer.Allocating,
     line: std.ArrayList(u8) = .empty,
+    pending: std.ArrayList(u8) = .empty,
+    groups: usize = 0,
+    input_text: bool = false,
     typing: ?std.ArrayList(u8) = null,
     command_focus: bool = true,
     clip: @import("clipboard.zig") = .{},
@@ -1062,11 +1073,44 @@ const Terminal = struct {
         try label.redraw(t.image, .{ .back = 0x9999ccff }, false);
         if (t.popup) |popup| try popup.draw(t.image, t.font, 0);
     }
+    fn cancelInput(t: *Terminal) void {
+        t.groups = 0;
+        t.input_text = false;
+        t.pending.clearRetainingCapacity();
+        t.line.clearRetainingCapacity();
+    }
+    fn collect(t: *Terminal) !?Str {
+        const line = t.line.items;
+        const a = t.menu.a;
+        try t.log.writer.print("{s}\n", .{line});
+        if (t.input_text) {
+            if (std.mem.eql(u8, line, ".")) t.input_text = false;
+        } else if (t.groups != 0 and std.mem.eql(u8, std.mem.trim(u8, line, " \t"), "}")) {
+            t.groups -= 1;
+        } else switch (try continuation(a, line)) {
+            .done => {},
+            .group => {
+                if (t.groups == 64) return error.Nesting;
+                t.groups += 1;
+            },
+            .text => t.input_text = true,
+        }
+        if (t.pending.items.len == 0 and t.groups == 0 and !t.input_text) return try a.dupe(u8, line);
+        try t.pending.appendSlice(a, line);
+        try t.pending.append(a, '\n');
+        if (t.input_text or t.groups != 0) return null;
+        defer t.pending.clearRetainingCapacity();
+        var input = Io.Reader.fixed(t.pending.items);
+        return try readCommand(a, &input, 0);
+    }
     fn execute(t: *Terminal) !bool {
         t.typing = null;
-        const script = try t.menu.a.dupe(u8, t.line.items);
         defer t.line.clearRetainingCapacity();
-        try t.log.writer.print("{s}\n", .{script});
+        const script = (t.collect() catch |err| {
+            t.cancelInput();
+            try t.log.writer.print("?{s}\n", .{commandError(err)});
+            return true;
+        }) orelse return true;
         if (std.mem.eql(u8, script, "q")) {
             if (!t.menu.dirty() or t.warned) return false;
             t.warned = true;
@@ -1165,6 +1209,7 @@ const Terminal = struct {
         if (t.command_focus) {
             switch (k) {
                 10, 13 => return t.execute(),
+                7 => t.cancelInput(),
                 21 => t.line.clearRetainingCapacity(),
                 kb.Kbs, kb.Kdel => t.line.shrinkRetainingCapacity(back(t.line.items, t.line.items.len)),
                 else => try t.line.appendSlice(t.menu.a, w.buffered()),
@@ -1728,4 +1773,29 @@ test "sam rejects trailing text before changing the addressed range" {
     }
     try t.expectEqual(0, e.history.items.len);
     try t.expectEqualStrings("", out.written());
+}
+
+test "graphical sam collects nested groups and multiline literal text until the closing line" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var font = try Terminal.Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const e = try menu.add("");
+    menu.current = e;
+    e.loaded = true;
+    e.text = "abc";
+    var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 320, 225), Terminal.draw.XRGB32) };
+    defer term.image.deinit();
+    for (",{\n{\nc\nq\n}\n!echo literal\n/\\\n.\n}\n") |c| try t.expect(try term.key(c));
+    try t.expectEqualStrings("abc", e.text);
+    for ("}\n") |c| try t.expect(try term.key(c));
+    try t.expectEqualStrings("q\n}\n!echo literal\n/\\\n", e.text);
+    for ("u\n,c\ncancel\n\x07") |c| try t.expect(try term.key(c));
+    try t.expectEqualStrings("abc", e.text);
+    try t.expect(!term.input_text and term.groups == 0 and term.pending.items.len == 0);
 }

@@ -91,7 +91,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XEvent e={0};
                 e.xkey.type=KeyPress;
                 e.xkey.window=w;
-                for(const char *p=",c/abc/\nw\nq\n";*p;p++){
+                for(const char *p=",c\nabc\n.\nw\nq\n";*p;p++){
                     e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p);
                     XSendEvent(d,w,False,KeyPressMask,&e);
                 }
@@ -312,7 +312,7 @@ with tempfile.TemporaryDirectory() as root:
     try:
         subprocess.run([sys.argv[2],"sam"],check=True)
         assert p.wait(timeout=5)==0
-        with open(path) as f: assert f.read()=="abc"
+        with open(path) as f: assert f.read()=="abc\n"
     finally:
         if p.poll() is None: p.kill()
         p.wait()
@@ -333,7 +333,7 @@ with tempfile.TemporaryDirectory() as root:
         assert p.wait(timeout=5)==0
         assert waiter.wait(timeout=3)==0
         assert not os.path.exists(root+"/sam.open")
-        with open(path) as f: assert f.read()=="abc"
+        with open(path) as f: assert f.read()=="abc\n"
         with open(other) as f: assert f.read()=="first\nxthird\n"
     finally:
         for child in (p,waiter):
