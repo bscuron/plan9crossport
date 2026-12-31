@@ -68,8 +68,52 @@ fn machMagic(data: Str) ?u32 {
     };
 }
 
+fn universalMagic(data: Str) ?u32 {
+    if (data.len < 4) return null;
+    const m = std.macho;
+    const magic = std.mem.readInt(u32, data[0..4], .big);
+    return switch (magic) {
+        m.FAT_MAGIC, m.FAT_CIGAM, m.FAT_MAGIC_64, m.FAT_CIGAM_64 => magic,
+        else => null,
+    };
+}
+
+// Universal binaries store offsets relative to their containers. Once selected,
+// the individual Mach-O image uses offsets relative to the start of its slice.
+fn universal(data: Str, magic: u32) !Str {
+    const m = std.macho;
+    const order: std.builtin.Endian = if (magic == m.FAT_CIGAM or magic == m.FAT_CIGAM_64) .little else .big;
+    const wide = magic == m.FAT_MAGIC_64 or magic == m.FAT_CIGAM_64;
+    if (data.len < 8) return error.InvalidMachO;
+    const count = std.mem.readInt(u32, data[4..8], order);
+    const stride: usize = if (wide) 32 else 20;
+    if (count > (data.len - 8) / stride) return error.InvalidMachO;
+    const cpu: u32 = switch (@import("builtin").cpu.arch) {
+        .x86_64 => m.CPU_TYPE_X86_64,
+        .aarch64 => m.CPU_TYPE_ARM64,
+        .x86 => 7,
+        .arm => 12,
+        else => 0,
+    };
+    var first: ?Str = null;
+    for (0..count) |i| {
+        const entry = data[8 + i * stride ..][0..stride];
+        const arch = std.mem.readInt(u32, entry[0..4], order);
+        const off: u64 = if (wide) std.mem.readInt(u64, entry[8..16], order) else std.mem.readInt(u32, entry[8..12], order);
+        const size: u64 = if (wide) std.mem.readInt(u64, entry[16..24], order) else std.mem.readInt(u32, entry[12..16], order);
+        if (off < 8 + count * stride) return error.InvalidMachO;
+        const slice = try region(data, off, size);
+        const inner = machMagic(slice) orelse continue;
+        const inner_order: std.builtin.Endian = if (inner == m.MH_CIGAM or inner == m.MH_CIGAM_64) .big else .little;
+        if (slice.len < 8 or std.mem.readInt(u32, slice[4..8], inner_order) != arch) return error.InvalidMachO;
+        if (cpu == arch) return slice;
+        if (first == null) first = slice;
+    }
+    return first orelse error.InvalidMachO;
+}
+
 pub fn executable(magic: Str) bool {
-    return std.mem.eql(u8, magic, std.elf.MAGIC) or std.mem.startsWith(u8, magic, "MZ") or machMagic(magic) != null;
+    return std.mem.eql(u8, magic, std.elf.MAGIC) or std.mem.startsWith(u8, magic, "MZ") or machMagic(magic) != null or universalMagic(magic) != null;
 }
 
 fn machSections(data: Str, magic: u32, dwarf: *Dwarf) !Header {
@@ -108,6 +152,10 @@ fn machSections(data: Str, magic: u32, dwarf: *Dwarf) !Header {
 }
 
 pub fn sections(data: Str, dwarf: *Dwarf, stabs: ?*Stabs) !?Header {
+    if (universalMagic(data)) |magic| {
+        const slice = try universal(data, magic);
+        return try machSections(slice, machMagic(slice).?, dwarf);
+    }
     if (machMagic(data)) |magic| return try machSections(data, magic, dwarf);
     if (std.mem.startsWith(u8, data, "MZ")) return try peSections(data, dwarf);
     var r = std.Io.Reader.fixed(data);
