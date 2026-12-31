@@ -1,0 +1,484 @@
+//! Layout shared by pic's troff and SVG devices. Positions use inches before scaling.
+const std = @import("std");
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+pub const P = @import("../plot/canvas.zig").XY;
+pub const Kind = enum { box, circle, ellipse, arc, line, arrow, spline, move, text, block, troff };
+pub const Text = struct { value: Str, just: enum { left, center, right } = .center, offset: i32 = 0 };
+pub const Object = struct {
+    kind: Kind,
+    center: P = .{},
+    size: P = .{},
+    path: []P = &.{},
+    labels: []const Text = &.{},
+    invis: bool = false,
+    fill: ?f64 = null,
+    dash: f64 = 0,
+    dot: bool = false,
+    heads: u2 = 0,
+    head_size: P = .{},
+    head_count: usize = 2,
+    fn anchor(o: Object, side: Str) P {
+        if (o.path.len != 0) {
+            if (eq(side, "start")) return o.path[0];
+            if (eq(side, "end")) return o.path[o.path.len - 1];
+        }
+        var offset = P{};
+        if (eq(side, "top") or eq(side, "north")) offset.y = 1 else if (eq(side, "bottom") or eq(side, "south")) offset.y = -1 else if (eq(side, "right") or eq(side, "east")) offset.x = 1 else if (eq(side, "left") or eq(side, "west")) offset.x = -1 else if (side.len <= 2) for (side) |ch| switch (ch) {
+            'n' => offset.y = 1,
+            's' => offset.y = -1,
+            'w' => offset.x = -1,
+            'e' => offset.x = 1,
+            else => {},
+        };
+        if ((o.kind == .circle or o.kind == .ellipse) and offset.x * offset.y != 0) offset = offset.mul(1.0 / @sqrt(2.0));
+        return o.center.add(.{ .x = o.size.x * offset.x / 2, .y = o.size.y * offset.y / 2 });
+    }
+};
+pub const Bounds = struct {
+    lo: P = .{ .x = 30000, .y = 30000 },
+    hi: P = .{ .x = -30000, .y = -30000 },
+    fn include(b: *Bounds, p: P) void {
+        b.lo.x = @min(b.lo.x, p.x);
+        b.lo.y = @min(b.lo.y, p.y);
+        b.hi.x = @max(b.hi.x, p.x);
+        b.hi.y = @max(b.hi.y, p.y);
+    }
+};
+pub fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn direction(word: Str) ?P {
+    if (eq(word, "right")) return .{ .x = 1 };
+    if (eq(word, "left")) return .{ .x = -1 };
+    if (eq(word, "up")) return .{ .y = 1 };
+    if (eq(word, "down")) return .{ .y = -1 };
+    return null;
+}
+pub const Lexer = struct {
+    rest: Str,
+    pub fn take(l: *Lexer) Str {
+        while (true) {
+            l.rest = std.mem.trimStart(u8, l.rest, " \r\t");
+            if (l.rest.len == 0) return "";
+            if (l.rest[0] == '#') {
+                l.rest = l.rest[std.mem.findScalar(u8, l.rest, '\n') orelse l.rest.len ..];
+                continue;
+            }
+            if (std.mem.startsWith(u8, l.rest, "\\\n")) {
+                l.rest = l.rest[2..];
+                continue;
+            }
+            break;
+        }
+        const s = l.rest;
+        const ch = s[0];
+        var n: usize = 1;
+        if (ch == '"') {
+            while (n < s.len and s[n] != '"') : (n += 1) {
+                if (s[n] == '\\' and n + 1 < s.len) n += 1;
+            }
+            if (n < s.len) n += 1;
+        } else if (std.ascii.isAlphabetic(ch) or ch == '_') {
+            while (n < s.len and (std.ascii.isAlphanumeric(s[n]) or s[n] == '_')) n += 1;
+        } else if (std.ascii.isDigit(ch) or (ch == '.' and s.len > 1 and std.ascii.isDigit(s[1]))) {
+            while (n < s.len and (std.ascii.isDigit(s[n]) or s[n] == '.')) n += 1;
+            if (n < s.len and (s[n] == 'e' or s[n] == 'E')) {
+                n += 1;
+                if (n < s.len and (s[n] == '-' or s[n] == '+')) n += 1;
+                while (n < s.len and std.ascii.isDigit(s[n])) n += 1;
+            }
+        } else for ([_]Str{ "<->", "->", "<-", "==", "!=", ">=", "<=", "&&", "||" }) |op| {
+            if (std.mem.startsWith(u8, s, op)) {
+                n = op.len;
+                break;
+            }
+        }
+        l.rest = s[n..];
+        return if (ch == '\n') ";" else s[0..n];
+    }
+    pub fn peek(l: Lexer) Str {
+        var copy = l;
+        return copy.take();
+    }
+    pub fn accept(l: *Lexer, w: Str) bool {
+        var copy = l.*;
+        if (!eq(copy.take(), w)) return false;
+        l.* = copy;
+        return true;
+    }
+    pub fn expect(l: *Lexer, w: Str) !void {
+        if (!l.accept(w)) return error.Syntax;
+    }
+};
+const defaults = [_]struct { Str, f64 }{
+    .{ "lineht", 0.5 }, .{ "linewid", 0.5 }, .{ "moveht", 0.5 }, .{ "movewid", 0.5 }, .{ "dashwid", 0.05 }, .{ "boxht", 0.5 }, .{ "boxwid", 0.75 }, .{ "circlerad", 0.25 }, .{ "arcrad", 0.25 }, .{ "ellipseht", 0.5 }, .{ "ellipsewid", 0.75 }, .{ "arrowht", 0.1 }, .{ "arrowwid", 0.05 }, .{ "textht", 0 }, .{ "textwid", 0 },
+};
+pub const Variables = struct {
+    map: std.StringHashMapUnmanaged(f64) = .empty,
+    pub fn get(v: *const Variables, key: Str) f64 {
+        if (v.map.get(key)) |n| return n;
+        if (eq(key, "scale")) return 1;
+        if (eq(key, "fillval")) return 0.7;
+        if (eq(key, "arrowhead")) return 2;
+        if (eq(key, "maxpswid")) return 8.5;
+        if (eq(key, "maxpsht")) return 11;
+        for (defaults) |d| if (eq(key, d[0])) return d[1] * (v.map.get("scale") orelse 1);
+        return 0;
+    }
+};
+fn ends(w: Str) bool {
+    return w.len == 0 or eq(w, ";") or eq(w, "]") or eq(w, "}");
+}
+fn precedence(w: Str) u8 {
+    for ([_]Str{ "+", "-", "*", "/", "%", "^" }, [_]u8{ 1, 1, 2, 2, 2, 3 }) |op, i| if (eq(w, op)) return i;
+    return 0;
+}
+fn quoted(w: Str) bool {
+    return w.len >= 2 and w[0] == '"' and w[w.len - 1] == '"';
+}
+fn dist(d: P) f64 {
+    return @sqrt(d.x * d.x + d.y * d.y);
+}
+pub const Layout = struct {
+    a: Alloc,
+    vars: *Variables,
+    objects: std.ArrayList(Object) = .empty,
+    places: std.StringHashMapUnmanaged(Object) = .empty,
+    pos: P = .{},
+    dir: P = .{ .x = 1 },
+    bounds: Bounds = .{},
+    depth: usize = 0,
+    fn get(self: *Layout, key: Str) f64 {
+        return self.vars.get(key);
+    }
+    fn previous(self: *Layout, kind: Kind) ?Object {
+        var i = self.objects.items.len;
+        while (i > 0) {
+            i -= 1;
+            const o = self.objects.items[i];
+            if (o.kind == kind) return o;
+        }
+        return null;
+    }
+    fn place(self: *Layout, l: *Lexer) !Object {
+        const word = l.take();
+        if (eq(word, "Here") or eq(word, "here")) return .{ .kind = .move, .center = self.pos };
+        if (eq(word, "last")) {
+            const k = std.meta.stringToEnum(Kind, l.take()) orelse return error.UnknownPlace;
+            return self.previous(k) orelse error.UnknownPlace;
+        }
+        return self.places.get(word) orelse error.UnknownPlace;
+    }
+    fn named(self: *Layout, w: Str) bool {
+        return eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.places.contains(w);
+    }
+    fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
+        if (self.depth >= 100) return error.TooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
+        var v: f64 = undefined;
+        if (l.accept("-")) v = -try self.value(l, 4) else if (l.accept("+")) v = try self.value(l, 4) else if (l.accept("(")) {
+            v = try self.value(l, 1);
+            try l.expect(")");
+        } else if (self.named(l.peek())) {
+            const obj = try self.place(l);
+            try l.expect(".");
+            var key = l.take();
+            const p = obj.anchor(key);
+            if (l.accept(".")) key = l.take();
+            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht")) obj.size.y else if (eq(key, "wid")) obj.size.x else obj.size.x / 2;
+        } else {
+            const w = l.take();
+            if (w.len == 0) return error.Syntax;
+            if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if (l.accept("(")) {
+                const x = try self.value(l, 1);
+                const y = if (l.accept(",")) try self.value(l, 1) else 0;
+                try l.expect(")");
+                v = if (eq(w, "sin")) @sin(x) else if (eq(w, "cos")) @cos(x) else if (eq(w, "sqrt")) @sqrt(x) else if (eq(w, "atan2")) std.math.atan2(x, y) else if (eq(w, "log")) @log10(x) else if (eq(w, "exp")) std.math.pow(f64, 10, x) else if (eq(w, "int")) @trunc(x) else if (eq(w, "max")) @max(x, y) else if (eq(w, "min")) @min(x, y) else return error.UnknownFunction;
+            } else v = self.get(w);
+        }
+        while (true) {
+            const prec = precedence(l.peek());
+            if (prec < min) break;
+            const op = l.take();
+            const rhs = try self.value(l, prec + 1);
+            v = switch (op[0]) {
+                '+' => v + rhs,
+                '-' => v - rhs,
+                '*' => v * rhs,
+                '/' => v / rhs,
+                '%' => @rem(v, rhs),
+                '^' => std.math.pow(f64, v, rhs),
+                else => unreachable,
+            };
+        }
+        if (!std.math.isFinite(v)) return error.BadNumber;
+        return v;
+    }
+    fn optional(self: *Layout, l: *Lexer, fallback: f64) !f64 {
+        const word = l.peek();
+        if (word.len == 0) return fallback;
+        if (std.ascii.isDigit(word[0]) or std.mem.findScalar(u8, ".(+-", word[0]) != null or self.vars.map.contains(word) or self.get(word) != 0) return self.value(l, 1);
+        return fallback;
+    }
+    fn position(self: *Layout, l: *Lexer) anyerror!P {
+        if (self.depth >= 100) return error.TooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
+        var p: P = undefined;
+        if (l.accept("(")) {
+            p = try self.position(l);
+            try l.expect(")");
+        } else if (self.named(l.peek())) {
+            const saved = l.*;
+            const o = try self.place(l);
+            const side = if (l.accept(".")) l.take() else "";
+            if (eq(side, "x") or eq(side, "y")) {
+                l.* = saved;
+                p.x = try self.value(l, 1);
+                try l.expect(",");
+                p.y = try self.value(l, 1);
+            } else p = o.anchor(side);
+        } else {
+            const x = try self.value(l, 1);
+            if (l.accept("between")) {
+                const a = try self.position(l);
+                try l.expect("and");
+                const b = try self.position(l);
+                p = a.mul(1 - x).add(b.mul(x));
+            } else {
+                try l.expect(",");
+                p = .{ .x = x, .y = try self.value(l, 1) };
+            }
+        }
+        while (eq(l.peek(), "+") or eq(l.peek(), "-")) {
+            const sign: f64 = if (l.take()[0] == '+') 1 else -1;
+            p = p.add((try self.position(l)).mul(sign));
+        }
+        return p;
+    }
+    fn finish(self: *Layout, o: Object, name: Str) !void {
+        if (o.path.len != 0) {
+            for (o.path) |pt| self.bounds.include(pt);
+        } else if (o.kind != .troff) {
+            self.bounds.include(o.center.sub(o.size.mul(0.5)));
+            self.bounds.include(o.center.add(o.size.mul(0.5)));
+        }
+        if (name.len != 0) try self.places.put(self.a, name, o);
+        try self.objects.append(self.a, o);
+    }
+    fn primitive(self: *Layout, l: *Lexer, name: Str, kind: Kind, group: ?usize) !void {
+        var o = Object{ .kind = kind, .head_size = .{ .x = self.get("arrowwid"), .y = self.get("arrowht") }, .head_count = @intFromFloat(@max(2, @min(100, self.get("arrowhead")))) };
+        const linear = kind == .line or kind == .arrow or kind == .spline or kind == .move;
+        var radius = self.get(if (kind == .arc) "arcrad" else "circlerad");
+        o.size = switch (kind) {
+            .box => .{ .x = self.get("boxwid"), .y = self.get("boxht") },
+            .ellipse => .{ .x = self.get("ellipsewid"), .y = self.get("ellipseht") },
+            .text => .{ .x = self.get("textwid"), .y = self.get("textht") },
+            .block => self.bounds.hi.sub(self.bounds.lo),
+            else => .{},
+        };
+        var start = self.pos;
+        var at: ?P = null;
+        var with: Str = "";
+        var steps: std.ArrayList(P) = .empty;
+        var labels: std.ArrayList(Text) = .empty;
+        var delta = P{};
+        var has = false;
+        var cw = false;
+        var chop: [2]f64 = @splat(0);
+        var chopped = false;
+        while (!ends(l.peek())) {
+            const w = l.take();
+            if (quoted(w)) {
+                try labels.append(self.a, .{ .value = w[1 .. w.len - 1] });
+            } else if (eq(w, "above") or eq(w, "below") or eq(w, "ljust") or eq(w, "rjust") or eq(w, "center")) {
+                if (labels.items.len == 0) return error.MissingLabel;
+                const t = &labels.items[labels.items.len - 1];
+                if (eq(w, "above")) t.offset = 1 else if (eq(w, "below")) t.offset = -1 else t.just = if (eq(w, "ljust")) .left else if (eq(w, "rjust")) .right else .center;
+            } else if (eq(w, "ht") or eq(w, "height") or eq(w, "wid") or eq(w, "width")) {
+                const num = try self.value(l, 1);
+                const size = if (linear or kind == .arc) &o.head_size else &o.size;
+                if (w[0] == 'h') size.y = num else size.x = num;
+            } else if (eq(w, "rad") or eq(w, "radius")) radius = try self.value(l, 1) else if (eq(w, "diam") or eq(w, "diameter")) radius = (try self.value(l, 1)) / 2 else if (eq(w, "at") or eq(w, "from")) {
+                const p = try self.position(l);
+                if (linear or eq(w, "from")) start = p else at = p;
+            } else if (eq(w, "with")) {
+                _ = l.accept(".");
+                with = l.take();
+            } else if (eq(w, "same")) {
+                if (self.previous(kind)) |prev| {
+                    o.size = prev.size;
+                    radius = prev.size.x / 2;
+                    if (linear and prev.path.len > 1) {
+                        delta = prev.path[prev.path.len - 1].sub(prev.path[0]);
+                        has = true;
+                    }
+                }
+            } else if (eq(w, "dotted") or eq(w, "dashed") or eq(w, "dot") or eq(w, "dash")) {
+                o.dot = w[1] == 'o';
+                o.dash = try self.optional(l, self.get("dashwid"));
+            } else if (eq(w, "fill")) o.fill = try self.optional(l, self.get("fillval")) else if (eq(w, "invis") or eq(w, "invisible")) o.invis = true else if (eq(w, "->")) o.heads |= 2 else if (eq(w, "<-")) o.heads |= 1 else if (eq(w, "<->")) o.heads = 3 else if (eq(w, "cw")) cw = true else if (eq(w, "ccw")) cw = false else if (eq(w, "chop")) {
+                const n = try self.optional(l, self.get("circlerad"));
+                if (!chopped) chop[0] = n;
+                chop[1] = n;
+                chopped = true;
+            } else if (eq(w, "then") or eq(w, "by") or eq(w, "to")) {
+                if (has) {
+                    try steps.append(self.a, delta);
+                    delta = .{};
+                    has = false;
+                }
+                if (!eq(w, "then")) {
+                    delta = try self.position(l);
+                    if (eq(w, "to")) {
+                        delta = delta.sub(start);
+                        for (steps.items) |step| delta = delta.sub(step);
+                    }
+                    has = true;
+                }
+            } else if (direction(w)) |d| {
+                self.dir = d;
+                const amount = try self.optional(l, self.get(if (kind == .move) if (d.x != 0) "movewid" else "moveht" else if (d.x != 0) "linewid" else "lineht"));
+                delta = delta.add(d.mul(amount));
+                has = true;
+            } else return error.UnknownAttribute;
+        }
+        o.labels = labels.items;
+        if (linear) {
+            if (kind == .arrow and o.heads == 0) o.heads = 2;
+            if (!has and steps.items.len == 0) {
+                delta = self.dir.mul(self.get(if (kind == .move) if (self.dir.x != 0) "movewid" else "moveht" else if (self.dir.x != 0) "linewid" else "lineht"));
+                has = true;
+            }
+            if (has) try steps.append(self.a, delta);
+            o.path = try self.a.alloc(P, steps.items.len + 1);
+            o.path[0] = start;
+            for (steps.items, 0..) |step, i| o.path[i + 1] = o.path[i].add(step);
+            const last = o.path.len - 1;
+            if (chopped) {
+                for ([_]usize{ 0, last }, [_]usize{ 1, last - 1 }, chop) |i, j, n| {
+                    const d = o.path[j].sub(o.path[i]);
+                    const len = dist(d);
+                    if (len > 0) o.path[i] = o.path[i].add(d.mul(n / len));
+                }
+            }
+            self.pos = o.path[last];
+            o.center = o.path[0].midpoint(self.pos);
+            o.size = self.pos.sub(o.path[0]);
+        } else if (kind == .arc) {
+            const sign: f64 = if (cw) -1 else 1;
+            const normal = P{ .x = -self.dir.y * sign, .y = self.dir.x * sign };
+            o.center = at orelse start.add(normal.mul(radius));
+            var end = o.center.add(self.dir.mul(radius));
+            if (has) {
+                end = start.add(delta);
+                const len = dist(delta);
+                if (at == null and len > 0) {
+                    if (radius < len / 2) radius = len / 2;
+                    const off = sign * @sqrt(@max(0, radius * radius - len * len / 4)) / len;
+                    o.center = start.midpoint(end).add(.{ .x = -delta.y * off, .y = delta.x * off });
+                }
+            } else self.dir = normal;
+            radius = dist(start.sub(o.center));
+            o.size = .{ .x = radius * 2, .y = radius * 2 };
+            o.path = try self.a.dupe(P, if (cw) &.{ end, start } else &.{ start, end });
+            self.pos = end;
+        } else {
+            if (kind == .circle) o.size = .{ .x = radius * 2, .y = radius * 2 };
+            const half = P{ .x = o.size.x * self.dir.x / 2, .y = o.size.y * self.dir.y / 2 };
+            o.center = at orelse self.pos.add(half);
+            if (with.len != 0) o.center = o.center.add(o.center.sub(o.anchor(with)));
+            self.pos = o.center.add(half);
+            if (group) |first| {
+                const shift = o.center.sub(self.bounds.lo.midpoint(self.bounds.hi));
+                for (self.objects.items[first..]) |*child| {
+                    child.center = child.center.add(shift);
+                    for (child.path) |*pt| pt.* = pt.add(shift);
+                }
+            }
+        }
+        try self.finish(o, name);
+    }
+    pub fn parse(self: *Layout, l: *Lexer, level: usize) anyerror!void {
+        if (level > 40) return error.TooDeep;
+        while (true) {
+            while (l.accept(";")) {}
+            if (l.peek().len == 0 or l.accept("]") or l.accept("}")) break;
+            var saved = l.*;
+            var word = l.take();
+            var name: Str = "";
+            if (l.accept(":")) {
+                name = word;
+                while (l.accept(";")) {}
+                saved = l.*;
+                word = l.take();
+            }
+            if (l.accept("=")) {
+                const n = try self.value(l, 1);
+                if (eq(word, "scale")) for (defaults) |d| {
+                    _ = self.vars.map.remove(d[0]);
+                };
+                try self.vars.map.put(self.a, word, n);
+                continue;
+            }
+            if (direction(word)) |d| {
+                self.dir = d;
+                continue;
+            }
+            if (eq(word, "reset")) {
+                self.vars.map.clearRetainingCapacity();
+                while (!ends(l.peek())) _ = l.take();
+                continue;
+            }
+            if (eq(word, "{") or eq(word, "[")) {
+                const pos = self.pos;
+                const dir = self.dir;
+                const bounds = self.bounds;
+                const first = self.objects.items.len;
+                if (word[0] == '[') {
+                    self.bounds = .{};
+                    self.pos = .{};
+                }
+                try self.parse(l, level + 1);
+                self.pos = pos;
+                self.dir = dir;
+                if (word[0] == '[' and first < self.objects.items.len) {
+                    try self.primitive(l, name, .block, first);
+                    self.bounds = bounds;
+                    const group = self.objects.items[self.objects.items.len - 1];
+                    self.bounds.include(group.center.sub(group.size.mul(0.5)));
+                    self.bounds.include(group.center.add(group.size.mul(0.5)));
+                }
+                continue;
+            }
+            if (quoted(word)) {
+                l.* = saved;
+                try self.primitive(l, name, .text, null);
+                continue;
+            }
+            if (std.meta.stringToEnum(Kind, word)) |kind| {
+                try self.primitive(l, name, kind, null);
+                continue;
+            }
+            if (name.len != 0) {
+                l.* = saved;
+                try self.places.put(self.a, name, .{ .kind = .move, .center = try self.position(l) });
+                continue;
+            }
+            return error.UnknownStatement;
+        }
+    }
+};
+test "named corners, relative positions, directed segments and chop" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "A: box; B: box at A+(1,1); arrow from A.e to B.s; line right 1 then down 1" };
+    try layout.parse(&l, 0);
+    try std.testing.expectEqual(P{ .x = 0.75 }, layout.objects.items[2].path[0]);
+    try std.testing.expectEqual(P{ .x = 1.375, .y = 0.75 }, layout.objects.items[2].path[1]);
+    try std.testing.expectEqual(3, layout.objects.items[3].path.len);
+}
