@@ -149,12 +149,28 @@ def background_paint(screen, cmd, cwd, env):
                 break
         else:
             raise RuntimeError("rc did not stay responsive with Paint running")
-        x, y = offset // 3 + 110, y - 120
-        check(image.color(x, y) == "ffffff", "Missing blank Paint canvas")
+        # The brown swatch begins 85 pixels into the 680-pixel palette.
+        left, top = offset // 3 - 85, y - 580
+
+        def frame(image, expected):
+            rgb = b"".join(image.row(left, row, 900) for row in range(top, top+600))
+            actual = zlib.crc32(rgb)
+            check(actual == expected, f"Paint differs from original ({actual:08x}, expected {expected:08x})")
+
+        frame(image, 0xb123bc01)
+        for key, x0, y0, x1, y1 in [("",80,150,260,210), ("7",350,180,130,310)]:
+            if key:
+                screen.type(key)
+            screen.move(left+x0, top+y0)
+            screen.button(1, True)
+            screen.move(left+x1, top+y1)
+            screen.button(1, False)
+        frame(screen.snapshot("paint-strokes"), 0x423d8fce)
+        x, y = left+360, top+250
         screen.click(1, x, y)
         check(screen.snapshot("paint-dot").color(x, y) == "000000", "Paint did not draw")
         # Cmd follows the original eenter geometry with the 9x15 font.
-        def popup(name, text, expected_crc):
+        def popup(name, text, expected_crc, frame_crc):
             width = 12 + 9 * (4 + len(text))
             for _ in range(40):
                 shot = screen.snapshot(name)
@@ -166,15 +182,16 @@ def background_paint(screen, cmd, cwd, env):
                 time.sleep(.05)
             else:
                 raise RuntimeError(f"Paint Cmd differs from plan9port for {text!r} (CRC {zlib.crc32(rgb):08x})")
+            frame(shot, frame_crc)
             check(shot.color(x-3,y-18) == "e2e2f2", "Missing Cmd background")
             check(shot.color(x+width-12,y-9) == "000000", "Missing Cmd caret")
             check(bytes.fromhex("000000") in shot.row(x+36,y-9,width-48), "Missing Cmd text")
 
         screen.type(">")
-        popup("paint-first", ">", 0xa789edb3)
+        popup("paint-first", ">", 0xa789edb3, 0x678697f0)
         command = "> topng > paint_drawing.png"
         screen.type(command[1:])
-        popup("paint-cmd", command, 0xe7b2f5ca)
+        popup("paint-cmd", command, 0xe7b2f5ca, 0x817d69f0)
         screen.type("\n")
         png = cwd / "paint_drawing.png"
         for _ in range(80):

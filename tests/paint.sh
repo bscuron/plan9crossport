@@ -286,11 +286,11 @@ int main(int argc, char **argv){
                 XResizeWindow(d,w,740,560);
                 XSync(d,False);
                 key(d,w,'f');
-                click(d,w,370,270);
+                click(d,w,450,300);
                 key(d,w,'u');
                 click(d,w,81,550);
                 key(d,w,'0');
-                click(d,w,370,270);
+                click(d,w,450,300);
                 const char *commands[]={">cat > filtered","c","<cat filtered","|cat"};
                 for(int i=0;i<4;i++){
                     for(const char *p=commands[i];*p;p++) key(d,w,*p);

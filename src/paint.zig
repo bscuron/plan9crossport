@@ -29,45 +29,21 @@ const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Point = d.Point;
 const Pt = d.Pt;
-const width = 700;
-const height = 520;
-const panel = height - 20;
+const width = 900;
+const height = 600;
 const colors = [_]u32{
     0x000000, 0xffffff, 0x68372b, 0x70a4b2, 0x6f3d86, 0x588d43, 0x352879, 0xb8c76f,
     0x6f4f25, 0x433900, 0x9a6759, 0x444444, 0x6c6c6c, 0x9ad284, 0x6c5eb5, 0x959595,
 };
-fn disc(im: Image, p: Point, r: i32, ink: u32) void {
-    var y = -r;
-    while (y <= r) : (y += 1) {
-        var x = -r;
-        while (x <= r) : (x += 1) {
-            if (x * x + y * y > r * (r + 1)) continue;
-            const q = d.addpt(p, Pt(x, y));
-            if (d.ptinrect(q, im.r)) im.put(q, ink);
-        }
-    }
+fn stroke(im: Image, from: Point, to: Point, radius: i32, ink: u32) !void {
+    var color = try Image.init(im.a, d.Rect(0, 0, 1, 1), d.RGB24);
+    defer color.deinit();
+    color.put(d.ZP, ink);
+    color.repl = true;
+    color.clipr = d.Rect(-0x3fffffff, -0x3fffffff, 0x3fffffff, 0x3fffffff);
+    if (!d.eqpt(from, to)) try mem.memline(im, from, to, 1, 1, radius, color, d.ZP, .SoverD);
+    try mem.memellipse(im, to, radius, radius, -1, color, d.ZP, .SoverD);
 }
-fn line(im: Image, from: Point, to: Point, r: i32, ink: u32) void {
-    var p = from;
-    const dx: i32 = @intCast(@abs(to.x - p.x));
-    const dy: i32 = -@as(i32, @intCast(@abs(to.y - p.y)));
-    var err = dx + dy;
-    while (true) {
-        disc(im, p, r, ink);
-        if (d.eqpt(p, to)) break;
-        const twice = err * 2;
-        if (twice >= dy) {
-            err += dy;
-            p.x += if (p.x < to.x) @as(i32, 1) else -1;
-        }
-        if (twice <= dx) {
-            err += dx;
-            p.y += if (p.y < to.y) @as(i32, 1) else -1;
-        }
-    }
-}
-// Queue the first matching pixel of each neighboring span. This keeps a
-// large uniform region from consuming a stack frame for every pixel.
 fn flood(a: Alloc, im: Image, p: Point, ink: u32) !void {
     const old = im.pixel(p);
     if (ink == old) return;
@@ -99,8 +75,8 @@ const Editor = struct {
     back: usize = 1,
     brush: i32 = 1,
     zoom: i32 = 1,
-    origin: Point = Pt(width / 2, panel / 2),
-    last: Point = Pt(width / 2, panel / 2),
+    origin: Point = Pt(width / 2, height / 2),
+    last: Point = Pt(width / 2, height / 2),
     buttons: u32 = 0,
     size: Point = Pt(width, height),
     fn panelY(e: *const Editor) i32 {
@@ -110,12 +86,11 @@ const Editor = struct {
         return @max(@divTrunc(e.size.x, 2), e.size.x - 220);
     }
     fn middle(e: *const Editor) Point {
-        return Pt(@divTrunc(e.size.x, 2), @divTrunc(e.panelY(), 2));
+        return Pt(@divTrunc(e.size.x, 2), @divTrunc(e.size.y, 2));
     }
     fn resize(e: *Editor, size: Point) void {
-        const old = e.middle();
         e.size = size;
-        e.origin = d.addpt(e.origin, d.subpt(e.middle(), old));
+        // eresized refreshes the palette and keeps the drawing at spos.
     }
     fn deinit(e: *Editor) void {
         if (e.canvas) |*im| im.deinit();
@@ -210,11 +185,11 @@ const Editor = struct {
             r.max = d.addpt(r.max, Pt(1, 1));
             try e.expand(r, start);
             const im = e.canvas.?;
-            line(im, from, target, e.brush, mem.encode(im.chan, (colors[color] << 8) | 255));
+            try stroke(im, from, target, e.brush, colors[color]);
         }
         return true;
     }
-    fn present(e: *Editor, screen: Image) void {
+    fn present(e: *Editor, screen: Image) !void {
         const split: usize = @intCast(e.brushStart());
         const top: usize = @intCast(e.panelY());
         const w: usize = @intCast(e.size.x);
@@ -227,7 +202,7 @@ const Editor = struct {
                     if (d.ptinrect(q, im.r)) value = im.rgba(q) >> 8;
                 }
             } else if (col < split) {
-                const index = col * colors.len / split;
+                const index = ((col + 1) * colors.len - 1) / split;
                 if (index != e.ink or row >= top + 6) value = colors[index];
             } else if ((col - split) * 11 / (w - split) == 10 and (e.brush != 10 or row >= top + 6)) value = colors[e.ink];
             screen.put(p, value);
@@ -235,7 +210,8 @@ const Editor = struct {
         for (0..10) |i| {
             const b: i32 = @intCast(i);
             const cx = split + (2 * i + 1) * (w - split) / 22;
-            disc(screen, Pt(@intCast(cx), e.panelY() + if (e.brush == b) @as(i32, 13) else 10), @min(b, @as(i32, @intCast((w - split) / 22))), colors[e.ink]);
+            const p = Pt(@intCast(cx), e.panelY() + if (e.brush == b) @as(i32, 13) else 10);
+            try stroke(screen, p, p, @min(b, @as(i32, @intCast((w - split) / 22))), colors[e.ink]);
         }
     }
     fn load(e: *Editor, io: Io, path: Str) !void {
@@ -457,7 +433,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
     var dirty = true;
     while (true) {
         if (dirty) {
-            editor.present(screen);
+            try editor.present(screen);
             if (entry) |*e| try e.draw(&font, screen);
             try win.present(screen);
             dirty = false;
@@ -559,7 +535,7 @@ test "flood fill respects barriers and zoom pins the cursor to canvas coordinate
     var e = Editor{ .a = t.allocator, .brush = 10 };
     defer e.deinit();
     try e.expand(d.Rect(-3, -4, 4, 3), false);
-    line(e.canvas.?, Pt(0, -4), Pt(0, 2), 0, 0);
+    try stroke(e.canvas.?, Pt(0, -4), Pt(0, 2), 0, 0);
     const p = d.addpt(e.origin, Pt(-2, -2));
     _ = try e.mouse(p, 1);
     try t.expectEqual(0, e.canvas.?.pixel(Pt(-3, 2)));
@@ -568,21 +544,21 @@ test "flood fill respects barriers and zoom pins the cursor to canvas coordinate
     try t.expect(d.eqpt(Pt(-2, -2), e.point(p)));
 }
 
-test "odd and narrow window resizes preserve the canvas center and palette bounds" {
+test "odd and narrow window resizes preserve the canvas origin and palette bounds" {
     const t = std.testing;
     var e = Editor{ .a = t.allocator };
     defer e.deinit();
-    const anchor = e.point(e.middle());
+    const anchor = e.origin;
     for ([_]i32{ 1, 17, 247, 701 }) |w| {
         e.resize(Pt(w, 60));
-        try t.expectEqual(anchor, e.point(e.middle()));
+        try t.expectEqual(anchor, e.origin);
         var canvas = try Image.init(t.allocator, d.Rect(0, 0, w, 60), d.XRGB32);
         defer canvas.deinit();
         for (0..@intCast(w)) |x| {
             _ = try e.mouse(Pt(@intCast(x), 45), 1);
             try t.expect(e.brush <= 10 and e.ink < colors.len);
         }
-        e.present(canvas);
+        try e.present(canvas);
     }
 }
 
