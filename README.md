@@ -994,6 +994,15 @@ in an ELF image with embedded DWARF.
 Keep registered AVL walks at a stable address until `end()`. Release an
 owned filename completion with `deinit()`.
 
+`plan9.mp` provides multiprecision integer conversion and arithmetic.
+`strtomp` returns a value and an unconsumed suffix. Call `deinit()` on
+the value and release strings returned by `mptoa` with the caller’s allocator.
+
+`plan9.libsec` exposes Zig checksum states under their Plan 9 names.
+`readcert` and `readcertchain` decode PEM data without validating certificates.
+Free the first result with the supplied allocator or call `chain.deinit(allocator)`
+on a non-null chain.
+
 `plan9.string.String` has a cursor for writing and parsing. Use `retain()`
 to share storage, `unique()` before modifying shared data, and `deinit()`
 to release each reference. `InputStack` follows nested `#include` directives
