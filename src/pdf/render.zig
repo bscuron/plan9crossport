@@ -93,6 +93,7 @@ const Page = struct {
     stack: std.ArrayList(State) = .empty,
     fonts: std.StringHashMapUnmanaged(*Font) = .empty,
     text_clip: ?std.ArrayList(Span) = null,
+    fallback: @import("text.zig").Fallback = @splat(null),
     tm: Matrix = .{},
     line: Matrix = .{},
     fn select(p: *Page, key: Str, size: f64) !void {
@@ -699,4 +700,32 @@ test "PDF Identity-H uses CID widths and glyph IDs from an embedded subset witho
         };
         try t.expectEqual(expected, im.pixel(draw.Pt(@intCast(x), 10)));
     }
+}
+
+test "PDF Unicode fallback agrees across Differences, ToUnicode, MacRoman and WinAnsi" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 160 40]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Font<</D 5 0 R/U 6 0 R/M 7 0 R/W 8 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "BT /D 24 Tf 3 8 Td (A) Tj /U 24 Tf 32 0 Td <1000> Tj /M 24 Tf 32 0 Td <8e> Tj /W 24 Tf 32 0 Td <e9> Tj 32 0 Td (?) Tj ET\nendstream\nendobj\n" ++
+        "5 0 obj<</Type/Font/Encoding<</Differences[65 /eacute]>>>>endobj\n" ++
+        "6 0 obj<</Type/Font/Subtype/Type0/Encoding/Identity-H/DescendantFonts[<<>>]/ToUnicode 9 0 R>>endobj\n" ++
+        "7 0 obj<</Type/Font/Encoding/MacRomanEncoding>>endobj\n8 0 obj<</Type/Font/Encoding/WinAnsiEncoding>>endobj\n" ++
+        "9 0 obj<<>>stream\n1 beginbfchar <1000> <00E9> endbfchar\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    var different: usize = 0;
+    var ink: usize = 0;
+    for (0..40) |y| {
+        const row = im.data[y * im.stride ..];
+        for (1..4) |i| try t.expectEqualSlices(u8, row[0..32], row[32 * i ..][0..32]);
+        for (row[0..32], row[128..160]) |v, q| {
+            if (v != q) different += 1;
+            if (v < 255) ink += 1;
+        }
+    }
+    try t.expect(different > 30 and ink > 30);
 }
