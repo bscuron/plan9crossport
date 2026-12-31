@@ -18,6 +18,7 @@ output: Io.net.Stream.Writer,
 id: u32,
 root: u32,
 bitmap_msb: bool,
+screen_count: u8,
 root_width: u16,
 root_height: u16,
 hold_atom: u32,
@@ -65,16 +66,16 @@ fn authorization(io: Io, a: Alloc, env: *const Env, display: Str) !Str {
     return "";
 }
 pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16) !void {
-    return w.create(io, gpa, env, title, width, height, true, 0);
+    return w.create(io, gpa, env, title, width, height, true, null);
 }
 pub const openResizable = open;
 pub fn openHidden(w: *Window, io: Io, gpa: Alloc, env: *const Env) !void {
-    return w.create(io, gpa, env, "", 1, 1, false, 0);
+    return w.create(io, gpa, env, "", 1, 1, false, null);
 }
 pub fn openScreen(w: *Window, io: Io, gpa: Alloc, env: *const Env, screen: u8) !void {
     return w.create(io, gpa, env, "", 1, 1, false, screen);
 }
-fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, visible: bool, screen: u8) !void {
+fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, visible: bool, requested: ?u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -115,6 +116,11 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     const formats = 32 + vendor + pad(vendor);
     const root_at = formats + @as(usize, setup[21]) * 8;
     if (root_at + 40 > setup.len) return error.InvalidDisplay;
+    w.screen_count = setup[20];
+    const screen = requested orelse if (display.len > number.len + 1)
+        std.fmt.parseInt(u8, display[number.len + 2 ..], 10) catch return error.InvalidDisplay
+    else
+        0;
     if (screen >= setup[20]) return error.NoScreen;
     var root = setup[root_at..];
     for (0..screen) |_| {

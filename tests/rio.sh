@@ -114,6 +114,13 @@ int main(int argc,char **argv) {
         XDestroyImage(tile);
         return 0;
     }
+    if(argc>1 && !strcmp(argv[1],"-new")){
+        selectitem(d,root,0);
+        button(d,root,0,ButtonPress,396,156);
+        button(d,root,0,ButtonRelease,604,294);
+        XSync(d,False);
+        return 0;
+    }
     unsigned n;
     XQueryTree(d,root,&root,&parent,&wins,&n);
     for(int i=0;i<n;i++){
@@ -168,6 +175,14 @@ int main(int argc,char **argv) {
             XWindowAttributes a;
             XGetWindowAttributes(d,target,&a);
             if(a.map_state!=IsUnmapped) return 4;
+            Atom current=XInternAtom(d,"_NET_CURRENT_DESKTOP",False),actual;
+            int format;
+            unsigned long count,remaining;
+            unsigned char *value=0;
+            if(XGetWindowProperty(d,RootWindow(d,1),current,0,1,False,XA_CARDINAL,
+                &actual,&format,&count,&remaining,&value)!=Success ||
+                format!=32 || count!=1 || *(unsigned long*)value!=1) return 17;
+            XFree(value);
             e.xbutton.button=4;
             XSendEvent(d,root,False,ButtonPressMask,&e);
             XSync(d,False);
@@ -238,7 +253,14 @@ listing 0 "400,160,600,290 .*spawned"
 "$tmp/probe" spawned
 sleep 1
 if "$nine" xshove | grep -q spawned; then exit 1; fi
-"$nine" rio restart
+DISPLAY="$DISPLAY.1" "$tmp/probe" -new
+sleep 1
+listing 1 '400,160,600,290 .*spawned'
+if "$nine" xshove -s0 | grep -q spawned; then exit 1; fi
+DISPLAY="$DISPLAY.1" "$tmp/probe" spawned
+sleep 1
+if "$nine" xshove -s1 | grep -q spawned; then exit 1; fi
+DISPLAY="$DISPLAY.1" "$nine" rio restart
 sleep 1
 kill -0 "$manager"
 listing 0 '100,60,300,170'
@@ -252,6 +274,7 @@ manager=$!
 sleep 1
 kill -0 "$manager"
 "$tmp/probe" -grey
-"$nine" rio exit
+DISPLAY="$DISPLAY.1" "$tmp/probe" -grey
+DISPLAY="$DISPLAY.1" "$nine" rio exit
 wait "$manager"
 manager=
