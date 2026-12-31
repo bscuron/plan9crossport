@@ -25,7 +25,8 @@ through GDI and uses the Win32 message queue for input. Its client size is
 fixed. Graphical devdraw exchanges Unicode text with the Windows clipboard.
 Windows builds have been cross-compiled only. Without `NAMESPACE`,
 graphical Acme on Windows runs without its 9P service. `9term` uses
-a Unix PTY or Windows ConPTY. On macOS, `9term` and `paint` default to AppKit.
+a Unix PTY or Windows ConPTY. X11 resizing adjusts the PTY rows and columns.
+On macOS, `9term` and `paint` default to AppKit.
 The macOS backend loads system frameworks at runtime and uses fixed-size
 windows. Command-W and Command-Q close the window. Desktop behavior remains
 untested on macOS. Run `zig test src/cocoa_smoke.zig` on a logged-in Mac

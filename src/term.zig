@@ -351,7 +351,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     const cw = @max(1, try font.runeWidth('0'));
     if (size.w < left + pad + cw or size.h < font.height + 2 * pad) return error.SmallWindow;
     const cols: u16 = @intCast(@divTrunc(@as(i32, size.w) - left - pad, cw));
-    const rows: u16 = @intCast(@divTrunc(@as(i32, size.h) - 2 * pad, font.height));
+    var rows: u16 = @intCast(@divTrunc(@as(i32, size.h) - 2 * pad, font.height));
     const tab = std.fmt.parseInt(u16, env.get("tabstop") orelse env.get("TABSTOP") orelse "4", 10) catch 4;
     var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height };
     defer grid.lines.deinit(a);
@@ -423,7 +423,20 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             try snapshot(&clients, &service.?.listener, io, &text, &grid);
         }
         if (keyboard) switch (try win.event()) {
-            .ignored => {},
+            .ignored => if (@hasDecl(Window, "takeResize")) {
+                if (win.takeResize()) |dims| {
+                    const frame = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
+                    screen.deinit();
+                    screen = frame;
+                    size = .{ .w = dims.w, .h = dims.h };
+                    rows = @intCast(@max(1, @divTrunc(@as(i32, size.h) - 2 * pad, font.height)));
+                    const columns: u16 = @intCast(@max(1, @divTrunc(@as(i32, size.w) - left - pad, cw)));
+                    grid.rows = rows;
+                    grid.cols = columns;
+                    try session.resize(.{ .rows = rows, .cols = columns, .width = size.w, .height = size.h });
+                    dirty = true;
+                }
+            },
             .close => return 0,
             .expose => try win.present(screen),
             .key => |k| {

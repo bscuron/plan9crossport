@@ -44,6 +44,9 @@ int main(int argc, char **argv){
             char *s=0;
             XFetchName(d,w,&s);
             if(s && argc==2 && !strcmp(s,"9term")){
+                XResizeWindow(d,w,500,420);
+                XSync(d,False);
+                usleep(200000);
                 key(d,w,'a');
                 key(d,w,'c');
                 key(d,w,0xff51);
@@ -91,7 +94,7 @@ C
 cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
 kill -0 "$server"
 PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
-import subprocess,sys,tempfile
+import subprocess,sys,tempfile,time
 with tempfile.TemporaryDirectory() as tmp:
     path=tmp+'/canvas'
     def pic(center):
@@ -128,16 +131,22 @@ with tempfile.TemporaryDirectory() as tmp:
             if p.poll() is None: p.kill()
             p.wait()
     result=tmp+'/term'
-    cmd='test -t 0 && test -t 1 && test -t 2 && read word && echo "$TERM $termprog $word" > "$1" && echo snapshot && "$2" wintext > "$1.view"'
+    cmd='test -t 0 && test -t 1 && test -t 2 && stty size >"$1.before" && read word && stty size >"$1.after" && echo "$TERM $termprog $word" > "$1" && echo snapshot && "$2" wintext > "$1.view"'
 
     p=subprocess.Popen([sys.argv[1],"9term","-W","320x240","/bin/sh","-c",cmd,"sh",result,os.path.abspath(sys.argv[1])],env=dict(os.environ,NAMESPACE=tmp))
     try:
+        for _ in range(100):
+            if os.path.exists(result+'.before'): break
+            time.sleep(.02)
         subprocess.run([sys.argv[2],"9term"],check=True,timeout=5)
         assert p.wait(timeout=10)==0
     finally:
         if p.poll() is None: p.kill()
         p.wait()
     assert open(result).read()=='dumb 9term abc\n'
+    before=list(map(int,open(result+'.before').read().split()))
+    after=list(map(int,open(result+'.after').read().split()))
+    assert len(after)==2 and all(x>y for x,y in zip(after,before)),(after,before)
     assert 'snapshot' in open(result+'.view').read()
     assert not any(s.startswith('9term-text.') for s in os.listdir(tmp))
 PY
