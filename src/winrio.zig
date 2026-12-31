@@ -1,6 +1,7 @@
 // Windows rio. Keep regular applications top-level. Each decoration is
 // a separate hollow window directly behind its client in the Z order.
 const ui = @import("rioui.zig");
+const border_cursors = @import("riocursors.zig");
 const frame_class = wide("Plan9RioFrame");
 const border = 4;
 const std = @import("std");
@@ -346,8 +347,17 @@ const Manager = struct {
         var startup = std.mem.zeroes(win.STARTUPINFOW);
         startup.cb = @sizeOf(win.STARTUPINFOW);
         startup.dwFlags = win.STARTF_FORCEOFFFEEDBACK;
+        if (rect) |requested| {
+            // Give the new terminal its final client area before its first paint.
+            const b = requested.fit(m.host.?);
+            startup.dwFlags |= win.STARTF_USEPOSITION | win.STARTF_USESIZE;
+            startup.dwX = @bitCast(b.x + border);
+            startup.dwY = @bitCast(b.y + border);
+            startup.dwXSize = @intCast(b.w - 2 * border);
+            startup.dwYSize = @intCast(b.h - 2 * border);
+        }
         var p: win.PROCESS.INFORMATION = undefined;
-        if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return error.CreateProcess;
+        if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_no_window = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return error.CreateProcess;
         defer _ = CloseHandle(p.hThread);
         errdefer {
             _ = TerminateProcess(p.hProcess, 1);
@@ -397,7 +407,7 @@ const Manager = struct {
         const host = m.host orelse return 0;
         if (h == host or h == GetShellWindow() or IsWindowVisible(h) == 0 or GetParent(h) != null or GetWindow(h, 4) != null) return 1;
         const style = GetWindowLongW(h, -16);
-        if (style & 0x48000000 != 0 or style & 0xc00000 != 0xc00000 or GetWindowLongW(h, -20) & 0x08000088 != 0) return 1;
+        if (style & 0x48000000 != 0 or GetWindowLongW(h, -20) & 0x08000088 != 0) return 1;
         if (IsIconic(h) != 0 or IsZoomed(h) != 0 or IsHungAppWindow(h) != 0) return 1;
         if (m.dwm) |query| {
             var cloaked: u32 = 0;
@@ -407,6 +417,8 @@ const Manager = struct {
         const len = GetClassNameW(h, &name, name.len);
         if (len <= 0) return 1;
         inline for (.{ "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "ConsoleWindowClass", "Windows.UI.Core.CoreWindow", "#32768", "#32770", "tooltips_class32", "Plan9Rio", "Plan9RioFrame" }) |cls| if (std.mem.eql(u16, name[0..@intCast(len)], wide(cls))) return 1;
+        const caption = style & 0xc00000 == 0xc00000;
+        if (!caption and !std.mem.eql(u16, name[0..@intCast(len)], wide("Plan9ZigFramebuffer"))) return 1;
         var pid: u32 = 0;
         const thread = GetWindowThreadProcessId(h, &pid);
         if (pid == 0 or thread == 0 or pid == GetCurrentProcessId()) return 1;
@@ -419,6 +431,7 @@ const Manager = struct {
                 return 1;
             }
         }
+        if (!caption) return 1; // Only accept borderless clients launched by this manager.
         const process = OpenProcess(0x100000, 0, pid) orelse return 1;
         var c = Client{ .process = process, .pid = pid, .thread = thread, .hwnd = h, .desktop = m.desktop };
         m.clients.ensureUnusedCapacity(m.a, 1) catch {
@@ -720,9 +733,11 @@ const Manager = struct {
         cursor(32512);
     }
 };
-fn captureForeground(host: HWND) void {
-    _ = SetForegroundWindow(host);
-    _ = SetWindowPos(host, bottom, 0, 0, 0, 0, 0x13);
+// Capture across process boundaries requires a foreground input queue.
+// Activating the desktop itself would briefly cover every client.
+threadlocal var input_window: ?HWND = null;
+fn captureForeground(_: HWND) void {
+    if (input_window) |h| _ = SetForegroundWindow(h);
 }
 fn cursor(id: usize) void {
     _ = SetCursor(LoadCursorW(null, @ptrFromInt(id)));
@@ -732,6 +747,17 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
     const c = m.client(hwnd) orelse return DefWindowProcW(hwnd, msg, w, l);
     switch (msg) {
+        0x20, 0x200 => {
+            // Track the pointer across each strip, including transitions
+            // from a straight edge to a corner without leaving its HWND.
+            var p: Point = undefined;
+            if (GetCapture() == null and GetCursorPos(&p) != 0) {
+                const b = c.box;
+                border_cursors.hover(p.x - b.x, p.y - b.y, b.w, b.h, corner);
+                return if (msg == 0x20) 1 else 0;
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        },
         0x14 => return 1,
         0xf => {
             var paint: Paint = undefined;
@@ -757,6 +783,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 }
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
+    if (msg == 0x21) return 3; // MA_NOACTIVATE
     if (m.track(hwnd, msg, w, l)) return 0;
     if (msg == 0x204 or msg == 0x207) captureForeground(hwnd);
     if (msg == 0x204) {
@@ -848,6 +875,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
     try ui.loadMenuFont(io, a, font);
     defer ui.releaseMenuFont();
+    defer border_cursors.releaseBorders();
     defer ui.releasePointers();
     var cls = Class{ .instance = instance, .cursor = LoadCursorW(null, @ptrFromInt(32512)) };
     if (RegisterClassW(&cls) == 0) return error.RegisterClass;
@@ -876,12 +904,19 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer active = null;
     const host = CreateWindowExW(0, class_name, title, 0x80000000, 0, 0, 1, 1, null, null, instance, null) orelse return error.CreateWindow;
     defer _ = DestroyWindow(host);
+    input_window = CreateWindowExW(0x80, wide("STATIC"), wide(""), 0x80000000, -32000, -32000, 1, 1, null, null, instance, null) orelse return error.CreateWindow;
+    defer {
+        _ = DestroyWindow(input_window.?);
+        input_window = null;
+    }
+    _ = ShowWindow(input_window.?, 4);
     manager.host = host;
     placeDesktop(host);
     if (SetTimer(host, 1, 100, null) == 0) return error.Timer;
     while (!manager.exit) {
         var msg: Message = undefined;
         if (GetMessageW(&msg, null, 0, 0) <= 0) break;
+        if (msg.hwnd == input_window and msg.id == 0x100) msg.hwnd = host;
         _ = TranslateMessage(&msg);
         _ = DispatchMessageW(&msg);
     }

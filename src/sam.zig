@@ -1105,6 +1105,23 @@ test "sam nested changes use the original coordinates" {
     try std.testing.expectEqualStrings("ax\ny\nax\n", e.text);
 }
 
+/// Split a top-level addressed filter from a command explicitly submitted
+/// by the editor user. Process execution stays outside the sam evaluator.
+pub fn addressedFilter(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str) !?struct { where: Range, command: Str } {
+    if (std.mem.indexOfAny(u8, script, "<>|") == null) return null;
+    if (dot.start > dot.end or dot.end > text.len) return error.Address;
+    var unused = Io.Writer.fixed(&.{});
+    var e = Editor{ .a = arena, .scratch = scratch, .text = text, .dot = dot, .out = &unused };
+    var p = Parser{ .s = script };
+    p.skip();
+    const where = try e.address(&p, dot) orelse dot;
+    p.skip();
+    return switch (p.peek()) {
+        '<', '>', '|' => .{ .where = where, .command = p.s },
+        else => null,
+    };
+}
+
 /// Execute a single sam command on the caller's text. The result borrows
 /// either the input or the supplied arena. No file or process I/O is attached.
 pub fn editBuffer(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str) !struct { text: Str, dot: Range, output: Str } {

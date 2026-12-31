@@ -1,5 +1,6 @@
 """Capture real Win32 rio/9term interactions on an isolated Xvfb and Wine."""
 import argparse
+from contextlib import contextmanager
 import ctypes as C
 from ctypes.util import find_library
 import multiprocessing
@@ -109,6 +110,55 @@ def host_windows(display, ready):
         x.XFlush(d)
 
 
+def watch_pixel(display, pipe, x, y):
+    # Use an independent connection so sampling continues during presses,
+    # screen captures and process startup.
+    lib = C.CDLL(find_library("X11"))
+    lib.XOpenDisplay.restype = C.c_void_p
+    d = C.c_void_p(lib.XOpenDisplay(display.encode()))
+    lib.XDefaultRootWindow.restype = C.c_ulong
+    root = C.c_ulong(lib.XDefaultRootWindow(d))
+    lib.XGetImage.restype = C.POINTER(XImage)
+    pipe.send(True)
+    samples = 0
+    while not pipe.poll(.001):
+        raw = lib.XGetImage(d, root, x, y, 1, 1, C.c_ulong(-1), 2)
+        check(raw, "Cannot sample private display")
+        rgb = lib.XGetPixel(raw, 0, 0) & 0xffffff
+        lib.XDestroyImage(raw)
+        samples += 1
+        if rgb != 0xffffff:
+            break
+    pipe.send((samples, rgb if samples else None))
+    lib.XCloseDisplay(d)
+
+
+@contextmanager
+def steady_terminal(screen, enabled=True):
+    if not enabled:
+        yield
+        return
+    ctx = multiprocessing.get_context("spawn")
+    reader, child = ctx.Pipe()
+    probe = ctx.Process(target=watch_pixel, args=(screen.env["DISPLAY"], child, 550, 360))
+    probe.start()
+    try:
+        check(reader.poll(10) and reader.recv(), "Flash monitor failed to start")
+        yield
+        reader.send(True)
+        check(reader.poll(5), "Flash monitor stalled")
+        count, rgb = reader.recv()
+        check(rgb == 0xffffff, f"First terminal flashed at sample {count}, got {rgb!r}")
+        check(count > 10, "Insufficient flash samples")
+        print(f"First terminal remained visible for {count} samples", flush=True)
+    finally:
+        if probe.is_alive():
+            probe.terminate()
+        probe.join(5)
+        reader.close()
+        child.close()
+
+
 class Screen:
     def __init__(self, env, output):
         self.env = env
@@ -143,7 +193,7 @@ class Screen:
                     data.append(alpha)
             # Win32 pads 16px cursors to the system cursor size. Compare
             # visible pixels relative to the hotspot, ignoring empty margins.
-            if name in ("aim", "box", "target"):
+            if name in ("aim", "box", "target") or name.startswith("border-"):
                 visible = [f"{x-cur.xhot} {y-cur.yhot} {cur.pixels[y*w+x]:08x}\n"
                            for y in range(h) for x in range(w) if cur.pixels[y*w+x] >> 24]
                 check(visible, f"Empty {name} cursor")
@@ -289,6 +339,15 @@ def check_frame(shot, x, y, w, h, active):
               f"Wrong frame color at {x + dx},{y + dy}")
 
 
+def border_cursors(screen, x, y, w, h):
+    for name, dx, dy in (("n", w//2, 2), ("ne", w-12, 2), ("e", w-2, h//2),
+                         ("se", w-2, h-12), ("s", w//2, h-2), ("sw", 12, h-2),
+                         ("w", 2, h//2), ("nw", 2, 12)):
+        screen.move(x + dx, y + dy)
+        screen.pointer("border-" + name)
+    screen.move(x + 200, y + 180)
+
+
 def desktops(screen, first, background):
     # The middle-button menu and wheel switch only on the background.
     screen.move(855, 150)
@@ -334,15 +393,16 @@ def exercise(screen, rio, env, wine, font):
         check(desktop.color(500, 500) == "4d4d4d", "Missing rio desktop")
     for i, (x, y, label) in enumerate(((40, 90, "first"), (655, 215, "second"))):
         screen.move(620 if i == 0 else 260, 110)
-        screen.button(3, True)
-        if i == 0:
-            menu = screen.snapshot("02-menu")
-            check(menu.color(590, 110) == "448844" and menu.color(590, 180) == "e9ffe9",
-                  "Missing New selection or menu background")
-        screen.button(3, False)
-        outline = screen.drag(3, x, y, 570, 410, "02-sweep-" + label)
-        check_outline(outline, x, y, 570, 410)
-        time.sleep(1)
+        with steady_terminal(screen, i == 1):
+            screen.button(3, True)
+            if i == 0:
+                menu = screen.snapshot("02-menu")
+                check(menu.color(590, 110) == "448844" and menu.color(590, 180) == "e9ffe9",
+                      "Missing New selection or menu background")
+            screen.button(3, False)
+            outline = screen.drag(3, x, y, 570, 410, "02-sweep-" + label)
+            check_outline(outline, x, y, 570, 410)
+            time.sleep(1)
         screen.move(x + 200, y + 180)
         check(screen.pointer(label) == arrow, "Hover cursor changed on " + label + " terminal")
         screen.click(1, x + 200, y + 180)
@@ -365,15 +425,17 @@ def exercise(screen, rio, env, wine, font):
             screen.escape()
             check_frame(screen.snapshot("hold-off"), x, y, 570, 410, True)
             desktops(screen, shot, desktop)
+            border_cursors(screen, x, y, 570, 410)
     check_frame(shot, 40, 90, 570, 410, False)
     screen.move(245, 280)
     check(screen.pointer("inactive") == arrow, "Hover cursor changed on inactive terminal")
     screen.move(632, 340)
-    screen.button(3, True)
-    overlay = screen.snapshot("04-menu-over-terminals")
-    check(overlay.color(603, 340) == "448844", "Menu hidden behind 9term")
-    screen.move(640, 510)
-    screen.button(3, False)
+    with steady_terminal(screen):
+        screen.button(3, True)
+        overlay = screen.snapshot("04-menu-over-terminals")
+        check(overlay.color(603, 340) == "448844", "Menu hidden behind 9term")
+        screen.move(640, 510)
+        screen.button(3, False)
     # Button three moves a frame. Button one resizes an edge.
     moving = screen.drag(3, 330, 92, 20, 110, "05-moving")
     check_outline(moving, 60, 200, 570, 410)
