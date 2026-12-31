@@ -44,10 +44,18 @@ fn argument(out: *Io.Writer, s: Str) !void {
     try out.splatByteAll('\\', 2 * slashes);
     try out.writeByte('"');
 }
-fn commandLine(a: Alloc, cmd: []const [:0]const u8, env: *const Env) ![:0]u16 {
+fn defaultShell(env: *const Env, wine: bool) Str {
+    // Wine imports SHELL from its Unix launcher. Keep explicit Windows
+    // choices such as C:\bin\rc.exe and skip an inherited Unix shell.
+    if (env.get("SHELL")) |shell| {
+        if (shell.len > 0 and !(wine and shell[0] == '/' and !std.mem.startsWith(u8, shell, "//"))) return shell;
+    }
+    return env.get("COMSPEC") orelse "cmd.exe";
+}
+fn commandLine(a: Alloc, cmd: []const [:0]const u8, env: *const Env, wine: bool) ![:0]u16 {
     var bytes = Io.Writer.Allocating.init(a);
     defer bytes.deinit();
-    if (cmd.len == 0) try argument(&bytes.writer, env.get("SHELL") orelse env.get("COMSPEC") orelse "cmd.exe") else for (cmd, 0..) |arg, i| {
+    if (cmd.len == 0) try argument(&bytes.writer, defaultShell(env, wine)) else for (cmd, 0..) |arg, i| {
         if (i != 0) try bytes.writer.writeByte(' ');
         try argument(&bytes.writer, arg);
     }
@@ -108,7 +116,7 @@ pub const Session = struct {
             const pseudo_console = 0x00020016;
             if (api.UpdateProcThreadAttribute(attributes.ptr, 0, pseudo_console, h, @sizeOf(Handle), null, null) == 0) return error.AttachConsole;
         }
-        const line = try commandLine(a, command, env);
+        const line = try commandLine(a, command, env, wine);
         defer a.free(line);
         var vars = try env.clone(a);
         defer vars.deinit();
@@ -214,4 +222,13 @@ fn expectOutput(child: *Session, expected: Str) !void {
         if (std.mem.find(u8, result.written(), expected) != null) return;
     }
     return error.NoConsoleOutput;
+}
+
+test "Wine skips inherited Unix shells and retains native shell choices" {
+    var env = Env.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("SHELL", "/usr/local/bin/bash");
+    try std.testing.expectEqualStrings("cmd.exe", defaultShell(&env, true));
+    try env.put("SHELL", "C:\\bin\\rc.exe");
+    try std.testing.expectEqualStrings("C:\\bin\\rc.exe", defaultShell(&env, true));
 }
