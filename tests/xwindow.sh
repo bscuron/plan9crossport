@@ -134,7 +134,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 e.xkey.state=ControlMask;
                 int openlist=!strcmp(argv[1],"openlist"), closelist=!strcmp(argv[1],"closelist");
                 int edit=openlist || closelist || !strcmp(argv[1],"addressed");
-                e.xkey.keycode=XKeysymToKeycode(d,edit?'e':'r');
+                e.xkey.keycode=XKeysymToKeycode(d,edit?'g':'r');
                 XSendEvent(d,w,False,KeyPressMask,&e);
                 e.xkey.state=0;
                 const char *script=openlist?"B <echo collected\n":closelist?"D <echo collected\n":edit?"1|wc -c\n":!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
@@ -163,7 +163,31 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xbutton.button=reverse?3:(acme && !tag)?2:1;
                     if(reverse) e.xbutton.state=ShiftMask;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
+                    if(acme && !strcmp(argv[1],"sweep")){
+                        XEvent drag=e;
+                        drag.xmotion.type=MotionNotify;
+                        drag.xmotion.x=350;
+                        drag.xmotion.state=Button2Mask;
+                        XSendEvent(d,w,False,PointerMotionMask,&drag);
+                        e.xbutton.x=350;
+                    }
                     if(acme){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
+                    if(reverse){
+                        // Fixed/15 is 9 pixels wide. The third abc starts at
+                        // column eight. Look places the mouse 4 pixels in.
+                        XSync(d,False);
+                        int rx,ry,x,y;
+                        unsigned mask;
+                        Window child,rt;
+                        for(int wait=0;wait<100;wait++){
+                            if(XQueryPointer(d,w,&rt,&child,&rx,&ry,&x,&y,&mask) && x==92 && y==59) break;
+                            usleep(20000);
+                        }
+                        if(x!=92 || y!=59){
+                            fprintf(stderr,"reverse search pointer at %d,%d instead of 92,59\n",x,y);
+                            return 42;
+                        }
+                    }
                     if(tag || reverse){
                         e.xkey.type=KeyPress;
                         e.xkey.state=0;
@@ -324,7 +348,7 @@ with tempfile.TemporaryDirectory() as root:
             if body==lines[:-5]+b"a": break
             time.sleep(.02)
         assert body==lines[:-5]+b"a",body[-40:]
-        # Only synthetic GUI keystrokes submit the command. Inspect the
+        # Exercise the explicit Run prompt via keyboard. Inspect the
         # result from the private 9P service, as an Acme client would.
         subprocess.run([sys.argv[2],"run"],check=True)
         for _ in range(200):
@@ -443,5 +467,32 @@ with tempfile.TemporaryDirectory() as root:
             if child is None: continue
             if child.poll() is None: child.kill()
             child.wait()
+with tempfile.TemporaryDirectory() as root:
+    os.environ["NAMESPACE"]=root
+    sample=root+"/sample"
+    with open(sample,"w") as f: f.write("echo middle\n")
+    p=subprocess.Popen([sys.argv[1],"acme","-c1","-W","800x600","-f","/mnt/font/Fixed/15/font",sample])
+    def read_acme(leaf):
+        return subprocess.check_output([sys.argv[1],"9p","read","acme/"+leaf])
+    try:
+        for _ in range(100):
+            if os.path.exists(root+"/acme"): break
+            time.sleep(.02)
+        assert read_acme("1/body")==b"echo middle\n"
+        # A 9P reply carrying the same selection cannot run the command.
+        subprocess.run([sys.argv[1],"9p","write","acme/1/event"],input=b"MX0 11\n",check=True)
+        time.sleep(.25)
+        assert b"+Errors" not in read_acme("index")
+        subprocess.run([sys.argv[2],"sweep","17","51"],check=True)
+        for _ in range(200):
+            index=read_acme("index")
+            result=next((r.split()[0].decode() for r in index.splitlines() if b"+Errors" in r),None)
+            if result: break
+            time.sleep(.02)
+        assert result,index
+        assert read_acme(result+"/body")==b"middle\n"
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()
 PY
 sh "$(dirname "$0")/netfiles-acme.sh" "$(dirname "${NINE:-zig-out/bin/9}")" "$tmp/probe"

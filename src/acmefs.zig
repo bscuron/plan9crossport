@@ -1572,6 +1572,7 @@ const View = struct {
     scroll_hold: ?ScrollHold = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
+    header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, stamp: u64 } = null,
     selection_owner: ?u32 = null,
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
@@ -1958,6 +1959,14 @@ const View = struct {
                 tagstate.dot = .{ .start = @min(v.cursor, v.tag_anchor), .end = @max(v.cursor, v.tag_anchor) };
                 return;
             }
+            if (v.buttons & 2 != 0) {
+                if (v.header_sweep) |*sweep| {
+                    sweep.point = at;
+                } else {
+                    v.header_sweep = .{ .index = index, .id = w.id, .anchor = at, .point = at, .stamp = std.hash.Wyhash.hash(0, text) };
+                }
+                return;
+            }
             var lo = at;
             var hi = at;
             if (lo >= tagstate.dot.start and lo < tagstate.dot.end) {
@@ -1983,15 +1992,6 @@ const View = struct {
                 };
                 return;
             }
-            // Row and column tags have no owning window. In an empty
-            // column the layout owner may belong to another column.
-            const command = needle[0 .. std.mem.findAny(u8, needle, " \t") orelse needle.len];
-            if (eq(command, "Del") or eq(command, "Delete")) return;
-            if (eq(command, "Delcol")) {
-                if (index != 0) try v.deleteColumn(index - 1);
-                return;
-            }
-            return v.selectedCommand(w, needle);
         }
         if (index == 0 and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
         if (index == 0 and v.warning.len != 0 and !eq(v.warning, "Dirty")) {
@@ -2119,6 +2119,38 @@ const View = struct {
             i += 1;
         }
     }
+    fn execRune(text: Str) bool {
+        const rune = (@import("utf.zig").decode(text) orelse return false).value;
+        if (rune >= 128) return rune > 0xa0;
+        const c: u8 = @intCast(rune);
+        return word(c) or std.mem.findScalar(u8, ".-+/@<|>", c) != null;
+    }
+    fn executionRange(text: Str, selection: Range, where: Range) Range {
+        if (where.start != where.end) return where;
+        if (selection.start < selection.end and selection.start <= where.start and where.start <= selection.end) return selection;
+        var r = where;
+        while (r.start != 0) {
+            const prev = previous(text, r.start);
+            if (!execRune(text[prev..])) break;
+            r.start = prev;
+        }
+        while (r.end < text.len and execRune(text[r.end..])) r.end = advance(text, r.end, 1);
+        return r;
+    }
+    fn commandWord(text: Str) Str {
+        const line = std.mem.trimStart(u8, text, " \t\r\n");
+        return line[0 .. std.mem.findAny(u8, line, " \t\r\n") orelse line.len];
+    }
+    // Only local B2 gestures enter this path. Copy the selection before
+    // executing it, since Edit may change its own command text.
+    fn submitLocal(v: *View, w: *Window, prompt: Prompt, text: Str) !void {
+        try v.requestEntry(prompt, text);
+        defer v.prompt = .none;
+        v.warning = "";
+        v.submitEntry(w) catch |err| {
+            v.warning = @errorName(err);
+        };
+    }
     fn builtin(text: Str) bool {
         var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
@@ -2166,13 +2198,14 @@ const View = struct {
             } else if (eq(arg, "on") or eq(arg, "off")) w.indent = eq(arg, "on") else v.warning = "Indent on, off, ON or OFF";
             return;
         }
-        if (eq(cmd, "Edit")) return v.requestEntry(.edit, arg);
-        if (eq(cmd, "Look")) return v.requestEntry(.look, arg);
+        if (eq(cmd, "Run")) return v.requestEntry(.run, arg);
+        if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
+        if (eq(cmd, "Look")) return v.submitLocal(w, .look, arg);
         if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
         if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
             v.warning = @errorName(err);
         };
-        return v.requestEntry(.run, text);
+        return v.submitLocal(w, .run, text);
     }
     fn sendSelection(v: *View, w: *Window) !void {
         // Acme Send pastes into the same window at EOF.
@@ -2213,9 +2246,9 @@ const View = struct {
         if (eq(cmd, "Open")) return v.key(15);
         if (eq(cmd, "Dump")) return v.requestEntry(.dump, "");
         if (eq(cmd, "Run")) return v.key(18);
-        if (eq(cmd, "Edit")) return v.key(5);
+        if (eq(cmd, "Edit")) return v.requestEntry(.edit, "");
         if (eq(cmd, "Look")) {
-            if (w.dot.start == w.dot.end) return v.key(6);
+            if (w.dot.start == w.dot.end) return v.requestEntry(.look, "");
             search(w, w.doc.body.items[w.dot.start..w.dot.end], w.dot.end) catch |err| {
                 v.warning = @errorName(err);
             };
@@ -2400,17 +2433,25 @@ const View = struct {
             }
         }
     }
-    fn vertical(text: Str, pos: usize, down: bool) usize {
-        const start = if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
-        const column = runes(text[start..pos]);
-        const next = if (down) blk: {
-            const stop = std.mem.findScalar(u8, text[pos..], '\n') orelse return text.len;
-            break :blk pos + stop + 1;
-        } else if (start == 0) return 0 else if (std.mem.findScalarLast(u8, text[0 .. start - 1], '\n')) |i| i + 1 else 0;
-        const line = text[next..];
-        const end = std.mem.findScalar(u8, line, '\n') orelse line.len;
-        const limit = if (end != line.len and end > 0 and line[end - 1] == '\r') end - 1 else end;
-        return next + advance(line[0..limit], 0, column);
+    // Positions are UTF-8 byte offsets. Treat a CRLF pair as a single
+    // line break even when traversing backwards from a blank line.
+    fn lineEdge(text: Str, pos: usize, end: bool) usize {
+        if (!end) return if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
+        const stop = pos + (std.mem.findScalar(u8, text[pos..], '\n') orelse return text.len);
+        return if (stop > pos and text[stop - 1] == '\r') stop - 1 else stop;
+    }
+    fn eraseStart(text: Str, pos: usize, k: u32) usize {
+        if (pos == 0 or text[pos - 1] == '\n') return cursorLeft(text, pos);
+        if (k == 21) return lineEdge(text, pos, false);
+        // Ctrl-W skips punctuation, then consumes one alphanumeric run.
+        var at = pos;
+        var found = false;
+        while (at > 0 and text[at - 1] != '\n') {
+            const prev = cursorLeft(text, at);
+            if (word(text[prev])) found = true else if (found) break;
+            at = prev;
+        }
+        return at;
     }
     fn requestEntry(v: *View, prompt: Prompt, name: Str) !void {
         v.entry.clearRetainingCapacity();
@@ -2523,7 +2564,11 @@ const View = struct {
         const selection = if (in_tag) w.tag_dot else w.dot;
         var lo = where.start;
         var hi = where.end;
-        if (lo == hi) {
+        if (!lookup) {
+            const r = executionRange(text, selection, where);
+            lo = r.start;
+            hi = r.end;
+        } else if (lo == hi) {
             if (selection.start <= lo and lo < selection.end) {
                 lo = selection.start;
                 hi = selection.end;
@@ -2547,7 +2592,7 @@ const View = struct {
             if (lookup) {
                 if (w.isdir and !in_tag) flags |= 4;
             } else {
-                if (builtin(needle)) flags |= 1;
+                if (builtin(commandWord(needle))) flags |= 1;
             }
             const expanded = lo != where.start or hi != where.end;
             const start = runes(text[0..where.start]);
@@ -2576,14 +2621,17 @@ const View = struct {
                     return v.selectedCommand(w, line.written());
                 }
                 try @import("flags.zig").quote(&line.writer, argtext);
-                return v.requestEntry(.run, line.written());
+                return v.submitLocal(w, .run, line.written());
             }
-            if (external and (eq(needle, "Run") or eq(needle, "Send"))) return;
-            if (!external and (where.start != where.end or (selection.start == lo and selection.end == hi))) {
-                const selected = std.mem.trimEnd(u8, needle, "\r\n");
-                if (std.mem.findAny(u8, selected, " \t") != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.selectedCommand(w, selected);
+            if (external) {
+                // A 9P client may replay a built-in, but may not launch
+                // jobs, inject arguments or synthesize an Edit submission.
+                if (!builtin(needle) or eq(needle, "Run") or eq(needle, "Send")) return;
+                return v.execute(w, needle);
             }
-            return v.execute(w, needle);
+            const selected = std.mem.trim(u8, needle, " \t\r\n");
+            if (selected.len == 0 or std.mem.findAny(u8, selected, "\r\n\x00") != null) return;
+            return v.selectedCommand(w, selected);
         }
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
@@ -2834,8 +2882,8 @@ const View = struct {
                 if (arg.len != 0 and arg[0] == '<') return Command.start(h, w, arg, null, script[0]);
                 return v.editFiles(w, script[0], arg);
             }
-            // Only explicit confirmation in this GUI prompt can launch a
-            // filter. Event replies and the in-memory evaluator cannot.
+            // Local B2 selections and submitted GUI prompts can launch
+            // filters. Event replies and the in-memory evaluator cannot.
             var arena = std.heap.ArenaAllocator.init(h.a);
             defer arena.deinit();
             if (try @import("sam.zig").editorIO(arena.allocator(), h.a, w.doc.body.items, w.dot, v.entry.items)) |filter| {
@@ -2896,7 +2944,7 @@ const View = struct {
         if (v.tagging) {
             v.clampTag(text);
             selection = dot.*;
-            if (k == 1 or k == 0xf100 + 'a') {
+            if (k == 2 or k == 0xf100 + 'a') {
                 dot.* = .{ .start = 0, .end = text.len };
                 v.cursor = text.len;
                 return;
@@ -2939,7 +2987,20 @@ const View = struct {
                 v.prompt = .none;
                 return;
             },
-            21 => return v.changeEntry(w, 0, text.len, ""),
+            1, 5 => {
+                const at = if (selection.start != selection.end) selection.start else v.cursor;
+                v.cursor = lineEdge(text, at, k == 5);
+                if (editing_tag) dot.* = zero;
+                return;
+            },
+            21, 23 => {
+                if (selection.start != selection.end) return v.changeEntry(w, selection.start, selection.end, "");
+                return v.changeEntry(w, eraseStart(text, v.cursor, k), v.cursor, "");
+            },
+            0xf00e, 0x80 => {
+                if (editing_tag and v.header == null) w.tag_expanded = k == 0x80;
+                return;
+            },
             0xf011 => {
                 v.cursor = previous(text, v.cursor);
                 return;
@@ -3107,6 +3168,7 @@ const View = struct {
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         v.sweep = null;
+        v.header_sweep = null;
         const w = try v.current();
         v.warning = "";
         if (v.prompt != .none or v.tagging) return v.editEntry(w, k);
@@ -3115,7 +3177,7 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
-            1, 0xf100 + 'a' => {
+            2, 0xf100 + 'a' => {
                 w.dot = .{ .start = 0, .end = text.len };
                 v.selection_owner = w.id;
             },
@@ -3134,10 +3196,10 @@ const View = struct {
                 };
                 if (data.len != 0) try v.paste(w, where, data);
             },
-            25, 26, 0xf100 + 'z' => try w.history(v.host, k == 25),
+            25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
             18 => return v.requestEntry(.run, ""),
-            5 => return v.requestEntry(.edit, ""),
-            6, 0xf100 + 'f' => return v.requestEntry(.look, ""),
+            7 => return v.requestEntry(.edit, ""),
+            6, 12, 0xf100 + 'f' => return v.requestEntry(.look, ""),
             15, 0xf100 + 'o' => return v.requestEntry(.open, ""),
             19, 0xf100 + 's' => {
                 if (w.name_len == 0) return v.requestEntry(.put, "");
@@ -3151,14 +3213,19 @@ const View = struct {
                 _ = try v.newWindow();
                 return;
             },
-            23 => {
+            16 => {
                 v.cycle();
                 return;
             },
             0xf00f, 0xf013 => return v.scroll(w, k == 0xf013, null),
-            0xf011, 0xf012, 0xf00d, 0xf018, 0xf00e, 0x80 => {
+            0xf00e, 0x80 => {
+                const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
+                const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
+                return v.scroll(w, k == 0x80, lines / 3);
+            },
+            0xf011, 0xf012, 0xf00d, 0xf018, 1, 5 => {
                 const pos = switch (k) {
-                    0xf00e, 0x80 => vertical(text, where.start, k == 0x80),
+                    1, 5 => lineEdge(text, where.start, k == 5),
                     0xf011 => cursorLeft(text, where.start),
                     0xf012 => cursorRight(text, where.end),
                     0xf00d => @as(usize, 0),
@@ -3167,13 +3234,13 @@ const View = struct {
                 w.dot = .{ .start = pos, .end = pos };
             },
             10 => try v.insertBreak(w, where),
-            8, 127, 21, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
+            8, 127, 21, 23, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (k == 8 or k == 127) {
                     if (where.start == where.end) {
                         if (k == 8) where.start = cursorLeft(text, where.start) else where.end = cursorRight(text, where.end);
                     }
-                } else if (k == 21) {
-                    while (where.start != 0 and text[where.start - 1] != '\n') where.start -= 1;
+                } else if (k == 21 or k == 23) {
+                    if (where.start == where.end) where.start = @max(@min(where.start, w.origin), eraseStart(text, where.start, k));
                 } else try @import("utf.zig").write(&writer, @intCast(k));
                 try w.replace(v.host, where, writer.buffered());
             },
@@ -3460,6 +3527,37 @@ const View = struct {
         while (hi < text.len and word(text[hi])) hi += 1;
         return .{ .start = lo, .end = hi };
     }
+    fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
+        const s = v.header_sweep.?;
+        const w = v.host.get(s.id);
+        const state = &v.host.headers[s.index];
+        const text = state.contents(s.index);
+        if (w == null or s.index > v.ncol or m.buttons & ~@as(u32, 2) != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
+            v.header_sweep = null;
+            v.chord = m.buttons != 0;
+            return;
+        }
+        if (m.buttons == 0) {
+            v.header_sweep = null;
+            const range = executionRange(text, state.dot, .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) });
+            const needle = std.mem.trim(u8, text[range.start..range.end], " \t\r\n");
+            if (needle.len == 0) return;
+            if (s.index != 0) v.selected = s.index - 1;
+            // Row and column tags have no owning window. In an empty
+            // column the layout owner may belong to another column.
+            const command = needle[0 .. std.mem.findAny(u8, needle, " \t") orelse needle.len];
+            if (eq(command, "Del") or eq(command, "Delete")) return;
+            if (eq(command, "Delcol")) {
+                if (s.index != 0) try v.deleteColumn(s.index - 1);
+                return;
+            }
+            return v.selectedCommand(w.?, needle);
+        }
+        const band: Band = if (s.index == 0) .row else .column;
+        const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
+        const rect = v.area(i, band, w.?);
+        return v.tag(i, band, w.?, draw.Pt(std.math.clamp(m.x, rect.min.x + gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+    }
     fn sweepMouse(v: *View, m: XWindow.Mouse) !void {
         const s = v.sweep.?;
         const w = v.host.get(s.id) orelse {
@@ -3516,6 +3614,7 @@ const View = struct {
             return;
         }
         if (v.drag != null) return v.dragTag(m);
+        if (v.header_sweep != null) return v.headerSweepMouse(m);
         if (v.sweep != null) return v.sweepMouse(m);
         if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
         if (pressed != 0) {
@@ -3735,14 +3834,16 @@ test "Acme Unicode movement, forward delete, clip and branching undo" {
     defer view.entry.deinit(a);
     defer view.clip.deinit(a);
     try w.replace(&h, zero, "ab\nλ🚀\nZ");
-    try view.key(0xf00e);
+    try view.key(0xf011);
+    try view.key(0xf011);
+    try view.key(0xf011);
     try t.expectEqual(5, w.dot.start);
     try view.key(127);
     try t.expectEqualStrings("ab\nλ\nZ", w.doc.body.items);
     try view.key(26);
     try t.expectEqualStrings("ab\nλ🚀\nZ", w.doc.body.items);
     try view.key(25);
-    try view.key(1);
+    try view.key(2);
     try view.key(24);
     try t.expectEqual(0, w.doc.body.items.len);
     try view.key(22);
@@ -3773,6 +3874,7 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.paint();
     try t.expectEqual(0x000099, v.target.pixel(draw.Pt(5, 2 * v.top + 5)));
     try v.mouse(.{ .buttons = 2, .x = 20, .y = 4, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 2 });
     try t.expectEqual(2, v.ncol);
     try v.key('B');
@@ -4000,7 +4102,8 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try t.expectEqualStrings("a\r\n  β\r\n  ", w.doc.body.items);
     try t.expectEqualStrings("KI0 6 0 6 a\r\n  β\nKI6 10 0 4 \r\n  \n", w.events.items);
     try v.key(26);
-    try v.key(0xf00e);
+    try v.key(1);
+    try v.key(0xf011);
     try t.expectEqual(1, w.dot.start);
     try v.key(0xf012);
     try t.expectEqual(3, w.dot.start);
@@ -4109,6 +4212,7 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     try t.expectEqual(1, dir.column);
     try t.expectEqual(0, v.stack(0).len);
     try v.mouse(.{ .buttons = 2, .x = 20, .y = v.top + 2, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 20, .y = v.top + 2, .time = 1 });
     try t.expectEqual(1, v.stack(0).len);
     try t.expectEqual(0, (try v.current()).column);
     try t.expectEqual(1, v.stack(1).len);
@@ -4133,6 +4237,11 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     const w = try v.newWindow();
     for (0..1000) |_| try w.doc.body.appendSlice(a, "x\r\n");
     w.dot = .{ .start = 3, .end = 4 };
+    try v.key(0x80);
+    try t.expectEqual(6, w.origin);
+    try v.key(0xf00e);
+    try t.expectEqual(0, w.origin);
+    try t.expectEqual(3, w.dot.start);
     try v.key(0xf013);
     try t.expectEqual(12, w.origin);
     try t.expectEqual(3, w.dot.start);
@@ -4164,7 +4273,7 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     defer v.clip.deinit(a);
     const w = try v.newWindow();
     try w.doc.body.appendSlice(a, "αλΩ\nλΩ\n");
-    try v.key(6);
+    try v.key(12);
     try v.key('λ');
     try v.key(10);
     try t.expectEqual(2, w.dot.start);
@@ -4247,7 +4356,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     try t.expectEqual(first, try v.current());
 }
 
-test "Acme command execution requires an explicit prompt submit and never follows 9P event replies" {
+test "Acme B2 submits local commands and never executes external 9P event replies" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -4264,7 +4373,8 @@ test "Acme command execution requires an explicit prompt submit and never follow
     try v.replay();
     try t.expectEqual(.none, v.prompt);
     try v.action(w, 'X', zero, false);
-    try t.expectEqual(.run, v.prompt);
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("NoCommandEnvironment", v.warning);
     try t.expectEqualStrings("echo hello", v.entry.items);
     try v.key(27);
     try t.expectEqual(0, h.active_commands);
@@ -4626,7 +4736,8 @@ test "Acme dragging across the file tag selects a command without executing on r
     try t.expectEqual(.none, v.prompt);
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 4 });
     try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 4 });
-    try t.expectEqual(.run, v.prompt);
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("NoCommandEnvironment", v.warning);
     try t.expectEqualStrings("echo λ", v.entry.items);
     try v.key(27);
     try t.expectEqual(0, h.active_commands);
@@ -4638,7 +4749,7 @@ test "Acme dragging across the file tag selects a command without executing on r
     try t.expectEqualStrings("λ" ++ View.file_text ++ "ψ", w.tag.items);
 }
 
-test "Acme row and column tag editing preserves body and prompts before running selections" {
+test "Acme row and column tag editing preserves body and runs on B2 release" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -4653,7 +4764,7 @@ test "Acme row and column tag editing preserves body and prompts before running 
     try v.mouse(.{ .buttons = 1, .x = View.gutter + 2, .y = 2, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = View.gutter + 2, .y = 2, .time = 2 });
     try t.expectEqual(0, v.header.?);
-    try v.key(1);
+    try v.key(2);
     for ([_]u32{ 'λ', ' ', 'N', 'e', 'w', 'c', 'o', 'l' }) |k| try v.key(k);
     try v.paint();
     try t.expectEqualStrings("λ Newcol", h.headers[0].contents(0));
@@ -4665,12 +4776,14 @@ test "Acme row and column tag editing preserves body and prompts before running 
     try v.mouse(.{ .buttons = 1, .x = cx, .y = v.top + 2, .time = 5 });
     try v.mouse(.{ .buttons = 0, .x = cx, .y = v.top + 2, .time = 6 });
     try t.expectEqual(2, v.header.?);
-    try v.key(1);
+    try v.key(2);
     for ("echo pending") |c| try v.key(c);
-    try v.key(1);
+    try v.key(2);
     try v.paint();
     try v.mouse(.{ .buttons = 2, .x = cx, .y = v.top + 2, .time = 7 });
-    try t.expectEqual(.run, v.prompt);
+    try v.mouse(.{ .buttons = 0, .x = cx, .y = v.top + 2, .time = 7 });
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("NoCommandEnvironment", v.warning);
     try t.expectEqualStrings("echo pending", v.entry.items);
     try t.expectEqual(0, h.active_commands);
     try v.key(27);
@@ -4827,8 +4940,8 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     try v.execute(w, "Tab");
     try t.expectEqualStrings("/mnt/acme/1/\n: Tab 3\n", h.get(h.error_window.?).?.doc.body.items);
     try v.selectedCommand(w, "Edit ,s/λ/x/");
-    try t.expectEqual(.edit, v.prompt);
-    try t.expectEqualStrings(",s/λ/x/", v.entry.items);
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("  x\r\n  ", w.doc.body.items);
     try t.expectEqual(0, h.active_commands);
 }
 
@@ -4970,7 +5083,8 @@ test "middle button sweeps command text and cancels on a right chord or a concur
         if (index == 2) try w.write(&h, .body, "!");
         try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 4 });
         if (index == 1) {
-            try t.expectEqual(.run, v.prompt);
+            try t.expectEqual(.none, v.prompt);
+            try t.expectEqualStrings("NoCommandEnvironment", v.warning);
             try t.expectEqualStrings("echo λ", v.entry.items);
             try v.key(27);
         }
@@ -4998,7 +5112,7 @@ test "middle-left Acme chord supplies a selection from another file and its rune
     const src = try v.newWindow();
     try src.rename(a, "dir/ψ");
     try src.write(&h, .body, "λ's");
-    try v.key(1);
+    try v.key(2);
     const dst = try v.newWindow();
     try dst.write(&h, .tag, "echo ");
     const x = View.gutter + try font.stringWidth(View.file_text) + 1;
@@ -5012,7 +5126,8 @@ test "middle-left Acme chord supplies a selection from another file and its rune
         try t.expectEqual(0, dst.events.items.len);
         try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 4 });
         if (index == 0) {
-            try t.expectEqual(.run, v.prompt);
+            try t.expectEqual(.none, v.prompt);
+            try t.expectEqualStrings("NoCommandEnvironment", v.warning);
             try t.expectEqualStrings("echo 'λ''s'", v.entry.items);
             try t.expectEqual(0, h.active_commands);
             try v.key(27);
@@ -5752,4 +5867,48 @@ test "Acme window drops split the landing pane, reorder within a column and flic
     try t.expectEqual(three.id, v.columns[0]);
     try t.expectEqual(draw.Pt(406, v.slot(1, one).min.y + @divTrunc(font.height, 2)), v.warp.?);
     try v.paint();
+}
+
+test "Acme Ctrl-A E W U edit UTF-8 lines in the body and tags" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "a\r\nβ zip_π!?\r\nnext");
+    w.dot = .{ .start = 6, .end = 7 };
+    try v.key(1);
+    try t.expectEqual(3, w.dot.start);
+    try v.key(5);
+    try t.expectEqual("a\r\nβ zip_π!?".len, w.dot.start);
+    try v.key(23);
+    try t.expectEqualStrings("a\r\nβ \r\nnext", w.doc.body.items);
+    try v.key(21);
+    try t.expectEqualStrings("a\r\n\r\nnext", w.doc.body.items);
+    try v.key(23);
+    try t.expectEqualStrings("a\r\nnext", w.doc.body.items);
+    try v.key(7);
+    try t.expectEqual(.edit, v.prompt);
+    try v.key(27);
+    try v.key(12);
+    try t.expectEqual(.look, v.prompt);
+    try v.key(27);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    for (" foo") |c| try v.key(c);
+    try v.key(1);
+    try t.expectEqual(0, v.cursor);
+    try v.key(5);
+    try t.expectEqual(w.tag.items.len, v.cursor);
+    try v.key(23);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, " "));
+    try v.key(0xf00e);
+    try t.expect(!w.tag_expanded);
+    try v.key(0x80);
+    try t.expect(w.tag_expanded);
 }
