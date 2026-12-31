@@ -1518,6 +1518,9 @@ const Host = struct {
             const out = try h.create(name);
             out.column = h.visible_columns -| 1;
             out.file_menu = false;
+            // errorwin1 uses coladd at the bottom of the last column,
+            // independent of the current selection.
+            if (h.editor) |v| v.placeFile(out, out.column, null);
             break :blk out;
         };
         h.error_window = w.id;
@@ -3403,6 +3406,11 @@ const View = struct {
             rect.max.y = rect.min.y + height - 1;
             // winresize keeps the pointer in the same Text when a tag
             // gains or loses rows. Explicit look and drag targets win.
+            // coladd targets the first body row before winsetname.
+            // A long name can already have wrapped by the first paint.
+            if (w.last_slot == null and v.warp != null and draw.eqpt(v.warp.?, v.newPointer(slot_rect.min))) {
+                v.warp.?.y = rect.max.y + 3;
+            }
             if (v.pointer) |pt| {
                 if (v.warp == null and height != w.tag_height and w.last_slot != null and
                     draw.ptinrect(pt, w.last_slot.?) and draw.ptinrect(pt, slot_rect))
@@ -5462,10 +5470,10 @@ const View = struct {
         if (v.pointer) |pt| {
             if (draw.ptinrect(pt, v.target.r)) v.saved_pointer = .{ .id = w.id, .point = pt };
         }
-        if (v.buttons == 0) {
-            const origin = v.slot(column, w).min;
-            v.warp = draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
-        }
+        if (v.buttons == 0) v.warp = v.newPointer(v.slot(column, w).min);
+    }
+    fn newPointer(v: *View, origin: draw.Point) draw.Point {
+        return draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
     }
     fn usedLines(v: *View, member: *Window, body: draw.Rectangle) i32 {
         var f = v.bodyFrame(member, body) catch return @divTrunc(draw.Dy(body), v.bodyFont(member).height);
@@ -6201,7 +6209,13 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     defer view.clip.deinit(a);
     view.initialLayout(start_directory);
     h.editor = &view;
-    defer h.editor = null;
+    defer {
+        // Commands may still complete and write to +Errors after the
+        // service stops. Detach the view before releasing its images.
+        h.mutex.lockUncancelable(io);
+        h.editor = null;
+        h.mutex.unlock(io);
+    }
     // Try the same namespace lookup as the 9P client. A Windows desktop
     // can still edit files without a namespace or Unix socket support.
     var listener = post.listen(io, a, h.user, env, "acme") catch |err| {
