@@ -14,21 +14,27 @@ pub fn execute(io: std.Io, env: *const std.process.Environ.Map, argv: []const St
 
 pub fn reorder(a: std.mem.Allocator, old: Str, bin: Str, unix: bool) !Str {
     var parts: std.ArrayList(Str) = .empty;
-    if (!unix) try parts.append(a, bin);
+    if (!unix) {
+        // bin/9 and bin/9.rc only inspect the first component. Later
+        // occurrences and empty components are significant to the caller.
+        var components = std.mem.splitScalar(u8, old, path.delimiter);
+        if (std.mem.eql(u8, components.first(), bin)) return a.dupe(u8, old);
+        return std.mem.join(a, &.{path.delimiter}, &.{ bin, old });
+    }
     var dirs = std.mem.splitScalar(u8, old, path.delimiter);
     while (dirs.next()) |dir| {
         if (!std.mem.eql(u8, dir, bin)) try parts.append(a, dir);
     }
-    if (unix) try parts.append(a, bin);
+    try parts.append(a, bin);
     return std.mem.join(a, &.{path.delimiter}, parts.items);
 }
 
-pub fn external(init: std.process.Init, argv0: Str, args: []const [:0]const u8, unix: bool) !u8 {
-    if (args.len == 0) return 0;
+pub fn prepare(init: std.process.Init, argv0: Str, unix: bool) !void {
     const a = init.arena.allocator();
     const env = init.environ_map;
     const io = init.io;
     const configured = env.get("PLAN9") orelse "";
+    if (unix and configured.len == 0) return;
     const root = if (configured.len != 0) configured else blk: {
         const bin = std.process.executableDirPathAlloc(io, a) catch path.dirname(argv0) orelse ".";
         break :blk try path.resolve(a, &.{ bin, ".." });
@@ -38,6 +44,15 @@ pub fn external(init: std.process.Init, argv0: Str, args: []const [:0]const u8, 
     const old = env.get("PATH") orelse "";
     const adjusted = try reorder(a, old, bin, unix);
     try env.put("PATH", adjusted);
+}
+
+pub fn external(init: std.process.Init, argv0: Str, args: []const [:0]const u8, unix: bool) !u8 {
+    if (args.len == 0) return 0;
+    const a = init.arena.allocator();
+    const env = init.environ_map;
+    const io = init.io;
+    try prepare(init, argv0, unix);
+    const adjusted = env.get("PATH") orelse "";
     const argv = try a.alloc(Str, args.len);
     for (args, 0..) |arg, i| argv[i] = arg;
     // Spawn searches the parent PATH, so resolve the adjusted order first.
@@ -69,6 +84,9 @@ test "move the Plan 9 bin directory without duplicating it" {
     defer arena.deinit();
     const sep = &[_]u8{path.delimiter};
     const old = try std.mem.join(arena.allocator(), sep, &.{ "p", "u", "p", "local" });
+    try std.testing.expectEqualStrings(old, try reorder(arena.allocator(), old, "p", false));
+    const prepend = try std.mem.join(arena.allocator(), sep, &.{ "local", old });
+    try std.testing.expectEqualStrings(prepend, try reorder(arena.allocator(), old, "local", false));
     const next = try reorder(arena.allocator(), old, "p", true);
     try std.testing.expectEqualStrings(try std.mem.join(arena.allocator(), sep, &.{ "u", "local", "p" }), next);
 }

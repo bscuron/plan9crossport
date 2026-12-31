@@ -53,3 +53,11 @@ do
     "$bin/rc" -c "$script" >out 2>&1
     cmp ref out || { echo "$script"; cat ref out; exit 1; }
 done
+for launcher in 9 9.rc; do
+    root=$tmp/plan
+    original=/bin:$root/bin:/usr/bin
+    result=$(PLAN9=$root PATH="$original" "$bin/$launcher" rc -c 'echo $PLAN9 $PATH')
+    test "$result" = "$root $root/bin:$original"
+    result=$(PLAN9=$root PATH="$root/bin:$original" "$bin/$launcher" rc -c 'echo $PATH')
+    test "$result" = "$root/bin:$original"
+done
