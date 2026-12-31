@@ -201,7 +201,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/mkfile` | 1 | Pending |
 | `src/cmd/mnihongo` | 4 | Pending |
 | `src/cmd/mntgen.c` | 1 | Pending |
-| `src/cmd/mpm` | 12 | Pending |
+| `src/cmd/mpm` | 12 | Partial (auxpm single-column composition, floating blocks, column balancing and debugging pending) |
 | `src/cmd/mtime.c` | 1 | Partial |
 | `src/cmd/namespace.c` | 1 | Partial (explicit namespace required on Windows) |
 | `src/cmd/ndb` | 22 | Pending |
