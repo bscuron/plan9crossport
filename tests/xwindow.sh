@@ -125,6 +125,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xkey.window=w;
                     e.xkey.keycode=XKeysymToKeycode(d,'a');
                     if(argc<4) XSendEvent(d,w,False,KeyPressMask,&e);
+                    if(acme && !strcmp(argv[1],"type")){ XSync(d,False); return 0; }
                     e.xbutton.type=ButtonPress;
                     e.xbutton.x=acme?atoi(argv[2]):4;
                     e.xbutton.y=argc>=4?atoi(argv[3]):acme?39:7;
@@ -244,7 +245,14 @@ with tempfile.TemporaryDirectory() as root:
             time.sleep(.02)
         assert edited==tag+"z",edited
         assert subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])==b""
-        subprocess.run([sys.argv[2],"acme",str(16+9*tag.index("Font")+2)],check=True)
+        subprocess.run([sys.argv[1],"9p","write","acme/1/tag"],input=b" Font ",check=True)
+        subprocess.run([sys.argv[2],"type"],check=True)
+        for _ in range(100):
+            tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
+            if " Undo Put |" in tag: break
+            time.sleep(.02)
+        assert " Del Snarf Undo Put |" in tag,tag
+        subprocess.run([sys.argv[2],"acme",str(16+9*tag.index("Font")+2),"39"],check=True)
         for _ in range(100):
             body=subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])
             if body==b"a" and ctl()==[b"/mnt/font/Fixed/30a/font",b"90"]: break
@@ -280,7 +288,7 @@ with tempfile.TemporaryDirectory() as root:
         lines=b"test\n"*200
         for leaf,data in (("body",lines),("addr",b"200"),("ctl",b"dot=addr\nshow\n")):
             subprocess.run([sys.argv[1],"9p","write",path+leaf],input=data,check=True)
-        subprocess.run([sys.argv[2],"acme","142"],check=True)
+        subprocess.run([sys.argv[2],"type"],check=True)
         for _ in range(100):
             body=subprocess.check_output([sys.argv[1],"9p","read",path+"body"])
             if body==lines[:-5]+b"a": break

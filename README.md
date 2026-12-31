@@ -340,8 +340,10 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Left-click a file square to grow the window. Middle-click to leave
   only the other tags visible or right-click to fill the column.
   Left-click the square again to bring back the other windows.
-- **Tags.** Click in the top row, in a column tag or after the vertical bar
-  in a file tag to edit its commands. Dump preserves these changes.
+- **Tags.** Click anywhere in a row, column or file tag to edit it.
+  Each tag and body retains its own cursor or selection. Edit the path
+  directly in the file tag. Acme updates the commands before the vertical
+  bar as the file changes. Keep custom commands after the bar.
   File tags and customized row and column tags wrap as you type or resize a column.
   Drag to select text, then type to replace it or middle-click a selected
   command. In a file tag or body, drag with the middle button to select
@@ -351,7 +353,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   both. The selection may come from another file. External commands
   without an event client require confirmation in Run.
   Press Enter or Escape while editing the tag to return to the body.
-  Click the file name to edit its path in the top row.
+  The blue square marks a modified file. Acme adds `Undo`, `Redo` and
+  `Put` to the tag when available. A discard warning appears in `+Errors`.
+  Repeat the command to discard the edits, or use `Put` to save first.
 - **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle
   buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
   press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
@@ -420,14 +424,20 @@ Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
 Press Escape in 9term to hold typed input. The active frame turns dark
 blue. Press Escape again to send complete lines and resume normal input.
-The `-term` option sets a different command line. **Move**, **Reshape**, **Hide** and **Delete** first
-ask you to pick a window with the right button. Delete requests a normal
-application close. The most recently hidden window appears first below Hide.
+The `-term` option sets a different command line.
+
+For **Move**, press the right button inside the window and keep it held
+while dragging to the new location. For **Reshape**, click and release
+the right button on the same window, then draw its new rectangle with a
+second right-button drag. **Hide** and **Delete** also use a right click to
+pick the target. Delete requests a normal application close. The most recently hidden window appears first below Hide.
 To move a window to another virtual desktop, hide it, switch desktops and
 choose its title from the right-button menu.
 The menu remembers your last selection. Drag a border with the right button
 to move the window, or with the left or middle button to resize it.
 A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
+On Windows, start `rio -live` to resize the application as you drag a border.
+Press Escape during the drag to restore the original bounds.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel. Scrolling stops at the first and last desktop.
 When you return, rio restores focus to the last active window if it is still
@@ -998,7 +1008,11 @@ This uses its own authenticated Xvfb display and temporary Wine prefix.
 A small X11 helper acknowledges Wine window requests on that display.
 The test creates two 9term windows, checks rc list expansion in each,
 moves and resizes them, then sweeps a third terminal over the first.
-It verifies the four-pixel preview outlines and active frame colors,
+It checks every pixel of the red outline during border drags, menu Move,
+Reshape and New. A separate process samples an unobstructed point inside
+the first terminal to detect flashes when opening the menu and another
+terminal. Set `RIO_TEST_LIVE=1` to check client reflow during resize.
+The test verifies active frame colors,
 hides the third terminal, compares every exposed pixel and restores it.
 XFixes records the cursor separately. The test checks that hovering over
 active and inactive terminals keeps the desktop arrow and hotspot.
@@ -1024,7 +1038,7 @@ python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
 python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
 ```
 
-Open `zig-out/rio.html` for side-by-side and difference views of 23 stages.
+Open `zig-out/rio.html` for side-by-side and difference views of 27 stages.
 The report includes the RGB mismatch count and bounding box at each step.
 Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
 the result. To compare with the same X11 Lucida Typewriter Bold font,
@@ -1040,7 +1054,7 @@ itself. The Windows test also opens New in terminal text. Before comparing
 Hide and restore, the reference test sets the third terminal’s X11 icon
 label to `9term` to match Windows and keep the temporary path and hostname
 out of the menu. Both tests capture the actual menu pixels. XFixes captures the
-New, drawing and window selection cursors separately. The comparison
+New, drawing, selection, drag and eight directional border cursors separately. The comparison
 checks visible pixels relative to each hotspot, ignoring transparent
 padding around the Win32 cursor. The Win32 smoke test checks the cursor
 handle separately.

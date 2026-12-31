@@ -387,3 +387,48 @@ test "installed sam resizes and saves addressed edits without an explicit displa
 test {
     _ = @import("winzone.zig");
 }
+
+test "Acme inline path editing, modified square and Put on Windows" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = "" });
+    const old = try tmp.dir.realPathFileAlloc(io, "old", t.allocator);
+    defer t.allocator.free(old);
+    const file = "inline δ.txt";
+    const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(old).?, file });
+    defer t.allocator.free(path);
+    const units = try std.unicode.wtf8ToWtf16LeAlloc(t.allocator, path);
+    defer t.allocator.free(units);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-f", "/mnt/font/Fixed/15/font", old } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try editorWindow(editor.id.?, "acme");
+    _ = try acmeBodyY(h, editor.id.?);
+    try t.expect(PostMessageW(h, 0x201, 1, 18 | (37 << 16)) != 0);
+    try t.expect(PostMessageW(h, 0x202, 0, 18 | (37 << 16)) != 0);
+    try t.expect(PostMessageW(h, 0x102, 1, 0) != 0);
+    for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
+    for ([_]u16{ 27, 'Z' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for (0..100) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 5, 37) == 0x990000) break;
+    } else return error.MissingModifiedSquare;
+    try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "Z", "inline filename Put");
+    for (0..100) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 5, 37) == 0xffffea) break;
+    } else return error.StaleModifiedSquare;
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 5000));
+    try t.expect((try editor.wait(io)).success());
+}

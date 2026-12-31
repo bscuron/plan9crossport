@@ -121,7 +121,7 @@ def watch_pixel(display, pipe, x, y):
     lib.XGetImage.restype = C.POINTER(XImage)
     pipe.send(True)
     samples = 0
-    while not pipe.poll(.001):
+    while not pipe.poll(0):
         raw = lib.XGetImage(d, root, x, y, 1, 1, C.c_ulong(-1), 2)
         check(raw, "Cannot sample private display")
         rgb = lib.XGetPixel(raw, 0, 0) & 0xffffff
@@ -193,7 +193,7 @@ class Screen:
                     data.append(alpha)
             # Win32 pads 16px cursors to the system cursor size. Compare
             # visible pixels relative to the hotspot, ignoring empty margins.
-            if name in ("aim", "box", "target") or name.startswith("border-"):
+            if name in ("aim", "box", "target", "05-moving", "06-resizing", "06-menu-moving", "06-middle-resizing") or name.startswith("border-"):
                 visible = [f"{x-cur.xhot} {y-cur.yhot} {cur.pixels[y*w+x]:08x}\n"
                            for y in range(h) for x in range(w) if cur.pixels[y*w+x] >> 24]
                 check(visible, f"Empty {name} cursor")
@@ -250,6 +250,8 @@ class Screen:
                   f"{preview}: drag from {start} missed endpoint or lost button {button}, got {end}")
             if preview == "02-sweep-first":
                 self.pointer("box")
+            if preview in ("05-moving", "06-resizing", "06-menu-moving", "06-middle-resizing"):
+                self.pointer(preview)
             shot = self.snapshot(preview)
             # XSync on the input connection cannot flush the manager's drawing.
             # Keep the button down for at most another half second if the
@@ -323,6 +325,13 @@ class Screen:
 
 
 def check_outline(shot, x, y, w, h):
+    red = bytes.fromhex("dd0000")
+    for row in range(h):
+        line = shot.row(x, y + row, w)
+        if row < 4 or row >= h - 4:
+            check(line == red * w, f"Obscured horizontal outline at {x},{y + row}")
+        else:
+            check(line[:12] == line[-12:] == red * 4, f"Obscured vertical outline at y={y + row}")
     # Sample perpendicular to each edge, including one pixel either side.
     for edge_x, edge_y, dx, dy in ((x, y + h // 2, 1, 0), (x + w - 1, y + h // 2, -1, 0),
                                    (x + w // 2, y, 0, 1), (x + w // 2, y + h - 1, 0, -1)):
@@ -344,6 +353,7 @@ def border_cursors(screen, x, y, w, h):
                          ("se", w-2, h-12), ("s", w//2, h-2), ("sw", 12, h-2),
                          ("w", 2, h//2), ("nw", 2, 12)):
         screen.move(x + dx, y + dy)
+        time.sleep(.08)
         screen.pointer("border-" + name)
     screen.move(x + 200, y + 180)
 
@@ -371,6 +381,9 @@ def exercise(screen, rio, env, wine, font):
     # A predictable, private working directory keeps host paths off screen.
     cwd = Path(env["WINEPREFIX"]) / "drive_c"
     command = [wine, str(rio), "-virtuals", "2"]
+    live = os.environ.get("RIO_TEST_LIVE") == "1"
+    if live:
+        command.append("-live")
     grey = os.environ.get("RIO_TEST_GREY") == "1"
     if grey:
         command.append("-grey")
@@ -443,15 +456,38 @@ def exercise(screen, rio, env, wine, font):
     moved = screen.snapshot("05-moved")
     check_frame(moved, 60, 200, 570, 410, True)
     check_frame(moved, 655, 215, 570, 410, False)
+    if live:
+        screen.move(628, 390)
+        screen.button(1, True)
+        screen.move(500, 390)
+        time.sleep(.4)
+        shrink = screen.snapshot("live-shrink")
+        check_outline(shrink, 60, 200, 440, 410)
+        check(shrink.color(555, 365) == desktop.color(555, 365), "Resize did not expose desktop")
+        screen.escape()
+        check_frame(screen.snapshot("live-escape"), 60, 200, 570, 410, True)
+        screen.button(1, False)
+        check_frame(screen.snapshot("escape-release"), 60, 200, 570, 410, True)
     resizing = screen.drag(1, 1223, 434, -65, 0, "06-resizing")
     check_outline(resizing, 655, 215, 503, 410)
     check_frame(resizing, 60, 200, 570, 410, True)
     resized = screen.snapshot("06-resized")
     check_frame(resized, 60, 200, 570, 410, False)
     check_frame(resized, 655, 215, 503, 410, True)
-    # The previous selection opens under the pointer. Each menu row
-    # is 16 pixels high. Drag from New to Reshape, then pick the first terminal.
-    screen.drag(3, 950, 100, 0, 16)
+    # The previous selection opens under the pointer. Choose Move, then
+    # drag from inside the client, keeping button 3 down through the move.
+    screen.drag(3, 950, 100, 0, 32)
+    moving = screen.drag(3, 310, 370, -20, -40, "06-menu-moving")
+    check_outline(moving, 40, 160, 570, 410)
+    check_frame(screen.snapshot("06-menu-moved"), 40, 160, 570, 410, True)
+    middle = screen.drag(2, 370, 568, 0, -80, "06-middle-resizing")
+    check_outline(middle, 40, 160, 570, 328)
+    check_frame(screen.snapshot("06-middle-resized"), 40, 160, 570, 328, True)
+    for shot, x, y in ((resizing, 1200, 450), (middle, 275, 535)):
+        expected = desktop.color(x, y) if live else "ffffff"
+        check(shot.color(x, y) == expected, "Wrong client bounds while resize button held")
+    # Reshape is one row above Move. Select the first terminal, then sweep.
+    screen.drag(3, 950, 100, 0, -16)
     screen.pointer("target")
     screen.click(3, 320, 310)
     shaping = screen.drag(3, 115, 145, 430, 515, "07-reshaping")

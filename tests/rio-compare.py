@@ -8,6 +8,7 @@ import zlib
 
 STAGES = """01-desktop 02-menu 02-sweep-first 03-first 03-desktops 03-two 03-end 03-back 03-start 02-sweep-second
 04-pair 04-menu-over-terminals 05-moving 05-moved 06-resizing 06-resized
+06-menu-moving 06-menu-moved 06-middle-resizing 06-middle-resized
 07-reshaping 07-reshaped 08-nested-sweep 08-nested
 09-hidden 09-restore-menu 09-visible""".split()
 
@@ -59,6 +60,8 @@ def main():
     gestures = []
     pointers = [("aim", "New"), ("box", "Drawing"), ("target", "Select window")]
     if not args.x11_port:
+        pointers.extend([("05-moving", "Border Move"), ("06-resizing", "Edge resize"),
+                         ("06-menu-moving", "Menu Move"), ("06-middle-resizing", "Button 2 resize")])
         pointers.extend(("border-" + side, "Border " + side.upper())
                         for side in ("n", "ne", "e", "se", "s", "sw", "w", "nw"))
     for key, name in pointers:

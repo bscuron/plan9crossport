@@ -156,6 +156,21 @@ const Drag = struct {
     top: bool,
     bottom: bool,
     pulled: bool = false,
+    down: u32 = 0x201,
+    last: ?Point = null,
+
+    fn pointer(d: Drag) void {
+        const b = d.base;
+        if (d.down == 0x204) ui.pointer(.box) else border_cursors.hover(d.anchor.x - b.x, d.anchor.y - b.y, b.w, b.h, corner);
+    }
+    fn key(d: Drag) i32 {
+        return switch (d.down) {
+            0x201 => 1, // VK_LBUTTON
+            0x204 => 2, // VK_RBUTTON
+            0x207 => 4, // VK_MBUTTON
+            else => unreachable,
+        };
+    }
 
     fn rect(d: *Drag, p: Point) Box {
         var b = d.base;
@@ -323,12 +338,12 @@ const Manager = struct {
     env: std.process.Environ.WindowsBlock,
     instance: win.HINSTANCE,
     drag: ?Drag = null,
+    live_resize: bool,
     select: ?usize = null,
     picked: ?HWND = null,
     last_focus: [12]?HWND = @splat(null),
     history: @import("riohidden.zig").History(HWND) = .{},
     hidden: std.ArrayList(HWND) = .empty,
-    wine: bool = false,
     busy: bool = false,
     host: ?HWND = null,
     dwm: ?DwmGet = null,
@@ -572,7 +587,7 @@ const Manager = struct {
             m.picked = null;
             captureForeground(host);
             _ = SetCapture(host);
-            if (m.wine) _ = SetTimer(host, 2, 16, null);
+            _ = SetTimer(host, 2, 16, null);
             ui.pointer(.target);
             return;
         }
@@ -595,7 +610,7 @@ const Manager = struct {
                     m.select = id;
                     captureForeground(host);
                     _ = SetCapture(host);
-                    if (m.wine) _ = SetTimer(host, 2, 16, null);
+                    _ = SetTimer(host, 2, 16, null);
                     ui.pointer(.target);
                 }
             },
@@ -614,7 +629,8 @@ const Manager = struct {
         for (m.clients.items) |*c| if (c.hwnd == h or std.mem.indexOfScalar(?HWND, &c.frames, h) != null) return c;
         return null;
     }
-    fn begin(m: *Manager, c: *Client, p: Point, resize: bool) void {
+    fn begin(m: *Manager, c: *Client, p: Point, down: u32) void {
+        const resize = down != 0x204;
         _ = c.window() orelse return;
         const b = c.box;
         const near_x = resize and (p.x <= b.x + corner or p.x >= b.x + b.w - corner);
@@ -623,23 +639,38 @@ const Manager = struct {
         const vert = resize and (near_y or !near_x);
         const left = p.x < b.x + @divTrunc(b.w, 2);
         const top = p.y < b.y + @divTrunc(b.h, 2);
-        m.drag = .{ .frame = c.frames[0] orelse return, .base = b, .anchor = p, .left = horiz and left, .top = vert and top, .right = horiz and !left, .bottom = vert and !top };
-        captureForeground(m.host orelse return);
-        _ = SetCapture(m.host orelse return);
-        cursor(if (!resize) @as(usize, 32646) else if (!vert) @as(usize, 32644) else if (!horiz) @as(usize, 32645) else if (left == top) @as(usize, 32642) else @as(usize, 32643));
+        m.drag = .{ .frame = c.frames[0] orelse return, .base = b, .anchor = p, .down = down, .last = p, .left = horiz and left, .top = vert and top, .right = horiz and !left, .bottom = vert and !top };
+        // Move inherits the target selection's capture. Reacquiring it
+        // can synchronously send WM_CAPTURECHANGED and cancel this drag.
+        const host = m.host orelse return;
+        if (GetCapture() != host) {
+            captureForeground(host);
+            _ = SetCapture(host);
+        }
+        _ = SetTimer(host, 2, 16, null);
+        m.drag.?.pointer();
         ui.preview(m.host.?, b.x, b.y, b.w, b.h);
     }
-    // Some Wine X11 drivers leave capture set but deliver a fresh press
-    // over a client to that client. Check only the target-selection button
-    // while we own capture, stopping as soon as the selection ends.
+    // A background thread with capture may only receive mouse messages
+    // over its own windows. Follow the gesture across client windows until
+    // its button comes up, including after Move changes selection to drag.
     fn checkSelection(m: *Manager, host: HWND) void {
-        if (!m.wine or GetCapture() != host or (m.select == null and !ui.sweeping())) {
+        if (GetCapture() != host or (m.select == null and m.drag == null and !ui.sweeping())) {
             _ = KillTimer(host, 2);
             return;
         }
-        const pressed = GetAsyncKeyState(2) < 0;
         var p: Point = .{};
         if (GetCursorPos(&p) == 0) return;
+        if (m.drag) |d| {
+            // Crossing a foreign client can restore its class cursor.
+            // Keep rio's original grab cursor until the button comes up.
+            d.pointer();
+            if (GetAsyncKeyState(27) < 0) return m.cancel();
+            const pressed = GetAsyncKeyState(d.key()) < 0;
+            _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p);
+            return;
+        }
+        const pressed = GetAsyncKeyState(2) < 0;
         if (m.select != null) {
             if (pressed == (m.picked != null)) return;
             _ = m.motion(host, if (pressed) 0x204 else 0x205, p);
@@ -647,6 +678,20 @@ const Manager = struct {
             _ = MapWindowPoints(null, host, &p, 1);
             ui.updateSweep(host, pressed, p.x, p.y);
         }
+    }
+    fn hoverFrame(m: *Manager) void {
+        var pt: Point = undefined;
+        if (GetCursorPos(&pt) == 0) return;
+        const under = WindowFromPoint(pt) orelse return;
+        const c = m.client(under) orelse return;
+        if (under == c.hwnd) return;
+        const b = c.box;
+        border_cursors.hover(pt.x - b.x, pt.y - b.y, b.w, b.h, corner);
+    }
+    fn atPoint(m: *Manager, p: Point) ?*Client {
+        const at = WindowFromPoint(p) orelse return null;
+        const c = m.client(GetAncestor(at, 2) orelse at) orelse return null;
+        return if (c.visible(m.desktop) and c.frames[0] != null) c else null;
     }
     fn track(m: *Manager, host: HWND, msg: u32, w: usize, l: isize) bool {
         if (m.select == null and m.drag == null) return false;
@@ -666,16 +711,17 @@ const Manager = struct {
                 return true;
             }
             if (m.picked) |f| {
-                if (msg == 0x204) return true; // forwarded after the Wine poll
+                if (msg == 0x204) return true; // already observed by the timer
                 m.cancel();
-                m.picked = null;
                 if (msg != 0x205) return true;
-                const c = m.client(f) orelse return true;
-                if (c.frames[0] != f or !c.visible(m.desktop)) return true;
+                // selectwin(release=1) requires the same client under both
+                // endpoints. Releasing on another window aborts selection.
+                const c = m.atPoint(p) orelse return true;
+                if (c.frames[0] != f) return true;
                 if (id == 11) {
                     m.picked = f;
                     ui.sweep(host, 11);
-                    if (m.wine) _ = SetTimer(host, 2, 16, null);
+                    _ = SetTimer(host, 2, 16, null);
                 } else if (c.window()) |h| {
                     if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else {
                         if (!m.history.push(h)) return true;
@@ -691,21 +737,24 @@ const Manager = struct {
                 return true;
             }
             m.select = null;
-            const at = WindowFromPoint(p) orelse {
+            const c = m.atPoint(p) orelse {
                 m.cancel();
                 return true;
             };
-            const c = m.client(GetAncestor(at, 2) orelse at) orelse {
-                m.cancel();
-                return true;
-            };
-            if (id == 10) m.begin(c, p, false) else {
+            if (id == 10) m.begin(c, p, msg) else {
                 m.select = id;
                 m.picked = c.frames[0];
             }
             return true;
         }
         const drag = &m.drag.?;
+        if (msg == drag.down) return true; // already observed by the timer
+        if (msg != 0x200 and msg != drag.down + 1) {
+            m.cancel();
+            return true;
+        }
+        if (msg == 0x200 and drag.last != null and std.meta.eql(drag.last.?, p)) return true;
+        drag.last = p;
         const c = m.client(drag.frame) orelse {
             m.cancel();
             return true;
@@ -713,23 +762,34 @@ const Manager = struct {
         const b = drag.rect(p);
         if (msg == 0x200) {
             const box = b.fit(host);
+            if (m.live_resize and drag.down != 0x204 and !std.meta.eql(c.box, box)) {
+                c.layout(host, box);
+                if (m.drag == null) return true; // lost capture during layout
+            }
             ui.preview(host, box.x, box.y, box.w, box.h);
         } else {
-            m.cancel();
-            if (msg == 0x202 or msg == 0x205 or msg == 0x208) {
-                c.layout(host, b);
-                if (c.window()) |h| m.focus(h);
-            }
+            m.endGesture();
+            c.layout(host, b);
+            if (c.window()) |h| m.focus(h);
         }
         return true;
     }
     fn cancel(m: *Manager) void {
+        const drag = m.drag;
+        m.endGesture();
+        if (!m.live_resize) return;
+        const d = drag orelse return;
+        if (d.down == 0x204) return;
+        const c = m.client(d.frame) orelse return;
+        if (!std.meta.eql(c.box, d.base)) c.layout(m.host orelse return, d.base);
+    }
+    fn endGesture(m: *Manager) void {
         m.select = null;
         m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
         m.drag = null;
         ui.clearOutline();
-        _ = ReleaseCapture();
+        if (GetCapture() == m.host) _ = ReleaseCapture();
         cursor(32512);
     }
 };
@@ -773,7 +833,10 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         0x201, 0x204, 0x207 => {
             var p = point(l);
             _ = MapWindowPoints(hwnd, null, &p, 1);
-            m.begin(c, p, msg != 0x204);
+            const host = m.host orelse return 0;
+            if (m.select != null or m.drag != null) {
+                _ = m.motion(host, msg, p);
+            } else if (!ui.sweeping()) m.begin(c, p, msg);
             return 0;
         },
         0x21 => return 3,
@@ -784,6 +847,16 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
     if (msg == 0x21) return 3; // MA_NOACTIVATE
+    if (msg == 0x20) {
+        if (m.drag) |drag| {
+            drag.pointer();
+            return 1;
+        }
+        if (m.select != null) {
+            ui.pointer(.target);
+            return 1;
+        }
+    }
     if (m.track(hwnd, msg, w, l)) return 0;
     if (msg == 0x204 or msg == 0x207) captureForeground(hwnd);
     if (msg == 0x204) {
@@ -792,7 +865,7 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         m.hidden.appendSlice(m.a, m.history.items()) catch {};
     }
     if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .areas = m.areas.items, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
-        if (m.wine and msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
+        if (msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
         return rc;
     }
     switch (msg) {
@@ -803,6 +876,9 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
                 return 0;
             }
             m.refresh();
+            // Restacking can put a strip under a stationary pointer without
+            // delivering another mouse movement to it.
+            if (GetCapture() == null) m.hoverFrame();
             if (GetWindow(hwnd, 2) != null) _ = SetWindowPos(hwnd, bottom, 0, 0, 0, 0, 0x13);
         },
         0x1a, 0x7e => placeDesktop(hwnd),
@@ -865,7 +941,7 @@ fn placeDesktop(hwnd: HWND) void {
     std.mem.swap(std.ArrayList(Rect), &m.areas, &survey.areas);
     _ = SetWindowPos(hwnd, bottom, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x50);
 }
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, count: u8, action: ?usize) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, live_resize: bool, count: u8, action: ?usize) !u8 {
     if (action) |id| {
         const hwnd = FindWindowW(class_name, title) orelse return error.NoRio;
         if (PostMessageW(hwnd, 0x111, id, 0) == 0) return error.SendCommand;
@@ -897,8 +973,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .instance = instance, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
-    if (GetModuleHandleW(wide("ntdll.dll"))) |ntdll| manager.wine = GetProcAddress(@ptrCast(ntdll), "wine_get_version") != null;
+    var manager = Manager{ .instance = instance, .live_resize = live_resize, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     defer manager.deinit();
     active = &manager;
     defer active = null;

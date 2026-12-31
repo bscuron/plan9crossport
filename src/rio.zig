@@ -510,6 +510,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     var term: ?Str = null;
     var font: ?Str = null;
     var action: ?Result = null;
+    var live_resize = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -518,6 +519,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             if (@import("builtin").os.tag == .windows) std.debug.print("rio manages regular windows on this desktop, including already open applications.\n" ++
                 "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
                 "On a border, drag with left or middle to resize, right to move.\n" ++
+                "Add -live to resize windows during border drags. Press Escape to cancel a drag.\n" ++
                 "Run 'rio restart' to switch to the first desktop and tile windows.\n" ++
                 "Run 'rio exit' or press Q with the desktop focused to restore windows and quit.\n", .{});
             return 0;
@@ -535,12 +537,14 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             count = try std.fmt.parseInt(u8, args[i], 10);
             if (count > 12) count = 4;
             count = @max(count, 1);
+        } else if (eq(arg, "-live") and @import("builtin").os.tag == .windows) {
+            live_resize = true;
         } else if (eq(arg, "-grey")) grey = true else if (eq(arg, "-s")) scrolling = true else if (eq(arg, "exit") or eq(arg, "restart")) {
             if (action != null) return error.Usage;
             action = if (eq(arg, "exit")) .exit else .restart;
         } else return error.Usage;
     }
-    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, env, term, font, grey, scrolling, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
+    if (@import("builtin").os.tag == .windows) return @import("winrio.zig").run(io, a, env, term, font, grey, scrolling, live_resize, count, if (action) |cmd| if (cmd == .exit) @as(usize, 7) else 8 else null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var conn: Window = undefined;
