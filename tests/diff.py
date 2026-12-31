@@ -122,3 +122,21 @@ with tempfile.TemporaryDirectory() as temp:
         x.write_bytes(b"abc\n")
         check(x, "/dev/null")
         check("/dev/null", x)
+
+    # Matching uses raw input bytes. Output through lib9 %s stops at
+    # NUL, replaces malformed input and omits partial final runes.
+    for a, b in (
+        (b"a\xff\n", b"a\n"),
+        (b"\x80x\n", b"y\n"),
+        (b"\xe2\x82", b""),
+        (b"\xc0\xaf", b"x"),
+        (b"x\x00y\n", b"x\x00z\n"),
+        (b"x\x00y\n", b"x\n"),
+        (b"\xe2\x82x\n", b"abc\n"),
+        (b"\xff\xf0\nabc\n", b"\xff\xf0\ndef\n"),
+        (b"x\n" + b"y" * 4094 + "日本語".encode() + b"\n", b"new\n"),
+    ):
+        x.write_bytes(a)
+        y.write_bytes(b)
+        for mode in ([], ["-n"], ["-c"], ["-a"], ["-e"], ["-f"], ["-b"], ["-w"]):
+            check(*mode, x, y)

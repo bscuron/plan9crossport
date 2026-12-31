@@ -13,7 +13,9 @@ fn lines(a: Allocator, text: Str, whitespace: u8) ![]Line {
     var rest = text;
     while (rest.len != 0) {
         const n = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-        const raw = std.mem.sliceTo(rest[0..@min(4095, n)], 0);
+        // Matching sees all the bytes that readline returned, including
+        // NUL and following bytes outside the binary probe.
+        const raw = rest[0..@min(4095, n)];
         rest = rest[@min(rest.len, n + 1)..];
         var key = raw;
         if (whitespace != 0) {
@@ -51,7 +53,11 @@ const Range = struct {
     }
 
     fn print(r: Range, w: *Io.Writer, source: []const Line, prefix: Str) !void {
-        for (source[r.start..r.end]) |line| try w.print("{s}{s}\n", .{ prefix, line.text });
+        for (source[r.start..r.end]) |line| {
+            try w.writeAll(prefix);
+            try @import("utf.zig").writeFmtString(w, line.text);
+            try w.writeByte('\n');
+        }
     }
 };
 const Change = struct { old: Range, new: Range };
