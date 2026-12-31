@@ -14,7 +14,14 @@ const Wide = [*:0]const u16;
 const class_name = wide("Plan9Rio");
 const title = wide("rio");
 const Point = extern struct { x: i32 = 0, y: i32 = 0 };
-const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const monitors = @import("riomonitors.zig");
+const Rect = monitors.Rect;
+const MonitorInfo = extern struct { size: u32 = @sizeOf(MonitorInfo), screen: Rect = undefined, work: Rect = undefined, flags: u32 = 0 };
+extern "user32" fn EnumDisplayMonitors(?Handle, ?*const Rect, *const fn (Handle, ?Handle, *const Rect, isize) callconv(.winapi) i32, isize) callconv(.winapi) i32;
+extern "user32" fn GetMonitorInfoW(Handle, *MonitorInfo) callconv(.winapi) i32;
+extern "user32" fn SetWindowRgn(HWND, ?Handle, i32) callconv(.winapi) i32;
+extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(.winapi) ?Handle;
+extern "gdi32" fn CombineRgn(Handle, Handle, Handle, i32) callconv(.winapi) i32;
 const Message = extern struct { hwnd: ?HWND, id: u32, w: usize, l: isize, time: u32, pt: Point, private: u32 };
 const Class = extern struct {
     style: u32 = 0,
@@ -52,7 +59,6 @@ extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
 extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
 extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
 extern "user32" fn BringWindowToTop(HWND) callconv(.winapi) i32;
-extern "user32" fn GetClientRect(HWND, *Rect) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn GetWindowRect(HWND, *Rect) callconv(.winapi) i32;
 extern "user32" fn GetWindowLongW(HWND, i32) callconv(.winapi) u32;
@@ -109,9 +115,24 @@ const Box = struct {
     y: i32,
     w: i32,
     h: i32,
+    fn rect(b: Box) Rect {
+        return .{ .left = b.x, .top = b.y, .right = b.x + b.w, .bottom = b.y + b.h };
+    }
     fn fit(b: Box, host: HWND) Box {
         var r: Rect = undefined;
-        if (GetWindowRect(host, &r) == 0 or r.right <= 0 or r.bottom <= 0) return b;
+        if (GetWindowRect(host, &r) == 0) return b;
+        if (active) |m| {
+            const areas = m.areas.items;
+            if (areas.len > 1) {
+                // Allow intentional cross-monitor sweeps. Keep a frame wholly
+                // in the nearest work area if it would disappear in a gap.
+                var hits: usize = 0;
+                for (areas) |a| {
+                    if (b.x < a.right and b.x + b.w > a.left and b.y < a.bottom and b.y + b.h > a.top) hits += 1;
+                }
+                if (hits < 2) r = areas[monitors.nearest(areas, b.rect())];
+            }
+        }
         const w = std.math.clamp(b.w, 64, @max(64, r.right - r.left));
         const h = std.math.clamp(b.h, 48, @max(48, r.bottom - r.top));
         return .{ .x = std.math.clamp(b.x, r.left, @max(r.left, r.right - w)), .y = std.math.clamp(b.y, r.top, @max(r.top, r.bottom - h)), .w = w, .h = h };
@@ -248,11 +269,7 @@ const Client = struct {
         const shift: i32 = @intCast((order % 7) * 24 + 14);
         const work = workarea();
         var b = Box{ .x = if (launched) work.left + shift else r.left, .y = if (launched) work.top + shift else r.top, .w = r.right - r.left, .h = r.bottom - r.top };
-        if (c.requested) |req| {
-            b = req;
-            b.x += work.left;
-            b.y += work.top;
-        }
+        if (c.requested) |req| b = req;
         for (&c.frames) |*edge| {
             edge.* = CreateWindowExW(0x08000080, frame_class, wide(""), 0x80000000, b.x, b.y, border, border, null, null, m.instance, null) orelse {
                 c.destroyFrames();
@@ -319,6 +336,7 @@ const Manager = struct {
     grey: bool,
     count: u8,
     desktop: u8 = 0,
+    areas: std.ArrayList(Rect) = .empty,
     clients: std.ArrayList(Client) = .empty,
     current: ?HWND = null,
     exit: bool = false,
@@ -450,6 +468,7 @@ const Manager = struct {
             c.detach(m.desktop);
             _ = CloseHandle(c.process);
         }
+        m.areas.deinit(m.a);
         m.clients.deinit(m.a);
         m.hidden.deinit(m.a);
         _ = CloseHandle(m.job);
@@ -478,26 +497,28 @@ const Manager = struct {
         m.next();
     }
     fn tile(m: *Manager, host: HWND) void {
-        var r: Rect = undefined;
-        if (GetClientRect(host, &r) == 0) return;
-        const work = workarea();
-        var n: i32 = 0;
-        for (m.clients.items) |c| if (c.visible(m.desktop) and c.frames[0] != null) {
-            n += 1;
-        };
-        if (n == 0) return;
-        var cols: i32 = 1;
-        while (cols * cols < n) cols += 1;
-        const rows = @divTrunc(n + cols - 1, cols);
-        const dx = @divTrunc(r.right, cols);
-        const dy = @divTrunc(r.bottom, rows);
-        if (dx < 10 or dy < 10) return;
-        var i: i32 = 0;
-        for (m.clients.items) |*c| {
-            if (!c.visible(m.desktop) or c.frames[0] == null) continue;
-            c.layout(host, .{ .x = work.left + @mod(i, cols) * dx + 1, .y = work.top + @divTrunc(i, cols) * dy + 1, .w = dx - 2, .h = dy - 2 });
-            i += 1;
+        const areas = m.areas.items;
+        for (areas, 0..) |area, index| {
+            var n: i32 = 0;
+            for (m.clients.items) |c| {
+                if (c.visible(m.desktop) and c.frames[0] != null and monitors.nearest(areas, c.box.rect()) == index) n += 1;
+            }
+            var i: i32 = 0;
+            for (m.clients.items) |*c| {
+                if (!c.visible(m.desktop) or c.frames[0] == null or monitors.nearest(areas, c.box.rect()) != index) continue;
+                const r = area.tile(n, i) orelse break;
+                c.layout(host, .{ .x = r.left, .y = r.top, .w = r.right - r.left, .h = r.bottom - r.top });
+                i += 1;
+            }
         }
+    }
+    fn sweepBox(host: HWND, l: isize) ?Box {
+        var box = Box.unpack(l) orelse return null;
+        var origin: Point = .{};
+        _ = MapWindowPoints(host, null, &origin, 1);
+        box.x += origin.x;
+        box.y += origin.y;
+        return box;
     }
     fn restore(m: *Manager, wanted: ?HWND) void {
         var i = m.clients.items.len;
@@ -521,10 +542,7 @@ const Manager = struct {
             m.picked = null;
             const c = m.client(f) orelse return;
             if (c.frames[0] != f or !c.visible(m.desktop)) return;
-            var box = Box.unpack(l) orelse return;
-            const r = workarea();
-            box.x += r.left;
-            box.y += r.top;
+            const box = sweepBox(host, l) orelse return;
             c.layout(host, box);
             m.focus(c.window() orelse return);
             return;
@@ -539,7 +557,7 @@ const Manager = struct {
             return;
         }
         switch (id) {
-            1 => m.new(Box.unpack(l)) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)}),
+            1 => m.new(sweepBox(host, l)) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)}),
             2 => m.tile(host),
             3 => m.next(),
             4, 5, 10, 11 => {
@@ -738,7 +756,7 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             if (c.window()) |h| m.hidden.append(m.a, h) catch break;
         };
     }
-    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
+    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .areas = m.areas.items, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
         if (m.wine and msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
         return rc;
     }
@@ -773,8 +791,55 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     }
     return 0;
 }
+const Survey = struct {
+    a: Alloc,
+    areas: std.ArrayList(Rect) = .empty,
+    fn add(monitor: Handle, _: ?Handle, _: *const Rect, data: isize) callconv(.winapi) i32 {
+        const survey: *Survey = @ptrFromInt(@as(usize, @bitCast(data)));
+        var info: MonitorInfo = .{};
+        if (GetMonitorInfoW(monitor, &info) == 0) return 0;
+        const r = info.work;
+        if (r.right > r.left and r.bottom > r.top) survey.areas.append(survey.a, r) catch return 0;
+        return 1;
+    }
+};
+
+// Clip out gaps between monitors and leave each taskbar accessible. The
+// system owns a region after a successful SetWindowRgn.
+pub fn shapeDesktop(hwnd: HWND, areas: []const Rect, origin: Rect) bool {
+    if (areas.len == 1) return SetWindowRgn(hwnd, null, 1) != 0;
+    const region = CreateRectRgn(0, 0, 0, 0) orelse return false;
+    var owned = true;
+    defer if (owned) {
+        _ = DeleteObject(region);
+    };
+    for (areas) |screen| {
+        const r = screen.relative(origin);
+        const piece = CreateRectRgn(r.left, r.top, r.right, r.bottom) orelse return false;
+        defer _ = DeleteObject(piece);
+        if (CombineRgn(region, region, piece, 2) == 0) return false;
+    }
+    if (SetWindowRgn(hwnd, region, 1) == 0) return false;
+    owned = false;
+    return true;
+}
+
 fn placeDesktop(hwnd: HWND) void {
-    const r = workarea();
+    const m = active orelse return;
+    var survey = Survey{ .a = m.a };
+    defer survey.areas.deinit(m.a);
+    if (EnumDisplayMonitors(null, null, Survey.add, @bitCast(@intFromPtr(&survey))) == 0 or survey.areas.items.len == 0) {
+        survey.areas.clearRetainingCapacity();
+        survey.areas.append(m.a, workarea()) catch return;
+    }
+    var r = monitors.bounds(survey.areas.items);
+    if (!shapeDesktop(hwnd, survey.areas.items, r)) {
+        r = workarea();
+        survey.areas.clearRetainingCapacity();
+        survey.areas.appendAssumeCapacity(r);
+        _ = SetWindowRgn(hwnd, null, 1);
+    }
+    std.mem.swap(std.ArrayList(Rect), &m.areas, &survey.areas);
     _ = SetWindowPos(hwnd, bottom, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x50);
 }
 pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, count: u8, action: ?usize) !u8 {

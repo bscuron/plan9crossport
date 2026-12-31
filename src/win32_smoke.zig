@@ -275,3 +275,34 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     defer t.allocator.free(saved);
     try t.expectEqualStrings("first\r\n  file!\r\n  x", saved);
 }
+
+extern "user32" fn GetWindowRgn(win.HWND, win.HANDLE) callconv(.winapi) i32;
+extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(.winapi) ?win.HANDLE;
+extern "gdi32" fn DeleteObject(win.HANDLE) callconv(.winapi) i32;
+extern "gdi32" fn PtInRegion(win.HANDLE, i32, i32) callconv(.winapi) i32;
+
+test "rio desktop region preserves monitor gaps and taskbars" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const monitors = @import("riomonitors.zig");
+    const rio = @import("winrio.zig");
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var window: Window = undefined;
+    try window.open(t.io, t.allocator, &env, "rio region test", 320, 200);
+    defer window.close();
+    const areas = [_]monitors.Rect{
+        .{ .left = -120, .top = 60, .right = 0, .bottom = 150 },
+        .{ .left = 0, .top = 0, .right = 200, .bottom = 200 },
+    };
+    try t.expect(rio.shapeDesktop(window.hwnd, &areas, monitors.bounds(&areas)));
+    const region = CreateRectRgn(0, 0, 0, 0) orelse return error.MissingRegion;
+    defer _ = DeleteObject(region);
+    try t.expect(GetWindowRgn(window.hwnd, region) != 0);
+    try t.expect(PtInRegion(region, 90, 59) == 0);
+    try t.expect(PtInRegion(region, 90, 60) != 0);
+    try t.expect(PtInRegion(region, 119, 149) != 0);
+    try t.expect(PtInRegion(region, 119, 150) == 0);
+    try t.expect(PtInRegion(region, 120, 150) != 0);
+    try t.expect(rio.shapeDesktop(window.hwnd, areas[1..], areas[1]));
+    try t.expect(GetWindowRgn(window.hwnd, region) == 0);
+}

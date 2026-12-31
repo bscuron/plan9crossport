@@ -496,3 +496,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         if (try manager.loop(&arena) == .exit) return 0;
     }
 }
+
+test {
+    _ = @import("riomonitors.zig");
+}
