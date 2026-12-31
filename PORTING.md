@@ -106,7 +106,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `font` | 3651 | Pending |
 | `include` | 45 | Pending |
 | `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
-| `lp` | 32 | Pending |
+| `lp` | 32 | Installed templates and sample devices (historical daemon log excluded from installation) |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
@@ -192,7 +192,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/lex` | 8 | Partial (C scanner output with NFA tables. REJECT, variable trailing context, legacy internals and diagnostics pending) |
 | `src/cmd/listen1.c` | 1 | Pending |
 | `src/cmd/look.c` | 1 | Partial |
-| `src/cmd/lp` | 8 | Pending |
+| `src/cmd/lp` | 8 | Partial (local FIFO queue, query, cancellation, direct output, noproc, PostScript and tr2post processing. Daemons, network transport and advanced filters pending) |
 | `src/cmd/ls.c` | 1 | Partial (Windows owner and permission mappings incomplete, Unix names from local account files only) |
 | `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. map feature wrapper and track symbols. mapdemo, MAPPROG, some clipping and syntax cases pending) |
 | `src/cmd/md5sum.c` | 1 | Partial |

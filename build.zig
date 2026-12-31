@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     b.installDirectory(.{ .source_dir = b.path("tmac"), .install_dir = .prefix, .install_subdir = "tmac" });
     b.installDirectory(.{ .source_dir = b.path("src/troff"), .install_dir = .prefix, .install_subdir = "troff" });
+    b.installDirectory(.{ .source_dir = b.path("lp"), .install_dir = .prefix, .install_subdir = "lp", .exclude_extensions = &.{"lpdaemonl"} });
     b.installDirectory(.{ .source_dir = b.path("postscript"), .install_dir = .prefix, .install_subdir = "postscript" });
     b.installDirectory(.{ .source_dir = b.path("src/sky"), .install_dir = .prefix, .install_subdir = "sky" });
     b.installDirectory(.{ .source_dir = b.path("src/data"), .install_dir = .prefix, .install_subdir = "lib" });
