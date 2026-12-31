@@ -710,6 +710,24 @@ const Window = struct {
         return w.getPath(h, try w.path());
     }
 
+    fn failedGet(w: *Window, h: *Host, name: Str, err: anyerror) !void {
+        if (!h.extensions and !w.isdir and err == error.FileNotFound) {
+            // Interactive Get resets the shared text even for a missing
+            // file. Retain the previous bytes as one recoverable change.
+            const same = eq(w.tag.items[0..w.name_len], name);
+            try w.replace(h, .{ .start = 0, .end = w.doc.body.items.len }, "");
+            w.doc.resetViews();
+            w.doc.warned = false;
+            w.doc.dirty = !same;
+            if (same) {
+                w.doc.stamp = null;
+                w.doc.saved_revision = w.doc.revision;
+            }
+            h.logWindow(w, "get");
+        }
+        try h.fileWarning(false, name, err);
+    }
+
     fn getPath(w: *Window, h: *Host, name: Str) !void {
         if (w.doc.body.items.len != 0 and !try w.canDiscard(h)) return error.Dirty;
         const same = eq(name, w.tag.items[0..w.name_len]);
@@ -3566,7 +3584,7 @@ const View = struct {
             defer h.a.free(name);
             if (eq(cmd, "Get")) {
                 w.getPath(h, name) catch |err| {
-                    try h.fileWarning(false, name, err);
+                    try w.failedGet(h, name, err);
                     return;
                 };
                 h.logWindow(w, "get");
@@ -3699,7 +3717,7 @@ const View = struct {
             return w.putFile(v.host) catch |err| try v.host.fileWarning(true, w.tag.items[0..w.name_len], err);
         }
         if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
-            try v.host.fileWarning(false, w.tag.items[0..w.name_len], err);
+            try w.failedGet(v.host, w.tag.items[0..w.name_len], err);
         };
         if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
@@ -9219,6 +9237,19 @@ test "Acme Get repositions each view and named Get and Put preserve the original
     try t.expect(w.doc.dirty and std.meta.eql(saved, w.doc.stamp));
     try w.putFile(&h);
     try t.expectEqualStrings("alternate", try tmp.dir.readFile(t.io, "file", &buf));
+    try v.selectedCommand(w, "Get missing");
+    try t.expectEqualStrings("", peer.doc.body.items);
+    try t.expect(w.doc.dirty);
+    try w.history(&h, false);
+    try t.expectEqualStrings("alternate", peer.doc.body.items);
+    try t.expect(!w.doc.dirty);
+    try tmp.dir.deleteFile(t.io, "file");
+    try v.execute(w, "Get");
+    try t.expectEqualStrings("", peer.doc.body.items);
+    try t.expect(!w.doc.dirty);
+    try w.history(&h, false);
+    try t.expectEqualStrings("alternate", peer.doc.body.items);
+    try t.expect(w.doc.dirty);
 }
 
 test "Acme Get elides NUL, replaces malformed UTF-8, and compares the original disk bytes until Put" {

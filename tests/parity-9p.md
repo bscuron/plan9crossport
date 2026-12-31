@@ -62,7 +62,7 @@ Button 3 on 2/ opens the message and button 2 on Reply opens a clean
 draft with an Include line. The port lacked Mail and added Get to
 9P window labels ending in a slash. tests/acme-mail.py checks the
 captured tags and bodies with a local upas/fs fixture. No delivery is
-attempted. Live delivery, plumbing and multipart UI remain open.
+attempted. See the later multipart and plumbing checks. Live delivery is untested.
 
 For the mailbox operations I used installed Mail with ramfs supplying two
 fabricated messages and recorded the writes to mbox/ctl. Startup wrote

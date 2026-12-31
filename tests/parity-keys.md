@@ -212,8 +212,8 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   and pointer movement.
 - **MOUSE-08, MOUSE-09, MOUSE-11, FS-12, FS-13** See CMD-01, CMD-06,
   CMD-07, CMD-10, CMD-11 and CMD-18 in [the command checks](parity-files.md)
-  and FS-10 here. Ordinary command output streams immediately. Filter
-  replacement remains buffered to protect text when a command fails.
+  and FS-10 here. Ordinary command output streams immediately. Direct
+  filter output streams into the selection with one undo step.
 - **MOUSE-19, MOUSE-20, MOUSE-29** See the held scroll buttons and
   button 2 drag in [the mouse checks](parity-mouse.md) and the box
   cursor comparison under VIS-15 in [the layout checks](parity-layout.md).

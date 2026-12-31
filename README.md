@@ -390,6 +390,9 @@ enables Rio's extra desktop keys, including Q to exit.
   missing files on disk. If the file has changed on disk, review the
   warning in `+Errors` before repeating Put. Reading a file removes NUL
   bytes and replaces invalid UTF-8. Put writes the converted text.
+  Interactive `Get` clears the buffer if the file is missing. Use `Undo`
+  to recover the previous text before closing the window. With
+  `PLAN9PORT_EXTENSIONS=1`, a missing file leaves the buffer intact.
 - **Text.** Double-click a word, a line boundary or inside paired brackets
   to select text. Right-click a word to look it up or drag with the right
   button to look up a phrase highlighted in green. Hold Shift to search
