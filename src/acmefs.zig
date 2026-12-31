@@ -1583,7 +1583,7 @@ const View = struct {
     // Remember the active file in each column, even when a resize hides it.
     columns: [8]u32 = @splat(0),
     widths: [8]i32 = @splat(1000),
-    drag: ?struct { band: Band, id: u32, column: usize, offset: i32, start: draw.Point, button: u32 } = null,
+    drag: ?struct { band: Band, id: u32, column: usize, start: draw.Point, button: u32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
     warning: Str = "",
@@ -1810,13 +1810,6 @@ const View = struct {
         }
         const free = span - minimum * @as(i32, @intCast(weights.len));
         return minimum * @as(i32, @intCast(index)) + @as(i32, @intCast(@divTrunc(free * before, total)));
-    }
-    fn adjust(left: *i32, right: *i32, span: i32, point: i32, minimum: i32) void {
-        if (span <= 2 * minimum) return;
-        const total = left.* + right.*;
-        const pos = std.math.clamp(point, minimum, span - minimum) - minimum;
-        left.* = std.math.clamp(@as(i32, @intCast(@divTrunc(@as(i64, pos) * total, span - 2 * minimum))), 1, total - 1);
-        right.* = total - left.*;
     }
     fn headerHeight(v: *const View, index: usize) i32 {
         return @max(v.top, v.header_heights[index]);
@@ -3301,12 +3294,12 @@ const View = struct {
         if (m.x < pane_rect.min.x or m.x >= pane_rect.min.x + 12 or m.y < pane_rect.min.y) return false;
         const start = draw.Pt(m.x, m.y);
         if (m.y < v.bodyTop(i)) {
-            v.drag = .{ .band = .column, .id = 0, .column = i, .button = m.buttons, .start = start, .offset = m.x - pane_rect.min.x };
+            v.drag = .{ .band = .column, .id = 0, .column = i, .button = m.buttons, .start = start };
         } else {
             const w = v.paneWindow(i, m.y) orelse return false;
             const top = v.slot(i, w).min.y;
             if (m.y < top or m.y >= top + v.fileHeight(w)) return false;
-            v.drag = .{ .band = .file, .id = w.id, .column = i, .button = m.buttons, .start = start, .offset = m.y - top };
+            v.drag = .{ .band = .file, .id = w.id, .column = i, .button = m.buttons, .start = start };
         }
         return true;
     }
@@ -3366,6 +3359,73 @@ const View = struct {
         for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - column_base;
         v.warp = draw.Pt(starts[target] + 6, v.headerHeight(0) + @divTrunc(v.font.height, 2));
     }
+    fn warpFile(v: *View, i: usize, w: *Window) void {
+        const origin = v.slot(i, w).min;
+        v.warp = draw.Pt(origin.x + 6, origin.y + @divTrunc(v.font.height, 2));
+    }
+    // Freeze the current pixel heights before changing one divider. A
+    // window's weight measures its spare space beyond its tag and one line.
+    fn measureStack(v: *View, i: usize, s: Stack) void {
+        var weights: [16]i32 = undefined;
+        for (s.windows[0..s.len], 0..) |member, j| {
+            const r = v.slot(i, member);
+            weights[j] = @max(1, (draw.Dy(r) + @as(i32, @intFromBool(j + 1 < s.len)) - 2 * v.top) * 10);
+        }
+        for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
+    }
+    fn divideFiles(v: *View, upper: *Window, lower: *Window, start: i32, end: i32, y: i32) void {
+        const minimum = 2 * v.top;
+        const body = start + v.fileHeight(upper);
+        const line = v.bodyFont(upper).height;
+        var divider = y;
+        if (divider > body) divider -= @mod(divider - body, line);
+        const boundary_y = std.math.clamp(divider + 1, start + minimum, @max(start + minimum, end - minimum));
+        upper.weight = @max(1, (boundary_y - start - minimum) * 10);
+        lower.weight = @max(1, (end - boundary_y - minimum) * 10);
+    }
+    fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
+        // Closing a window gives its height to the next one, or the
+        // previous one at the bottom of a column.
+        v.measureStack(from, s);
+        if (s.len > 1) {
+            const neighbour = s.windows[if (s.active + 1 < s.len) s.active + 1 else s.active - 1];
+            neighbour.weight += w.weight + 20 * v.top;
+            v.columns[w.column] = neighbour.id;
+        } else v.columns[w.column] = 0;
+        w.column = v.ncol; // omit it from the destination stack until the divider
+        const dest = v.columnAt(to);
+        if (v.host.get(v.columns[dest])) |old| old.zoom = .normal;
+        const members = v.stack(to);
+        if (members.len > 0) {
+            var landing = members.windows[members.len - 1];
+            if (y >= v.bodyTop(to)) for (members.windows[0..members.len]) |member| {
+                if (y < v.slot(to, member).max.y) {
+                    landing = member;
+                    break;
+                }
+            };
+            const r = v.slot(to, landing);
+            const body = v.bodyArea(to, landing);
+            const divider = if (y < v.bodyTop(to)) body.min.y + @divTrunc(draw.Dy(body), 2) else y;
+            v.measureStack(to, members);
+            v.divideFiles(landing, w, r.min.y, r.max.y + @as(i32, @intFromBool(landing != members.windows[members.len - 1])), divider);
+            // Only presentation order changes. File IDs, 9P references
+            // and the underlying document remain stable.
+            const order = v.host.order.items;
+            const a = std.mem.findScalar(*Window, order, w).?;
+            const b = std.mem.findScalar(*Window, order, landing).?;
+            if (a < b) {
+                std.mem.copyForwards(*Window, order[a..b], order[a + 1 .. b + 1]);
+                order[b] = w;
+            } else {
+                std.mem.copyBackwards(*Window, order[b + 2 .. a + 1], order[b + 1 .. a]);
+                order[b + 1] = w;
+            }
+        } else w.weight = 1000;
+        w.column = dest;
+        v.activate(w.id);
+        v.warpFile(to, w);
+    }
     fn dragTag(v: *View, m: XWindow.Mouse) void {
         const drag = v.drag orelse return;
         // As in coldragwin and rowdragcol, keep geometry and focus unchanged
@@ -3407,22 +3467,28 @@ const View = struct {
                     w.weight += transfer;
                 }
             }
+            v.warpFile(i, w);
             return;
         }
         w.zoom = .normal;
-        const destination = v.columnAt(v.hitColumn(m.x));
-        if (destination != w.column) {
-            w.column = destination;
-            w.weight = 1000;
-            v.activate(w.id);
-            return;
-        }
         const s = v.stack(i);
-        if (s.len == 0 or s.active == 0 or s.windows[s.active] != w) return;
+        if (s.len == 0 or s.windows[s.active] != w) return;
+        var to = i;
+        if (m.y >= v.headerHeight(0) and m.y < v.target.r.max.y and m.x >= 0 and m.x < v.target.r.max.x) {
+            to = v.hitColumn(m.x);
+            // A short horizontal flick sends a window one column right.
+            if (to == i and @abs(m.y - drag.start.y) < 10 and m.x > drag.start.x + 30 and i + 1 < v.visible()) to += 1;
+        }
+        if (to != i or (s.active > 0 and m.y < v.slot(i, s.windows[s.active - 1]).min.y) or
+            (s.active + 1 < s.len and m.y > v.slot(i, w).max.y))
+            return v.moveFile(i, to, w, s, m.y);
+        if (s.active == 0) return;
         const above = s.windows[s.active - 1];
         const start = v.slot(i, above).min.y;
         const end = v.slot(i, w).max.y + @as(i32, @intFromBool(s.active + 1 < s.len));
-        adjust(&above.weight, &w.weight, end - start, m.y - start - drag.offset, 2 * v.top);
+        v.measureStack(i, s);
+        v.divideFiles(above, w, start, end, m.y);
+        v.warpFile(i, w);
     }
     fn word(c: u8) bool {
         return c >= 128 or std.ascii.isAlphanumeric(c) or c == '_';
@@ -4006,7 +4072,8 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try t.expectEqual(y - 4, v.slot(1, lower).min.y);
     try v.mouse(.{ .buttons = 0, .x = 531, .y = y - 80, .time = 5 });
     const changed = v.slot(1, lower).min.y;
-    try t.expect(@abs(changed - (y - 84)) <= 1);
+    try t.expectEqual(y - 79 - @mod(y - 80 - v.bodyArea(1, upper).min.y, font.height), changed);
+    try t.expectEqual(draw.Pt(532, changed + @divTrunc(font.height, 2)), v.warp.?);
     try t.expectEqual(v.slot(1, upper).max.y + 1, changed);
     try v.mouse(.{ .buttons = 1, .x = 531, .y = changed + 4, .time = 6 });
     try v.mouse(.{ .buttons = 0, .x = 100, .y = 250, .time = 7 });
@@ -5764,6 +5831,43 @@ test "Acme column drops carry headers, hidden panes and focus without renumberin
     try v.paint();
 }
 
+test "Acme window drops split the landing pane, reorder within a column and flick right" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 800), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const one = try v.newWindow();
+    const two = try v.newWindow();
+    const three = try v.newWindow();
+    try v.split();
+    const right = try v.current();
+    const far = try v.newWindow();
+    const original = v.slot(0, three);
+    const first = v.slot(0, one).min.y + 5;
+    try v.mouse(.{ .buttons = 1, .x = 5, .y = first, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 10, .y = 670, .time = 2 });
+    try t.expectEqual(original, v.slot(0, three));
+    try v.mouse(.{ .buttons = 0, .x = 10, .y = 670, .time = 3 });
+    try t.expectEqualSlices(*Window, &.{ two, three, one }, v.stack(0).windows[0..3]);
+    try t.expect(@abs(v.slot(0, one).min.y - 670) <= font.height);
+    try t.expectEqual(one, h.get(one.id).?);
+    try v.mouse(.{ .buttons = 2, .x = 5, .y = v.slot(0, one).min.y + 5, .time = 4 });
+    try v.mouse(.{ .buttons = 0, .x = 12, .y = 200, .time = 5 });
+    try t.expectEqualSlices(*Window, &.{ two, one, three }, v.stack(0).windows[0..3]);
+    const start = v.slot(0, one).min.y + 5;
+    try v.mouse(.{ .buttons = 4, .x = 5, .y = start, .time = 6 });
+    try v.mouse(.{ .buttons = 0, .x = 60, .y = start + 1, .time = 7 });
+    try t.expectEqualSlices(*Window, &.{ two, three }, v.stack(0).windows[0..2]);
+    try t.expectEqualSlices(*Window, &.{ right, one, far }, v.stack(1).windows[0..3]);
+    try t.expectEqual(one.id, v.focus);
+    try t.expectEqual(three.id, v.columns[0]);
+    try t.expectEqual(draw.Pt(406, v.slot(1, one).min.y + @divTrunc(font.height, 2)), v.warp.?);
+    try v.paint();
+}
 
 test "Acme Ctrl-A E W U edit UTF-8 lines in the body and tags" {
     const t = std.testing;
