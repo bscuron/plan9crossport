@@ -847,3 +847,5 @@ compare troff -N -ms
 compare htmlroff -ms
 printf '.PP\nOne\n.SH\nHeader\n.LP\nBody\n' > "$tmp/input"
 compare troff -ms
+printf 'n\nX ,p\nb %s\nn\n' "$tmp/lines" > "$tmp/input"
+compare sam -d "$tmp/lines" "$tmp/created"
