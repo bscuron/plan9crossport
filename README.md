@@ -203,6 +203,7 @@ are separate processes and require an installation of their own.
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
+| `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |

@@ -412,3 +412,80 @@ test "formatting a temporary partition preserves the leading reserved area" {
     defer part.deinit(t.allocator);
     try t.expectEqualStrings("test1", text(&part.arenas[1].head.name));
 }
+
+pub const Clump = struct {
+    pub const size = 38;
+    kind: u8,
+    stored: u16,
+    length: u16,
+    score: vt.Score,
+    encoding: u8,
+    creator: u32,
+    time: u32,
+
+    pub fn unpack(magic: u32, b: Str) !Clump {
+        if (b.len < size or u32at(b, 0) != magic) return error.BadClumpMagic;
+        const c = Clump{ .kind = vt.fromDisk(b[4]), .stored = mem.readInt(u16, b[5..7], .big), .length = mem.readInt(u16, b[7..9], .big), .score = b[9..29].*, .encoding = b[29], .creator = u32at(b, 30), .time = u32at(b, 34) };
+        switch (c.encoding) {
+            1 => if (c.stored != c.length) return error.BadClumpLength,
+            2 => if (c.stored >= c.length) return error.BadClumpLength,
+            else => return error.BadClumpEncoding,
+        }
+        return c;
+    }
+
+    pub fn at(arena: *const Arena, offset: u64) !?Clump {
+        const end = arena.head.size - 2 * arena.head.blocksize;
+        if (offset > end or end - offset < 4) return error.BadClumpOffset;
+        var b: [size]u8 = undefined;
+        try arena.disk.read(arena.head.blocksize + offset, &b);
+        if (u32at(&b, 0) == 0) return null;
+        if (end - offset < size) return error.BadClumpOffset;
+        const clump = try unpack(arena.head.magic, &b);
+        if (clump.stored > end - offset - size) return error.BadClumpLength;
+        return clump;
+    }
+
+    pub fn read(c: Clump, a: Alloc, arena: *const Arena, offset: u64, buf: []u8) !Str {
+        if (c.kind == vt.corrupt) return error.BadClumpType;
+        if (buf.len < c.length) return error.BlockTooLarge;
+        const bytes = buf[0..c.length];
+        const pos = try std.math.add(u64, offset, arena.head.blocksize + size);
+        if (c.encoding == 1) try arena.disk.read(pos, bytes) else {
+            const raw = try a.alloc(u8, c.stored);
+            defer a.free(raw);
+            try arena.disk.read(pos, raw);
+            try @import("whack.zig").decode(raw, bytes);
+        }
+        if (!mem.eql(u8, &vt.score(bytes), &c.score)) return error.ScoreMismatch;
+        return bytes;
+    }
+};
+
+pub fn printArena(io: Io, a: Alloc, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var args = argv;
+    var start: u64 = 0;
+    if (args.len > 0 and mem.startsWith(u8, args[0], "-o")) {
+        const arg = args[0];
+        args = args[1..];
+        start = try std.fmt.parseInt(u64, try @import("services.zig").value(arg[2..], &args), 0);
+    }
+    if (args.len < 1 or args.len > 2) return error.Usage;
+    var off: u64 = if (args.len == 2) try std.fmt.parseInt(u64, args[1], 0) else 0;
+    const disk = try Disk.open(io, .cwd(), args[0]);
+    defer disk.close();
+    var b: [88]u8 = undefined;
+    try disk.read(start, &b);
+    const h = try Head.unpack(&b);
+    const arena = try Arena.open(try disk.part(start, h.size), a);
+    try out.print("# arena head version={d} name={s} blocksize={d} size={d} clumpmagic=0x{x:0>8}\n", .{ h.version, text(&h.name), h.blocksize, h.size, h.magic });
+    const buf = try a.alloc(u8, 65535);
+    defer a.free(buf);
+    while (try Clump.at(&arena, off)) |clump| {
+        _ = try clump.read(a, &arena, off, buf);
+        try out.print("{d:>22} {x} {d:>3} {d:>5}\n", .{ off, &clump.score, clump.kind, clump.length });
+        off += Clump.size + @as(u64, clump.stored);
+    }
+    try out.print("end offset {d}\n", .{off});
+    return 0;
+}
