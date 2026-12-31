@@ -129,6 +129,9 @@ when finished with the file.
 `plan9.diskfs.Disk` reads bounded file or memory views into caller buffers.
 Partition views borrow their parent disk. A `diskfs.Cache` adds a synchronized
 least-recently-used block cache, invalidated by `Disk.sync` or `Cache.sync`.
+`diskfs.Ext2.open` accepts a disk view. It exposes four-byte handles,
+Unix attributes, permission checks, lookup, directory iteration, regular
+file and symbolic link reads. Call `sync` to reload filesystem metadata.
 
 The `plan9.flate` module provides raw and zlib DEFLATE streams using Zig
 readers and writers, bounded block operations, CRC tables and Adler-32.

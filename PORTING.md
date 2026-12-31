@@ -281,7 +281,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libbio` | 22 | Partial |
 | `src/libcomplete` | 3 | Partial |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
-| `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, filesystem drivers and Venti pending) |
+| `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2. FFS, HFS, Venti and NFS wire integration pending) |
 | `src/libdraw` | 61 | Pending |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Pending |
