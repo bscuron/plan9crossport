@@ -56,6 +56,50 @@ pub const Stamp = struct {
     inode: Io.File.INode,
     mtime: i96,
     size: u64,
+    // Compare the opened file before replacing its bytes. A missing expected
+    // stamp permits creation only, protecting a concurrently created file.
+    pub fn save(io: Io, name: []const u8, expected: ?Stamp, contents: []const u8) !Stamp {
+        const dir = Io.Dir.cwd();
+        const saved = blk: {
+            // Windows File.stat queries FILE_ALL_INFORMATION, which requires
+            // read attributes even when the file was just created for writing.
+            const file = if (expected != null)
+                try dir.openFile(io, name, .{ .mode = .read_write })
+            else
+                try dir.createFile(io, name, .{ .exclusive = true, .read = @import("builtin").os.tag == .windows });
+            defer file.close(io);
+            if (expected) |old| {
+                const info = try file.stat(io);
+                if (info.kind != .file or info.inode != old.inode or info.mtime.nanoseconds != old.mtime or info.size != old.size) return error.FileChanged;
+            }
+            try file.writeStreamingAll(io, contents);
+            try file.setLength(io, contents.len);
+            try file.sync(io);
+            break :blk try file.stat(io);
+        };
+        var stamp: Stamp = .{ .inode = saved.inode, .mtime = saved.mtime.nanoseconds, .size = saved.size };
+        if (@import("builtin").os.tag == .windows) {
+            // NTFS may defer the final write time until the last writer
+            // closes. Accept a later stamp only for the identical saved
+            // file, never for a replacement or a concurrent editor's data.
+            const closed = Stamp.get(io, name) orelse return error.FileChanged;
+            if (closed.inode != stamp.inode or closed.size != contents.len) return error.FileChanged;
+            if (closed.mtime != stamp.mtime) {
+                const check = try dir.openFile(io, name, .{});
+                defer check.close(io);
+                var buf: [16384]u8 = undefined;
+                var offset: usize = 0;
+                while (offset < contents.len) {
+                    const chunk = buf[0..@min(buf.len, contents.len - offset)];
+                    if (try check.readPositionalAll(io, chunk, offset) != chunk.len or !std.mem.eql(u8, chunk, contents[offset..][0..chunk.len])) return error.FileChanged;
+                    offset += chunk.len;
+                }
+                if (!std.meta.eql(closed, Stamp.get(io, name) orelse return error.FileChanged)) return error.FileChanged;
+                stamp = closed;
+            }
+        }
+        return stamp;
+    }
     pub fn get(io: Io, name: []const u8) ?Stamp {
         const s = Io.Dir.cwd().statFile(io, name, .{}) catch return null;
         return .{ .inode = s.inode, .mtime = s.mtime.nanoseconds, .size = s.size };

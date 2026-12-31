@@ -4,6 +4,7 @@ const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const re = @import("regexp.zig");
 const Range = re.Span;
+const Stamp = @import("metadata.zig").Stamp;
 const Args = []const [:0]const u8;
 fn span(start: usize, end: usize) Range {
     return .{ .start = start, .end = end };
@@ -119,6 +120,7 @@ const Editor = struct {
     history: std.ArrayList(Snapshot) = .empty,
     redo: std.ArrayList(Snapshot) = .empty,
     saved_name: ?Str = null,
+    stamp: ?Stamp = null,
     quiet: bool = true,
     substitution: ?Range = null,
     scratch: Alloc = std.heap.page_allocator,
@@ -167,8 +169,12 @@ const Editor = struct {
         if (e.saved_name) |name| if (!std.mem.eql(u8, name, e.name)) return true;
         return if (e.saved) |s| !std.mem.eql(u8, s, e.text) else true;
     }
+    fn message(e: *Editor, comptime fmt: Str, args: anytype) void {
+        if (e.quiet) return;
+        if (e.owner) |m| m.message(fmt, args) catch {} else std.debug.print(fmt, args);
+    }
     fn status(e: *Editor) void {
-        if (!e.quiet) std.debug.print("{c}-. {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), e.name });
+        e.message("{c}-. {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), e.name });
     }
     fn fileCommand(e: *Editor, cmd: u8, arg: Str, d: Range) !void {
         const io = e.io orelse return error.Command;
@@ -185,16 +191,22 @@ const Editor = struct {
         if (path.len == 0) return error.NoName;
         const cwd = Io.Dir.cwd();
         if (cmd == 'w') {
-            const exists = if (cwd.statFile(io, path, .{})) |_| true else |err| if (err == error.FileNotFound) false else return err;
-            const file = try cwd.createFile(io, path, .{});
-            defer file.close(io);
+            const current = Stamp.get(io, path);
+            const same = std.mem.eql(u8, path, e.name);
+            if (same and current != null and !std.meta.eql(e.stamp, current)) {
+                // A second explicit write confirms only this observed revision.
+                e.stamp = current;
+                e.message("?warning: write might change good version of `{s}'\n", .{path});
+                return;
+            }
             const bytes = e.text[d.start..d.end];
-            try file.writeStreamingAll(io, bytes);
+            const saved = try Stamp.save(io, path, current, bytes);
+            if (same or e.name.len == 0) e.stamp = saved;
             if (!e.quiet) {
-                std.debug.print("{s}: ", .{path});
-                if (!exists or e.name.len == 0) std.debug.print("(new file) ", .{});
-                if (bytes.len != 0 and bytes[bytes.len - 1] != '\n') std.debug.print("?warning: last char not newline\n", .{});
-                std.debug.print("#{d}\n", .{runeCount(bytes)});
+                e.message("{s}: ", .{path});
+                if (current == null or e.name.len == 0) e.message("(new file) ", .{});
+                if (bytes.len != 0 and bytes[bytes.len - 1] != '\n') e.message("?warning: last char not newline\n", .{});
+                e.message("#{d}\n", .{runeCount(bytes)});
             }
             if (e.name.len == 0) e.name = path;
             if (std.mem.eql(u8, path, e.name) and bytes.len == e.text.len) {
@@ -203,15 +215,17 @@ const Editor = struct {
             }
         } else {
             if (cmd == 'e' and e.dirty()) return error.Changed;
+            const stamp = Stamp.get(io, path);
             const bytes = try cwd.readFileAlloc(io, path, e.a, .unlimited);
             if (cmd == 'r') {
-                if (!e.quiet) std.debug.print("#{d}\n", .{runeCount(bytes)});
+                if (!e.quiet) e.message("#{d}\n", .{runeCount(bytes)});
                 try e.change(d, bytes);
             } else {
                 try e.checkpoint(e.dot);
                 e.text = bytes;
                 e.saved = bytes;
                 e.saved_name = path;
+                e.stamp = stamp;
                 e.name = path;
                 e.dot = span(0, 0);
                 e.mark = e.dot;
@@ -559,17 +573,19 @@ const Menu = struct {
         return try pattern.find(label, 0) != null;
     }
     fn display(m: *Menu, e: *Editor) void {
-        std.debug.print("{c}-{c} {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), @as(u8, if (e == m.current) '.' else ' '), e.name });
+        e.message("{c}-{c} {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), @as(u8, if (e == m.current) '.' else ' '), e.name });
     }
     fn load(m: *Menu, e: *Editor) void {
         if (e.loaded) return;
         e.loaded = true;
         m.display(e);
         if (e.name.len == 0) return;
+        const stamp = Stamp.get(m.io, e.name);
         e.text = Io.Dir.cwd().readFileAlloc(m.io, e.name, m.a, .unlimited) catch |err| {
-            std.debug.print("?can't open \"{s}\": {s}\n", .{ e.name, @import("metadata.zig").errorText(err) });
+            e.message("?can't open \"{s}\": {s}\n", .{ e.name, @import("metadata.zig").errorText(err) });
             return;
         };
+        e.stamp = stamp;
         e.saved = e.text;
     }
     fn dirty(m: *Menu) bool {
@@ -906,9 +922,7 @@ const Terminal = struct {
         }
         t.warned = false;
         const old = t.menu.current;
-        if (std.mem.eql(u8, script, "n")) {
-            for (t.menu.files.items) |e| try t.log.writer.print("{s}{s} {s}\n", .{ if (e.dirty()) "'" else " ", if (e == old) "-." else "- ", e.name });
-        } else t.menu.command(if (script.len == 0) "+p" else script) catch |err| {
+        t.menu.command(if (script.len == 0) "+p" else script) catch |err| {
             try t.log.writer.print("?{s}\n", .{@errorName(err)});
         };
         if (old != t.menu.current) t.origin = 0;
@@ -1453,4 +1467,34 @@ test "sam undo and redo follow simultaneous edits without overwriting a newer br
     try menu.command("u");
     try t.expectEqualStrings("x", x.name);
     try t.expect(!x.dirty());
+}
+
+test "sam save warns for every external revision until a repeated write confirms it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "original\n" });
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const e = try menu.add(path);
+    menu.current = e;
+    menu.load(e);
+    try menu.command(",c/edit/");
+    for ([_]Str{ "changed\n", "newer\n" }) |revision| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = revision });
+        try menu.command("w");
+        try t.expect(e.dirty());
+        var buf: [32]u8 = undefined;
+        try t.expectEqualStrings(revision, try tmp.dir.readFile(t.io, "file", &buf));
+    }
+    try t.expectEqual(2, std.mem.count(u8, log.written(), "write might change good version"));
+    try menu.command("w");
+    try t.expect(!e.dirty());
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("edit", try tmp.dir.readFile(t.io, "file", &buf));
 }
