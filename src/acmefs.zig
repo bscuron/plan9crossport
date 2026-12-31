@@ -4460,8 +4460,7 @@ const View = struct {
         }
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
-        var nested: sam.AcmeNested = .{};
-        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, if (local) &nested else null, h.extensions) catch |err| switch (err) {
+        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, local, h.extensions) catch |err| switch (err) {
             error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
             error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
             else => return err,
@@ -4471,34 +4470,56 @@ const View = struct {
             h.edit_pattern.clearRetainingCapacity();
             h.edit_pattern.appendSliceAssumeCapacity(result.pattern);
         }
-        if (nested.op != 0) {
+        // Collect the operands per file. Addresses in each file refer to
+        // its original contents, even when an earlier read changes length.
+        var reads = false;
+        var other: ?usize = null;
+        for (buffers, 0..) |f, i| {
+            if (f.nested.op == 0) continue;
+            if (f.nested.op == 'r') {
+                reads = true;
+            } else {
+                if (other != null) return error.MixedCommands;
+                other = i;
+            }
+        }
+        if (other) |i| {
+            if (reads) return error.MixedCommands;
+            const nested = buffers[i].nested;
             const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
             const ranges = nested.ranges.items;
-            if (nested.op == 'r' and ranges.len > 1) {
-                const path = if (nested.arg.len == 0) try w.path() else try v.editPath(w, a, nested.arg);
+            const win = windows.items[i];
+            if (nested.op == 'e' or nested.op == 'w') {
+                for (ranges) |r| try v.editFileIO(win, r, cmd);
+                return;
+            }
+            return Command.launchRanges(h, win, cmd, ranges[0], null, null, .window, ranges, null);
+        }
+        if (reads) {
+            for (windows.items, buffers) |win, *f| {
+                if (f.nested.op != 'r') continue;
+                const ranges = f.nested.ranges.items;
+                const arg = f.nested.arg;
+                if (buffers.len == 1 and ranges.len == 1) {
+                    return v.editFileIO(win, ranges[0], try std.mem.concat(a, u8, &.{ "r ", arg }));
+                }
+                const path = if (arg.len == 0) try win.path() else try v.editPath(win, a, arg);
                 const info = try Io.Dir.cwd().statFile(h.io, path, .{});
                 if (info.kind != .file) return error.NotRegularFile;
                 const file = try Window.readText(h, path);
                 defer h.a.free(file.text);
-                const old = w.doc.body.items;
                 var out = Io.Writer.Allocating.init(a);
                 var pos: usize = 0;
                 for (ranges) |r| {
-                    try out.writer.writeAll(old[pos..r.start]);
+                    try out.writer.writeAll(f.text[pos..r.start]);
+                    const start = out.written().len;
                     try out.writer.writeAll(file.text);
+                    f.dot = .{ .start = start, .end = out.written().len };
                     pos = r.end;
                 }
-                try out.writer.writeAll(old[pos..]);
-                var f = buffers[0];
+                try out.writer.writeAll(f.text[pos..]);
                 f.text = out.written();
-                f.dot = zero;
-                return applyEdit(h, w, f);
             }
-            if (std.mem.findScalar(u8, "erw", nested.op) != null) {
-                for (ranges) |r| try v.editFileIO(w, r, cmd);
-                return;
-            }
-            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges, null);
         }
         h.edit_serial += 1;
         for (windows.items, buffers) |win, f| {
@@ -9240,6 +9261,36 @@ test "Acme overtyping snarfs, Paste selects, Backspace and Escape cut" {
     try v.key(27);
     try t.expectEqualStrings("aβ", w.doc.body.items);
     try t.expectEqualStrings("ψ", try v.clip.read(a));
+}
+
+test "Acme X reads each document's relative file before applying any changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    try tmp.dir.createDir(t.io, "sub", .default_dir);
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "first" });
+    defer a.free(path);
+    const second = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "sub", "second" });
+    defer a.free(second);
+    const x = try h.create(path);
+    const y = try h.create(second);
+    try x.doc.body.appendSlice(a, "one\nend");
+    try y.doc.body.appendSlice(a, "two\nend");
+    const script = "X/first|second/ 1r source";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "source", .data = "abc\n" });
+    try t.expectError(error.FileNotFound, v.editCommand(x, script));
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sub/source", .data = "λ\n" });
+    try v.editCommand(x, script);
+    try t.expectEqualStrings("abc\nend", x.doc.body.items);
+    try t.expectEqualStrings("λ\nend", y.doc.body.items);
+    try y.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try t.expectEqualStrings("two\nend", y.doc.body.items);
 }
 
 test "Acme Get repositions each view and named Get and Put preserve the original file identity" {

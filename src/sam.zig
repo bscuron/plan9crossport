@@ -544,7 +544,7 @@ const Editor = struct {
         if (std.mem.findScalar(u8, "efrw", cmd) != null and p.s.len > 0 and !blank) return error.Blank;
         if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
-        if (depth > 0 and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
+        if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
                 if (plan.op != 0 and (plan.op != cmd or !std.mem.eql(u8, plan.arg, p.s))) return error.MixedCommands;
@@ -1195,6 +1195,7 @@ pub const AcmeNested = struct {
 };
 
 pub const AcmeFile = struct {
+    nested: AcmeNested = .{},
     name: Str,
     text: Str,
     dot: Range,
@@ -1203,7 +1204,7 @@ pub const AcmeFile = struct {
 
 /// Stage changes against existing Acme documents only. The editor owns
 /// file operations and processes. No Editor here has an IO or shell handle.
-pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, nested: ?*AcmeNested, extensions: bool) !struct { output: Str, pattern: Str } {
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, local: bool, extensions: bool) !struct { output: Str, pattern: Str } {
     var output = Io.Writer.Allocating.init(arena);
     const env = std.process.Environ.Map.init(arena);
     var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = previous };
@@ -1214,15 +1215,18 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true, .allow_marks = extensions };
         try menu.files.append(arena, e);
     }
-    editors[0].nested = nested;
+    if (local) {
+        for (files, editors) |*f, *e| e.nested = &f.nested;
+    }
     menu.current = &editors[0];
     var reader = Io.Reader.fixed(script);
     while (try readCommand(arena, &reader, 0)) |cmd| {
         const current = menu.current.?;
         try current.command(cmd);
-        if (nested) |plan| if (plan.op != 0) {
+        for (files) |file| if (file.nested.op != 0) {
             for (files, editors) |f, *e| if (e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
             if (reader.bufferedLen() != 0) return error.MixedCommands;
+            break;
         };
     }
     for (files, editors) |*f, *e| {
