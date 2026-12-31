@@ -185,7 +185,12 @@ fn ends(w: Str) bool {
     return w.len == 0 or eq(w, ";") or eq(w, "]") or eq(w, "}");
 }
 fn precedence(w: Str) u8 {
-    for ([_]Str{ "+", "-", "*", "/", "%", "^" }, [_]u8{ 1, 1, 2, 2, 2, 3 }) |op, i| if (eq(w, op)) return i;
+    if (eq(w, "||")) return 1;
+    if (eq(w, "&&")) return 2;
+    for ([_]Str{ "<", ">", "<=", ">=", "==", "!=" }) |op| if (eq(w, op)) return 3;
+    if (eq(w, "+") or eq(w, "-")) return 4;
+    if (eq(w, "*") or eq(w, "/") or eq(w, "%")) return 5;
+    if (eq(w, "^")) return 7;
     return 0;
 }
 fn quoted(w: Str) bool {
@@ -282,13 +287,27 @@ pub const Layout = struct {
     fn named(self: *Layout, w: Str) bool {
         return ordinal(w) != null or eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.lookup(w) != null;
     }
+    fn textOperand(self: *Layout, l: *Lexer) !Str {
+        if (l.accept("sprintf")) return self.sprintf(l, false);
+        const text = l.take();
+        if (!quoted(text)) return error.MissingLabel;
+        return text[1 .. text.len - 1];
+    }
+    fn boolean(condition: bool) f64 {
+        return if (condition) 1 else 0;
+    }
     pub fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
         if (self.depth >= 100) return error.TooDeep;
         self.depth += 1;
         defer self.depth -= 1;
         var v: f64 = undefined;
         const corner = prefix(l);
-        if (l.accept("-")) v = -try self.value(l, 4) else if (l.accept("+")) v = try self.value(l, 4) else if (l.accept("(")) {
+        if (l.accept("-")) v = -try self.value(l, 6) else if (l.accept("+")) v = try self.value(l, 6) else if (l.accept("!")) v = boolean(try self.value(l, 6) == 0) else if (quoted(l.peek()) or eq(l.peek(), "sprintf")) {
+            const lhs = try self.textOperand(l);
+            const op = l.take();
+            if (!eq(op, "==") and !eq(op, "!=")) return error.InvalidComparison;
+            v = boolean(eq(lhs, try self.textOperand(l)) == eq(op, "=="));
+        } else if (l.accept("(")) {
             v = try self.value(l, 1);
             try l.expect(")");
         } else if (self.named(l.peek())) {
@@ -302,7 +321,10 @@ pub const Layout = struct {
         } else {
             const w = l.take();
             if (w.len == 0) return error.Syntax;
-            if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if (l.accept("(")) {
+            if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if (min == 1 and l.accept("=")) {
+                v = try self.value(l, 1);
+                try self.vars.map.put(self.a, w, v);
+            } else if (l.accept("(")) {
                 const x = try self.value(l, 1);
                 const y = if (l.accept(",")) try self.value(l, 1) else 0;
                 try l.expect(")");
@@ -313,13 +335,19 @@ pub const Layout = struct {
             const prec = precedence(l.peek());
             if (prec < min) break;
             const op = l.take();
-            const rhs = try self.value(l, prec + 1);
+            const rhs = try self.value(l, if (op[0] == '^') prec else prec + 1);
             v = switch (op[0]) {
+                '|' => boolean(v != 0 or rhs != 0),
+                '&' => boolean(v != 0 and rhs != 0),
+                '=' => boolean(v == rhs),
+                '!' => boolean(v != rhs),
+                '<' => boolean(if (op.len == 1) v < rhs else v <= rhs),
+                '>' => boolean(if (op.len == 1) v > rhs else v >= rhs),
                 '+' => v + rhs,
                 '-' => v - rhs,
                 '*' => v * rhs,
                 '/' => v / rhs,
-                '%' => @rem(v, rhs),
+                '%' => if (@trunc(rhs) == 0) return error.DivisionByZero else @rem(@trunc(v), @trunc(rhs)),
                 '^' => std.math.pow(f64, v, rhs),
                 else => unreachable,
             };
@@ -372,10 +400,10 @@ pub const Layout = struct {
         var p: P = undefined;
         const corner = prefix(l);
         var trial = l.*;
-        const scalar = if (eq(l.peek(), "(")) self.value(&trial, 1) catch null else null;
+        const scalar = if (eq(l.peek(), "(")) self.value(&trial, 4) catch null else null;
         if (scalar != null and trial.accept(",")) {
             l.* = trial;
-            p = .{ .x = scalar.?, .y = try self.value(l, 1) };
+            p = .{ .x = scalar.?, .y = try self.value(l, 4) };
         } else if (l.accept("(")) {
             p = try self.position(l);
             if (l.accept(",")) p.y = (try self.position(l)).y;
@@ -386,12 +414,12 @@ pub const Layout = struct {
             const side = corner orelse if (l.accept(".")) l.take() else "";
             if (eq(side, "x") or eq(side, "y") or eq(l.peek(), ".")) {
                 l.* = saved;
-                p.x = try self.value(l, 1);
+                p.x = try self.value(l, 4);
                 try l.expect(",");
-                p.y = try self.value(l, 1);
+                p.y = try self.value(l, 4);
             } else p = o.anchor(side);
         } else {
-            const x = try self.value(l, 1);
+            const x = try self.value(l, 4);
             const angled = l.accept("<");
             if (angled or l.accept("between")) {
                 const a = try self.position(l);
@@ -401,7 +429,7 @@ pub const Layout = struct {
                 p = asPlace(a.add(b.sub(a).mul(x)));
             } else {
                 try l.expect(",");
-                p = .{ .x = x, .y = try self.value(l, 1) };
+                p = .{ .x = x, .y = try self.value(l, 4) };
             }
         }
         while (eq(l.peek(), "+") or eq(l.peek(), "-")) {
@@ -600,14 +628,8 @@ pub const Layout = struct {
             return true;
         }
         if (eq(word, "if")) {
-            const a = try self.value(l, 1);
-            var cond = a != 0;
-            if (!l.accept("then")) {
-                const op = l.take();
-                const b = try self.value(l, 1);
-                cond = if (eq(op, "==")) a == b else if (eq(op, "!=")) a != b else if (eq(op, ">")) a > b else if (eq(op, "<")) a < b else if (eq(op, ">=")) a >= b else if (eq(op, "<=")) a <= b else return error.Syntax;
-                try l.expect("then");
-            }
+            const cond = try self.value(l, 1) != 0;
+            try l.expect("then");
             const yes = try @import("expand.zig").body(l);
             const no = if (l.accept("else")) try @import("expand.zig").body(l) else "";
             var inner = Lexer{ .rest = if (cond) yes else no };
@@ -790,4 +812,21 @@ test "numeric sprintf accepts multiple expressions and literal percent signs" {
     try layout.parse(&l, 0);
     try std.testing.expectEqualStrings("load=12.5%", layout.objects.items[0].labels[0].value);
     try std.testing.expectEqualStrings("0.75 x 0.5", layout.objects.items[1].labels[0].value);
+}
+
+test "conditional expressions, assignment and exponentiation follow pic precedence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest =
+        \\foo = bar = 2
+        \\if !(foo < 2) && bar == 2 then {box} else {circle}
+        \\if sprintf("%g",foo) != "1" then {circle}
+        \\box sprintf("%g %g %g",2^3^2,-2^2,7.7%2.1)
+    };
+    try layout.parse(&l, 0);
+    try std.testing.expectEqual(Kind.box, layout.objects.items[0].kind);
+    try std.testing.expectEqual(Kind.circle, layout.objects.items[1].kind);
+    try std.testing.expectEqualStrings("512 -4 1", layout.objects.items[2].labels[0].value);
 }
