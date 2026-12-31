@@ -773,10 +773,13 @@ The runner creates a private X display and a temporary Wine prefix.
 For screenshots, install the X11 and Xtst libraries and run
 `python3 tests/rio-visual.py zig-out/windows zig-out/rio-shots`.
 This uses its own authenticated Xvfb display and temporary Wine prefix.
-It captures the background, the right-button menu, two 9term windows
-created by sweeping rectangles, border moves and resizes, an independent
-Notepad window and the desktop after rio exits. The test types an rc list
-assignment and checks the redirected output from each terminal.
+A small X11 helper acknowledges Wine window requests on that display.
+The test creates two 9term windows, checks rc list expansion in each,
+moves and resizes them, then sweeps a third terminal over the first.
+It verifies the four-pixel preview outlines and active frame colors,
+hides the third terminal, compares every exposed pixel and restores it.
+The last screenshots show an independent Notepad window before and
+after rio exits.
 
 To compare the Windows build to an installed X11 plan9port, set `PLAN9`
 to its installation root. Use a fresh output directory for each run.
