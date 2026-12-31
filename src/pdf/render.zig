@@ -816,3 +816,31 @@ test "PDF free-form triangles reuse edges and packed lattices apply functions" {
         }
     }
 }
+
+test "PDF Coons and tensor patches share an edge and reverse a ramp" {
+    const t = std.testing;
+    const head = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 6 3]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Shading<</A 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n/A sh\nendstream\nendobj\n" ++
+        "5 0 obj<</ColorSpace/DeviceGray/Decode[0 7.5 0 3 0 1]/BitsPerCoordinate 4/BitsPerFlag 2/BitsPerComponent 1/ShadingType ";
+    // Pack two adjacent 3x3 squares. Each flag is followed immediately by
+    // 4-bit XY pairs and 1-bit gray values. Flag 1 reuses the right edge.
+    const first = "\x00\x08\x10\x18\x19\x5a\x9b\xd3\xcb\xc3\xc2\x81";
+    const second = "\x63\xeb\xf3\xf2\xb1\x70\x28\x20";
+    for ([_]Str{
+        head ++ "6/Length 22>>stream\n" ++ first ++ "\x58" ++ second ++ "\x00\nendstream\nendobj\n",
+        head ++ "7/Length 30>>stream\n" ++ first ++ "\x49\x51\x52\x8a\x98" ++ second ++ "\x21\x62\xaa\xa9\x40\nendstream\nendobj\n",
+    }) |input| {
+        var out = Io.Writer.Allocating.init(t.allocator);
+        defer out.deinit();
+        try render(t.allocator, input, 72, false, false, &out.writer);
+        var r = Io.Reader.fixed(out.written());
+        var im = try mem.readmemimage(t.allocator, &r);
+        defer im.deinit();
+        for ([_]i32{ 43, 128, 213, 213, 128, 43 }, 0..) |ink, x| {
+            for (0..3) |y| {
+                const actual: i32 = @intCast(im.pixel(draw.Pt(@intCast(x), @intCast(y))));
+                try t.expect(@abs(actual - ink) <= 1);
+            }
+        }
+    }
+}

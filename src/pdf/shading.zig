@@ -97,7 +97,7 @@ pub fn paint(p: anytype, key: Str) !void {
     const dict = doc.resolve(reference);
     const kind = get(dict, "/ShadingType");
     const radial = eq(kind, "3");
-    const mesh = eq(kind, "4") or eq(kind, "5");
+    const mesh = kind.len == 1 and kind[0] >= '4' and kind[0] <= '7';
     const inputs: usize = if (eq(kind, "1")) 2 else 1;
     if (!mesh and inputs == 1 and !radial and !eq(kind, "2")) return error.UnsupportedShading;
     const space = try @import("colorspace.zig").resolve(p, get(dict, "/ColorSpace"));
@@ -155,7 +155,7 @@ pub fn paint(p: anytype, key: Str) !void {
         for (g.functions[0..n]) |*f| f.* = try Function.parseMulti(p, l.value() orelse return error.InvalidShading, inputs, 1, 0);
         if (l.next() != null) return error.InvalidShading;
     } else g.functions[0] = try Function.parseMulti(p, source, inputs, n, 0);
-    if (mesh) return @import("mesh.zig").paint(p, &g, reference, eq(kind, "5"));
+    if (mesh) return @import("mesh.zig").paint(p, &g, reference, kind[0] - '0');
     const m = p.state.ctm;
     const det = m.a * m.d - m.b * m.c;
     if (!std.math.isFinite(det)) return error.InvalidMatrix;
