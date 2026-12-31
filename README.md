@@ -915,8 +915,12 @@ encryption. It exchanges upstream messages on
 standard input and output unless `-c` selects a Unix socket or TCP address.
 Use `-M` only for a previously negotiated stream. Each local client gets
 its own fid space. The upstream connection handles one request at a time,
-so a blocking file read can stall all clients. In-flight flush, descriptor
-passing, preauthenticated attach and log files remain pending.
+so a blocking file read can stall all clients. On a Unix socket listener,
+`9pserve` can translate a local openfd request into ordinary 9P file operations
+even when the upstream service lacks descriptor support. The descriptor
+retains its file after the client disconnects. Run `python3 tests/9pserve.py`
+to exercise this with a temporary ramfs. In-flight flush, preauthenticated
+attach and log files remain pending.
 
 `srv` runs in the foreground and shares its upstream stream through the
 same bridge as `9pserve`. Use `-n` to reject authentication requests.
