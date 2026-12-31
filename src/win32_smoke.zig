@@ -213,13 +213,22 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         try t.expectEqual(0, GetPixel(dc, 479, 120));
     }
-    try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 525) != 0);
+    // Finish the hold in place, then deliver the entire drag together.
+    // SetCapture can generate an extra unpressed WM_MOUSEMOVE while
+    // synthetic button messages are paused for the framebuffer check.
+    try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 485) != 0);
+    try acmeMouse(h, .select, (21 << 16) | 485, (21 << 16) | 525);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 525, 120) == 0 and GetPixel(dc, 479, 120) == 0xffffff) break;
-    } else return error.AcmeDividerDidNotMove;
+    } else {
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        std.debug.print("Acme divider after release: old={x} target={x}\n", .{ GetPixel(dc, 479, 120), GetPixel(dc, 525, 120) });
+        return error.AcmeDividerDidNotMove;
+    }
     // Send a harmless built-in rc command through the GUI. Its output
     // should add a third file tag without changing either existing file.
     const row = 7 << 16;
@@ -286,7 +295,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = commands ++ "old" });
     const dir = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(dir);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-b", "-c1", "-W", "1140x650", "-f", "/mnt/font/Fixed/15/font", dir } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-b", "-c1", "-W", "960x620", "-f", "/mnt/font/Fixed/15/font", dir } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -340,15 +349,19 @@ test "Acme New, addressed lookup and Edit for a Windows path with spaces" {
     std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    // Give the first pane enough lines to remain visible after New.
-    try tmp.dir.writeFile(io, .{ .sub_path = "initial", .data = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n" });
-    const initial = try tmp.dir.realPathFileAlloc(io, "initial", t.allocator);
-    defer t.allocator.free(initial);
-    const dir = std.fs.path.dirname(initial).?;
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir);
     const new_file = "new α.txt";
     const path = try std.fs.path.join(t.allocator, &.{ dir, new_file });
     defer t.allocator.free(path);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-W", "1140x650", "-f", "/mnt/font/Fixed/15/font", initial } });
+    const initial = try std.fs.path.join(t.allocator, &.{ dir, "initial" });
+    defer t.allocator.free(initial);
+    // The full addressed drive path may wrap. A file body can show
+    // multiple lines, unlike Acme's single-line column header.
+    const reference = try std.mem.concat(t.allocator, u8, &.{ "1\n2\n3\n", path, ":3" });
+    defer t.allocator.free(reference);
+    try tmp.dir.writeFile(io, .{ .sub_path = "initial", .data = reference });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-W", "960x620", "-f", "/mnt/font/Fixed/15/font", initial } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -369,12 +382,17 @@ test "Acme New, addressed lookup and Edit for a Windows path with spaces" {
     const put = try acmePutPoint(h, editor.id.?, true);
     try acmeMouse(h, .execute, put, put);
     try expectAcmeSave(editor.id.?, tmp.dir, new_file, script ++ "new", "new file path entry");
-    // Look up the full path with a line address in the column tag.
-    try acmeMouse(h, .select, column | 17, column | 1090);
-    try acmeText(h, path);
-    try acmeText(h, ":3");
-    try acmeMouse(h, .look, column | 17, column | 1090);
-    const edit = (try acmeBodyY(h, editor.id.?, .lower)) + (15 << 16);
+    // Sweep from line four through EOF, including any wrapped text.
+    const start = (try acmeBodyY(h, editor.id.?, .top)) + (45 << 16);
+    try acmeMouse(h, .look, start | 17, (start + (60 << 16)) | 900);
+    // Wait for the selected third line. The Put and the lookup can
+    // both change which rows the new file's body occupies.
+    const edit = for (0..100) |_| {
+        const line = try acmeBodyY(h, editor.id.?, .lower);
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 18, @as(i32, @intCast(line >> 16)) + 29) == 0x9eeeee) break line + (15 << 16);
+    } else return error.AcmeAddressNotSelected;
     try acmeMouse(h, .execute, edit | 17, edit | 240);
     try acmePutall(h);
     try expectAcmeSave(editor.id.?, tmp.dir, new_file, script ++ "New", "addressed open and sam Edit");
