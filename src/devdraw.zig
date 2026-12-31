@@ -68,9 +68,7 @@ pub const Device = struct {
     flush: bool = false,
     screens: std.AutoHashMapUnmanaged(u32, Stack) = .empty,
     pending: std.ArrayList(u8) = .empty,
-    snarf: std.ArrayList(u8) = .empty,
-    native_pasteboard: bool = false,
-    win_owner: ?std.os.windows.HWND = null,
+    snarf: @import("clipboard.zig") = .{},
     op: mem.Op = .SoverD,
     fonts: std.AutoHashMapUnmanaged(u32, Font) = .empty,
     const Char = struct { rect: Rect = draw.ZR, left: i8 = 0, width: u8 = 0 };
@@ -425,28 +423,8 @@ pub const Device = struct {
                 _ = try string(&r);
                 try d.initScreen(size);
             },
-            16 => {
-                if (@import("builtin").os.tag == .macos and d.native_pasteboard) {
-                    const board = try @import("cocoa.zig").Pasteboard.init(false);
-                    defer board.deinit();
-                    try board.read(d.a, &d.snarf);
-                }
-                if (@import("builtin").os.tag == .windows and d.win_owner != null)
-                    try @import("winclip.zig").snarf(d.a, &d.snarf);
-                try putString(out, d.snarf.items);
-            },
-            18 => {
-                const data = try string(&r);
-                if (@import("builtin").os.tag == .macos and d.native_pasteboard) {
-                    const board = try @import("cocoa.zig").Pasteboard.init(false);
-                    defer board.deinit();
-                    try board.write(data);
-                }
-                if (@import("builtin").os.tag == .windows and d.win_owner != null)
-                    try @import("winclip.zig").write(d.a, d.win_owner.?, data);
-                d.snarf.clearRetainingCapacity();
-                try d.snarf.appendSlice(d.a, data);
-            },
+            16 => try putString(out, try d.snarf.read(d.a)),
+            18 => try d.snarf.write(d.a, try string(&r)),
             20 => {
                 const n = @min(try r.takeInt(u32, .big), d.pending.items.len);
                 try out.writeInt(u32, @intCast(n), .big);
@@ -564,8 +542,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 const title = try string(&fields);
                 const r = (try device.image(0)).r;
                 try window.open(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
-                if (@import("builtin").os.tag == .macos) device.native_pasteboard = window == .cocoa;
-                if (@import("builtin").os.tag == .windows) device.win_owner = window.hwnd;
+                device.snarf.attach(display.?.io, display.?.env, &window);
                 active = true;
             }
             if (active and kind == 12) {

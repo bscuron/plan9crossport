@@ -20,6 +20,54 @@ Xvfb "$DISPLAY" -screen 0 800x600x24 -nolisten tcp -auth "$XAUTHORITY" &
 server=$!
 sleep 1
 kill -0 "$server"
+nine="${NINE:-zig-out/bin/9}"
+# Two independent graphical clients own and consume text, even while idle.
+PLAN9_DISPLAY=x11 timeout 15 python3 - "$nine" <<'PY'
+import struct,sys,subprocess
+def string(s):
+    return struct.pack(">I",len(s))+s
+def call(proc,kind,data=b""):
+    proc.stdin.write(struct.pack(">IBB",len(data)+6,7,kind)+data)
+    proc.stdin.flush()
+    length,tag,code=struct.unpack(">IBB",proc.stdout.read(6))
+    reply=proc.stdout.read(length-6)
+    assert (tag,code)==(7,kind+1),(code,reply)
+    return reply
+clients=[]
+try:
+    for name in (b"one",b"two"):
+        p=subprocess.Popen([sys.argv[1],"devdraw"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+        clients.append(p)
+        call(p,14,string(b"240x120")+string(name))
+    for i,text in enumerate(("one ☀","two\nβ","updated","")):
+        producer=clients[i%2]
+        consumer=clients[1-i%2]
+        data=text.encode()
+        call(producer,18,string(data))
+        assert call(consumer,16)==string(data)
+        assert call(producer,16)==string(data)
+        assert subprocess.check_output(["xclip","-selection","clipboard","-out"],timeout=3)==data
+    other=subprocess.Popen(["xclip","-quiet","-selection","clipboard","-in"],stdin=subprocess.PIPE)
+    try:
+        other.stdin.write(b"external")
+        other.stdin.close()
+        import time
+        time.sleep(.2)
+        assert call(clients[0],16)==string(b"external")
+        call(clients[1],18,string(b"replacement"))
+        assert other.wait(timeout=3)==0
+    finally:
+        if other.poll() is None: other.kill()
+        other.wait()
+finally:
+    for p in clients:
+        p.stdin.close()
+        try:
+            assert p.wait(timeout=3)==0
+        finally:
+            if p.poll() is None: p.kill()
+            p.wait()
+PY
 "${NINE:-zig-out/bin/9}" snarfer -v >"$tmp/log" &
 manager=$!
 sleep 1
