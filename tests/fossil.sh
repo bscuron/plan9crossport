@@ -33,6 +33,12 @@ grep -q 'lost=0(0.0%)' out
 grep -qx '/active/' out
 grep -qx '/archive/' out
 grep -qx '/snapshot/' out
+PLAN9_DISPLAY= "$bin/fossil/view" image >out
+grep -q 'header version=0x1 .*blockSize=0x1000' out
+grep -q 'dirEntry elem=active ' out
+if grep -q 'inactive Entry' out; then exit 1; fi
+PLAN9_DISPLAY= "$nine" fossil/view -a image >out
+grep -q 'inactive Entry' out
 
 edit() {
     "$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -V' "$@"

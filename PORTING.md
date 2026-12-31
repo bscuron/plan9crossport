@@ -57,7 +57,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/bundle` | 1 | Partial (shell quoting added for special names, newline names rejected) |
 | `bin/disk` | 1 | Installed disk/mkfs and disk/mkext command aliases |
 | `bin/doctype` | 1 | Partial (also accepts standard input) |
-| `bin/fossil` | 1 | Partial (nested command installation) |
+| `bin/fossil` | 1 | Installed all six Fossil commands |
 | `bin/fs` | 1 | Installed fs/ command aliases for all eight tape and disk servers |
 | `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
 | `bin/ipso` | 1 | Pending |
@@ -170,7 +170,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/fontsrv` | 9 | Partial (installed bitmap fonts, scaled 32-rune subfonts, -p dumps and 9P service. X11 PCF and named TrueType collection discovery, single-dictionary CFF1 Type 2 outlines. CID fonts, CFF2, hinting and native mounts pending) |
 | `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
-| `src/cmd/fossil` | 49 | Partial (conf, last and flfmt fresh filesystems or VAC imports on regular images, disk records, block labels and read-only flchk epoch, reachability and directory checks. Fossil 9P on stdio or a namespace socket with local writes, fsys check and vac export. Offline create, remove, wstat, snap and snapclean for local epochs, synchronous snap -a to Venti. Interactive console with stat, df, epoch and sync. Scheduled snapshots, cleanup and archiving on writable services. Concurrent console and 9P service. Graphical view pending) |
+| `src/cmd/fossil` | 49 | Partial (conf, last and flfmt fresh filesystems or VAC imports on regular images, disk records, block labels and read-only flchk epoch, reachability and directory checks. Fossil 9P on stdio or a namespace socket with local writes, fsys check and vac export. Offline create, remove, wstat, snap and snapclean for local epochs, synchronous snap -a to Venti. Interactive console with stat, df, epoch and sync. Scheduled snapshots, cleanup and archiving on writable services. Concurrent console and 9P service. Graphical view of local images and VAC roots) |
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
 | `src/cmd/getflags.c` | 1 | Partial |
