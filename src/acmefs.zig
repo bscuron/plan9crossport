@@ -2609,6 +2609,7 @@ const View = struct {
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
+    selection_scroll: ?struct { id: u32, generation: u64, lines: i32, due: i64 } = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
     header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, lookup: bool, stamp: u64, argument: ?Argument = null } = null,
@@ -4670,12 +4671,54 @@ const View = struct {
         const y = std.math.clamp(m.y, rect.min.y + 1, rect.max.y - 1);
         if (m.x != center or m.y != y) v.warp = draw.Pt(center, y);
     }
+    // libframe scrolls immediately when a selection crosses the edge
+    // and calls framescroll(0) to pace each subsequent step at 100 ms.
+    fn selectionEdge(v: *View, w: *Window, f: *const Frame, m: XWindow.Mouse) void {
+        const pt = draw.Pt(m.x, std.math.clamp(m.y, v.target.r.min.y, v.target.r.max.y - 1));
+        const lines = f.scrollLines(pt);
+        if (lines == 0 or v.buttons != 1 or v.chord) {
+            v.selection_scroll = null;
+            return;
+        }
+        if (v.selection_scroll) |*held| {
+            if (held.id == w.id and held.generation == w.doc.generation and (held.lines > 0) == (lines > 0)) {
+                held.lines = lines;
+                return;
+            }
+        }
+        v.selection_scroll = .{ .id = w.id, .generation = w.doc.generation, .lines = lines, .due = 0 };
+    }
+    fn repeatSelection(v: *View, now: i64) !bool {
+        var held = v.selection_scroll.?;
+        if (now < held.due) return false;
+        v.selection_scroll = null;
+        const w = v.host.get(held.id) orelse return false;
+        const anchor = v.anchor orelse return false;
+        if (v.focus != held.id or w.doc.generation != held.generation or v.buttons != 1 or v.chord) return false;
+        const down = held.lines > 0;
+        const text = w.doc.body.items;
+        if (down and w.dot.end == text.len) return false;
+        const before = w.origin;
+        try v.scroll(w, down, @abs(held.lines));
+        if (w.origin == before) return false;
+        const pos = if (down) blk: {
+            var f = try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
+            defer f.deinit();
+            break :blk advance(text, w.origin, f.count());
+        } else w.origin;
+        w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
+        held.due = now + 100;
+        v.selection_scroll = held;
+        return true;
+    }
     fn scrollWait(v: *View, now: i64) i32 {
+        if (v.selection_scroll) |held| return @intCast(std.math.clamp(held.due - now, 0, 40));
         const hold = v.scroll_hold orelse return 40;
         if (hold.button == 2) return 40;
         return @intCast(std.math.clamp(hold.due - now, 0, 40));
     }
     fn repeatScroll(v: *View, now: i64) !bool {
+        if (v.selection_scroll != null) return v.repeatSelection(now);
         const hold = v.scroll_hold orelse return false;
         if (hold.button == 2 or now < hold.due) return false;
         v.scroll_hold.?.due = now + 80;
@@ -5621,6 +5664,7 @@ const View = struct {
             v.sweep = null;
             v.header_sweep = null;
             v.scroll_hold = null;
+            v.selection_scroll = null;
             v.warp = null;
             v.anchor = null;
             v.buttons = 0;
@@ -5654,6 +5698,7 @@ const View = struct {
         v.click_time = if (pressed == 1) m.time else null;
         if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
+        if (m.buttons != 1) v.selection_scroll = null;
         v.shift = m.shift;
         if (v.scroll_hold) |*hold| {
             if (m.buttons & hold.button == 0) {
@@ -5760,6 +5805,7 @@ const View = struct {
                     return;
                 }
             }
+            if (v.anchor != null) v.selectionEdge(w, &f, m);
             const anchor = @min(text.len, v.anchor orelse pos);
             v.anchor = anchor;
             w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
@@ -5915,7 +5961,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             if (view.closing) return;
             try view.showWarning();
-            if (view.scroll_hold != null and try view.repeatScroll(Io.Timestamp.now(io, .awake).toMilliseconds())) repaint = true;
+            if ((view.scroll_hold != null or view.selection_scroll != null) and try view.repeatScroll(Io.Timestamp.now(io, .awake).toMilliseconds())) repaint = true;
             if (h.changed) repaint = true;
             h.changed = false;
             // A burst of typing or mouse motion needs only one redraw.
@@ -9440,4 +9486,35 @@ test "Acme address stays at rune numbers across body edits and advances on data 
     try t.expectEqual(old_end, w.address());
     try w.replace(&h, .{ .start = 0, .end = 4 }, "");
     try t.expectEqual(w.doc.body.items.len, w.address().end);
+}
+
+test "Acme primary selection scrolls beyond complete rows until release or reversal" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    for (0..100) |_| try w.doc.body.appendSlice(a, "λ\n");
+    const rect = v.bodyArea(0, w);
+    const y = rect.min.y + font.height;
+    try v.mouse(.{ .buttons = 1, .x = 16, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 16, .y = 305, .time = 2 });
+    const start = w.dot;
+    try t.expect(try v.repeatScroll(100));
+    try t.expectEqual(start.start, w.dot.start);
+    try t.expectEqual(start.end + 3, w.dot.end);
+    try t.expect(!try v.repeatScroll(199));
+    try t.expect(try v.repeatScroll(200));
+    try t.expectEqual(@as(usize, 6), w.origin);
+    try v.mouse(.{ .buttons = 1, .x = 16, .y = rect.min.y - font.height, .time = 3 });
+    try t.expect(try v.repeatScroll(210));
+    try t.expectEqual(@as(usize, 0), w.origin);
+    try t.expectEqual(Range{ .start = 0, .end = 3 }, w.dot);
+    try v.mouse(.{ .buttons = 0, .x = 16, .y = 0, .time = 4 });
+    try t.expect(v.selection_scroll == null);
+    try t.expect(!try v.repeatScroll(400));
 }
