@@ -137,7 +137,7 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
 ## Zig libraries
 
-`plan9.geometry` provides homogeneous points, planes and 4×4 matrices.
+`plan9.geometry` provides homogeneous points, planes, quaternions,n4×4 matrices and transformation stacks.
 `invertmat` returns the determinant and leaves the adjoint for singular input.
 
 `plan9.Bin` groups aligned allocations for release with `binfree`. Use
