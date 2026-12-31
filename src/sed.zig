@@ -133,7 +133,9 @@ const Program = struct {
 
     fn address(p: *Program) !Address {
         if (p.take('$')) return .last;
-        if (p.take('/')) return .{ .expression = try p.expression("/") };
+        if (p.take('/')) return .{ .expression = p.expression("/") catch |err| {
+            return if (err == error.NoPreviousExpression) error.NoAddressExpression else err;
+        } };
         if (p.rest.len == 0 or !std.ascii.isDigit(p.rest[0])) return .none;
         var n: usize = 0;
         while (p.rest.len > 0 and std.ascii.isDigit(p.rest[0])) n = n *| 10 +| ((try p.next()) - '0');
@@ -143,7 +145,7 @@ const Program = struct {
 
     fn label(p: *Program, definition: bool) !Str {
         p.space();
-        const n = std.mem.findAny(u8, p.rest, if (definition) "; \t#\n" else "\n") orelse p.rest.len;
+        const n = if (definition) std.mem.findAny(u8, p.rest, "; \t#") orelse p.rest.len else p.rest.len;
         const name = p.rest[0..n];
         if ((std.unicode.utf8CountCodepoints(name) catch name.len) > 7) return error.LabelTooLong;
         p.rest = p.rest[n..];
@@ -154,29 +156,41 @@ const Program = struct {
         if (!p.take(' ')) return error.Syntax;
         const name = try p.string("\n", false);
         if (p.files.get(name)) |file| return file;
-        const file = try Io.Dir.cwd().createFile(p.io, name, .{});
+        const file = Io.Dir.cwd().createFile(p.io, name, .{}) catch {
+            std.debug.print("sed: Cannot create {s}\n", .{name});
+            return error.CannotCreate;
+        };
         errdefer file.close(p.io);
         try p.files.put(p.a, name, file);
         return file;
     }
 
-    fn parse(p: *Program, source: Str) !void {
+    // rline ends at an unescaped newline. Only command-line scripts
+    // receive a synthetic final newline, which may itself be escaped.
+    fn parse(p: *Program, source: Str, file: bool) !void {
+        var start: usize = 0;
+        var escaped = false;
+        for (source, 0..) |c, i| {
+            if (!escaped and c == '\n') {
+                try p.parseLine(source[start..i]);
+                start = i + 1;
+            }
+            escaped = !escaped and c == '\\';
+        }
+        if (!file and !escaped and start < source.len) try p.parseLine(source[start..]);
+    }
+
+    fn parseLine(p: *Program, source: Str) !void {
+        p.line = source;
         p.rest = source;
         while (true) {
-            p.rest = std.mem.trimStart(u8, p.rest, " \t;\n");
-            if (p.rest.len == 0) return;
-            if (p.take('#')) {
-                p.rest = if (std.mem.findScalar(u8, p.rest, '\n')) |n| p.rest[n + 1 ..] else "";
-                continue;
-            }
-            const prefix = source[0 .. source.len - p.rest.len];
-            const start = if (std.mem.findScalarLast(u8, prefix, '\n')) |n| n + 1 else 0;
-            p.line = source[start .. start + (std.mem.findScalar(u8, source[start..], '\n') orelse source.len - start)];
+            p.rest = std.mem.trimStart(u8, p.rest, " \t;");
+            if (p.rest.len == 0 or p.take('#')) return;
             var cmd = Command{ .op = 0, .from = try p.address() };
             if (cmd.from != .none and (p.take(',') or p.take(';'))) cmd.to = try p.address();
             p.space();
-            cmd.negate = p.take('!');
-            cmd.op = try p.next();
+            while (p.take('!')) cmd.negate = true;
+            cmd.op = p.next() catch return error.UnrecognizedCommand;
             if (cmd.from != .none and (cmd.op == ':' or cmd.op == '}')) return error.NoAddresses;
             if (cmd.to != .none and std.mem.findScalar(u8, "=airq", cmd.op) != null) return error.OneAddress;
             switch (cmd.op) {
@@ -236,6 +250,10 @@ const Program = struct {
 
     fn diagnose(p: *Program, err: anyerror) !u8 {
         const msg: Str = switch (err) {
+            error.CannotCreate => return 1,
+            error.MissingPattern => "missing pattern",
+            error.MissingPatternFile => "no pattern-file",
+            error.NoAddressExpression => "First RE may not be null",
             error.InvalidAddress => "line number 0 is illegal",
             error.ExtraOpeningBrace => "Too many {'s",
             error.ExtraClosingBrace => "Too many }'s",
@@ -544,8 +562,8 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
             'n' => p.quiet = true,
             'l' => p.flush = true,
             'e', 'f' => {
+                if (args.len == 0) return p.diagnose(if (flag == 'f') error.MissingPatternFile else error.MissingPattern);
                 const value = if (next < arg.len) arg[next..] else blk: {
-                    if (args.len == 0) return error.Usage;
                     const v = args[0];
                     args = args[1..];
                     break :blk v;
@@ -554,7 +572,7 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
                     std.debug.print("sed: Cannot open pattern-file: {s}\n\n", .{value});
                     return 1;
                 } else value;
-                p.parse(src) catch |err| return p.diagnose(err);
+                p.parse(src, flag == 'f') catch |err| return p.diagnose(err);
                 script = true;
                 break;
             },
@@ -562,8 +580,8 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
         };
     }
     if (!script) {
-        if (args.len == 0) return error.Usage;
-        p.parse(args[0]) catch |err| return p.diagnose(err);
+        if (args.len == 0) return p.diagnose(error.MissingPattern);
+        p.parse(args[0], false) catch |err| return p.diagnose(err);
         args = args[1..];
     }
     p.resolve() catch |err| return p.diagnose(err);
@@ -581,7 +599,7 @@ test "sed ranges, branches, backreferences and transliteration" {
     defer arena.deinit();
     var p = Program{ .io = std.testing.io, .a = arena.allocator(), .gpa = a };
     defer p.deinit();
-    try p.parse("1,3{ s/(a+)(b)/\\2-\\1/g; t done\nd\n}\n:done\ny/b/B/");
+    try p.parse("1,3{ s/(a+)(b)/\\2-\\1/g; t done\nd\n}\n:done\ny/b/B/", false);
     try p.resolve();
     try std.testing.expectEqual(4, p.code.items[2].target);
     var buf: [128]u8 = undefined;
