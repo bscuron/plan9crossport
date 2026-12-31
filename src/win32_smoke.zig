@@ -292,7 +292,17 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    const body = try acmeBodyY(h, editor.id.?, .top);
+    _ = try acmeBodyY(h, editor.id.?, .top);
+    // The width of the generated menu changes after every Undo, Redo
+    // and Put. Collapse the file tag with Up before recording the line
+    // coordinates, otherwise a long install path can shift the body.
+    const tag = (37 << 16) | 24;
+    try acmeMouse(h, .select, tag, tag);
+    try t.expect(PostMessageW(h, 0x100, 0x26, 0) != 0);
+    const body = for (0..100) |_| {
+        const y = try acmeBodyY(h, editor.id.?, .top);
+        if (y == (52 << 16)) break y;
+    } else return error.AcmeTagDidNotCollapse;
     const second = body + (15 << 16);
     try acmeMouse(h, .select, second | 120, second | 120);
     try t.expect(PostMessageW(h, 0x102, '!', 0) != 0);
