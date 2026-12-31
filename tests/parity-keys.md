@@ -138,3 +138,18 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   15, 16 and 11 showed lines 0, 1, 2, 3 and 3 upstream and 0, 0, 0,
   1 and 1 in the port. Including the four-pixel gap in the text target
   now gives the upstream sequence.
+- **FS-22** With an event reader attached, type `xyz`, cut it with
+  a 1–2 chord and paste it with a 1–3 chord. Both editors now report
+  three `KI` records, then `MD` and `MI`. Returning a genuine button 2
+  `Undo` event gave `MD`. Returning `|echo done` over a four-rune
+  selection gave `ED0 4` then `FI0 5`. The port previously reported
+  all of those edits with keyboard origin.
+- **FS-23** With the same reader, `name renamed` reported `Fd0 26` and
+  `Fi0 7`. Writing ` More` to tag gave `Ei`, then `cleartag` gave
+  `Fd19 34`. `menu` and `nomenu` replaced only the changed text
+  through the bar, giving `Fd18 19` then `Fi18 28` and the inverse.
+  Opening event on a dirty file removed the file commands with
+  `Ed37 47` and `Ei37 38`. The port now matches these records. In
+  a separate trace upstream delayed rebuilding after `clean` until
+  the next click. The port redraws at once, so the timing and origin
+  of that particular cleanup and ordering relative to typing can differ.

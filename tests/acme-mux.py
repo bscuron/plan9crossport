@@ -47,6 +47,12 @@ with socket.socket(socket.AF_UNIX) as sock:
         send(112, 3, pack("<IB", fid, 0))
         receive(113, 3)
 
+    # Opening event on a dirty file replaces "Undo Put |" with "|".
+    # Drain that pair before issuing the deliberately blocked read.
+    read(4, 11)
+    events = receive(117, 11)[4:]
+    if not events.startswith(b"Ed") or b"\nEi" not in events or not events.endswith(b" 1 |\n"):
+        raise AssertionError(events)
     read(2, 4)
     read(4, 7)
     read(3, 5)
