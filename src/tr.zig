@@ -57,12 +57,33 @@ const Set = struct {
 
 const Options = struct { delete: bool = false, complement: bool = false, squeeze: bool = false };
 
+// tr accumulates fullrune's nominal input width before chartorune,
+// including when chartorune replaces a malformed sequence with Runeerror.
+fn readRune(in: *Io.Reader, out: *Io.Writer) !?u21 {
+    // A producer can wait for translated output before sending more input.
+    // Flush before both an empty read and a partial multibyte refill.
+    if (in.bufferedLen() == 0) try out.flush();
+    const lead = in.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
+    const width = utf.required(lead);
+    if (in.bufferedLen() < width) try out.flush();
+    const bytes = in.peek(width) catch |err| if (err == error.EndOfStream) return null else return err;
+    const result = utf.decode(bytes).?.value;
+    in.toss(bytes.len);
+    return result;
+}
+
 fn translate(a: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: Options, src: Str, dst: Str) !void {
     var from = Set{ .text = src };
     var to = Set{ .text = dst };
     var high: u21 = 0;
     while (try from.next()) |c| high = @max(high, c);
-    while (try to.next()) |c| high = @max(high, c);
+    // The complement pass ends its squeeze set on a zero destination,
+    // then rewinds and includes that rune when building the replacement map.
+    const complement = opts.complement and !opts.delete;
+    while (try to.next()) |c| {
+        if (complement and c == 0) break;
+        high = @max(high, c);
+    }
     to = .{ .text = dst };
     const map = try a.alloc(?u21, @as(usize, high) + 1);
     defer a.free(map);
@@ -80,9 +101,12 @@ fn translate(a: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: Option
         }
         map[c] = replacement;
     }
-    while (try to.next()) |c| squeezed[c] = true;
+    while (try to.next()) |c| {
+        if (complement and c == 0) break;
+        squeezed[c] = true;
+    }
     // Complement ranks count only code points outside the source set.
-    if (opts.complement and !opts.delete) {
+    if (complement) {
         to = .{ .text = dst };
         for (map, 0..) |*value, c| {
             if (value.* != null) {
@@ -94,8 +118,8 @@ fn translate(a: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: Option
         }
     }
     var last: ?u21 = null;
-    while (try utf.read(in)) |r| {
-        var c = r.value;
+    while (try readRune(in, out)) |r| {
+        var c = r;
         const mapped = if (c <= high) map[c] else null;
         if (opts.delete) {
             if ((mapped != null) != opts.complement) continue;
