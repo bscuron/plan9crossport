@@ -46,6 +46,7 @@ pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
     _ = mach;
+    _ = @import("acid.zig");
     _ = @import("dwarftypes.zig");
     _ = ar;
     _ = keyboard;

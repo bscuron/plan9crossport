@@ -1115,3 +1115,34 @@ compare acidtypes -z
 compare acidtypes -p
 compare acidtypes -v -p example "$tmp/missing"
 compare auxstats -z
+# Compare the language session independently of host-specific module banners.
+cat >"$tmp/input" <<'ACID'
+1+2*3
+0
+-1
+x=10
+x
+print(3,"hi")
+1;2;3;
+{1,2,"z"}
+head {1,2,3}
+tail {1,2,3}
+append {1,2},3
+1<3
+0x1234\x
+42\D
+42\d
+42\V
+15\b
+"hello"
+"a"+"b"
+1.75
+defn sq(n) {return n*n;}
+print(sq(5))
+print(match(3,{5,3,2}))
+ACID
+HOME="$tmp" home="$tmp" "$ref/acid" <"$tmp/input" 2>"$tmp/referr" | sed -n '/^acid; /,$p' >"$tmp/ref"
+"$nine" acid <"$tmp/input" >"$tmp/got"
+cmp "$tmp/ref" "$tmp/got"
+"$(dirname "$nine")/acid" <"$tmp/input" >"$tmp/got"
+cmp "$tmp/ref" "$tmp/got"

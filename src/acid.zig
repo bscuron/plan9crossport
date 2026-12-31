@@ -193,8 +193,12 @@ fn identifier(b: u8) bool {
     return std.ascii.isAlphanumeric(b) or b == '_' or b == '$';
 }
 fn token(source: *Str) Str {
-    const s = std.mem.trimStart(u8, source.*, " \t\r\n");
-    if (s.len == 0 or std.mem.startsWith(u8, s, "//")) {
+    var s = std.mem.trimStart(u8, source.*, " \t\r\n");
+    while (std.mem.startsWith(u8, s, "//")) {
+        const i = std.mem.indexOfScalar(u8, s, '\n') orelse s.len;
+        s = std.mem.trimStart(u8, s[i..], " \t\r\n");
+    }
+    if (s.len == 0) {
         source.* = "";
         return "";
     }
@@ -213,7 +217,10 @@ fn token(source: *Str) Str {
     return s[0..n];
 }
 
+const Function = struct { names: []const Str, body: Str };
 const Session = struct {
+    functions: std.StringHashMapUnmanaged(Function) = .empty,
+    depth: usize = 0,
     a: Alloc,
     w: *W,
     variables: std.StringHashMapUnmanaged(Value) = .empty,
@@ -221,10 +228,36 @@ const Session = struct {
         var p: Parser = .{ .s = s, .rest = line };
         while (p.peek().len != 0) {
             if (p.eat(";")) continue;
+            if (p.eat("defn")) {
+                const name = token(&p.rest);
+                if (name.len == 0) return error.MissingName;
+                try p.expect("(");
+                var names: std.ArrayList(Str) = .empty;
+                if (!p.eat(")")) while (true) {
+                    const id = token(&p.rest);
+                    if (id.len == 0 or !identifier(id[0])) return error.InvalidParameter;
+                    try names.append(s.a, id);
+                    if (p.eat(")")) break;
+                    try p.expect(",");
+                };
+                try p.expect("{");
+                const body = p.rest;
+                var nesting: usize = 1;
+                while (nesting != 0) {
+                    const t = token(&p.rest);
+                    if (t.len == 0) return error.MissingBrace;
+                    if (eq(t, "{")) nesting += 1;
+                    if (eq(t, "}")) nesting -= 1;
+                }
+                try s.functions.put(s.a, name, .{ .names = names.items, .body = body[0 .. body.len - p.rest.len - 1] });
+                continue;
+            }
+            const first = p.peek();
             p.silent = false;
             const result = try p.expr(1, 0, true);
             if (p.peek().len != 0 and !p.eat(";")) return error.ExpectedSemicolon;
-            if (!p.silent) {
+            const fn_call = result.data == .none or s.functions.contains(first);
+            if (!p.silent and !fn_call) {
                 try result.show(s.w, false);
                 try s.w.writeByte('\n');
             }
@@ -235,6 +268,7 @@ const Parser = struct {
     s: *Session,
     rest: Str,
     silent: bool = false,
+    locals: std.StringHashMapUnmanaged(Value) = .empty,
     fn peek(p: *Parser) Str {
         var tmp = p.rest;
         return token(&tmp);
@@ -261,6 +295,7 @@ const Parser = struct {
     fn call(p: *Parser, name: Str, args: []const Value) !Value {
         if (eq(name, "print")) {
             for (args) |arg| try arg.show(p.s.w, false);
+            if (p.s.depth == 0) try p.s.w.writeByte('\n');
             return .{};
         }
         if (eq(name, "match") and args.len == 2) {
@@ -274,7 +309,29 @@ const Parser = struct {
             result.fmt = @truncate(@as(u64, @bitCast(try args[1].number())));
             return result;
         }
-        return error.UnknownFunction;
+        const f = p.s.functions.get(name) orelse return error.UnknownFunction;
+        if (f.names.len != args.len) return error.ArgumentCount;
+        if (p.s.depth >= 32) return error.CallDepth;
+        p.s.depth += 1;
+        defer p.s.depth -= 1;
+        var frame: Parser = .{ .s = p.s, .rest = f.body };
+        defer frame.locals.deinit(p.s.a);
+        for (f.names, args) |key, v| try frame.locals.put(p.s.a, key, v);
+        while (frame.peek().len != 0) {
+            if (frame.eat(";")) continue;
+            if (frame.eat("local")) {
+                while (true) {
+                    const key = token(&frame.rest);
+                    if (key.len == 0) return error.Syntax;
+                    try frame.locals.put(p.s.a, key, .{});
+                    if (!frame.eat(",")) break;
+                }
+            } else if (frame.eat("return")) {
+                return frame.expr(1, 0, true);
+            } else _ = try frame.expr(1, 0, true);
+            try frame.expect(";");
+        }
+        return .{};
     }
     fn primary(p: *Parser, word: Str, depth: u16, active: bool) anyerror!Value {
         if (word.len == 0) return error.MissingExpression;
@@ -341,7 +398,7 @@ const Parser = struct {
             return if (active) p.call(word, args) else .{};
         }
         if (!active or eq(p.peek(), "=")) return .{};
-        return p.s.variables.get(word) orelse error.UndefinedVariable;
+        return p.locals.get(word) orelse p.s.variables.get(word) orelse error.UndefinedVariable;
     }
     fn expr(p: *Parser, min: u8, depth: u16, active: bool) anyerror!Value {
         if (depth > 96) return error.TooDeep;
@@ -376,7 +433,7 @@ const Parser = struct {
             if (active) {
                 if (op == .@"=") {
                     if (!assignable) return error.InvalidAssignment;
-                    try p.s.variables.put(p.s.a, name, rhs);
+                    if (p.locals.getPtr(name)) |ptr| ptr.* = rhs else try p.s.variables.put(p.s.a, name, rhs);
                     if (depth == 0) p.silent = true;
                     v = rhs;
                 } else v = try op.apply(p.s.a, v, rhs);
@@ -395,4 +452,75 @@ test "Acid display formats, short circuit and list expressions" {
     var s: Session = .{ .a = a, .w = &w.writer };
     try s.statement("x=1+2*3; x; x\\D; print(\"hello\",x\\x); 0 && 1/0; head {2,3}; \"ab\"[1]");
     try std.testing.expectEqualStrings("0x00000007\n7\nhello0x0007\n00000000\n0x00000002\nb\n", w.written());
+}
+
+fn usage() u8 {
+    std.debug.print("usage: acid [-c core] [-l module] [-m machine] [-qrw] [-k] [pid] [file]\n", .{});
+    return 1;
+}
+
+pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, w: *W) !u8 {
+    // Function bodies, parameters, and variable names refer to their input text.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = Session{ .a = a, .w = w };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "-q") or eq(arg, "-r")) continue;
+        if (eq(arg, "-l")) {
+            i += 1;
+            if (i >= args.len) return usage();
+            const source = Io.Dir.cwd().readFileAlloc(io, args[i], a, .unlimited) catch {
+                std.debug.print("acid: cannot open {s}\n", .{args[i]});
+                return 1;
+            };
+            session.statement(source) catch |err| {
+                std.debug.print("acid: {s}: {s}\n", .{ args[i], @errorName(err) });
+                return 1;
+            };
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return usage();
+        std.debug.print("acid: target debugging is not yet implemented\n", .{});
+        return 1;
+    }
+    var buf: [65536]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buf);
+    var row: usize = 0;
+    var block: std.ArrayList(u8) = .empty;
+    var nesting: usize = 0;
+    while (true) {
+        if (nesting == 0) try w.writeAll("acid; ");
+        try w.flush();
+        const line = try input.interface.takeDelimiter('\n') orelse break;
+        row += 1;
+        var rest: Str = line;
+        while (true) {
+            const word = token(&rest);
+            if (word.len == 0) break;
+            if (eq(word, "{")) nesting += 1;
+            if (eq(word, "}") and nesting != 0) nesting -= 1;
+        }
+        try block.appendSlice(a, line);
+        try block.append(a, '\n');
+        if (nesting != 0) continue;
+        session.statement(block.items) catch |err| try w.print("<stdin>:{d}: {s}\n", .{ row, @errorName(err) });
+        block = .empty;
+    }
+    if (nesting != 0) try w.print("<stdin>:{d}: missing closing brace\n", .{row});
+    try w.writeByte('\n');
+    return 0;
+}
+
+test "Acid function arguments and locals shadow global variables" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var s: Session = .{ .a = a, .w = &w.writer };
+    try s.statement("x=7;defn sq(x){local y; y=x*x; return y;}");
+    try s.statement("print(sq(5),x)");
+    try std.testing.expectEqualStrings("0x000000190x00000007\n", w.written());
 }
