@@ -169,6 +169,7 @@ const Window = struct {
     edit_output: ?Buffer = null,
     edit_busy: bool = false,
     events: Buffer = .empty,
+    show_pending: bool = false,
     // A reply can return the click range or the expansion (libacme).
     // Keep local gestures separate from data supplied by the 9P writer.
     delegated: std.ArrayList(Delegated) = .empty,
@@ -768,7 +769,7 @@ const Window = struct {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (eq(line, "show")) {
-                h.show_window = w.id;
+                w.show_pending = true;
                 continue;
             }
             if (eq(line, "get")) {
@@ -1038,7 +1039,6 @@ const Host = struct {
     tabstop: u16 = 4,
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
-    show_window: ?u32 = null,
     commands: Io.Group = .init,
     active_commands: usize = 0,
     running: ?*Command = null,
@@ -4427,21 +4427,28 @@ const View = struct {
         try v.reveal(w);
     }
     fn showRequested(v: *View) !bool {
-        const id = v.host.show_window orelse return false;
-        v.host.show_window = null;
-        const w = v.host.get(id) orelse return false;
-        v.activate(id);
-        v.last_click = null;
-        v.drag = null;
-        v.sweep = null;
-        try v.reveal(w);
-        return true;
+        var shown = false;
+        for (v.host.windows.items) |w| {
+            if (!w.show_pending) continue;
+            w.show_pending = false;
+            if (w.deleted or w.column >= v.ncol) continue;
+            const visible_stack = v.stack(w.column);
+            if (std.mem.findScalar(*Window, visible_stack.windows[0..visible_stack.len], w) == null or draw.Dy(v.bodyArea(w.column, w)) < v.bodyFont(w).height) {
+                if (v.host.get(v.columns[w.column])) |other| other.zoom = .normal;
+                v.columns[w.column] = w.id;
+                v.growFile(w.column, w, 1);
+            }
+            try v.reveal(w);
+            shown = true;
+        }
+        return shown;
     }
     fn reveal(v: *View, w: *Window) !void {
-        const i = @min(v.selected, v.visible() - 1);
+        if (v.ncol == 0) return;
+        const i = @min(w.column, v.visible() - 1);
         if (w.id == v.focus and draw.Dy(v.bodyArea(i, w)) < v.bodyFont(w).height)
             v.growFile(i, w, 1);
-        var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
+        var frame = try v.bodyFrame(w, v.bodyArea(i, w));
         defer frame.deinit();
         const end = advance(w.doc.body.items, w.origin, frame.count());
         if (w.dot.start < w.origin or w.dot.start > end or
@@ -5224,10 +5231,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             view.finishCollection() catch |err| {
                 view.warning = @errorName(err);
             };
-            if (try view.showRequested()) {
-                try x.foreground();
-                repaint = true;
-            }
+            if (try view.showRequested()) repaint = true;
             switch (event) {
                 .key => |k| {
                     try view.keyboardInput(k);
@@ -5868,7 +5872,7 @@ test "Acme source references distinguish Windows volumes and select sam addresse
     try t.expect(target.doc.dirty);
 }
 
-test "Acme 9P show activates a hidden file and reveals its selected address" {
+test "Acme 9P show reveals the address without taking typing focus" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -5884,7 +5888,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     try other.write(&h, .ctl, "dot=addr\nshow\n");
     try t.expectEqual(first.id, v.focus);
     try t.expect(try v.showRequested());
-    try t.expectEqual(other.id, v.focus);
+    try t.expectEqual(first.id, v.focus);
     try t.expectEqual(other, v.stack(0).windows[0]);
     try t.expectEqualStrings("αβγ\n", other.doc.body.items[other.dot.start..other.dot.end]);
     try t.expect(other.origin != 0);
