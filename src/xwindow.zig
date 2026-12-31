@@ -200,8 +200,11 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     // Copy the root visual, select key, button, motion, expose and structure events.
     try w.request(1, 0, &.{ w.id, u32le(root), 0, @as(u32, width) | (@as(u32, height) << 16), 1 << 16, 0, 1 << 11, 0x2804d }, "");
     try w.request(55, 0, &.{ w.id + 1, w.id, 0 }, "");
-    // Keep the resource name stable when the application updates WM_NAME.
-    const class = try std.mem.concat(a, u8, &.{ std.mem.sliceTo(title[0..@min(title.len, 255)], 0), "\x00Plan9\x00" });
+    // devdraw uses the initial label as argv[0] and both parts of
+    // WM_CLASS. Later title changes leave these properties untouched.
+    const name = std.mem.sliceTo(title[0..@min(title.len, 1024)], 0);
+    const class = try std.mem.concat(a, u8, &.{ name, "\x00", name, "\x00" });
+    try w.request(18, 0, &.{ w.id, 34, 31, 8, @intCast(name.len + 1) }, class[0 .. name.len + 1]);
     try w.request(18, 0, &.{ w.id, 67, 31, 8, @intCast(class.len) }, class);
     try w.label(title);
     try w.request(8, 0, &.{w.id}, "");
@@ -277,7 +280,10 @@ pub fn setHold(w: *Window, enabled: bool) !void {
 }
 pub fn label(w: *Window, title: Str) !void {
     const text = title[0..@min(title.len, 1024)];
-    try w.request(18, 0, &.{ w.id, 39, 31, 8, @intCast(text.len) }, text);
+    // WM_NAME and WM_ICON_NAME change together in rpc_setlabel.
+    for ([_]u32{ 39, 37 }) |atom| {
+        try w.request(18, 0, &.{ w.id, atom, 31, 8, @intCast(text.len) }, text);
+    }
     try w.output.interface.flush();
 }
 pub fn present(w: *Window, im: Image) !void {
