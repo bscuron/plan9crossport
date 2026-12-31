@@ -148,7 +148,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/comm.c` | 1 | Partial |
 | `src/cmd/compress` | 2 | Partial (interactive overwrite and ownership pending) |
 | `src/cmd/core.c` | 1 | Partial (ELF core summaries, Linux NT_PRPSINFO, COREDIR and newest-first listings. Other formats and non-core diagnostics pending) |
-| `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions or GMT fallback, native validation pending) |
+| `src/cmd/date.c` | 1 | Partial (uses 32-bit TZif v1/v2 transitions for file-based zones and native Windows daylight rules. Windows labels use initials or a signed hour fallback. Native hardware validation pending) |
 | `src/cmd/db` | 15 | Pending |
 | `src/cmd/dc.c` | 1 | Partial (stacked scalar and array registers, rc batch escapes, pending diagnostic mode, negative bases and some macro and formatting edge cases) |
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
