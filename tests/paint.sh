@@ -50,6 +50,50 @@ static void click(Display *d, Window w, int x, int y) {
     e.xbutton.type = ButtonRelease;
     XSendEvent(d,w,False,ButtonReleaseMask,&e);
 }
+static int pagecopy(Display *d,Window w,int x,int y){
+    XEvent e={0};
+    menu(d,w,2,1);
+    e.xbutton.type=ButtonPress;
+    e.xbutton.window=w;
+    e.xbutton.button=2;
+    e.xbutton.x=x-5;
+    e.xbutton.y=y-5;
+    XSendEvent(d,w,False,ButtonPressMask,&e);
+    e.xbutton.type=ButtonRelease;
+    e.xbutton.x=x+5;
+    e.xbutton.y=y+5;
+    XSendEvent(d,w,False,ButtonReleaseMask,&e);
+    XSync(d,False);
+    int zoomed=0;
+    for(int i=0;i<80;i++){
+        XImage *im=XGetImage(d,w,x+15,y,1,1,AllPlanes,ZPixmap);
+        zoomed=XGetPixel(im,0,0)==0x68372b;
+        XDestroyImage(im);
+        if(zoomed) break;
+        usleep(25000);
+    }
+    if(!zoomed) return 0;
+    key(d,w,'x');
+    XSync(d,False);
+    for(int i=0;i<80;i++){
+        Window root=DefaultRootWindow(d), parent, *wins;
+        unsigned n;
+        XQueryTree(d,root,&root,&parent,&wins,&n);
+        for(unsigned j=0;j<n;j++){
+            if(wins[j]==w) continue;
+            char *name=0;
+            XFetchName(d,wins[j],&name);
+            if(name && !strcmp(name,"page")){
+                key(d,wins[j],'q');
+                XSync(d,False);
+                return 1;
+            }
+        }
+        if(wins) XFree(wins);
+        usleep(25000);
+    }
+    return 0;
+}
 int main(int argc, char **argv){
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
@@ -129,6 +173,7 @@ int main(int argc, char **argv){
                 XDestroyImage(im);
                 if(pixel==(!strcmp(s,"gif") ? 0xff0000 : 0x68372b)){
                     if(!strcmp(s,"page")){
+                        if(!pagecopy(d,w,a.width/2,a.height/2)) return 2;
                         menu(d,w,3,1);
                         menu(d,w,2,3);
                         key(d,w,'w');
