@@ -264,7 +264,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, unvac including incremental restore, vacfs over stdio or namespace, advanced archive options and native mounts pending) |
 | `src/cmd/vbackup` | 28 | Pending |
-| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, devnull, ro, fmtarenas for regular files, printarena with Whack decoding, printarenapart, rdarena, verifyarena, read-only venti with in-memory index) |
+| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, devnull, ro, fmtarenas for regular files, printarena with Whack decoding, printarenapart, rdarena, verifyarena, venti with in-memory index and standalone arena appends, external index updates and sealing pending) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |

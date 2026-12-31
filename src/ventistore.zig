@@ -16,6 +16,8 @@ const Store = struct {
     io: Io,
     a: Alloc,
     verbose: bool = false,
+    readonly: bool = true,
+    failed: bool = false,
     volumes: std.ArrayList(Volume) = .empty,
     index: std.AutoHashMapUnmanaged(Key, Location) = .empty,
     lock: Io.Mutex = .init,
@@ -29,8 +31,8 @@ const Store = struct {
         s.volumes.deinit(s.a);
     }
 
-    fn load(s: *Store, path: Str) !void {
-        const file = try Io.Dir.cwd().openFile(s.io, path, .{ .lock = .shared, .lock_nonblocking = true });
+    fn load(s: *Store, dir: Io.Dir, path: Str) !void {
+        const file = try dir.openFile(s.io, path, .{ .mode = if (s.readonly) .read_only else .read_write, .lock = if (s.readonly) .shared else .exclusive, .lock_nonblocking = true, .follow_symlinks = false });
         errdefer file.close(s.io);
         const info = try file.stat(s.io);
         if (info.kind != .file) return error.ExpectedRegularFile;
@@ -60,10 +62,96 @@ const Store = struct {
         return c.read(s.a, loc.arena, loc.offset, buf);
     }
 
-    pub fn write(_: *Store, _: u8, _: Str) !Score {
-        return error.ReadOnly;
+    fn append(s: *Store, arena: *va.Arena, key: Key, data: Str) !?Location {
+        const h = arena.head;
+        const stats = arena.tail.current;
+        if (stats.sealed or !std.mem.allEqual(u8, &arena.tail.score, 0)) return null;
+        const bs = h.blocksize;
+        const per = bs / 25;
+        const number = stats.clumps;
+        if (number == std.math.maxInt(u32)) return null;
+        const reserved = (@as(u64, (number + 1) / per) + 1) * bs;
+        const used = stats.used +| data.len +| va.Clump.size;
+        if (used +| reserved +| 8 > h.size - 2 * bs) return null;
+        const file = arena.disk.source.file;
+        const pos = bs + stats.used;
+        const dir = h.size - (@as(u64, number / per) + 2) * bs + number % per * 25;
+        const trailer = h.size - bs;
+        const base = arena.disk.offset;
+        const now: u32 = @intCast(Io.Timestamp.now(s.io, .real).toSeconds());
+        const length: u16 = @intCast(data.len);
+        var record: [va.Clump.size]u8 = @splat(0);
+        std.mem.writeInt(u32, record[0..4], h.magic, .big);
+        record[4] = key.kind;
+        std.mem.writeInt(u16, record[5..7], length, .big);
+        std.mem.writeInt(u16, record[7..9], length, .big);
+        @memcpy(record[9..29], &key.score);
+        record[29] = 1;
+        std.mem.writeInt(u32, record[34..38], now, .big);
+
+        const tail = try s.a.alloc(u8, bs);
+        defer s.a.free(tail);
+        try arena.disk.read(trailer, tail);
+        const current = try va.Trailer.unpack(h, tail);
+        if (!std.meta.eql(current, arena.tail)) return error.ChangedArena;
+        // An interrupted append may leave data beyond the recorded end.
+        // Never overwrite a clump that is not accounted for in the trailer.
+        var marker: [4]u8 = undefined;
+        try arena.disk.read(pos, &marker);
+        if (!std.mem.allEqual(u8, &marker, 0)) return error.UncommittedClump;
+        const next = try std.math.add(u64, stats.uncompressed, data.len);
+        std.mem.writeInt(u32, tail[72..76], number + 1, .big);
+        std.mem.writeInt(u32, tail[76..80], stats.compressed, .big);
+        if (number == 0) std.mem.writeInt(u32, tail[80..84], now, .big);
+        std.mem.writeInt(u32, tail[84..88], now, .big);
+        const i: usize = if (h.version == 5) 92 else 88;
+        std.mem.writeInt(u64, tail[i..][0..8], used, .big);
+        std.mem.writeInt(u64, tail[i + 8 ..][0..8], next, .big);
+        @memset(tail[i + 16 .. i + 43], 0);
+        const updated = try va.Trailer.unpack(h, tail);
+
+        // Write the payload, terminator and reverse directory before making
+        // the clump visible. Publish the trailer last, then the in-memory key.
+        errdefer s.failed = true;
+        try file.writePositionalAll(s.io, record[4..], base + pos + 4);
+        try file.writePositionalAll(s.io, data, base + pos + record.len);
+        try file.writePositionalAll(s.io, &marker, base + bs + used);
+        try file.writePositionalAll(s.io, record[4..29], base + dir);
+        try file.sync(s.io);
+        try file.writePositionalAll(s.io, record[0..4], base + pos);
+        try file.writePositionalAll(s.io, tail, base + trailer);
+        try file.sync(s.io);
+        arena.tail = updated;
+        return .{ .arena = arena, .offset = stats.used };
     }
-    pub fn sync(_: *Store) !void {}
+
+    pub fn write(s: *Store, kind: u8, data: Str) !Score {
+        if (s.readonly) return error.ReadOnly;
+        if (data.len == 0) return vt.empty;
+        if (data.len > 56 * 1024 or kind > vt.root_type) return error.BadBlock;
+        const key = Key{ .score = vt.score(data), .kind = vt.toDisk(kind) };
+        try s.lock.lock(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.failed) return error.WriteFailed;
+        if (s.index.contains(key)) return key.score;
+        try s.index.ensureUnusedCapacity(s.a, 1);
+        for (s.volumes.items) |vol| {
+            for (vol.part.arenas) |*arena| {
+                if (try s.append(arena, key, data)) |loc| {
+                    s.index.putAssumeCapacity(key, loc);
+                    return key.score;
+                }
+            }
+        }
+        return error.NoSpaceLeft;
+    }
+    pub fn sync(s: *Store) !void {
+        if (s.readonly) return;
+        try s.lock.lock(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.failed) return error.WriteFailed;
+        for (s.volumes.items) |vol| try vol.file.sync(s.io);
+    }
     fn session(s: *Store, in: *Io.Reader, out: *Io.Writer) !void {
         try @import("ventisrv.zig").serve(s.a, in, out, s, 65535, s.verbose);
     }
@@ -96,7 +184,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
             else => return error.Usage,
         };
     }
-    if (!readonly) return error.ReadOnlyRequired;
+    store.readonly = readonly;
     const bytes = try Io.Dir.cwd().readFileAlloc(io, config, a, .limited(1024 * 1024));
     defer a.free(bytes);
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -106,7 +194,8 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         if (key[0] == '#') continue;
         if (eq(key, "queuewrites")) continue;
         const v = fields.next() orelse return error.BadConfig;
-        if (eq(key, "arenas")) try store.load(v) else if (eq(key, "addr")) {
+        if (!readonly and (eq(key, "isect") or eq(key, "bloom"))) return error.ExternalIndexRequiresReadOnly;
+        if (eq(key, "arenas")) try store.load(.cwd(), v) else if (eq(key, "addr")) {
             if (address == null) address = v;
         } else if (!eq(key, "isect") and !eq(key, "index") and !eq(key, "bloom") and !eq(key, "mem") and !eq(key, "bcmem") and !eq(key, "icmem") and !eq(key, "httpaddr") and !eq(key, "webroot")) return error.BadConfig;
     }
@@ -115,4 +204,36 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     defer listener.deinit(io);
     try listener.run(io, &store, Store.session);
     return 0;
+}
+
+test "Venti append deduplicates by type, reads after reopen and keeps readonly storage unchanged" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(t.io, "part", .{ .read = true });
+        defer file.close(t.io);
+        try file.setLength(t.io, 2 * 1024 * 1024);
+        const layout = va.Layout{ .block = 512 };
+        _ = try layout.format(t.io, t.allocator, file, "local");
+    }
+    const payload = "test data";
+    const key = vt.score(payload);
+    {
+        var s = Store{ .io = t.io, .a = t.allocator, .readonly = false };
+        defer s.deinit();
+        try s.load(tmp.dir, "part");
+        for (0..2) |_| try t.expectEqual(key, try s.write(0, payload));
+        try t.expectEqual(key, try s.write(8, payload));
+        try t.expectEqual(2, s.index.count());
+        try s.sync();
+    }
+    var r = Store{ .io = t.io, .a = t.allocator };
+    defer r.deinit();
+    try r.load(tmp.dir, "part");
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings(payload, try r.read(key, 0, &buf));
+    try t.expectEqualStrings(payload, try r.read(key, 8, &buf));
+    try t.expectError(error.ReadOnly, r.write(0, "blocked"));
+    try t.expectEqual(2, r.volumes.items[0].part.arenas[0].tail.disk.clumps);
 }

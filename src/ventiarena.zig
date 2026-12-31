@@ -292,13 +292,13 @@ fn units(raw: Str) !u64 {
     return std.math.mul(u64, n, @as(u64, 1) << shift);
 }
 
-const Layout = struct {
+pub const Layout = struct {
     block: u32 = 8192,
     arena: u64 = 512 * 1024 * 1024,
     version: u32 = 5,
     clear: bool = false,
 
-    fn format(l: Layout, io: Io, a: Alloc, file: Io.File, prefix: Str) !usize {
+    pub fn format(l: Layout, io: Io, a: Alloc, file: Io.File, prefix: Str) !usize {
         if (!validSize(l.block) or l.arena < 1024 * 1024 or l.arena % l.block != 0) return error.BadArenaSize;
         if (prefix.len == 0 or prefix.len > 63) return error.BadName;
         for (prefix) |c| if (c <= 32 or c >= 127) return error.BadName;
