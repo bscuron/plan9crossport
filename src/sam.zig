@@ -101,7 +101,10 @@ const Parser = struct {
                     try buf.writer.writeByte('\n');
                     continue;
                 }
-                if (c != delim and !(kind == .text and c == '\\')) try buf.writer.writeByte('\\');
+                // sam names the full match with &, and reserves \1...\9
+                // for captures. Unlike regsub, \0 is the literal digit.
+                const unescape = c == delim or (kind == .text and c == '\\') or (kind == .replace and c == '0');
+                if (!unescape) try buf.writer.writeByte('\\');
                 try buf.writer.writeByte(c);
             } else try buf.writer.writeByte(ch);
         }
@@ -592,7 +595,7 @@ const Editor = struct {
                     }
                     return;
                 }
-                const nth = if (cmd == 's') try p.num(1) else 1;
+                const nth = if (cmd == 's') @max(1, try p.num(1)) else 1;
                 const delim = p.take();
                 if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
                 var r = re.EditorMatcher{ .re = try e.regex(&p, delim) };
