@@ -22,8 +22,9 @@ fn localAddress(text: Str) !net.IpAddress {
     return error.LocalAddressRequired;
 }
 
-pub fn serve(io: Io, fs: *const disk.FileSystem, text: Str, options: Options, out: *Io.Writer) !void {
+pub fn serve(io: Io, fs: anytype, text: Str, options: Options, out: *Io.Writer) !void {
     const address = try localAddress(text);
+    if (@hasDecl(@TypeOf(fs.*), "allow")) if (!fs.allow(address == .ip6)) return error.AccessDenied;
     const socket = try address.bind(io, .{ .mode = .dgram });
     defer socket.close(io);
     const root = fs.root();

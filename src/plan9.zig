@@ -41,6 +41,7 @@ test {
     _ = acme;
     _ = ip;
     _ = ndb;
+    _ = @import("vnfs.zig");
     _ = nfs3;
     _ = @import("disknfs.zig");
     _ = sunrpc;

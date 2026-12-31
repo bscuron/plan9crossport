@@ -10,7 +10,7 @@ pub const Zone = struct {
     offset: i32 = 0,
     name: [3]u8 = "GMT".*,
 
-    fn local(io: Io, path: ?Str, seconds: i64) Zone {
+    pub fn local(io: Io, path: ?Str, seconds: i64) Zone {
         var buf: [65536]u8 = undefined;
         const data = Io.Dir.cwd().readFile(io, path orelse "/etc/localtime", &buf) catch return .{};
         return lookup(data, seconds);

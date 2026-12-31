@@ -1,0 +1,390 @@
+// Snapshot namespace for read-only NFS. Synthetic directories contain
+// lazily opened Venti snapshots and local images. Handles are opaque,
+// per-process references and never contain host paths.
+const std = @import("std");
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const disk = @import("diskfs.zig");
+const vt = @import("venti.zig");
+const server = @import("disknfs.zig");
+const ip = @import("ip.zig");
+const Args = []const [:0]const u8;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn timestamp(io: Io, zone: ?Str, s: Str) !i64 {
+    if (std.fmt.parseInt(u32, s, 10)) |v| return @max(v, 1) else |_| {}
+    if (s.len != 14 or s[4] != '/' or s[9] != '/') return error.InvalidTime;
+    const y = try std.fmt.parseInt(u16, s[0..4], 10);
+    const m = try std.fmt.parseInt(u8, s[5..7], 10);
+    const d = try std.fmt.parseInt(u8, s[7..9], 10);
+    const h = try std.fmt.parseInt(u8, s[10..12], 10);
+    const minute = try std.fmt.parseInt(u8, s[12..], 10);
+    const epoch = std.time.epoch;
+    if (y < 1970 or y > 2100 or m < 1 or m > 12 or d == 0 or d > epoch.getDaysInMonth(y, @fromBackingInt(@intCast(m))) or h >= 24 or minute >= 60) return error.InvalidTime;
+    var days: i64 = d - 1;
+    for (1970..y) |year| days += epoch.getDaysInYear(@intCast(year));
+    for (1..m) |month| days += epoch.getDaysInMonth(y, @fromBackingInt(@intCast(month)));
+    const local = days * 86400 + @as(i64, h) * 3600 + @as(i64, minute) * 60;
+    return local - @import("calendar.zig").Zone.local(io, zone, local).offset;
+}
+
+const Rule = struct {
+    permit: bool,
+    address: ip.Address,
+    mask: ip.Address,
+    fn parse(permit: bool, s: Str) !Rule {
+        const pair = std.mem.cutScalar(u8, s, '/');
+        const address = try ip.parseip(if (pair) |p| p[0] else s);
+        var mask: ip.Address = @splat(255);
+        if (pair) |p| {
+            if (std.fmt.parseInt(u8, p[1], 10)) |bits| {
+                const prefix: u8 = if (ip.isv4(address)) 96 else 0;
+                if (bits > 128 - prefix) return error.InvalidMask;
+                mask = ip.mask(prefix + bits);
+            } else |_| mask = try ip.parseipmask(p[1]);
+        }
+        return .{ .permit = permit, .address = ip.maskip(address, mask), .mask = mask };
+    }
+};
+
+const Mount = struct {
+    source: disk.Disk,
+    remote: ?disk.VentiDisk = null,
+    cache: disk.Cache,
+    fs: disk.FileSystem,
+
+    fn open(m: *Mount, t: *Tree, path: Str) !void {
+        m.remote = null;
+        if (std.fs.path.isAbsolute(path)) {
+            if (eq(path, "/dev/null")) return error.PermissionDenied;
+            m.source = try disk.Disk.open(t.io, .cwd(), path);
+        } else {
+            m.remote = try disk.VentiDisk.open(t.a, try t.client(), try vt.parse(path));
+            m.source = m.remote.?.disk(t.io);
+        }
+        errdefer m.closeDisk();
+        try m.initCache(t);
+    }
+    fn initCache(m: *Mount, t: *Tree) !void {
+        m.cache = try disk.Cache.init(t.a, m.source, t.block_size, t.cache_count);
+        errdefer m.cache.deinit();
+        m.fs = try disk.FileSystem.open(t.a, m.cache.disk());
+    }
+    fn closeDisk(m: *Mount) void {
+        if (m.remote) |*v| v.close() else m.source.close();
+    }
+    fn deinit(m: *Mount) void {
+        m.fs.deinit();
+        m.cache.deinit();
+        m.closeDisk();
+    }
+};
+
+const Node = struct {
+    name: Str,
+    parent: ?*Node = null,
+    stamp: i64 = 1,
+    source: ?Str = null,
+    mounted: ?*Mount = null,
+    children: std.StringArrayHashMapUnmanaged(*Node) = .empty,
+
+    fn volume(n: *Node, t: *Tree) !*disk.FileSystem {
+        if (n.mounted == null) {
+            const path = n.source orelse return error.FileNotFound;
+            const m = try t.a.create(Mount);
+            errdefer t.a.destroy(m);
+            try m.open(t, path);
+            n.mounted = m;
+        }
+        return &n.mounted.?.fs;
+    }
+};
+const Fid = struct { node: *Node, inner: ?disk.FileId = null };
+const Token = [16]u8;
+const Handle = struct {
+    bytes: Token,
+    length: u8 = 16,
+    number: u64,
+    fid: Fid,
+};
+const Entry = struct {
+    id: Handle,
+    length: usize,
+    buf: [1024]u8 = undefined,
+
+    fn init(h: Handle, s: Str) !Entry {
+        if (s.len > 1024) return error.NameTooLong;
+        var e = Entry{ .id = h, .length = s.len };
+        @memcpy(e.buf[0..s.len], s);
+        return e;
+    }
+    pub fn name(e: *const Entry) Str {
+        return e.buf[0..e.length];
+    }
+};
+
+const Tree = struct {
+    a: Alloc,
+    io: Io,
+    zone: ?Str = null,
+    host: ?Str = null,
+    debug: bool = false,
+    session: ?*vt.Session = null,
+    block_size: usize = 8192,
+    cache_count: usize = 64,
+    nodes: std.ArrayList(*Node) = .empty,
+    handles: std.AutoHashMapUnmanaged(Fid, Handle) = .empty,
+    tokens: std.AutoHashMapUnmanaged(Token, Fid) = .empty,
+    rules: std.ArrayList(Rule) = .empty,
+
+    fn deinit(t: *Tree) void {
+        for (t.nodes.items) |node| {
+            if (node.mounted) |m| {
+                m.deinit();
+                t.a.destroy(m);
+            }
+            node.children.deinit(t.a);
+            t.a.destroy(node);
+        }
+        t.nodes.deinit(t.a);
+        t.handles.deinit(t.a);
+        t.tokens.deinit(t.a);
+        t.rules.deinit(t.a);
+        if (t.session) |s| {
+            s.close(t.io);
+            t.a.destroy(s);
+        }
+    }
+
+    fn client(t: *Tree) !*vt.Client {
+        if (t.session == null) {
+            const s = try t.a.create(vt.Session);
+            errdefer t.a.destroy(s);
+            try s.connect(t.io, t.host orelse return error.NoVentiAddress);
+            s.client.debug = t.debug;
+            t.session = s;
+        }
+        return &t.session.?.client;
+    }
+
+    fn new(t: *Tree, parent: ?*Node, name: Str) !*Node {
+        const n = try t.a.create(Node);
+        errdefer t.a.destroy(n);
+        n.* = .{ .name = name, .parent = parent };
+        try t.nodes.append(t.a, n);
+        return n;
+    }
+
+    fn config(t: *Tree, data: Str) !void {
+        const base = try t.new(null, "");
+        _ = try t.identify(.{ .node = base });
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            var fields = std.mem.tokenizeAny(u8, std.mem.sliceTo(line, '#'), " \t\r");
+            const op = fields.next() orelse continue;
+            const path = fields.next() orelse return error.BadConfig;
+            if (eq(op, "mount")) {
+                const source = fields.next() orelse return error.BadConfig;
+                const stamp = try timestamp(t.io, t.zone, fields.next() orelse return error.BadConfig);
+                if (path[0] != '/') return error.BadConfig;
+                if (!std.fs.path.isAbsolute(source)) _ = try vt.parse(source);
+                var parts = std.mem.tokenizeScalar(u8, path, '/');
+                var node = base;
+                while (parts.next()) |part| {
+                    if (eq(part, ".") or eq(part, "..") or part.len > 1024) return error.BadConfig;
+                    const entry = try node.children.getOrPut(t.a, part);
+                    if (!entry.found_existing) entry.value_ptr.* = try t.new(node, part);
+                    node = entry.value_ptr.*;
+                    node.stamp = @max(node.stamp, stamp);
+                }
+                node.source = source;
+                node.stamp = stamp;
+            } else if (eq(op, "allow") or eq(op, "deny")) {
+                try t.rules.append(t.a, try Rule.parse(eq(op, "allow"), path));
+            } else return error.BadConfig;
+            if (fields.next() != null) return error.BadConfig;
+        }
+    }
+
+    pub fn allow(t: *Tree, v6: bool) bool {
+        const local = ip.parseip(if (v6) "::1" else "127.0.0.1") catch unreachable;
+        for (t.rules.items) |rule| if (std.mem.eql(u8, &rule.address, &ip.maskip(local, rule.mask))) return rule.permit;
+        return t.rules.items.len == 0;
+    }
+    fn identify(t: *Tree, f: Fid) !Handle {
+        if (t.handles.get(f)) |h| return h;
+        var key: Token = undefined;
+        t.io.random(&key);
+        while (t.tokens.contains(key)) t.io.random(&key);
+        const h = Handle{ .bytes = key, .number = @as(u64, t.handles.count()) + 1, .fid = f };
+        try t.tokens.put(t.a, key, f);
+        errdefer _ = t.tokens.remove(key);
+        try t.handles.put(t.a, f, h);
+        return h;
+    }
+    pub fn decodeHandle(t: *Tree, raw: Str) !Handle {
+        if (raw.len != 16) return error.BadHandle;
+        const f = t.tokens.get(raw[0..16].*) orelse return error.BadHandle;
+        return t.handles.get(f).?;
+    }
+    pub fn root(t: *Tree) Handle {
+        return t.handles.get(.{ .node = t.nodes.items[0] }).?;
+    }
+    pub fn blockSize(_: *Tree) u32 {
+        return 1;
+    }
+    pub fn getattr(t: *Tree, h: Handle) !disk.Attributes {
+        const n = h.fid.node;
+        if (h.fid.inner) |id| {
+            const fs = try n.volume(t);
+            var attr = try fs.getattr(id);
+            attr.blocks *|= fs.blockSize();
+            return attr;
+        }
+        return .{ .mode = 0o40555, .uid = 0, .gid = 0, .size = 1024, .links = 10, .blocks = 0, .atime = n.stamp, .mtime = n.stamp, .ctime = n.stamp };
+    }
+
+    fn child(t: *Tree, n: *Node, fs: *const disk.FileSystem, id: disk.FileId) !Handle {
+        if (std.meta.eql(id, fs.root())) return t.identify(.{ .node = n });
+        return t.identify(.{ .node = n, .inner = id });
+    }
+    pub fn lookup(t: *Tree, user: disk.User, h: Handle, name: Str) !Handle {
+        const n = h.fid.node;
+        if (h.fid.inner == null) {
+            if (eq(name, ".")) return h;
+            if (eq(name, "..")) return t.identify(.{ .node = n.parent orelse n });
+            if (n.children.get(name)) |kid| return t.identify(.{ .node = kid });
+        }
+        const fs = try n.volume(t);
+        const id = try fs.lookup(user, h.fid.inner orelse fs.root(), name);
+        return t.child(n, fs, id);
+    }
+    pub fn readDir(t: *Tree, user: disk.User, h: Handle, cookie: *u64) !?Entry {
+        const n = h.fid.node;
+        const count = if (h.fid.inner == null) n.children.count() else 0;
+        if (cookie.* < count) {
+            const i: usize = @intCast(cookie.*);
+            cookie.* += 1;
+            const kid = n.children.values()[i];
+            return try Entry.init(try t.identify(.{ .node = kid }), kid.name);
+        }
+        if (n.source == null) return null;
+        const fs = try n.volume(t);
+        var c = cookie.* - count;
+        while (try fs.readDir(user, h.fid.inner orelse fs.root(), &c)) |entry| {
+            cookie.* = try std.math.add(u64, c, count);
+            if (h.fid.inner == null and n.children.contains(entry.name())) continue;
+            const kid = try t.child(n, fs, entry.id);
+            return try Entry.init(kid, entry.name());
+        }
+        return null;
+    }
+    pub fn readFile(t: *Tree, user: disk.User, h: Handle, offset: u64, buf: []u8) !usize {
+        const id = h.fid.inner orelse return error.NotFile;
+        return (try h.fid.node.volume(t)).readFile(user, id, offset, buf);
+    }
+    pub fn readLink(t: *Tree, user: disk.User, h: Handle, buf: []u8) !Str {
+        const id = h.fid.inner orelse return error.NotLink;
+        return (try h.fid.node.volume(t)).readLink(user, id, buf);
+    }
+};
+
+fn units(raw: Str) !usize {
+    if (raw.len == 0) return error.Usage;
+    const scale: usize = switch (raw[raw.len - 1]) {
+        'k', 'K' => 1024,
+        'm', 'M' => 1024 * 1024,
+        else => 1,
+    };
+    const n = try std.fmt.parseInt(usize, raw[0 .. raw.len - @as(usize, @intFromBool(scale != 1))], 0);
+    if (n == 0) return error.Usage;
+    return std.math.mul(usize, n, scale);
+}
+
+pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+    var t = Tree{ .io = io, .a = a, .zone = env.get("timezone"), .host = env.get("venti") };
+    defer t.deinit();
+    var address: Str = "127.0.0.1";
+    var options = server.Options{};
+    var args = argv;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..], 2..) |flag, end| switch (flag) {
+            'L' => options.local +|= 1,
+            'r' => options.reject = true,
+            'R', 'T' => options.trace = true,
+            'V' => t.debug = true,
+            'a', 'b', 'c' => {
+                const val = try @import("services.zig").value(arg[end..], &args);
+                switch (flag) {
+                    'a' => address = val,
+                    'b' => t.block_size = try units(val),
+                    else => t.cache_count = try units(val),
+                }
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    if (args.len != 1) return error.Usage;
+    const data = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(16 * 1024 * 1024));
+    defer a.free(data);
+    try t.config(data);
+    try server.serve(io, &t, address, options, out);
+    return 0;
+}
+
+test "vnfs virtual mount paths, directory cookies, permissions and handle stability" {
+    const t = std.testing;
+    var tree = Tree{ .io = t.io, .a = t.allocator, .zone = "/nonexistent" };
+    defer tree.deinit();
+    try tree.config("allow 127.0.0.0/8\ndeny ::1\nmount /host/2026/0102/image /dev/null 2026/0102/1234\nmount /host/2026/0103/data ext2:0123456789abcdef0123456789abcdef01234567 1\n");
+    try t.expect(tree.allow(false));
+    try t.expect(!tree.allow(true));
+    const user = disk.User{ .uid = 42, .gid = 42 };
+    const host = try tree.lookup(user, tree.root(), "host");
+    const year = try tree.lookup(user, host, "2026");
+    try t.expectEqual(host.number, (try tree.lookup(user, year, "..")).number);
+    var cookie: u64 = 0;
+    const first = (try tree.readDir(user, year, &cookie)).?;
+    try t.expectEqualStrings("0102", first.name());
+    const image = try tree.lookup(user, first.id, "image");
+    const again = try tree.decodeHandle(&image.bytes);
+    try t.expectEqual(image.number, again.number);
+    try t.expectEqual(1767357240, (try tree.getattr(again)).mtime);
+    try t.expectError(error.PermissionDenied, tree.lookup(user, again, "hidden"));
+    try t.expectEqualStrings("0103", (try tree.readDir(user, year, &cookie)).?.name());
+    try t.expect(try tree.readDir(user, year, &cookie) == null);
+}
+
+test "vnfs lazy disk mounts read indirect file contents and return stable handles" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = @import("ext2.zig").testImage();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "disk", .data = &image });
+    const cwd = try std.process.currentPathAlloc(t.io, t.allocator);
+    defer t.allocator.free(cwd);
+    const path = try std.fs.path.join(t.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path, "disk" });
+    defer t.allocator.free(path);
+    var tree = Tree{ .io = t.io, .a = t.allocator };
+    defer tree.deinit();
+    try tree.config("mount /image /dev/null 1");
+    const user = disk.User{ .uid = 42, .gid = 42, .groups = &.{12} };
+    const image_dir = try tree.lookup(user, tree.root(), "image");
+    image_dir.fid.node.source = path;
+    try t.expect(image_dir.fid.node.mounted == null);
+    const h = try tree.lookup(user, image_dir, "abc");
+    var cookie: u64 = 0;
+    const entry = (try tree.readDir(user, image_dir, &cookie)).?;
+    try t.expectEqual(h.bytes, entry.id.bytes);
+    var buf: [32]u8 = undefined;
+    const n = try tree.readFile(user, h, 12288, &buf);
+    try t.expectEqualStrings("end", buf[0..n]);
+}
