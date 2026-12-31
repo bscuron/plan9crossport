@@ -24,10 +24,42 @@ fn text(w: *Io.Writer, data: Str, stamp: bool) !void {
     try w.writeAll(data);
     if (data.len != 0 and !std.mem.endsWith(u8, data, "\n")) try w.writeByte('\n');
 }
-fn attachment(io: Io, a: Alloc, item: Attachment, w: *Io.Writer) !void {
+// Acme Mail names refer to the local mail namespace. Continue to prefer
+// regular files for explicit attachments, as marshal's mopen does.
+const Mail = struct {
+    env: *const Env,
+    user: Str,
+
+    fn read(mail: Mail, io: Io, a: Alloc, path: Str) !Str {
+        if (!std.mem.startsWith(u8, path, "Mail/")) return error.InvalidMailboxPath;
+        var parts = std.mem.splitScalar(u8, path[5..], '/');
+        while (parts.next()) |part| if (!@import("post9p.zig").validName(part)) return error.InvalidMailboxPath;
+        const ns = try @import("namespace.zig").getns(io, a, mail.user, mail.env.get("NAMESPACE"), mail.env.get("DISPLAY"));
+        const address = try std.fmt.allocPrint(a, "unix!{s}/mail", .{ns});
+        var s: @import("client.zig").Session = undefined;
+        try s.connect(io, address, mail.user, "", false);
+        defer s.close(io);
+        try s.client.walk(path[5..]);
+        try s.client.open(0);
+        var result = Io.Writer.Allocating.init(a);
+        while (true) {
+            const bytes = try s.client.read(result.written().len);
+            if (bytes.len == 0) return result.written();
+            try result.writer.writeAll(bytes);
+        }
+    }
+};
+
+fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, w: *Io.Writer) !void {
     var buf: [6100]u8 = undefined;
-    const data = try Io.Dir.cwd().readFileAlloc(io, item.path, a, .unlimited);
-    const kind = item.kind orelse try @import("file.zig").mimeType(io, item.path, data, &buf);
+    var message = false;
+    const data = Io.Dir.cwd().readFileAlloc(io, item.path, a, .unlimited) catch |err| blk: {
+        if (err != error.FileNotFound or mail == null or !std.mem.startsWith(u8, item.path, "Mail/")) return err;
+        const leaf = std.fs.path.basename(item.path);
+        message = eq(leaf, "raw") or eq(leaf, "rawunix");
+        break :blk try mail.?.read(io, a, item.path);
+    };
+    const kind = item.kind orelse if (message) @as(Str, "message/rfc822") else try @import("file.zig").mimeType(io, item.path, data, &buf);
     if (eq(kind, "mime")) return w.writeAll(data);
     if (!eq(kind, "text/plain")) try w.print("Content-Type: {s}\n", .{kind});
     if (item.show) try w.writeAll("Content-Disposition: inline\n") else {
@@ -66,6 +98,7 @@ const Draft = struct {
     attachments: std.ArrayList(Attachment) = .empty,
     from: Str,
     reply: ?Str = null,
+    mail: ?Mail = null,
     header_addresses: bool = false,
     no_input: bool = false,
     fn write(d: *Draft, io: Io, a: Alloc, recipients: Args, input: Str, w: *Io.Writer) !void {
@@ -85,8 +118,13 @@ const Draft = struct {
         if (m.field("cc").len == 0) try addresses(w, "CC", d.cc.items);
         if (m.field("subject").len == 0) if (d.subject) |title| try w.print("Subject: {s}\n", .{title});
         if (d.reply) |file| {
-            const original = try Message.parse(a, try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited), 0);
-            const id = original.field("message-id");
+            const id = if (d.mail != null and std.mem.startsWith(u8, file, "Mail/")) blk: {
+                const id_file = try std.fmt.allocPrint(a, "{s}/messageid", .{std.mem.trimEnd(u8, file, "/")});
+                break :blk try d.mail.?.read(io, a, id_file);
+            } else blk: {
+                const original = try Message.parse(a, try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited), 0);
+                break :blk original.field("message-id");
+            };
             try validate(id);
             if (id.len != 0) try w.print("In-Reply-To: {s}\n", .{id});
         }
@@ -98,7 +136,7 @@ const Draft = struct {
         if (d.no_input) try w.writeByte('\n') else try text(w, m.rawbody, m.field("content-type").len == 0);
         for (d.attachments.items) |item| {
             try w.print("--{s}\n", .{boundary});
-            try attachment(io, a, item, w);
+            try attachment(io, a, item, d.mail, w);
         }
         if (d.attachments.items.len > 0) try w.print("--{s}--\n", .{boundary});
     }
@@ -107,7 +145,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: Args, out: *Io.
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var d = Draft{ .from = env.get("upasname") orelse user };
+    var d = Draft{ .from = env.get("upasname") orelse user, .mail = .{ .env = env, .user = user } };
     try validate(d.from);
     var output: ?Str = null;
     var kind: ?Str = null;
