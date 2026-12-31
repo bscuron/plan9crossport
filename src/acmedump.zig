@@ -14,6 +14,7 @@ headers: [9]?Str = @splat(null),
 pub const Record = struct {
     column: usize,
     id: usize,
+    window_id: usize,
     start: usize,
     end: usize,
     percent: f64,
@@ -101,7 +102,7 @@ pub fn next(state: *dump) !?Record {
             body = state.remaining[0..end];
             state.remaining = state.remaining[end..];
         }
-        return .{ .column = column, .id = try field(header, 1), .start = try field(header, 2), .end = try field(header, 3), .percent = try position(header[48..60]), .font = header[width..], .tag = ctl[60..], .body = body, .clone = head[0] == 'x' };
+        return .{ .column = column, .id = try field(header, 1), .window_id = try field(ctl, 0), .start = try field(header, 2), .end = try field(header, 3), .percent = try position(header[48..60]), .font = header[width..], .tag = ctl[60..], .body = body, .clone = head[0] == 'x' };
     }
     return null;
 }

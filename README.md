@@ -333,7 +333,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
 
 - **Layout.** Middle-click `Newcol` to split the editor or `New` to stack
   another file in a column. Middle-click `Sort` to order that column
-  by file name. Drag the square on a column or file tag to
+  by file name. Middle-click `Zerox` for a second view of the same file.
+  Views share edits and undo history, with independent selections and
+  scroll positions. Drag the square on a column or file tag to
   resize it. Drag a file square across columns to move the file.
 - **Tags.** Click in the top row, in a column tag or after the vertical bar
   in a file tag to edit its commands. Dump preserves these changes.
