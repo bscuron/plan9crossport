@@ -149,6 +149,7 @@ const Window = struct {
     addr: Range = zero,
     search_limit: ?Range = null,
     addr_open: usize = 0,
+    data_open: usize = 0,
     dot: Range = zero,
     isdir: bool = false,
     column: usize = 0,
@@ -1057,6 +1058,7 @@ const Session = struct {
             }
         }
         if (f.node.kind == .addr and f.mode != null) s.h.windows.items[f.node.id - 1].addr_open -= 1;
+        if ((f.node.kind == .data or f.node.kind == .xdata) and f.mode != null) s.h.windows.items[f.node.id - 1].data_open -= 1;
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
             s.h.log_readers -= 1;
@@ -1285,6 +1287,7 @@ const Session = struct {
                     if (w.addr_open == 0) w.search_limit = null;
                     w.addr_open += 1;
                 }
+                if (n.kind == .data or n.kind == .xdata) h.get(n.id).?.data_open += 1;
                 if (n.kind == .event) h.get(n.id).?.readers += 1;
                 f.mode = mode;
                 return .{ .kind = .Ropen, .qid = n.qid(), .iounit = s.limit - 24 };
@@ -1984,6 +1987,14 @@ const View = struct {
                 };
                 return;
             }
+            // Row and column tags have no owning window. In an empty
+            // column the layout owner may belong to another column.
+            const command = needle[0 .. std.mem.findAny(u8, needle, " \t") orelse needle.len];
+            if (eq(command, "Del") or eq(command, "Delete")) return;
+            if (eq(command, "Delcol")) {
+                if (index != 0) try v.deleteColumn(index - 1);
+                return;
+            }
             return v.selectedCommand(w, needle);
         }
         if (index == 0 and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
@@ -2113,7 +2124,7 @@ const View = struct {
         }
     }
     fn builtin(text: Str) bool {
-        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo", ' ');
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
@@ -2122,7 +2133,7 @@ const View = struct {
         const end = std.mem.findAny(u8, text, " \t") orelse text.len;
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
-        if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
+        if ((arg.len == 0 and builtin(cmd)) or eq(cmd, "Del") or eq(cmd, "Delete") or eq(cmd, "Delcol")) return v.execute(w, cmd);
         if (eq(cmd, "New")) {
             const h = v.host;
             const cwd = try std.process.currentPathAlloc(h.io, h.a);
@@ -2257,30 +2268,63 @@ const View = struct {
             if (err != error.Dirty) v.warning = @errorName(err);
         };
         if (eq(cmd, "Font")) return w.setFont(v.host, if (w.fixed) "var" else "fix");
-        if (eq(cmd, "Del")) {
-            w.control(v.host, if (w.readers != 0) "delete" else "del") catch |err| {
+        if (eq(cmd, "Del") or eq(cmd, "Delete")) {
+            const column = w.column;
+            w.control(v.host, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
                 if (err != error.Dirty) v.warning = @errorName(err);
                 return;
             };
-            for (v.host.windows.items) |other| if (!other.deleted and other.column == v.selected) return v.activate(other.id);
-            _ = try v.newWindow();
+            if (v.columns[column] == w.id) v.columns[column] = 0;
+            if (v.focus == w.id) v.focusAfterDelete(column);
             return;
         }
-        if (eq(cmd, "Delcol") and v.ncol > 1) {
-            for (v.host.windows.items) |other| {
-                if (other.column > v.selected or (other.column == v.selected and v.selected > 0)) other.column -= 1;
-            }
-            std.mem.copyForwards(u32, v.columns[v.selected .. v.ncol - 1], v.columns[v.selected + 1 .. v.ncol]);
-            std.mem.copyForwards(i32, v.widths[v.selected .. v.ncol - 1], v.widths[v.selected + 1 .. v.ncol]);
-            const headers = &v.host.headers;
-            if (headers[1 + v.selected].text) |*t| t.deinit(v.host.a);
-            std.mem.copyForwards(Header, headers[1 + v.selected .. v.ncol], headers[2 + v.selected .. v.ncol + 1]);
-            headers[v.ncol] = .{};
-            v.ncol -= 1;
-            v.widths[v.ncol] = 1000;
-            v.selected = @min(v.selected, v.ncol - 1);
-            v.focus = v.columns[v.selected];
+        if (eq(cmd, "Delcol")) return v.deleteColumn(w.column);
+    }
+
+    fn focusAfterDelete(v: *View, column: usize) void {
+        v.focus = 0;
+        v.selected = column;
+        v.tagging = false;
+        v.header = null;
+        v.anchor = null;
+        if (v.host.get(v.columns[column])) |other| return v.activate(other.id);
+        for (v.host.order.items) |other| if (!other.deleted and other.column == column) return v.activate(other.id);
+        for (v.host.order.items) |other| if (!other.deleted) return v.activate(other.id);
+    }
+
+    fn deleteColumn(v: *View, column: usize) !void {
+        if (column >= v.ncol) return;
+        const h = v.host;
+        // A warning may append +Errors and reallocate the window list.
+        // Finish both checks before removing any member of the column.
+        var clean = true;
+        for (0..h.windows.items.len) |i| {
+            const w = h.windows.items[i];
+            if (!w.deleted and w.column == column and !try w.canDiscard(h)) clean = false;
         }
+        if (!clean) return;
+        for (h.windows.items) |w| {
+            if (w.deleted or w.column != column) continue;
+            if (w.readers + w.addr_open + w.data_open == 0) continue;
+            const msg = try std.fmt.allocPrint(h.a, "can't delete column; {s} is running an external command\n", .{w.tag.items[0..w.name_len]});
+            defer h.a.free(msg);
+            return h.output(w.id, msg);
+        }
+        for (h.windows.items) |w| {
+            if (w.deleted) continue;
+            if (w.column == column) try w.control(h, "delete") else if (w.column > column) w.column -= 1;
+        }
+        const end = v.ncol - 1;
+        std.mem.copyForwards(u32, v.columns[column..end], v.columns[column + 1 .. v.ncol]);
+        std.mem.copyForwards(i32, v.widths[column..end], v.widths[column + 1 .. v.ncol]);
+        const headers = &h.headers;
+        if (headers[column + 1].text) |*t| t.deinit(h.a);
+        std.mem.copyForwards(Header, headers[column + 1 .. v.ncol], headers[column + 2 .. v.ncol + 1]);
+        headers[v.ncol] = .{};
+        v.columns[end] = 0;
+        v.widths[end] = 1000;
+        v.ncol = @max(1, end);
+        v.focusAfterDelete(@min(column, v.ncol - 1));
     }
     fn bodyArea(v: *View, i: usize, w: *Window) draw.Rectangle {
         var rect = v.slot(i, w);
@@ -3722,8 +3766,7 @@ test "Stacked Acme file panes keep focus and selection through resizing and dele
     const third = try v.current();
     try t.expectEqual(1, third.column);
     try v.execute(third, "Delcol");
-    try t.expectEqual(3, v.stack(0).len);
-    try v.execute(third, "Del");
+    try t.expect(third.deleted);
     try t.expectEqual(2, v.stack(0).len);
     v.activate(second.id);
     const small = try Image.init(a, draw.Rect(0, 0, 200, 65), draw.XRGB32);
@@ -5393,4 +5436,80 @@ test "Acme cancels tag drags on extra buttons without changing focus or opening 
             try t.expectEqual(2, h.windows.items.len);
         }
     }
+}
+
+
+test "Acme Delcol warns all dirty files, refuses clients, and disposes only the target column" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    const first = try h.create("first");
+    const second = try h.create("second");
+    const keep = try h.create("keep");
+    keep.column = 1;
+    try first.write(&h, .body, "one");
+    try second.write(&h, .body, "two");
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 1000, 400), draw.XRGB32), .top = font.height + 1, .ncol = 2 };
+    defer v.target.deinit();
+    v.activate(keep.id);
+    try v.execute(first, "Delcol");
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("first modified\nsecond modified\n", messages.doc.body.items);
+    try t.expect(!first.deleted and !second.deleted and !keep.deleted);
+    try first.write(&h, .body, "!");
+    try v.execute(first, "Delcol");
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "first modified\n"));
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]Kind{ .addr, .data, .xdata, .event }) |kind| {
+        try s.fids.put(a, 1, .{ .node = .{ .kind = kind, .id = second.id } });
+        const opened = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 0 }, h.io);
+        try t.expectEqual(.Ropen, opened.kind);
+        const at = messages.doc.body.items.len;
+        try v.execute(first, "Delcol");
+        try t.expectEqualStrings("can't delete column; second is running an external command\n", messages.doc.body.items[at..]);
+        try t.expect(!first.deleted and !second.deleted and !keep.deleted);
+        _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    }
+    try v.execute(first, "Delcol");
+    try t.expect(first.deleted and second.deleted and messages.deleted);
+    try t.expectEqual(0, first.doc.body.items.len);
+    try t.expectEqual(0, second.doc.body.items.len);
+    try t.expect(!keep.deleted);
+    try t.expectEqual(0, keep.column);
+    try t.expectEqual(keep.id, v.focus);
+    try t.expectEqual(1, v.ncol);
+}
+
+test "Acme B2 Delcol in an empty column leaves neighboring files and their tags intact" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    const keep = try h.create("keep");
+    keep.column = 1;
+    try h.headers[2].init(a, "New custom tag");
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 1000, 400), draw.XRGB32), .top = font.height + 1, .ncol = 2 };
+    defer v.target.deinit();
+    v.activate(keep.id);
+    try v.paint();
+    const x = View.gutter + try font.stringWidth("New Cut Paste Snarf Sort Zerox D");
+    try v.mouse(.{ .buttons = 2, .x = x, .y = v.top + 2, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = x, .y = v.top + 2, .time = 2 });
+    try t.expectEqual(1, v.ncol);
+    try t.expectEqualStrings("New custom tag", h.headers[1].contents(1));
+    try t.expectEqual(0, keep.column);
+    try t.expect(!keep.deleted);
+    try t.expectEqual(keep.id, v.focus);
+    const discard = try v.newWindow();
+    try discard.rename(a, "discard");
+    try discard.write(&h, .body, "modified");
+    try v.selectedCommand(discard, "Delete");
+    try t.expect(discard.deleted and !keep.deleted and h.error_window == null);
+    try t.expectEqual(keep.id, v.focus);
 }
