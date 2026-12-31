@@ -137,7 +137,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/awk` | 12 | Partial (redirections, pipes, getline, system, ENVIRON, array arguments and some formatting and regexp features pending) |
 | `src/cmd/basename.c` | 1 | Partial |
 | `src/cmd/bc.y` | 1 | Partial (array arguments, diagnostics, quoting, comments and input boundaries may differ) |
-| `src/cmd/bzip2` | 36 | Partial (bunzip2, legacy randomized blocks and encoding pending) |
+| `src/cmd/bzip2` | 36 | Partial (bzip2 and bunzip2, encoder uses one frequency model, randomized blocks and debug traces pending) |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (skips lines over 8191 bytes, timezone limitations as for date, host diagnostics differ) |
 | `src/cmd/cat.c` | 1 | Partial |
