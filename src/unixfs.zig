@@ -64,7 +64,7 @@ pub fn FileSystem(comptime Driver: type) type {
             try fs.driver.readBlock(index, buf);
         }
         fn pointer(fs: Fs, bytes: Str) u64 {
-            return if (fs.driver.pointerSize() == 8) std.mem.readInt(u64, bytes[0..8], .little) else std.mem.readInt(u32, bytes[0..4], .little);
+            return if (fs.driver.pointerSize() == 8) std.mem.readInt(u64, bytes[0..8], fs.driver.order) else std.mem.readInt(u32, bytes[0..4], fs.driver.order);
         }
         fn address(fs: Fs, n: Inode, index: u64) !u64 {
             const width = fs.driver.pointerSize();
@@ -128,8 +128,8 @@ pub fn FileSystem(comptime Driver: type) type {
             while (cookie.* < n.size) {
                 var hdr: [8]u8 = undefined;
                 if (try fs.read(n, cookie.*, &hdr) != 8) return error.BadDirectory;
-                const id = std.mem.readInt(u32, hdr[0..4], .little);
-                const len = std.mem.readInt(u16, hdr[4..6], .little);
+                const id = std.mem.readInt(u32, hdr[0..4], fs.driver.order);
+                const len = std.mem.readInt(u16, hdr[4..6], fs.driver.order);
                 const namelen = hdr[Driver.name_length];
                 if (len < 8 or len % 4 != 0 or len > n.size - cookie.* or len > fs.driver.block_size - cookie.* % fs.driver.block_size) return error.BadDirectory;
                 const start = cookie.*;
