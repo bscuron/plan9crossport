@@ -2896,6 +2896,36 @@ const View = struct {
         } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
         v.cursor = lo + insert.len;
     }
+    // Acme completes the last path component at the caret. Resolve relative
+    // paths in the window's directory, including when editing its file tag.
+    fn completePath(v: *View, w: *Window, text: Str, where: Range, entry: bool) !void {
+        if (where.end < text.len and text[where.end] > ' ') return;
+        const h = v.host;
+        var start = where.start;
+        while (start > 0 and text[start - 1] > ' ') start -= 1;
+        const token = text[start..where.start];
+        const slash = std.mem.lastIndexOfAny(u8, token, if (@import("builtin").os.tag == .windows) "/\\" else "/");
+        const component = if (slash) |i| i + 1 else 0;
+        const prefix = token[component..];
+        const directory = if (component == 0) "." else token[0..component];
+        const dir = if (entry and v.header != null) try h.a.dupe(u8, directory) else try v.editPath(w, h.a, directory);
+        defer h.a.free(dir);
+        var result = try @import("complete.zig").complete(h.a, h.io, .cwd(), dir, prefix) orelse return;
+        defer result.deinit();
+        if (!result.advance) {
+            var message = Io.Writer.Allocating.init(h.a);
+            defer message.deinit();
+            const sep: Str = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+            try message.writer.print("{s}{s}{s}*{s}\n", .{ dir, sep, prefix, if (result.nmatch == 0) ": no matches in:" else "" });
+            for (result.filename) |item| try message.writer.print(" {s}\n", .{item});
+            return h.output(w.id, message.written());
+        }
+        const suffix = result.string orelse return;
+        if (!std.unicode.utf8ValidateSlice(suffix) or std.mem.findAny(u8, suffix, "\r\n") != null) return error.InvalidFilename;
+        if (entry) return v.changeEntry(w, where.start, where.end, suffix);
+        try w.replace(h, where, suffix);
+        try v.reveal(w);
+    }
     fn editEntry(v: *View, w: *Window, k: u32) !void {
         const dot = if (v.header) |index| &v.host.headers[index].dot else &w.tag_dot;
         const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.tag.items else v.entry.items;
@@ -2939,6 +2969,13 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         const insert: Str = switch (k) {
+            6, 0xf014 => {
+                const where = if (selection.start != selection.end) selection else Range{ .start = v.cursor, .end = v.cursor };
+                v.completePath(w, text, where, true) catch |err| {
+                    v.warning = @errorName(err);
+                };
+                return;
+            },
             27 => {
                 v.prompt = .none;
                 return;
@@ -3162,7 +3199,13 @@ const View = struct {
             25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
             18 => return v.requestEntry(.run, ""),
             7 => return v.requestEntry(.edit, ""),
-            6, 12, 0xf100 + 'f' => return v.requestEntry(.look, ""),
+            6, 0xf014 => {
+                v.completePath(w, text, where, false) catch |err| {
+                    v.warning = @errorName(err);
+                };
+                return;
+            },
+            12, 0xf100 + 'f' => return v.requestEntry(.look, ""),
             15, 0xf100 + 'o' => return v.requestEntry(.open, ""),
             19, 0xf100 + 's' => {
                 if (w.name_len == 0) return v.requestEntry(.put, "");
@@ -5631,4 +5674,42 @@ test "Acme Ctrl-A E W U edit UTF-8 lines in the body and tags" {
     try t.expect(!w.tag_expanded);
     try v.key(0x80);
     try t.expect(w.tag_expanded);
+}
+
+test "Acme Ctrl-F and Insert complete body and tag paths relative to the window" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    for ([_]Str{ "work/café", "work/cat", "work/dog" }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create(name);
+    try w.replace(&h, zero, "open wo");
+    try v.key(6);
+    try t.expectEqualStrings("open work/", w.doc.body.items);
+    try v.key('c');
+    try v.key(0xf014);
+    try t.expectEqualStrings("open work/ca", w.doc.body.items);
+    try v.key(6);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "ca*\n café\n cat\n"));
+    try v.key('f');
+    try v.key(6);
+    try t.expectEqualStrings("open work/café ", w.doc.body.items);
+    try v.key(26);
+    try t.expectEqualStrings("open work/caf", w.doc.body.items);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    for (" work/do") |ch| try v.key(ch);
+    try v.key(0xf014);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, " work/dog "));
 }
