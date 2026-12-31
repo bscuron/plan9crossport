@@ -59,16 +59,45 @@ const Node = struct {
 };
 const Stamp = @import("metadata.zig").Stamp;
 const Dump = @import("acmedump.zig");
+// A document owns the bytes, on-disk identity and history. A Zerox
+// window has its own tag, selections, viewport, font and event readers.
+const Document = struct {
+    views: std.ArrayList(*Window) = .empty,
+    body: Buffer = .empty,
+    crlf: bool = false,
+    changes: std.ArrayList(Window.Change) = .empty,
+    revision: usize = 0,
+    saved_revision: ?usize = 0,
+    dirty: bool = false,
+    stamp: ?Stamp = null,
+    generation: u64 = 0,
+
+    fn create(a: Alloc, w: *Window) !*Document {
+        const d = try a.create(Document);
+        errdefer a.destroy(d);
+        d.* = .{};
+        try d.views.append(a, w);
+        return d;
+    }
+    fn resetViews(d: *Document) void {
+        for (d.views.items) |view| {
+            view.addr = zero;
+            view.dot = zero;
+            view.origin = 0;
+            view.search_limit = null;
+            view.join_next = false;
+        }
+    }
+};
+
 const Window = struct {
+    doc: *Document,
     name_len: usize = 0,
     fixed: bool = false,
     custom: ?*CustomFont = null,
     frame_width: ?i32 = null,
-    crlf: bool = false,
-    stamp: ?Stamp = null,
     id: u32,
     number: Str,
-    body: Buffer = .empty,
     tag: Buffer = .empty,
     tag_dot: Range = zero,
     events: Buffer = .empty,
@@ -76,7 +105,6 @@ const Window = struct {
     search_limit: ?Range = null,
     addr_open: usize = 0,
     dot: Range = zero,
-    dirty: bool = false,
     isdir: bool = false,
     column: usize = 0,
     weight: i32 = 1000,
@@ -88,10 +116,6 @@ const Window = struct {
     readers: usize = 0,
     ctl_owner: ?*Session = null,
     origin: usize = 0,
-    changes: std.ArrayList(Change) = .empty,
-    revision: usize = 0,
-    generation: u64 = 0,
-    saved_revision: ?usize = 0,
     nomark: bool = false,
     join_next: bool = false,
 
@@ -107,11 +131,11 @@ const Window = struct {
         }
     };
     fn resetHistory(w: *Window, a: Alloc) void {
-        for (w.changes.items) |change| change.free(a);
-        w.changes.clearRetainingCapacity();
-        w.revision = 0;
+        for (w.doc.changes.items) |change| change.free(a);
+        w.doc.changes.clearRetainingCapacity();
+        w.doc.revision = 0;
         w.join_next = false;
-        w.saved_revision = if (w.dirty) null else 0;
+        w.doc.saved_revision = if (w.doc.dirty) null else 0;
     }
     fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
         w.join_next = false;
@@ -119,43 +143,43 @@ const Window = struct {
     }
     fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
         if (where.start == where.end and data.len == 0) return;
-        const old = try h.a.dupe(u8, w.body.items[where.start..where.end]);
+        const old = try h.a.dupe(u8, w.doc.body.items[where.start..where.end]);
         errdefer h.a.free(old);
         const new = try h.a.dupe(u8, data);
         errdefer h.a.free(new);
-        try w.changes.ensureUnusedCapacity(h.a, 1);
+        try w.doc.changes.ensureUnusedCapacity(h.a, 1);
         try w.editFrom(h, where, new, source);
-        if (w.saved_revision) |n| if (n > w.revision) {
-            w.saved_revision = null;
+        if (w.doc.saved_revision) |n| if (n > w.doc.revision) {
+            w.doc.saved_revision = null;
         };
-        while (w.changes.items.len > w.revision) w.changes.pop().?.free(h.a);
-        const continued = w.join_next and w.revision > 0 and w.saved_revision != w.revision;
+        while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(h.a);
+        const continued = w.join_next and w.doc.revision > 0 and w.doc.saved_revision != w.doc.revision;
         w.join_next = false;
-        if (w.revision >= 1024 and !continued) {
+        if (w.doc.revision >= 1024 and !continued) {
             // Trim only on an undo boundary. A long nomark batch must
             // remain reversible even if it spans the history limit.
             var discard: usize = 1;
-            while (discard < w.revision and w.changes.items[discard].continued) discard += 1;
-            for (w.changes.items[0..discard]) |c| c.free(h.a);
-            w.changes.replaceRangeAssumeCapacity(0, discard, &.{});
-            w.revision -= discard;
-            if (w.saved_revision) |n| w.saved_revision = if (n < discard) null else n - discard;
+            while (discard < w.doc.revision and w.doc.changes.items[discard].continued) discard += 1;
+            for (w.doc.changes.items[0..discard]) |c| c.free(h.a);
+            w.doc.changes.replaceRangeAssumeCapacity(0, discard, &.{});
+            w.doc.revision -= discard;
+            if (w.doc.saved_revision) |n| w.doc.saved_revision = if (n < discard) null else n - discard;
         }
-        w.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued });
-        w.revision += 1;
+        w.doc.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued });
+        w.doc.revision += 1;
     }
     fn history(w: *Window, h: *Host, redo: bool) !void {
         w.join_next = false;
-        while (if (redo) w.revision < w.changes.items.len else w.revision != 0) {
-            const c = w.changes.items[if (redo) w.revision else w.revision - 1];
+        while (if (redo) w.doc.revision < w.doc.changes.items.len else w.doc.revision != 0) {
+            const c = w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1];
             const from = if (redo) c.before else c.after.items;
             const to = if (redo) c.after.items else c.before;
             try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
             const pos = c.at + to.len;
             w.dot = .{ .start = pos, .end = pos };
-            w.revision = if (redo) w.revision + 1 else w.revision - 1;
-            w.dirty = w.saved_revision != w.revision;
-            if (if (redo) w.revision == w.changes.items.len or !w.changes.items[w.revision].continued else !c.continued) break;
+            w.doc.revision = if (redo) w.doc.revision + 1 else w.doc.revision - 1;
+            w.doc.dirty = w.doc.saved_revision != w.doc.revision;
+            if (if (redo) w.doc.revision == w.doc.changes.items.len or !w.doc.changes.items[w.doc.revision].continued else !c.continued) break;
         }
     }
     fn clearFont(w: *Window, a: Alloc) void {
@@ -201,13 +225,32 @@ const Window = struct {
         w.dump_command = null;
         w.dump_dir = null;
     }
+    fn detach(w: *Window, a: Alloc) void {
+        const doc = w.doc;
+        const index = std.mem.findScalar(*Window, doc.views.items, w).?;
+        _ = doc.views.swapRemove(index);
+        if (doc.views.items.len != 0) return;
+        w.resetHistory(a);
+        doc.changes.deinit(a);
+        doc.body.deinit(a);
+        doc.views.deinit(a);
+        a.destroy(doc);
+    }
+    fn otherView(w: *Window) bool {
+        for (w.doc.views.items) |peer| if (peer != w and !peer.deleted) return true;
+        return false;
+    }
+    fn share(w: *Window, a: Alloc, source: *Window) !void {
+        try source.doc.views.ensureUnusedCapacity(a, 1);
+        w.detach(a);
+        w.doc = source.doc;
+        w.doc.views.appendAssumeCapacity(w);
+    }
     fn deinit(w: *Window, a: Alloc) void {
         w.clearDump(a);
         w.clearFont(a);
-        w.resetHistory(a);
-        w.changes.deinit(a);
+        w.detach(a);
         w.tag.deinit(a);
-        w.body.deinit(a);
         w.events.deinit(a);
         a.free(w.number);
         a.destroy(w);
@@ -216,10 +259,16 @@ const Window = struct {
         if (std.mem.indexOfAny(u8, name, "\x00\r\n") != null) return error.BadName;
         const changed = !eq(w.tag.items[0..w.name_len], name);
         if (w.tag.items.len == 0) try w.tag.appendSlice(a, View.file_text);
-        try w.tag.replaceRange(a, 0, w.name_len, name);
-        if (changed) w.stamp = null;
-        w.name_len = name.len;
-        w.isdir = std.mem.endsWith(u8, name, "/");
+        if (!changed) return;
+        if (w.otherView() and std.mem.endsWith(u8, name, "/")) return error.IsDir;
+        for (w.doc.views.items) |view| if (!view.deleted) try view.tag.ensureTotalCapacity(a, view.tag.items.len - view.name_len + name.len);
+        for (w.doc.views.items) |view| {
+            if (view.deleted) continue;
+            view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
+            view.name_len = name.len;
+            view.isdir = std.mem.endsWith(u8, name, "/");
+        }
+        w.doc.stamp = null;
     }
     fn bar(w: *Window) usize {
         const commands = w.tag.items[w.name_len..];
@@ -250,18 +299,15 @@ const Window = struct {
         errdefer listing.deinit(h.a);
         for (names.items) |name| try listing.appendSlice(h.a, name);
         w.resetHistory(h.a);
-        w.body.deinit(h.a);
-        w.generation +%= 1;
-        w.body = listing;
-        w.crlf = false;
-        w.stamp = null;
-        w.addr = zero;
-        w.search_limit = null;
-        w.dot = zero;
-        w.origin = 0;
+        w.doc.body.deinit(h.a);
+        w.doc.generation +%= 1;
+        w.doc.body = listing;
+        w.doc.crlf = false;
+        w.doc.stamp = null;
+        w.doc.resetViews();
     }
     fn getFile(w: *Window, h: *Host) !void {
-        if (w.dirty) return error.Dirty;
+        if (w.doc.dirty) return error.Dirty;
         if (w.isdir) return w.getDirectory(h);
         const name = try w.path();
         const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
@@ -269,28 +315,25 @@ const Window = struct {
         errdefer h.a.free(contents);
         if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
         w.resetHistory(h.a);
-        w.body.deinit(h.a);
-        w.generation +%= 1;
-        w.body = .fromOwnedSlice(contents);
+        w.doc.body.deinit(h.a);
+        w.doc.generation +%= 1;
+        w.doc.body = .fromOwnedSlice(contents);
         // Preserve raw 9P offsets. Only newly typed or pasted newlines
         // follow the file's first line ending.
-        w.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
-        w.stamp = before;
-        w.addr = zero;
-        w.search_limit = null;
-        w.dot = zero;
-        w.origin = 0;
+        w.doc.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
+        w.doc.stamp = before;
+        w.doc.resetViews();
     }
     fn putFile(w: *Window, h: *Host) !void {
         const name = try w.path();
-        w.stamp = try Stamp.save(h.io, name, w.stamp, w.body.items);
-        w.dirty = false;
-        w.saved_revision = w.revision;
+        w.doc.stamp = try Stamp.save(h.io, name, w.doc.stamp, w.doc.body.items);
+        w.doc.dirty = false;
+        w.doc.saved_revision = w.doc.revision;
         h.logWindow(w, "put");
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
-        try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
-        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), w.fontName(h), @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.revision != 0), @intFromBool(w.revision < w.changes.items.len) });
+        try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.doc.dirty) });
+        if (verbose) try out.print("{d:>11} {s} {d:>11} {d:>11} {d:>11} ", .{ w.frame_width orelse @as(i32, @intCast(h.size.w)), w.fontName(h), @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -305,8 +348,8 @@ const Window = struct {
             } else if (eq(line, "put")) {
                 try w.putFile(h);
             } else if (eq(line, "clean") or eq(line, "dirty")) {
-                w.dirty = eq(line, "dirty");
-                if (w.dirty) w.saved_revision = null else w.resetHistory(h.a);
+                w.doc.dirty = eq(line, "dirty");
+                if (w.doc.dirty) w.doc.saved_revision = null else w.resetHistory(h.a);
             } else if (eq(line, "cleartag")) {
                 w.tag.shrinkRetainingCapacity(w.bar());
                 w.tag_dot = zero;
@@ -330,13 +373,15 @@ const Window = struct {
             } else if (eq(line, "addr=dot")) {
                 w.addr = w.dot;
             } else if (eq(line, "delete") or eq(line, "del")) {
-                if (eq(line, "del") and w.dirty) return error.Dirty;
+                if (eq(line, "del") and w.doc.dirty and !w.otherView()) return error.Dirty;
                 h.logWindow(w, "del");
                 w.deleted = true;
                 w.clearDump(h.a);
                 w.clearFont(h.a);
-                w.resetHistory(h.a);
-                w.body.clearAndFree(h.a);
+                if (!w.otherView()) {
+                    w.resetHistory(h.a);
+                    w.doc.body.clearAndFree(h.a);
+                }
                 w.tag.clearAndFree(h.a);
                 w.events.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
@@ -376,13 +421,26 @@ const Window = struct {
         w.join_next = w.nomark;
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
-        const queued = w.events.items.len;
-        errdefer w.events.shrinkRetainingCapacity(queued);
-        const q0 = if (w.readers == 0) 0 else runes(w.body.items[0..where.start]);
-        if (w.readers != 0 and where.start != where.end) try w.notify(h, source, 'D', q0, q0 + runes(w.body.items[where.start..where.end]), "");
-        if (w.readers != 0 and text.len != 0) try w.notify(h, source, 'I', q0, q0 + runes(text), text);
-        try w.body.replaceRange(h.a, where.start, where.end - where.start, text);
-        w.generation +%= 1;
+        // Reserve every destination before publishing any notifications.
+        const doc = w.doc;
+        try doc.body.ensureTotalCapacity(h.a, doc.body.items.len - (where.end - where.start) + text.len);
+        for (doc.views.items) |view| if (!view.deleted and view.readers != 0) try view.events.ensureUnusedCapacity(h.a, 194 + @min(1024, text.len));
+        for (doc.views.items) |view| {
+            if (view.deleted or view.readers == 0) continue;
+            const q0 = runes(doc.body.items[0..where.start]);
+            if (where.start != where.end) try view.notify(h, source, 'D', q0, q0 + runes(doc.body.items[where.start..where.end]), "");
+            if (text.len != 0) try view.notify(h, source, 'I', q0, q0 + runes(text), text);
+        }
+        doc.body.replaceRangeAssumeCapacity(where.start, where.end - where.start, text);
+        doc.generation +%= 1;
+        for (doc.views.items) |view| {
+            if (view.deleted) continue;
+            if (view != w) view.join_next = false;
+            view.rebase(where, text);
+        }
+        doc.dirty = true;
+    }
+    fn rebase(w: *Window, where: Range, text: Str) void {
         for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
             if (pos.* >= where.start) pos.* = where.start + text.len + (pos.* -| where.end);
         }
@@ -391,7 +449,6 @@ const Window = struct {
             if (limit.end >= where.start) limit.end = where.start + text.len + (limit.end -| where.end);
         }
         if (w.origin > where.start) w.origin = where.start;
-        w.dirty = true;
     }
     fn reply(w: *Window, h: *Host, bytes: Str) !void {
         // The service thread only parses replies. Run commands and update
@@ -404,7 +461,7 @@ const Window = struct {
             var args = std.mem.tokenizeScalar(u8, line[2..], ' ');
             const q0 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
             const q1 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
-            const text = if (std.ascii.isLower(line[1])) w.tag.items else w.body.items;
+            const text = if (std.ascii.isLower(line[1])) w.tag.items else w.doc.body.items;
             if (q0 > q1 or q1 > runes(text) or args.next() != null) return error.BadEvent;
             if (h.replies.items.len >= 256) return error.TooManyEvents;
             try h.replies.append(h.a, .{ .id = w.id, .op = line[1], .q0 = q0, .q1 = q1 });
@@ -414,9 +471,9 @@ const Window = struct {
         h.changed = true;
         switch (kind) {
             .ctl => try w.control(h, bytes),
-            .addr => w.addr = try @import("sam.zig").resolveAddressWithin(h.a, w.body.items, w.addr, bytes, w.search_limit),
+            .addr => w.addr = try @import("sam.zig").resolveAddressWithin(h.a, w.doc.body.items, w.addr, bytes, w.search_limit),
             .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
-            .body => try w.edit(h, .{ .start = w.body.items.len, .end = w.body.items.len }, bytes, 'E'),
+            .body => try w.edit(h, .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len }, bytes, 'E'),
             .data, .xdata => try w.edit(h, w.addr, bytes, 'F'),
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
@@ -515,7 +572,12 @@ const Host = struct {
             h.a.free(number);
             return err;
         };
-        w.* = .{ .id = id, .number = number };
+        const doc = Document.create(h.a, w) catch |err| {
+            h.a.destroy(w);
+            h.a.free(number);
+            return err;
+        };
+        w.* = .{ .id = id, .number = number, .doc = doc };
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
         try h.order.ensureUnusedCapacity(h.a, 1);
@@ -523,6 +585,24 @@ const Host = struct {
         h.order.appendAssumeCapacity(w);
         h.logWindow(w, "new");
         h.changed = true;
+        return w;
+    }
+    fn zerox(h: *Host, source: *Window) !*Window {
+        if (source.isdir) return error.IsDir;
+        const w = try h.create(source.tag.items[0..source.name_len]);
+        errdefer {
+            _ = h.windows.pop();
+            _ = h.order.pop();
+            w.deinit(h.a);
+        }
+        try w.tag.replaceRange(h.a, w.name_len, w.tag.items.len - w.name_len, source.tag.items[source.name_len..]);
+        if (source.custom) |custom| try w.setFont(h, custom.name);
+        w.fixed = source.fixed;
+        w.column = source.column;
+        w.dot = source.dot;
+        w.origin = source.origin;
+        try w.share(h.a, source);
+        h.logWindow(w, "zerox");
         return w;
     }
     fn load(h: *Host, bytes: Str) !void {
@@ -542,7 +622,9 @@ const Host = struct {
             const name = if (path != null and std.mem.endsWith(u8, raw, "/")) try std.mem.concat(h.a, u8, &.{ path.?, "/" }) else null;
             defer if (name) |s| h.a.free(s);
             const w = try h.create(name orelse path orelse raw);
-            w.dump_id = record.id;
+            // An F header contains a column ordinal. Zerox records instead
+            // refer to the source window ID from the following ctl line.
+            w.dump_id = record.window_id;
             w.column = record.column;
             w.dump_top = record.percent;
             if (record.font.len != 0) w.setFont(h, record.font) catch |err| {
@@ -554,20 +636,17 @@ const Host = struct {
                 for (record.tag[mark..]) |c| try w.tag.append(h.a, if (c == 0xff) '\n' else c);
             }
             if (record.body) |body| {
-                try w.body.appendSlice(h.a, body);
-                w.crlf = if (std.mem.findScalar(u8, body, '\n')) |i| i != 0 and body[i - 1] == '\r' else false;
+                try w.doc.body.appendSlice(h.a, body);
+                w.doc.crlf = if (std.mem.findScalar(u8, body, '\n')) |i| i != 0 and body[i - 1] == '\r' else false;
                 // Dirty bodies in the original format have no saved stamp.
                 // Preserve the snapshot without authorizing a blind overwrite.
-                w.dirty = true;
-                w.saved_revision = null;
+                w.doc.dirty = true;
+                w.doc.saved_revision = null;
             } else if (record.clone) {
                 for (h.windows.items[0 .. h.windows.items.len - 1]) |source| {
                     if (source.dump_id != record.id) continue;
-                    try w.body.appendSlice(h.a, source.body.items);
-                    w.stamp = source.stamp;
-                    w.dirty = source.dirty;
-                    w.crlf = source.crlf;
-                    w.saved_revision = source.saved_revision;
+                    if (source.isdir or !eq(w.tag.items[0..w.name_len], source.tag.items[0..source.name_len])) return error.InvalidDump;
+                    try w.share(h.a, source);
                     break;
                 } else return error.InvalidDump;
             } else if (w.name_len != 0 and w.tag.items[0] != '+') {
@@ -583,9 +662,9 @@ const Host = struct {
                     else => return err,
                 };
             }
-            if (record.start <= record.end and record.end <= runes(w.body.items)) {
-                w.dot = .{ .start = advance(w.body.items, 0, record.start), .end = advance(w.body.items, 0, record.end) };
-                w.origin = View.backLines(w.body.items, w.dot.start, 2);
+            if (record.start <= record.end and record.end <= runes(w.doc.body.items)) {
+                w.dot = .{ .start = advance(w.doc.body.items, 0, record.start), .end = advance(w.doc.body.items, 0, record.end) };
+                w.origin = View.backLines(w.doc.body.items, w.dot.start, 2);
             }
         }
         for (state.headers, 0..) |text, i| if (text) |value| try h.headers[i].init(h.a, value);
@@ -593,17 +672,17 @@ const Host = struct {
     fn output(h: *Host, source: u32, bytes: Str) !void {
         if (bytes.len == 0) return;
         const current = if (h.error_window) |id| h.get(id) else null;
-        const w = if (current != null and !current.?.dirty and eq(current.?.tag.items[0..current.?.name_len], "+Errors")) current.? else blk: {
+        const w = if (current != null and !current.?.doc.dirty and eq(current.?.tag.items[0..current.?.name_len], "+Errors")) current.? else blk: {
             const out = try h.create("+Errors");
             if (h.get(source)) |owner| out.column = owner.column;
             h.error_window = out.id;
             break :blk out;
         };
-        const pos = w.body.items.len;
+        const pos = w.doc.body.items.len;
         try w.editFrom(h, .{ .start = pos, .end = pos }, bytes, 'F');
         w.resetHistory(h.a);
-        w.dirty = false;
-        w.saved_revision = w.revision;
+        w.doc.dirty = false;
+        w.doc.saved_revision = w.doc.revision;
         w.origin = pos;
         h.changed = true;
     }
@@ -634,25 +713,25 @@ const Fid = struct {
 
     fn openSelection(f: *Fid, h: *Host, w: *Window) !void {
         if (f.node.kind == .rdsel) {
-            f.snapshot = try h.a.dupe(u8, w.body.items[w.dot.start..w.dot.end]);
+            f.snapshot = try h.a.dupe(u8, w.doc.body.items[w.dot.start..w.dot.end]);
             return;
         }
         w.join_next = false;
         f.marked = w.dot.start != w.dot.end;
         try w.replaceFrom(h, w.dot, "", 'F');
         f.output = w.dot;
-        f.generation = w.generation;
+        f.generation = w.doc.generation;
         h.changed = true;
     }
     fn writeSelection(f: *Fid, h: *Host, w: *Window, bytes: Str) !void {
         // A cursor move doesn't redirect an open wrsel. An intervening
         // edit invalidates the byte offset and must not be overwritten.
-        if (w.generation != f.generation) return error.SelectionChanged;
+        if (w.doc.generation != f.generation) return error.SelectionChanged;
         if (bytes.len == 0) return;
         const at = Range{ .start = f.output.end, .end = f.output.end };
-        if (f.marked and w.revision != 0 and w.saved_revision != w.revision) {
+        if (f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
             // Keep a single undo record even across many protocol frames.
-            const replacement = &w.changes.items[w.revision - 1].after;
+            const replacement = &w.doc.changes.items[w.doc.revision - 1].after;
             try replacement.ensureUnusedCapacity(h.a, bytes.len);
             try w.editFrom(h, at, bytes, 'F');
             replacement.appendSliceAssumeCapacity(bytes);
@@ -660,7 +739,7 @@ const Fid = struct {
             try w.replaceFrom(h, at, bytes, 'F');
             f.marked = true;
         }
-        f.generation = w.generation;
+        f.generation = w.doc.generation;
         f.output.end += bytes.len;
         h.changed = true;
     }
@@ -725,7 +804,7 @@ const Session = struct {
         if (f.snapshot) |snapshot| s.h.a.free(snapshot);
         if (f.node.kind == .wrsel and f.mode != null) {
             const w = s.h.get(f.node.id) orelse return;
-            if (w.generation == f.generation) {
+            if (w.doc.generation == f.generation) {
                 w.dot = f.output;
                 s.h.changed = true;
             }
@@ -807,7 +886,7 @@ const Session = struct {
             return s.reply.items;
         }
         const w = h.get(n.id) orelse return error.Deleted;
-        const body = w.body.items;
+        const body = w.doc.body.items;
         var out = Io.Writer.fixed(&s.buf);
         switch (n.kind) {
             .tag => return slice(w.tag.items, t.offset, buf.len),
@@ -976,16 +1055,16 @@ const Command = struct {
         try job.env.put("winid", w.number);
         try job.env.put("samfile", name);
         try job.env.put("%", name);
-        try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.body.items[0..w.dot.start]), runes(w.body.items[0..w.dot.end]) }));
+        try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..w.dot.start]), runes(w.doc.body.items[0..w.dot.end]) }));
         const cwd = try std.process.currentPathAlloc(h.io, a);
         job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
         const mode = script[0];
         const pipe = mode == '|' or mode == '<' or mode == '>';
         const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
         if (command.len == 0) return error.InvalidCommand;
-        job.generation = w.generation;
+        job.generation = w.doc.generation;
         job.where = w.dot;
-        if (mode == '|' or mode == '>') job.input = try a.dupe(u8, w.body.items[w.dot.start..w.dot.end]);
+        if (mode == '|' or mode == '>') job.input = try a.dupe(u8, w.doc.body.items[w.dot.start..w.dot.end]);
         job.replace = mode == '|' or mode == '<';
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
@@ -1008,7 +1087,7 @@ const Command = struct {
     fn publish(job: *Command, result: Result) !void {
         const h = job.host;
         const w = h.get(job.id);
-        if (job.replace and result.success and w != null and w.?.generation == job.generation) {
+        if (job.replace and result.success and w != null and w.?.doc.generation == job.generation) {
             const selected = std.meta.eql(w.?.dot, job.where);
             try w.?.replace(h, job.where, result.out);
             if (selected) w.?.dot = .{ .start = job.where.start, .end = job.where.start + result.out.len };
@@ -1132,10 +1211,10 @@ test "selection replacement maps UTF-8 byte offsets to rune addresses" {
     try w.write(&h, .body, "λabcd\n");
     try w.write(&h, .addr, "#1,#4");
     try w.write(&h, .ctl, "dot=addr");
-    try std.testing.expectEqualStrings("abc", w.body.items[w.dot.start..w.dot.end]);
+    try std.testing.expectEqualStrings("abc", w.doc.body.items[w.dot.start..w.dot.end]);
     try w.write(&h, .data, "Ω");
-    try std.testing.expectEqualStrings("λΩd\n", w.body.items);
-    try std.testing.expectEqual(2, runes(w.body.items[0..w.addr.start]));
+    try std.testing.expectEqualStrings("λΩd\n", w.doc.body.items);
+    try std.testing.expectEqual(2, runes(w.doc.body.items[0..w.addr.start]));
 }
 
 const XWindow = @import("window.zig").Window;
@@ -1189,7 +1268,7 @@ const View = struct {
 
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
     const row_text = "Newcol Putall Next Exit Open Look Edit Run Dump";
-    const col_text = "New Cut Paste Snarf Sort Undo Redo Delcol";
+    const col_text = "New Cut Paste Snarf Sort Zerox Delcol Undo Redo";
     const menu = " Del Put Get Font |";
     const file_text = menu ++ " Snarf Name ";
     const gutter = 16;
@@ -1259,6 +1338,8 @@ const View = struct {
         }
         try out.print("w {s}\n", .{h.headers[0].contents(0)});
         for (0..v.ncol) |i| try out.print("c{d:>11} {s}\n", .{ i, h.headers[i + 1].contents(i + 1) });
+        var seen = std.AutoHashMapUnmanaged(*Document, u32).empty;
+        defer seen.deinit(h.a);
         for (0..v.ncol) |i| {
             var ordinal: usize = 0;
             for (h.order.items) |w| {
@@ -1267,11 +1348,13 @@ const View = struct {
                 // its own window. The loader skips these without execution.
                 const external = w.readers != 0;
                 if (external and w.dump_command == null) continue;
-                const stored = !external and (w.dirty or (!w.isdir and w.stamp == null));
-                const kind: u8 = if (external) 'e' else if (stored) 'F' else 'f';
+                const source = if (external) null else seen.get(w.doc);
+                if (source == null and !external) try seen.put(h.a, w.doc, w.id);
+                const stored = source == null and !external and (w.doc.dirty or (!w.isdir and w.doc.stamp == null));
+                const kind: u8 = if (external) 'e' else if (source != null) 'x' else if (stored) 'F' else 'f';
                 const position = if (i < v.visible() and v.columnAt(i) == i) percent(v.slot(i, w).min.y - v.top, height) else 0;
-                const body = w.body.items;
-                try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ kind, i, if (stored) ordinal else if (external) 0 else w.id, if (external) 0 else runes(body[0..w.dot.start]), if (external) 0 else runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
+                const body = w.doc.body.items;
+                try out.print("{c}{d:>11} {d:>11} {d:>11} {d:>11} {d:>11.7} ", .{ kind, i, if (stored) ordinal else if (external) 0 else source orelse w.id, if (external) 0 else runes(body[0..w.dot.start]), if (external) 0 else runes(body[0..w.dot.end]), @min(99.9999999, @max(0, position)) });
                 if (stored) try out.print("{d:>11} ", .{runes(body)});
                 if (w.fixed or w.custom != null) try out.writeAll(w.fontName(h));
                 try out.writeByte('\n');
@@ -1495,7 +1578,7 @@ const View = struct {
             if (band != .row) {
                 const square = draw.Rect(left, rect.min.y, left + 12, rect.max.y);
                 v.fill(square, 0x8888cc);
-                if (band == .file) v.fill(draw.insetrect(square, 2), if (w.dirty) 0x000099 else 0xeaffff);
+                if (band == .file) v.fill(draw.insetrect(square, 2), if (w.doc.dirty) 0x000099 else 0xeaffff);
             }
         }
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
@@ -1612,7 +1695,7 @@ const View = struct {
         if (eq(cmd, "Edit")) return v.key(5);
         if (eq(cmd, "Look")) {
             if (w.dot.start == w.dot.end) return v.key(6);
-            search(w, w.body.items[w.dot.start..w.dot.end], w.dot.end) catch |err| {
+            search(w, w.doc.body.items[w.dot.start..w.dot.end], w.dot.end) catch |err| {
                 v.warning = @errorName(err);
             };
             return;
@@ -1620,7 +1703,7 @@ const View = struct {
         if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "Putall")) {
-            for (v.host.windows.items) |other| if (!other.deleted and other.dirty) {
+            for (v.host.windows.items) |other| if (!other.deleted and other.doc.dirty) {
                 other.putFile(v.host) catch |err| {
                     v.warning = @errorName(err);
                 };
@@ -1628,7 +1711,7 @@ const View = struct {
             return;
         }
         if (eq(cmd, "Exit")) {
-            for (v.host.windows.items) |other| if (!other.deleted and other.dirty and !repeat_exit) {
+            for (v.host.windows.items) |other| if (!other.deleted and other.doc.dirty and !repeat_exit) {
                 v.warning = "Unsaved changes, repeat Exit to discard";
                 return;
             };
@@ -1637,6 +1720,14 @@ const View = struct {
         }
         if (eq(cmd, "Next")) return v.cycle();
         if (eq(cmd, "Sort")) return v.sortColumn();
+        if (eq(cmd, "Zerox")) {
+            const copy = v.host.zerox(w) catch |err| {
+                v.warning = @errorName(err);
+                return;
+            };
+            v.activate(copy.id);
+            return;
+        }
         if (eq(cmd, "New")) {
             _ = try v.newWindow();
             return;
@@ -1690,7 +1781,7 @@ const View = struct {
         f.maxtab = w.tabWidth(v.host);
         f.join_crlf = true;
         errdefer f.deinit();
-        const text = w.body.items;
+        const text = w.doc.body.items;
         w.origin = @min(w.origin, text.len);
         const rest = text[w.origin..];
         // Even with wrapping, no more than maxlines complete lines can fit.
@@ -1737,13 +1828,13 @@ const View = struct {
                 v.fill(r, 0xffffea);
                 var f = try v.bodyFrame(w, body);
                 defer f.deinit();
-                const end = advance(w.body.items, w.origin, f.count());
+                const end = advance(w.doc.body.items, w.origin, f.count());
                 try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w == active and !v.tagging and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
-                const total = @max(1, w.body.items.len);
+                const total = @max(1, w.doc.body.items.len);
                 const y0 = top + scale * w.origin / total;
-                const y1 = if (w.body.items.len == 0) top + scale else @min(top + scale, @max(y0 + 2, top + scale * end / total));
+                const y1 = if (w.doc.body.items.len == 0) top + scale else @min(top + scale, @max(y0 + 2, top + scale * end / total));
                 r.max.x = @min(r.max.x, r.min.x + 12);
                 v.fill(r, 0x99994c);
                 v.fill(draw.Rect(r.min.x, @intCast(y0), r.max.x - 1, @intCast(y1)), 0xffffea);
@@ -1819,15 +1910,15 @@ const View = struct {
             try v.openPath(path);
         }
         const target = try v.current();
-        target.dot = try @import("sam.zig").resolveAddress(h.a, target.body.items, target.dot, raw[sep + 1 ..]);
-        target.origin = backLines(target.body.items, target.dot.start, 1);
+        target.dot = try @import("sam.zig").resolveAddress(h.a, target.doc.body.items, target.dot, raw[sep + 1 ..]);
+        target.origin = backLines(target.doc.body.items, target.dot.start, 1);
     }
     fn replay(v: *View) !void {
         const replies = &v.host.replies;
         defer replies.clearRetainingCapacity();
         for (replies.items) |event| {
             const w = v.host.get(event.id) orelse continue;
-            const text = if (std.ascii.isLower(event.op)) w.tag.items else w.body.items;
+            const text = if (std.ascii.isLower(event.op)) w.tag.items else w.doc.body.items;
             if (event.q1 > runes(text)) continue;
             v.activate(w.id);
             try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
@@ -1839,7 +1930,7 @@ const View = struct {
     fn action(v: *View, w: *Window, op: u8, where: Range, external: bool) !void {
         const in_tag = std.ascii.isLower(op);
         const lookup = op == 'l' or op == 'L';
-        const text = if (in_tag) w.tag.items else w.body.items;
+        const text = if (in_tag) w.tag.items else w.doc.body.items;
         const base = if (in_tag) w.bar() else 0;
         const selection = if (in_tag) Range{ .start = base + w.tag_dot.start, .end = base + w.tag_dot.end } else w.dot;
         var lo = where.start;
@@ -1899,7 +1990,7 @@ const View = struct {
     }
     fn search(w: *Window, needle: Str, start: usize) !void {
         if (needle.len == 0) return error.EmptySearch;
-        const text = w.body.items;
+        const text = w.doc.body.items;
         const match = if (std.mem.find(u8, text[start..], needle)) |at| start + at else std.mem.find(u8, text, needle) orelse return error.NotFound;
         w.dot = .{ .start = match, .end = match + needle.len };
         w.origin = backLines(text, match, 1);
@@ -1908,7 +1999,7 @@ const View = struct {
         const h = v.host;
         var arena = std.heap.ArenaAllocator.init(h.a);
         defer arena.deinit();
-        const old = w.body.items;
+        const old = w.doc.body.items;
         const result = try @import("sam.zig").editBuffer(arena.allocator(), h.a, old, w.dot, script);
         if (!eq(old, result.text)) {
             // Log the changed span as one undo record even when sam matched
@@ -1921,7 +2012,7 @@ const View = struct {
             try w.replace(h, .{ .start = lo, .end = old.len - tail }, result.text[lo .. result.text.len - tail]);
         }
         w.dot = result.dot;
-        w.origin = backLines(w.body.items, w.dot.start, 1);
+        w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         try h.output(w.id, result.output);
     }
     fn submitEntry(v: *View, w: *Window) !void {
@@ -2059,9 +2150,9 @@ const View = struct {
         return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else advance(text, pos, 1);
     }
     fn insertBreak(v: *View, w: *Window, where: Range) !void {
-        const linebreak: Str = if (w.crlf) "\r\n" else "\n";
+        const linebreak: Str = if (w.doc.crlf) "\r\n" else "\n";
         if (!v.host.autoindent) return w.replace(v.host, where, linebreak);
-        const before = w.body.items[0..where.start];
+        const before = w.doc.body.items[0..where.start];
         const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
         var end = start;
         while (end < before.len and (before[end] == ' ' or before[end] == '\t')) end += 1;
@@ -2070,7 +2161,7 @@ const View = struct {
         try w.replace(v.host, where, data);
     }
     fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
-        if (!w.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
+        if (!w.doc.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
         var converted: Buffer = .empty;
         defer converted.deinit(v.host.a);
         for (data, 0..) |c, i| {
@@ -2099,21 +2190,21 @@ const View = struct {
         const lines = @min(rows, amount orelse @max(1, rows * 2 / 3));
         if (lines == 0) return;
         if (!down) {
-            w.origin = backLines(w.body.items, w.origin, lines);
+            w.origin = backLines(w.doc.body.items, w.origin, lines);
             return;
         }
         var frame = try v.bodyFrame(w, rect);
         defer frame.deinit();
         const y = rect.min.y + @as(i32, @intCast(lines)) * height;
         const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
-        w.origin = advance(w.body.items, w.origin, n);
+        w.origin = advance(w.doc.body.items, w.origin, n);
     }
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         const w = try v.current();
         v.warning = "";
         if (v.prompt != .none or v.tagging) return v.editEntry(w, k);
-        const text = w.body.items;
+        const text = w.doc.body.items;
         var where = w.dot;
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
@@ -2192,19 +2283,19 @@ const View = struct {
         return true;
     }
     fn reveal(v: *View, w: *Window) !void {
-        if (w.dot.start < w.origin) w.origin = backLines(w.body.items, w.dot.start, 1);
+        if (w.dot.start < w.origin) w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
         defer frame.deinit();
-        if (w.dot.start > advance(w.body.items, w.origin, frame.count()) or !draw.ptinrect(frame.pointOfChar(frame.p0), frame.r)) {
+        if (w.dot.start > advance(w.doc.body.items, w.origin, frame.count()) or !draw.ptinrect(frame.pointOfChar(frame.p0), frame.r)) {
             // Narrow panes can wrap a physical line many times. Reduce
             // the context until the caret is actually visible in the frame.
-            w.origin = backLines(w.body.items, w.dot.start, @max(1, frame.maxlines / 2));
+            w.origin = backLines(w.doc.body.items, w.dot.start, @max(1, frame.maxlines / 2));
             while (w.origin < w.dot.start) {
                 var trial = try v.bodyFrame(w, frame.entire);
                 defer trial.deinit();
-                if (w.dot.start <= advance(w.body.items, w.origin, trial.count()) and draw.ptinrect(trial.pointOfChar(trial.p0), trial.r)) break;
+                if (w.dot.start <= advance(w.doc.body.items, w.origin, trial.count()) and draw.ptinrect(trial.pointOfChar(trial.p0), trial.r)) break;
                 var next = w.origin + (w.dot.start - w.origin + 1) / 2;
-                while (next < w.dot.start and w.body.items[next] & 0xc0 == 0x80) next += 1;
+                while (next < w.dot.start and w.doc.body.items[next] & 0xc0 == 0x80) next += 1;
                 w.origin = next;
             }
         }
@@ -2321,7 +2412,7 @@ const View = struct {
             }
         }
         const w = try v.current();
-        const text = w.body.items;
+        const text = w.doc.body.items;
         if (m.y < v.slot(i, w).min.y + v.top and v.anchor == null) {
             const band: Band = if (m.y < v.top) .row else if (m.y < 2 * v.top) .column else .file;
             const rect = v.area(i, band, w);
@@ -2469,10 +2560,10 @@ test "keyboard changes report rune ranges and update the 9P selection" {
     w.readers = 1;
     try w.editFrom(&h, zero, "λabc", 'K');
     try w.editFrom(&h, .{ .start = 2, .end = 4 }, "Ω", 'K');
-    try std.testing.expectEqualStrings("λΩc", w.body.items);
+    try std.testing.expectEqualStrings("λΩc", w.doc.body.items);
     try std.testing.expectEqualStrings("KI0 4 0 4 λabc\nKD1 3 0 0 \nKI1 2 0 1 Ω\n", w.events.items);
-    try std.testing.expectEqual(2, previous(w.body.items, 4));
-    try std.testing.expectEqual(4, advance(w.body.items, 0, 2));
+    try std.testing.expectEqual(2, previous(w.doc.body.items, 4));
+    try std.testing.expectEqual(4, advance(w.doc.body.items, 0, 2));
 }
 
 test "Acme Unicode movement, forward delete, clip and branching undo" {
@@ -2491,24 +2582,24 @@ test "Acme Unicode movement, forward delete, clip and branching undo" {
     try view.key(0xf00e);
     try t.expectEqual(5, w.dot.start);
     try view.key(127);
-    try t.expectEqualStrings("ab\nλ\nZ", w.body.items);
+    try t.expectEqualStrings("ab\nλ\nZ", w.doc.body.items);
     try view.key(26);
-    try t.expectEqualStrings("ab\nλ🚀\nZ", w.body.items);
+    try t.expectEqualStrings("ab\nλ🚀\nZ", w.doc.body.items);
     try view.key(25);
     try view.key(1);
     try view.key(24);
-    try t.expectEqual(0, w.body.items.len);
+    try t.expectEqual(0, w.doc.body.items.len);
     try view.key(22);
-    try t.expectEqualStrings("ab\nλ\nZ", w.body.items);
+    try t.expectEqualStrings("ab\nλ\nZ", w.doc.body.items);
     try view.key(26);
     try view.key('x');
     try view.key(25);
-    try t.expectEqualStrings("x", w.body.items);
+    try t.expectEqualStrings("x", w.doc.body.items);
     try view.key(26);
     try view.key(26);
     try view.key(26);
     try view.key(26);
-    try t.expect(!w.dirty);
+    try t.expect(!w.doc.dirty);
 }
 
 test "Acme row and column tags, dirty square, resized split and focus" {
@@ -2531,7 +2622,7 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.key('B');
     try v.paint();
     try t.expectEqual(0, v.target.pixel(draw.Pt(399, 100)));
-    try t.expectEqualStrings("B", (try v.current()).body.items);
+    try t.expectEqualStrings("B", (try v.current()).doc.body.items);
     try v.mouse(.{ .buttons = 1, .x = 30, .y = 3 * v.top + 2, .time = 3 });
     try t.expectEqual(w.id, v.focus);
     const narrow = try Image.init(a, draw.Rect(0, 0, 175, 80), draw.XRGB32);
@@ -2576,26 +2667,26 @@ test "Acme path entry edits Unicode, cancels, protects existing files and focuse
     try v.key(127);
     try t.expectEqualStrings("λ", v.entry.items);
     try v.key(27);
-    try t.expectEqualStrings("A", w.body.items);
+    try t.expectEqualStrings("A", w.doc.body.items);
     try v.key(19);
     try v.clip.write(a, path);
     try v.key(22);
     try v.paint();
     try v.key(10);
     try t.expect(v.warning.len > 0);
-    try t.expect(w.dirty and w.name_len == 0);
+    try t.expect(w.doc.dirty and w.name_len == 0);
     try v.key(15);
     try v.key(22);
     try v.key(10);
     const opened = try v.current();
-    try t.expectEqualStrings("initial", opened.body.items);
+    try t.expectEqualStrings("initial", opened.doc.body.items);
     try v.key('!');
     v.activate(w.id);
     try v.key(15);
     try v.key(22);
     try v.key(10);
     try t.expectEqual(opened.id, v.focus);
-    try t.expectEqualStrings("!initial", opened.body.items);
+    try t.expectEqualStrings("!initial", opened.doc.body.items);
 }
 
 test "Acme button three opens a directory entry, refreshes Get and wraps literal searches" {
@@ -2617,13 +2708,13 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     defer v.target.deinit();
     try v.openPath(path);
     const dir = try v.current();
-    try t.expectEqualStrings(file ++ "\n", dir.body.items);
+    try t.expectEqualStrings(file ++ "\n", dir.doc.body.items);
     try tmp.dir.createDir(t.io, "folder", .default_dir);
     try v.execute(dir, "Get");
-    try t.expectEqualStrings(file ++ "\nfolder/\n", dir.body.items);
+    try t.expectEqualStrings(file ++ "\nfolder/\n", dir.doc.body.items);
     try v.mouse(.{ .buttons = 4, .x = 20, .y = 3 * v.top + 3, .time = 1 });
     const opened = try v.current();
-    try t.expectEqualStrings("greeting_ψ\n\ngreeting_ψ", opened.body.items);
+    try t.expectEqualStrings("greeting_ψ\n\ngreeting_ψ", opened.doc.body.items);
     try v.look(opened, 1);
     try t.expectEqual("greeting_ψ\n\n".len, opened.dot.start);
     try v.look(opened, opened.dot.start);
@@ -2632,7 +2723,7 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try t.expectEqual(dir.id, v.focus);
     try v.look(dir, file.len + 1);
     try t.expect((try v.current()).isdir);
-    try t.expect((try v.current()).body.items.len == 0);
+    try t.expect((try v.current()).doc.body.items.len == 0);
 }
 
 test "Stacked Acme file panes keep focus and selection through resizing and deletion" {
@@ -2658,8 +2749,8 @@ test "Stacked Acme file panes keep focus and selection through resizing and dele
     try v.mouse(.{ .buttons = 1, .x = 18, .y = top.min.y + 1, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = 18, .y = top.min.y + 1, .time = 2 });
     try v.key('!');
-    try t.expectEqualStrings("!a", first.body.items);
-    try t.expectEqualStrings("b", second.body.items);
+    try t.expectEqualStrings("!a", first.doc.body.items);
+    try t.expectEqualStrings("b", second.doc.body.items);
     try v.mouse(.{ .buttons = 1, .x = 18, .y = bottom.min.y + 1, .time = 3 });
     try v.mouse(.{ .buttons = 0, .x = 18, .y = bottom.min.y + 1, .time = 4 });
     try t.expectEqual(second.id, v.focus);
@@ -2711,7 +2802,7 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try t.expectEqual(2, v.stack(0).len);
     try t.expectEqual(1, v.stack(1).len);
     try v.key('c');
-    try t.expectEqualStrings("bc", lower.body.items);
+    try t.expectEqualStrings("bc", lower.doc.body.items);
     try v.paint();
 }
 
@@ -2725,11 +2816,11 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const w = try v.newWindow();
-    w.crlf = true;
+    w.doc.crlf = true;
     w.readers = 1;
     try w.replace(&h, zero, "a\r\n  β");
     try v.key(10);
-    try t.expectEqualStrings("a\r\n  β\r\n  ", w.body.items);
+    try t.expectEqualStrings("a\r\n  β\r\n  ", w.doc.body.items);
     try t.expectEqualStrings("KI0 6 0 6 a\r\n  β\nKI6 10 0 4 \r\n  \n", w.events.items);
     try v.key(26);
     try v.key(0xf00e);
@@ -2737,7 +2828,7 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try v.key(0xf012);
     try t.expectEqual(3, w.dot.start);
     try v.key(8);
-    try t.expectEqualStrings("a  β", w.body.items);
+    try t.expectEqualStrings("a  β", w.doc.body.items);
     try v.key(26);
     try v.key(0xf011);
     try t.expectEqual(1, w.dot.start);
@@ -2746,9 +2837,9 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try t.expectEqual(f.pointOfChar(1), f.pointOfChar(2));
     try t.expectEqual(1, f.charOfPoint(draw.Pt(300, f.r.min.y)));
     try v.key(127);
-    try t.expectEqualStrings("a  β", w.body.items);
+    try t.expectEqualStrings("a  β", w.doc.body.items);
     try v.paste(w, w.dot, "\n1\r\n2\n");
-    try t.expectEqualStrings("a\r\n1\r\n2\r\n  β", w.body.items);
+    try t.expectEqualStrings("a\r\n1\r\n2\r\n  β", w.doc.body.items);
 }
 
 test "Acme mouse events expand Unicode commands and replay client replies only once" {
@@ -2791,7 +2882,7 @@ test "Acme mouse events expand Unicode commands and replay client replies only o
     try t.expectError(error.BadEvent, w.write(&h, .event, "MX3 7\nMX0 500\n"));
     try v.replay();
     try t.expect(w.fixed);
-    try t.expectEqualStrings("λμ", w.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqualStrings("λμ", w.doc.body.items[w.dot.start..w.dot.end]);
     try t.expectEqual("λμ Font ".len, w.dot.start);
     try t.expectEqual(0, w.events.items.len);
     try t.expectEqual(0, h.replies.items.len);
@@ -2817,11 +2908,11 @@ test "Acme double-click selection and button chords use the active buffer and de
     const x = View.gutter + try font.stringWidth("x λa") + 1;
     const y = 3 * v.top + 1;
     for ([_]u32{ 1, 0, 1, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(10 * i) });
-    try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.body.items);
+    try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.doc.body.items);
     try t.expectEqualStrings("λabc", try v.clip.read(a));
     const insert = View.gutter + try font.stringWidth("x ") + 1;
     for ([_]u32{ 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(100 + 10 * i) });
-    try t.expectEqualStrings(text, w.body.items);
+    try t.expectEqualStrings(text, w.doc.body.items);
 }
 
 test "Acme starts with two columns and a directory at right, then New opens one file at left" {
@@ -2862,7 +2953,7 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 130, 3 * (font.height + 1) + font.height * 6), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const w = try v.newWindow();
-    for (0..1000) |_| try w.body.appendSlice(a, "x\r\n");
+    for (0..1000) |_| try w.doc.body.appendSlice(a, "x\r\n");
     w.dot = .{ .start = 3, .end = 4 };
     try v.key(0xf013);
     try t.expectEqual(12, w.origin);
@@ -2872,14 +2963,14 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     h.reverse_scroll = true;
     try v.mouse(.{ .buttons = 1, .x = 5, .y = 3 * v.top + font.height * 2, .time = 1 });
     try t.expectEqual(6, w.origin);
-    for (0..50000) |_| try w.body.appendSlice(a, "λ");
+    for (0..50000) |_| try w.doc.body.appendSlice(a, "λ");
     try v.key(0xf018);
-    try t.expectEqual(w.body.items.len, w.dot.start);
+    try t.expectEqual(w.doc.body.items.len, w.dot.start);
     try t.expect(w.origin < w.dot.start and w.origin % 2 == 0);
     var frame = try v.bodyFrame(w, v.bodyArea(0, w));
     defer frame.deinit();
     try t.expect(draw.ptinrect(frame.pointOfChar(frame.p0), frame.r));
-    try t.expectEqual(w.body.items.len, advance(w.body.items, w.origin, frame.p0));
+    try t.expectEqual(w.doc.body.items.len, advance(w.doc.body.items, w.origin, frame.p0));
 }
 
 test "Acme Look wraps and Edit applies sam substitutions as one undoable change" {
@@ -2894,7 +2985,7 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     defer v.entry.deinit(a);
     defer v.clip.deinit(a);
     const w = try v.newWindow();
-    try w.body.appendSlice(a, "αλΩ\nλΩ\n");
+    try w.doc.body.appendSlice(a, "αλΩ\nλΩ\n");
     try v.key(6);
     try v.key('λ');
     try v.key(10);
@@ -2907,16 +2998,16 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     try v.clip.write(a, ",s/λ/μ/g");
     try v.key(22);
     try v.key(10);
-    try t.expectEqualStrings("αμΩ\nμΩ\n", w.body.items);
-    try t.expectEqual(1, w.revision);
-    try t.expectEqual(2, w.changes.items[0].at);
+    try t.expectEqualStrings("αμΩ\nμΩ\n", w.doc.body.items);
+    try t.expectEqual(1, w.doc.revision);
+    try t.expectEqual(2, w.doc.changes.items[0].at);
     try v.key(26);
-    try t.expectEqualStrings("αλΩ\nλΩ\n", w.body.items);
-    try t.expect(!w.dirty);
+    try t.expectEqualStrings("αλΩ\nλΩ\n", w.doc.body.items);
+    try t.expect(!w.doc.dirty);
     try t.expectError(error.Substitution, v.editCommand(w, ",s/absent/q/"));
-    try t.expectEqualStrings("αλΩ\nλΩ\n", w.body.items);
+    try t.expectEqualStrings("αλΩ\nλΩ\n", w.doc.body.items);
     try v.editCommand(w, "2p");
-    try t.expectEqualStrings("λΩ\n", h.windows.items[1].body.items);
+    try t.expectEqualStrings("λΩ\n", h.windows.items[1].doc.body.items);
 }
 
 test "Acme source references distinguish Windows volumes and select sam addresses in unsaved buffers" {
@@ -2940,12 +3031,12 @@ test "Acme source references distinguish Windows volumes and select sam addresse
     try log.replace(&h, zero, "source.zig:2");
     try v.look(log, 2);
     try t.expectEqual(target.id, v.focus);
-    try t.expectEqualStrings("γδ\n", target.body.items[target.dot.start..target.dot.end]);
+    try t.expectEqualStrings("γδ\n", target.doc.body.items[target.dot.start..target.dot.end]);
     try v.openReference(":#1,#2", cwd, false);
-    try t.expectEqualStrings("β", target.body.items[target.dot.start..target.dot.end]);
+    try t.expectEqualStrings("β", target.doc.body.items[target.dot.start..target.dot.end]);
     try v.openReference("source.zig:/δ/", cwd, false);
-    try t.expectEqualStrings("δ", target.body.items[target.dot.start..target.dot.end]);
-    try t.expect(target.dirty);
+    try t.expectEqualStrings("δ", target.doc.body.items[target.dot.start..target.dot.end]);
+    try t.expect(target.doc.dirty);
 }
 
 test "Acme 9P show activates a hidden file and reveals its selected address" {
@@ -2959,19 +3050,19 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     defer v.target.deinit();
     const first = try v.newWindow();
     const other = try h.create("sheet");
-    for (0..100) |_| try other.body.appendSlice(a, "αβγ\n");
+    for (0..100) |_| try other.doc.body.appendSlice(a, "αβγ\n");
     try other.write(&h, .addr, "99");
     try other.write(&h, .ctl, "dot=addr\nshow\n");
     try t.expectEqual(first.id, v.focus);
     try t.expect(try v.showRequested());
     try t.expectEqual(other.id, v.focus);
     try t.expectEqual(other, v.stack(0).windows[0]);
-    try t.expectEqualStrings("αβγ\n", other.body.items[other.dot.start..other.dot.end]);
+    try t.expectEqualStrings("αβγ\n", other.doc.body.items[other.dot.start..other.dot.end]);
     try t.expect(other.origin != 0);
     var frame = try v.bodyFrame(other, v.bodyArea(0, other));
     defer frame.deinit();
     try t.expect(frame.p0 != frame.p1);
-    try t.expectEqual(other.dot.start, advance(other.body.items, other.origin, frame.p0));
+    try t.expectEqual(other.dot.start, advance(other.doc.body.items, other.origin, frame.p0));
     try t.expect(!try v.showRequested());
     try other.write(&h, .ctl, "show\ndelete\n");
     try t.expect(!try v.showRequested());
@@ -2989,8 +3080,8 @@ test "Acme command execution requires an explicit prompt submit and never follow
     defer v.target.deinit();
     defer v.entry.deinit(a);
     const w = try v.newWindow();
-    try w.body.appendSlice(a, "echo hello");
-    w.dot = .{ .start = 0, .end = w.body.items.len };
+    try w.doc.body.appendSlice(a, "echo hello");
+    w.dot = .{ .start = 0, .end = w.doc.body.items.len };
     try w.write(&h, .event, "MX0 10\n");
     try v.replay();
     try t.expectEqual(.none, v.prompt);
@@ -3002,12 +3093,12 @@ test "Acme command execution requires an explicit prompt submit and never follow
     try h.output(w.id, "hello\n");
     const output = h.get(h.error_window.?).?;
     try h.output(w.id, "again\n");
-    try t.expectEqualStrings("hello\nagain\n", output.body.items);
-    try t.expect(!output.dirty);
+    try t.expectEqualStrings("hello\nagain\n", output.doc.body.items);
+    try t.expect(!output.doc.dirty);
     try output.replace(&h, zero, "manual ");
     try h.output(w.id, "third\n");
     try t.expect(h.error_window.? != output.id);
-    try t.expectEqualStrings("manual hello\nagain\n", output.body.items);
+    try t.expectEqualStrings("manual hello\nagain\n", output.doc.body.items);
 }
 
 test "Acme selection pipes log one undo step and avoid overwriting concurrent edits" {
@@ -3016,25 +3107,25 @@ test "Acme selection pipes log one undo step and avoid overwriting concurrent ed
     var h = Host{ .io = t.io, .a = a, .user = "test" };
     defer h.deinit();
     const w = try h.create("");
-    try w.body.appendSlice(a, "first λ last");
+    try w.doc.body.appendSlice(a, "first λ last");
     w.dot = .{ .start = 6, .end = 8 };
-    var job = Command{ .host = &h, .id = w.id, .where = w.dot, .generation = w.generation, .replace = true };
+    var job = Command{ .host = &h, .id = w.id, .where = w.dot, .generation = w.doc.generation, .replace = true };
     defer job.arena.deinit();
     try job.publish(.{ .out = "middle", .success = true });
-    try t.expectEqualStrings("first middle last", w.body.items);
-    try t.expectEqualStrings("middle", w.body.items[w.dot.start..w.dot.end]);
-    try t.expectEqual(1, w.revision);
+    try t.expectEqualStrings("first middle last", w.doc.body.items);
+    try t.expectEqualStrings("middle", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqual(1, w.doc.revision);
     try w.history(&h, false);
-    try t.expectEqualStrings("first λ last", w.body.items);
-    job.generation = w.generation;
+    try t.expectEqualStrings("first λ last", w.doc.body.items);
+    job.generation = w.doc.generation;
     try w.replace(&h, zero, "!");
     try job.publish(.{ .out = "delayed", .success = true });
-    try t.expectEqualStrings("!first λ last", w.body.items);
-    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.body.items, "delayed"));
-    job.generation = w.generation;
+    try t.expectEqualStrings("!first λ last", w.doc.body.items);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "delayed"));
+    job.generation = w.doc.generation;
     try job.publish(.{ .out = "bad", .diagnostics = "failed" });
-    try t.expectEqualStrings("!first λ last", w.body.items);
-    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.body.items, "badfailed"));
+    try t.expectEqualStrings("!first λ last", w.doc.body.items);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "badfailed"));
 }
 
 test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and column sizes" {
@@ -3097,16 +3188,16 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try t.expectEqual(2, v.ncol);
     try t.expectEqual(520, v.pane(1).min.x);
     const loaded = restored.get(1).?;
-    try t.expectEqualStrings(original.body.items, loaded.body.items);
+    try t.expectEqualStrings(original.doc.body.items, loaded.doc.body.items);
     try t.expectEqualStrings(original.tag.items, loaded.tag.items);
     try t.expectEqual(original.dot, loaded.dot);
-    try t.expect(loaded.fixed and loaded.dirty and loaded.crlf);
+    try t.expect(loaded.fixed and loaded.doc.dirty and loaded.doc.crlf);
     try t.expectEqualStrings(original.fontName(&h), loaded.fontName(&restored));
     try t.expectEqual(original.tabWidth(&h), loaded.tabWidth(&restored));
     try t.expect(v.bodyFont(loaded) != v.alternate);
     try v.execute(loaded, "Font");
     try t.expectEqual(v.font, v.bodyFont(loaded));
-    try t.expectEqualStrings("updated", restored.get(2).?.body.items);
+    try t.expectEqualStrings("updated", restored.get(2).?.doc.body.items);
     try t.expectEqualStrings(file, try restored.get(2).?.path());
 }
 
@@ -3123,24 +3214,24 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     try s.fids.put(h.a, 2, .{ .node = .{ .kind = .wrsel, .id = w.id } });
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 0 }, h.io);
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
-    try t.expectEqualStrings("xz", w.body.items);
+    try t.expectEqualStrings("xz", w.doc.body.items);
     _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "α" }, h.io);
     w.dot = zero;
     _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "β" }, h.io);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
-    try t.expectEqualStrings("xαβz", w.body.items);
-    try t.expectEqualStrings("αβ", w.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqualStrings("xαβz", w.doc.body.items);
+    try t.expectEqualStrings("αβ", w.doc.body.items[w.dot.start..w.dot.end]);
     const old = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 100 }, h.io);
     try t.expectEqualStrings("yλ", old.data);
     try w.history(&h, false);
-    try t.expectEqualStrings("xyλz", w.body.items);
+    try t.expectEqualStrings("xyλz", w.doc.body.items);
     try w.history(&h, true);
-    try t.expectEqualStrings("xαβz", w.body.items);
+    try t.expectEqualStrings("xαβz", w.doc.body.items);
     w.dot = .{ .start = 1, .end = 5 };
     try s.fids.put(h.a, 2, .{ .node = .{ .kind = .wrsel, .id = w.id } });
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
-    try t.expectEqualStrings("xz", w.body.items);
+    try t.expectEqualStrings("xz", w.doc.body.items);
 }
 
 test "Acme log readers track separate offsets and start with new events" {
@@ -3174,23 +3265,23 @@ test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
     try w.write(&h, .data, "Ω");
     try w.write(&h, .ctl, "mark");
     try w.write(&h, .body, "Z");
-    try t.expectEqualStrings("ΩbλZ", w.body.items);
+    try t.expectEqualStrings("ΩbλZ", w.doc.body.items);
     try w.history(&h, false);
-    try t.expectEqualStrings("Ωbλ", w.body.items);
+    try t.expectEqualStrings("Ωbλ", w.doc.body.items);
     try w.history(&h, false);
-    try t.expectEqualStrings("ab", w.body.items);
+    try t.expectEqualStrings("ab", w.doc.body.items);
     try w.history(&h, false);
-    try t.expect(!w.dirty);
+    try t.expect(!w.doc.dirty);
     try w.history(&h, true);
     try w.history(&h, true);
-    try t.expectEqualStrings("Ωbλ", w.body.items);
+    try t.expectEqualStrings("Ωbλ", w.doc.body.items);
     try w.control(&h, "clean");
-    try t.expectEqual(0, w.changes.items.len);
+    try t.expectEqual(0, w.doc.changes.items.len);
     try w.control(&h, "nomark");
     for (0..1025) |_| try w.write(&h, .body, "x");
     try w.history(&h, false);
-    try t.expectEqualStrings("Ωbλ", w.body.items);
-    try t.expect(!w.dirty);
+    try t.expectEqualStrings("Ωbλ", w.doc.body.items);
+    try t.expect(!w.doc.dirty);
 }
 
 test "Acme ctl locks belong to an open fid and release on clunk or disconnect" {
@@ -3273,8 +3364,8 @@ test "Acme file tag accepts live Unicode edits, events and middle-clicks without
     for ("Font") |c| try v.key(c);
     try t.expectEqualStrings("λ" ++ View.file_text ++ "Font", w.tag.items);
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 3 });
-    try t.expect(!v.tagging and w.fixed and !w.dirty);
-    try t.expectEqualStrings("", w.body.items);
+    try t.expect(!v.tagging and w.fixed and !w.doc.dirty);
+    try t.expectEqualStrings("", w.doc.body.items);
 }
 
 test "Acme tag lookups use tag coordinates and can be returned by a 9P client" {
@@ -3308,7 +3399,7 @@ test "Acme tag lookups use tag coordinates and can be returned by a 9P client" {
     try look.reply(&reply);
     try w.write(&h, .event, reply.buffered());
     try v.replay();
-    try t.expectEqualStrings("λκ", w.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqualStrings("λκ", w.doc.body.items[w.dot.start..w.dot.end]);
 }
 
 test "Acme streams UTF-8 across frames without exposing partial runes in events" {
@@ -3323,11 +3414,11 @@ test "Acme streams UTF-8 across frames without exposing partial runes in events"
     try s.fids.put(h.a, 2, .{ .node = .{ .kind = .tag, .id = w.id }, .mode = 1 });
     for ("🚀"[0..3]) |byte| {
         _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = &.{byte} }, h.io);
-        try t.expectEqualStrings("", w.body.items);
+        try t.expectEqualStrings("", w.doc.body.items);
     }
     _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "λ"[0..1] }, h.io);
     _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "🚀"[3..] }, h.io);
-    try t.expectEqualStrings("🚀", w.body.items);
+    try t.expectEqualStrings("🚀", w.doc.body.items);
     try t.expectEqualStrings("EI0 1 0 1 🚀\n", w.events.items);
     _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "λ"[1..] }, h.io);
     try t.expectEqualStrings(View.file_text ++ "λ", w.tag.items);
@@ -3402,8 +3493,8 @@ test "Acme row and column tag editing preserves body and prompts before running 
     try t.expectEqualStrings("echo pending", v.entry.items);
     try t.expectEqual(0, h.active_commands);
     try v.key(27);
-    try t.expectEqualStrings("", w.body.items);
-    try t.expect(!w.dirty);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try t.expect(!w.doc.dirty);
     try t.expectEqualStrings(View.col_text, h.headers[1].contents(1));
     try v.execute(try v.current(), "Delcol");
     try t.expectEqual(1, v.ncol);
@@ -3447,4 +3538,76 @@ test "Acme Sort changes one column and its dump without remapping window IDs" {
         try t.expectEqualStrings(expected.tag.items, record.tag);
     }
     try t.expect(try dump.next() == null);
+}
+
+test "Acme Zerox keeps views independent while sharing edits, history and cleanliness" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    const original = try h.create("+source");
+    try original.write(&h, .body, "αβ\nsecond\n");
+    try original.control(&h, "clean");
+    original.dot = .{ .start = 5, .end = 11 };
+    const copy = try h.zerox(original);
+    try t.expectEqual(original.dot, copy.dot);
+    copy.dot = .{ .start = 0, .end = 2 };
+    original.addr = original.dot;
+    original.readers = 1;
+    try copy.replace(&h, copy.dot, "xyz");
+    try t.expectEqualStrings("xyzβ\nsecond\n", original.doc.body.items);
+    try t.expectEqualStrings("second", original.doc.body.items[original.dot.start..original.dot.end]);
+    try t.expectEqual(original.dot, original.addr);
+    try t.expectEqualStrings("KD0 1 0 0 \nKI0 3 0 3 xyz\n", original.events.items);
+    try t.expect(original.doc.dirty);
+    try original.history(&h, false);
+    try t.expectEqualStrings("αβ\nsecond\n", copy.doc.body.items);
+    try t.expect(!copy.doc.dirty);
+    try copy.history(&h, true);
+    try copy.write(&h, .tag, "Custom");
+    try original.rename(a, "+other");
+    try t.expectEqualStrings("+other", try copy.path());
+    try t.expect(std.mem.endsWith(u8, copy.tag.items, "Custom"));
+    try t.expect(!std.mem.endsWith(u8, original.tag.items, "Custom"));
+    try original.control(&h, "del");
+    try t.expectError(error.Dirty, copy.control(&h, "del"));
+    try t.expectEqualStrings("xyzβ\nsecond\n", copy.doc.body.items);
+    try copy.history(&h, false);
+    try copy.control(&h, "del");
+    const dir = try h.create("dir/");
+    try t.expectError(error.IsDir, h.zerox(dir));
+}
+
+test "Acme restores a Zerox as a second view of a single unsaved document" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32) };
+    defer v.target.deinit();
+    const w = try h.create("+name");
+    try w.replace(&h, zero, "αβγ");
+    w.dot = .{ .start = 0, .end = 2 };
+    try v.execute(w, "Zerox");
+    const peer = try v.current();
+    peer.dot = .{ .start = 2, .end = 6 };
+    try peer.write(&h, .tag, "Other");
+    try v.paint();
+    var buf = Io.Writer.Allocating.init(a);
+    defer buf.deinit();
+    try v.writeDump(&buf.writer);
+    try t.expectEqual(1, std.mem.count(u8, buf.written(), "αβγ"));
+    var restored = Host{ .io = t.io, .a = a, .user = "test" };
+    defer restored.deinit();
+    try restored.load(buf.written());
+    const first = restored.get(1).?;
+    const second = restored.get(2).?;
+    try t.expectEqual(first.doc, second.doc);
+    try t.expectEqual(w.dot, first.dot);
+    try t.expectEqual(peer.dot, second.dot);
+    try t.expectEqualStrings(peer.tag.items, second.tag.items);
+    try second.replace(&restored, second.dot, "new");
+    try t.expectEqualStrings("αnew", first.doc.body.items);
 }

@@ -130,7 +130,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     int tag=argc>1 && !strcmp(argv[1],"tag");
                     e.xbutton.button=(acme && !tag)?2:1;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
-                    if(argc>=4){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
+                    if(acme){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
                     if(tag){
                         e.xkey.type=KeyPress;
                         e.xkey.keycode=XKeysymToKeycode(d,'z');
@@ -293,6 +293,25 @@ with tempfile.TemporaryDirectory() as root:
             if output.strip()==b"200000": break
             time.sleep(.03)
         assert output.strip()==b"200000",output[:40]
+        # A middle-button Zerox creates a separate 9P window over the
+        # same text. Closing one dirty view must leave the other intact.
+        def windows():
+            return {r.split()[0].decode() for r in subprocess.check_output(
+                [sys.argv[1],"9p","read","acme/index"]).splitlines()}
+        before=windows()
+        subprocess.run([sys.argv[1],"9p","write",path+"ctl"],input=b"show\n",check=True)
+        x=16+9*len("New Cut Paste Snarf Sort ")+2
+        subprocess.run([sys.argv[2],"acme",str(x),"23"],check=True)
+        for _ in range(100):
+            added=windows()-before
+            if added: break
+            time.sleep(.02)
+        assert len(added)==1,added
+        peer="acme/"+added.pop()+"/"
+        assert subprocess.check_output([sys.argv[1],"9p","read",peer+"body"])==output
+        subprocess.run([sys.argv[1],"9p","write",peer+"body"],input=b"shared",check=True)
+        subprocess.run([sys.argv[1],"9p","write",peer+"ctl"],input=b"del\n",check=True)
+        assert subprocess.check_output([sys.argv[1],"9p","read",path+"body"])==output+b"shared"
     finally:
         p.terminate()
         p.wait()
