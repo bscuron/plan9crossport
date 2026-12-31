@@ -116,7 +116,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `postscript` | 503 | Pending |
 | `proto` | 1 | Pending |
 | `root files` | 11 | Pending |
-| `sky` | 4 | Pending |
+| `sky` | 4 | All four pinned files installed. Optional external scat database is separate |
 | `src build files` | 12 | Pending |
 | `src/cmd/9660` | 20 | Partial (mk9660 and dump9660 -M, uses actual sector count, incremental dumps, Rock Ridge, boot and conformant renaming pending) |
 | `src/cmd/9660srv` | 9 | Partial (stdio -s -f, ISO, Joliet, Plan 9 and Rock Ridge names and modes, no service posting, attach paths, High Sierra or interleaving) |
@@ -130,7 +130,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/acme` | 37 | Pending |
 | `src/cmd/acmeevent.c` | 1 | Partial |
 | `src/cmd/ascii.c` | 1 | Partial (diagnostic prefix differs, native validation pending) |
-| `src/cmd/astro` | 32 | Pending |
+| `src/cmd/astro` | 32 | Partial (positions, events, occultations, local time. Equal-time event order, extreme dates and malformed input may differ. Upstream satellite list is empty) |
 | `src/cmd/auth` | 67 | Pending |
 | `src/cmd/auxclog.c` | 1 | Pending |
 | `src/cmd/auxstats` | 11 | Pending |

@@ -65,6 +65,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .rc => return @import("rc.zig").run(io, alloc, env, args, out),
         .p => return @import("pager.zig").run(io, alloc, env, args, out),
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, env.get("DISPLAY"), args, out),
+        .astro => return @import("astro.zig").run(io, alloc, env, args, out),
         .date => return @import("calendar.zig").date(io, env.get("timezone"), args, out),
         .calendar => return @import("calendar.zig").calendar(io, env, args, out),
         .units => return @import("units.zig").run(io, alloc, env.get("PLAN9"), args, out),
