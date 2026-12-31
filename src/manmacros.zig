@@ -45,7 +45,9 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
         return try std.mem.concat(a, u8, &.{ prefix, if (label.len == 0) url else label, suffix });
     }
     if (cmd.len == 0 or cmd.len > 2 or std.mem.findNone(u8, cmd, "BILR") != null) return null;
-    const all = try args(a, input, if (cmd.len == 1) " " else "");
+    var limited = rest;
+    for (0..6) |_| _ = arg(&limited);
+    const all = try args(a, input[0 .. input.len - limited.len], if (cmd.len == 1) " " else "");
     if (input.len == 0) return "";
     if (starts(cmd, "L") and terminal) {
         const first = if (cmd.len == 1) all else arg(&rest);
@@ -173,17 +175,19 @@ pub const Page = struct {
             }
             if (eq(cmd, "TF")) {
                 width = terminalWidth(arg(&rest)) + 2;
+                if (!heading and paragraph_space) try w.writeAll(".sp\n");
+                try w.print(".in {d}n\n", .{indent + width});
                 paragraph_space = false;
                 continue;
             }
-            if (eq(cmd, "PD")) {
-                paragraph_space = !eq(rest, "0");
+            if (eq(cmd, "PD") or eq(cmd, "PD0")) {
+                paragraph_space = !eq(cmd, "PD0") and !eq(rest, "0");
                 continue;
             }
             if (eq(cmd, "TP") or eq(cmd, "IP") or eq(cmd, "HP")) {
                 var label: Str = "";
                 if (eq(cmd, "IP")) label = arg(&rest);
-                width = tagWidth(arg(&rest), width);
+                width = tagWidth(if (starts(rest, "\\w")) rest else arg(&rest), width);
                 if (eq(cmd, "TP")) {
                     const raw_label = lines.next() orelse break;
                     label = raw_label;

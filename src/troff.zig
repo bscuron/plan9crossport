@@ -37,7 +37,7 @@ fn repeat(w: *Io.Writer, c: u8, n: i64) !void {
     for (0..@as(usize, @intCast(std.math.clamp(n, 0, 100000)))) |_| try w.writeByte(c);
 }
 const Style = struct { face: usize = 1, size: i64 = 10 };
-const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false };
+const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, optional: bool = false };
 const Font = struct {
     widths: std.StringHashMapUnmanaged(i64) = .empty,
     space: i64 = 25,
@@ -237,6 +237,8 @@ const Formatter = struct {
     prev: Style = .{},
     fill: bool = true,
     hy: u8 = 1,
+    no_break: bool = false,
+    manual_pages: bool = false,
     patterns: @import("troff/hyphen.zig") = .{},
     adjust: Adjust = .both,
     spacing: i64 = 120,
@@ -543,10 +545,22 @@ const Formatter = struct {
     }
     fn hyphenate(f: *Formatter, room: i64) !usize {
         const glyphs = f.word.items;
+        if (f.no_break) return 0;
+        var explicit = false;
+        var chosen: usize = 0;
+        var extent: i64 = 0;
+        for (glyphs, 1..) |g, i| {
+            extent += g.width + g.gap;
+            if (!g.optional and !(i > 1 and (eq(g.code, "-") or eq(g.code, "em")))) continue;
+            explicit = true;
+            if (i < glyphs.len and extent + try f.d.width(g.style, "hy", true) <= room) chosen = i;
+        }
+        if (explicit) return chosen;
         if (f.hy == 0 or glyphs.len < 5 or glyphs.len > 498) return 0;
         if (f.hy & 2 != 0) {
             const until = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
             if (until - f.d.y <= f.spacing) return 0;
+            if (f.manual_pages and @mod(f.d.y, 52) == 50) return 0;
         }
         var letters: [498]u8 = undefined;
         var start: usize = 0;
@@ -597,14 +611,17 @@ const Formatter = struct {
                     const style = word[cut - 1].style;
                     const hy = try f.d.width(style, "hy", true);
                     try f.putWord(word[0..cut]);
-                    try f.line.append(f.d.a, .{ .style = style, .code = "hy", .width = hy, .special = true });
-                    f.position += hy;
+                    if (!eq(word[cut - 1].code, "-") and !eq(word[cut - 1].code, "em")) {
+                        try f.line.append(f.d.a, .{ .style = style, .code = "hy", .width = hy, .special = true });
+                        f.position += hy;
+                    }
                     std.mem.copyForwards(Glyph, word[0 .. word.len - cut], word[cut..]);
                     f.word.items.len -= cut;
                 }
                 if (f.line.items.len != 0) try f.flush(true);
             }
         }
+        f.no_break = false;
         try f.putWord(f.word.items);
         f.word.clearRetainingCapacity();
     }
@@ -665,7 +682,10 @@ const Formatter = struct {
                         f.continued = true;
                         return;
                     },
-                    '&', '%', '{', '}', '/', 'u', 'd' => {},
+                    '%' => {
+                        if (f.word.items.len == 0) f.no_break = true else f.word.items[f.word.items.len - 1].optional = true;
+                    },
+                    '&', '{', '}', '/', 'u', 'd' => {},
                     ' ', '0', '|', '^' => {
                         try f.appendWord();
                         f.pending += switch (c) {
@@ -990,7 +1010,7 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     try f.init();
     try f.strings.put(a, "9", root);
     if (terminal) {
-        f.hy = 14;
+        f.manual_pages = !compact;
         for (&f.tabs, 1..) |*tab, i| tab.* = @intCast(i * 5);
         f.d.offset = 5;
         f.d.page_len = 1000000;
