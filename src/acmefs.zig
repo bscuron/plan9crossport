@@ -80,6 +80,7 @@ const Window = struct {
     dump_top: f64 = 0,
     deleted: bool = false,
     readers: usize = 0,
+    ctl_owner: ?*Session = null,
     origin: usize = 0,
     changes: std.ArrayList(Change) = .empty,
     revision: usize = 0,
@@ -546,6 +547,7 @@ const Fid = struct {
     log_at: u64 = 0,
     log_offset: usize = 0,
     snapshot: ?Str = null,
+    locked: bool = false,
     output: Range = zero,
     generation: u64 = 0,
     marked: bool = false,
@@ -606,7 +608,35 @@ const Session = struct {
     limit: u32 = lib.max_frame,
     buf: [lib.max_frame]u8 = undefined,
     reply: Buffer = .empty,
+    fn release(s: *Session, w: *Window) void {
+        w.ctl_owner = null;
+        s.h.ready.broadcast(s.h.io);
+    }
+    fn control(s: *Session, f: *Fid, w: *Window, bytes: Str) !void {
+        const h = s.h;
+        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (eq(line, "lock")) {
+                // The shared server processes one request per connection at
+                // a time. Only another connection can release a busy lock.
+                if (w.ctl_owner == s) return error.AlreadyLocked;
+                while (w.ctl_owner != null and !w.deleted) try h.ready.wait(h.io, &h.mutex);
+                if (w.deleted) return error.Deleted;
+                w.ctl_owner = s;
+                f.locked = true;
+            } else if (eq(line, "unlock")) {
+                if (!f.locked) return error.NotLocked;
+                s.release(w);
+                f.locked = false;
+            } else {
+                h.changed = true;
+                try w.control(h, line);
+                if (w.deleted) return;
+            }
+        }
+    }
     fn drop(s: *Session, f: Fid) void {
+        if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
             s.h.log_readers -= 1;
             if (s.h.log_readers == 0) s.h.clearLog();
@@ -779,7 +809,7 @@ const Session = struct {
                     return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
                 }
                 const w = h.get(n.id) orelse return failure("window deleted");
-                (if (n.kind == .wrsel) f.writeSelection(h, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(@errorName(err));
+                (if (n.kind == .ctl) s.control(f, w, t.data) else if (n.kind == .wrsel) f.writeSelection(h, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(@errorName(err));
                 return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
             },
             else => return failure("permission denied"),
@@ -2843,4 +2873,30 @@ test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
     try w.history(&h, false);
     try t.expectEqualStrings("Ωbλ", w.body.items);
     try t.expect(!w.dirty);
+}
+
+test "Acme ctl locks belong to an open fid and release on clunk or disconnect" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var other = Session{ .h = &h };
+    defer other.reset();
+    const ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    try s.fids.put(h.a, 1, ctl);
+    try s.fids.put(h.a, 2, ctl);
+    try other.fids.put(h.a, 1, ctl);
+    _ = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "lock\nname changed\n" }, h.io);
+    try t.expectEqualStrings("changed", try w.path());
+    try t.expectEqual(&s, w.ctl_owner.?);
+    try t.expectError(error.NotLocked, other.control(other.fids.getPtr(1).?, w, "unlock"));
+    try t.expectError(error.AlreadyLocked, s.control(s.fids.getPtr(2).?, w, "lock"));
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expect(w.ctl_owner == null);
+    try other.control(other.fids.getPtr(1).?, w, "lock\nunlock\nlock");
+    try t.expectEqual(&other, w.ctl_owner.?);
+    other.reset();
+    try t.expect(w.ctl_owner == null);
 }
