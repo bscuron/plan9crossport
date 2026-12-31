@@ -402,6 +402,11 @@ compare units -v
 compare units src/data/units
 printf 'm%10000sbad\ncm\n1.5e-3m\ncm\n' '' > "$tmp/input"
 compare units src/data/units
+printf 'm #\ns #\nold missing\nmissing 2 m\ninvalid\n' > "$tmp/lines"
+printf 'm+s\nm\n0 s\n?\n' > "$tmp/input"
+compare units -v "$tmp/lines"
+printf 'bad bad bad bad bad bad\n' > "$tmp/input"
+compare units "$tmp/lines"
 printf "1 2 start\\n10 200 end\\n" > "$tmp/input"
 compare graph -x l -y l -g 1
 printf "0 1 2\\n1 2 3\\n2 4 8\\n" > "$tmp/input"

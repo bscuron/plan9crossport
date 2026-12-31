@@ -5,7 +5,9 @@ const Writer = Io.Writer;
 const Format = @import("floatfmt.zig").Format;
 const utf = @import("utf.zig");
 const database = @embedFile("data/units");
-const Dimensions = [14]i8;
+// Dimension zero records whether a quantity came from a named unit.
+// It participates in addition checks but is never printed.
+const Dimensions = [15]i8;
 const Prefix = struct { Str, f64 };
 const prefixes = [_]Prefix{
     .{ "yocto", 1e-24 }, .{ "zepto", 1e-21 }, .{ "atto", 1e-18 }, .{ "femto", 1e-15 },
@@ -49,34 +51,54 @@ const Unit = struct {
     value: f64 = 1,
     dim: Dimensions = @splat(0),
 
-    fn product(a: Unit, b: Unit, divide: bool) !Unit {
+    fn product(a: Unit, b: Unit, divide: bool, p: *Parser) !Unit {
         var result: Unit = .{};
         for (&result.dim, a.dim, b.dim) |*d, x, y| d.* = if (divide) x -% y else x +% y;
-        if (a.value == 0 or (!divide and b.value == 0)) result.value = 0 else {
-            if (b.value == 0) return error.DivZero;
-            result.value = if (divide) a.value / b.value else a.value * b.value;
-            if (@log(@abs(result.value)) > 695) return if (divide) error.OverflowDivide else error.OverflowMultiply;
-            if (@log(@abs(result.value)) < -695) return if (divide) error.UnderflowDivide else error.UnderflowMultiply;
+        if (a.value == 0 or (!divide and b.value == 0)) {
+            result.value = 0;
+        } else if (b.value == 0) {
+            try p.issue(error.DivZero);
+        } else {
+            const log_a = @log(@abs(a.value));
+            const log_b = @log(@abs(b.value));
+            const size = if (divide) log_a - log_b else log_a + log_b;
+            if (size > 695) {
+                try p.issue(if (divide) error.OverflowDivide else error.OverflowMultiply);
+            } else if (size < -695) {
+                try p.issue(if (divide) error.UnderflowDivide else error.UnderflowMultiply);
+                result.value = 0;
+            } else result.value = if (divide) a.value / b.value else a.value * b.value;
         }
         return result;
     }
 
-    fn power(a: Unit, exponent: Unit) !Unit {
-        if (!std.mem.allEqual(i8, &exponent.dim, 0)) return error.DimensionedExponent;
-        if (@trunc(exponent.value) != exponent.value or @abs(exponent.value) > 2147483647) return error.BadExponent;
+    fn power(a: Unit, exponent: Unit, p: *Parser) !Unit {
+        if (!std.mem.allEqual(i8, exponent.dim[1..], 0)) {
+            try p.issue(error.DimensionedExponent);
+            return a;
+        }
+        if (!std.math.isFinite(exponent.value) or @abs(exponent.value) > 2147483647) {
+            try p.issue(error.BadExponent);
+            return a;
+        }
+        if (@trunc(exponent.value) != exponent.value) try p.issue(error.BadExponent);
         var n: u32 = @intFromFloat(@abs(exponent.value));
         var base = a;
         var result: Unit = .{};
-        while (n > 0) : (n >>= 1) {
-            if (n & 1 != 0) result = try result.product(base, exponent.value < 0);
-            if (n > 1) base = try base.product(base, false);
+        // Use the original evaluation order for ordinary powers. Bound
+        // work for very large exponents with exponentiation by squaring.
+        if (n <= 4096) {
+            while (n > 0) : (n -= 1) result = try result.product(base, exponent.value < 0, p);
+        } else while (n > 0) : (n >>= 1) {
+            if (n & 1 != 0) result = try result.product(base, exponent.value < 0, p);
+            if (n > 1) base = try base.product(base, false, p);
         }
         return result;
     }
 
     fn baseName(unit: Unit, db: *const Database) Str {
         var name: Str = "";
-        for (unit.dim, db.names) |d, n| {
+        for (unit.dim[1..], db.names[1..]) |d, n| {
             if (d == 0) continue;
             if (d != 1 or name.len != 0) return "";
             name = n;
@@ -97,7 +119,7 @@ const Unit = struct {
         try out.writeAll(try (Format{}).render(&buf, unit.value));
         for ([_]bool{ false, true }) |denominator| {
             var first = true;
-            for (unit.dim, db.names) |d, name| {
+            for (unit.dim[1..], db.names[1..]) |d, name| {
                 if (d == 0 or (d < 0) != denominator) continue;
                 if (first and denominator) try out.writeAll(" /");
                 first = false;
@@ -116,8 +138,9 @@ const Unit = struct {
 
 const Database = struct {
     units: std.StringHashMapUnmanaged(Unit) = .empty,
-    names: [14]Str = @splat(""),
-    count: usize = 0,
+    names: [15]Str = @splat(""),
+    count: usize = 1,
+    last_name: Str = "",
 
     fn lookup(db: *const Database, name: Str) ?Unit {
         var key = name;
@@ -139,31 +162,40 @@ const Database = struct {
     fn load(db: *Database, gpa: std.mem.Allocator, source: Str, verbose: bool, out: *Writer) !void {
         var lines = std.mem.splitScalar(u8, source, '\n');
         var n: usize = 0;
+        var errors: usize = 0;
         while (lines.next()) |raw| {
             if (lines.index == null) break; // EOF before a newline
             const line = prefixRunes(raw, max_line);
             n += 1;
             if (line.len == 0 or line[0] == '/') continue;
-            var parser = Parser.init(db, line);
-            const name = parser.name();
-            if (name.len == 0) return error.InvalidDefinition;
+            var parser = Parser.init(db, line, n, out, &errors, db.last_name);
+            defer db.last_name = parser.last_name;
+            const name = if (parser.rest.len == 0 or std.ascii.isDigit(parser.rest[0])) "" else parser.name();
             parser.space();
+            if (name.len == 0 or parser.rest.len == 0) {
+                try parser.issue(error.Syntax);
+                continue;
+            }
             const fundamental = std.mem.eql(u8, std.mem.trimEnd(u8, parser.rest, " \t"), "#");
             var unit: Unit = .{};
             if (fundamental) {
-                if (db.count == db.names.len) return error.TooManyDimensions;
+                if (db.count == db.names.len) {
+                    try parser.issue(error.TooManyDimensions);
+                    db.count -= 1;
+                }
                 db.names[db.count] = name;
                 unit.dim[db.count] = 1;
                 db.count += 1;
             } else {
                 unit = parser.parse() catch |err| {
-                    try parser.diagnostic(out, n, line, err);
+                    try parser.issue(err);
                     continue;
                 };
             }
+            unit.dim[0] = 1;
             const previous = try db.units.fetchPut(gpa, name, unit);
             if (previous != null) {
-                try out.print("{d}: {s}\n\tredefinition of {s}\n", .{ n, line, name });
+                try parser.diagnostic(error.Redefinition, name);
             } else if (verbose) {
                 try out.print("{s}\t", .{name});
                 if (fundamental) try out.writeAll("#\n") else try unit.print(db, out);
@@ -182,10 +214,14 @@ fn operator(c: u21) bool {
 const Parser = struct {
     db: *const Database,
     rest: Str,
-    last_name: Str = "",
+    last_name: Str,
+    line: Str,
+    n: usize,
+    out: *Writer,
+    errors: *usize,
 
-    fn init(db: *const Database, line: Str) Parser {
-        return .{ .db = db, .rest = std.mem.trimStart(u8, line, " \t") };
+    fn init(db: *const Database, line: Str, n: usize, out: *Writer, errors: *usize, last_name: Str) Parser {
+        return .{ .db = db, .rest = std.mem.trimStart(u8, line, " \t"), .line = line, .n = n, .out = out, .errors = errors, .last_name = last_name };
     }
 
     fn space(p: *Parser) void {
@@ -198,6 +234,7 @@ const Parser = struct {
             if (operator(r.value)) break;
             p.rest = p.rest[r.width..];
         }
+        if (p.rest.len == start.len) return "";
         p.last_name = prefixRunes(start[0 .. start.len - p.rest.len], max_name);
         return p.last_name;
     }
@@ -225,7 +262,9 @@ const Parser = struct {
             else => blk: {
                 const key = p.name();
                 if (key.len == 0) return error.Syntax;
-                break :blk p.db.lookup(key) orelse return error.Undefined;
+                if (p.db.lookup(key)) |unit| break :blk unit;
+                try p.issue(error.Undefined);
+                break :blk Unit{};
             },
         };
         while (true) {
@@ -247,18 +286,20 @@ const Parser = struct {
                     '¹', 0x2071 => 1,
                     '²', 0x2072 => 2,
                     else => 3,
-                } });
+                } }, p);
                 continue;
             }
             const rhs = try p.expression(level + 1, depth + 1);
             switch (r.value) {
                 '+', '-' => {
-                    if (!std.mem.eql(i8, &lhs.dim, &rhs.dim)) return if (r.value == '+') error.InvalidAdd else error.InvalidSub;
+                    for (lhs.dim, rhs.dim) |x, y| {
+                        if (x != y) try p.issue(if (r.value == '+') error.InvalidAdd else error.InvalidSub);
+                    }
                     lhs.value += if (r.value == '+') rhs.value else -rhs.value;
                 },
-                '^' => lhs = try lhs.power(rhs),
-                '/', '÷', '|' => lhs = try lhs.product(rhs, true),
-                else => lhs = try lhs.product(rhs, false),
+                '^' => lhs = try lhs.power(rhs, p),
+                '/', '÷', '|' => lhs = try lhs.product(rhs, true, p),
+                else => lhs = try lhs.product(rhs, false, p),
             }
         }
         return lhs;
@@ -271,9 +312,17 @@ const Parser = struct {
         return result;
     }
 
-    fn diagnostic(p: *Parser, out: *Writer, n: usize, line: Str, err: anyerror) !void {
-        try out.print("{d}: {s}\n\t", .{ n, line });
+    fn issue(p: *Parser, err: anyerror) !void {
+        try p.diagnostic(err, p.last_name);
+    }
+
+    fn diagnostic(p: *Parser, err: anyerror, name_: Str) !void {
+        if (err == error.WriteFailed or err == error.TooManyErrors) return err;
+        const out = p.out;
+        try out.print("{d}: {s}\n\t", .{ p.n, p.line });
         switch (err) {
+            error.Redefinition => try out.print("redefinition of {s}\n", .{name_}),
+            error.TooManyDimensions => try out.writeAll("too many dimensions\n"),
             error.Undefined => try out.print("undefined {s}\n", .{p.last_name}),
             error.InvalidAdd => try out.writeAll("add must be like units\n"),
             error.InvalidSub => try out.writeAll("sub must be like units\n"),
@@ -286,22 +335,35 @@ const Parser = struct {
             error.UnderflowDivide => try out.writeAll("underflow in divide\n"),
             else => try out.print("syntax error, last name: {s}\n", .{p.last_name}),
         }
+        p.errors.* += 1;
+        if (p.errors.* > 5) {
+            try out.writeAll("too many errors\n");
+            return error.TooManyErrors;
+        }
     }
 };
 
 fn interact(db: *const Database, in: *Io.Reader, out: *Writer) !void {
     var n: usize = 0;
     var have: Unit = .{};
+    var name: [4 * max_name]u8 = undefined;
+    var last = db.last_name;
     while (true) {
         try out.writeAll(if (n % 2 == 0) "you have: " else "you want: ");
         try out.flush();
         var buf: [4 * max_line]u8 = undefined;
         const line = try inputLine(in, &buf) orelse break;
-        var parser = Parser.init(db, line);
+        var errors: usize = 0;
+        var parser = Parser.init(db, line, n, out, &errors, last);
+        defer {
+            std.mem.copyForwards(u8, &name, parser.last_name);
+            last = name[0..parser.last_name.len];
+        }
         const unit = parser.parse() catch |err| {
-            try parser.diagnostic(out, n, line, err);
+            try parser.issue(err);
             continue;
         };
+        if (errors != 0) continue;
         if (n % 2 == 0) have = unit else if (have.temperature(unit, db)) |converted| {
             try out.writeAll("\tis ");
             try converted.print(db, out);
@@ -309,10 +371,7 @@ fn interact(db: *const Database, in: *Io.Reader, out: *Writer) !void {
             for ([_]bool{ false, true }) |reverse| {
                 const a = if (reverse) unit else have;
                 const b = if (reverse) have else unit;
-                const ratio = a.product(b, true) catch |err| blk: {
-                    try parser.diagnostic(out, n, line, err);
-                    break :blk Unit{};
-                };
+                const ratio = try a.product(b, true, &parser);
                 try out.writeAll(if (reverse) "\t/ " else "\t* ");
                 try ratio.print(db, out);
             }
@@ -347,10 +406,10 @@ pub fn run(io: Io, gpa: std.mem.Allocator, root: ?Str, argv: []const [:0]const u
     defer if (path != null) gpa.free(source);
     var db: Database = .{};
     defer db.units.deinit(gpa);
-    try db.load(gpa, source, verbose, out);
+    db.load(gpa, source, verbose, out) catch |err| if (err == error.TooManyErrors) return 1 else return err;
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    try interact(&db, &input.interface, out);
+    interact(&db, &input.interface, out) catch |err| if (err == error.TooManyErrors) return 1 else return err;
     return 0;
 }
 
@@ -386,4 +445,21 @@ test "units bounds rune counts and consumes the full physical line" {
     try db.load(gpa, &source, false, &out.writer);
     try std.testing.expect(db.units.contains(name));
     try std.testing.expect(!db.units.contains("last"));
+}
+
+test "units diagnoses dimensions, retains the prompt and caps repeated errors" {
+    const gpa = std.testing.allocator;
+    var db: Database = .{};
+    defer db.units.deinit(gpa);
+    var out = Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try db.load(gpa, "m #\ns #\n", false, &out.writer);
+    var in = Io.Reader.fixed("m+s\nm\n0 s\n?\n");
+    try interact(&db, &in, &out.writer);
+    try std.testing.expectEqualStrings("you have: 0: m+s\n\tadd must be like units\n0: m+s\n\tadd must be like units\n" ++
+        "you have: you want: 1: 0 s\n\tdivision by zero\n\t* 1 m / s\n\t/ 0 s / m\n" ++
+        "you have: 2: ?\n\tsyntax error, last name: s\nyou have: \n", out.written());
+    var many = Io.Reader.fixed("bad bad bad bad bad bad\n");
+    try std.testing.expectError(error.TooManyErrors, interact(&db, &many, &out.writer));
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "too many errors\n"));
 }
