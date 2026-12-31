@@ -98,6 +98,7 @@ pub const Command = enum {
     ls,
     mc,
     crop,
+    toppm,
     resample,
     lc,
     nobs,
