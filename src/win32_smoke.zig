@@ -247,6 +247,35 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expectEqualStrings("New", created);
 }
 
+test "Acme middle-button command selection applies an addressed edit and saves Unicode text" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "edit δ.txt";
+    const script = "Edit 2s/a/A/\r\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = script ++ "λalpha\r\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
+    defer t.allocator.free(path);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", path } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try editorWindow(editor.id.?, "acme");
+    // Sweep the first line with WM_MBUTTONDOWN, WM_MOUSEMOVE and
+    // WM_MBUTTONUP, then confirm the Edit prompt and save with Ctrl-S.
+    try t.expect(PostMessageW(h, 0x207, 16, 17 | (50 << 16)) != 0);
+    try t.expect(PostMessageW(h, 0x200, 16, 280 | (50 << 16)) != 0);
+    try t.expect(PostMessageW(h, 0x208, 0, 280 | (50 << 16)) != 0);
+    for ([_]u16{ 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, script ++ "λAlpha\r\n", "middle-button Edit");
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
+    try t.expect((try editor.wait(io)).success());
+}
+
 test "Acme button 3 opens a Unicode directory entry in a private folder" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
