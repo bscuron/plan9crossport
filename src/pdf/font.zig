@@ -1,4 +1,4 @@
-// PDF simple and horizontal Identity-H composite font selection. Widths
+// PDF simple and horizontal or vertical Identity composite font selection. Widths
 // are stored in em units. CID ranges stay compact even for a full plane.
 const Font = @This();
 const std = @import("std");
@@ -14,7 +14,8 @@ fn real(n: anytype) f64 {
     return @floatFromInt(n);
 }
 
-const Range = struct { first: u16, last: u16, value: f64 };
+pub const Metric = struct { advance: f64, x: f64 = 0, y: f64 = 0 };
+const Range = struct { first: u16, last: u16, value: Metric };
 const Type3 = struct {
     matrix: [6]f64,
     resources: Str,
@@ -28,13 +29,17 @@ type3: ?*const Type3 = null,
 cid_map: ?Str = null,
 default_width: f64 = 1,
 ranges: []const Range = &.{},
+vertical: bool = false,
+vertical_ranges: []const Range = &.{},
+default_vertical: Metric = .{ .advance = -1, .y = 0.88 },
 embedded: ?*const Ttf = null,
 face: Str = "R",
 widths: [256]f64 = @splat(0.5),
 pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font {
     const fonts = doc.resolve(get(resources, "/Font"));
     const parent = doc.resolve(get(fonts, key));
-    const composite = eq(get(parent, "/Subtype"), "/Type0") and eq(doc.resolve(get(parent, "/Encoding")), "/Identity-H");
+    const encoding = doc.resolve(get(parent, "/Encoding"));
+    const composite = eq(get(parent, "/Subtype"), "/Type0") and (eq(encoding, "/Identity-H") or eq(encoding, "/Identity-V"));
     var children = Lexer.array(doc.resolve(get(parent, "/DescendantFonts")));
     const font = if (composite) doc.resolve(children.value() orelse return error.InvalidCIDFont) else parent;
     const raw = get(font, "/BaseFont");
@@ -115,7 +120,17 @@ pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font 
         }
         const dw = doc.resolve(get(font, "/DW"));
         if (dw.len > 0) f.default_width = try num(dw) / 1000;
-        f.ranges = try cidWidths(a, doc, doc.resolve(get(font, "/W")));
+        f.ranges = try cidWidths(a, doc, doc.resolve(get(font, "/W")), false);
+        if (eq(encoding, "/Identity-V")) {
+            f.vertical = true;
+            const dw2 = doc.resolve(get(font, "/DW2"));
+            if (dw2.len != 0) {
+                var defaults: [2]f64 = undefined;
+                try @import("function.zig").numbers(dw2, &defaults);
+                f.default_vertical = .{ .advance = defaults[1] / 1000, .y = defaults[0] / 1000 };
+            }
+            f.vertical_ranges = try cidWidths(a, doc, doc.resolve(get(font, "/W2")), true);
+        }
         return f;
     }
     const first = std.fmt.parseInt(usize, get(font, "/FirstChar"), 10) catch 0;
@@ -126,11 +141,19 @@ pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font 
     return f;
 }
 
-fn add(ranges: *std.ArrayList(Range), a: Alloc, first: u16, last: u16, value: Str) !void {
-    if (first > last or (ranges.items.len > 0 and ranges.getLast().last >= first)) return error.InvalidCIDWidth;
-    try ranges.append(a, .{ .first = first, .last = last, .value = try num(value) / 1000 });
+fn metric(width: Str, list: *Lexer, vertical: bool) !Metric {
+    var result = Metric{ .advance = try num(width) / 1000 };
+    if (vertical) {
+        result.x = try num(list.next() orelse return error.InvalidCIDWidth) / 1000;
+        result.y = try num(list.next() orelse return error.InvalidCIDWidth) / 1000;
+    }
+    return result;
 }
-fn cidWidths(a: Alloc, doc: *const pdf.Document, values: Str) ![]const Range {
+fn add(ranges: *std.ArrayList(Range), a: Alloc, first: u16, last: u16, value: Metric) !void {
+    if (first > last or (ranges.items.len > 0 and ranges.getLast().last >= first)) return error.InvalidCIDWidth;
+    try ranges.append(a, .{ .first = first, .last = last, .value = value });
+}
+fn cidWidths(a: Alloc, doc: *const pdf.Document, values: Str, vertical: bool) ![]const Range {
     var ranges: std.ArrayList(Range) = .empty;
     var it = Lexer.array(values);
     while (it.next()) |token| {
@@ -141,25 +164,34 @@ fn cidWidths(a: Alloc, doc: *const pdf.Document, values: Str) ![]const Range {
             var code: u32 = first;
             while (list.next()) |v| : (code += 1) {
                 if (code > 65535) return error.InvalidCIDWidth;
-                try add(&ranges, a, @intCast(code), @intCast(code), v);
+                try add(&ranges, a, @intCast(code), @intCast(code), try metric(v, &list, vertical));
             }
         } else {
             const last = try std.fmt.parseInt(u16, next, 10);
-            try add(&ranges, a, first, last, it.next() orelse return error.InvalidCIDWidth);
+            try add(&ranges, a, first, last, try metric(it.next() orelse return error.InvalidCIDWidth, &it, vertical));
         }
     }
     return ranges.items;
 }
-pub fn advance(f: *const Font, c: u16) f64 {
-    if (!f.composite) return f.widths[c];
+fn lookup(ranges: []const Range, c: u16) ?Metric {
     var lo: usize = 0;
-    var hi = f.ranges.len;
+    var hi = ranges.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        const r = f.ranges[mid];
+        const r = ranges[mid];
         if (c < r.first) hi = mid else if (c > r.last) lo = mid + 1 else return r.value;
     }
-    return f.default_width;
+    return null;
+}
+pub fn advance(f: *const Font, c: u16) f64 {
+    if (!f.composite) return f.widths[c];
+    return if (lookup(f.ranges, c)) |horizontal| horizontal.advance else f.default_width;
+}
+pub fn verticalMetric(f: *const Font, c: u16) Metric {
+    if (lookup(f.vertical_ranges, c)) |v| return v;
+    var result = f.default_vertical;
+    result.x = f.advance(c) / 2;
+    return result;
 }
 pub fn glyphId(f: *const Font, c: u16) ?u16 {
     const font = f.embedded orelse return null;
