@@ -1,6 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
+const utf = @import("utf.zig");
+const atoi = @import("strtol.zig").atoi;
 
 const Options = struct {
     tab: i64 = 8,
@@ -18,12 +20,7 @@ const Paragraph = struct {
 
     fn word(p: *Paragraph, text: Str, indent: i64, first: bool) !void {
         const o = p.options;
-        var width: i64 = 0;
-        var bytes = text;
-        while (@import("utf.zig").decode(bytes)) |r| {
-            bytes = bytes[r.width..];
-            width += 1;
-        }
+        const width: i64 = @intCast(utf.utflen(text));
         if (p.indent != null and (indent != p.indent.? or p.column + 1 + width > o.width or (first and !o.join))) {
             try p.out.writeByte('\n');
             p.indent = null;
@@ -44,7 +41,9 @@ const Paragraph = struct {
             p.column = indent;
             p.after_blank = false;
         }
-        try p.out.writeAll(text);
+        // The original counts with utflen, then prints through lib9 %s.
+        // The latter drops incomplete trailing runes and replaces bad bytes.
+        try utf.writeFmtString(p.out, text);
         p.column += width;
     }
 
@@ -71,7 +70,10 @@ fn format(alloc: std.mem.Allocator, input: *Io.Reader, out: *Io.Writer, opts: Op
     defer line.deinit();
     while (true) {
         line.clearRetainingCapacity();
-        const n = try input.streamDelimiterEnding(&line.writer, '\n');
+        const n = input.streamDelimiterEnding(&line.writer, '\n') catch |err| switch (err) {
+            error.ReadFailed => break, // Brdstr treats read failure as EOF.
+            else => return err,
+        };
         if (input.bufferedLen() != 0) input.toss(1) else if (n == 0) break;
         try p.line(std.mem.sliceTo(line.written(), 0));
     }
@@ -83,19 +85,11 @@ fn usage() u8 {
     return 1;
 }
 
-// The original options use atoi, which stops at the first non-digit.
-fn decimal(text: Str) i32 {
-    const s = std.mem.trimStart(u8, text, &std.ascii.whitespace);
-    var end: usize = if (s.len > 0 and (s[0] == '-' or s[0] == '+')) 1 else 0;
-    while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
-    return std.fmt.parseInt(i32, s[0..end], 10) catch 0;
-}
-
 pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var args = argv;
     var o = Options{};
     if (tabstop) |s| {
-        const n = decimal(s);
+        const n = atoi(s);
         if (n > 0) o.tab = n;
     }
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -111,7 +105,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]co
                     args = args[1..];
                     break :blk val;
                 };
-                const n = decimal(text);
+                const n = atoi(text);
                 if (flag == 'i') o.extra = n else o.width = n;
                 break;
             },

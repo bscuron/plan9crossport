@@ -50,3 +50,25 @@ with tempfile.TemporaryDirectory() as directory:
     path.write_bytes(sample)
     check([path, path])
     check([path, path.with_name("absent"), path])
+    check([directory])
+    check([directory, path])
+    check([path, directory, path])
+
+# Plan 9 atoi reads octal and hex, saturates at long limits and then
+# narrows to int. Use width, not indentation, for large numeric inputs.
+for number in ("0x5", "010", "08", "-0x20", "07x", "-4", "+3", "-2147483649",
+               "2147483648", "4294967297", "4294967311", "-4294967293",
+               "18446744073709551619", "9223372036854775813", "-9223372036854775809"):
+    check(["-l", number], b"a b c d e f g h i j\n")
+for number in ("010", "0x4", "4294967299"):
+    check(["-i", number], b"a b c\n")
+    check(["-l12"], b"\talpha beta gamma\n", number)
+
+# The output formatter drops partial trailing runes even though utflen
+# still counts those bytes when deciding where to wrap.
+for data in (b"\xff", b"\xc0\xaf", b"a\xe2\x82", b"\x80x", b"x\x80",
+             b"\xed\xa0\x80", b"\xc0x", b"\xef\xff\x80", b"\xffx\n\xf5\n",
+             b"word\vword x\xff z\xf8a\n", b"\xf1\x83\x84\x85 \xfe\n",
+             b"a\0b\n", b"\0a\n"):
+    for options in ([], ["-l2"], ["-j"]):
+        check(options, data)
