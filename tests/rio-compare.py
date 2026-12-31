@@ -53,6 +53,15 @@ def main():
     parser.add_argument("--exact", action="store_true", help="fail for any mismatched pixel")
     args = parser.parse_args()
     blocks = []
+    cursors = []
+    for label in ("desktop", "first", "second", "inactive"):
+        path = args.wine / f"cursor-{label}.png"
+        if path.exists():
+            data = base64.b64encode(path.read_bytes()).decode()
+            cursors.append(f'<figure><img alt="{label}" src="data:image/png;base64,{data}">'
+                           f'<figcaption>{label}</figcaption></figure>')
+    if cursors:
+        blocks.append('<h2>Windows hover cursors under Wine</h2><aside>' + "".join(cursors) + '</aside>')
     total = changed = 0
     for stage in STAGES:
         a, b = (capture(folder / (stage + ".png")) for folder in (args.x11, args.wine))
@@ -75,6 +84,8 @@ def main():
     .only-changes .same{display:none}button[aria-pressed=true]{background:#b8ebdc}
     .different h2{color:#ffd384}p{max-width:80ch}
     .diff img{width:100%}.diff img+img{position:absolute;left:0;mix-blend-mode:difference}
+    aside{display:flex;flex-wrap:wrap}figure{margin:1em;text-align:center}
+    .diff aside img,aside img{width:auto;height:48px;image-rendering:pixelated;background:#777;padding:8px}
     .diff div{isolation:isolate}</style>
     <h1>rio desktop comparison</h1>
     <strong>""" + overview + """</strong>
