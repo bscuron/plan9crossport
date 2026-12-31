@@ -95,11 +95,33 @@ fn predict(rows: []u8, params: Str) !Str {
     const cols = try param(params, "/Columns", 1);
     if (colors == 0 or colors > 32 or cols == 0 or cols > 65536 or (bits != 1 and bits != 2 and bits != 4 and bits != 8 and bits != 16)) return error.InvalidPredictor;
     const stride = (cols * colors * bits + 7) / 8;
-    if (kind == 2 and bits == 8) {
+    if (kind == 2) {
         if (rows.len % stride != 0) return error.InvalidPredictor;
         var i: usize = 0;
         while (i < rows.len) : (i += stride) {
-            for (colors..stride) |x| rows[i + x] +%= rows[i + x - colors];
+            const row = rows[i..][0..stride];
+            if (bits == 8) {
+                for (colors..stride) |x| row[x] +%= row[x - colors];
+            } else if (bits == 16) {
+                for (colors..cols * colors) |x| {
+                    const here = row[2 * x ..][0..2];
+                    const prev = row[2 * (x - colors) ..][0..2];
+                    std.mem.writeInt(u16, here, std.mem.readInt(u16, here, .big) +% std.mem.readInt(u16, prev, .big), .big);
+                }
+            } else {
+                // Horizontal differencing applies per component, even if
+                // several pixels share a byte. Ignore row padding.
+                const mask: u8 = (@as(u8, 1) << @intCast(bits)) - 1;
+                var previous: [32]u8 = @splat(0);
+                for (0..cols * colors) |x| {
+                    const target = &row[x * bits / 8];
+                    const shift: u3 = @intCast(8 - bits - (x * bits) % 8);
+                    const channel = x % colors;
+                    const v = (((target.* >> shift) & mask) + previous[channel]) & mask;
+                    target.* = (target.* & ~(mask << shift)) | (v << shift);
+                    previous[channel] = v;
+                }
+            }
         }
         return rows;
     }
@@ -119,6 +141,18 @@ fn apply(a: Alloc, data: Str, name: Str, params: Str, consumed: *usize) !Str {
         return ascii85(a, data);
     }
     if (eq(name, "/RunLengthDecode") or eq(name, "/RL")) return rle(a, data, consumed);
+    if (eq(name, "/LZWDecode") or eq(name, "/LZW")) {
+        const early = try param(params, "/EarlyChange", 1);
+        if (early > 1) return error.InvalidEarlyChange;
+        var decoder = try @import("../lzw.zig").Decoder.init(data, 8, .big, @intCast(early));
+        var bytes: std.ArrayList(u8) = .empty;
+        while (try decoder.next()) |run| {
+            if (run.len > limit - bytes.items.len) return error.StreamTooLong;
+            try bytes.appendSlice(a, run);
+        }
+        consumed.* = decoder.pos;
+        return predict(bytes.items, params);
+    }
     if (!eq(name, "/FlateDecode") and !eq(name, "/Fl")) return error.UnsupportedFilter;
     var input = Io.Reader.fixed(data);
     const flate = std.compress.flate;
@@ -164,4 +198,60 @@ test "PDF filter arrays, ASCII85, RunLength and PNG/TIFF predictors" {
     try t.expectEqualSlices(u8, &.{ 8, 12, 10, 15 }, try predict(&png, "<</Predictor 15/Columns 2>>"));
     var tiff = [_]u8{ 1, 2, 3, 4, 5, 6 };
     try t.expectEqualSlices(u8, &.{ 1, 2, 3, 5, 7, 9 }, try predict(&tiff, "<</Predictor 2/Columns 2/Colors 3>>"));
+}
+
+test "PDF LZW stops after the end code and rejects invalid references" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // CLEAR, A, B, AB, ABA, EOD.
+    const result = try decode(a, .{ .value = "<</Filter/LZWDecode>>", .stream = "\x80\x10\x48\x50\x28\x24\x04 EI" });
+    try t.expectEqualStrings("ABABABA", result.data);
+    try t.expectEqual(7, result.encoded.?);
+    const predicted = try decode(a, .{ .value = "<</Filter/LZW/DecodeParms<</Predictor 2/Columns 3>>>>", .stream = "\x80\x00\x40\x40\x38\x08" });
+    try t.expectEqualSlices(u8, &.{ 1, 3, 6 }, predicted.data);
+    try t.expectError(error.BadCode, decode(a, .{ .value = "<</Filter/LZW>>", .stream = "\x80\x40\xa0\x20" }));
+    try t.expectError(error.Truncated, decode(a, .{ .value = "<</Filter/LZW>>", .stream = "\x80\x00" }));
+}
+
+test "PDF LZW code widths with both EarlyChange conventions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for (0..2) |early| {
+        var data: [6000]u8 = @splat(0);
+        var offset: usize = 0;
+        // Four thousand identical literal codes force every width change
+        // and exercise a full dictionary. Follow a reset by one more byte.
+        for (0..4004) |i| {
+            const code: u16 = switch (i) {
+                0, 4001 => 256,
+                4002 => 'B',
+                4003 => 257,
+                else => 'A',
+            };
+            const width: usize = if (i > 4001 or i <= 255 - early) 9 else if (i <= 767 - early) 10 else if (i <= 1791 - early) 11 else 12;
+            for (0..width) |j| {
+                const bit: u8 = @intCast((code >> @intCast(width - 1 - j)) & 1);
+                data[offset / 8] |= bit << @intCast(7 - offset % 8);
+                offset += 1;
+            }
+        }
+        const result = try decode(arena.allocator(), .{ .value = if (early == 1) "<</Filter/LZW>>" else "<</Filter/LZW/DecodeParms<</EarlyChange 0>>>>", .stream = &data });
+        try t.expectEqual(4001, result.data.len);
+        try t.expect(std.mem.allEqual(u8, result.data[0..4000], 'A'));
+        try t.expectEqual(@as(u8, 'B'), result.data[4000]);
+        try t.expectEqual((offset + 7) / 8, result.encoded.?);
+    }
+}
+
+test "PDF TIFF predictor works on packed, interleaved and 16-bit channels" {
+    const t = std.testing;
+    var binary = [_]u8{ 0b11001101, 0b00110000 };
+    try t.expectEqualSlices(u8, &.{ 0b10001001, 0b00100000 }, try predict(&binary, "<</Predictor 2/BitsPerComponent 1/Columns 6>>"));
+    var nibbles = [_]u8{ 0x12, 0x3f, 0xfc };
+    try t.expectEqualSlices(u8, &.{ 0x12, 0x41, 0x3d }, try predict(&nibbles, "<</Predictor 2/BitsPerComponent 4/Colors 2/Columns 3>>"));
+    var deep = [_]u8{ 0x00, 0xff, 0x00, 0x02, 0xff, 0xff };
+    try t.expectEqualSlices(u8, &.{ 0x00, 0xff, 0x01, 0x01, 0x01, 0x00 }, try predict(&deep, "<</Predictor 2/BitsPerComponent 16/Columns 3>>"));
 }
