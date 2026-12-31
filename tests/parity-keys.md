@@ -44,3 +44,15 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   both lines. The selected endpoint differed by one letter with the
   different fonts. Command prompts stay single-line, and keyboard paste
   still refuses to introduce a newline within the native filename.
+- **KEY-05** Tap and release Alt before each of `'e`, `ab` and `X03bb`.
+  Both editors returned the UTF-8 prefix `é↔λ` in the body. The arrow
+  also exposed a generated-font allocator lifetime bug, verified fixed
+  by repeating this same run. `src/keyboard.tbl` is plan9port's
+  `lib/keyboard` from the reference revision.
+- **KEY-20, MOUSE-04** In both X11 editors, select across two lines with
+  button 1 down and tap Control. The selection was cut immediately.
+  Release, hold button 1 at the end of the tag, and tap Alt. The cut
+  lines appeared in the tag. Releasing button 1 ran no command.
+- **KEY-18** Native AppKit command dispatch could not be reproduced on
+  this OpenBSD host. Native macOS shortcut changes are deferred. macOS
+  compilation checks alone do not establish runtime behavior.

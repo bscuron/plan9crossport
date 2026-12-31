@@ -90,6 +90,8 @@ high: ?u16 = null,
 closing: bool = false,
 capturing: bool = false,
 notify_capture_loss: bool = false,
+editor_keys: bool = false,
+alt_down: bool = false,
 rio_pointers: bool = false,
 resizable: bool = false,
 pending_size: ?Size = null,
@@ -240,8 +242,27 @@ fn signed(value: usize) i32 {
 fn buttons(flags: usize) u32 {
     return @intCast((flags & 1) | ((flags & 16) >> 3) | ((flags & 2) << 1));
 }
+pub fn enableEditorKeys(self: *W) !void {
+    self.editor_keys = true;
+}
 fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
+    if (self.editor_keys) switch (id) {
+        0x100, 0x104 => { // WM_KEYDOWN, WM_SYSKEYDOWN
+            self.alt_down = w == 0x12 and !self.capturing;
+            if (w == 0x12 or (w == 0x11 and self.capturing)) {
+                if (self.capturing) self.push(.{ .key = if (w == 0x12) keyboard.Kalt else keyboard.Kctl });
+                return 0;
+            }
+        },
+        0x101, 0x105 => if (w == 0x12) {
+            if (self.alt_down) self.push(.{ .key = keyboard.Kalt });
+            self.alt_down = false;
+            return 0;
+        },
+        8, 0x201, 0x204, 0x207 => self.alt_down = false,
+        else => {},
+    };
     switch (id) {
         0x21, 0x20 => { // WM_MOUSEACTIVATE, WM_SETCURSOR
             if (self.rio_pointers) {

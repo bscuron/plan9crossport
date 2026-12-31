@@ -72,6 +72,7 @@ pub const Font = struct {
     pcf: ?@import("pcf.zig") = null,
     outline: ?*const @import("ttf.zig") = null,
     generated: ?*@import("fontsrv.zig").Generator = null,
+    catalogue_arena: ?*std.heap.ArenaAllocator = null,
 
     pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
         if (!alias(path) and std.mem.findAny(u8, path, "*,") == null) return openLocal(io, gpa, path);
@@ -124,11 +125,16 @@ pub const Font = struct {
         if (std.mem.startsWith(u8, path, "/mnt/font/")) {
             var arena = std.heap.ArenaAllocator.init(gpa);
             errdefer arena.deinit();
-            const a = arena.allocator();
+            // Catalogue faces allocate subfonts lazily. Keep their parent
+            // allocator at a stable address when this Font moves by value.
+            const backing = try arena.allocator().create(std.heap.ArenaAllocator);
+            backing.* = .init(gpa);
+            errdefer backing.deinit();
+            const a = backing.allocator();
             const generator = try @import("fontsrv.zig").Generator.open(io, a, root, path[10..]);
             const ranges = try a.alloc(Range, generator.face.blocks.len);
             for (ranges, generator.face.blocks) |*r, lo| r.* = .{ .low = lo, .high = lo + 31, .offset = 0, .path = "" };
-            return .{ .arena = arena, .io = io, .height = generator.height(), .ascent = generator.ascent(), .ranges = ranges, .generated = generator };
+            return .{ .arena = arena, .io = io, .height = generator.height(), .ascent = generator.ascent(), .ranges = ranges, .generated = generator, .catalogue_arena = backing };
         }
         const rel = if (std.mem.eql(u8, path, "*default*")) "fixed/unicode.9x15.font" else if (std.mem.startsWith(u8, path, "#9/font/")) path[8..] else if (std.mem.startsWith(u8, path, "/lib/font/bit/")) path[14..] else return openLocal(io, gpa, path);
         const file = try std.fs.path.join(gpa, &.{ root, "font", rel });
@@ -192,6 +198,7 @@ pub const Font = struct {
         return .{ .arena = arena, .io = io, .height = height, .ascent = ascent, .ranges = ranges.items };
     }
     pub fn deinit(f: *Font) void {
+        if (f.catalogue_arena) |backing| backing.deinit();
         f.arena.deinit();
         f.* = undefined;
     }

@@ -1,7 +1,7 @@
 # Rio client comparisons
 
-Run `python3 tests/rio-clients.py "$PLAN9"` and
-`python3 tests/rio-clients.py zig-out` on X11. The harness compiles
+Run `python3 tests/rio-clients.py "$PLAN9/bin/rio"` and
+`python3 tests/rio-clients.py zig-out/bin/rio` on X11. The harness compiles
 throwaway Xlib clients and uses isolated Xvfb displays. The installed
 reference was plan9port at `5eb5c9fa`.
 

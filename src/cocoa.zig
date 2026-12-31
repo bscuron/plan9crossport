@@ -85,6 +85,8 @@ head: usize = 0,
 count: usize = 0,
 closed: bool = false,
 resizable: bool = false,
+editor_keys: bool = false,
+alt_down: bool = false,
 pending_size: ?@import("xwindow.zig").Size = null,
 
 fn bitmap(o: Objc, width: u16, height: u16, alpha: bool) !Id {
@@ -326,7 +328,20 @@ fn dispatch(w: *Cocoa, e: Id) void {
     const o = w.o;
     const kind = o.msg(usize, e, "type", .{});
     if (o.msg(Id, e, "window", .{}) == w.window) switch (kind) {
+        12 => if (w.editor_keys) { // NSEventTypeFlagsChanged
+            const flags = o.msg(usize, e, "modifierFlags", .{});
+            const code = o.msg(u16, e, "keyCode", .{});
+            const keyboard = @import("keyboard.zig");
+            if (code == 58 or code == 61) {
+                const down = flags & (1 << 19) != 0;
+                if (!down and w.alt_down) w.push(.{ .key = keyboard.Kalt });
+                if (down and w.buttons != 0) w.push(.{ .key = keyboard.Kctl });
+                w.alt_down = down and w.buttons == 0;
+            }
+            if ((code == 54 or code == 55) and flags & (1 << 20) != 0 and w.buttons != 0) w.push(.{ .key = keyboard.Kalt });
+        },
         10 => {
+            w.alt_down = false;
             const chars = o.msg(Id, e, "characters", .{});
             const text = o.msg(?[*:0]const u8, chars, "UTF8String", .{}) orelse return;
             const flags = o.msg(usize, e, "modifierFlags", .{});
@@ -334,6 +349,7 @@ fn dispatch(w: *Cocoa, e: Id) void {
             return;
         },
         1...7, 22, 25...27 => {
+            if (kind == 1 or kind == 3 or kind == 25) w.alt_down = false;
             const flags = o.msg(usize, e, "modifierFlags", .{});
             w.shift = flags & (1 << 17) != 0;
             if (kind == 1) {
