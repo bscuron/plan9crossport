@@ -59,8 +59,14 @@ const Atoms = struct {
 };
 const Result = enum { exit, restart };
 const History = @import("riohidden.zig").History(u32);
+// The X server has a single keyboard focus across all of its roots.
+const Focus = struct {
+    owner: ?*Manager = null,
+    sequence: u64 = 0,
+};
 const Manager = struct {
     history: *History,
+    keyboard: *Focus,
     screens: []Screen,
     a: Alloc,
     w: *Window,
@@ -68,7 +74,6 @@ const Manager = struct {
     atoms: Atoms,
     clients: std.ArrayList(Client) = .empty,
     focused: u32 = 0,
-    activation: u64 = 0,
     cascade: i32 = 0,
     desktop: u8 = 0,
     count: u8,
@@ -297,14 +302,22 @@ const Manager = struct {
         try m.w.request(2, 0, &.{ id, 8, color }, "");
     }
     fn focus(m: *Manager, id: u32, raise: bool) !void {
+        if (m.keyboard.owner) |old| {
+            if (old != m) {
+                try old.select(old.focused, false);
+                old.focused = 0;
+                try old.property(old.atoms.active, 33, 0);
+            }
+        }
+        m.keyboard.owner = if (id != 0) m else null;
         if (m.focused != id) {
             if (m.focused != 0) try m.select(m.focused, false);
             m.focused = id;
             if (id != 0) {
                 try m.select(id, true);
                 if (m.find(id)) |i| {
-                    m.activation += 1;
-                    m.clients.items[i].activation = m.activation;
+                    m.keyboard.sequence += 1;
+                    m.clients.items[i].activation = m.keyboard.sequence;
                     const client = m.clients.orderedRemove(i);
                     m.clients.appendAssumeCapacity(client);
                 }
@@ -336,12 +349,16 @@ const Manager = struct {
         // Like client.c nofocus, skip clients that never held the focus.
         var previous: u32 = 0;
         var latest: u64 = 0;
-        for (m.clients.items) |c| {
-            if (c.activation <= latest or !c.visible(m.desktop)) continue;
-            previous = c.id;
-            latest = c.activation;
+        var owner = m;
+        for (m.screens) |*screen| {
+            for (screen.manager.clients.items) |c| {
+                if (c.activation <= latest or !c.visible(m.desktop)) continue;
+                owner = &screen.manager;
+                previous = c.id;
+                latest = c.activation;
+            }
         }
-        try m.focus(previous, false);
+        try owner.focus(previous, false);
     }
     fn show(m: *Manager, c: *Client, visible: bool) !void {
         const state = m.atoms.state;
@@ -352,9 +369,19 @@ const Manager = struct {
     }
     fn changeDesktop(m: *Manager, desktop: u8) !void {
         if (desktop >= m.count or desktop == m.desktop) return;
-        for (m.clients.items) |*c| if (c.visible(m.desktop) != c.visible(desktop)) try m.show(c, c.visible(desktop));
-        m.desktop = desktop;
-        try m.property(m.atoms.current, 6, desktop);
+        // Update every root before choosing the one client to reactivate.
+        for (m.screens) |*screen| {
+            const peer = &screen.manager;
+            for (peer.clients.items) |*c| {
+                if (c.visible(peer.desktop) == c.visible(desktop)) continue;
+                // switch_to saves one current client on the old desktop.
+                // Other entries leave the revert chain when unmapped.
+                if (c.visible(peer.desktop) and c.id != peer.focused) c.activation = 0;
+                try peer.show(c, c.visible(desktop));
+            }
+            peer.desktop = desktop;
+            try peer.property(peer.atoms.current, 6, desktop);
+        }
         try m.fallback();
     }
     fn hide(m: *Manager, i: usize) !void {
@@ -629,7 +656,7 @@ const Manager = struct {
         // while no window is active (PointerRoot would send it under the mouse).
         try w.request(1, 0, &.{ w.id + 32, w.root, 0xffffffff, 0x10001, 2 << 16, 0, 1 << 9, 1 }, "");
         try w.request(8, 0, &.{w.id + 32}, "");
-        try m.focus(0, false);
+        if (m.screen == 0) try m.focus(0, false);
         const first = w.min_keycode;
         const count: u32 = @as(u32, w.max_keycode) - first + 1;
         const map = try m.q.ask(101, &.{first | (count << 8)}, "");
@@ -692,19 +719,10 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
             if (fds[i].revents == 0 and w.input.interface.bufferedLen() == 0) continue;
             var msg: X.Message = undefined;
             try w.input.interface.readSliceAll(&msg);
-            const desktop = screen.manager.desktop;
             if (screen.manager.event(&msg) catch |err| switch (err) {
                 error.WindowGone => continue,
                 else => return err,
             }) |result| return result;
-            // Plan 9 rio has one virtual desktop index for all X roots.
-            if (screen.manager.desktop != desktop) {
-                for (screens) |*peer| {
-                    if (peer == screen) continue;
-                    try peer.manager.changeDesktop(screen.manager.desktop);
-                    try peer.events.output.interface.flush();
-                }
-            }
         }
     }
 }
@@ -813,6 +831,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
     defer for (signals, &old) |sig, *saved| std.posix.sigaction(sig, saved, null);
     {
         var history: History = .{};
+        var keyboard: Focus = .{};
         var started: usize = 0;
         defer for (screens[0..started]) |*screen| screen.close();
         for (screens, 0..) |*screen, index| {
@@ -821,7 +840,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
             errdefer screen.events.close();
             try screen.queries.openScreen(io, a, env, n);
             errdefer screen.queries.close();
-            screen.manager = .{ .history = &history, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font) };
+            screen.manager = .{ .history = &history, .keyboard = &keyboard, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font) };
             screen.manager.debug = debug;
             if (nostalgia) screen.manager.frame.thickness = 3;
             try screen.manager.start();

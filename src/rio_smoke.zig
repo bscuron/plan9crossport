@@ -15,6 +15,7 @@ extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
 extern "user32" fn FindWindowExW(?HWND, ?HWND, Wide, ?Wide) callconv(.winapi) ?HWND;
 extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
 extern "user32" fn GetWindowRect(HWND, *Rect) callconv(.winapi) i32;
+extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
 extern "user32" fn IsWindow(HWND) callconv(.winapi) i32;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) ?HWND;
@@ -131,6 +132,36 @@ fn expectBox(client: HWND, want: Rect) !void {
     std.debug.print("rio gesture expected {}, got {}\n", .{ want, actual });
     return error.GestureFailed;
 }
+fn twoMonitors(init: std.process.Init, host: HWND, first: HWND, second: HWND) !void {
+    const a = init.arena.allocator();
+    const monitors = @import("riomonitors.zig");
+    const full = try @import("winmonitors.zig").Survey.read(a, false);
+    for (full.areas.items, 0..) |area, i| std.debug.print("monitor {d} full area {any}\n", .{ i, area });
+    const survey = try @import("winmonitors.zig").Survey.read(a, true);
+    const areas = survey.areas.items;
+    for (areas, 0..) |area, i| std.debug.print("monitor {d} work area {any}\n", .{ i, area });
+    if (areas.len < 2) return;
+    const bounds = monitors.bounds(areas);
+    try expectBox(host, .{ .left = bounds.left, .top = bounds.top, .right = bounds.right, .bottom = bounds.bottom });
+    const primary = areas[0];
+    const secondary = areas[1];
+    if (secondary.right - secondary.left < 400 or secondary.bottom - secondary.top < 240) return;
+    // Move only our fixture. The second monitor may lie left of the primary.
+    if (SetWindowPos(second, null, secondary.left + 20, secondary.top + 10, 320, 170, 0x14) == 0) return error.SecondaryPlacement;
+    Sleep(350);
+    var listing = std.Io.Writer.Allocating.init(a);
+    _ = try @import("xshove.zig").run(init.io, a, init.environ_map, &.{"-s1"}, &listing.writer);
+    const id = try std.fmt.allocPrint(a, "{x:0>8} ", .{@intFromPtr(second)});
+    if (std.mem.find(u8, listing.written(), id) == null) return error.SecondaryListing;
+    try send(host, 2);
+    for ([_]HWND{ first, second }, areas[0..2]) |client, area| {
+        // One pixel of tile separation and the four-pixel frame.
+        try expectBox(client, .{ .left = area.left + 5, .top = area.top + 5, .right = area.right - 5, .bottom = area.bottom - 5 });
+    }
+    if (SetWindowPos(second, null, primary.left + 20, primary.top + 10, 320, 170, 0x14) == 0) return error.PrimaryPlacement;
+    Sleep(350);
+    std.debug.print("secondary xshove listing and independent monitor tiling passed\n", .{});
+}
 fn gestures(host: HWND, client: HWND) !void {
     var r: Rect = undefined;
     var area: Rect = undefined;
@@ -203,6 +234,7 @@ pub fn main(init: std.process.Init) !void {
     _ = GetWindowThreadProcessId(second, &launched_pid);
     std.debug.print("two clients opened {*}/{d} and {*}/{d}\n", .{ first, owner_pid, second, launched_pid });
     Sleep(500);
+    try twoMonitors(init, w, first, second);
     try tile(w, first, second);
     std.debug.print("tile passed\n", .{});
     var tiled: Rect = undefined;

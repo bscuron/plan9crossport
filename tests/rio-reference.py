@@ -188,7 +188,7 @@ def main():
 
 
 @contextmanager
-def private_display(plan9, output=None):
+def private_display(plan9, output=None, second=False):
     """Provide a private screen, minimal environment and temporary home."""
     with tempfile.TemporaryDirectory(prefix="rio-ref-") as root:
         cwd = Path(root)
@@ -201,6 +201,7 @@ def private_display(plan9, output=None):
                    HOME=root, home=root, SHELL="/bin/sh", USER="rio", user="rio")
         sp.run(["xauth", "add", env["DISPLAY"], ".", secrets.token_hex(16)], env=env, check=True)
         server = sp.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1280x800x24",
+                           *(["-screen", "1", "800x600x24"] if second else []),
                            "-nolisten", "tcp", "-auth", auth], env=env)
         try:
             lock = Path("/tmp/.X" + env["DISPLAY"][1:] + "-lock")
