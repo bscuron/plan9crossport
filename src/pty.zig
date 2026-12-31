@@ -140,6 +140,10 @@ const PosixSession = struct {
             else => err,
         };
     }
+    pub fn interruptChar(session: *Session) u8 {
+        const t = posix.tcgetattr(session.master.handle) catch return 0x7f;
+        return t.cc[@backingInt(posix.V.INTR)];
+    }
     pub fn cooked(session: *Session) bool {
         const t = posix.tcgetattr(session.master.handle) catch return false;
         // 9term's rawon uses isecho, independent of canonical mode.
