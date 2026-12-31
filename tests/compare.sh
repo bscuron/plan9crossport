@@ -576,6 +576,14 @@ compare mapd rectangular 0 -m -g -b -o 90N 0E -s3 -t -
 printf 'o\nra -8192 -8192 8192 8192\n:cross\nm -10 0\nv 10 0\nm 0 -10\nv 0 10\ncl\n' > "$tmp/created"
 printf '0 0 :cross\n10 20 !cross 2\n20 30:cross\n40 50\n:cross\n12 8 :unknown\n' > "$tmp/input"
 compare mapd rectangular 0 -m -g -b -y "$tmp/created" -t -
+compare mapd mercator -m -g -b -y "$tmp/absent"
+printf 'o open\nra 0 0 100 100\n:cross\nm0 0v.125 .125m.1 .2 v.1 .3\n:cross\n1 2\ncl close\n' > "$tmp/created"
+compare mapd perspective 2 -v -m -g -b -y "$tmp/created" -t -
+compare mapd rectangular 0 -m -g -b -y "$tmp/absent" -y "$tmp/created" -t -
+printf 'ra 0 0 0 0\n' > "$tmp/created"
+compare mapd mercator -m -g -b -y "$tmp/created"
+printf 'm 0 0\n' > "$tmp/created"
+compare mapd mercator -m -g -b -y "$tmp/created"
 printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
 compare mapd albers 28 45 -m -g 30 -b -t -
 compare mapd mecca 30 -m -g
