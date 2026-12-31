@@ -218,7 +218,10 @@ fn token(source: *Str) Str {
 }
 
 const Function = struct { names: []const Str, body: Str };
+const Member = struct { format: Str, nested: Str, offset: u64, name: Str };
 const Session = struct {
+    aggregates: std.StringHashMapUnmanaged([]const Member) = .empty,
+    declarations: std.StringHashMapUnmanaged(Str) = .empty,
     functions: std.StringHashMapUnmanaged(Function) = .empty,
     depth: usize = 0,
     a: Alloc,
@@ -294,6 +297,14 @@ const Session = struct {
         var p: Parser = .{ .s = s, .rest = line };
         while (p.peek().len != 0) {
             if (p.eat(";")) continue;
+            if (p.eat("aggr") or p.eat("complex") or p.eat("union") or p.eat("adt")) {
+                try p.declaration();
+                continue;
+            }
+            if (p.eat("whatis")) {
+                try p.describe();
+                continue;
+            }
             if (p.eat("defn")) {
                 const name = token(&p.rest);
                 if (name.len == 0) return error.MissingName;
@@ -340,6 +351,89 @@ const Parser = struct {
     fn expect(p: *Parser, word: Str) !void {
         if (!p.eat(word)) return error.Syntax;
     }
+    fn declaration(p: *Parser) !void {
+        const name = token(&p.rest);
+        if (name.len == 0 or !identifier(name[0])) return error.ExpectedType;
+        if (!p.eat("{")) {
+            const variable = token(&p.rest);
+            if (variable.len == 0) return error.MissingName;
+            var key = variable;
+            if (p.eat(":")) {
+                const local = token(&p.rest);
+                key = try std.mem.concat(p.s.a, u8, &.{ variable, ":", local });
+            }
+            try p.s.declarations.put(p.s.a, key, name);
+            _ = p.eat(";");
+            return;
+        }
+        var members: std.ArrayList(Member) = .empty;
+        while (!p.eat("}")) {
+            const format = token(&p.rest);
+            if (format.len == 0) return error.MissingBrace;
+            var offset = token(&p.rest);
+            const nested = if (format[0] == '\'' and offset.len != 0 and !std.ascii.isDigit(offset[0])) offset else "";
+            if (nested.len != 0) offset = token(&p.rest);
+            const value = try std.fmt.parseInt(u64, offset, 0);
+            const field = token(&p.rest);
+            if (field.len == 0 or !identifier(field[0])) return error.MissingName;
+            try p.expect(";");
+            try members.append(p.s.a, .{ .format = format, .nested = nested, .offset = value, .name = field });
+        }
+        _ = p.eat(";");
+        try p.s.aggregates.put(p.s.a, name, members.items);
+    }
+
+    fn describe(p: *Parser) !void {
+        const name = token(&p.rest);
+        if (name.len == 0) return error.MissingName;
+        _ = p.eat(";");
+        const w = p.s.w;
+        var found = false;
+        if (p.s.aggregates.get(name)) |fields| {
+            try w.print("complex {s} {{\n", .{name});
+            for (fields) |f| {
+                try w.print("\t{s} ", .{f.format});
+                if (f.nested.len != 0) try w.print("{s} ", .{f.nested});
+                try w.print("{d} {s};\n", .{ f.offset, f.name });
+            }
+            try w.writeAll("};\n");
+            found = true;
+        }
+        if (p.s.variables.get(name)) |v| {
+            switch (v.data) {
+                .integer => try w.print("integer variable format {c}\n", .{v.fmt}),
+                .string => try w.writeAll("string variable\n"),
+                .list => try w.writeAll("list variable\n"),
+                .real => try w.writeAll("float variable\n"),
+                .none => {},
+            }
+            found = true;
+        }
+        if (p.s.functions.get(name)) |f| {
+            try w.print("defn {s}(", .{name});
+            for (f.names, 0..) |arg, i| {
+                if (i != 0) try w.writeByte(',');
+                try w.writeAll(arg);
+            }
+            try w.writeAll(") {\n");
+            var lines = std.mem.splitScalar(u8, f.body, '\n');
+            while (lines.next()) |line| {
+                const trimmed = std.mem.trim(u8, line, " \t\r");
+                if (trimmed.len == 0) continue;
+                try w.writeByte('\t');
+                var rest = trimmed;
+                while (rest.len != 0) {
+                    const word = token(&rest);
+                    try w.writeAll(word);
+                    if (!eq(word, ",") and rest.len != 0 and std.ascii.isWhitespace(rest[0])) try w.writeByte(' ');
+                }
+                try w.writeByte('\n');
+            }
+            try w.writeAll("}\n");
+            found = true;
+        }
+        if (!found) try w.print("{s} is undefined\n", .{name});
+    }
     fn sequence(p: *Parser, closing: Str, depth: u16, active: bool) anyerror![]const Value {
         var xs: std.ArrayList(Value) = .empty;
         if (!p.eat(closing)) while (true) {
@@ -347,6 +441,7 @@ const Parser = struct {
             if (active) try xs.append(p.s.a, x);
             if (p.eat(closing)) break;
             try p.expect(",");
+            if (eq(closing, "}") and p.eat(closing)) break;
         };
         return xs.items;
     }
@@ -658,4 +753,15 @@ test "Acid stops at return, skips inactive branches and includes both loop endpo
     try s.statement("defn f(n){if n<=1 then return 1; return n*f(n-1);}");
     try s.statement("i=0;while i<3 do {i=i+1;} loop 2,4 do i=i+1; if 0 then unknown(); else print(f(i));");
     try std.testing.expectEqualStrings("0x000002d0\n", w.written());
+}
+
+test "Acid reads generated enum tables and uses the fallback for unknown values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var s: Session = .{ .a = a, .w = &w.writer };
+    try s.statement("vals_E={0,7,}; names_E={\"A\",\"B\",}; defn E(v){local i; i=match(v,vals_E); if i>=0 then return names_E[i]; return \"???\";};");
+    try s.statement("print(E(7),E(6))");
+    try std.testing.expectEqualStrings("B???\n", w.written());
 }
