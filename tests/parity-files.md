@@ -172,10 +172,16 @@ evaluator now handles these without attaching a shell or file handles.
   separate lines replaces line one with two lines in the reference.
   A unit test covers this with a quoted file address.
 * CMD-49. Nonempty Edit arguments from a local sweep already submit
-  immediately through selectedCommand. The one-word Edit prompt remains.
+  immediately through selectedCommand. The one-word Edit prompt requires PLAN9PORT_EXTENSIONS=1.
 
-Compound process and file operations and combined
-undo across files remain open. Top-level process commands require local
+In two files starting with one and two, sweep
+`Edit X/file|second/ 1s/o/O/g` with button 2. Then click Undo and Redo
+in the first file. Plan9port restored both lines and reapplied both
+changes. The old port changed only the first file during Undo. The new
+port also checks the next history entry of each peer, keeping a later
+independent change intact.
+
+Compound process and file operations remain open. Top-level process commands require local
 input or a matching delegated gesture.
 
 CMD-47, 48 and 50. With the same three-line file in a fresh display,

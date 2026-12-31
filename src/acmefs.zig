@@ -226,6 +226,7 @@ const Window = struct {
     const Change = struct {
         at: usize,
         continued: bool = false,
+        edit_group: u64 = 0,
         rename: bool = false,
         name_stamp: ?DiskState = null,
         file_crlf: ?bool = null,
@@ -305,7 +306,23 @@ const Window = struct {
         w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name });
         w.doc.revision += 1;
     }
+    fn historyGroup(w: *Window, redo: bool) u64 {
+        const doc = w.doc;
+        if (if (redo) doc.revision == doc.changes.items.len else doc.revision == 0) return 0;
+        return doc.changes.items[if (redo) doc.revision else doc.revision - 1].edit_group;
+    }
     fn history(w: *Window, h: *Host, redo: bool) !void {
+        const group = w.historyGroup(redo);
+        try w.historyOne(h, redo);
+        if (group == 0) return;
+        // As in exec.c, only follow documents whose next Undo (or Redo)
+        // belongs to the same Edit. A later independent edit takes priority.
+        for (h.windows.items) |peer| {
+            if (peer.deleted or peer.doc == w.doc or peer.historyGroup(redo) != group) continue;
+            try peer.historyOne(h, redo);
+        }
+    }
+    fn historyOne(w: *Window, h: *Host, redo: bool) !void {
         w.join_next = false;
         while (if (redo) w.doc.revision < w.doc.changes.items.len else w.doc.revision != 0) {
             const c = w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1];
@@ -1144,6 +1161,7 @@ const Host = struct {
     // Scoped to a single UI dispatch under mutex. Asynchronous file
     // operations pass explicit origins when they acquire the same lock.
     event_origin: u8 = 'K',
+    edit_serial: u64 = 0,
     // The first tag spans the row. The remaining entries follow the columns.
     headers: [Dump.max_columns + 1]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([Dump.max_columns]Header, @splat(Header.initial(View.col_text.len))),
     io: Io,
@@ -4372,8 +4390,11 @@ const View = struct {
             }
             return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges, null);
         }
+        h.edit_serial += 1;
         for (windows.items, buffers) |win, f| {
-            if (!eq(win.doc.body.items, f.text) or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
+            const changed = !eq(win.doc.body.items, f.text);
+            if (changed or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
+            if (changed and windows.items.len > 1) win.doc.changes.items[win.doc.revision - 1].edit_group = h.edit_serial;
         }
         try h.output(0, result.output);
     }
@@ -6763,8 +6784,17 @@ test "Acme Edit selects, prints addresses, reuses patterns and groups changes ac
     try v.editCommand(w, "X/file|second/ ,s/o/O/g");
     try t.expectEqualStrings("One\ntwO\nOne\n", w.doc.body.items);
     try t.expectEqualStrings("twO\n", other.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("one\ntwo\none\n", w.doc.body.items);
+    try t.expectEqualStrings("two\n", other.doc.body.items);
+    try other.history(&h, true);
+    try t.expectEqualStrings("One\ntwO\nOne\n", w.doc.body.items);
+    try t.expectEqualStrings("twO\n", other.doc.body.items);
     try v.editCommand(w, "\"second\"1c\nhello\nworld\n.");
     try t.expectEqualStrings("hello\nworld\n", other.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("hello\nworld\n", other.doc.body.items);
+    try w.history(&h, true);
     try v.editCommand(w, ",{\n1c/hi/\n3c/end/\n}");
     try t.expectEqualStrings("hitwO\nend", w.doc.body.items);
     try w.history(&h, false);
