@@ -29,6 +29,9 @@ Windows builds have been cross-compiled only. Without `NAMESPACE`,
 graphical Acme on Windows runs without its 9P service. Windows terminal
 snapshots use a Unix-domain socket in `NAMESPACE` or `%LOCALAPPDATA%\Temp`. `9term` uses
 a Unix PTY or Windows ConPTY. Resizing `9term` updates the PTY rows and columns.
+On Wine and Windows versions without ConPTY, `9term` and `win` use redirected
+pipes. Line-oriented commands work in this mode. Programs that need a console,
+interactive Ctrl-C signals or terminal resize notifications require ConPTY.
 On macOS, `9term` and `paint` default to AppKit.
 The macOS backend loads system frameworks at runtime and uses fixed-size
 windows except in `9term`, `paint` and image and document viewers.
@@ -222,7 +225,7 @@ are separate processes and require an installation of their own.
 | `winwatch [-ns] [-e regexp] [-f font] [-W geometry]` | List live X11 windows by instance or title and right-click to raise a client |
 | `xshove [-s screen] [window rectangle]` | List local X11 clients and adjust matching windows by ID, class or instance |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
-| `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY |
+| `win [-d] [-n name] [command ...]` | Run a shell or command on a PTY in a new Acme window. Windows uses ConPTY when available |
 | `9term [-asc] [-W size] [-f font] [command ...]` | Open an X11, AppKit or Win32 terminal for a command or the default shell. In cooked mode (-c), Escape toggles hold and arrow keys edit and scroll. Ctrl-F or Insert completes filenames. Hold the middle button for cut, paste, snarf, plumb, look, send, scroll and cook |
 | `paint [file]` | Edit a native image in a native window. Drag with left or middle to paint, right to pan. Use 0–9 for brushes, f for fill, u for undo, + and - for zoom, r and w then Enter for files, < and > for rc input and output, &#124; for an rc filter and q to exit |
 | `ico [-dm] [file]`, `toico [files ...]` | Extract Windows icons or masks (-m) as a stream of native images, or build an indexed icon collection |
