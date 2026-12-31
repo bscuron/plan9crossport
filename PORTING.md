@@ -64,9 +64,9 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/kill` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/label` | 1 | Partial (multiline and Unicode title escapes verified in a private Unix terminal, native Windows testing pending) |
 | `bin/lc` | 1 | Partial (ls -p and mc pipeline with terminal and 9term sizing tested, shares ls and font limits) |
-| `bin/lookman` | 1 | Partial |
+| `bin/lookman` | 1 | Partial (case folding, prefix intersection and index path formatting tested with installed and synthetic indexes, native Windows checks pending) |
 | `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
-| `bin/man` | 1 | Partial (section and index lookup, terminal pages, troff output, HTML, proof and page preview. Full typesetter layout and equation preprocessing pending) |
+| `bin/man` | 1 | Partial (installed and custom sections, index lookup, unindexed page fallback, terminal pages, troff output, HTML, proof and page preview. Full typesetter layout and equation preprocessing pending) |
 | `bin/mount` | 1 | Partial (Linux kernel 9P routing and FUSE fallback, no live mounts tested) |
 | `bin/nobs` | 1 | Partial (sed overstrike removal tested on ASCII, Unicode and incomplete lines. Shares sed limits) |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |

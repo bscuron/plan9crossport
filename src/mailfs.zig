@@ -116,6 +116,34 @@ fn notice(out: *Io.Writer, mount: Str, name: Str, m: *const mailbox.Message, del
     try event.pack(out);
 }
 
+// Like lib9/tokenize, fold doubled quotes within a quoted field. Compact
+// in the writable request copy so returned fields live through the write.
+const Fields = struct {
+    rest: []u8,
+
+    fn next(it: *Fields) ?Str {
+        const sep = " \t\r\n";
+        const first = std.mem.findNone(u8, it.rest, sep) orelse return null;
+        const src = it.rest[first..];
+        var quoted = false;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < src.len) : (i += 1) {
+            if (src[i] == '\'') {
+                if (!quoted or i + 1 == src.len or src[i + 1] != '\'') {
+                    quoted = !quoted;
+                    continue;
+                }
+                i += 1;
+            } else if (!quoted and std.mem.findScalar(u8, sep, src[i]) != null) break;
+            src[n] = src[i];
+            n += 1;
+        }
+        it.rest = src[i..];
+        return src[0..n];
+    }
+};
+
 const Store = struct {
     io: Io,
     a: Alloc,
@@ -309,13 +337,13 @@ const Store = struct {
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
         const a = arena.allocator();
-        var args = std.mem.tokenizeAny(u8, command, " \t\r\n");
+        var args = Fields{ .rest = try a.dupe(u8, command) };
         const op = args.next() orelse return error.BadControl;
         if (std.mem.eql(u8, op, "refresh") and args.next() == null) return s.refresh();
         const target = args.next() orelse return error.BadControl;
         const current = s.current.?;
         if (std.mem.eql(u8, op, "save")) {
-            if (!@import("post9p.zig").validName(target) or target[0] == '.' or std.mem.findScalar(u8, target, ':') != null or
+            if (!Registry.valid(target) or
                 std.ascii.eqlIgnoreCase(target, std.fs.path.basename(s.path))) return error.BadMailboxName;
             const id = try number(args.next() orelse return error.BadControl);
             if (args.next() != null) return error.BadControl;
@@ -422,7 +450,9 @@ const Registry = struct {
     fn control(ctx: *anyopaque, command: Str) anyerror!void {
         const conn: *Connection = @ptrCast(@alignCast(ctx));
         const r = conn.registry;
-        var args = std.mem.tokenizeAny(u8, command, " \t\r\n");
+        const copy = try r.a.dupe(u8, command);
+        defer r.a.free(copy);
+        var args = Fields{ .rest = copy };
         const op = args.next() orelse return error.BadControl;
         const target = args.next() orelse return error.BadControl;
         try r.mutex.lock(r.io);

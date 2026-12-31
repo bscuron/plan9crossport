@@ -372,3 +372,17 @@ creation. On a two-column display the second tag wraps and the pointer
 ends at (495,100). With `-b` in either editor, typing x after the first
 `cons` write appends x to +Errors. The X11 filter fixture now selects
 the intended client again before running its next command.
+
+### KEY-03 selection and diagnostics
+
+With neighbouring files `water` and `walk`, selecting `bad` in `wabad`
+and pressing Insert left `wa` and listed both choices in the global
+`+Errors` window. The port used to leave the selection and write to
+the source directory's error window. The same selection in
+`wabadother` now leaves `waother` without opening a new window.
+Selecting `bad` in `watbad` completed to `water ` and one Undo restored
+and selected `bad`. A nonexistent directory now reports
+`error attempting completion: No such file or directory` in both.
+For an empty directory plan9port printed OpenBSD's
+`Undefined error: 0`. The port reports `empty directory` for that
+case because there is no system error to translate.

@@ -36,15 +36,19 @@ fn look(a: Allocator, io: Io, root: Str, args: Args, out: *Io.Writer) !u8 {
         return 1;
     }
     const path = try std.fs.path.join(a, &.{ root, "man", "lookman.index" });
-    const data = try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+    const data = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        for (keys.items) |_| std.debug.print("look: can't open {s}\n", .{path});
+        return 1;
+    };
     var pages: Pages = .empty;
     for (keys.items, 0..) |key, i| {
         var next: Pages = .empty;
         var lines = std.mem.tokenizeScalar(u8, data, '\n');
         while (lines.next()) |line| {
             if (!std.mem.startsWith(u8, line, key)) continue;
-            const pair = std.mem.cutScalarLast(u8, line, '\t') orelse continue;
-            if (i == 0 or pages.contains(pair[1])) try next.put(a, pair[1], {});
+            const name = if (std.mem.cutScalarLast(u8, line, '\t')) |parts| parts[1] else line;
+            if (i == 0 or pages.contains(name)) try next.put(a, name, {});
         }
         pages = next;
     }
@@ -53,8 +57,19 @@ fn look(a: Allocator, io: Io, root: Str, args: Args, out: *Io.Writer) !u8 {
             return std.mem.lessThan(u8, x, y);
         }
     }.less);
-    for (pages.keys()) |name| {
-        const pair = std.mem.cutScalarLast(u8, std.fs.path.basename(name), '.') orelse continue;
+    for (pages.keys()) |entry| {
+        // Strip only numeric manN directory prefixes, as lookman's sed does.
+        var name = entry;
+        if (std.mem.cutLast(u8, entry, "/man/man")) |parts| {
+            if (std.mem.findScalar(u8, parts[0], '/')) |first| {
+                const n = std.mem.findNone(u8, parts[1], "0123456789") orelse parts[1].len;
+                if (n < parts[1].len and parts[1][n] == '/') name = try std.mem.concat(a, u8, &.{ entry[0..first], parts[1][n + 1 ..] });
+            }
+        }
+        const pair = std.mem.cutScalarLast(u8, name, '.') orelse {
+            try out.print("{s}\n", .{name});
+            continue;
+        };
         try out.print("man {s} {s} # {s}({s})\n", .{ pair[1], pair[0], pair[0], pair[1] });
     }
     // The reference rc script exits with the nonempty status string "0".
@@ -108,6 +123,47 @@ fn preview(io: Io, a: Allocator, env: *const Env, root: Str, path: Str, view: Vi
     }
 }
 
+const Section = struct {
+    path: Str,
+    index: Str,
+};
+
+fn sectionDirs(io: Io, a: Allocator, root: Str) !Pages {
+    var dirs: Pages = .empty;
+    var dir = Io.Dir.cwd().openDir(io, try std.fs.path.join(a, &.{ root, "man" }), .{ .iterate = true }) catch return dirs;
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.name.len <= 3 or !std.mem.startsWith(u8, entry.name, "man")) continue;
+        if (entry.kind != .directory) {
+            const stat = dir.statFile(io, entry.name, .{}) catch continue;
+            if (stat.kind != .directory) continue;
+        }
+        try dirs.put(a, try a.dupe(u8, entry.name[3..]), {});
+    }
+    return dirs;
+}
+
+fn localPages(a: Allocator, io: Io, dir: Str, word: Str, pages: *Pages) !bool {
+    var home = Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return false;
+    defer home.close(io);
+    var it = home.iterate();
+    var found = false;
+    while (try it.next(io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, word) or entry.kind == .directory) continue;
+        const ext = entry.name[word.len..];
+        if (ext.len < 2 or ext[0] != '.' or !std.ascii.isDigit(ext[1])) continue;
+        try pages.put(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, entry.name }), {});
+        found = true;
+    }
+    return found;
+}
+
+fn usage() u8 {
+    std.debug.print("Usage: man [-hnpPtw] [0-9] [0-9] ... [--] name1 name2 ...\n", .{});
+    return 1;
+}
+
 pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -115,12 +171,14 @@ pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, 
     const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
     if (search) return look(a, io, root, argv, out);
     var args = argv;
-    var sections: [10]bool = @splat(false);
-    var specified = false;
+    const available = try sectionDirs(io, a, root);
+    var sections: Pages = .empty;
     var view: View = .terminal;
     while (args.len != 0) {
         const arg = args[0];
-        if (std.mem.eql(u8, arg, "-w")) view = .paths else if (std.mem.eql(u8, arg, "-n")) {
+        if (available.contains(arg)) {
+            try sections.put(a, arg, {});
+        } else if (std.mem.eql(u8, arg, "-w")) view = .paths else if (std.mem.eql(u8, arg, "-n")) {
             view = .terminal;
         } else if (std.mem.eql(u8, arg, "-t")) {
             view = .typeset;
@@ -130,50 +188,52 @@ pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, 
             view = .page;
         } else if (std.mem.eql(u8, arg, "-h")) {
             view = .html;
-        } else if (arg.len == 1 and std.mem.findScalar(u8, "134789", arg[0]) != null) {
-            sections[arg[0] - '0'] = true;
-            specified = true;
         } else if (std.mem.eql(u8, arg, "--")) {
             args = args[1..];
+            if (args.len == 0) return 1;
             break;
-        } else break;
+        } else if (std.mem.startsWith(u8, arg, "-")) return usage() else break;
         args = args[1..];
     }
-    if (args.len == 0) return error.Usage;
+    if (args.len == 0) return usage();
+    if (sections.count() == 0) for (available.keys()) |sec| {
+        if (std.ascii.isDigit(sec[0])) try sections.put(a, sec, {});
+    };
     var pages: Pages = .empty;
-    var indexes: [10]?Str = @splat(null);
-    for ("134789") |sec| {
-        const i = sec - '0';
-        if (specified and !sections[i]) continue;
-        const path = try std.fmt.allocPrint(a, "{s}/man/man{c}/INDEX", .{ root, sec });
-        indexes[i] = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch continue;
+    const indexes = try a.alloc(Section, sections.count());
+    for (sections.keys(), indexes) |sec, *entry| {
+        const dir = try std.fmt.allocPrint(a, "{s}/man/man{s}", .{ root, sec });
+        const path = try std.fmt.allocPrint(a, "{s}/INDEX", .{dir});
+        entry.* = .{ .path = dir, .index = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch "" };
     }
     for (args) |word| {
         var pattern = try @import("regexp.zig").Matcher.init(a, try std.fmt.allocPrint(a, "^{s} ", .{word}), .{});
         var found = false;
-        for (indexes, 0..) |index, i| {
-            var lines = std.mem.tokenizeScalar(u8, index orelse continue, '\n');
+        for (indexes) |section| {
+            var lines = std.mem.tokenizeScalar(u8, section.index, '\n');
             while (lines.next()) |line| {
                 if (!try pattern.matches(line)) continue;
                 const pair = std.mem.cutScalar(u8, line, ' ') orelse continue;
-                try pages.put(a, try std.fmt.allocPrint(a, "{s}/man/man{d}/{s}", .{ root, i, pair[1] }), {});
+                try pages.put(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ section.path, pair[1] }), {});
                 found = true;
             }
         }
         // Some local manuals are installed without rebuilding INDEX.
         if (!found and std.fs.path.basename(word).len == word.len) {
-            for ("134789") |sec| {
-                if (specified and !sections[sec - '0']) continue;
-                const path = try std.fmt.allocPrint(a, "{s}/man/man{c}/{s}.{c}", .{ root, sec, word, sec });
-                Io.Dir.cwd().access(io, path, .{}) catch continue;
-                try pages.put(a, path, {});
-                found = true;
+            for (indexes) |section| {
+                if (try localPages(a, io, section.path, word, &pages)) found = true;
             }
         }
         if (!found) std.debug.print("man: no manual page {s}\n", .{word});
     }
     std.mem.sort(Str, pages.keys(), {}, order);
+    var any = false;
     for (pages.keys()) |page| {
+        Io.Dir.cwd().access(io, page, .{}) catch |err| {
+            std.debug.print("ls: {s}: {s}\n", .{ page, @import("metadata.zig").errorText(err) });
+            continue;
+        };
+        any = true;
         if (view == .paths) try out.print("{s}\n", .{page}) else {
             var per_page = std.heap.ArenaAllocator.init(alloc);
             defer per_page.deinit();
@@ -189,7 +249,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, 
             try @import("troff.zig").formatManual(io, pa, root, prepared, out, mode, true);
         }
     }
-    return @intFromBool(pages.count() == 0);
+    return @intFromBool(!any);
 }
 
 test "manual section order puts the base page before extensions" {

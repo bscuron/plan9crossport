@@ -34,6 +34,33 @@ with fixture["private_display"](root) as (screen, env, cwd):
         return sp.check_output([bin_dir / "9p", "read", "acme/" + leaf],
                                cwd=cwd, env=env, timeout=4).decode()
 
+    def test_quote():
+        start("9", "Mail")
+        wait_for(lambda: "Mail/mbox/" in read("index"), "mailbox startup")
+        wait_for(lambda: read("2/body").startswith("2/"), "message listing")
+        time.sleep(.2)
+        shot = screen.snapshot("listing")
+        top = max(y for y in range(22, 600) if shot.color(775, y) == "ffffea"
+                  and shot.color(775, y-1) != "ffffea")
+        screen.click(3, 21, top + 6)
+        wait_for(lambda: "Mail/mbox/2/" in read("index"), "message open")
+        wait_for(lambda: "sample 2" in read("3/body"), "message body")
+        pos = read("3/body").index("sample")
+        for leaf, data in (("addr", f"#{pos},#{pos+6}".encode()), ("ctl", b"dot=addr\nshow\n")):
+            sp.run([bin_dir / "9p", "write", "acme/3/" + leaf],
+                   input=data, cwd=cwd, env=env, check=True, timeout=4)
+        for n in (1, 2):
+            time.sleep(.25)
+            shot = screen.snapshot("quote-" + str(n))
+            tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
+                    and shot.color(775, y-1) != "eaffff"]
+            screen.click(2, 20 + read("3/tag").index("Q")*9, tags[2]+7)
+            wait_for(lambda: "Mail/mbox/QReply1" in read("index"), "missing quoted reply")
+            expected = "To: joe@example.invalid\nSubject: Re: Demo 2\n\n" + "> sample\n" * n
+            wait_for(lambda: read("4/body") == expected, "quoted text or draft reuse")
+        check(read("index").count("QReply") == 1, "extra draft")
+        print("Mail selected text quote and draft reuse passed")
+
     def test_multi():
         start("9", "Mail")
         wait_for(lambda: "Mail/mbox/" in read("index"), "mailbox startup")
@@ -80,6 +107,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
         mailbox("stored", "stored")
         check(subject("stored") == b"Saved 1", "Mail closed shared store")
         rootctl(b"close stored")
+        stored = stored.rename(cwd / "user's mail")
         mailbox("archive", str(stored), "archive")
         check(not subject("archive"), "Mail left its private alias open")
         mailbox("mbox-0", str(stored), "mbox")
@@ -246,6 +274,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "quote":
+            test_quote()
+            sys.exit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "multi":
             test_multi()
             sys.exit(0)
