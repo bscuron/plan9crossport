@@ -16,7 +16,7 @@ cleanup() {
         fi
     done
     rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
-        "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac \
+        "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac "$tmp"/dated.vac \
         "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena \
         "$tmp"/index.sock "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
     rmdir "$tmp"
@@ -69,6 +69,11 @@ grep -q '^0 data bytes written, [1-9]' list
 cmp payload out
 "$nine" vac -qd archive.vac -s payload >out 2>list
 grep -q '^0 files, 1 files skipped' list
+"$nine" vac -a dated.vac payload
+"$nine" vac -a dated.vac dump
+"$nine" unvac -t dated.vac >out
+grep -q '/payload$' out
+grep -q '/dump$' out
 "$nine" venti/copy -m "$venti" "$dst" "$(cat archive.vac)"
 "$nine" unvac -c -h "$dst" archive.vac >out
 cmp payload out

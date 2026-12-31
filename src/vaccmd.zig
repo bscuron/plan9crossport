@@ -352,6 +352,103 @@ const Create = struct {
     }
 };
 
+// A dated archive reuses the older snapshots by reference. Only the
+// directory for this year and the top level need to be rebuilt.
+const Series = struct {
+    years: vac.Builder,
+    days: vac.Builder,
+    year: [4]u8,
+    today: [4]u8,
+    stamp: u32,
+    prev: vt.Score = @splat(0),
+    prior: ?vac.Pair = null,
+    qid: u64 = 0,
+
+    fn open(io: Io, a: Alloc, client: *vt.Client, zone: ?Str, path: Str, size: u32) !Series {
+        const stamp = Io.Timestamp.now(io, .real).toSeconds();
+        const now = @import("calendar.zig").Civil.localTime(io, zone, stamp);
+        const link: ?vt.Score = archiveScore(io, path) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        const archive = if (link) |score| try vac.Archive.open(a, client, score) else null;
+        const b = vac.Builder{ .a = a, .client = client, .blocksize = if (archive) |old| old.blocksize else size };
+        var s = Series{ .years = b, .days = b, .stamp = @intCast(stamp), .today = undefined, .year = undefined };
+        errdefer s.deinit();
+        _ = try std.fmt.bufPrint(&s.year, "{d:0>4}", .{@as(u32, @intCast(now.year))});
+        _ = try std.fmt.bufPrint(&s.today, "{d:0>2}{d:0>2}", .{ now.month, now.day });
+        if (archive) |old| {
+            s.prev = link.?;
+            s.qid = old.maxqid;
+            var it = try vac.Iterator.init(a, client, old.pair);
+            defer it.deinit();
+            var newest: u16 = 0;
+            var latest: ?vac.Pair = null;
+            var current: ?vac.Pair = null;
+            while (try it.next()) |item| {
+                const name = item.dir.name;
+                if (eq(name, &s.year)) {
+                    current = item.children orelse return error.BadYear;
+                } else try s.years.add(item.dir, item.data, if (item.children) |pair| pair.meta else null);
+                if (name.len != 4 or item.children == null) continue;
+                const n = std.fmt.parseInt(u16, name, 10) catch continue;
+                if (n >= 1900 and n > newest) {
+                    newest = n;
+                    latest = item.children;
+                }
+            }
+            if (current) |pair| try s.copyDays(pair, true, newest == now.year);
+            if (newest != now.year) if (latest) |pair| try s.copyDays(pair, false, true);
+        }
+        return s;
+    }
+    fn deinit(s: *Series) void {
+        s.years.deinit();
+        s.days.deinit();
+    }
+    fn copyDays(s: *Series, dir: vac.Pair, copy: bool, select: bool) !void {
+        var it = try vac.Iterator.init(s.days.a, s.days.client, dir);
+        defer it.deinit();
+        var rank: u64 = 0;
+        while (try it.next()) |item| {
+            if (copy) try s.days.add(item.dir, item.data, if (item.children) |pair| pair.meta else null);
+            const name = item.dir.name;
+            if (!select or item.children == null or name.len < 4) continue;
+            const day = std.fmt.parseInt(u16, name[0..4], 10) catch continue;
+            if (day < 100 or day > 1231) continue;
+            var n: u32 = 0;
+            if (name.len != 4) {
+                if (name.len < 6 or name[4] != '.' or name[5] == '0') continue;
+                n = std.fmt.parseInt(u32, name[5..], 10) catch continue;
+            }
+            const number = @as(u64, day) << 32 | n;
+            if (number > rank) {
+                rank = number;
+                s.prior = item.children;
+            }
+        }
+    }
+    fn folder(s: *Series, x: *Create, name: Str) !vac.Dir {
+        x.qid = try std.math.add(u64, x.qid, 1);
+        return .{ .name = name, .index = 0, .uid = x.user, .gid = x.user, .mode = vac.directory | 0o555, .mtime = s.stamp, .ctime = s.stamp, .atime = s.stamp, .qid = x.qid };
+    }
+    fn publish(s: *Series, x: *Create, root: *vac.Builder) !vt.Score {
+        var buf: [16]u8 = undefined;
+        var name: Str = &s.today;
+        var n: u32 = 0;
+        while (s.days.names.contains(name)) {
+            n = try std.math.add(u32, n, 1);
+            name = try std.fmt.bufPrint(&buf, "{s}.{d}", .{ &s.today, n });
+        }
+        if (x.verbose) std.debug.print("archive {s}/{s}\n", .{ &s.year, name });
+        const day = try root.finish();
+        try s.days.add(try s.folder(x, name), day.data, day.meta);
+        const year = try s.days.finish();
+        try s.years.add(try s.folder(x, &s.year), year.data, year.meta);
+        return s.years.publish(try std.math.add(u64, x.qid, 1), s.prev);
+    }
+};
+
 fn blockSize(raw: Str) !u32 {
     const k = std.mem.endsWith(u8, raw, "k") or std.mem.endsWith(u8, raw, "K");
     const n = try std.fmt.parseInt(u32, raw[0 .. raw.len - @intFromBool(k)], 10);
@@ -363,6 +460,7 @@ fn blockSize(raw: Str) !u32 {
 pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var host = env.get("venti");
+    var dated: ?Str = null;
     var diff: ?Str = null;
     var merge = false;
     var quick = false;
@@ -384,12 +482,13 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
             's' => stats = true,
             'm' => merge = true,
             'q' => quick = true,
-            'h', 'i', 'f', 'b', 'x', 'e', 'd' => {
+            'h', 'i', 'f', 'b', 'x', 'e', 'd', 'a' => {
                 const v = try value(arg[end..], &args);
                 switch (flag) {
                     'h' => host = v,
                     'i' => input = v,
                     'f' => scorefile = v,
+                    'a' => dated = v,
                     'd' => diff = v,
                     'e' => try rules.add(v, false),
                     'x' => {
@@ -405,18 +504,25 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
         };
     }
     if (args.len == 0 and input == null) return error.Usage;
+    if (dated != null) {
+        if (scorefile != null or diff != null) return error.Usage;
+        scorefile = dated;
+    }
     var session: vt.Session = undefined;
     try session.connect(io, host orelse return error.NoVentiAddress);
     defer session.close(io);
     session.client.debug = debug;
+    var series = if (dated) |path| try Series.open(io, a, &session.client, env.get("timezone"), path, size) else null;
+    defer if (series) |*s| s.deinit();
+    if (series) |*s| size = s.years.blocksize;
     var root = vac.Builder{ .a = a, .client = &session.client, .blocksize = size };
     defer root.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     const prev: vt.Score = if (diff) |path| try archiveScore(io, path) else @splat(0);
-    const prior = try previous(scratch, root.client, if (diff != null) try vac.Pair.open(root.client, prev) else null);
-    var x = Create{ .merge = merge, .quick = quick, .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
+    const prior = try previous(scratch, root.client, if (series) |*s| s.prior else if (diff != null) try vac.Pair.open(root.client, prev) else null);
+    var x = Create{ .qid = if (series) |*s| s.qid else 0, .merge = merge, .quick = quick, .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
     if (input) |name| {
         if (!vac.validName(name)) return error.BadName;
         var reader = Io.File.stdin().readerStreaming(io, &.{});
@@ -428,7 +534,7 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
         x.bytes += e.size;
     }
     for (args) |path| try x.add(&root, path, 0, prior);
-    const link = try root.publish(try std.math.add(u64, x.qid, 1), prev);
+    const link = if (series) |*s| try s.publish(&x, &root) else try root.publish(try std.math.add(u64, x.qid, 1), prev);
     var buf: [45]u8 = undefined;
     const line = try std.fmt.bufPrint(&buf, "vac:{x}\n", .{&link});
     if (scorefile) |path| {
