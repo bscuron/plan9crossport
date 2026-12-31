@@ -172,7 +172,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
 | `src/cmd/fossil` | 49 | Partial (conf, last and flfmt fresh filesystems, VAC imports and hybrid Plan 9 ISO layouts on regular images, disk records, block labels and read-only flchk epoch, reachability and directory checks. Fossil 9P on stdio or a namespace socket with local writes, fsys check and vac export. Offline create, remove, wstat, snap and snapclean for local epochs, synchronous snap -a to Venti. Interactive console with stat, df, epoch, sync, unconfig and block and label inspection. Scheduled snapshots, cleanup and archiving on writable services. Concurrent console and 9P service with halt, unhalt and live Venti reconnection. Graphical view of local images and VAC roots) |
 | `src/cmd/freq.c` | 1 | Partial |
-| `src/cmd/fsize.c` | 1 | Partial |
+| `src/cmd/fsize.c` | 1 | Partial (Link lengths, dangling links, missing paths and original exit status tested against Plan9port) |
 | `src/cmd/getflags.c` | 1 | Partial |
 | `src/cmd/grap` | 15 | Partial (numeric series, frames, labels, linear and logarithmic axes, ticks, grids, drawing and pic output. Loops, branches and copy thru supported. Named coordinate systems, independent series, arithmetic and geometric tick iterators, numeric format strings and grid labels. Multi-string styles, label shifts and numeric sprintf. Combined tick lists, per-list directions and grid styles, and side-specific label suppression. print, declaration-only graphs, marker formats and frame defaults across graphs. Full statement grammar and diagnostics pending) |
 | `src/cmd/graph` | 5 | Partial (streamed grid marks, linked color palettes and overlays. Empty input uses deterministic zero bounds. Malformed values may differ) |
@@ -197,12 +197,12 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. map feature wrapper, MAPPROG override and track symbols. mapdemo timed course and offscreen frames. Optional world shoreline data absent upstream, grids shown without it. Some clipping and syntax cases pending) |
 | `src/cmd/md5sum.c` | 1 | Partial |
 | `src/cmd/mk` | 33 | Partial (serial file and pattern rules, parallel jobs, archives, regex rules and some flags pending) |
-| `src/cmd/mkdir.c` | 1 | Partial |
+| `src/cmd/mkdir.c` | 1 | Partial (Parent creation, usage and existing directory diagnostics compared on OpenBSD) |
 | `src/cmd/mkfile` | 1 | Partial (Zig command registry and multicall install. Legacy generator rules pending) |
 | `src/cmd/mnihongo` | 4 | Partial (ditroff Jp glyph masks using the packaged bitmap font. Buffers stdin, successful output exits 0 vs rebuilt disabled C filter exiting 1) |
 | `src/cmd/mntgen.c` | 1 | Partial (foreground namespace service, no native mount) |
 | `src/cmd/mpm` | 12 | Partial (auxpm single-column composition, floating blocks, column balancing and debugging pending) |
-| `src/cmd/mtime.c` | 1 | Partial |
+| `src/cmd/mtime.c` | 1 | Partial (Symlink timestamps, dangling links and continued output after missing paths tested against Plan9port) |
 | `src/cmd/namespace.c` | 1 | Partial (explicit namespace required on Windows) |
 | `src/cmd/ndb` | 22 | Partial (ndbquery, ndbipquery, ndbmkdb, ndbmkhash. Host generation and DNS commands pending) |
 | `src/cmd/netfiles` | 10 | Partial (netfileget, netfileput and netfilestat for named 9P services. Acme Netfiles agent supports plumbing, address selection, relative lookups, Get, Put, file creation and tag renaming. SFTP fallback pending) |
@@ -251,7 +251,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/tee.c` | 1 | Partial |
 | `src/cmd/test.c` | 1 | Partial |
 | `src/cmd/time.c` | 1 | Partial (uses host search path. Win32 process CPU counters verified under Wine. POSIX signal names match Plan 9 wait. Parent tolerates Ctrl-C while waiting. Core dump suffix pending) |
-| `src/cmd/touch.c` | 1 | Partial |
+| `src/cmd/touch.c` | 1 | Partial (Explicit timestamps, usage and missing-file diagnostics with -c compared on OpenBSD) |
 | `src/cmd/tpic` | 21 | Partial (TeX layout backend, labels, shapes, milliinch scaling, dashed strokes, dotted discs, .ps pen changes and zero-extent coordinates. Advanced pic syntax pending) |
 | `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
 | `src/cmd/troff` | 28 | Partial (UTF device output, terminal output, simple macros, strings, registers and nested line diversions, input, page and end traps. Terminal -man matches 303 installed pages with successful C runs. Terminal -ms supports pagination, running titles, abstracts, numbered headings, lists and displays. Advanced layout, footnotes, refilling diverted lines, and requests pending. Plain TeX and legacy suffix and digram hyphenation, .ha, .ht and .hw supported) |
