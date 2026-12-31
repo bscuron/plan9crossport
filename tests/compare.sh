@@ -330,6 +330,20 @@ compare tail -c 5
 compare tail -c+1024
 compare tail -1b src/main.zig
 compare tail -r src/main.zig
+compare tail -n010 src/main.zig
+compare tail -n0x10 src/main.zig
+compare tail -1rr src/main.zig
+compare tail -c2147483648
+compare tail -n2 -c3
+compare tail -1cr
+compare tail "$tmp/missing"
+# Cover the source's backward block boundary and a line spanning several blocks.
+awk 'BEGIN {printf "z\n"; for (i=0; i<8191; i++) printf "m"}' > "$tmp/lines"
+compare tail -1 "$tmp/lines"
+printf '\n\n' >> "$tmp/lines"
+awk 'BEGIN { for (i=0; i<32769; i++) printf "m"; printf "\nlast" }' >> "$tmp/lines"
+compare tail -r "$tmp/lines"
+compare tail -2r "$tmp/lines"
 cat src/main.zig | "$nine" tail -3 > "$tmp/got"
 "$ref/tail" -3 src/main.zig > "$tmp/ref"
 cmp "$tmp/ref" "$tmp/got"
