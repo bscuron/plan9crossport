@@ -238,6 +238,7 @@ const Formatter = struct {
     fill: bool = true,
     hy: u8 = 1,
     no_break: bool = false,
+    inner_gap: i64 = 0,
     manual_pages: bool = false,
     patterns: @import("troff/hyphen.zig") = .{},
     adjust: Adjust = .both,
@@ -626,7 +627,8 @@ const Formatter = struct {
         f.word.clearRetainingCapacity();
     }
     fn add(f: *Formatter, code: Str, special: bool) !void {
-        try f.word.append(f.d.a, .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special) });
+        try f.word.append(f.d.a, .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special), .gap = f.inner_gap });
+        f.inner_gap = 0;
     }
     fn text(f: *Formatter, input: Str) !void {
         var s = input;
@@ -687,8 +689,7 @@ const Formatter = struct {
                     },
                     '&', '{', '}', '/', 'u', 'd' => {},
                     ' ', '0', '|', '^' => {
-                        try f.appendWord();
-                        f.pending += switch (c) {
+                        f.inner_gap += switch (c) {
                             ' ' => try f.d.width(f.style, " ", false),
                             '0' => try f.d.width(f.style, "0", false),
                             '|' => if (f.terminal()) @as(i64, 0) else @divTrunc(f.style.size * 10, 6),
@@ -713,12 +714,14 @@ const Formatter = struct {
             s = s[rune.width..];
         }
         try f.appendWord();
+        const tail_gap = f.inner_gap;
+        f.inner_gap = 0;
         if (!f.fill or f.center > 0) {
             try f.flush(false);
             if (f.center > 0) f.center -= 1;
         } else {
             const sentence = std.mem.trimEnd(u8, input, "\")]*'");
-            f.pending = (try f.d.width(f.style, " ", false)) * (if (sentence.len > 0 and std.mem.findScalar(u8, ".!?", sentence[sentence.len - 1]) != null) @as(i64, 2) else 1);
+            f.pending = tail_gap + (try f.d.width(f.style, " ", false)) * (if (sentence.len > 0 and std.mem.findScalar(u8, ".!?", sentence[sentence.len - 1]) != null) @as(i64, 2) else 1);
         }
     }
     fn setString(f: *Formatter, key: Str, v: Str, append: bool) !void {
