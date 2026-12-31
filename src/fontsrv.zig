@@ -1,0 +1,360 @@
+// Serve Plan 9 font descriptors and generated 32-rune subfonts.
+const std = @import("std");
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const Env = std.process.Environ.Map;
+const Args = []const [:0]const u8;
+const draw = @import("draw.zig");
+const mem = @import("memdraw.zig");
+const font = @import("font.zig");
+const lib = @import("lib9p.zig");
+const p = @import("ninep.zig");
+const Msg = p.Message;
+const sizes = [_]u8{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 28 };
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+const Face = struct {
+    name: Str,
+    source: font.Font,
+    blocks: []const u21,
+    fn init(a: Alloc, name: Str, source: font.Font) !Face {
+        var map = std.StaticBitSet(0x110000 / 32).empty;
+        for (source.ranges) |range| {
+            if (range.low > 0x10ffff) continue;
+            map.setRangeValue(.{ .start = range.low / 32, .end = @as(usize, @min(range.high, 0x10ffff)) / 32 + 1 }, true);
+        }
+        const blocks = try a.alloc(u21, map.count());
+        var iter = map.iterator(.{});
+        for (blocks) |*b| b.* = @intCast(iter.next().? * 32);
+        return .{ .name = name, .source = source, .blocks = blocks };
+    }
+    fn descriptor(f: *Face, w: *Io.Writer, size: i32) !void {
+        try w.print("{d:>11} {d:>11}\n", .{ size, scale(f.source.ascent, size, f.source.height) });
+        for (f.blocks) |lo| try w.print("0x{x:0>6} 0x{x:0>6} x{x:0>6}.bit\n", .{ lo, lo + 31, lo });
+    }
+    fn subfont(f: *Face, a: Alloc, w: *Io.Writer, size: i32, aa: bool, lo: u21) !void {
+        const height = f.source.height;
+        var glyphs: [32]?font.Glyph = undefined;
+        var table: [33 * 6]u8 = @splat(0);
+        var x: i32 = 0;
+        for (&glyphs, 0..) |*g, i| {
+            const ch = table[i * 6 ..];
+            std.mem.writeInt(u16, ch[0..2], @intCast(x), .little);
+            g.* = try f.source.glyphExact(lo + @as(u21, @intCast(i)));
+            const glyph = g.* orelse continue;
+            const top = scale(glyph.baseline + glyph.rect.min.y, size, height);
+            const bottom = scale(glyph.baseline + glyph.rect.max.y, size, height);
+            ch[2] = @intCast(std.math.clamp(top, 0, size));
+            ch[3] = @intCast(std.math.clamp(bottom, 0, size));
+            ch[4] = @bitCast(std.math.lossyCast(i8, scale(glyph.bearing, size, height)));
+            ch[5] = std.math.lossyCast(u8, @max(1, scale(glyph.advance, size, height)));
+            const width = glyph.rect.max.x - glyph.rect.min.x;
+            if (width != 0) x += @max(1, scale(width, size, height));
+            if (x > 65535) return error.BadSubfont;
+        }
+        std.mem.writeInt(u16, table[192..194], @intCast(x), .little);
+        var bits = try mem.Image.init(a, draw.Rect(0, 0, @max(1, x), size), if (aa) draw.GREY8 else draw.GREY1);
+        defer bits.deinit();
+        for (glyphs, 0..) |maybe, i| {
+            const g = maybe orelse continue;
+            const ch = table[i * 6 ..];
+            const start: i32 = std.mem.readInt(u16, ch[0..2], .little);
+            const end: i32 = std.mem.readInt(u16, ch[6..8], .little);
+            const top = scale(g.baseline + g.rect.min.y, size, height);
+            const bottom = scale(g.baseline + g.rect.max.y, size, height);
+            var y: i32 = ch[2];
+            while (y < ch[3]) : (y += 1) {
+                var px = start;
+                while (px < end) : (px += 1) {
+                    const steps: i32 = if (aa) 4 else 1;
+                    var sum: u32 = 0;
+                    for (0..@intCast(steps)) |sy| for (0..@intCast(steps)) |sx| {
+                        const u = sample(px - start, end - start, g.rect.max.x - g.rect.min.x, @intCast(sx), steps);
+                        const v = sample(y - top, bottom - top, g.rect.max.y - g.rect.min.y, @intCast(sy), steps);
+                        sum += g.image.rgba(draw.addpt(g.rect.min, draw.Pt(u, v))) >> 24;
+                    };
+                    bits.put(draw.Pt(px, y), if (aa) (sum + 8) / 16 else @intFromBool(sum >= 128));
+                }
+            }
+        }
+        try w.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ if (aa) @as(Str, "k8") else "k1", 0, 0, bits.r.max.x, size });
+        try w.writeAll(bits.data);
+        try w.print("{d:>11} {d:>11} {d:>11} ", .{ 32, size, scale(f.source.ascent, size, height) });
+        try w.writeAll(&table);
+    }
+};
+fn scale(value: i32, size: i32, height: i32) i32 {
+    return @divFloor(value * size + @divTrunc(height, 2), height);
+}
+fn sample(i: i32, n: i32, source: i32, offset: i32, steps: i32) i32 {
+    return @intCast(@divTrunc(((@as(i64, i) * steps + offset) * 2 + 1) * source, 2 * n * steps));
+}
+const Kind = enum(u4) { root, face, size, descriptor, subfont };
+const Path = struct {
+    kind: Kind = .root,
+    face: u16 = 0,
+    size: u8 = 0,
+    aa: bool = false,
+    lo: u21 = 0,
+    fn isDir(path: Path) bool {
+        return @backingInt(path.kind) < 3;
+    }
+    fn qid(path: Path) p.Qid {
+        return .{ .kind = if (path.isDir()) 128 else 0, .path = @as(u64, @backingInt(path.kind)) | (@as(u64, path.face) << 4) | (@as(u64, path.size) << 20) | (@as(u64, @intFromBool(path.aa)) << 28) | (@as(u64, path.lo / 32) << 29) };
+    }
+    fn stat(path: Path, faces: []Face, buf: *[16]u8) p.Stat {
+        const name: Str = switch (path.kind) {
+            .root => "/",
+            .face => faces[path.face].name,
+            .size => std.fmt.bufPrint(buf, "{d}{s}", .{ path.size, if (path.aa) @as(Str, "a") else "" }) catch unreachable,
+            .descriptor => "font",
+            .subfont => std.fmt.bufPrint(buf, "x{x:0>6}.bit", .{path.lo}) catch unreachable,
+        };
+        return .{ .qid = path.qid(), .name = name, .uid = "font", .gid = "font", .mode = if (path.isDir()) 0x80000000 | 0o555 else 0o444, .length = if (path.kind == .descriptor) 24 + 30 * faces[path.face].blocks.len else 0 };
+    }
+    fn walk(path: Path, faces: []Face, name: Str) !Path {
+        if (!path.isDir()) return error.NotDir;
+        if (eq(name, ".")) return path;
+        if (eq(name, "..")) return if (path.kind == .size) .{ .kind = .face, .face = path.face } else .{};
+        switch (path.kind) {
+            .root => for (faces, 0..) |f, i| {
+                if (eq(name, f.name)) return .{ .kind = .face, .face = @intCast(i) };
+            },
+            .face => {
+                const aa = std.mem.endsWith(u8, name, "a");
+                const n = try std.fmt.parseInt(u8, name[0 .. name.len - @as(usize, @intFromBool(aa))], 10);
+                if (n != 0) return .{ .kind = .size, .face = path.face, .size = n, .aa = aa };
+            },
+            .size => {
+                var dest = path;
+                if (eq(name, "font")) {
+                    dest.kind = .descriptor;
+                    return dest;
+                }
+                if (name.len == 11 and name[0] == 'x' and eq(name[7..], ".bit")) {
+                    dest.lo = try std.fmt.parseInt(u21, name[1..7], 16);
+                    dest.kind = .subfont;
+                    if (std.mem.findScalar(u21, faces[path.face].blocks, dest.lo) != null) return dest;
+                }
+            },
+            else => unreachable,
+        }
+        return error.FileNotFound;
+    }
+    fn write(path: Path, faces: []Face, a: Alloc, w: *Io.Writer) !void {
+        switch (path.kind) {
+            .descriptor => try faces[path.face].descriptor(w, path.size),
+            .subfont => try faces[path.face].subfont(a, w, path.size, path.aa, path.lo),
+            else => {
+                var listing = Directory{ .path = path, .faces = faces };
+                var i: usize = 0;
+                while (listing.next(i)) |s| : (i += 1) try w.print("{s}{s}\n", .{ s.name, if (s.qid.kind != 0) @as(Str, "/") else "" });
+            },
+        }
+    }
+};
+const Directory = struct {
+    path: Path,
+    faces: []Face,
+    buf: [16]u8 = undefined,
+    fn next(d: *Directory, i: usize) ?p.Stat {
+        var child = d.path;
+        switch (d.path.kind) {
+            .root => {
+                if (i >= d.faces.len) return null;
+                child.kind = .face;
+                child.face = @intCast(i);
+            },
+            .face => {
+                if (i / 2 >= sizes.len) return null;
+                child.kind = .size;
+                child.size = sizes[i / 2];
+                child.aa = i % 2 == 1;
+            },
+            .size => {
+                const blocks = d.faces[child.face].blocks;
+                if (i > blocks.len) return null;
+                child.kind = if (i == 0) .descriptor else .subfont;
+                if (i > 0) child.lo = blocks[i - 1];
+            },
+            else => return null,
+        }
+        return child.stat(d.faces, &d.buf);
+    }
+};
+const Host = struct {
+    io: Io,
+    a: Alloc,
+    faces: []Face,
+    mutex: Io.Mutex = .init,
+    debug: bool = false,
+    fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
+        var s = Session{ .h = h };
+        defer s.reset();
+        try lib.serve(h.io, in, out, .{ .mutex = &h.mutex, .debug_name = if (h.debug) "fontsrv" else null }, &s, Session.dispatch);
+    }
+};
+const Fid = struct {
+    path: Path = .{},
+    dir: ?lib.DirReader = null,
+    data: ?[]u8 = null,
+    fn release(f: Fid, a: Alloc) void {
+        if (f.data) |d| a.free(d);
+    }
+};
+fn failure(s: Str) Msg {
+    return .{ .kind = .Rerror, .ename = s };
+}
+const Session = struct {
+    h: *Host,
+    fids: std.AutoHashMapUnmanaged(u32, Fid) = .empty,
+    limit: u32 = lib.max_frame,
+    buf: [lib.max_frame]u8 = undefined,
+    fn reset(s: *Session) void {
+        var it = s.fids.valueIterator();
+        while (it.next()) |f| f.release(s.h.a);
+        s.fids.deinit(s.h.a);
+        s.fids = .empty;
+    }
+    fn dispatch(s: *Session, t: *const Msg, _: Io) !Msg {
+        const a = s.h.a;
+        const faces = s.h.faces;
+        switch (t.kind) {
+            .Tversion => {
+                s.reset();
+                if (t.msize <= 24 or !std.mem.startsWith(u8, t.version, "9P2000")) return failure("unknown 9P version");
+                s.limit = @min(t.msize, lib.max_frame);
+                return .{ .kind = .Rversion, .msize = s.limit, .version = "9P2000" };
+            },
+            .Tauth => return failure("authentication not required"),
+            .Tflush => return .{ .kind = .Rflush },
+            .Tattach => {
+                if (s.fids.contains(t.fid)) return failure("duplicate fid");
+                try s.fids.put(a, t.fid, .{});
+                return .{ .kind = .Rattach, .qid = (Path{}).qid() };
+            },
+            else => {},
+        }
+        const f = s.fids.getPtr(t.fid) orelse return failure("unknown fid");
+        switch (t.kind) {
+            .Twalk => {
+                if (f.dir != null) return failure("walk of open file");
+                if (t.newfid != t.fid and s.fids.contains(t.newfid)) return failure("duplicate fid");
+                var r = Msg{ .kind = .Rwalk };
+                var path = f.path;
+                for (t.names[0..t.nwalk]) |name| {
+                    path = path.walk(faces, name) catch return if (r.nwalk == 0) failure("file not found") else r;
+                    r.qids[r.nwalk] = path.qid();
+                    r.nwalk += 1;
+                }
+                try s.fids.put(a, t.newfid, .{ .path = path });
+                return r;
+            },
+            .Tstat => {
+                var name: [16]u8 = undefined;
+                return .{ .kind = .Rstat, .stat = try f.path.stat(faces, &name).encode(&s.buf) };
+            },
+            .Topen => {
+                if (t.mode != 0 or f.dir != null) return failure("permission denied");
+                f.dir = .{};
+                return .{ .kind = .Ropen, .qid = f.path.qid() };
+            },
+            .Tread => {
+                if (f.dir == null) return failure("permission denied");
+                const count = @min(t.count, s.limit - 11);
+                if (f.path.isDir()) {
+                    var listing = Directory{ .path = f.path, .faces = faces };
+                    return .{ .kind = .Rread, .data = f.dir.?.read(t.offset, s.buf[0..count], &listing, Directory.next) catch return failure("bad offset") };
+                }
+                if (f.data == null) {
+                    var w = Io.Writer.Allocating.init(a);
+                    defer w.deinit();
+                    f.path.write(faces, a, &w.writer) catch return failure("cannot load font");
+                    f.data = try w.toOwnedSlice();
+                }
+                const data = f.data.?;
+                const offset: usize = @intCast(@min(data.len, t.offset));
+                return .{ .kind = .Rread, .data = data[offset..@min(data.len, offset + count)] };
+            },
+            .Tclunk, .Tremove => {
+                f.release(a);
+                _ = s.fids.remove(t.fid);
+                return if (t.kind == .Tclunk) .{ .kind = .Rclunk } else failure("permission denied");
+            },
+            else => return failure("permission denied"),
+        }
+    }
+};
+fn catalogue(io: Io, a: Alloc, root: Str) ![]Face {
+    var faces: std.ArrayList(Face) = .empty;
+    for ([_]struct { Str, Str }{
+        .{ "Fixed", "fixed/unicode.9x15.font" },        .{ "Fixed-Bold", "fixed/unicode.9x15B.font" },
+        .{ "Lucida", "luc/unicode.14.font" },           .{ "Lucida-Bold", "luc/latin1B.14.font" },
+        .{ "Lucida-Italic", "luc/latin1I.14.font" },    .{ "Lucida-Mono", "lucm/unicode.9.font" },
+        .{ "Lucida-Sans", "lucsans/unicode.13.font" },  .{ "Lucida-Sans-Bold", "lucsans/boldunicode.13.font" },
+        .{ "Times-Bold", "times/latin1.bold.10.font" }, .{ "Times-Roman", "times/latin1.7.font" },
+    }) |spec| {
+        const path = try std.fs.path.join(a, &.{ root, "font", spec[1] });
+        const source = font.Font.open(io, a, path) catch continue;
+        try faces.append(a, try Face.init(a, spec[0], source));
+    }
+    return faces.items;
+}
+pub fn run(io: Io, gpa: Alloc, user: Str, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var name: Str = "font";
+    var print: u32 = 0;
+    var debug = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        for (arg[1..], 2..) |flag, end| switch (flag) {
+            'D' => debug = true,
+            's' => {
+                name = try @import("services.zig").value(arg[end..], &args);
+                break;
+            },
+            'm' => return error.MountUnsupported,
+            'p' => print += 1,
+            else => return error.Usage,
+        };
+    }
+    if (args.len != @as(usize, @intFromBool(print > 0))) return error.Usage;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
+    const faces = try catalogue(io, a, root);
+    if (print > 0) {
+        var path = Path{};
+        var parts = std.mem.tokenizeScalar(u8, args[0], '/');
+        while (parts.next()) |part| path = try path.walk(faces, part);
+        if (print > 1) try out.writeByte(1);
+        try path.write(faces, a, out);
+        return 0;
+    }
+    var h = Host{ .io = io, .a = gpa, .faces = faces, .debug = debug };
+    try @import("post9p.zig").serve(io, gpa, user, env, name, &h, Host.session);
+    return 0;
+}
+
+test "font catalogue scales bitmap and grayscale blocks with packed metrics" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const faces = try catalogue(t.io, a, "src");
+    try t.expectEqual(10, faces.len);
+    for (faces) |*f| for ([_]bool{ false, true }) |aa| {
+        var w = Io.Writer.Allocating.init(a);
+        try f.subfont(a, &w.writer, 19, aa, 64);
+        const sf = try font.Subfont.load(a, w.written());
+        try t.expectEqual(if (aa) @as(u8, 8) else 1, sf.bits.depth);
+        try t.expectEqual(33 * 6, sf.table.len);
+        try t.expect(sf.table[11] > 0);
+        try t.expect(std.mem.max(u8, sf.bits.data) > 0);
+    };
+}

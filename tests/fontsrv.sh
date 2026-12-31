@@ -1,0 +1,28 @@
+#!/bin/sh
+# Compare the direct dump and 9P paths in a private namespace.
+set -eu
+nine=${NINE:-zig-out/bin/9}
+tmp=$(mktemp -d)
+pid=
+trap 'if test -n "$pid"; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi; rm -rf "$tmp"' EXIT
+export NAMESPACE="$tmp"
+"$nine" fontsrv -p . | grep -x 'Fixed/' >/dev/null
+"$nine" fontsrv -p Fixed | grep -x '19a/' >/dev/null
+"$nine" fontsrv -p Fixed/31a | grep -x 'x000040.bit' >/dev/null
+"$nine" fontsrv -p Fixed/31a/font | grep -x '0x000040 0x00005f x000040.bit' >/dev/null
+if "$nine" fontsrv -p Fixed/31a/x000041.bit 2>/dev/null; then exit 1; fi
+"$nine" fontsrv -s testfont &
+pid=$!
+i=0
+while ! test -S "$tmp/testfont"; do
+    i=$((i+1))
+    test "$i" -lt 80
+    sleep .05
+done
+"$nine" 9p ls testfont/Fixed/15 | grep -x 'font' >/dev/null
+for file in Fixed/15/font Fixed/15/x000040.bit Fixed/61a/x000040.bit Lucida/17a/x000020.bit Times-Roman/12/font; do
+    "$nine" fontsrv -p "$file" > "$tmp/file"
+    "$nine" 9p read "testfont/$file" > "$tmp/remote"
+    test -s "$tmp/file"
+    cmp "$tmp/file" "$tmp/remote"
+done
