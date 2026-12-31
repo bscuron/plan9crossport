@@ -7,7 +7,7 @@ const Point = @import("draw.zig").Point;
 const Drag = @import("riodrag.zig");
 const Frame = @This();
 
-pub const thickness = 4;
+thickness: u16 = 4,
 client: u32 = 0,
 outer: X.Rect = undefined,
 cursor: u32 = 0,
@@ -32,18 +32,17 @@ pub fn hide(f: *Frame, w: *Window) !void {
 pub fn leave(f: *Frame, w: *Window, id: u32) !void {
     if (id == strip(w)) try f.hide(w);
 }
-fn edge(r: X.Rect, p: Point) ?X.Rect {
+fn edge(r: X.Rect, p: Point, b: i32) ?X.Rect {
     const x = p.x - r.x;
     const y = p.y - r.y;
     if (x < 0 or x >= r.width or y < 0 or y >= r.height) return null;
-    const b = thickness;
     if (y < b or y >= r.height - b) return .{ .x = r.x, .y = if (y < b) r.y else r.y + r.height - b, .width = r.width, .height = b };
     if (x < b or x >= r.width - b) return .{ .x = if (x < b) r.x else r.x + r.width - b, .y = r.y + b, .width = b, .height = r.height - 2 * b };
     return null;
 }
 pub fn motion(f: *Frame, w: *Window, id: u32, r: X.Rect, p: Point) !void {
     if (id != strip(w)) {
-        const rect = edge(r, p) orelse return;
+        const rect = edge(r, p, f.thickness) orelse return;
         f.outer = r;
         f.client = id;
         try w.request(12, 0, &.{ strip(w), 0x6f, @bitCast(rect.x), @bitCast(rect.y), @intCast(@min(65535, rect.width)), @intCast(@min(65535, rect.height)), id, 0 }, "");
@@ -59,8 +58,8 @@ pub fn motion(f: *Frame, w: *Window, id: u32, r: X.Rect, p: Point) !void {
 test "edge input strips cover only the native border" {
     const t = @import("std").testing;
     const r = X.Rect{ .x = 40, .y = 90, .width = 570, .height = 410 };
-    try t.expect(edge(r, .{ .x = 44, .y = 94 }) == null);
-    try t.expect(edge(r, .{ .x = 610, .y = 430 }) == null);
-    try t.expectEqual(X.Rect{ .x = 40, .y = 90, .width = 570, .height = 4 }, edge(r, .{ .x = 42, .y = 92 }).?);
-    try t.expectEqual(X.Rect{ .x = 606, .y = 94, .width = 4, .height = 402 }, edge(r, .{ .x = 607, .y = 434 }).?);
+    try t.expect(edge(r, .{ .x = 44, .y = 94 }, 4) == null);
+    try t.expect(edge(r, .{ .x = 610, .y = 430 }, 4) == null);
+    try t.expectEqual(X.Rect{ .x = 40, .y = 90, .width = 570, .height = 4 }, edge(r, .{ .x = 42, .y = 92 }, 4).?);
+    try t.expectEqual(X.Rect{ .x = 606, .y = 94, .width = 4, .height = 402 }, edge(r, .{ .x = 607, .y = 434 }, 4).?);
 }
