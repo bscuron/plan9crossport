@@ -61,42 +61,64 @@ fn parse(argv: Args, decode: bool) !Options {
     return opts;
 }
 
+const max32 = std.math.maxInt(u32);
+const max16 = std.math.maxInt(u16);
+
 const Member = struct {
     name: Str,
-    offset: u32,
+    offset: u64,
     date: DosTime,
     dir: bool,
     readonly: bool,
     crc: u32 = 0,
-    size: u32 = 0,
-    compressed: u32 = 0,
+    size: u64 = 0,
+    compressed: u64 = 0,
+    wide: bool = false,
+
+    fn extraLen(m: Member, central: bool) u16 {
+        var len: u16 = if (m.wide) 16 else 0;
+        if (central and m.offset >= max32) len += 8;
+        return if (len == 0) 0 else len + 4;
+    }
 
     fn info(m: Member, w: *Io.Writer) !void {
         try w.writeInt(u32, m.crc, .little);
-        try w.writeInt(u32, m.compressed, .little);
-        try w.writeInt(u32, m.size, .little);
+        try w.writeInt(u32, if (m.wide) max32 else @intCast(m.compressed), .little);
+        try w.writeInt(u32, if (m.wide) max32 else @intCast(m.size), .little);
+    }
+    fn wideSizes(m: Member, w: *Io.Writer) !void {
+        try w.writeInt(u64, m.size, .little);
+        try w.writeInt(u64, m.compressed, .little);
     }
     fn header(m: Member, w: *Io.Writer, central: bool, stream: bool) !void {
-        if (m.name.len > 65535) return error.NameTooLong;
+        if (m.name.len > max16) return error.NameTooLong;
+        const version: u16 = if (m.wide or m.offset >= max32) 45 else 20;
         if (central) {
             try w.writeAll(&std.zip.central_file_header_sig);
-            try w.writeInt(u16, 20, .little);
+            try w.writeInt(u16, version, .little);
         } else try w.writeAll(&std.zip.local_file_header_sig);
-        try w.writeInt(u16, 20, .little);
-        try w.writeInt(u16, if (stream and !central and !m.dir) 8 else 0, .little);
+        try w.writeInt(u16, version, .little);
+        try w.writeInt(u16, if (stream and !m.dir) 8 else 0, .little);
         try w.writeInt(u16, if (m.dir) 0 else 8, .little);
         try w.writeInt(u16, m.date.time, .little);
         try w.writeInt(u16, m.date.date, .little);
         try m.info(w);
         try w.writeInt(u16, @intCast(m.name.len), .little);
-        try w.writeInt(u16, 0, .little);
+        const extra = m.extraLen(central);
+        try w.writeInt(u16, extra, .little);
         if (central) {
             try w.splatByteAll(0, 6);
             const attr: u32 = if (m.dir) 0x30 else 0x20;
             try w.writeInt(u32, attr + @intFromBool(m.readonly), .little);
-            try w.writeInt(u32, m.offset, .little);
+            try w.writeInt(u32, @intCast(@min(m.offset, max32)), .little);
         }
         try w.writeAll(m.name);
+        if (extra != 0) {
+            try w.writeInt(u16, 1, .little);
+            try w.writeInt(u16, extra - 4, .little);
+            if (m.wide) try m.wideSizes(w);
+            if (central and m.offset >= max32) try w.writeInt(u64, m.offset, .little);
+        }
     }
 };
 
@@ -119,15 +141,28 @@ const Archive = struct {
         const stats = try flate.deflate(a.alloc, &input.interface, &counter.writer, a.options.level);
         try counter.writer.flush();
         m.crc = stats.crc;
-        m.size = std.math.cast(u32, stats.size) orelse return error.ZipTooLarge;
-        m.compressed = std.math.cast(u32, counter.hasher.total) orelse return error.ZipTooLarge;
+        m.size = stats.size;
+        m.compressed = counter.hasher.total;
+        if (!m.wide and (m.size >= max32 or m.compressed >= max32)) return error.FileChanged;
         a.offset += m.compressed;
         if (a.file) |f| {
             try a.out.flush();
             var patch: [12]u8 = undefined;
             var w = Io.Writer.fixed(&patch);
             try m.info(&w);
-            try f.writePositionalAll(a.io, &patch, @as(u64, m.offset) + 14);
+            try f.writePositionalAll(a.io, &patch, m.offset + 14);
+            if (m.wide) {
+                var sizes: [16]u8 = undefined;
+                var sw = Io.Writer.fixed(&sizes);
+                try m.wideSizes(&sw);
+                try f.writePositionalAll(a.io, &sizes, m.offset + 30 + m.name.len + 4);
+            }
+        } else if (m.wide) {
+            // Data descriptors store the compressed length first.
+            try a.out.writeInt(u32, m.crc, .little);
+            try a.out.writeInt(u64, m.compressed, .little);
+            try a.out.writeInt(u64, m.size, .little);
+            a.offset += 20;
         } else {
             try m.info(a.out);
             a.offset += 12;
@@ -142,17 +177,19 @@ const Archive = struct {
         const root = dir and std.mem.eql(u8, path, ".");
         const name = if (root) "" else if (dir) try std.fmt.allocPrint(a.alloc, "{s}/", .{path}) else path;
         if (!root) {
-            if (a.members.items.len >= 65535) return error.TooManyEntries;
             var member: Member = .{
                 .name = name,
-                .offset = std.math.cast(u32, a.offset) orelse return error.ZipTooLarge,
+                .offset = a.offset,
+                // Reserve local ZIP64 fields before deflating. Leave room
+                // for expansion on incompressible input and unknown streams.
+                .wide = !dir and (stat.kind != .file or stat.size >= max32 - max32 / 16),
                 .dir = dir,
                 .readonly = if (@import("builtin").os.tag == .windows) false else stat.permissions.toMode() & 0o700 == 0,
                 .date = DosTime.pack(a.io, a.options.zone, stat.mtime.toSeconds()),
             };
             if (a.options.verbose != 0) std.debug.print("adding {s}\n", .{name});
             try member.header(a.out, false, a.file == null);
-            a.offset += 30 + name.len;
+            a.offset += 30 + name.len + member.extraLen(false);
             if (!dir) {
                 const file = try cwd.openFile(a.io, path, .{});
                 defer file.close(a.io);
@@ -175,20 +212,42 @@ const Archive = struct {
 
     fn finish(a: *Archive) !void {
         const start = a.offset;
+        const count = a.members.items.len;
+        var wide = count >= max16 or start >= max32;
         for (a.members.items) |m| {
-            try m.header(a.out, true, false);
-            a.offset += 46 + m.name.len;
+            try m.header(a.out, true, a.file == null);
+            a.offset += 46 + m.name.len + m.extraLen(true);
+            if (m.wide) wide = true;
         }
-        if (a.offset > std.math.maxInt(u32)) return error.ZipTooLarge;
-        const count: u16 = @intCast(a.members.items.len);
+        const len = a.offset - start;
+        if (wide or len >= max32) {
+            try a.out.writeStruct(std.zip.EndRecord64{
+                .signature = std.zip.end_record64_sig,
+                .end_record_size = @sizeOf(std.zip.EndRecord64) - 12,
+                .version_made_by = 45,
+                .version_needed_to_extract = 45,
+                .disk_number = 0,
+                .central_directory_disk_number = 0,
+                .record_count_disk = count,
+                .record_count_total = count,
+                .central_directory_size = len,
+                .central_directory_offset = start,
+            }, .little);
+            try a.out.writeStruct(std.zip.EndLocator64{
+                .signature = std.zip.end_locator64_sig,
+                .zip64_disk_count = 0,
+                .record_file_offset = a.offset,
+                .total_disk_count = 1,
+            }, .little);
+        }
         try a.out.writeStruct(std.zip.EndRecord{
             .signature = std.zip.end_record_sig,
             .disk_number = 0,
             .central_directory_disk_number = 0,
-            .record_count_disk = count,
-            .record_count_total = count,
-            .central_directory_size = @intCast(a.offset - start),
-            .central_directory_offset = @intCast(start),
+            .record_count_disk = @intCast(@min(count, max16)),
+            .record_count_total = @intCast(@min(count, max16)),
+            .central_directory_size = @intCast(@min(len, max32)),
+            .central_directory_offset = @intCast(@min(start, max32)),
             .comment_len = 0,
         }, .little);
         try a.out.flush();
@@ -244,6 +303,34 @@ fn stored(in: *Io.Reader, out: ?*Io.Writer, len: u64) !flate.Stats {
     return .{ .size = len, .crc = crc.final() };
 }
 
+fn localSize(in: *Io.Reader, h: std.zip.LocalFileHeader) !u64 {
+    var remaining = h.extra_len;
+    var size: u64 = h.uncompressed_size;
+    if (h.uncompressed_size == max32 or h.compressed_size == max32) {
+        while (remaining >= 4) {
+            const tag = try in.takeInt(u16, .little);
+            var len = try in.takeInt(u16, .little);
+            remaining -= 4;
+            if (len > remaining) return error.BadHeader;
+            remaining -= len;
+            if (tag == 1) {
+                if (h.uncompressed_size == max32) {
+                    if (len < 8) return error.BadHeader;
+                    size = try in.takeInt(u64, .little);
+                    len -= 8;
+                }
+                if (h.compressed_size == max32 and len < 8) return error.BadHeader;
+                try in.discardAll(len + remaining);
+                return size;
+            }
+            try in.discardAll(len);
+        }
+        return error.BadHeader;
+    }
+    try in.discardAll(remaining);
+    return size;
+}
+
 fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: Options, central: ?std.zip.Iterator.Entry) !bool {
     const signature = try in.peek(4);
     if (std.mem.eql(u8, signature, &std.zip.central_file_header_sig) or std.mem.eql(u8, signature, &std.zip.end_record_sig)) return false;
@@ -254,7 +341,7 @@ fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: O
     defer alloc.free(name);
     try in.readSliceAll(name);
     if (opts.lower) _ = std.ascii.lowerString(name, name);
-    try in.discardAll(h.extra_len);
+    const local_size = try localSize(in, h);
     const wanted = want(name, opts.files);
     const is_dir = std.mem.endsWith(u8, name, "/");
     const time: DosTime = .{ .time = h.last_modification_time, .date = h.last_modification_date };
@@ -276,7 +363,7 @@ fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: O
             }
         }
     }
-    const size = if (central) |c| c.uncompressed_size else h.uncompressed_size;
+    const size = if (central) |c| c.uncompressed_size else local_size;
     const stats = switch (h.compression_method) {
         .store => try stored(in, target, size),
         .deflate => try flate.inflate(alloc, in, target),
@@ -287,8 +374,13 @@ fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: O
     if (@as(u16, @bitCast(h.flags)) & 8 != 0) {
         crc = try in.takeInt(u32, .little);
         if (crc == 0x08074b50) crc = try in.takeInt(u32, .little);
-        _ = try in.takeInt(u32, .little);
-        expected = try in.takeInt(u32, .little);
+        if (h.uncompressed_size == max32 or h.compressed_size == max32) {
+            _ = try in.takeInt(u64, .little);
+            expected = try in.takeInt(u64, .little);
+        } else {
+            _ = try in.takeInt(u32, .little);
+            expected = try in.takeInt(u32, .little);
+        }
     }
     if (stats.size != expected or stats.crc != crc) return error.BadChecksum;
     if (central) |c| if (stats.size != c.uncompressed_size or stats.crc != c.crc32) return error.BadChecksum;
@@ -339,4 +431,110 @@ pub fn unzip(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) 
 test "zip member selection requires a full path component" {
     try std.testing.expect(want("src/abc", &.{"src"}));
     try std.testing.expect(!want("src2/abc", &.{"src"}));
+}
+
+test "ZIP64 member sizes, offsets and directory end records" {
+    const t = std.testing;
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    const m = Member{
+        .name = "x",
+        .date = .{ .date = 0, .time = 0 },
+        .dir = false,
+        .readonly = false,
+        .wide = true,
+        .offset = max32 + 47,
+        .size = max32 + 1,
+        .compressed = max32,
+    };
+    try m.header(&w, false, false);
+    var local = Io.Reader.fixed(w.buffered());
+    const h = try local.takeStruct(std.zip.LocalFileHeader, .little);
+    try t.expectEqual(45, h.version_needed_to_extract);
+    try t.expectEqual(max32, h.uncompressed_size);
+    try t.expectEqual(20, h.extra_len);
+    try local.discardAll(h.filename_len);
+    try t.expectEqual(m.size, try localSize(&local, h));
+    try t.expectEqual(0, local.bufferedLen());
+    w = Io.Writer.fixed(&buf);
+    var a = Archive{ .io = t.io, .alloc = t.allocator, .out = &w, .file = null, .options = .{}, .offset = m.offset + m.compressed + 71 };
+    defer a.members.deinit(t.allocator);
+    try a.members.append(t.allocator, m);
+    const start = a.offset;
+    try a.finish();
+    var in = Io.Reader.fixed(w.buffered());
+    const c = try in.takeStruct(std.zip.CentralDirectoryFileHeader, .little);
+    try t.expectEqual(max32, c.local_file_header_offset);
+    try t.expectEqual(28, c.extra_len);
+    try in.discardAll(c.filename_len);
+    try t.expectEqual(1, try in.takeInt(u16, .little));
+    try t.expectEqual(24, try in.takeInt(u16, .little));
+    try t.expectEqual(m.size, try in.takeInt(u64, .little));
+    try t.expectEqual(m.compressed, try in.takeInt(u64, .little));
+    try t.expectEqual(m.offset, try in.takeInt(u64, .little));
+    const end = try in.takeStruct(std.zip.EndRecord64, .little);
+    try t.expectEqual(start, end.central_directory_offset);
+    try t.expectEqual(75, end.central_directory_size);
+    const locator = try in.takeStruct(std.zip.EndLocator64, .little);
+    try t.expectEqual(start + 75, locator.record_file_offset);
+    const classic = try in.takeStruct(std.zip.EndRecord, .little);
+    try t.expect(classic.need_zip64());
+}
+
+test "ZIP64 descriptors and seekable size patches round-trip through stream extraction" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "ZIP64 data descriptor";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = payload });
+    for ([_]bool{ false, true }) |stream| {
+        const input = try tmp.dir.openFile(t.io, "input", .{});
+        defer input.close(t.io);
+        const output = try tmp.dir.createFile(t.io, "output", .{ .read = true });
+        defer output.close(t.io);
+        var buf: [8192]u8 = undefined;
+        var w = output.writerStreaming(t.io, &buf);
+        var m = Member{ .name = "input", .offset = 0, .dir = false, .readonly = false, .wide = true, .date = .{ .time = 0, .date = 0 } };
+        var a = Archive{ .io = t.io, .alloc = t.allocator, .options = .{}, .out = &w.interface, .file = if (stream) null else output };
+        defer a.members.deinit(t.allocator);
+        try m.header(a.out, false, stream);
+        a.offset += 30 + m.name.len + m.extraLen(false);
+        try a.compress(input, &m);
+        try a.members.append(t.allocator, m);
+        try a.finish();
+        var r = output.reader(t.io, &buf);
+        var entries = try std.zip.Iterator.init(&r);
+        const e = (try entries.next()).?;
+        try t.expectEqual(payload.len, e.uncompressed_size);
+        try t.expect((try entries.next()) == null);
+        try r.seekTo(0);
+        var bytes: [128]u8 = undefined;
+        var out = Io.Writer.fixed(&bytes);
+        try t.expect(try readMember(t.io, t.allocator, &r.interface, &out, .{ .stdout = true }, null));
+        try t.expectEqualStrings(payload, out.buffered());
+        try t.expect(!try readMember(t.io, t.allocator, &r.interface, &out, .{ .stdout = true }, null));
+    }
+}
+
+test "ZIP64 entry count uses locator at the 16-bit sentinel" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(t.io, "many", .{ .read = true });
+    defer output.close(t.io);
+    var buf: [8192]u8 = undefined;
+    var w = output.writerStreaming(t.io, &buf);
+    var a = Archive{ .io = t.io, .alloc = t.allocator, .options = .{}, .out = &w.interface, .file = output };
+    defer a.members.deinit(t.allocator);
+    const dir = Member{ .name = "d/", .offset = 0, .dir = true, .readonly = false, .date = .{ .time = 0, .date = 0 } };
+    try dir.header(a.out, false, false);
+    a.offset = 32;
+    try a.members.resize(t.allocator, max16);
+    @memset(a.members.items, dir);
+    try a.finish();
+    var r = output.reader(t.io, &buf);
+    var entries = try std.zip.Iterator.init(&r);
+    try t.expectEqual(max16, entries.cd_record_count);
+    try t.expectEqual(32, entries.cd_zip_offset);
+    try t.expectEqual(0, (try entries.next()).?.file_offset);
 }
