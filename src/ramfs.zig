@@ -57,14 +57,39 @@ const Node = struct {
 
 const Fid = struct { id: u32, user: Str, index: usize, mode: ?u8 = null };
 pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64 };
-const Image = struct {
+pub const Image = struct {
+    allocator: Alloc,
+    debug: bool = false,
+    name: Str = "9660srv",
     disk: Disk,
     entries: []const ImageEntry,
-    fold: bool,
+    fold: bool = false,
+
+    pub fn serve(image: *const Image, user: Str, env: *const std.process.Environ.Map, service: ?Str, out: *Io.Writer) !void {
+        const io = image.disk.io;
+        if (service) |name| return @import("post9p.zig").serve(io, image.allocator, user, env, name, image, session);
+        var buf: [max_frame]u8 = undefined;
+        var input = Io.File.stdin().readerStreaming(io, &buf);
+        try image.session(&input.interface, out);
+    }
+
+    fn session(image: *const Image, in: *Io.Reader, out: *Io.Writer) !void {
+        const entries = image.entries;
+        if (entries.len == 0) return error.InvalidImage;
+        const nodes = try image.allocator.alloc(?Node, entries.len);
+        @memset(nodes, null);
+        var s = Server{ .a = image.allocator, .nodes = nodes, .image = image };
+        defer s.deinit();
+        for (nodes, entries) |*node, e| {
+            if (e.parent >= nodes.len or e.offset +| e.stat.length == std.math.maxInt(u64)) return error.InvalidImage;
+            node.* = .{ .parent = e.parent, .stat = e.stat };
+        }
+        try serveLoop(image.disk.io, &s, in, out, image.debug);
+    }
 };
 
 const Server = struct {
-    image: ?Image = null,
+    image: ?*const Image = null,
     a: Alloc,
     nodes: []?Node,
     fids: std.ArrayList(Fid) = .empty,
@@ -82,7 +107,7 @@ const Server = struct {
         return s;
     }
     fn deinit(s: *Server) void {
-        for (s.nodes) |*node| if (node.*) |*n| n.deinit(s.a);
+        if (s.image == null) for (s.nodes) |*node| if (node.*) |*n| n.deinit(s.a);
         s.a.free(s.nodes);
         for (s.fids.items) |f| s.a.free(f.user);
         s.fids.deinit(s.a);
@@ -365,19 +390,6 @@ pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug
     try serveLoop(io, &s, in, out, debug);
 }
 
-pub fn serveImage(io: Io, a: Alloc, disk: Disk, entries: []const ImageEntry, fold: bool, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
-    if (entries.len == 0) return error.InvalidImage;
-    const nodes = try a.alloc(?Node, entries.len);
-    @memset(nodes, null);
-    var s = Server{ .a = a, .nodes = nodes, .image = .{ .disk = disk, .entries = entries, .fold = fold } };
-    defer s.deinit();
-    for (nodes, entries) |*node, e| {
-        if (e.parent >= nodes.len or e.offset +| e.stat.length == std.math.maxInt(u64)) return error.InvalidImage;
-        node.* = try Node.init(a, e.parent, e.stat);
-    }
-    try serveLoop(io, &s, in, out, debug);
-}
-
 fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
     var input: [max_frame]u8 = undefined;
     var output: [max_frame]u8 = undefined;
@@ -389,7 +401,7 @@ fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !
         try in.readSliceAll(input[4..size]);
         const t = Msg.decode(input[0..size]) catch continue;
         var r = try s.respond(&t, seconds(io));
-        if (debug) std.debug.print("{s} {d}: {s} -> {s}\n", .{ if (s.image != null) "9660srv" else "ramfs", t.tag, @tagName(t.kind), @tagName(r.kind) });
+        if (debug) std.debug.print("{s} {d}: {s} -> {s}\n", .{ if (s.image) |image| image.name else "ramfs", t.tag, @tagName(t.kind), @tagName(r.kind) });
         const frame = r.encode(output[0..s.limit]) catch {
             r = .{ .kind = .Rerror, .tag = t.tag, .ename = "too large" };
             try out.writeAll(try r.encode(&output));

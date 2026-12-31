@@ -104,7 +104,7 @@ are separate processes and require an installation of their own.
 | `bzip2 [-vcD] [-1-9] [file ...]` | Compress bzip2 blocks, retaining inputs |
 | `zip [-vD] [-1-9] [-f archive] file ...` | Create a ZIP archive on stdout or in a file |
 | `unzip [-cistTvD] [-f archive] [file ...]` | List or extract ZIP members from files or streams |
-| `9660srv -s [-9Jrv] -f image` | Serve an ISO 9660 image read-only over 9P on standard I/O |
+| `9660srv [-s9Jrv] -f image [service]` | Serve ISO 9660 over 9P on standard I/O (-s) or a named socket |
 | `mk9660 [-:9cjr] [-b bootfile] [-p proto] [-s src] [-v volume] image` | Write ISO 9660 with optional El Torito, Plan 9, Joliet or Rock Ridge extensions |
 | `dump9660 -M [mk9660 options] image` | Write a single ISO 9660 image |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
