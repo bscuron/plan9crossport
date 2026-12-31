@@ -52,6 +52,12 @@ cmp payload out
 grep -q 'root name=data type=file' dump
 printf '%s 16\n' "${score#file:}" >list
 "$nine" venti/readlist list
+"$bin/venti/randtest" -P -m 3 -b 1k -n 12k -M 7 -s 4 -p 75 >out
+grep -q '^write: 7168 bytes / ' out
+grep -q '^read: 7168 bytes / ' out
+"$nine" venti/randtest -rh "$venti" -b 1k -n 7169 -s 4 -p 75 >out
+test "$(wc -l <out)" -eq 1
+if "$nine" venti/randtest -r -b 1k -M 1 -s 5 -p 75 >out 2>/dev/null; then exit 1; fi
 dd if=/dev/zero bs=8192 count=3 2>/dev/null >>payload
 printf 'tail\n' >>payload
 printf 'include payload\nexclude ...\n' >list

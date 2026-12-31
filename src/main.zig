@@ -129,6 +129,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"venti/checkarenas", .@"venti/findscore", .@"venti/clumpstats" => return @import("ventidirectory.zig").run(io, alloc, cmd, args, out),
         .@"venti/printarena" => return @import("ventiarena.zig").printArena(io, alloc, args, out),
         .@"venti/dump", .@"venti/copy", .@"venti/readlist" => return @import("ventiwalk.zig").run(io, alloc, env, cmd, args, out),
+        .@"venti/randtest" => return @import("ventirand.zig").run(io, alloc, env, args, out),
         .@"venti/venti" => return @import("ventistore.zig").run(io, alloc, args),
         .@"venti/fmtarenas" => return @import("ventiarena.zig").fmtArenas(io, alloc, args),
         .@"venti/printarenapart", .@"venti/rdarena", .@"venti/verifyarena" => return @import("ventiarena.zig").run(io, alloc, env.get("timezone"), cmd, args, out),

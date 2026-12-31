@@ -292,6 +292,7 @@ are separate processes and require an installation of their own.
 | `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
+| `venti/randtest [-PrwV] [-h host] [-b blocksize] [-n totalbytes] [-M maxblocks] [-m workers] [-p randpct] [-s seed]` | Write repeatable blocks and check the data on readback |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
 | `fossil/fossil [-Dit] [-c command] [-f image]` | Edit local Fossil images and serve trees over 9P |
 | `fossil/flchk [-fv] [-c cacheblocks] [-h host] image` | Check epochs, labels, references and directories, reporting unreachable blocks |
@@ -596,6 +597,14 @@ forwards reads and rejects writes. Both commands listen on all IPv4
 interfaces by default. Use `-a tcp!127.0.0.1!17034` or `-a unix!path`
 to limit access to the local system. These servers accept anonymous
 clients and limit blocks to 16 MiB.
+
+`venti/randtest` writes data that persists in the selected store. Use a
+disposable store and start with `venti/randtest -n 64k`. The default is
+1 GiB in 8 KiB blocks. Use `-M` to cap the number of whole blocks,
+`-P` to shuffle their order and `-m` for up to 64 concurrent sessions.
+The template follows the Plan 9 generator with seed `-s` and byte range
+percentage `-p`. Repeat these settings and the block size to verify a
+prior write with `-r`. Use `-w` to write only.
 
 The `venti/` commands use `-h host` or the `venti` environment variable
 and default to TCP port 17034. A Unix socket can be specified as
