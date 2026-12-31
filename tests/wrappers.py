@@ -242,3 +242,13 @@ with tempfile.TemporaryDirectory() as home:
         ("l r, l ^", "A\tB\nC\nD"),
     ]
     compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in vertical).encode())
+    options = [
+        ("cbp12 lv14p+3", "T{\none\nT}\tT{\ntwo\nT}\ntext\tword"),
+        ("CENTER,TAB(,),LINESIZE(3); lp-2 cf(BI) r", "a,b,c"),
+        ("delim($$); l n", "a\t$1.2$\nb\t2.3.4\nc\t3.4$5.5$"),
+        ("lfBI rf3", "left\tright"),
+        ("doublebox,linesize(2); l c", "A\tB\nC\tD"),
+        ("DOUBLEFRAME; l c", "a\tb\nc\td"),
+        ("box,linesize(2); l c", "a\tb\n_\nc\td"),
+    ]
+    compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in options).encode())
