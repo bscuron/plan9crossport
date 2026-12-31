@@ -1726,6 +1726,23 @@ const View = struct {
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
         if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
+        if (eq(cmd, "New")) {
+            const h = v.host;
+            const cwd = try std.process.currentPathAlloc(h.io, h.a);
+            defer h.a.free(cwd);
+            const name = w.tag.items[0..w.name_len];
+            const dir = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
+            const column = v.selected;
+            var paths = std.mem.tokenizeAny(u8, arg, " \t");
+            while (paths.next()) |file| {
+                const path = try std.fs.path.resolve(h.a, &.{ cwd, dir, file });
+                defer h.a.free(path);
+                v.openPathFrom(path, w, column, true) catch |err| {
+                    v.warning = @errorName(err);
+                };
+            }
+            return;
+        }
         if (eq(cmd, "Incl")) {
             var paths = std.mem.tokenizeAny(u8, arg, " \t");
             while (paths.next()) |dir| w.addInclude(v.host, dir) catch |err| {
@@ -1963,6 +1980,9 @@ const View = struct {
         v.prompt = prompt;
     }
     fn openPath(v: *View, path: Str) !void {
+        return v.openPathFrom(path, v.host.get(v.focus), v.selected, false);
+    }
+    fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !void {
         const h = v.host;
         for (h.windows.items) |other| {
             if (other.deleted) continue;
@@ -1970,9 +1990,9 @@ const View = struct {
             const existing = if (other.isdir and tagged.len > 1) tagged[0 .. tagged.len - 1] else tagged;
             if (eq(existing, path) or (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) return v.activate(other.id);
         }
-        const info = try Io.Dir.cwd().statFile(h.io, path, .{});
-        if (info.kind != .directory and info.kind != .file) return error.NotRegularFile;
-        const name = if (info.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
+        const info: ?Io.File.Stat = Io.Dir.cwd().statFile(h.io, path, .{}) catch |err| if (allow_missing and err == error.FileNotFound) null else return err;
+        if (info) |s| if (s.kind != .directory and s.kind != .file) return error.NotRegularFile;
+        const name = if (info != null and info.?.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
         defer if (name) |n| h.a.free(n);
         const opened = try h.create(name orelse path);
         errdefer {
@@ -1980,9 +2000,13 @@ const View = struct {
             _ = h.order.pop();
             opened.deinit(h.a);
         }
-        try opened.getFile(h);
-        if (h.get(v.focus)) |source| try opened.copyIncludes(h.a, source);
-        opened.column = v.selected;
+        if (info != null) try opened.getFile(h);
+        if (source) |owner| {
+            try opened.copyIncludes(h.a, owner);
+            opened.indent = owner.indent;
+            opened.tabstop = owner.tabstop;
+        }
+        opened.column = column;
         v.activate(opened.id);
     }
     fn addressSeparator(raw: Str) ?usize {
@@ -2088,7 +2112,7 @@ const View = struct {
             if (external and (eq(needle, "Run") or eq(needle, "Send"))) return;
             if (!external and selection.start == lo and selection.end == hi) {
                 const selected = std.mem.trimEnd(u8, needle, "\r\n");
-                if (std.mem.findScalar(u8, selected, ' ') != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.selectedCommand(w, selected);
+                if (std.mem.findAny(u8, selected, " \t") != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.selectedCommand(w, selected);
             }
             return v.execute(w, needle);
         }
@@ -3797,4 +3821,36 @@ test "Acme Incl resolves angle-bracket names most recent first and inherits sear
     const copy = try h.zerox(header);
     try t.expectEqual(2, copy.includes.items.len);
     try t.expectEqualStrings(w.includes.items[1], copy.includes.items[1]);
+}
+
+test "Acme New opens multiple names relative to the original file and waits for Put" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const base = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path, "src" });
+    defer a.free(base);
+    try tmp.dir.createDir(t.io, "sub", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sub/one", .data = "first\n" });
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    const w = try h.create(base);
+    try v.selectedCommand(w, "New sub/one λ");
+    try t.expectEqualStrings("first\n", h.get(2).?.doc.body.items);
+    const fresh = try v.current();
+    try t.expectEqual(3, fresh.id);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "λ", .{}));
+    try fresh.replace(&h, zero, "second");
+    try v.selectedCommand(w, "New λ");
+    try t.expectEqual(fresh, try v.current());
+    try t.expectEqual(3, h.windows.items.len);
+    try v.execute(fresh, "Put");
+    var data: [32]u8 = undefined;
+    try t.expectEqualStrings("second", try tmp.dir.readFile(t.io, "λ", &data));
 }
