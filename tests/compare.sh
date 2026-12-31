@@ -559,6 +559,10 @@ printf '1/' > "$tmp/lines"
 printf '*;\n{***/' > "$tmp/created"
 printf '2\\\n3;4+;5\n6+7' > "$tmp/input"
 compare bc -c "$tmp/lines" "$tmp/created"
+printf 'while(2){\nif(1)2\n' > "$tmp/input"
+compare bc -c
+printf '{1+\n4\n' > "$tmp/input"
+compare bc -c
 printf '1+2;3+4' > "$tmp/input"
 compare bc
 compare bc -c

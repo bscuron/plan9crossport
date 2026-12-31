@@ -19,6 +19,7 @@ const Lexer = struct {
     text: Str,
     a: Allocator,
     digit_tail: ?Str = null,
+    final: bool = false,
 
     // Original bc recognizes a reserved word from its first two letters
     // and consumes the remaining lower-case suffix.
@@ -33,7 +34,11 @@ const Lexer = struct {
         while (true) {
             l.text = std.mem.trimStart(u8, l.text, " \t");
             if (std.mem.startsWith(u8, l.text, "/*")) {
-                const end = std.mem.find(u8, l.text[2..], "*/") orelse return error.Syntax;
+                const end = std.mem.find(u8, l.text[2..], "*/") orelse {
+                    if (!l.final) return error.Syntax;
+                    l.text = "";
+                    return;
+                };
                 l.text = l.text[end + 4 ..];
             } else if (l.text.len >= 2 and l.text[0] == '\\') l.text = l.text[2..] else break;
         }
@@ -67,8 +72,15 @@ const Lexer = struct {
         const text = l.text;
         var i: usize = 1;
         const c = text[0];
+        // yylex calls getch for a lookahead byte before returning these
+        // tokens. At the final EOF getch exits without returning a token.
+        if (l.final and text.len == 1 and (std.ascii.isLower(c) or std.mem.findScalar(u8, "+-*/%^<>=!\\", c) != null)) return "";
         if (c == '"') {
-            i = (std.mem.findScalar(u8, text[1..], '"') orelse return error.Syntax) + 2;
+            const end = std.mem.findScalar(u8, text[1..], '"') orelse {
+                if (l.final) return "";
+                return error.Syntax;
+            };
+            i = end + 2;
         } else if (std.ascii.isLower(c)) {
             if (i < text.len and std.ascii.isLower(text[i])) i += 1;
             const name = word(text[0..i]) orelse {
@@ -80,6 +92,7 @@ const Lexer = struct {
             l.text = text[i..];
             // quit terminates scanning even inside an unexecuted branch.
             if (eq(name, "quit")) return error.Quit;
+            if (l.final and l.text.len == 0) return "";
             return name;
         } else if (digit(c) or c == '.' or c == '_') {
             // An unexpected constant loses only its first DIGIT or DOT.
@@ -102,6 +115,7 @@ const Compiler = struct {
     a: Allocator,
     lexer: Lexer,
     token: Str = "",
+    last_token: Str = "",
     session: *Session,
     source_len: usize,
     next_reg: usize,
@@ -124,6 +138,7 @@ const Compiler = struct {
     }
     fn take(p: *Compiler) !Str {
         const token = p.token;
+        p.last_token = token;
         p.token = try p.lexer.next();
         return token;
     }
@@ -268,6 +283,12 @@ const Compiler = struct {
         if (loop) p.loop_level = p.level;
         p.level += 1;
         const body = try p.statement(false);
+        // Braces and standalone statements reduce without a lookahead.
+        // Arithmetic expressions require one before emitting a register.
+        if (!eq(p.token, ";") and !eq(p.token, "\n") and !eq(p.token, "}") and
+            !eq(p.last_token, "}") and
+            !eq(p.last_token, "break") and !eq(p.last_token, "di") and
+            !std.mem.startsWith(u8, p.last_token, "\"")) return error.Syntax;
         p.level -= 1;
         p.loop_level = outer;
         try p.emit(&.{ "[", body, update, if (loop) test_code else "", "]s", register, "\n" });
@@ -374,9 +395,15 @@ const Session = struct {
         if (s.compile_only) try s.machine.out.writeAll(code) else try s.machine.program(code);
         try s.machine.out.flush();
     }
-    fn compile(s: *Session, a: Allocator, text: *Str, source_len: usize) !void {
-        var p = Compiler{ .session = s, .source_len = source_len, .a = a, .lexer = .{ .text = text.*, .a = a }, .silent = s.silent, .next_reg = s.reserved };
+    fn compile(s: *Session, a: Allocator, text: *Str, source_len: usize, final: bool) !void {
+        var p = Compiler{ .session = s, .source_len = source_len, .a = a, .lexer = .{ .text = text.*, .a = a, .final = final }, .silent = s.silent, .next_reg = s.reserved };
         errdefer text.* = p.lexer.digit_tail orelse p.lexer.text;
+        s.parse(&p) catch |err| {
+            if (final and err == error.Syntax and p.token.len == 0) return;
+            return err;
+        };
+    }
+    fn parse(s: *Session, p: *Compiler) !void {
         p.token = try p.lexer.next();
         while (p.token.len > 0) {
             if (try p.accept("define")) {
@@ -399,6 +426,9 @@ const Session = struct {
     }
 
     fn source(s: *Session, input: *Io.Reader, filename: Str) !void {
+        return s.readSource(input, filename, false);
+    }
+    fn readSource(s: *Session, input: *Io.Reader, filename: Str, final: bool) !void {
         s.lineno = 1;
         var previous_len = s.pending.items.len;
         var scratch = std.heap.ArenaAllocator.init(s.machine.gpa);
@@ -406,7 +436,10 @@ const Session = struct {
         const a = scratch.allocator();
         while (!s.quit) {
             const c = input.takeByte() catch |err| switch (err) {
-                error.EndOfStream => return,
+                error.EndOfStream => {
+                    if (final and s.pending.items.len != 0) try s.reduce(&scratch, filename, previous_len, true);
+                    return;
+                },
                 else => return err,
             };
             try s.pending.append(s.machine.gpa, c);
@@ -464,29 +497,33 @@ const Session = struct {
             }
             if (s.state != .normal) continue;
             s.parens = 0;
-            defer s.pending.clearRetainingCapacity();
-            // bc.y restarts yyparse after an error, retaining any suffix
-            // after the unexpected token, even on the same line.
-            var rest: Str = s.pending.items;
-            const source_len = rest.len - previous_len;
+            try s.reduce(&scratch, filename, previous_len, false);
             previous_len = 0;
-            while (rest.len != 0) {
-                defer _ = scratch.reset(.retain_capacity);
-                const before = rest.len;
-                s.compile(a, &rest, source_len) catch |err| switch (err) {
-                    error.Quit => {
-                        s.quit = true;
-                        return;
-                    },
-                    error.Syntax => {
-                        try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ s.lineno, if (filename.len == 0) "<nil>" else filename }));
-                        if (rest.len >= before) break;
-                        continue;
-                    },
-                    else => return err,
-                };
-                break;
-            }
+        }
+    }
+    fn reduce(s: *Session, scratch: *std.heap.ArenaAllocator, filename: Str, previous_len: usize, final: bool) !void {
+        const a = scratch.allocator();
+        defer s.pending.clearRetainingCapacity();
+        // bc.y restarts yyparse after an error, retaining any suffix
+        // after the unexpected token, even on the same line.
+        var rest: Str = s.pending.items;
+        const source_len = rest.len - previous_len;
+        while (rest.len != 0) {
+            defer _ = scratch.reset(.retain_capacity);
+            const before = rest.len;
+            s.compile(a, &rest, source_len, final) catch |err| switch (err) {
+                error.Quit => {
+                    s.quit = true;
+                    return;
+                },
+                error.Syntax => {
+                    try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ s.lineno, if (filename.len == 0) "<nil>" else filename }));
+                    if (rest.len >= before) break;
+                    continue;
+                },
+                else => return err,
+            };
+            break;
         }
     }
     fn file(s: *Session, io: Io, path: Str) !void {
@@ -538,7 +575,7 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
         if (s.quit) break;
         try s.file(io, path);
     }
-    if (!s.quit) try s.source(&stdin.interface, if (args.len > 0) args[args.len - 1] else "");
+    if (!s.quit) try s.readSource(&stdin.interface, if (args.len > 0) args[args.len - 1] else "", true);
     if (s.compile_only) try out.writeByte('q');
     return 0;
 }
@@ -687,4 +724,30 @@ test "bc reduces tails and emits control registers before nested syntax errors" 
     try s.source(&first, "first");
     try s.source(&input, "second");
     try t.expectEqualStrings("[ 2 ]s<128>\nc[syntax error:2, second]pc\n 4 ps.\nc[syntax error:3, second]pc\n\n 9 ps.\n", out.written());
+}
+
+test "bc final EOF retains reduced registers and recovers inside an incomplete block" {
+    const t = std.testing;
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    const cases = [_]struct { Str, Str }{
+        .{ "if (1) 2", "" },
+        .{ "if (1) { 2 }", "[ 2 ]s<128>\n" },
+        .{ "while(2){\nif(1)2\n", "[ 2 ]s<129>\n" },
+        .{ "if(1) 2 a b", "c[syntax error:1, <nil>]pc\n" },
+        .{ "{1+\n4\n", "c[syntax error:1, <nil>]pc\n 4 ps.\n" },
+        .{ "1+*", "" },
+        .{ "1+*2", "c[syntax error:1, <nil>]pc\n" },
+        .{ "define f(){\nif(1) 2\n", "[ 2 ]s<128>\n" },
+    };
+    for (cases) |case| {
+        var input = Io.Reader.fixed(case[0]);
+        var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
+        defer machine.deinit();
+        var s = Session{ .machine = &machine, .compile_only = true };
+        defer s.deinit();
+        out.writer.end = 0;
+        try s.readSource(&input, "", true);
+        try t.expectEqualStrings(case[1], out.written());
+    }
 }
