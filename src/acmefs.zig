@@ -738,6 +738,7 @@ const Host = struct {
     error_window: ?u32 = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
+    click_focus: bool = false,
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
@@ -1451,6 +1452,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         if (eq(arg, "--")) break;
         for (arg[1..], 2..) |flag, next| switch (flag) {
             'a' => h.autoindent = true,
+            'b' => h.click_focus = true,
             'r' => h.reverse_scroll = true,
             'c', 'W', 'f', 'F', 'l' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
@@ -1574,6 +1576,7 @@ const View = struct {
     header_heights: [9]i32 = @splat(0),
     target: Image,
     warp: ?draw.Point = null,
+    pointer: ?draw.Point = null,
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
@@ -3246,6 +3249,49 @@ const View = struct {
         const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
         w.origin = advance(w.doc.body.items, w.origin, n);
     }
+    // rowtype chooses a Text at key time. Pointer motion changes neither
+    // the selection nor the keyboard insertion point within that Text.
+    fn typeKey(v: *View, k: u32) !void {
+        if (v.prompt != .none or v.host.click_focus) return v.key(k);
+        const point = v.pointer orelse return v.key(k);
+        if (!draw.ptinrect(point, v.target.r)) return;
+        if (point.y < v.headerHeight(0)) {
+            if (point.x < gutter) return;
+            v.focusHeader(0);
+        } else {
+            if (v.ncol == 0) return;
+            const i = v.hitColumn(point.x);
+            const pane_rect = v.pane(i);
+            if (point.x >= pane_rect.max.x) return;
+            if (point.y < v.bodyTop(i)) {
+                if (point.x < pane_rect.min.x + gutter) return;
+                v.focusHeader(1 + v.columnAt(i));
+            } else {
+                const w = v.paneWindow(i, point.y) orelse return;
+                const r = v.slot(i, w);
+                if (!draw.ptinrect(point, r)) return;
+                const tag_hit = point.y < r.min.y + v.fileHeight(w);
+                if (tag_hit and point.x < r.min.x + gutter) return;
+                if (v.focus != w.id) v.activate(w.id);
+                if (tag_hit and (!v.tagging or v.header != null)) {
+                    v.cursor = w.tag_dot.end;
+                    v.tag_anchor = w.tag_dot.start;
+                }
+                v.tagging = tag_hit;
+                v.header = null;
+            }
+        }
+        return v.key(k);
+    }
+    fn focusHeader(v: *View, index: usize) void {
+        if (v.tagging and v.header == index) return;
+        v.typed = null;
+        v.tagging = true;
+        v.header = index;
+        const dot = v.host.headers[index].dot;
+        v.cursor = dot.end;
+        v.tag_anchor = dot.start;
+    }
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         v.sweep = null;
@@ -3753,6 +3799,7 @@ const View = struct {
             v.chord = false;
             return;
         }
+        v.pointer = draw.Pt(event.x, event.y);
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
@@ -3916,7 +3963,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             switch (event) {
                 .key => |k| {
-                    try view.key(k);
+                    try view.typeKey(k);
                     repaint = true;
                 },
                 .mouse => |m| {
@@ -3964,6 +4011,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         if (repaint) try x.present(view.target);
         if (view.warp) |pt| {
             view.warp = null;
+            view.pointer = pt;
             x.warp(pt);
         }
         repaint = false;
@@ -6223,4 +6271,41 @@ test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire onl
         try t.expectEqualStrings(if (cancel) "" else "NoCommandEnvironment", v.warning);
         try t.expectEqual(0, h.windows.items.len);
     }
+}
+
+test "Acme keyboard follows the pointer across text objects unless -b is set" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    v.ncol = 2;
+    const first = try v.newWindow();
+    v.selected = 1;
+    const second = try v.newWindow();
+    const y = 3 * v.top + 4;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 0 });
+    try v.typeKey('a');
+    try t.expectEqualStrings("a", first.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y - v.top, .time = 1 });
+    try v.typeKey('t');
+    try t.expect(std.mem.endsWith(u8, second.tag.items, "t"));
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y, .time = 2 });
+    try v.typeKey('b');
+    try t.expectEqualStrings("b", second.doc.body.items);
+    h.click_focus = true;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 3 });
+    try v.typeKey('c');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    h.click_focus = false;
+    try v.mouse(.{ .buttons = 0, .x = 5, .y = y - v.top, .time = 4 });
+    try v.typeKey('x');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = 5, .time = 5 });
+    try v.typeKey('r');
+    try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "r"));
 }
