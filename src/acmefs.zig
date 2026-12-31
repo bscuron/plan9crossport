@@ -117,6 +117,8 @@ const Dump = @import("acmedump.zig");
 // A document owns the bytes, on-disk identity and history. A Zerox
 // window has its own tag, selections, viewport, font and event readers.
 const Document = struct {
+    current: ?*Window = null,
+
     views: std.ArrayList(*Window) = .empty,
     body: Buffer = .empty,
     crlf: bool = false,
@@ -127,6 +129,12 @@ const Document = struct {
     warned: bool = false,
     stamp: ?DiskState = null,
     generation: u64 = 0,
+
+    fn indexed(d: *Document) ?*Window {
+        if (d.current) |w| if (!w.deleted) return w;
+        for (d.views.items) |view| if (!view.deleted) return view;
+        return null;
+    }
 
     fn create(a: Alloc, w: *Window) !*Document {
         const d = try a.create(Document);
@@ -382,6 +390,7 @@ const Window = struct {
     }
     fn detach(w: *Window, a: Alloc) void {
         const doc = w.doc;
+        if (doc.current == w) doc.current = null;
         const index = std.mem.findScalar(*Window, doc.views.items, w).?;
         _ = doc.views.swapRemove(index);
         if (doc.views.items.len != 0) return;
@@ -400,6 +409,7 @@ const Window = struct {
         w.detach(a);
         w.doc = source.doc;
         w.doc.views.appendAssumeCapacity(w);
+        w.doc.current = w;
     }
     fn copyIncludes(w: *Window, a: Alloc, source: *Window) !void {
         try w.includes.ensureUnusedCapacity(a, source.includes.items.len);
@@ -1065,8 +1075,8 @@ const Host = struct {
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     // The log is a broadcast stream. Each open starts at the current end.
-    // Retain a bounded history so an abandoned reader cannot grow it forever.
-    log_entries: [256]?Str = @splat(null),
+    // Retain unread records until every interested fid has read or closed.
+    log_entries: std.ArrayList(struct { text: Str, remaining: usize }) = .empty,
     log_end: u64 = 0,
     log_readers: usize = 0,
     editout_busy: bool = false,
@@ -1100,17 +1110,28 @@ const Host = struct {
         return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
     }
     fn clearLog(h: *Host) void {
-        for (&h.log_entries) |*slot| {
-            if (slot.*) |text| h.a.free(text);
-            slot.* = null;
-        }
+        for (h.log_entries.items) |entry| h.a.free(entry.text);
+        h.log_entries.deinit(h.a);
+        h.log_entries = .empty;
+    }
+    fn logIndex(h: *Host, at: u64) usize {
+        return h.log_entries.items.len - @as(usize, @intCast(h.log_end - at));
     }
     fn logWindow(h: *Host, w: *Window, op: Str) void {
         if (h.log_readers == 0) return;
+        const list = &h.log_entries;
+        if (list.items.len == list.capacity) {
+            var used: usize = 0;
+            for (list.items) |entry| {
+                if (entry.remaining != 0) break;
+                h.a.free(entry.text);
+                used += 1;
+            }
+            if (used != 0) list.replaceRangeAssumeCapacity(0, used, &.{});
+            list.ensureUnusedCapacity(h.a, 1) catch return;
+        }
         const entry = std.fmt.allocPrint(h.a, "{d} {s} {s}\n", .{ w.id, op, w.tag.items[0..w.name_len] }) catch return;
-        const slot = &h.log_entries[h.log_end % h.log_entries.len];
-        if (slot.*) |old| h.a.free(old);
-        slot.* = entry;
+        list.appendAssumeCapacity(.{ .text = entry, .remaining = h.log_readers });
         h.log_end += 1;
         h.ready.broadcast(h.io);
     }
@@ -1136,6 +1157,11 @@ const Host = struct {
         return if (w.deleted) null else w;
     }
     fn create(h: *Host, name: Str) !*Window {
+        const w = try h.allocateWindow(name);
+        h.logWindow(w, "new");
+        return w;
+    }
+    fn allocateWindow(h: *Host, name: Str) !*Window {
         const id: u32 = @intCast(h.windows.items.len + 1);
         const number = try std.fmt.allocPrint(h.a, "{d}", .{id});
         const w = h.a.create(Window) catch |err| {
@@ -1159,13 +1185,12 @@ const Host = struct {
         try h.layout.resize(h.a, h.windows.items.len + 1);
         try h.windows.append(h.a, w);
         h.order.appendAssumeCapacity(w);
-        h.logWindow(w, "new");
         h.changed = true;
         return w;
     }
     fn zerox(h: *Host, source: *Window) !*Window {
         if (source.isdir) return error.IsDir;
-        const w = try h.create(source.tag.items[0..source.name_len]);
+        const w = try h.allocateWindow(source.tag.items[0..source.name_len]);
         errdefer {
             _ = h.windows.pop();
             _ = h.order.pop();
@@ -1588,6 +1613,7 @@ const Session = struct {
         }
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
+            for (s.h.log_entries.items[s.h.logIndex(f.log_at)..]) |*entry| entry.remaining -= 1;
             s.h.log_readers -= 1;
             if (s.h.log_readers == 0) s.h.clearLog();
         }
@@ -1656,15 +1682,11 @@ const Session = struct {
         if (n.kind == .cons or n.kind == .label) return "";
         if (n.kind == .log) {
             while (f.log_at == h.log_end) try h.ready.wait(h.io, &h.mutex);
-            if (h.log_end - f.log_at > h.log_entries.len) {
-                f.log_at = h.log_end - h.log_entries.len;
-                f.log_offset = 0;
-                return error.LogOverrun;
-            }
-            const entry = h.log_entries[f.log_at % h.log_entries.len].?;
-            const bytes = slice(entry, f.log_offset, buf.len);
+            const entry = &h.log_entries.items[h.logIndex(f.log_at)];
+            const bytes = slice(entry.text, f.log_offset, buf.len);
             f.log_offset += bytes.len;
-            if (f.log_offset == entry.len) {
+            if (f.log_offset == entry.text.len) {
+                entry.remaining -= 1;
                 f.log_offset = 0;
                 f.log_at += 1;
             }
@@ -1673,10 +1695,13 @@ const Session = struct {
         if (n.kind == .index) {
             var text = Io.Writer.Allocating.init(h.a);
             defer text.deinit();
-            for (h.windows.items) |win| {
-                if (win.deleted) continue;
-                try win.ctl(h, &text.writer, false);
-                try text.writer.print("{s}\n", .{win.tag.items});
+            for (0..h.visible_columns) |column| {
+                for (h.order.items) |win| {
+                    if (win.deleted or win.column != column or win.doc.indexed() != win) continue;
+                    try win.ctl(h, &text.writer, false);
+                    const tag = win.tag.items;
+                    try text.writer.print("{s}\n", .{tag[0 .. std.mem.findScalar(u8, tag, '\n') orelse tag.len]});
+                }
             }
             s.reply.clearRetainingCapacity();
             try s.reply.appendSlice(h.a, slice(text.written(), t.offset, buf.len));
@@ -2222,6 +2247,7 @@ const View = struct {
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
+    pointer_window: ?u32 = null,
     click_time: ?u32 = null,
     last_click: ?struct { id: u32, pos: usize, time: u32, tag: bool, header: ?usize } = null,
     chord: bool = false,
@@ -4272,6 +4298,7 @@ const View = struct {
             return;
         };
         v.warning = "";
+        w.doc.current = w;
         // Track the beginning of contiguous keyboard input (Acme's eq0).
         // A 9P edit or a changed selection invalidates the saved byte offsets.
         const last = v.typed;
@@ -5057,6 +5084,18 @@ const View = struct {
             return;
         }
         v.pointer = draw.Pt(event.x, event.y);
+        if (v.host.log_readers != 0 and v.buttons == 0) {
+            const entered = blk: {
+                if (v.ncol == 0 or !draw.ptinrect(v.pointer.?, v.target.r)) break :blk null;
+                const col = v.hitColumn(event.x);
+                if (event.y < v.bodyTop(col)) break :blk null;
+                break :blk v.paneWindow(col, event.y);
+            };
+            if (entered) |w| {
+                if (v.pointer_window != w.id) v.host.logWindow(w, "focus");
+            }
+            v.pointer_window = if (entered) |w| w.id else null;
+        }
         var m = event;
         // Map button 1 once on press. A modifier pressed during the
         // gesture adds a chord instead of changing the drag into Execute.
@@ -6075,13 +6114,18 @@ test "Acme log readers track separate offsets and start with new events" {
     try s.fids.put(h.a, 1, .{ .node = .{ .kind = .log } });
     try s.fids.put(h.a, 2, .{ .node = .{ .kind = .log } });
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 0 }, h.io);
-    _ = try h.create("λ");
+    const second = try h.create("λ");
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 0 }, h.io);
     try first.control(&h, "del");
     try t.expectEqualStrings("2 ne", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 4 }, h.io)).data);
     try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 2, .count = 99 }, h.io)).data);
     try t.expectEqualStrings("w λ\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
     try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
+    for (0..300) |_| h.logWindow(second, "focus");
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
+    for (0..300) |_| try t.expectEqualStrings("2 focus λ\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expectEqual(0, h.log_entries.items.len);
 }
 
 test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
@@ -8550,4 +8594,32 @@ test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
     v.cursor = w.name_len + 4;
     try v.key(8);
     try t.expectEqualStrings("file Del Snarf | custom", w.tag.items);
+}
+
+test "Acme index follows column order and a single current view, with one log entry for Zerox" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test", .visible_columns = 2, .log_readers = 1 };
+    defer h.deinit();
+    const right = try h.create("right");
+    right.column = 1;
+    try right.write(&h, .tag, "abc\nsecond line");
+    const left = try h.create("left");
+    const clone = try h.zerox(right);
+    try t.expectEqual(3, h.log_end);
+    try t.expectEqualStrings("3 zerox right\n", h.log_entries.items[2].text);
+    var s = Session{ .h = &h };
+    defer s.reply.deinit(h.a);
+    var fid = Fid{ .node = .{ .kind = .index } };
+    const text = try s.read(&fid, &.{ .kind = .Tread, .count = 8000 });
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    try t.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, lines.next().?, " "), "2 "));
+    const line = lines.next().?;
+    try t.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "3 "));
+    try t.expect(std.mem.endsWith(u8, line, "abc"));
+    try t.expect(lines.next() == null);
+    right.doc.current = right;
+    try t.expectEqual(right, right.doc.indexed().?);
+    right.deleted = true;
+    try t.expectEqual(clone, right.doc.indexed().?);
+    try t.expectEqual(left, left.doc.indexed().?);
 }
