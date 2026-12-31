@@ -19,6 +19,8 @@ pub const Command = enum {
     comm,
     look,
     join,
+    grep,
+    g,
     wc,
     md5sum,
     sha1sum,

@@ -59,7 +59,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/doctype` | 1 | Pending |
 | `bin/fossil` | 1 | Pending |
 | `bin/fs` | 1 | Pending |
-| `bin/g` | 1 | Pending |
+| `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
 | `bin/ipso` | 1 | Pending |
 | `bin/kill` | 1 | Pending |
 | `bin/label` | 1 | Pending |
@@ -176,7 +176,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/getflags.c` | 1 | Partial |
 | `src/cmd/grap` | 15 | Pending |
 | `src/cmd/graph` | 5 | Pending |
-| `src/cmd/grep` | 6 | Pending |
+| `src/cmd/grep` | 6 | Partial (uses libregexp, malformed input and diagnostics may differ) |
 | `src/cmd/gzip` | 7 | Pending |
 | `src/cmd/hget.c` | 1 | Pending |
 | `src/cmd/hist.c` | 1 | Pending |

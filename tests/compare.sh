@@ -202,3 +202,14 @@ compare join -a1 -a2 -e NA -o 0,1.2,2.2 - "$tmp/created"
 printf 'one:a\ntwo:a\nthree:b\n' > "$tmp/input"
 printf 'a:x\nb:y\nc:z\n' > "$tmp/created"
 compare join -t: -1 2 -a2 -o 0 1.1 2.2 "$tmp/input" "$tmp/created"
+
+printf 'Foo12\na.b\nother\nfoo23' > "$tmp/input"
+printf '^foo[0-9]+$\n*a.b\n' > "$tmp/created"
+compare grep -in '^foo[0-9]+$'
+compare grep -e 'foo' -e 'other'
+compare grep -ivf "$tmp/created" "$tmp/input"
+compare grep -n '*a.b' "$tmp/input" "$tmp/created"
+compare grep -cl 'Foo' "$tmp/input" "$tmp/created"
+compare grep -L 'notfound' "$tmp/input" "$tmp/created"
+compare grep -q 'Foo'
+compare grep -hvn 'other' "$tmp/input" "$tmp/created"
