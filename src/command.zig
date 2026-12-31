@@ -11,6 +11,7 @@ pub const Command = enum {
     ramfs,
     namespace,
     plumb,
+    acmeevent,
     rc,
     p,
     @"9p",
