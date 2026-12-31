@@ -193,11 +193,13 @@ def exercise(screen, rio, env, wine):
     # Button three moves a frame. Button one resizes an edge.
     moving = screen.drag(3, 330, 92, 20, 110, "05-moving")
     check_outline(moving, 60, 200, 570, 410)
+    check_frame(moving, 655, 215, 570, 410, True)
     moved = screen.snapshot("05-moved")
     check_frame(moved, 60, 200, 570, 410, True)
     check_frame(moved, 655, 215, 570, 410, False)
     resizing = screen.drag(1, 1223, 434, -65, 0, "06-resizing")
     check_outline(resizing, 655, 215, 503, 410)
+    check_frame(resizing, 60, 200, 570, 410, True)
     resized = screen.snapshot("06-resized")
     check_frame(resized, 60, 200, 570, 410, False)
     check_frame(resized, 655, 215, 503, 410, True)
