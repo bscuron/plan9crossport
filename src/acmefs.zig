@@ -2550,7 +2550,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         }
         if (load_failure) |err| try h.loadWarning(load_file.?, err);
         try interactive(&h, env, &main_font, &alt_font, start_directory, desktop);
-        return 0;
+        return @intFromBool(hung_up.load(.monotonic));
     }
     if (load_failure) |err| try h.loadWarning(load_file.?, err);
     var listener = try post.listen(io, a, user, env, "acme");
@@ -2858,13 +2858,14 @@ const View = struct {
     fn saveDump(v: *View, path: Str) !void {
         if (path.len == 0) return error.BadName;
         const io = v.host.io;
-        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+        var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
         defer dest.deinit(io);
         var buf: [8192]u8 = undefined;
         var writer = dest.file.writerStreaming(io, &buf);
         try v.writeDump(&writer.interface);
         try writer.interface.flush();
-        try dest.link(io);
+        try dest.file.sync(io);
+        try dest.replace(io);
     }
     fn loadDump(v: *View, path: Str) !void {
         const h = v.host;
@@ -6002,12 +6003,34 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     view.plumbing = &plumbing;
     return editLoop(h, &view, &x);
 }
+// Request recovery from the event loop. No allocation, locking or file
+// operations are safe in a signal handler.
+var hung_up = std.atomic.Value(bool).init(false);
+fn requestRecovery(_: std.posix.SIG) callconv(.c) void {
+    hung_up.store(true, .monotonic);
+}
+const can_hangup = @import("builtin").os.tag != .windows;
 fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     const io = h.io;
     var repaint = true;
     var pending: usize = 0;
     var box = false;
+    hung_up.store(false, .monotonic);
+    var old: if (can_hangup) std.posix.Sigaction else void = undefined;
+    if (can_hangup) {
+        std.posix.sigaction(.HUP, null, &old);
+        if (old.handler.handler != @as(@TypeOf(old.handler.handler), @ptrFromInt(1))) {
+            std.posix.sigaction(.HUP, &.{ .handler = .{ .handler = requestRecovery }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+        }
+    }
+    defer if (can_hangup) std.posix.sigaction(.HUP, &old, null);
     while (true) {
+        if (hung_up.load(.monotonic)) {
+            try h.mutex.lock(io);
+            defer h.mutex.unlock(io);
+            try view.dumpCommand(true, "");
+            return;
+        }
         const event: XWindow.Event = if (try x.waitEvent(if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds()))) try x.event() else .ignored;
         {
             try h.mutex.lock(io);
@@ -6883,7 +6906,7 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try h.headers[0].init(a, "Newcol Exit λ");
     try h.headers[2].init(a, "New Δ");
     try v.saveDump(name);
-    try t.expectError(error.PathAlreadyExists, v.saveDump(name));
+    try v.saveDump(name);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "name with space", .data = "updated" });
     const state = try tmp.dir.readFileAlloc(t.io, "session", a, .limited(8192));
     defer a.free(state);

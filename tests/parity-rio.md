@@ -146,3 +146,11 @@ hidden-window restoration passed on both managers.
   (1,1) hotspot and 149 visible pixels and its first window's origin
   was (3,3). Zig rejected the flags. The hints test now checks both
   managers. Debug traces use Zig's own X11 event diagnostics.
+* Windows RIO-31 and 32. Wine reproduced the rejected flags in the
+  old Windows build. The Windows manager now uses the X11 cursor
+  masks and hotspots, including the Blit set in -nostalgia mode.
+  The isolated Wine run of rio-test.exe confirmed three-pixel frames
+  and a single wide Shift-Control button 2 popup even with one desktop.
+  Releasing button 2 closed the popup. The -debug output identified
+  the Win32 press, release and exit messages. Cursor image comparisons
+  were made on X11 only.

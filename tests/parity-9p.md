@@ -109,3 +109,14 @@ recorder. Repeat with a final argument of `reject` or `unconfigured` to
 check that a failed command leaves the draft dirty and the original
 message unmarked. The private upas/fs test also uses marshal -o to verify
 the In-Reply-To field and the embedded RFC 822 message in a local draft.
+
+I opened a fabricated multipart/mixed message in the installed Mail client
+on private Xvfb. The temporary RAM 9P service supplied two numbered parts,
+plain text and demo.bin. Mail printed a blank line before Hello, then a
+blank line followed by `===> 2/ (application/octet-stream) []` and a
+tab-indented `9p read mail/mbox/2/2/body > $home/demo.bin` with the
+private home expanded. No attachment was written. Run
+`zig test src/acmemail.zig -j1` for the exact rendering, nested alternative
+selection and extraction paths. The port confines suggested destinations
+to basenames under home and quotes rc arguments. It uses its own HTML text
+renderer for HTML-only messages.

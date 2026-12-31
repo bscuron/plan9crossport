@@ -431,8 +431,9 @@ enables Rio's extra desktop keys, including Q to exit.
   sorts the selected lines. If the file changes during a filter or the
   command fails, output goes to `+Errors` and the selection stays intact.
   Each command can capture up to 4 MiB each of standard output and errors.
-- **Sessions.** Middle-click `Dump`, enter a new file path, then press
-  Enter. Reload with `acme -l session`. The editor reloads clean files
+- **Sessions.** Middle-click `Dump` to replace `$HOME/acme.dump`, or
+  execute `Dump session` to choose a path. POSIX hangup also saves the
+  default dump. Reload with `acme -l session`. The editor reloads clean files
   from disk and keeps unsaved text in the session. Save a restored dirty
   file under a new name to avoid overwriting a newer version on disk.
   Active event clients can include command records using the 9P dump
