@@ -83,6 +83,7 @@ const State = struct {
     fill: u32 = 0,
     fill_pattern: ?Str = null,
     stroke: u32 = 0,
+    stroke_pattern: ?Str = null,
     fill_space: ?@import("colorspace.zig") = .{},
     stroke_space: ?@import("colorspace.zig") = .{},
     pen: @import("stroke.zig").Style = .{},
@@ -145,6 +146,9 @@ const Page = struct {
         p.text_clip = null;
         // Each glyph is already intersected with the parent clip. ET makes
         // the union of the glyph shapes the new clipping path, even if empty.
+        p.state.clip = p.mergeSpans(runs);
+    }
+    pub fn mergeSpans(_: *Page, runs: []Span) []const Span {
         std.mem.sort(Span, runs, {}, spanOrder);
         var n: usize = 0;
         for (runs) |span| {
@@ -155,7 +159,7 @@ const Page = struct {
                 n += 1;
             }
         }
-        p.state.clip = runs[0..n];
+        return runs[0..n];
     }
     fn showCode(p: *Page, c: u16) !void {
         const s = p.state;
@@ -269,7 +273,7 @@ const Page = struct {
         try p.path.op(p, "W", &.{});
         try p.path.op(p, "n", &.{});
     }
-    pub fn pattern(p: *Page, reference: Str, mask: []const Span) anyerror!void {
+    pub fn pattern(p: *Page, reference: Str, mask: []const Span, ink: u32) anyerror!void {
         if (mask.len == 0) return;
         if (p.depth >= 16 or p.remaining.* == 0) return error.InvalidPattern;
         p.remaining.* -= 1;
@@ -282,6 +286,8 @@ const Page = struct {
         child.state.ctm = matrix;
         child.state.clip = mask;
         child.state.fill_pattern = null;
+        child.state.stroke_pattern = null;
+        child.state.fill = ink;
         if (eq(kind, "2")) return @import("shading.zig").paintReference(&child, get(dict, "/Shading"));
         if (eq(kind, "1")) return @import("tiles.zig").paint(&child, reference, mask);
         return error.UnsupportedPattern;
@@ -906,5 +912,26 @@ test "PDF rotated tiling cells clip to BBox and repeat colored and stencil patte
                 try t.expectEqual(if (x % 2 == 0 and y % 2 == 0) ink else 255, im.pixel(draw.Pt(@intCast(x), @intCast(y))));
             }
         }
+    }
+}
+
+test "PDF dashed stencil strokes clip tiles and preserve fill color" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 6 4]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Pattern<</P 5 0 R>>/ColorSpace<</S[/Pattern/DeviceGray]>>>>/Contents 4 0 R>>endobj\n" ++
+        "4 0 obj<<>>stream\n0 g /S CS .5 /P SCN 2 w [2 2] 0 d 0 2 m 6 2 l S 0 0 6 1 re f\nendstream\nendobj\n" ++
+        "5 0 obj<</PatternType 1/PaintType 2/TilingType 1/BBox[0 0 2 2]/XStep 2/YStep 2/Resources<<>>>>stream\n0 0 1 2 re f\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_]u32{ 128, 255, 255, 255, 128, 255 }, 0..) |ink, x| {
+        const i: i32 = @intCast(x);
+        try t.expectEqual(255, im.pixel(draw.Pt(i, 0)));
+        try t.expectEqual(ink, im.pixel(draw.Pt(i, 1)));
+        try t.expectEqual(ink, im.pixel(draw.Pt(i, 2)));
+        try t.expectEqual(0, im.pixel(draw.Pt(i, 3)));
     }
 }
