@@ -2,6 +2,7 @@
 // data and never executed. Use the installed troff metrics for fallback text.
 const std = @import("std");
 const Raster = @import("raster.zig").Raster;
+const Pk = @import("pk.zig");
 const Metrics = @import("postscript/dpost.zig").Metrics;
 const mem = @import("memdraw.zig");
 const d = @import("draw.zig");
@@ -24,30 +25,46 @@ fn family(name: Str) Str {
 pub const Search = struct {
     io: Io,
     dirs: Str,
-    fn lookup(s: Search, a: Alloc, name: Str, f: *Font) !void {
-        if (name.len == 0) return;
+    fn valid(name: Str) bool {
+        if (name.len == 0) return false;
         // Font definitions may include a TeX installation path. Resolve
         // only the base name and only in explicitly configured directories.
-        for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-_.+", c) == null) return;
-        const leaf = try std.fmt.allocPrint(a, "{s}.tfm", .{name});
-        defer a.free(leaf);
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-_.+", c) == null) return false;
+        return true;
+    }
+    fn find(s: Search, a: Alloc, leaf: Str, limit: usize) !?[]u8 {
         var paths = std.mem.tokenizeScalar(u8, s.dirs, std.fs.path.delimiter);
         while (paths.next()) |dir| {
             const file = try std.fs.path.join(a, &.{ dir, leaf });
             defer a.free(file);
-            const data = Io.Dir.cwd().readFileAlloc(s.io, file, a, .limited(262144)) catch |err| switch (err) {
+            return Io.Dir.cwd().readFileAlloc(s.io, file, a, .limited(limit)) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir => continue,
                 else => return err,
             };
-            defer a.free(data);
-            try f.widths(data);
-            return;
         }
+        return null;
+    }
+    fn bitmap(s: Search, a: Alloc, arena: Alloc, name: Str, resolution: i32, budget: *usize) !?*const Pk {
+        if (!valid(name)) return null;
+        const leaf = try std.fmt.allocPrint(a, "{s}.{d}pk", .{ name, resolution });
+        defer a.free(leaf);
+        const data = try s.find(a, leaf, 16 * 1024 * 1024) orelse return null;
+        defer a.free(data);
+        return try Pk.load(arena, data, budget);
+    }
+    fn lookup(s: Search, a: Alloc, name: Str, f: *Font) !void {
+        if (!valid(name)) return;
+        const leaf = try std.fmt.allocPrint(a, "{s}.tfm", .{name});
+        defer a.free(leaf);
+        const data = try s.find(a, leaf, 262144) orelse return;
+        defer a.free(data);
+        try f.widths(data);
     }
 };
 const Font = struct {
     size: i64,
     metrics: Metrics = .{},
+    pk: ?*const Pk = null,
     fn widths(f: *Font, data: Str) !void {
         if (data.len < 24) return error.TruncatedMetricFile;
         const total: usize = std.mem.readInt(u16, data[0..2], .big);
@@ -68,11 +85,11 @@ const Font = struct {
             f.metrics.widths[i] = @divFloor(fraction * f.size, 1 << 20);
         }
     }
-    fn read(r: *Io.Reader, a: Alloc, search: ?Search) !Font {
+    fn read(r: *Io.Reader, a: Alloc, search: ?Search, arena: Alloc, budget: *usize, dpi: i32, mag: i64) !Font {
         try r.discardAll(4);
         const size = try field(r, 4, true);
         if (size <= 0) return error.InvalidFontSize;
-        try r.discardAll(4);
+        const design = try field(r, 4, true);
         const area = try r.takeByte();
         const count = try r.takeByte();
         try r.discardAll(area);
@@ -80,11 +97,26 @@ const Font = struct {
         const name = try r.take(count);
         f.metrics.load(family(name));
         for (&f.metrics.widths) |*w| w.* = @divTrunc(w.* * size, 100);
-        if (search) |s| try s.lookup(a, name, &f);
+        if (search) |s| {
+            if (design > 0) {
+                const resolution = @round(@as(f64, @floatFromInt(dpi)) * @as(f64, @floatFromInt(mag)) * @as(f64, @floatFromInt(size)) / (1000 * @as(f64, @floatFromInt(design))));
+                if (resolution >= 1 and resolution <= 96000) f.pk = try s.bitmap(a, arena, name, @intFromFloat(resolution), budget);
+                if (f.pk) |pk| for (&pk.glyphs, 0..) |*slot, i| {
+                    if (slot.*) |g| f.metrics.widths[i] = @divFloor(@as(i64, g.tfm) * size, 1 << 20);
+                };
+            }
+            try s.lookup(a, name, &f);
+        }
         return f;
     }
     fn glyph(f: *const Font, r: *Raster, scale: f64, p: Position, n: i64) !i64 {
         const code: u8 = if (n >= 0 and n < 256) @intCast(n) else '?';
+        if (f.pk) |pk| {
+            if (pk.glyphs[code]) |g| {
+                g.paint(r.image, units(p.h, scale, r.dpi), units(p.v, scale, r.dpi));
+                return f.metrics.widths[code];
+            }
+        }
         const face = ([_]Str{ "R", "R", "I", "B", "BI", "CW", "H" })[f.metrics.face];
         const value: Str = switch (code) {
             11 => "ff",
@@ -135,6 +167,9 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
     if (num <= 0 or den <= 0 or mag <= 0) return error.InvalidDviUnits;
     const scale = @as(f64, @floatFromInt(num)) * @as(f64, @floatFromInt(mag)) / (@as(f64, @floatFromInt(den)) * 254000000);
     try src.discardAll(try src.takeByte());
+    var bitmap_arena = std.heap.ArenaAllocator.init(a);
+    defer bitmap_arena.deinit();
+    var budget: usize = 32 * 1024 * 1024;
     var fonts: std.AutoHashMapUnmanaged(i64, Font) = .empty;
     defer fonts.deinit(a);
     var font_id: i64 = -1;
@@ -158,7 +193,7 @@ pub fn render(a: Alloc, data: Str, dpi: i32, out: *Io.Writer, search: ?Search) !
             243...246 => {
                 const id = try field(&src, op - 242, false);
                 if (fonts.count() >= 4096) return error.TooManyFonts;
-                try fonts.put(a, id, try Font.read(&src, a, search));
+                try fonts.put(a, id, try Font.read(&src, a, search, bitmap_arena.allocator(), &budget, dpi, mag));
                 continue;
             },
             248 => if (page != null) return error.UnclosedPage else return,
@@ -248,4 +283,29 @@ test "TFM widths use big endian character indices and signed em fractions" {
     try t.expectEqual(-163840, f.metrics.widths['B']);
     metrics[32] = 3;
     try t.expectError(error.InvalidMetricFile, f.widths(&metrics));
+}
+
+test "DVI reads size-specific PK bitmaps and packet widths in TEXFONTS" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const pk = "\xf7\x59\x00" ++ @as([16]u8, @splat(0)) ++
+        "\xe0\x09A\x08\x00\x00\x08\x03\x02\xff\x01\xa8" ++
+        "\xd8\x0aB\x08\x00\x00\x08\x04\x03\x00\x02\xe2\x31\xf5";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pkdemo.200pk", .data = pk });
+    const dir = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(dir);
+    const pre = "\xf7\x02\x00\x03\xe0\x30\x00\x00\x00\x64\x00\x00\x03\xe8\x00";
+    const font = "\xf3\x00" ++ @as([7]u8, @splat(0)) ++ "\x10\x00\x00\x00\x08\x00\x06pkdemo";
+    const doc = pre ++ font ++ "\x8b" ++ @as([44]u8, @splat(0)) ++ "\xabAB\x8c\xf8";
+    var bytes = Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    try render(t.allocator, doc, 100, &bytes.writer, .{ .io = t.io, .dirs = dir });
+    var reader = Io.Reader.fixed(bytes.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    for ([_]u32{ 0, 255, 0, 255, 0, 255 }, 0..) |ink, i| try t.expectEqual(ink, im.pixel(d.Pt(@intCast(101 + i % 3), @intCast(99 + i / 3))));
+    for (98..101) |y| for (108..112) |x| {
+        try t.expectEqual(if (x == 111) @as(u32, 255) else 0, im.pixel(d.Pt(@intCast(x), @intCast(y))));
+    };
 }
