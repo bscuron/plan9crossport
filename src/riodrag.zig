@@ -78,6 +78,7 @@ pub fn rect(d: Drag, p: Point) Rect {
         d.hints.apply(&sweep, p.x < d.from.x, p.y < d.from.y, 2 * d.border);
         return sweep;
     };
+    if (p.x == d.from.x and p.y == d.from.y) return r;
     const dx = p.x - d.from.x;
     const dy = p.y - d.from.y;
     if (d.button == 3) {
@@ -92,7 +93,19 @@ pub fn rect(d: Drag, p: Point) Rect {
             r.height += r.y - p.y;
             r.y = p.y;
         } else if (d.bottom) r.height = p.y - r.y;
-        d.hints.apply(&r, d.left, d.top, 2 * d.border);
+        // A pull may cross its fixed corner. Normalize each axis
+        // before applying hints so the fixed edge stays in place.
+        const flipped_x = r.width < 0;
+        const flipped_y = r.height < 0;
+        if (flipped_x) {
+            r.x += r.width;
+            r.width = -r.width;
+        }
+        if (flipped_y) {
+            r.y += r.height;
+            r.height = -r.height;
+        }
+        d.hints.apply(&r, d.left != flipped_x, d.top != flipped_y, 2 * d.border);
     }
     return r;
 }
@@ -157,6 +170,7 @@ pub fn motion(d: *Drag, w: *Window, p: Point) !void {
 test "northwest resize keeps opposite corner and right button moves" {
     const d = Drag{ .button = 1, .from = .{ .x = 10, .y = 10 }, .original = .{ .x = 10, .y = 10, .width = 100, .height = 50 }, .left = true, .top = true };
     try std.testing.expectEqual(Rect{ .x = 20, .y = 0, .width = 90, .height = 60 }, d.rect(.{ .x = 20, .y = 0 }));
+    try std.testing.expectEqual(Rect{ .x = 110, .y = 60, .width = 90, .height = 40 }, d.rect(.{ .x = 200, .y = 100 }));
     var moved = d;
     moved.button = 3;
     try std.testing.expectEqual(Rect{ .x = 20, .y = 0, .width = 100, .height = 50 }, moved.rect(.{ .x = 20, .y = 0 }));
