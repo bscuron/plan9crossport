@@ -165,6 +165,14 @@ pub fn main(init: std.process.Init) !void {
         try send(w, 6);
         try visible(first, second, if (desk == 102) 1 else 2);
     }
+    // Force focus onto the second client. Merely selecting the first
+    // visible client on return must not pass this test.
+    for (0..100) |i| {
+        if (GetForegroundWindow() == second) break;
+        if (i % 10 == 5) try send(w, 3);
+        Sleep(50);
+    } else return error.NoSecondClientFocus;
+    std.debug.print("cross-desktop restore passed\n", .{});
     std.debug.print("hide and restore passed\n", .{});
     try send(w, 102);
     try visible(first, second, 0);
@@ -173,10 +181,8 @@ pub fn main(init: std.process.Init) !void {
     try visible(first, second, 2);
     std.debug.print("desktop switch passed\n", .{});
     // Visibility changes precede foreground activation on Windows.
-    // Let the manager finish switching, then cycle to the test client.
-    for (0..100) |i| {
+    for (0..100) |_| {
         if (GetForegroundWindow() == second) break;
-        if (i % 10 == 5) try send(w, 3);
         Sleep(50);
     } else return error.UnexpectedFocus;
     // A focus change while this request is queued must never close an

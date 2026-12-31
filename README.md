@@ -394,12 +394,16 @@ Press Escape in 9term to hold typed input. The active frame turns dark
 blue. Press Escape again to send complete lines and resume normal input.
 The `-term` option sets a different command line. **Move**, **Reshape**, **Hide** and **Delete** first
 ask you to pick a window with the right button. Delete requests a normal
-application close. Restore a hidden window by choosing its title from the menu.
+application close. The most recently hidden window appears first below Hide.
+To move a window to another virtual desktop, hide it, switch desktops and
+choose its title from the right-button menu.
 The menu remembers your last selection. Drag a border with the right button
 to move the window, or with the left or middle button to resize it.
 A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel. Scrolling stops at the first and last desktop.
+When you return, rio restores focus to the last active window if it is still
+visible there.
 
 ![Windows rio under Wine with two mouse-drawn rc terminals and the right-button menu](docs/rio-wine.png)
 
