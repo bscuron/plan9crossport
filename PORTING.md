@@ -98,7 +98,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/vwhois` | 1 | Partial (plumb to seemail) |
 | `bin/web` | 1 | Partial (one browser executable, file URLs and remote flags. Windows uses Explorer) |
 | `bin/wintext` | 1 | Partial (Acme, 9term and tmux, live window testing pending) |
-| `bin/wmail` | 1 | Pending |
+| `bin/wmail` | 1 | Partial (browser and MAILER launch tested with offline stand-ins, native UI validation pending) |
 | `bin/yesterday` | 1 | Pending |
 | `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
 | `dist` | 54 | Pending |
@@ -108,7 +108,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `lib` | 22 | Partial (words, units, bclib and fortunes installed, remaining resources pending) |
 | `lp` | 32 | Installed templates and sample devices (historical daemon log excluded from installation) |
 | `mac` | 10 | Pending |
-| `mail` | 8 | Pending |
+| `mail` | 8 | Partial (installed ignore, namefiles, names.local, rewrite. Delivery scripts and setup pending) |
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Installed verbatim (local and root-servers) |
 | `news` | 1 | Partial (sample bulletin installed) |
@@ -260,7 +260,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (error recovery, numeric limits and line length differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
-| `src/cmd/upas` | 133 | Pending |
+| `src/cmd/upas` | 133 | Partial (unesc header escapes. Mailbox, filtering, composition and transport still pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |
