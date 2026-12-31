@@ -265,3 +265,15 @@ printf 'ab\r12\b3\tword\n\0337xy\nmore\0339half\0338next\n' > "$tmp/input"
 compare col
 compare col -bx
 compare col -f
+
+printf 'Zulu:9\nalpha:10\nBeta:-2\nalpha:2\nZulu:9\n' > "$tmp/input"
+compare sort
+compare sort -ur
+compare sort -f -t: -k2,2n -k1,1
+compare sort -l2 -T "$tmp" -t: +1nr -2
+compare sort -c
+printf 'Apr\nJAN\nmar\nOCT\nunknown\n' > "$tmp/input"
+compare sort -M
+printf '1e3\n3.4\n-23\n0\n.123\n0.003\n' > "$tmp/input"
+compare sort -g
+compare sort -n

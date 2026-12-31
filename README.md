@@ -42,6 +42,7 @@ are separate processes and require an installation of their own.
 | `join [options] file1 file2` | Join sorted records on matching fields |
 | `fmt [-j] [-i indent] [-l length] [files ...]` | Wrap paragraphs using rune counts and indentation |
 | `col [-bfx]` | Resolve reverse feeds, half lines, and overstrikes |
+| `sort [options] [files ...]` | Sort or check lines with numeric, text, month and field keys |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |

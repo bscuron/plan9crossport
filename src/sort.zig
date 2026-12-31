@@ -1,0 +1,526 @@
+const std = @import("std");
+const Io = std.Io;
+const utf = @import("utf.zig");
+const Str = []const u8;
+const Args = []const [:0]const u8;
+const Allocator = std.mem.Allocator;
+const List = std.ArrayList(u8);
+
+const Flags = packed struct {
+    reverse: bool = false,
+    directory: bool = false,
+    fold: bool = false,
+    numeric: bool = false,
+    exponent: bool = false,
+    month: bool = false,
+    ascii: bool = false,
+    spaces: bool = false,
+    left: bool = false,
+    right: bool = false,
+
+    fn set(f: *Flags, c: u8, end: bool) !void {
+        switch (c) {
+            'b' => if (end) {
+                f.right = true;
+            } else {
+                f.left = true;
+            },
+            'r' => f.reverse = true,
+            'd' => f.directory = true,
+            'f' => f.fold = true,
+            'g' => f.exponent = true,
+            'n' => f.numeric = true,
+            'M' => f.month = true,
+            'i' => f.ascii = true,
+            'w' => f.spaces = true,
+            else => return error.InvalidOption,
+        }
+    }
+
+    fn add(f: Flags, a: Allocator, key: *List, text: Str) !void {
+        if (f.numeric or f.exponent) return numericKey(a, key, text, f);
+        const start = key.items.len;
+        if (f.month) {
+            var month: [3]u8 = undefined;
+            var used: usize = 0;
+            for (text) |c| {
+                if (blank(c)) continue;
+                month[used] = std.ascii.toUpper(c);
+                used += 1;
+                if (used == 3) {
+                    var n: u8 = 9;
+                    for ([_]Str{ "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" }, 10..) |name, i| {
+                        if (std.mem.eql(u8, name, &month)) n = @intCast(i);
+                    }
+                    try key.append(a, n);
+                    break;
+                }
+            }
+        } else if (f.directory or f.fold or f.ascii or f.spaces) {
+            var rest = text;
+            while (utf.decode(rest)) |r| {
+                rest = rest[r.width..];
+                var c = r.value;
+                if (f.ascii and (c < 32 or c > 126)) continue;
+                if (c < 128) {
+                    const b: u8 = @intCast(c);
+                    if ((f.spaces and blank(b)) or (f.directory and !blank(b) and !std.ascii.isAlphanumeric(b))) continue;
+                    if (f.fold) c = std.ascii.toUpper(b);
+                } else {
+                    const latin = "AAAAAAACEEEEIIIIDNOOOOO\x00OUUUUY\x00\x00";
+                    const mapped = if (c >= 0xc0 and c <= 0xff) latin[(c - 0xc0) % 32] else 0;
+                    if (f.directory and mapped == 0) continue;
+                    if (f.fold and mapped != 0) c = mapped;
+                }
+                var buf: [4]u8 = undefined;
+                const n = try std.unicode.wtf8Encode(c, &buf);
+                try key.appendSlice(a, buf[0..n]);
+            }
+        } else try key.appendSlice(a, text);
+        try key.append(a, 0);
+        if (f.reverse) for (key.items[start..]) |*b| {
+            b.* = ~b.*;
+        };
+    }
+};
+
+// Numeric keys use a sign byte, biased decimal point and significant
+// digits, preserving precision even for very long integers.
+fn numericKey(a: Allocator, key: *List, text: Str, f: Flags) !void {
+    var s = std.mem.trimStart(u8, text, " \t");
+    var negative = f.reverse;
+    if (s.len > 0 and (s[0] == '+' or s[0] == '-')) {
+        if (s[0] == '-') negative = !negative;
+        s = std.mem.trimStart(u8, s[1..], " \t");
+    }
+    const start = key.items.len;
+    try key.appendSlice(a, &.{ 0, 0, 0 });
+    var dot = false;
+    var point: u16 = 0x4040;
+    var significant = false;
+    for (s, 0..) |c, i| {
+        if (c == '.' and !dot) {
+            dot = true;
+            continue;
+        }
+        if (!std.ascii.isDigit(c)) {
+            if (f.exponent and (c == 'e' or c == 'E')) {
+                var tail = s[i + 1 ..];
+                const neg = tail.len != 0 and tail[0] == '-';
+                if (neg or (tail.len != 0 and tail[0] == '+')) tail = tail[1..];
+                var exp: u16 = 0;
+                for (tail) |digit| {
+                    if (!std.ascii.isDigit(digit)) break;
+                    exp = exp *% 10 +% (digit - '0');
+                }
+                point = if (neg) point -% exp else point +% exp;
+            }
+            break;
+        }
+        if (c == '0' and !significant) {
+            if (dot) point -%= 1;
+            continue;
+        }
+        significant = true;
+        if (!dot) point +%= 1;
+        try key.append(a, c);
+    }
+    if (!significant) {
+        key.items.len = start + 2;
+        key.items[start] = 0x20;
+        return;
+    }
+    while (key.items[key.items.len - 1] == '0') key.items.len -= 1;
+    try key.append(a, 0);
+    key.items[start] = if (negative) 0x10 else 0x30;
+    std.mem.writeInt(u16, key.items[start + 1 ..][0..2], point, .big);
+    if (negative) for (key.items[start + 1 ..]) |*b| {
+        b.* = ~b.*;
+    };
+}
+
+fn blank(c: u8) bool {
+    return c == ' ' or c == '\t';
+}
+
+const Position = struct {
+    field: usize = 0,
+    char: usize = 0,
+
+    fn parse(value: Str, posix: bool, end: bool, flags: *Flags) !Position {
+        var rest = value;
+        var pos = Position{};
+        if (rest.len > 0 and std.ascii.isDigit(rest[0])) {
+            pos.field = try number(&rest);
+            if (posix) {
+                if (pos.field == 0) return error.InvalidField;
+                pos.field -= 1;
+            }
+        }
+        if (rest.len != 0 and rest[0] == '.') {
+            rest = rest[1..];
+            pos.char = try number(&rest);
+            if (posix and !end) {
+                if (pos.char == 0) return error.InvalidField;
+                pos.char -= 1;
+            }
+        }
+        if (end and posix and pos.char == 0) pos.field +|= 1;
+        for (rest) |c| try flags.set(c, end);
+        return pos;
+    }
+
+    fn number(rest: *Str) !usize {
+        var n: usize = 0;
+        for (rest.*) |c| {
+            if (!std.ascii.isDigit(c)) break;
+            n += 1;
+        }
+        const value = try std.fmt.parseInt(usize, rest.*[0..n], 10);
+        rest.* = rest.*[n..];
+        return value;
+    }
+
+    fn offset(p: Position, line: Str, sep: ?Str, end: bool, trim: bool) usize {
+        var i: usize = 0;
+        for (0..p.field) |n| {
+            if (i == line.len) return i;
+            if (sep) |s| {
+                i += std.mem.find(u8, line[i..], s) orelse return line.len;
+                if (!end or n + 1 != p.field) i += s.len;
+            } else {
+                while (i < line.len and blank(line[i])) i += 1;
+                while (i < line.len and !blank(line[i])) i += 1;
+            }
+        }
+        if (trim) while (i < line.len and blank(line[i])) {
+            i += 1;
+        };
+        for (0..p.char) |_| i += (utf.decode(line[i..]) orelse break).width;
+        return i;
+    }
+};
+
+const Field = struct {
+    start: Position = .{},
+    end: ?Position = null,
+    flags: Flags = .{},
+};
+
+const Options = struct {
+    flags: Flags = .{},
+    fields: std.ArrayList(Field) = .empty,
+    files: std.ArrayList(Str) = .empty,
+    unique: bool = false,
+    check: bool = false,
+    verbose: bool = false,
+    sep: ?Str = null,
+    output: ?Str = null,
+    tmp: Str,
+    limit: usize = 500000,
+
+    fn parse(o: *Options, a: Allocator, argv: Args) !void {
+        var args = argv;
+        var plus = false;
+        var options = true;
+        while (args.len != 0) {
+            const arg = args[0];
+            args = args[1..];
+            if (!options or arg.len < 2 or (arg[0] != '-' and arg[0] != '+')) {
+                if (std.mem.eql(u8, arg, "-")) options = false;
+                try o.files.append(a, arg);
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--")) {
+                options = false;
+                continue;
+            }
+            if (arg[0] == '+' or std.ascii.isDigit(arg[1]) or arg[1] == '.') {
+                const end = arg[0] == '-';
+                if (!end or !plus) try o.fields.append(a, .{});
+                const field = &o.fields.items[o.fields.items.len - 1];
+                const pos = try Position.parse(arg[1..], false, end, &field.flags);
+                if (end) field.end = pos else field.start = pos;
+                plus = !end;
+                continue;
+            }
+            var flags: Str = arg[1..];
+            while (flags.len != 0) {
+                const c = flags[0];
+                flags = flags[1..];
+                switch (c) {
+                    'u' => o.unique = true,
+                    'c' => o.check = true,
+                    'm' => {},
+                    'v' => o.verbose = true,
+                    'T', 'o', 'l', 'k', 't' => {
+                        const value = if (flags.len == 0) blk: {
+                            if (args.len == 0) return error.InvalidOption;
+                            const v = args[0];
+                            args = args[1..];
+                            break :blk v;
+                        } else blk: {
+                            const n = if (c == 't') utf.decode(flags).?.width else flags.len;
+                            const v = flags[0..n];
+                            flags = flags[n..];
+                            break :blk v;
+                        };
+                        switch (c) {
+                            'T' => o.tmp = value,
+                            'o' => o.output = value,
+                            'l' => o.limit = @max(1, try std.fmt.parseInt(usize, value, 10)),
+                            't' => {
+                                const r = utf.decode(value) orelse return error.InvalidOption;
+                                if (r.value == '\n') return error.InvalidOption;
+                                o.sep = value[0..r.width];
+                            },
+                            'k' => {
+                                var field = Field{};
+                                var it = std.mem.splitScalar(u8, value, ',');
+                                field.start = try Position.parse(it.next().?, true, false, &field.flags);
+                                if (it.next()) |end| field.end = try Position.parse(end, true, true, &field.flags);
+                                try o.fields.append(a, field);
+                                plus = false;
+                            },
+                            else => unreachable,
+                        }
+                    },
+                    else => {
+                        if (o.fields.items.len > 0) std.debug.print("sort: global field set after -k\n", .{});
+                        try o.flags.set(c, true);
+                    },
+                }
+            }
+        }
+        for (o.fields.items) |*field| {
+            if (std.meta.eql(field.flags, Flags{})) {
+                field.flags = o.flags;
+                field.flags.left = o.flags.right;
+            }
+        }
+        if (o.files.items.len == 0) try o.files.append(a, "-");
+    }
+
+    fn key(o: *const Options, a: Allocator, line: Str) !Str {
+        var k: List = .empty;
+        for (o.fields.items) |field| {
+            const start = field.start.offset(line, o.sep, false, field.flags.left);
+            const end = if (field.end) |pos| pos.offset(line, o.sep, true, field.flags.right) else line.len;
+            try field.flags.add(a, &k, line[start..@max(start, end)]);
+        }
+        if (!o.unique or k.items.len == 0) try o.flags.add(a, &k, line);
+        if (o.verbose) std.debug.print("{s}\n{x}\n", .{ line, k.items });
+        return k.items;
+    }
+};
+
+const Line = struct {
+    text: Str,
+    key: Str,
+
+    fn less(_: void, x: Line, y: Line) bool {
+        return std.mem.lessThan(u8, x.key, y.key);
+    }
+
+    fn read(r: *Io.Reader, a: Allocator, opts: *const Options) !?Line {
+        var w = Io.Writer.Allocating.init(a);
+        const n = try r.streamDelimiterEnding(&w.writer, '\n');
+        if (r.bufferedLen() != 0) r.toss(1) else if (n == 0) return null else std.debug.print("sort: newline added\n", .{});
+        const text = w.written();
+        return .{ .text = text, .key = try opts.key(a, text) };
+    }
+
+    fn write(line: Line, w: *Io.Writer) !void {
+        try w.writeAll(line.text);
+        try w.writeByte('\n');
+    }
+};
+
+const Run = struct {
+    start: u64,
+    end: u64,
+    reader: Io.File.Reader = undefined,
+    arena: std.heap.ArenaAllocator = undefined,
+    head: ?Line = null,
+
+    fn advance(r: *Run, o: *const Options) !void {
+        _ = r.arena.reset(.retain_capacity);
+        r.head = if (r.reader.logicalPos() >= r.end) null else try Line.read(&r.reader.interface, r.arena.allocator(), o);
+    }
+};
+
+// Write all sorted runs to one temporary file. Each merge cursor reads
+// positionally, keeping the number of descriptors independent of run count.
+const Sorter = struct {
+    io: Io,
+    alloc: Allocator,
+    o: *const Options,
+    arena: std.heap.ArenaAllocator,
+    lines: std.ArrayList(Line) = .empty,
+    runs: std.ArrayList(Run) = .empty,
+    temp: ?Io.File = null,
+    path: Str = undefined,
+
+    fn deinit(s: *Sorter) void {
+        s.arena.deinit();
+        s.lines.deinit(s.alloc);
+        s.runs.deinit(s.alloc);
+        if (s.temp) |file| {
+            file.close(s.io);
+            Io.Dir.cwd().deleteFile(s.io, s.path) catch {};
+            s.alloc.free(s.path);
+        }
+    }
+
+    fn spill(s: *Sorter) !void {
+        if (s.lines.items.len == 0) return;
+        if (s.temp == null) {
+            var random: [16]u8 = undefined;
+            s.io.random(&random);
+            const path = try std.fmt.allocPrint(s.alloc, "{s}/sort-{x}.tmp", .{ s.o.tmp, random });
+            errdefer s.alloc.free(path);
+            s.temp = try Io.Dir.cwd().createFile(s.io, path, .{ .read = true, .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+            s.path = path;
+        }
+        const start = if (s.runs.items.len == 0) 0 else s.runs.items[s.runs.items.len - 1].end;
+        var buf: [16384]u8 = undefined;
+        var writer = s.temp.?.writer(s.io, &buf);
+        try writer.seekTo(start);
+        std.mem.sort(Line, s.lines.items, {}, Line.less);
+        for (s.lines.items) |line| try line.write(&writer.interface);
+        try writer.interface.flush();
+        try s.runs.append(s.alloc, .{ .start = start, .end = writer.logicalPos() });
+        s.lines.clearRetainingCapacity();
+        _ = s.arena.reset(.retain_capacity);
+    }
+
+    fn merge(s: *Sorter, out: *Io.Writer) !void {
+        const runs = s.runs.items;
+        const buffers = try s.alloc.alloc([4096]u8, runs.len);
+        defer s.alloc.free(buffers);
+        var ready: usize = 0;
+        defer for (runs[0..ready]) |*r| r.arena.deinit();
+        for (runs, buffers) |*r, *buf| {
+            r.reader = s.temp.?.reader(s.io, buf);
+            r.arena = std.heap.ArenaAllocator.init(s.alloc);
+            ready += 1;
+            try r.reader.seekTo(r.start);
+            try r.advance(s.o);
+        }
+        var last: List = .empty;
+        defer last.deinit(s.alloc);
+        while (true) {
+            var best: ?*Run = null;
+            for (runs) |*r| {
+                const line = r.head orelse continue;
+                if (best == null or Line.less({}, line, best.?.head.?)) best = r;
+            }
+            const r = best orelse break;
+            const line = r.head.?;
+            if (!s.o.unique or !std.mem.eql(u8, line.key, last.items)) {
+                try line.write(out);
+                if (s.o.unique) {
+                    last.clearRetainingCapacity();
+                    try last.appendSlice(s.alloc, line.key);
+                }
+            }
+            try r.advance(s.o);
+        }
+    }
+
+    fn input(s: *Sorter, r: *Io.Reader) !bool {
+        var prev: List = .empty;
+        defer prev.deinit(s.alloc);
+        while (true) {
+            if (!s.o.check and s.lines.items.len >= s.o.limit) try s.spill();
+            const line = try Line.read(r, s.arena.allocator(), s.o) orelse break;
+            if (!s.o.check) {
+                try s.lines.append(s.alloc, line);
+                continue;
+            }
+            const order = std.mem.order(u8, prev.items, line.key);
+            if (order == .gt or (s.o.unique and order == .eq)) return false;
+            prev.clearRetainingCapacity();
+            try prev.appendSlice(s.alloc, line.key);
+            _ = s.arena.reset(.retain_capacity);
+        }
+        return true;
+    }
+
+    fn output(s: *Sorter, w: *Io.Writer) !void {
+        if (s.temp != null) {
+            try s.spill();
+            return s.merge(w);
+        }
+        std.mem.sort(Line, s.lines.items, {}, Line.less);
+        var prev: Str = "";
+        for (s.lines.items) |line| {
+            if (s.o.unique and std.mem.eql(u8, line.key, prev)) continue;
+            try line.write(w);
+            prev = line.key;
+        }
+    }
+};
+
+pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var opts = Options{ .tmp = tmp };
+    opts.parse(arena.allocator(), args) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.debug.print("sort: invalid option or field\n", .{});
+        return 1;
+    };
+    var sorter = Sorter{ .io = io, .alloc = alloc, .o = &opts, .arena = std.heap.ArenaAllocator.init(alloc) };
+    defer sorter.deinit();
+    var buf: [16384]u8 = undefined;
+    for (opts.files.items) |path| {
+        const stdin = std.mem.eql(u8, path, "-");
+        const file = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+            std.debug.print("sort: open {s}: {s}\n", .{ path, @errorName(err) });
+            return 1;
+        };
+        defer if (!stdin) file.close(io);
+        var reader = file.readerStreaming(io, &buf);
+        if (!try sorter.input(&reader.interface)) {
+            std.debug.print("sort: -c file not in sort\n", .{});
+            return 1;
+        }
+    }
+    if (opts.check) return 0;
+    if (opts.output) |path| {
+        const file = try Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        var writer = file.writerStreaming(io, &buf);
+        try sorter.output(&writer.interface);
+        try writer.interface.flush();
+    } else try sorter.output(out);
+    return 0;
+}
+
+test "sort numeric keys retain precision and honor exponent signs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const o = Options{ .flags = .{ .exponent = true }, .tmp = "." };
+    var prev: Str = "";
+    for ([_]Str{ "-10000", "-1.001", "-.002", "0", "1e-20", "999999999999999999", "1000000000000000000" }) |number| {
+        const key = try o.key(arena.allocator(), number);
+        try std.testing.expect(std.mem.lessThan(u8, prev, key));
+        prev = key;
+    }
+}
+
+test "sort external merge suppresses duplicate selected keys across runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var o = Options{ .tmp = "." };
+    try o.parse(arena.allocator(), &.{ "-u", "-l2", "-t:", "-k2,2n" });
+    var s = Sorter{ .io = std.testing.io, .alloc = std.testing.allocator, .o = &o, .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer s.deinit();
+    var r = Io.Reader.fixed("x:21\ny:2\nz:2\na:-1\n");
+    try std.testing.expect(try s.input(&r));
+    var buf: [256]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try s.output(&w);
+    try std.testing.expectEqualStrings("a:-1\ny:2\nx:21\n", w.buffered());
+}

@@ -236,7 +236,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sleep.c` | 1 | Partial |
 | `src/cmd/smugfs` | 16 | Pending |
 | `src/cmd/snarfer` | 5 | Pending |
-| `src/cmd/sort.c` | 1 | Pending |
+| `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
 | `src/cmd/spell` | 4 | Pending |
 | `src/cmd/split.c` | 1 | Partial |
 | `src/cmd/srv.c` | 1 | Pending |
