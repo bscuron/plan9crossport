@@ -45,3 +45,12 @@ with tempfile.TemporaryDirectory() as tmp:
         check("-f", "patterns")
         if b"\0" not in data:
             check("-e", data.decode())
+
+    # Distinguish incomplete and malformed sequences from a real U+FFFD.
+    data = (b"\xff\n\xfa\n\x80\n\xd0\n\xa0\n\xc0\x80\n\xed\xb0\x80\n\x00\nab\x00cd\n"
+            + "\u00a0\n🐈\n�\n".encode() + b"a\xffa\n\xe2\x82")
+    for pattern in (".", "^.$", "^[^a]$", "[^a]", "�", "^..$", "🐈", "a", "a.a"):
+        check(pattern, data=data)
+    for pattern in (b"\xff", b"^\xfa$", b"^\x80$"):
+        (Path(tmp) / "patterns").write_bytes(pattern)
+        check("-f", "patterns", data=data)

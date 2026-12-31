@@ -12,6 +12,16 @@ pub const Options = struct {
     grep: bool = false,
 };
 
+// grep compiles byte patterns. Preserve an invalid input byte as its own
+// non-Unicode symbol so a byte literal can still match it, while dot,
+// negated classes and a genuine U+FFFD cannot.
+fn decode(bytes: Str, grep: bool) ?utf.Rune {
+    const r = utf.decode(bytes) orelse return null;
+    if (grep and r.width == 1 and r.value == 0xfffd)
+        return .{ .value = @as(u21, utf.max + 1) + bytes[0], .width = 1 };
+    return r;
+}
+
 pub const Span = struct { start: usize, end: usize };
 pub const Match = Capture(128);
 
@@ -113,7 +123,7 @@ const Parser = struct {
 
     fn rune(p: *Parser) !u21 {
         _ = p.take('\\');
-        const c = utf.decode(p.rest) orelse return error.InvalidPattern;
+        const c = decode(p.rest, p.re.options.grep) orelse return error.InvalidPattern;
         p.rest = p.rest[c.width..];
         return c.value;
     }
@@ -344,7 +354,7 @@ fn Workspace(comptime groups: usize) type {
             var best: ?State = null;
             var pos = start;
             while (pos <= end) {
-                const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) utf.decode(input[pos..]) else .{ .value = input[pos], .width = 1 };
+                const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) decode(input[pos..], re.options.grep) else .{ .value = input[pos], .width = 1 };
                 const c = if (rune) |r| r.value else 0;
                 // In sam's address machine, forward starts are before EOF
                 // and reverse starts are after BOF. A reverse search runs
@@ -488,7 +498,7 @@ pub const Matcher = struct {
         m.next.clearRetainingCapacity();
         var pos = offset;
         while (true) {
-            const rune = utf.decode(input[pos..]);
+            const rune = decode(input[pos..], m.re.options.grep);
             const c = if (rune) |r| r.value else 0;
             if (best == null) try m.active.append(alloc, .{ .pc = m.re.start, .start = pos });
             // Earlier starts must visit each instruction before later ones.
@@ -588,4 +598,19 @@ test "regcomp accepts empty expressions and consumes a final escape as end" {
     defer re.deinit();
     try std.testing.expect((try re.find("ab", 0)) == null);
     try std.testing.expect((try re.find("a\\b", 0)) != null);
+}
+
+test "grep distinguishes a malformed byte from a replacement rune" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |grep| {
+        var re = try compile(t.allocator, "�", .{ .grep = grep });
+        defer re.deinit();
+        try t.expectEqual(!grep, try re.find("\xff", 0) != null);
+        try t.expect(try re.find("�", 0) != null);
+    }
+    var m = try Matcher.init(t.allocator, "\xff", .{ .grep = true });
+    defer m.deinit();
+    try t.expect(try m.matches("\xff"));
+    try t.expect(!try m.matches("\xfe"));
+    try t.expect(!try m.matches("�"));
 }
