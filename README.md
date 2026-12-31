@@ -64,7 +64,7 @@ are separate processes and require an installation of their own.
 
 | Command | Behavior |
 | --- | --- |
-| `rc [-c command] [script] [arg ...]` | Run batch commands with lists, functions, conditionals, loops, pipelines and file redirection |
+| `rc [-c command] [script] [arg ...]` | Run batch commands with filename expansion, lists, functions, conditionals, loops, pipelines and file redirection |
 | `p [-lines] [file ...]` | Page text on the controlling terminal, with q and !command |
 | `getflags [arg ...]` | Parse options using `flagfmt` and emit rc assignments |
 | `usage [program]` | Print usage from `0`, `flagfmt` and `args` to standard error |
