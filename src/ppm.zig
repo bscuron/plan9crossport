@@ -321,14 +321,17 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
     if (display and !selected) opt.chan = d.RGB24;
     var pages = Io.Writer.Allocating.init(a);
     defer pages.deinit();
-    var delays: std.ArrayList(i32) = .empty;
-    defer delays.deinit(a);
     for (0..@max(1, args.len)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
         defer if (args.len != 0) file.close(io);
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &buf);
-        const data = try reader.interface.allocRemaining(a, .unlimited);
+        var sequence = @import("jpeg.zig").Sequence{ .a = a, .reader = &reader.interface, .opt = opt, .jpeg = .{ .direct = direct, .fields = fields, .legacy = true } };
+        if (movie and display) {
+            if (try viewer.follow(io, a, env, "jpg", size, &sequence)) return 0;
+            continue;
+        }
+        const data = if (format == .jpg) "" else try reader.interface.allocRemaining(a, .unlimited);
         defer a.free(data);
         if (format == .gif and display) {
             const gif = @import("gif.zig");
@@ -340,12 +343,11 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
             if (try viewer.play(io, a, env, "gif", frames.written(), size, anim.delays.items, anim.loops)) return 0;
             continue;
         }
-        var remaining: Str = data;
         while (true) {
             var im = switch (format) {
                 .ppm => try read(a, data, opt),
                 .png => try @import("png.zig").read(a, data, opt),
-                .jpg => try @import("jpeg.zig").next(a, &remaining, opt, .{ .direct = direct, .fields = fields, .legacy = true }),
+                .jpg => try sequence.frame() orelse break,
                 .yuv => try @import("yuv.zig").read(a, data, opt),
                 .bmp => try @import("bmp.zig").read(a, data, opt),
                 .gif => try @import("gif.zig").read(a, data, opt, if (args.len == 0) "<stdin>" else args[i]),
@@ -353,19 +355,19 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
             defer im.deinit();
             if (display) {
                 try mem.writememimage(im, &pages.writer);
-                if (movie) try delays.append(a, 40);
             } else if (raw and !decode_only) {
                 var desc: [8]u8 = undefined;
                 try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif or format == .jpg) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
                 try out.writeAll(im.data);
             } else if (compressed and !decode_only) try mem.writememimage(im, out);
-            if (!movie or remaining.len == 0) break;
+            if (!movie) break;
+            try out.flush();
         }
         if (raw or compressed) {
             if (args.len > 1) std.debug.print("{s}: exiting after one file\n", .{@tagName(format)});
             break;
         }
     }
-    if (display) _ = try viewer.play(io, a, env, @tagName(format), pages.written(), size, delays.items, 1);
+    if (display) _ = try viewer.display(io, a, env, @tagName(format), pages.written(), size);
     return 0;
 }

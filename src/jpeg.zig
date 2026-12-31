@@ -401,3 +401,77 @@ test "one gray sample decodes in one sequential or two progressive scans" {
         }
     }
 }
+// Consume a single JPEG codestream without reading the following field.
+// APP and comment payloads may contain ff d9. Only interpret markers
+// between complete segments and after unstuffing scan markers.
+fn copyFrame(r: *std.Io.Reader, w: *std.Io.Writer) !bool {
+    const first = r.takeByte() catch |err| switch (err) {
+        error.EndOfStream => return false,
+        else => return err,
+    };
+    if (first != 0xff) return error.InvalidJPEG;
+    try w.writeByte(first);
+    var initial = true;
+    var scan = false;
+    while (true) {
+        if (!initial) {
+            if (scan) _ = try r.streamDelimiter(w, 0xff);
+            if (try r.takeByte() != 0xff) return error.BadMarker;
+            try w.writeByte(0xff);
+        }
+        var code: u8 = 0xff;
+        while (code == 0xff) {
+            code = try r.takeByte();
+            try w.writeByte(code);
+        }
+        if (initial) {
+            if (code != 0xd8) return error.InvalidJPEG;
+            initial = false;
+            continue;
+        }
+        if (scan and (code == 0 or (code >= 0xd0 and code <= 0xd7))) continue;
+        if (code == 0xd9) return true;
+        if (code == 0 or code == 0xd8 or (code >= 0xd0 and code <= 0xd7)) return error.BadMarker;
+        const n = try r.takeInt(u16, .big);
+        if (n < 2) return error.BadLength;
+        try w.writeInt(u16, n, .big);
+        try r.streamExact(w, n - 2);
+        scan = code == 0xda;
+    }
+}
+
+pub const Sequence = struct {
+    a: Alloc,
+    reader: *std.Io.Reader,
+    opt: ppm.Options,
+    jpeg: Options,
+    seen: bool = false,
+
+    pub fn frame(seq: *Sequence) !?mem.Image {
+        var bytes = std.Io.Writer.Allocating.init(seq.a);
+        defer bytes.deinit();
+        if (!(copyFrame(seq.reader, &bytes.writer) catch |err| return if (err == error.EndOfStream) error.Truncated else err)) {
+            if (!seq.seen) return error.Truncated;
+            return null;
+        }
+        if (seq.jpeg.fields) {
+            if (!(copyFrame(seq.reader, &bytes.writer) catch |err| return if (err == error.EndOfStream) error.Truncated else err)) return error.Truncated;
+        }
+        seq.seen = true;
+        return try read(seq.a, bytes.written(), seq.opt, seq.jpeg);
+    }
+};
+
+test "JPEG sequence respects marker payloads, scan stuffing, restarts and EOF" {
+    const t = std.testing;
+    const data = "\xff\xd8\xff\xe0\x00\x05\xff\xd9!\xff\xda\x00\x02abc\xff\x00\xd9\xff\xd3a\xff\xda\x00\x02x\xff\xd9";
+    var r = std.Io.Reader.fixed(data ++ data);
+    var storage: [data.len]u8 = undefined;
+    for (0..2) |_| {
+        var w = std.Io.Writer.fixed(&storage);
+        try t.expect(try copyFrame(&r, &w));
+        try t.expectEqualStrings(data, w.buffered());
+    }
+    var w = std.Io.Writer.fixed(&storage);
+    try t.expect(!try copyFrame(&r, &w));
+}

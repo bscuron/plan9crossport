@@ -66,6 +66,20 @@ static int plotcheck(Display *d,Window w){
     }
     return 0;
 }
+static int livejpg(Display *d,Window w,int second){
+    for(int i=0;i<100;i++){
+        XImage *im=XGetImage(d,w,50,50,1,1,AllPlanes,ZPixmap);
+        int ok=XGetPixel(im,0,0)==(second ? 0x707070:0x909090);
+        XDestroyImage(im);
+        if(ok){
+            if(second) key(d,w,'q');
+            XSync(d,False);
+            return 0;
+        }
+        usleep(25000);
+    }
+    return 1;
+}
 static int liveplot(Display *d, Window w, int idle){
     if(!idle){
         for(int stage=0;stage<2;stage++){
@@ -230,6 +244,7 @@ int main(int argc, char **argv){
                 XSync(d,False);
                 return 0;
             }
+            if(s && argc==3 && !strcmp(s,"jpg")) return livejpg(d,w,!strcmp(argv[2],"second"));
             if(s && argc==3 && !strcmp(s,"plot")) return liveplot(d,w,!strcmp(argv[2],"idle"));
             if(s && argc==2 && !strcmp(s,"plot")) return plotcheck(d,w);
             if(s && argc==3 && !strcmp(s,"proof")) return liveproof(d,w,!strcmp(argv[2],"second"));
@@ -394,6 +409,38 @@ with tempfile.TemporaryDirectory() as tmp:
         p.stdin.write(b"p7\n"+second.split(b"p9")[0]+b"H")
         p.stdin.flush()
         subprocess.run([sys.argv[2],"proof","second"],check=True,timeout=5)
+        assert p.wait(timeout=4)==0
+    finally:
+        p.stdin.close()
+        if p.poll() is None: p.kill()
+        p.wait()
+    # Two single-pixel JPEG field pairs. APP1 contains a false EOI, while
+    # the actual scan samples differ in the sign of their DC coefficient.
+    counts=b"\x01"+bytes(15)
+    head=(b"\xff\xd8\xff\xe1\x00\x05\xff\xd9!\xff\xdb\x00\x43\x00"+b"\x01"*64+
+        b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"+
+        b"\xff\xc4\x00\x26\x00"+counts+b"\x08\x10"+counts+b"\x00"+
+        b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00")
+    bright=(head+b"\x40\x3f\xff\xd9")*2
+    dark=(head+b"\x3f\xbf\xff\xd9")*2
+    p=subprocess.Popen([sys.argv[1],"jpg","-F9k"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    try:
+        p.stdin.write(bright)
+        p.stdin.flush()
+        assert select.select([p.stdout],[],[],4)[0], "jpg -F buffered fields until EOF"
+        first=os.read(p.stdout.fileno(),4096)
+        assert len(first)==62 and first[60:]==bytes([144,144])
+        rest,_=p.communicate(dark,timeout=4)
+        assert p.returncode==0 and rest==first[:60]+bytes([112,112])
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()
+    p=subprocess.Popen([sys.argv[1],"jpg","-F","-W","100x100"],stdin=subprocess.PIPE)
+    try:
+        for payload,step in [(bright,"first"),(dark+head,"second")]:
+            p.stdin.write(payload)
+            p.stdin.flush()
+            subprocess.run([sys.argv[2],"jpg",step],check=True,timeout=5)
         assert p.wait(timeout=4)==0
     finally:
         p.stdin.close()
