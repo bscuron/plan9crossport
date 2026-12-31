@@ -48,23 +48,34 @@ pub fn rect(d: Drag, p: Point) Rect {
 pub fn init(w: *Window) !void {
     try w.request(45, 0, &.{ w.id + 3, 6 }, "cursor");
     try w.request(94, 0, &.{ w.id + 4, w.id + 3, w.id + 3, 34 | (35 << 16), 0, 0xffff0000, 0xffffffff }, "");
-    // GXxor and IncludeInferiors allow each outline to erase itself.
-    try w.request(55, 0, &.{ w.id + 5, w.root, 0x8015, 6, 0xffffff, 2, 1 }, "");
-}
-fn outline(w: *Window, r: Rect) !void {
-    const pos = (@as(u32, @bitCast(r.x)) & 65535) | (@as(u32, @bitCast(r.y)) << 16);
-    const size = @as(u32, @intCast(r.width)) | (@as(u32, @intCast(r.height)) << 16);
-    try w.request(67, 0, &.{ w.root, w.id + 5, pos, size }, "");
+    // Override-redirect strips keep the red outline opaque over any client.
+    for (0..4) |i| {
+        const id = w.id + 8 + @as(u32, @intCast(i));
+        try w.request(1, 0, &.{ id, w.root, 0, 0x10001, 0x10000, 0, 514, 0xdd0000, 1 }, "");
+    }
 }
 pub fn erase(d: *Drag, w: *Window) !void {
-    if (d.last) |r| try outline(w, r);
+    if (d.last == null) return;
+    for (0..4) |i| try w.request(10, 0, &.{w.id + 8 + @as(u32, @intCast(i))}, "");
     d.last = null;
 }
 pub fn motion(d: *Drag, w: *Window, p: Point) !void {
-    try d.erase(w);
     const r = d.rect(p);
-    if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return;
-    try outline(w, r);
+    if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return d.erase(w);
+    const dx = @min(4, r.width);
+    const dy = @min(4, r.height);
+    const strips = [_]Rect{
+        .{ .x = r.x, .y = r.y, .width = dx, .height = r.height },
+        .{ .x = r.x + r.width - dx, .y = r.y, .width = dx, .height = r.height },
+        .{ .x = r.x, .y = r.y, .width = r.width, .height = dy },
+        .{ .x = r.x, .y = r.y + r.height - dy, .width = r.width, .height = dy },
+    };
+    for (strips, 0..) |strip, i| {
+        const id = w.id + 8 + @as(u32, @intCast(i));
+        try strip.configure(w, id);
+        try w.request(12, 0, &.{ id, 64, 0 }, "");
+        if (d.last == null) try w.request(8, 0, &.{id}, "");
+    }
     d.last = r;
 }
 test "northwest resize keeps opposite corner and right button moves" {
