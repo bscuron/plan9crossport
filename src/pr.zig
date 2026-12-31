@@ -125,12 +125,22 @@ const Input = struct {
 
     fn next(in: *Input, a: Allocator, o: *const Options) !?Record {
         var text: std.ArrayList(u21) = .empty;
+        const down = o.mode == .down and o.columns > 1;
+        var pos: usize = 0;
         while (!in.eof) {
             const c = (try utf.read(&in.reader.interface)) orelse {
                 in.eof = true;
                 break;
             };
-            if (c.value == '\n' or c.value == 12) return .{ .text = text.items, .end = if (c.value == 12 and o.columns == 1) .feed else .newline };
+            if (c.value == '\n' or (c.value == 12 and !down)) return .{ .text = text.items, .end = if (c.value == 12 and o.columns == 1) .feed else .newline };
+            // nexbuf clips physical lines before expanding tabs or splitting
+            // embedded form feeds into display rows.
+            if (down) {
+                if (c.value >= 32) pos += 1;
+                const skip = pos > o.width or (c.value == 8 and pos == 0);
+                if (c.value == 8 or c.value == 27) pos -|= 1;
+                if (skip) continue;
+            }
             try text.append(a, c.value);
         }
         if (text.items.len == 0) return null;
@@ -138,20 +148,45 @@ const Input = struct {
     }
 };
 
+// The down-column buffer is divided using complete newline-terminated
+// lines. Only after that does get() treat a form feed as a line break.
+fn columns(a: Allocator, lines: []const Record, o: *const Options, limit: usize) ![]const []const Record {
+    const complete = lines.len - @as(usize, @intFromBool(lines[lines.len - 1].end == .eof));
+    const result = try a.alloc([]const Record, @min(o.columns, lines.len));
+    var start: usize = 0;
+    for (result, 0..) |*column, index| {
+        const n = if (!o.balance) limit else complete / o.columns + @as(usize, @intFromBool(index < complete % o.columns));
+        const end = if (index + 1 == o.columns) lines.len else @min(start +| n, lines.len);
+        var cells: std.ArrayList(Record) = .empty;
+        for (lines[start..end]) |line| {
+            var rest = line.text;
+            while (std.mem.findScalar(u21, rest, 12)) |split| {
+                try cells.append(a, .{ .text = rest[0..split] });
+                rest = rest[split + 1 ..];
+            }
+            if (rest.len != 0 or line.end != .eof) try cells.append(a, .{ .text = rest, .end = line.end });
+        }
+        column.* = cells.items;
+        start = end;
+    }
+    return result;
+}
+
 const Row = struct {
     o: *const Options,
     w: *Io.Writer,
     pending: usize,
-    pos: usize = 0,
+    pos: i128 = 0,
+    input_pos: usize = 0,
 
     fn flush(row: *Row) !void {
         const tab = row.o.compress;
         while (row.pending > 0) {
-            const n = if (tab != 0) tab - row.pos % tab else 0;
+            const n = if (tab != 0) @as(i128, tab) - @rem(row.pos, tab) else 0;
             if (n > 0 and row.pending > 1 and row.pending >= n) {
                 try row.w.writeByte(row.o.compress_char);
                 row.pos += n;
-                row.pending -= n;
+                row.pending -= @intCast(n);
             } else {
                 try row.w.writeByte(' ');
                 row.pos += 1;
@@ -172,15 +207,22 @@ const Row = struct {
 
     fn cell(row: *Row, text: []const u21) !usize {
         var col: usize = 0;
+        var printed: usize = 0;
         for (text) |c| {
             if (c == ' ' or (row.o.expand != 0 and c == row.o.expand_char)) {
-                const n = if (row.o.expand != 0 and c == row.o.expand_char) row.o.expand - col % row.o.expand else 1;
+                const n = if (row.o.expand != 0 and c == row.o.expand_char) row.o.expand - row.input_pos % row.o.expand else 1;
+                row.input_pos +|= n;
                 col +|= n;
                 row.pending +|= n;
                 continue;
             }
+            if (c >= 32) row.input_pos +|= 1 else if (c == '\r') row.input_pos = 0 else if (c == 8 or c == 27) row.input_pos -|= 1;
             if (c == 8 or c == 27) {
                 if (c == 8 and col == 0) continue;
+                if (c == 8 and row.pending == 0 and col > printed) {
+                    col -= 1;
+                    continue;
+                }
                 col -|= 1;
                 if (c == 8 and row.pending != 0) {
                     row.pending -= 1;
@@ -194,6 +236,7 @@ const Row = struct {
             if (col > row.o.width) continue;
             try row.flush();
             try utf.write(row.w, c);
+            printed = col;
             if (c >= 32) row.pos += 1 else if (c == 8 or c == 27) row.pos -|= 1;
         }
         return col;
@@ -239,7 +282,6 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         } else {
             while (records.items.len < max_rows *| o.columns) {
                 const data = try inputs[0].next(a, o) orelse break;
-                if (down and o.balance and data.end == .eof) break;
                 try records.append(a, data);
                 if (data.end == .feed) {
                     forced = true;
@@ -249,8 +291,10 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         }
         const count = records.items.len;
         if (count == 0) break;
+        const cols = if (down) try columns(a, records.items, o, max_rows) else &.{};
+        const rows = if (down) @min(cols[0].len, max_rows) else (count + o.columns - 1) / o.columns;
+        if (rows == 0) return true;
         page += 1;
-        const rows = if (down and !o.balance) @min(count, max_rows) else (count + o.columns - 1) / o.columns;
         if (page < o.first) {
             line += if (o.mode == .across) count else rows;
             continue;
@@ -264,29 +308,37 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
             try out.print("{s} {s}  {s} Page {d}\n\n\n", .{ stamp[4..16], stamp[stamp.len - 5 .. stamp.len - 1], title, page });
         }
         var printed: usize = o.margin / 2;
+        var input_pos: usize = 0;
         for (0..rows) |i| {
             var row = Row{ .o = o, .w = out, .pending = o.offset };
             var width: usize = 0;
             var unterminated = false;
             var first = true;
             for (0..o.columns) |col| {
-                const index = if (!down) i * o.columns + col else if (o.balance) col * (count / o.columns) + @min(col, count % o.columns) + i else col * max_rows + i;
-                if (index >= count) break;
-                if (down and o.balance and i >= count / o.columns and col >= count % o.columns) break;
-                const data = records.items[index];
+                const data = if (down) blk: {
+                    if (col >= cols.len or i >= cols[col].len) break;
+                    break :blk cols[col][i];
+                } else blk: {
+                    const index = i * o.columns + col;
+                    if (index >= count) break;
+                    break :blk records.items[index];
+                };
+                if (data.end == .feed and data.text.len == 0) break;
                 if (!first) {
                     if (o.separator) |c| {
                         try row.flush();
                         try out.writeByte(c);
-                    } else row.pending += @max(1, o.width + 1 -| width);
+                    } else row.pending = @max(1, row.pending +| o.width +| 1 -| width);
                 }
                 if (o.num != 0 and (first or o.mode == .across)) {
                     try row.numberLabel(line);
                     line += 1;
                 }
                 first = false;
+                row.input_pos = input_pos;
                 width = try row.cell(data.text);
-                unterminated = data.end == .eof;
+                input_pos = if (data.end == .eof) row.input_pos else 0;
+                unterminated = data.end == .eof and col == 0;
                 if (data.end == .feed) break;
             }
             if (forced and i == rows - 1 or unterminated) break;
