@@ -31,8 +31,9 @@ Acme still edits local files. Use `PLAN9_DISPLAY=offscreen` to start
 only the 9P service with a configured namespace. Windows terminal
 snapshots use a Unix-domain socket in `NAMESPACE` or `%LOCALAPPDATA%\Temp`. `9term` uses
 a Unix PTY or Windows ConPTY. Resizing `9term` updates the PTY rows and columns.
-On Wine and Windows versions without ConPTY, `9term` and `win` use redirected
-pipes. Line-oriented commands work in this mode. Programs that need a console,
+`9term` and `win` use ConPTY on Windows and Wine when the necessary APIs
+are available. They use redirected pipes on older hosts and when running
+`9.exe rc -i` so 9term can handle interactive line editing. Line-oriented commands work in this mode. Programs that need a console,
 interactive Ctrl-C signals or terminal resize notifications require ConPTY.
 On macOS, `9term` and `paint` default to AppKit.
 The macOS backend loads system frameworks at runtime and uses fixed-size

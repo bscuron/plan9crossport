@@ -79,13 +79,13 @@ pub const Session = struct {
         const create: ?Create = @ptrCast(api.GetProcAddress(module, "CreatePseudoConsole"));
         const resize_fn: ?Resize = @ptrCast(api.GetProcAddress(module, "ResizePseudoConsole"));
         const close: ?Close = @ptrCast(api.GetProcAddress(module, "ClosePseudoConsole"));
-        // Wine accepts the pseudoconsole attribute but sends output to
-        // the host's stdout. Use ordinary pipes there and on older hosts.
+        // Wine may pass a Unix SHELL into a Windows process. This affects
+        // shell selection only. Detect ConPTY by its kernel32 exports.
         const ntdll = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("ntdll.dll"));
         const wine = if (ntdll) |dll| api.GetProcAddress(dll, "wine_get_version") != null else false;
         // 9term owns rc's line editing. Give rc explicit streams so it
         // cannot inherit the console handles of the shell that ran rio.
-        const pipes = interactiveRc(command) or wine or create == null or resize_fn == null or close == null;
+        const pipes = interactiveRc(command) or create == null or resize_fn == null or close == null;
         // Allow conhost to write a complete startup frame before the
         // application gets to its first read.
         const pipe_size = 65536;
@@ -230,6 +230,7 @@ test "send a command through Windows terminal input" {
     defer env.deinit();
     var child = try Session.start(t.io, t.allocator, &env, "", "9term", &.{ "cmd.exe", "/d", "/q" }, .{ .rows = 25, .cols = 80, .width = 720, .height = 440 });
     defer child.deinit();
+    try child.resize(.{ .rows = 27, .cols = 86, .width = 774, .height = 472 });
     try child.send("echo from-%TERM_PROGRAM%\nexit\n");
     try expectOutput(&child, "from-9term");
 }
@@ -273,4 +274,10 @@ test "Wine skips inherited Unix shells and retains native shell choices" {
     try std.testing.expectEqualStrings("cmd.exe", defaultShell(&env, true));
     try env.put("SHELL", "C:\\bin\\rc.exe");
     try std.testing.expectEqualStrings("C:\\bin\\rc.exe", defaultShell(&env, true));
+}
+
+test "interactive rc keeps the 9term pipe workflow" {
+    try std.testing.expect(interactiveRc(&.{ "9.exe", "rc", "-i" }));
+    try std.testing.expect(!interactiveRc(&.{ "9.exe", "rc", "-c", "echo ok" }));
+    try std.testing.expect(!interactiveRc(&.{"cmd.exe"}));
 }
