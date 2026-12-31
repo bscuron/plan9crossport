@@ -886,3 +886,10 @@ compare awk 'function fill(x){split("red:blue",x,":")} BEGIN{fill(a);print a[2]}
     compare awk 'BEGIN{print ENVIRON["AWK_TEST"]+1}'
     compare awk -safe 'BEGIN{print ENVIRON["AWK_TEST"]}'
 )
+printf 'a 1\nb 2\nc 3\nd 4\n' > "$tmp/input"
+compare awk 'BEGIN{getline first; print first,NR} {getline other;print $1,other,NR,FNR} END{print $0}'
+compare awk -v file="$tmp/input" 'BEGIN{while((getline row <file)>0) print row,NR;close(file);getline <file;print $1}'
+compare awk -v file="$tmp/created" 'BEGIN{print "first">file;print "second">file;close(file);printf "%s\n","third">>file;close(file);while((getline row<file)>0) print row}'
+compare awk 'BEGIN{print "a" | "cat";print "b" | "cat";close("cat");print system("exit 3")}'
+compare awk 'BEGIN{"echo hello" | getline line;close("echo hello");print line}'
+rm -f "$tmp/created"

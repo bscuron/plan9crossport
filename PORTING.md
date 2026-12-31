@@ -134,7 +134,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/auth` | 67 | Pending |
 | `src/cmd/auxclog.c` | 1 | Pending |
 | `src/cmd/auxstats` | 11 | Pending |
-| `src/cmd/awk` | 12 | Partial (redirections, pipes, getline, system and some formatting and regexp features pending) |
+| `src/cmd/awk` | 12 | Partial (formatting, regexp edge cases, diagnostics and safe-mode validation differ. Explicit shell commands use the host command interpreter) |
 | `src/cmd/basename.c` | 1 | Partial |
 | `src/cmd/bc.y` | 1 | Partial (array arguments, diagnostics, quoting, comments and input boundaries may differ) |
 | `src/cmd/bzip2` | 36 | Partial (bzip2 and bunzip2, encoder uses one frequency model, randomized blocks and debug traces pending) |

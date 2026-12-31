@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const utf = @import("utf.zig");
 const regexp = @import("regexp.zig");
+const awkio = @import("awkio.zig");
 const syntax = @import("awkparse.zig");
 const Node = syntax.Node;
 const eq = syntax.eq;
@@ -128,6 +129,13 @@ const Engine = struct {
     scratch: Allocator,
     out: *Io.Writer,
     program: syntax.Program,
+    streams: awkio.Streams,
+    safe: bool = false,
+    arg_index: usize = 1,
+    used_input: bool = false,
+    input: ?Io.File.Reader = null,
+    stdin: bool = false,
+    input_buf: [8192]u8 = undefined,
     globals: Variables = .{},
     locals: ?*Variables = null,
     fields: std.ArrayList(Value) = .empty,
@@ -276,6 +284,26 @@ const Engine = struct {
                 return e.copy(t.get(k).?);
             },
             .field => return e.field(natural((try e.eval(n.x.?)).number)),
+            .getline => {
+                const row = if (n.y) |source| blk: {
+                    const pipe = eq(n.text, "|");
+                    if (pipe and e.safe) return error.UnsafeCommand;
+                    const path = try e.string(source);
+                    try e.out.flush();
+                    const reader = e.streams.reader(pipe, path) catch return Value.num(-1);
+                    break :blk try e.readRecord(reader);
+                } else try e.nextRecord();
+                const record_bytes = row orelse {
+                    if (n.y == null) {
+                        if (n.x) |target| try e.assign(target, Value.string("")) else try e.splitRecord("");
+                    }
+                    return Value.num(0);
+                };
+                defer e.gpa.free(record_bytes);
+                const text = try e.scratch.dupe(u8, record_bytes);
+                if (n.x) |target| try e.assign(target, Value.input(text)) else try e.splitRecord(text);
+                return Value.num(1);
+            },
             .call => return e.call(op, n.args),
             .conditional => return e.eval(if ((try e.eval(n.x.?)).truth()) n.y.? else n.z.?),
             .unary, .postfix => {
@@ -358,6 +386,10 @@ const Engine = struct {
             e.seed = if (args.len > 0) natural((try e.eval(args[0])).number) else @intCast(Io.Timestamp.now(e.io, .real).toSeconds());
             return Value.num(@floatFromInt(prev));
         }
+        if (eq(name, "fflush")) {
+            try e.out.flush();
+            return Value.num(0);
+        }
         if (args.len == 0) return error.MissingArgument;
         if (eq(name, "sub") or eq(name, "gsub")) return e.substitute(args, eq(name, "gsub"));
         const x = try e.eval(args[0]);
@@ -368,6 +400,15 @@ const Engine = struct {
         if (eq(name, "log")) return Value.num(@log(x.number));
         if (eq(name, "exp")) return Value.num(@exp(x.number));
         const s = try x.str(a);
+        if (eq(name, "close")) {
+            e.streams.close(s);
+            return Value.num(1);
+        }
+        if (eq(name, "system")) {
+            if (e.safe) return error.UnsafeCommand;
+            try e.out.flush();
+            return Value.count(try awkio.system(e.io, s));
+        }
         if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(a, s));
         if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(a, s));
         if (args.len < 2) return error.MissingArgument;
@@ -496,13 +537,13 @@ const Engine = struct {
         return w.written();
     }
 
-    fn print(e: *Engine, args: []const *Node) !void {
-        if (args.len == 0) try e.out.writeAll(e.record());
+    fn print(e: *Engine, out: *Io.Writer, args: []const *Node) !void {
+        if (args.len == 0) try out.writeAll(e.record());
         for (args, 0..) |arg, i| {
-            if (i != 0) try e.out.writeAll(try e.setting("OFS"));
-            try e.out.writeAll(try e.string(arg));
+            if (i != 0) try out.writeAll(try e.setting("OFS"));
+            try out.writeAll(try e.string(arg));
         }
-        try e.out.writeAll(try e.setting("ORS"));
+        try out.writeAll(try e.setting("ORS"));
     }
 
     fn exec(e: *Engine, n: *Node) anyerror!Flow {
@@ -554,8 +595,16 @@ const Engine = struct {
                     if (n.args.len > 0) e.status = @truncate(@as(u64, @bitCast(integer((try e.eval(n.args[0])).number))));
                     return .stop;
                 }
-                if (eq(s, "print")) try e.print(n.args);
-                if (eq(s, "printf")) try e.out.writeAll(try e.format(n.args));
+                if (eq(s, "print") or eq(s, "printf")) {
+                    if (n.y != null and e.safe) return error.UnsafeCommand;
+                    var redirected = Io.Writer.Allocating.init(e.scratch);
+                    const dest = if (n.y != null) &redirected.writer else e.out;
+                    if (eq(s, "print")) try e.print(dest, n.args) else try dest.writeAll(try e.format(n.args));
+                    if (n.y) |path| {
+                        try e.out.flush();
+                        try e.streams.write(n.x.?.text, try e.string(path), redirected.written());
+                    }
+                }
                 if (eq(s, "delete")) {
                     if (n.args.len != 1) return error.Syntax;
                     const target = n.args[0];
@@ -584,48 +633,64 @@ const Engine = struct {
             if (rule.action) |action| {
                 const flow = try e.exec(action);
                 if (flow != .normal) return flow;
-            } else try e.print(&.{});
+            } else try e.print(e.out, &.{});
         }
         return .normal;
     }
 
-    fn scan(e: *Engine, arena: *std.heap.ArenaAllocator, path: Str) !Flow {
-        try e.set("FILENAME", Value.string(path));
-        try e.set("FNR", Value.num(0));
-        const stdin = eq(path, "-");
-        const file = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(e.io, path, .{});
-        defer if (!stdin) file.close(e.io);
-        var buf: [8192]u8 = undefined;
-        var r = file.readerStreaming(e.io, &buf);
-        while (true) {
-            const rs = try e.setting("RS");
-            const delim = if (rs.len == 0) '\n' else rs[0];
-            var record_buf = Io.Writer.Allocating.init(e.gpa);
-            defer record_buf.deinit();
-            if (rs.len == 0) {
-                while ((r.interface.peekByte() catch |err| if (err == error.EndOfStream) break else return err) == '\n') r.interface.toss(1);
-            }
-            while (true) {
-                const before = record_buf.written().len;
-                const n = try r.interface.streamDelimiterEnding(&record_buf.writer, delim);
-                if (r.interface.bufferedLen() == 0) {
-                    if (n == 0 and before == 0) return .normal;
-                    break;
-                }
-                r.interface.toss(1);
-                if (rs.len != 0) break;
-                const c = r.interface.peekByte() catch |err| if (err == error.EndOfStream) break else return err;
-                if (c == '\n') break;
-                try record_buf.writer.writeByte('\n');
-            }
-            _ = arena.reset(.retain_capacity);
-            try e.splitRecord(try e.scratch.dupe(u8, record_buf.written()));
-            try e.set("NR", Value.num(e.get("NR").number + 1));
-            try e.set("FNR", Value.num(e.get("FNR").number + 1));
-            const flow = try e.phase(.record);
-            if (flow == .stop or flow == .nextfile) return flow;
+    fn readRecord(e: *Engine, r: *Io.Reader) !?[]u8 {
+        const rs = try e.setting("RS");
+        const delim = if (rs.len == 0) '\n' else rs[0];
+        var record_buf = Io.Writer.Allocating.init(e.gpa);
+        defer record_buf.deinit();
+        if (rs.len == 0) {
+            while ((r.peekByte() catch |err| if (err == error.EndOfStream) return null else return err) == '\n') r.toss(1);
         }
-        return .normal;
+        while (true) {
+            const before = record_buf.written().len;
+            const n = try r.streamDelimiterEnding(&record_buf.writer, delim);
+            if (r.bufferedLen() == 0) {
+                if (n == 0 and before == 0) return null;
+                break;
+            }
+            r.toss(1);
+            if (rs.len != 0) break;
+            const c = r.peekByte() catch |err| if (err == error.EndOfStream) break else return err;
+            if (c == '\n') break;
+            try record_buf.writer.writeByte('\n');
+        }
+        return try record_buf.toOwnedSlice();
+    }
+    fn finishInput(e: *Engine) void {
+        if (e.input) |r| if (!e.stdin) r.file.close(e.io);
+        e.input = null;
+    }
+    fn nextRecord(e: *Engine) !?[]u8 {
+        while (true) {
+            if (e.input == null) {
+                var path: Str = "-";
+                if (e.arg_index < natural(e.get("ARGC").number)) {
+                    const index = try std.fmt.allocPrint(e.scratch, "{d}", .{e.arg_index});
+                    e.arg_index += 1;
+                    const arg = (try e.array("ARGV")).get(index) orelse continue;
+                    path = try arg.str(e.scratch);
+                    if (path.len == 0 or try e.option(path)) continue;
+                } else if (e.used_input) return null;
+                e.used_input = true;
+                try e.set("FILENAME", Value.string(path));
+                try e.set("FNR", Value.num(0));
+                e.stdin = eq(path, "-");
+                const file = if (e.stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(e.io, path, .{});
+                e.input = file.readerStreaming(e.io, &e.input_buf);
+            }
+            if (try e.readRecord(&e.input.?.interface)) |bytes| {
+                errdefer e.gpa.free(bytes);
+                try e.set("NR", Value.num(e.get("NR").number + 1));
+                try e.set("FNR", Value.num(e.get("FNR").number + 1));
+                return bytes;
+            }
+            e.finishInput();
+        }
     }
     fn option(e: *Engine, s: Str) !bool {
         const split_at = std.mem.findScalar(u8, s, '=') orelse return false;
@@ -657,20 +722,21 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
     const a = permanent.allocator();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var e = Engine{ .io = io, .gpa = gpa, .scratch = arena.allocator(), .out = out, .program = .{} };
+    var e = Engine{ .io = io, .gpa = gpa, .scratch = arena.allocator(), .out = out, .program = .{}, .streams = .{ .io = io, .a = gpa } };
+    defer e.streams.deinit();
+    defer e.finishInput();
     defer e.globals.deinit(gpa);
     for ([_]Str{ "FS", "OFS", "RS", "ORS", "SUBSEP", "OFMT", "CONVFMT" }, [_]Str{ " ", " ", "\n", "\n", "\x1c", "%.6g", "%.6g" }) |name, s| try e.set(name, Value.string(s));
     for ([_]Str{ "NR", "FNR", "NF", "RSTART", "RLENGTH" }) |name| try e.set(name, Value.num(0));
     var args = argv;
     var code = Io.Writer.Allocating.init(a);
     var files = false;
-    var safe = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
         if (eq(arg, "--")) break;
         if (eq(arg, "-safe")) {
-            safe = true;
+            e.safe = true;
             continue;
         }
         if (arg[1] == 'V' or arg[1] == 'd') {
@@ -702,7 +768,7 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
         args = args[1..];
     }
     e.program = try syntax.parse(a, code.written());
-    if (!safe) {
+    if (!e.safe) {
         const environ = try e.array("ENVIRON");
         for (env.keys(), env.values()) |key, val| try Variables.set(gpa, environ, key, Value.input(val));
     }
@@ -715,17 +781,14 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
         needs_input = true;
     };
     if (try e.phase(.begin) != .stop and needs_input) {
-        var used = false;
-        var i: usize = 1;
-        while (i < natural(e.get("ARGC").number)) : (i += 1) {
-            const k = try std.fmt.allocPrint(a, "{d}", .{i});
-            const v = (try e.array("ARGV")).get(k) orelse continue;
-            const path = try a.dupe(u8, try v.str(a));
-            if (path.len == 0 or try e.option(path)) continue;
-            used = true;
-            if (try e.scan(&arena, path) == .stop) break;
-        }
-        if (!used) _ = try e.scan(&arena, "-");
+        while (try e.nextRecord()) |bytes| {
+            defer gpa.free(bytes);
+            _ = arena.reset(.retain_capacity);
+            try e.splitRecord(try e.scratch.dupe(u8, bytes));
+            const flow = try e.phase(.record);
+            if (flow == .stop) break;
+            if (flow == .nextfile) e.finishInput();
+        } else try e.splitRecord("");
     }
     _ = try e.phase(.end);
     return e.status;

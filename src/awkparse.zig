@@ -11,7 +11,7 @@ pub fn oneOf(x: Str, choices: []const Str) bool {
 }
 
 pub const Node = struct {
-    kind: enum { number, string, regex, name, field, array, call, unary, postfix, binary, conditional, block, stmt, branch, loop, each, iterate },
+    kind: enum { number, string, regex, name, field, array, getline, call, unary, postfix, binary, conditional, block, stmt, branch, loop, each, iterate },
     text: Str = "",
     x: ?*Node = null,
     y: ?*Node = null,
@@ -94,6 +94,7 @@ const Parser = struct {
     rest: Str,
     token: Token = undefined,
     depth: usize = 0,
+    printing: usize = 0,
 
     fn lex(p: *Parser) !Token {
         const original = p.rest.len;
@@ -190,6 +191,11 @@ const Parser = struct {
             .string => return p.node(.{ .kind = .string, .text = t.text }),
             .number => return p.node(.{ .kind = .number, .text = t.text }),
             .name => {
+                if (eq(t.text, "getline")) {
+                    const target = if (p.token.kind == .name or p.is("$")) try p.expr(13) else null;
+                    const source = if (try p.take("<")) try p.expr(7) else null;
+                    return p.node(.{ .kind = .getline, .x = target, .y = source });
+                }
                 if (try p.take("[")) return p.node(.{ .kind = .array, .text = t.text, .args = try p.list("]") });
                 if (try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")") });
                 if (eq(t.text, "length")) return p.node(.{ .kind = .call, .text = t.text });
@@ -216,6 +222,16 @@ const Parser = struct {
         var x = try p.primary();
         while (true) {
             const t = p.token;
+            if (p.depth == p.printing and (p.is(">") or p.is("|"))) break;
+            if (min <= 5 and try p.take("|")) {
+                if (!p.is("getline")) return error.Syntax;
+                const read = try p.primary();
+                if (read.y != null) return error.Syntax;
+                read.y = x;
+                read.text = "|";
+                x = read;
+                continue;
+            }
             const prec: u8 = if (t.kind == .number or t.kind == .string) 7 else if (t.kind == .name) blk: {
                 if (eq(t.text, "in")) break :blk 5;
                 if (oneOf(t.text, &.{ "else", "while", "print", "printf", "exit", "next", "return" })) break;
@@ -286,9 +302,20 @@ const Parser = struct {
         }
         if (p.token.kind == .name and oneOf(keyword, &.{ "print", "printf", "next", "nextfile", "break", "continue", "exit", "delete", "return" })) {
             try p.advance();
-            const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof;
-            const args = if (empty) &.{} else if (oneOf(keyword, &.{ "print", "printf" }) and try p.take("(")) try p.list(")") else try p.list("");
-            return p.node(.{ .kind = .stmt, .text = keyword, .args = args });
+            const print = oneOf(keyword, &.{ "print", "printf" });
+            const parens = print and try p.take("(");
+            const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof or (print and (p.is(">") or p.is(">>") or p.is("|")));
+            p.printing = if (print and !parens) p.depth + 1 else 0;
+            const args = if (empty) &.{} else try p.list(if (parens) ")" else "");
+            p.printing = 0;
+            const stmt = try p.node(.{ .kind = .stmt, .text = keyword, .args = args });
+            if (print and (p.is(">") or p.is(">>") or p.is("|"))) {
+                const op = p.token.text;
+                try p.advance();
+                stmt.x = try p.node(.{ .kind = .string, .text = op });
+                stmt.y = try p.expr(1);
+            }
+            return stmt;
         }
         return p.expr(1);
     }
@@ -325,4 +352,14 @@ test "parse awk rules and nested control flow" {
     defer arena.deinit();
     const p = try parse(arena.allocator(), "BEGIN {FS=\":\"} /x/,NR==9 { for(i=1;i<=NF;i++) x[$i]++ } END {for(k in x) print k, x[k]}");
     try std.testing.expectEqual(3, p.rules.items.len);
+}
+test "print redirects at statement depth while parenthesized comparisons stay expressions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try parse(arena.allocator(), "BEGIN{print x>file;print (x>0); print x | cmd;cmd | getline line}");
+    const list = p.rules.items[0].action.?.args;
+    try std.testing.expectEqualStrings(">", list[0].x.?.text);
+    try std.testing.expectEqualStrings(">", list[1].args[0].text);
+    try std.testing.expectEqualStrings("|", list[2].x.?.text);
+    try std.testing.expectEqual(.getline, list[3].kind);
 }
