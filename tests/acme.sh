@@ -76,15 +76,27 @@ test "$("$bin/9p" read acme/"$window_errors"/body)" = 'second'
 printf put | "$bin/9p" write acme/1/ctl
 test "$(cat "$NAMESPACE/file")" = λabc
 printf 'external\n' >"$NAMESPACE/file"
-if printf put | "$bin/9p" write acme/1/ctl 2>/dev/null; then exit 1; fi
+printf put | "$bin/9p" write acme/1/ctl
+"$bin/9p" read acme/"$errors"/body | grep -qF "$NAMESPACE/file modified since last read"
 test "$(cat "$NAMESPACE/file")" = external
 printf get | "$bin/9p" write acme/1/ctl
 test "$("$bin/9p" read acme/1/body)" = external
 printf 'name %s/new file\n' "$NAMESPACE" | "$bin/9p" write acme/1/ctl
 printf 'more\n' | "$bin/9p" write acme/1/body
-if printf get | "$bin/9p" write acme/1/ctl 2>/dev/null; then exit 1; fi
+printf get | "$bin/9p" write acme/1/ctl
+"$bin/9p" read acme/"$errors"/body | grep -qF "$NAMESPACE/new file modified"
+test "$("$bin/9p" read acme/1/body)" = "$(printf 'external\nmore')"
 printf put | "$bin/9p" write acme/1/ctl
 "$bin/9p" read acme/1/body | cmp - "$NAMESPACE/new file"
+
+# Control-file parsing, error messages, and non-fatal font failures.
+printf 'cleanshow' | "$bin/9p" write acme/1/ctl
+for verb in name font dump dumpdir; do
+    if printf '%s missing-newline' "$verb" | "$bin/9p" write acme/1/ctl 2>"$NAMESPACE/err"; then exit 1; fi
+    grep -q 'ill-formed control message' "$NAMESPACE/err"
+done
+printf 'font no-such-acme.font\n' | "$bin/9p" write acme/1/ctl
+"$bin/9p" read acme/"$errors"/body | grep -qF "can't open font file no-such-acme.font"
 
 # Feed acme -l records in the upstream rows.c format. The unsaved body
 # ends without a newline, immediately followed by a clean file record.

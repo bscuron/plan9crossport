@@ -62,3 +62,22 @@ same probe now matches. tests/xwindow.sh checks typing focus and selects
 the second body explicitly before testing editing at its revealed address.
 It enumerates numeric directories to count shared views because index
 lists one current view per document.
+
+For FS-25 and FS-29 through FS-35 I sent control writes to the installed
+Acme from 9p inside a fresh private Xvfb session. cleanshow succeeded.
+Leading LF and unterminated name, font, dump and dumpdir failed. NULs in
+string arguments produced argument-specific diagnostics. A missing font
+and Get on a modified buffer succeeded at the protocol level and printed
+warnings in +Errors. The scratch conflict test in tests/acme.sh now checks
+the Put warning and the bytes on disk as well as Get and font failures.
+
+A font symlink under a directory called Ben's fonts was printed inside
+single quotes with the apostrophe doubled. Width 690 had no leading plus.
+After clean then dirty, the ctl dirty bit was set and Put stayed absent.
+With a second view open, dirty then del on a named file returned file dirty.
+Reading existing body, ctl and event fids after delete returned deleted
+window. These cases have regression coverage in src/acmefs.zig. An
+unmatched unlock terminated the isolated reference Acme. The port keeps
+returning explicit errors for unbalanced unlock and a second lock from
+the same connection. Invalid control characters in a name leave the old
+file name intact.
