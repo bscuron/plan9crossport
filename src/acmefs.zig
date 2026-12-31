@@ -1941,7 +1941,7 @@ const View = struct {
     scroll_hold: ?ScrollHold = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
-    header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, stamp: u64, argument: ?Argument = null } = null,
+    header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, lookup: bool, stamp: u64, argument: ?Argument = null } = null,
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
@@ -2035,13 +2035,16 @@ const View = struct {
             const code: u8 = if (!s.lookup) 'X' else if (s.reverse) 'R' else 'L';
             return if (s.in_tag) std.ascii.toLower(code) else code;
         }
-        fn highlight(s: Sweep, w: *Window, in_tag: bool, f: *Frame, first: usize) ?u32 {
+        fn highlight(s: Sweep, w: *Window, in_tag: bool) ?@import("frame.zig").Sweep {
             if (w.id != s.id or in_tag != s.in_tag or s.stamp != version(w, in_tag)) return null;
             const text = if (in_tag) w.tag.items else w.doc.body.items;
             const base = if (in_tag) 0 else w.origin;
             const r = s.range();
-            f.select(first + runes(text[base..@max(base, r.start)]), first + runes(text[base..@max(base, r.end)]));
-            return if (s.lookup) 0x006600ff else 0xaa0000ff;
+            return .{
+                .start = runes(text[base..@max(base, r.start)]),
+                .end = runes(text[base..@max(base, r.end)]),
+                .color = if (s.lookup) 0x006600ff else 0xaa0000ff,
+            };
         }
     };
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
@@ -2382,37 +2385,12 @@ const View = struct {
                 v.tagDoubleClick(0, index, text, at, &tagstate.dot);
                 return;
             }
-            if (v.buttons & 2 != 0) {
+            if (v.buttons & 6 != 0) {
                 if (v.header_sweep) |*sweep| {
                     sweep.point = at;
                 } else {
-                    v.header_sweep = .{ .index = index, .id = if (w) |owner| owner.id else 0, .anchor = at, .point = at, .stamp = std.hash.Wyhash.hash(0, text) };
+                    v.header_sweep = .{ .index = index, .id = if (w) |owner| owner.id else 0, .anchor = at, .point = at, .lookup = v.buttons & 4 != 0, .stamp = std.hash.Wyhash.hash(0, text) };
                 }
-                return;
-            }
-            var lo = at;
-            var hi = at;
-            if (lo >= tagstate.dot.start and lo < tagstate.dot.end) {
-                lo = tagstate.dot.start;
-                hi = tagstate.dot.end;
-            } else {
-                while (lo > 0 and !std.ascii.isWhitespace(text[lo - 1])) lo -= 1;
-                while (hi < text.len and !std.ascii.isWhitespace(text[hi])) hi += 1;
-            }
-            const needle = std.mem.trim(u8, text[lo..hi], " \t");
-            if (needle.len == 0) return;
-            if (v.buttons & 4 != 0) {
-                const cwd = try std.process.currentPathAlloc(v.host.io, v.host.a);
-                defer v.host.a.free(cwd);
-                v.openReference(needle, cwd, false) catch |err| {
-                    if (err != error.FileNotFound) {
-                        v.warning = @errorName(err);
-                        return;
-                    }
-                    if (w) |owner| search(owner, needle, owner.dot.end) catch |search_err| {
-                        v.warning = @errorName(search_err);
-                    };
-                };
                 return;
             }
         }
@@ -2420,12 +2398,12 @@ const View = struct {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
         }
+        var overlay: ?@import("frame.zig").Sweep = null;
         if (v.header_sweep) |sweep| {
             if (sweep.index == index and sweep.stamp == std.hash.Wyhash.hash(0, text)) {
                 const lo = @min(sweep.anchor, sweep.point) -| tagstate.origin;
                 const hi = @max(sweep.anchor, sweep.point) -| tagstate.origin;
-                f.select(runes(visible_text[0..lo]), runes(visible_text[0..hi]));
-                return f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0xaa0000ff, .htext = 0xffffffff }, false);
+                overlay = .{ .start = runes(visible_text[0..lo]), .end = runes(visible_text[0..hi]), .color = if (sweep.lookup) 0x006600ff else 0xaa0000ff };
             }
         }
         if (tagstate.dot.start != tagstate.dot.end) {
@@ -2437,7 +2415,7 @@ const View = struct {
             const pos = runes(visible_text[0..cursor -| tagstate.origin]);
             f.select(pos, pos);
         }
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF }, tagstate.dot.start >= tagstate.origin);
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .sweep = overlay }, overlay == null and tagstate.dot.start >= tagstate.origin);
     }
     fn tag(v: *View, i: usize, band: Band, owner: ?*Window, hit: ?draw.Point) !void {
         var rect = v.area(i, band, owner);
@@ -2537,8 +2515,8 @@ const View = struct {
         const start = runes(commands[0..@min(commands.len, q0)]);
         const end = runes(commands[0..@min(commands.len, q1)]);
         f.select(start, end);
-        const sweeping = if (v.sweep) |s| s.highlight(w, true, &f, 0) else null;
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = sweeping orelse 0x9eeeeeFF, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and start <= f.count());
+        const sweeping = if (v.sweep) |s| s.highlight(w, true) else null;
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .sweep = sweeping }, sweeping == null and start <= f.count());
     }
     fn sortColumn(v: *View) !void {
         var list: std.ArrayList(*Window) = .empty;
@@ -2847,7 +2825,6 @@ const View = struct {
     fn bodyFrame(v: *View, w: *Window, rect: draw.Rectangle) !Frame {
         var f = try Frame.init(v.host.a, v.bodyFont(w), rect);
         f.maxtab = w.tabWidth(v.host);
-        f.join_crlf = true;
         errdefer f.deinit();
         const text = w.doc.body.items;
         w.origin = @min(w.origin, text.len);
@@ -2903,8 +2880,8 @@ const View = struct {
                 var f = try v.bodyFrame(w, body);
                 defer f.deinit();
                 const end = advance(w.doc.body.items, w.origin, f.count());
-                const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false, &f, 0) else null;
-                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = sweeping orelse 0xeeee9eff, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
+                const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false) else null;
+                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff, .tick_margin = true, .sweep = sweeping }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
                 const thumb = w.thumb(f.count(), scale);
@@ -4381,13 +4358,41 @@ const View = struct {
         const w = v.host.get(s.id);
         const state = &v.host.headers[s.index];
         const text = state.contents(s.index);
-        if ((s.id != 0 and w == null) or s.index > v.ncol or m.buttons & ~@as(u32, 3) != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
+        const allowed: u32 = if (s.lookup) 4 else 3;
+        if ((s.id != 0 and w == null) or s.index > v.ncol or m.buttons & ~allowed != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
             v.header_sweep = null;
             v.chord = m.buttons != 0;
             return;
         }
         if (m.buttons == 0) {
             v.header_sweep = null;
+            if (s.lookup) {
+                var lo = @min(s.anchor, s.point);
+                var hi = @max(s.anchor, s.point);
+                if (lo == hi) {
+                    if (lo >= state.dot.start and lo < state.dot.end) {
+                        lo = state.dot.start;
+                        hi = state.dot.end;
+                    } else {
+                        while (lo > 0 and !std.ascii.isWhitespace(text[lo - 1])) lo -= 1;
+                        while (hi < text.len and !std.ascii.isWhitespace(text[hi])) hi += 1;
+                    }
+                }
+                const needle = std.mem.trim(u8, text[lo..hi], " \t");
+                if (needle.len == 0) return;
+                const cwd = try std.process.currentPathAlloc(v.host.io, v.host.a);
+                defer v.host.a.free(cwd);
+                v.openReference(needle, cwd, false) catch |err| {
+                    if (err != error.FileNotFound) {
+                        v.warning = @errorName(err);
+                        return;
+                    }
+                    if (w) |owner| search(owner, needle, owner.dot.end) catch |search_err| {
+                        v.warning = @errorName(search_err);
+                    };
+                };
+                return;
+            }
             const range = executionRange(text, state.dot, .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) });
             const needle = std.mem.trim(u8, text[range.start..range.end], " \t\r\n");
             if (needle.len == 0) return;
@@ -5090,8 +5095,8 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try t.expectEqual(1, w.dot.start);
     var f = try v.bodyFrame(w, v.bodyArea(0, w));
     defer f.deinit();
-    try t.expectEqual(f.pointOfChar(1), f.pointOfChar(2));
-    try t.expectEqual(1, f.charOfPoint(draw.Pt(300, f.r.min.y)));
+    try t.expect(f.pointOfChar(1).x < f.pointOfChar(2).x);
+    try t.expectEqual(2, f.charOfPoint(draw.Pt(300, f.r.min.y)));
     try v.key(127);
     try t.expectEqualStrings("a  β", w.doc.body.items);
     try v.paste(w, w.dot, "\n1\r\n2\n");
