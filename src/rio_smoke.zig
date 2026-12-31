@@ -6,6 +6,9 @@ const Wide = [*:0]const u16;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
 extern "kernel32" fn TerminateProcess(win.HANDLE, u32) callconv(.winapi) i32;
+extern "kernel32" fn OpenProcess(u32, i32, u32) callconv(.winapi) ?win.HANDLE;
+extern "kernel32" fn GetExitCodeProcess(win.HANDLE, *u32) callconv(.winapi) i32;
+extern "kernel32" fn CloseHandle(win.HANDLE) callconv(.winapi) i32;
 extern "kernel32" fn GetProcessId(win.HANDLE) callconv(.winapi) u32;
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
@@ -257,6 +260,34 @@ pub fn main(init: std.process.Init) !void {
         Sleep(50);
     } else return error.DeleteFailed;
     std.debug.print("delete passed\n", .{});
+    const third = try newClient(w, title, null);
+    Sleep(450);
+    var pid: u32 = 0;
+    _ = GetWindowThreadProcessId(third, &pid);
+    const process = OpenProcess(0x1000, 0, pid) orelse return error.OpenTestProcess;
+    defer _ = CloseHandle(process);
+    var r: Rect = undefined;
+    var desktop: Rect = undefined;
+    if (GetWindowRect(third, &r) == 0 or GetWindowRect(w, &desktop) == 0) return error.LostClient;
+    const x = r.left - desktop.left + 40;
+    const y = r.top - desktop.top + 40;
+    if (x < 0 or y < 0) return error.OutsideDesktop;
+    if (PostMessageW(w, 0x111, 4, -1) == 0) return error.PostFailed;
+    try mouse(w, 0x204, x, y);
+    // MK_SHIFT applies to the release over the selected fixture.
+    if (PostMessageW(w, 0x205, 4, @as(isize, y) << 16 | x) == 0) return error.PostFailed;
+    var code: u32 = 259;
+    for (0..100) |_| {
+        if (GetExitCodeProcess(process, &code) == 0) return error.MissingExitStatus;
+        if (code != 259) break;
+        Sleep(50);
+    }
+    std.debug.print("Shift-Delete fixture exit code {d}\n", .{code});
+    if (PostMessageW(w, 0x100, 'Q', 0) == 0) return error.PostFailed;
+    Sleep(350);
+    if (IsWindow(w) == 0) return error.PlainQExitedRio;
+    if (code != 1 or IsWindow(first) == 0) return error.ShiftDeleteFailed;
+    std.debug.print("Shift-Delete and desktop key handling passed\n", .{});
     // A destroyed HWND can be reused. Only inspect the surviving client,
     // and never hide a different application that received activation.
     for (0..100) |i| {

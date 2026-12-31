@@ -695,13 +695,13 @@ const Manager = struct {
             d.pointer();
             if (GetAsyncKeyState(27) < 0) return m.cancel();
             const pressed = GetAsyncKeyState(d.key()) < 0;
-            _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p);
+            _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p, false);
             return;
         }
         const pressed = GetAsyncKeyState(2) < 0;
         if (m.select != null) {
             if (pressed == (m.picked != null)) return;
-            _ = m.motion(host, if (pressed) 0x204 else 0x205, p);
+            _ = m.motion(host, if (pressed) 0x204 else 0x205, p, GetAsyncKeyState(0x10) < 0);
         } else {
             _ = MapWindowPoints(null, host, &p, 1);
             ui.updateSweep(host, pressed, p.x, p.y);
@@ -733,9 +733,9 @@ const Manager = struct {
         if (msg < 0x200 or msg > 0x209) return false;
         var p = point(l);
         _ = MapWindowPoints(host, null, &p, 1);
-        return m.motion(host, msg, p);
+        return m.motion(host, msg, p, w & 4 != 0);
     }
-    fn motion(m: *Manager, host: HWND, msg: u32, p: Point) bool {
+    fn motion(m: *Manager, host: HWND, msg: u32, p: Point, shift: bool) bool {
         if (m.select) |id| {
             if (msg == 0x200) {
                 ui.pointer(.target);
@@ -754,7 +754,15 @@ const Manager = struct {
                     ui.sweep(host, 11);
                     _ = SetTimer(host, 2, 16, null);
                 } else if (c.window()) |h| {
-                    if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else {
+                    if (id == 4) {
+                        // Only a process in this manager's job can be forced
+                        // to exit. An adopted application may own other
+                        // unrelated windows on the Windows desktop.
+                        var inside: i32 = 0;
+                        if (shift and IsProcessInJob(c.process, m.job, &inside) != 0 and inside != 0 and
+                            c.window() == h and TerminateProcess(c.process, 1) != 0) return true;
+                        _ = PostMessageW(h, 0x10, 0, 0);
+                    } else {
                         if (!m.history.push(h)) return true;
                         c.hidden = true;
                         c.show(false);
@@ -871,7 +879,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             _ = MapWindowPoints(hwnd, null, &p, 1);
             const host = m.host orelse return 0;
             if (m.select != null or m.drag != null) {
-                _ = m.motion(host, msg, p);
+                _ = m.motion(host, msg, p, w & 4 != 0);
             } else if (!ui.sweeping()) m.begin(c, p, msg);
             return 0;
         },
@@ -923,16 +931,6 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             const delta: i16 = @bitCast(@as(u16, @truncate(w >> 16)));
             if (delta > 0 and m.desktop > 0) m.switchTo(m.desktop - 1);
             if (delta < 0 and m.desktop + 1 < m.count) m.switchTo(m.desktop + 1);
-        },
-        0x100 => switch (w) {
-            'N' => m.command(hwnd, 1, 0),
-            'T' => m.command(hwnd, 2, 0),
-            9 => m.command(hwnd, 3, 0),
-            'H' => m.command(hwnd, 5, 0),
-            'R' => m.command(hwnd, 6, 0),
-            'Q' => m.command(hwnd, 7, 0),
-            0x70...0x7b => m.command(hwnd, w - 0x70 + 101, 0),
-            else => return DefWindowProcW(hwnd, msg, w, l),
         },
         else => return DefWindowProcW(hwnd, msg, w, l),
     }

@@ -117,7 +117,7 @@ const labels = [_]Wide{ wide("New"), wide("Reshape"), wide("Move"), wide("Delete
 const desks = [_]Wide{ wide("One"), wide("Two"), wide("Three"), wide("Four"), wide("Five"), wide("Six"), wide("Seven"), wide("Eight"), wide("Nine"), wide("Ten"), wide("Eleven"), wide("Twelve") };
 const ids = [_]usize{ 1, 11, 10, 4, 5 };
 threadlocal var row: i32 = 16;
-const Item = struct { label: [64:0]u16 = @splat(0), id: usize };
+const Item = struct { label: [255:0]u16 = @splat(0), id: usize };
 const State = struct {
     mode: enum { idle, menu, aim, drag } = .idle,
     popup: ?HWND = null,
@@ -142,8 +142,14 @@ const State = struct {
         s.n += 1;
     }
     fn hit(s: *State, p: Point) ?usize {
-        if (p.x < s.x or p.x >= s.x + s.width or p.y < s.y + 2 or p.y >= s.y + s.height - 2) return null;
-        return @intCast(@divTrunc(p.y - s.y - 2, row));
+        const dy = p.y - s.y - 2;
+        if (p.x < s.x + 2 or p.x > s.x + s.width - 2 or dy < -3) return null;
+        if (s.sel) |i| {
+            const top = @as(i32, @intCast(i)) * row;
+            if (dy >= top - 3 and dy < top + row + 3) return i;
+        }
+        const i: usize = @intCast(@divTrunc(@max(0, dy), row));
+        return if (i < s.n) i else null;
     }
     fn rectangle(s: *State) Rect {
         return .{ .left = @min(s.start.x, s.end.x), .top = @min(s.start.y, s.end.y), .right = @max(s.start.x, s.end.x), .bottom = @max(s.start.y, s.end.y) };
@@ -289,9 +295,11 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
         for (labels, ids) |name, id| state.add(name, id);
         for (ui.hidden, 0..) |h, i| {
             if (@as(i32, @intCast(state.n + 1)) * row + 4 > area.bottom - area.top) break;
-            var text: [64:0]u16 = undefined;
-            const n = GetWindowTextW(h, &text, 64);
-            state.add(if (n > 0) &text else wide("Untitled"), 201 + i);
+            var text: [256:0]u16 = @splat(0);
+            if (GetWindowTextW(h, &text, text.len) <= 0) _ = GetClassNameW(h, &text, text.len);
+            const end = std.mem.sliceTo(std.mem.sliceTo(&text, 0), ':').len;
+            text[end] = 0;
+            state.add(if (end > 0) &text else wide("no label"), 201 + i);
         }
     }
     if (state.n == 0) return;
@@ -418,10 +426,10 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         open(host, msg, p, ui);
         return 0;
     }
-    if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27) or msg == 0x201 or
-        (msg == 0x207 and (state.mode != .menu or state.button != msg)) or
-        (msg == 0x204 and state.mode == .menu and state.button != msg))
-    {
+    // Secondary presses do not dismiss a held menu. Releasing its
+    // initiating button while another button remains down cancels it.
+    if (state.mode == .menu and msg >= 0x201 and msg <= 0x209 and msg != state.button + 1) return 0;
+    if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27) or msg == 0x201 or msg == 0x207) {
         cancel(host);
         return 0;
     }
@@ -435,7 +443,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
             return 0;
         }
         if (msg != state.button + 1) return null;
-        const sel = state.hit(p);
+        const sel = if (w & 0x73 == 0) state.hit(p) else null;
         if (sel != null and state.button == 0x204) last_action = sel.?;
         const id = if (sel) |index| state.items[index].id else 0;
         cancel(host);
