@@ -85,3 +85,14 @@ compare cmp "$tmp/input" "$tmp/created" 2
 compare comm - "$tmp/created"
 compare comm -11 -2 "$tmp/input" "$tmp/created"
 compare comm -3 "$tmp/input" "$tmp/created"
+
+compare look aardv
+compare look -x AARDVARK
+printf 'a\nA-b\nabacus\nb\nc\n' > "$tmp/created"
+compare look -df ab "$tmp/created"
+compare look -dft- a "$tmp/created"
+compare look -fx z "$tmp/created"
+printf 'ab\nb\nz\n' > "$tmp/input"
+compare look -idf "$tmp/created"
+printf '%s\n' -3 -2.1 0 1 2 2.00 23 > "$tmp/input"
+compare look -n 02 "$tmp/input"

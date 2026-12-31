@@ -105,7 +105,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `face` | 5 | Pending |
 | `font` | 3651 | Pending |
 | `include` | 45 | Pending |
-| `lib` | 22 | Pending |
+| `lib` | 22 | Partial (look embeds lib/words, no PLAN9 override yet) |
 | `lp` | 32 | Pending |
 | `mac` | 10 | Pending |
 | `mail` | 8 | Pending |
@@ -191,7 +191,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/jpg` | 32 | Pending |
 | `src/cmd/lex` | 8 | Pending |
 | `src/cmd/listen1.c` | 1 | Pending |
-| `src/cmd/look.c` | 1 | Pending |
+| `src/cmd/look.c` | 1 | Partial |
 | `src/cmd/lp` | 8 | Pending |
 | `src/cmd/ls.c` | 1 | Pending |
 | `src/cmd/map` | 50 | Pending |
