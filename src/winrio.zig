@@ -334,6 +334,7 @@ const Manager = struct {
     env: std.process.Environ.WindowsBlock,
     instance: win.HINSTANCE,
     drag: ?Drag = null,
+    live_resize: bool,
     select: ?usize = null,
     picked: ?HWND = null,
     last_focus: [12]?HWND = @splat(null),
@@ -657,6 +658,7 @@ const Manager = struct {
         var p: Point = .{};
         if (GetCursorPos(&p) == 0) return;
         if (m.drag) |d| {
+            if (GetAsyncKeyState(27) < 0) return m.cancel();
             const pressed = GetAsyncKeyState(d.key()) < 0;
             _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p);
             return;
@@ -744,21 +746,34 @@ const Manager = struct {
         const b = drag.rect(p);
         if (msg == 0x200) {
             const box = b.fit(host);
+            if (m.live_resize and drag.down != 0x204 and !std.meta.eql(c.box, box)) {
+                c.layout(host, box);
+                if (m.drag == null) return true; // lost capture during layout
+            }
             ui.preview(host, box.x, box.y, box.w, box.h);
         } else {
-            m.cancel();
+            m.endGesture();
             c.layout(host, b);
             if (c.window()) |h| m.focus(h);
         }
         return true;
     }
     fn cancel(m: *Manager) void {
+        const drag = m.drag;
+        m.endGesture();
+        if (!m.live_resize) return;
+        const d = drag orelse return;
+        if (d.down == 0x204) return;
+        const c = m.client(d.frame) orelse return;
+        if (!std.meta.eql(c.box, d.base)) c.layout(m.host orelse return, d.base);
+    }
+    fn endGesture(m: *Manager) void {
         m.select = null;
         m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
         m.drag = null;
         ui.clearOutline();
-        _ = ReleaseCapture();
+        if (GetCapture() == m.host) _ = ReleaseCapture();
         cursor(32512);
     }
 };
@@ -897,7 +912,7 @@ fn placeDesktop(hwnd: HWND) void {
     std.mem.swap(std.ArrayList(Rect), &m.areas, &survey.areas);
     _ = SetWindowPos(hwnd, bottom, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x50);
 }
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, count: u8, action: ?usize) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, live_resize: bool, count: u8, action: ?usize) !u8 {
     if (action) |id| {
         const hwnd = FindWindowW(class_name, title) orelse return error.NoRio;
         if (PostMessageW(hwnd, 0x111, id, 0) == 0) return error.SendCommand;
@@ -929,7 +944,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .instance = instance, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    var manager = Manager{ .instance = instance, .live_resize = live_resize, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     defer manager.deinit();
     active = &manager;
     defer active = null;
