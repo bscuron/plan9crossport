@@ -85,6 +85,10 @@ done
 printf 'file %s/One\n1\n' "$tmp" | "$nine" split -x -e '^file (.*)' -s .txt
 test "$(cat "$tmp/One.txt")" = 1
 rm "$tmp/One.txt"
+compare file
+compare file -m
+compare file src src/main.zig README.md tests/compare.sh "$tmp/input"
+compare file -m src src/main.zig README.md tests/compare.sh "$tmp/input"
 compare ls -dsmqF src README.md
 compare ls -lr src
 compare ls -p src/main.zig tests/compare.sh
