@@ -1002,7 +1002,11 @@ This uses its own authenticated Xvfb display and temporary Wine prefix.
 A small X11 helper acknowledges Wine window requests on that display.
 The test creates two 9term windows, checks rc list expansion in each,
 moves and resizes them, then sweeps a third terminal over the first.
-It verifies the four-pixel preview outlines and active frame colors,
+It checks every pixel of the red outline during border drags, menu Move,
+Reshape and New. A separate process samples an unobstructed point inside
+the first terminal to detect flashes when opening the menu and another
+terminal. Set `RIO_TEST_LIVE=1` to check client reflow during resize.
+The test verifies active frame colors,
 hides the third terminal, compares every exposed pixel and restores it.
 XFixes records the cursor separately. The test checks that hovering over
 active and inactive terminals keeps the desktop arrow and hotspot.
@@ -1028,7 +1032,7 @@ python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
 python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
 ```
 
-Open `zig-out/rio.html` for side-by-side and difference views of 23 stages.
+Open `zig-out/rio.html` for side-by-side and difference views of 27 stages.
 The report includes the RGB mismatch count and bounding box at each step.
 Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
 the result. To compare with the same X11 Lucida Typewriter Bold font,
@@ -1044,7 +1048,7 @@ itself. The Windows test also opens New in terminal text. Before comparing
 Hide and restore, the reference test sets the third terminal’s X11 icon
 label to `9term` to match Windows and keep the temporary path and hostname
 out of the menu. Both tests capture the actual menu pixels. XFixes captures the
-New, drawing and window selection cursors separately. The comparison
+New, drawing, selection, drag and eight directional border cursors separately. The comparison
 checks visible pixels relative to each hotspot, ignoring transparent
 padding around the Win32 cursor. The Win32 smoke test checks the cursor
 handle separately.
