@@ -245,6 +245,7 @@ pub const Command = enum {
     snarfer,
     xshove,
     winwatch,
+    rio,
     win,
     @"9term",
     paint,

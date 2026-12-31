@@ -7,8 +7,9 @@ server=
 first=
 second=
 watch=
+manager=
 cleanup() {
-    for pid in "$watch" "$second" "$first" "$server"; do
+    for pid in "$watch" "$manager" "$second" "$first" "$server"; do
         if test -n "$pid"; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi
     done
     rm -f "$tmp/probe" "$tmp/probe.c" "$tmp/auth" "$tmp/actual" "$tmp/expected"
@@ -44,6 +45,16 @@ listing 1 '33,34,163,164'
 id=$(cut -d' ' -f1 "$tmp/actual")
 "$nine" xshove -s 1 "$id" -5x3
 listing 1 '34,35,159,162'
+"$nine" rio -virtuals 3 &
+manager=$!
+sleep 1
+kill -0 "$manager"
+if timeout 3 "$nine" rio 2>"$tmp/actual"; then exit 1; fi
+grep -q ManagerAlreadyRunning "$tmp/actual"
+xprop -root _NET_NUMBER_OF_DESKTOPS | grep -q '= 3'
+"$nine" xshove alpha 200x110@100,60
+sleep 1
+listing 0 '100,60,300,170'
 cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
 #include <string.h>
@@ -75,9 +86,27 @@ int main(void) {
     XSync(d,False);
     for(int i=0;i<100;i++){
         XQueryTree(d,root,&root,&parent,&wins,&n);
+        Window focus;
+        int revert;
+        XGetInputFocus(d,&focus,&revert);
         Window top=wins[n-1];
         XFree(wins);
-        if(top==target){
+        if(top==target && focus==target){
+            e.xbutton.type=ButtonPress;
+            e.xbutton.button=5;
+            e.xbutton.window=root;
+            XSendEvent(d,root,False,ButtonPressMask,&e);
+            XSync(d,False);
+            usleep(100000);
+            XWindowAttributes a;
+            XGetWindowAttributes(d,target,&a);
+            if(a.map_state!=IsUnmapped) return 4;
+            e.xbutton.button=4;
+            XSendEvent(d,root,False,ButtonPressMask,&e);
+            XSync(d,False);
+            usleep(100000);
+            XGetWindowAttributes(d,target,&a);
+            if(a.map_state!=IsViewable) return 5;
             e.xkey.type=KeyPress;
             e.xkey.keycode=XKeysymToKeycode(d,'q');
             XSendEvent(d,watch,False,KeyPressMask,&e);
@@ -98,3 +127,11 @@ listing 0 'winwatch .*Plan9'
 "$tmp/probe"
 wait "$watch"
 watch=
+"$nine" rio restart
+sleep 1
+kill -0 "$manager"
+listing 0 '100,60,300,170'
+"$nine" rio exit
+wait "$manager"
+manager=
+listing 0 '100,60,300,170'

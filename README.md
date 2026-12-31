@@ -210,6 +210,7 @@ are separate processes and require an installation of their own.
 | `tref` | Resolve troff reference labels and report missing definitions |
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
+| `rio [-s] [-grey] [-virtuals n] [exit or restart]` | Manage windows and switch desktops on a local X11 display, based on David Hogan’s 9wm and Russ Cox’s rio (see LICENSE.rio) |
 | `winwatch [-ns] [-e regexp] [-f font] [-W geometry]` | List live X11 windows by instance or title and right-click to raise a client |
 | `xshove [-s screen] [window rectangle]` | List local X11 clients and adjust matching windows by ID, class or instance |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
