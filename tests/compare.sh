@@ -752,3 +752,5 @@ compare bmp -kc
 compare gif -t
 compare gif -9
 compare gif -k9
+compare togif -c comment -t 0 -d 100 "$tmp/lines"
+compare togif -l 2 "$tmp/lines" -d 100 "$tmp/lines"
