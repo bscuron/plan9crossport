@@ -4,22 +4,12 @@ const meta = @import("metadata.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
 
-fn blockSize(arg: Str) u64 {
-    var digits = std.mem.trimStart(u8, arg, " \t+");
-    var base: u8 = 10;
-    if (std.mem.startsWith(u8, digits, "0x") or std.mem.startsWith(u8, digits, "0X")) {
-        base = 16;
-        digits = digits[2..];
-    } else if (std.mem.startsWith(u8, digits, "0")) base = 8;
-    var n: u64 = 0;
-    for (digits) |c| {
-        const d = std.fmt.charToDigit(c, base) catch {
-            if (c == 'k') return @max(1, n) *| 1024;
-            break;
-        };
-        n = n *| base +| d;
-    }
-    return @max(1, n);
+fn blockSize(arg: Str) i64 {
+    const parsed = @import("strtol.zig").number(arg, false);
+    var n: i64 = if (parsed.rest.len == arg.len) 1 else @bitCast(parsed.value);
+    if (std.mem.startsWith(u8, parsed.rest, "k")) n *%= 1024;
+    // Keep a zero block size from reaching integer division.
+    return if (n == 0) 1 else n;
 }
 
 const Walk = struct {
@@ -34,17 +24,21 @@ const Walk = struct {
     time: bool = false,
     access: bool = false,
     qid: bool = false,
-    block: u64 = 1024,
+    block: i64 = 1024,
 
     fn size(w: *Walk, n: u64) u64 {
         if (w.bytes) return n;
-        const blocks = n / w.block + @as(u64, @intFromBool(n % w.block != 0));
-        return (blocks *| w.block) / 1024;
+        const length: i64 = @bitCast(n);
+        const rounded = length +% w.block -% 1;
+        const blocks: i64 = @truncate(@divTrunc(@as(i128, rounded), w.block));
+        return @bitCast(@divTrunc(blocks *% w.block, 1024));
     }
 
-    fn value(w: *Walk, info: Io.File.Stat, total: u64) u64 {
+    fn value(w: *Walk, info: Io.File.Stat, total: u64, nested: bool) u64 {
+        // With -tq the caller overrides nested times with qids, but
+        // the time returned for the operand is printed unchanged.
+        if (w.time and !(nested and w.qid)) return meta.seconds(info, w.access);
         if (w.qid) return @as(@Int(.unsigned, @bitSizeOf(Io.File.INode)), @bitCast(info.inode));
-        if (w.time) return meta.seconds(info, w.access);
         return total;
     }
 
@@ -58,7 +52,12 @@ const Walk = struct {
     }
 
     fn visit(w: *Walk, path: Str, info: Io.File.Stat, nested: bool) !?u64 {
-        if (info.kind != .directory) return w.value(info, w.size(info.size));
+        if (info.kind != .directory) {
+            // The original opens each operand, but only stats its children.
+            // Check access without blocking on FIFOs or opening devices.
+            Io.Dir.cwd().access(w.io, path, .{ .read = true }) catch |err| return w.warn(path, err);
+            return w.value(info, w.size(info.size), nested);
+        }
         const dir = Io.Dir.cwd().openDir(w.io, path, .{ .iterate = true }) catch |err| return w.warn(path, err);
         defer dir.close(w.io);
         if (nested) {
@@ -84,9 +83,9 @@ const Walk = struct {
                 total +%= n;
                 if (w.summary) continue;
             } else n = w.size(child.size);
-            try w.report(name, w.value(child, n));
+            try w.report(name, w.value(child, n, true));
         }
-        return w.value(info, total);
+        return w.value(info, total, nested);
     }
 };
 
@@ -121,7 +120,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     }
     if (args.len == 0) args = &.{"."};
     for (args) |path| {
-        const total = if (meta.stat(io, .cwd(), path)) |info| try w.visit(path, info, false) orelse unreachable else |err| w.warn(path, err);
+        const total = if (meta.stat(io, .cwd(), path)) |info| try w.visit(path, info, false) orelse unreachable else |err| w.warn(path, meta.pathError(io, path, err));
         try w.report(path, total);
     }
     return 0;
@@ -130,6 +129,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
 test "du rounds each file to blocks before converting to KiB" {
     try std.testing.expectEqual(2048, blockSize("0x2k"));
     try std.testing.expectEqual(512, blockSize("01000"));
+    try std.testing.expectEqual(-2048, blockSize("-2k"));
+    try std.testing.expectEqual(1, blockSize("+k"));
+    try std.testing.expectEqual(1, blockSize("  k"));
+    try std.testing.expectEqual(1024, blockSize("k"));
     var w: Walk = .{ .io = std.testing.io, .alloc = std.testing.allocator, .out = undefined, .block = 512 };
     try std.testing.expectEqual(0, w.size(1));
     try std.testing.expectEqual(1, w.size(513));
