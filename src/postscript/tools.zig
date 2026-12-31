@@ -23,7 +23,7 @@ fn encoding(io: Io, a: Alloc, dir: Io.Dir, args: Args, out: *Io.Writer) !u8 {
             std.debug.print("unrecognized encoding name {s}\n", .{name});
             return 1;
         };
-        var file = try dir.createFileAtomic(io, "Default.enc", .{});
+        var file = try dir.createFileAtomic(io, "Default.enc", .{ .replace = true });
         defer file.deinit(io);
         try file.file.writeStreamingAll(io, data);
         try file.replace(io);
