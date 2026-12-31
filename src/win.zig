@@ -190,6 +190,17 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
     try feed.connect(io, address, user, window.id);
     defer feed.close(io);
     var events = try acme.Events.open(&feed);
+    // The record is a single rc command. Preserve argument boundaries and
+    // never put a second ctl command into a line-oriented dump request.
+    var record = Io.Writer.Allocating.init(temp);
+    try record.writer.writeAll("win");
+    for (args) |arg| {
+        try record.writer.writeByte(' ');
+        try @import("flags.zig").quote(&record.writer, arg);
+    }
+    if (std.mem.findAny(u8, record.written(), "\r\n") == null and std.mem.findAny(u8, cwd, "\r\n") == null) {
+        try window.ctl(try std.fmt.allocPrint(temp, "dumpdir {s}/\ndump {s}\n", .{ cwd, record.written() }));
+    }
     var vars = try env.clone(temp);
     try vars.put("winid", try std.fmt.allocPrint(temp, "{d}", .{window.id}));
     var session = try pty.Session.start(io, a, &vars, self, "win", args[i..], .{ .rows = 25, .cols = 80, .width = 0, .height = 0 });

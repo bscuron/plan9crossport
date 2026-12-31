@@ -12,7 +12,9 @@ starts: [max_columns]f64 = @splat(0),
 remaining: Str,
 headers: [max_columns + 1]?Str = @splat(null),
 
+pub const Program = struct { dir: Str, command: Str };
 pub const Record = struct {
+    program: ?Program = null,
     column: usize,
     id: usize,
     window_id: usize,
@@ -75,11 +77,12 @@ pub fn next(state: *dump) !?Record {
                 continue;
             },
             'e' => {
-                // A dump is a document. Never relaunch stored commands.
-                _ = try line(&state.remaining);
-                _ = try line(&state.remaining);
-                _ = try line(&state.remaining);
-                continue;
+                if (head.len < 61) return error.InvalidDump;
+                _ = try line(&state.remaining); // ctl is ignored for programs
+                const dir = try line(&state.remaining);
+                const command = try line(&state.remaining);
+                if (command.len == 0 or std.mem.findScalar(u8, command, 0) != null or std.mem.findScalar(u8, dir, 0) != null) return error.InvalidDump;
+                return .{ .column = try field(head[1..], 0), .id = 0, .window_id = 0, .start = 0, .end = 0, .percent = 0, .font = "", .tag = "", .body = null, .clone = false, .program = .{ .dir = dir, .command = command } };
             },
             'x', 'F', 'f' => {},
             else => return error.InvalidDump,
@@ -108,13 +111,16 @@ pub fn next(state: *dump) !?Record {
     return null;
 }
 
-test "Acme dump parser skips execution records and rejects truncated rune counts" {
+test "Acme dump parser preserves execution records and rejects truncated rune counts" {
     const t = std.testing;
     const header = "/tmp\nmain\nalternate\n  0.0000000  50.0000000\n";
     var f = try parse(header ++ "w New\nc          0 Del\n" ++
         "e          0           0           0           0   0.0000000 \nctl\ndir\ncommand\n" ++
         "F          1           0           0           2   0.0000000           3 \n" ++
         "          1           4           3           0           1  Del | \nαβ");
+    const program = (try f.next()).?.program.?;
+    try t.expectEqualStrings("dir", program.dir);
+    try t.expectEqualStrings("command", program.command);
     try t.expectError(error.TruncatedDump, f.next());
     try t.expectError(error.InvalidDump, parse("/tmp\nf\ng\nnan\n"));
 }

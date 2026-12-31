@@ -437,8 +437,9 @@ enables Rio's extra desktop keys, including Q to exit.
   from disk and keeps unsaved text in the session. Save a restored dirty
   file under a new name to avoid overwriting a newer version on disk.
   Active event clients can include command records using the 9P dump
-  and dumpdir controls. This port skips those records on load. The
-  original Acme may execute them, so only load trusted sessions there.
+  and dumpdir controls. **Only load trusted sessions.** Both `acme -l`
+  and the graphical `Load` command run saved commands, including `win`,
+  in their saved directories.
 - **Fonts.** Set the main and alternate fonts with `-f` and `-F`. Middle-click
   `Font` to switch the current file between them. To choose another
   font for one window, write `font /mnt/font/Fixed/24/font` to its

@@ -1162,6 +1162,8 @@ const Host = struct {
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[Dump.max_columns]f64 = null,
+    // Borrow record strings only until the caller releases the dump.
+    programs: std.ArrayList(Dump.Program) = .empty,
     explicit_size: bool = false,
     high_dpi: bool = false,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
@@ -1243,6 +1245,7 @@ const Host = struct {
         h.mutex.unlock(h.io);
         h.descriptors.cancel(h.io);
         h.edit_pattern.deinit(h.a);
+        h.programs.deinit(h.a);
         h.commands.cancel(h.io);
         for (h.body_defaults) |path| if (path) |name| h.a.free(name);
         h.clearCollection();
@@ -1315,11 +1318,20 @@ const Host = struct {
         h.logWindow(w, "zerox");
         return w;
     }
+    fn restorePrograms(h: *Host, programs: []const Dump.Program) !void {
+        const env = h.command_env orelse return;
+        for (programs) |program| {
+            const dir = if (program.dir.len != 0) program.dir else env.get("HOME") orelse env.get("home") orelse env.get("USERPROFILE") orelse ".";
+            Command.launchRanges(h, null, program.command, null, null, null, .window, &.{}, dir) catch |err| {
+                try h.warn("Load: {s}: {s}\n", .{ program.command, @errorName(err) });
+            };
+        }
+    }
     fn loadInitial(h: *Host, bytes: Str) !void {
         var staged = Host{ .a = h.a, .io = h.io, .user = h.user, .root = h.root, .fonts = h.fonts };
         defer staged.deinit();
         try staged.load(bytes);
-        inline for (.{ "columns", "dump_starts", "headers", "windows", "order", "layout", "fonts" }) |name| {
+        inline for (.{ "columns", "dump_starts", "programs", "headers", "windows", "order", "layout", "fonts" }) |name| {
             std.mem.swap(@TypeOf(@field(h, name)), &@field(h, name), &@field(staged, name));
         }
     }
@@ -1333,6 +1345,10 @@ const Host = struct {
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
         while (try state.next()) |record| {
+            if (record.program) |program| {
+                try h.programs.append(h.a, program);
+                continue;
+            }
             const mark = std.mem.find(u8, record.tag, " Del ") orelse std.mem.findScalar(u8, record.tag, ' ') orelse record.tag.len;
             const raw = record.tag[0..mark];
             const path = if (raw.len == 0 or std.fs.path.isAbsolute(raw) or raw[0] == '+') null else try std.fs.path.resolve(h.a, &.{ cwd, state.cwd, raw });
@@ -2231,9 +2247,9 @@ const Command = struct {
     }
     const Context = enum { window, local, header };
     fn launch(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context) !void {
-        return launchRanges(h, owner, script, address, list, chord_address, context, &.{});
+        return launchRanges(h, owner, script, address, list, chord_address, context, &.{}, null);
     }
-    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range) !void {
+    fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !void {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -2248,7 +2264,7 @@ const Command = struct {
         for ([_]Str{ "acmeaddr", "winid", "samfile", "%" }) |key| _ = job.env.swapRemove(key);
         if (chord_address) |value| try job.env.put("acmeaddr", value);
         const cwd = try std.process.currentPathAlloc(h.io, a);
-        job.dir = cwd;
+        job.dir = if (directory) |dir| try std.fs.path.resolve(a, &.{ cwd, dir }) else cwd;
         if (owner) |w| {
             const name = w.tag.items[0..w.name_len];
             if (!job.local) try job.env.put("winid", w.number);
@@ -2905,6 +2921,7 @@ const View = struct {
             v.columns[w.column] = w.id;
         }
         staged.windows.clearRetainingCapacity();
+        try h.restorePrograms(staged.programs.items);
         if (count != 0) v.activate(h.windows.items[h.windows.items.len - count].id);
         h.changed = true;
     }
@@ -4303,7 +4320,7 @@ const View = struct {
                 for (ranges) |r| try v.editFileIO(w, r, cmd);
                 return;
             }
-            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges);
+            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges, null);
         }
         for (windows.items, buffers) |win, f| {
             if (!eq(win.doc.body.items, f.text) or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
@@ -5989,6 +6006,13 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     var repaint = true;
     var pending: usize = 0;
     var box = false;
+    // Wait for the window service to be listening before starting win.
+    if (h.programs.items.len != 0) {
+        try h.mutex.lock(io);
+        defer h.mutex.unlock(io);
+        try h.restorePrograms(h.programs.items);
+        h.programs.clearRetainingCapacity();
+    }
     hung_up.store(false, .monotonic);
     var old: if (can_hangup) std.posix.Sigaction else void = undefined;
     if (can_hangup) {

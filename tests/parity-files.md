@@ -35,9 +35,10 @@ All writes and deletes used temporary files.
 
 Runtime Load restores the saved windows, layout and tags. It resolves paths
 against the saved directory while retaining the running process directory
-and default fonts. Stored executable records are skipped, as at startup.
-CMD-25 was not exercised because restoring these records would run commands
-from a saved document.
+and default fonts. For CMD-25, start win -n check /bin/cat under a temporary
+home, hang up Acme, and reload the resulting dump on an isolated display.
+Both editors recorded the command and working directory and recreated the
+-check window. Only load trusted dumps since these records run commands.
 
 The port permits external commands, Send and command arguments on a
 reply to a complete local B2 gesture read from that window. It accepts
