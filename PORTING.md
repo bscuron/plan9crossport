@@ -297,7 +297,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libndb` | 23 | Partial (tuple parser, relative includes, lookup, subnet inheritance, index writer. Linear scans, no DNS resolver or index reader) |
 | `src/libplumb` | 5 | Partial (message framing and attributes) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, streaming UTF-8 substitution and bounded rune substitution) |
-| `src/libsec` | 65 | Pending |
+| `src/libsec` | 65 | Partial (PEM block and chain extraction, readcert and readcertchain, MD5, SHA-1 and SHA-2 checksums using Zig standard library states. SHA-384 and SHA-512 match hashlib but differ from the installed OpenBSD reference on the 193-byte fixture. Certificate validation and the remaining library APIs pending) |
 | `src/libsunrpc` | 17 | Partial (XDR, RPC v2 envelopes, Unix identities, port mappings, read-only NFSv3 and MOUNTv3 dispatch) |
 | `src/libthread` | 25 | Partial (typed buffered and unbuffered channels, alt, reference counts. Scheduler and slave I/O pending) |
 | `src/libventi` | 34 | Partial (segmented packets and binary strings, scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation, cached random reads, copy-on-write updates, sparse resizing and generation-checked directory operations) |
