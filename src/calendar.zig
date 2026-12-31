@@ -363,3 +363,28 @@ pub fn fileTime(out: *Io.Writer, tz: Str, now: i64, seconds: i64) !void {
         try out.print(" {d:0>4}", .{@as(u32, @intCast(civil.year))});
     } else try out.print("{d:0>2}:{d:0>2}", .{ civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour() });
 }
+
+pub const DosTime = struct {
+    time: u16,
+    date: u16,
+
+    pub fn pack(io: Io, path: ?Str, stamp: i64) DosTime {
+        const c = Civil.fromSeconds(stamp, Zone.local(io, path, stamp));
+        return .{
+            .time = (@as(u16, c.time.getHoursIntoDay()) << 11) | (@as(u16, c.time.getMinutesIntoHour()) << 5) | (c.time.getSecondsIntoMinute() >> 1),
+            .date = (@as(u16, @intCast(@mod(c.year - 1980, 128))) << 9) | (@as(u16, @intCast(c.month)) << 5) | c.day,
+        };
+    }
+
+    pub fn seconds(d: DosTime, io: Io, path: ?Str) i64 {
+        const year: u16 = 1980 + (d.date >> 9);
+        const month = (d.date >> 5) & 15;
+        const day = d.date & 31;
+        if (month < 1 or month > 12 or day == 0) return 0;
+        var days: i64 = day - 1;
+        for (1970..year) |y| days += epoch.getDaysInYear(@intCast(y));
+        for (1..month) |m| days += epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
+        const local = days * 86400 + @as(i64, d.time >> 11) * 3600 + @as(i64, (d.time >> 5) & 63) * 60 + @as(i64, d.time & 31) * 2;
+        return local - Zone.local(io, path, local).offset;
+    }
+};

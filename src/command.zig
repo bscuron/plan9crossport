@@ -55,6 +55,7 @@ pub const Command = enum {
     freq,
     tee,
     tail,
+    zip,
     bzip2,
     bunzip2,
     zcat,
