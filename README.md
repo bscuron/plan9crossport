@@ -319,7 +319,7 @@ are separate processes and require an installation of their own.
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
-| `9pserve [-nuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
+| `9pserve [-lnuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
 | `Netfiles [-9D]` | Listen on the plumber’s `netfileedit` port for `/n/service/path`, open files and directories in Acme, follow relative paths, and Get or Put files on named 9P services. Put uses the current tag name and creates missing files in existing directories |
 | `netfileget [-d] system path`, `netfileput system path`, `netfilestat system path` | Read, list, create, replace or classify paths on a named 9P service |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
@@ -919,8 +919,14 @@ so a blocking file read can stall all clients. On a Unix socket listener,
 `9pserve` can translate a local openfd request into ordinary 9P file operations
 even when the upstream service lacks descriptor support. The descriptor
 retains its file after the client disconnects. Run `python3 tests/9pserve.py`
-to exercise this with a temporary ramfs. In-flight flush, preauthenticated
-attach and log files remain pending.
+to exercise this with a temporary ramfs. In-flight flush and preauthenticated
+attach remain pending.
+
+Use `9pserve -v` for connection diagnostics and `-vv` for request names and
+tags. The `verbose9pserve` environment variable sets the initial verbosity
+level. With `-l`, diagnostics go to a fresh log at the listener address
+plus `.log`, dropping the `unix!` prefix. For example, `-lvv unix!/tmp/p9`
+writes to `/tmp/p9.log`. The log omits message payloads.
 
 `srv` runs in the foreground and shares its upstream stream through the
 same bridge as `9pserve`. Local Unix clients can use `9p readfd` and

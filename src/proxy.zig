@@ -23,8 +23,24 @@ pub const Bridge = struct {
     mutex: Io.Mutex = .init,
     noauth: bool = false,
     verbose: bool = false,
+    detail: bool = false,
+    log: ?Io.File = null,
     broken: bool = false,
     descriptors: ?*Io.Group = null,
+
+    fn trace(b: *Bridge, comptime format: Str, args: anytype) void {
+        if (!b.verbose) return;
+        const file = b.log orelse Io.File.stderr();
+        const calendar = @import("calendar.zig");
+        const now = Io.Timestamp.now(b.io, .real);
+        const date = calendar.Civil.localTime(b.io, null, now.toSeconds());
+        const millis: u16 = @intCast(@mod(now.toMilliseconds(), 1000));
+        var buf: [256]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "{s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} " ++ format ++ "\n", .{
+            calendar.months[date.month - 1][0..3], date.day, date.time.getHoursIntoDay(), date.time.getMinutesIntoHour(), date.time.getSecondsIntoMinute(), millis,
+        } ++ args) catch return;
+        file.writeStreamingAll(b.io, line) catch {};
+    }
 
     pub fn negotiate(b: *Bridge, msize: ?u32) !void {
         const size = msize orelse blk: {
@@ -39,7 +55,9 @@ pub const Bridge = struct {
     fn rpc(b: *Bridge, t: Msg) !Msg {
         if (b.broken) return error.ConnectionClosed;
         errdefer b.broken = true;
-        return b.upstream.exchange(t);
+        const reply = try b.upstream.exchange(t);
+        if (b.detail) b.trace("* {s} -> {s} tag {d}", .{ @tagName(t.kind), @tagName(reply.kind), reply.tag });
+        return reply;
     }
 
     pub fn publish(b: *Bridge, user: Str, env: *const std.process.Environ.Map, name: Str) !void {
@@ -57,6 +75,8 @@ pub const Bridge = struct {
     }
 
     pub fn session(b: *Bridge, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
+        b.trace("incoming call", .{});
+        defer b.trace("eof, flushing connection", .{});
         var c = Connection{ .bridge = b };
         defer if (c.pending) |end| end.close(b.io);
         defer {
@@ -67,7 +87,7 @@ pub const Bridge = struct {
         try lib.serve(b.io, in, &out.interface, .{
             .descriptor = .{ .writer = out, .pending = &c.pending },
             .mutex = &b.mutex,
-            .debug_name = if (b.verbose) "9pserve" else null,
+            .debug_name = if (b.verbose and b.log == null and !b.detail) "9pserve" else null,
         }, &c, Connection.dispatch);
     }
 };
@@ -151,6 +171,7 @@ const Connection = struct {
 
     fn dispatch(c: *Connection, t: *const Msg, _: Io) !Msg {
         const b = c.bridge;
+        if (b.detail) b.trace("{s} tag {d}", .{ @tagName(t.kind), t.tag });
         if (t.kind == .Tversion) {
             c.reset();
             if (t.msize <= 24 or !std.mem.startsWith(u8, t.version, "9P2000")) return failure("unknown 9P version");
@@ -226,16 +247,32 @@ const Connection = struct {
     }
 };
 
-pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+fn openLog(io: Io, address: Str) !Io.File {
+    const base = if (std.mem.startsWith(u8, address, "unix!")) address[5..] else address;
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}.log", .{base});
+    const cwd = Io.Dir.cwd();
+    return cwd.createFile(io, path, .{ .exclusive = true }) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+        const file = try cwd.openFile(io, path, .{ .mode = .write_only, .follow_symlinks = false });
+        errdefer file.close(io);
+        try file.setLength(io, 0);
+        return file;
+    };
+}
+
+pub fn run(io: Io, a: Alloc, verbosity: ?Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var addr: ?Str = null;
     var msize: ?u32 = null;
     var noauth = false;
-    var verbose: usize = 0;
+    var logging = false;
+    var verbose = std.fmt.parseInt(usize, verbosity orelse "0", 10) catch 0;
     var i: usize = 0;
     while (i < args.len and std.mem.startsWith(u8, args[i], "-")) : (i += 1) {
         const arg = args[i];
         for (arg[1..], 2..) |flag, end| switch (flag) {
-            'v' => verbose += 1,
+            'v' => verbose +|= 1,
+            'l' => logging = true,
             'n' => noauth = true,
             'u' => {},
             'c', 'M' => {
@@ -256,7 +293,17 @@ pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var rb: [lib.max_frame]u8 = undefined;
     var wb: [lib.max_frame]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &rb);
-    var bridge = Bridge{ .io = io, .a = a, .verbose = verbose > 0, .noauth = noauth, .upstream = .{ .reader = &stdin.interface, .writer = out, .debug = verbose > 1 } };
+    var bridge = Bridge{
+        .io = io,
+        .a = a,
+        .verbose = verbose > 0,
+        .detail = verbose > 1,
+        .noauth = noauth,
+        .upstream = .{ .reader = &stdin.interface, .writer = out },
+        .log = if (logging) try openLog(io, args[i]) else null,
+    };
+    defer if (bridge.log) |file| file.close(io);
+    bridge.trace("9pserve running", .{});
     const stream = if (addr) |address| try client.dial(io, address) else null;
     defer if (stream) |s| s.close(io);
     var reader: Io.net.Stream.Reader = undefined;
