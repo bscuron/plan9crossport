@@ -352,6 +352,20 @@ const Graph = struct {
         }
         graph.data = true;
     }
+    pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64) !void {
+        try graph.body.print("# for {s} from {f} to {f} by {c} {f} \n", .{ key, g(from), g(to), op, g(by) });
+    }
+    pub fn parse(graph: *Graph, l: *Lexer, depth: usize) anyerror!void {
+        if (depth > 40) return error.TooDeep;
+        while (l.peek().len != 0) {
+            if (l.accept(";")) continue;
+            if (eq(l.peek(), "graph") and depth == 0) return;
+            if (try graph.expr.control(graph, l, l.peek(), depth, false)) continue;
+            const start = l.rest;
+            while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
+            try graph.statement(trim(start[0 .. start.len - l.rest.len]));
+        }
+    }
     fn statement(graph: *Graph, s: Str) !void {
         var l = Lexer{ .rest = s };
         const op = l.take();
@@ -439,8 +453,15 @@ const Graph = struct {
                 try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ text, xy });
             } else {
                 const v = try graph.val(&l);
+                const format = if (string(l.peek())) l.take() else "";
                 try l.expect("at");
                 const xy = try graph.pair(&l);
+                if (format.len > 0) {
+                    var buffer = Writer.Allocating.init(graph.alloc);
+                    const fmt = try Format.parse(format[1 .. format.len - 1]);
+                    try fmt.print(&buffer.writer, v, false);
+                    return graph.body.print("\"{s}\" at {s}\n", .{ std.mem.trimEnd(u8, buffer.written(), "\n"), xy });
+                }
                 try graph.body.print("\"{s}{f}\" at {s}\n", .{ if (v < 0) "\\" else "", g(v), xy });
             }
         } else return error.UnknownStatement;
@@ -459,33 +480,20 @@ const Context = struct {
         const template = Graph{ .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars } };
         var graph = template;
         const data = try c.defs.expand(c.io, a, source, 0);
-        var lines = std.mem.splitScalar(u8, data, '\n');
-        while (lines.next()) |line| {
-            var begin: usize = 0;
-            var quoted = false;
-            for (line, 0..) |ch, i| {
-                if (ch == '"') quoted = !quoted;
-                if (quoted) continue;
-                if (ch == '#') {
-                    try graph.statement(trim(line[begin..i]));
-                    begin = line.len;
-                    break;
-                }
-                if (ch == ';') {
-                    try graph.statement(trim(line[begin..i]));
-                    begin = i + 1;
-                }
-            }
-            const s = trim(line[begin..]);
-            if (s.len == 0) continue;
-            if (std.mem.startsWith(u8, s, "graph ")) {
+        var input = Lexer{ .rest = data };
+        while (input.peek().len != 0) {
+            if (input.accept(";")) continue;
+            if (input.accept("graph")) {
                 try graph.render(c.out, body.written());
                 body.clearRetainingCapacity();
                 graph = template;
-                var tokens = Lexer{ .rest = s[6..] };
-                graph.name = tokens.take();
-                graph.placement = tokens.rest;
-            } else try graph.statement(s);
+                graph.name = input.take();
+                const start = input.rest;
+                while (input.peek().len != 0 and !eq(input.peek(), ";")) _ = input.take();
+                graph.placement = start[0 .. start.len - input.rest.len];
+                continue;
+            }
+            try graph.parse(&input, 0);
         }
         try graph.render(c.out, body.written());
     }

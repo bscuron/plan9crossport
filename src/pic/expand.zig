@@ -54,9 +54,24 @@ fn arguments(l: *Lexer, args: *[32]Str) !usize {
     }
     return error.UnterminatedArguments;
 }
+fn substitute(a: Alloc, text: Str, args: []const Str) !Str {
+    var sub: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '$' or i + 1 == text.len or !std.ascii.isDigit(text[i + 1])) {
+            try sub.append(a, text[i]);
+            continue;
+        }
+        const start = i + 1;
+        while (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) i += 1;
+        const index = try std.fmt.parseInt(usize, text[start .. i + 1], 10);
+        if (index > 0 and index <= args.len) try sub.appendSlice(a, args[index - 1]);
+    }
+    return sub.items;
+}
 pub const Definitions = struct {
     map: std.StringHashMapUnmanaged(Str) = .empty,
-    pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) !Str {
+    pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
         var result: std.ArrayList(u8) = .empty;
@@ -77,27 +92,46 @@ pub const Definitions = struct {
                 try self.map.put(a, name, text);
             } else if (std.mem.eql(u8, word, "undef")) {
                 _ = self.map.remove(l.take());
-            } else if (std.mem.eql(u8, word, "copy") and at(l.peek()) == '"') {
-                const filename = l.take();
-                if (filename.len < 2) return error.BadFilename;
-                const content = try std.Io.Dir.cwd().readFileAlloc(io, filename[1 .. filename.len - 1], a, .unlimited);
-                try result.appendSlice(a, try self.expand(io, a, content, depth + 1));
+            } else if (std.mem.eql(u8, word, "copy")) {
+                const file = if (at(l.peek()) == '"') l.take() else "";
+                const template = if (l.accept("thru")) blk: {
+                    const key = l.peek();
+                    if (self.map.get(key)) |text| {
+                        _ = l.take();
+                        break :blk text;
+                    }
+                    break :blk try body(&l);
+                } else null;
+                const until = if (l.accept("until")) l.take() else "";
+                if (until.len == 1 or file.len == 1) return error.BadFilename;
+                _ = l.accept(";");
+                var data = if (file.len != 0) try std.Io.Dir.cwd().readFileAlloc(io, file[1 .. file.len - 1], a, .unlimited) else l.rest;
+                while (data.len != 0) {
+                    const end = std.mem.findScalar(u8, data, '\n') orelse data.len;
+                    const line = data[0..end];
+                    data = data[@min(end + 1, data.len)..];
+                    if (until.len >= 2 and std.mem.eql(u8, std.mem.trim(u8, line, " \t"), until[1 .. until.len - 1])) break;
+                    if (template) |text| {
+                        var fields = std.mem.tokenizeAny(u8, line, " \t,");
+                        var args: [32]Str = undefined;
+                        var n: usize = 0;
+                        while (fields.next()) |arg| {
+                            if (n >= args.len) return error.TooManyArguments;
+                            args[n] = arg;
+                            n += 1;
+                        }
+                        if (n == 0) continue;
+                        const sub = try substitute(a, text, args[0..n]);
+                        try result.appendSlice(a, try self.expand(io, a, sub, depth + 1));
+                    } else try result.appendSlice(a, try self.expand(io, a, line, depth + 1));
+                    try result.append(a, '\n');
+                }
+                if (file.len == 0) l.rest = data;
             } else if (self.map.get(word)) |text| {
                 var args: [32]Str = undefined;
                 const n = try arguments(&l, &args);
-                var sub: std.ArrayList(u8) = .empty;
-                var i: usize = 0;
-                while (i < text.len) : (i += 1) {
-                    if (text[i] != '$' or i + 1 == text.len or !std.ascii.isDigit(text[i + 1])) {
-                        try sub.append(a, text[i]);
-                        continue;
-                    }
-                    const start = i + 1;
-                    while (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) i += 1;
-                    const index = try std.fmt.parseInt(usize, text[start .. i + 1], 10);
-                    if (index > 0 and index <= n) try sub.appendSlice(a, args[index - 1]);
-                }
-                try result.appendSlice(a, try self.expand(io, a, sub.items, depth + 1));
+                const sub = try substitute(a, text, args[0..n]);
+                try result.appendSlice(a, try self.expand(io, a, sub, depth + 1));
             } else try result.appendSlice(a, word);
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
         }

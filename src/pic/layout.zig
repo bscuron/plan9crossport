@@ -397,6 +397,58 @@ pub const Layout = struct {
         o.exit = self.pos;
         try self.finish(o, name);
     }
+    pub fn control(self: *Layout, ctx: anytype, l: *Lexer, word: Str, level: usize, consumed: bool) anyerror!bool {
+        if (!consumed and (eq(word, "for") or eq(word, "if"))) _ = l.take();
+        if (eq(word, "for")) {
+            const index = l.take();
+            if (!l.accept("=")) try l.expect("from");
+            var n = try self.value(l, 1);
+            try l.expect("to");
+            const stop = try self.value(l, 1);
+            var op: u8 = '+';
+            var by: f64 = 1;
+            if (l.accept("by")) {
+                if (precedence(l.peek()) != 0) op = l.take()[0];
+                by = try self.value(l, 1);
+            }
+            try l.expect("do");
+            const body = try @import("expand.zig").body(l);
+            if (comptime @TypeOf(ctx) != *Layout) try ctx.forHeader(index, n, stop, op, by);
+            var count: usize = 0;
+            while (n <= stop * 1.001) : (count += 1) {
+                if (count >= 100000) return error.IterationLimit;
+                try self.vars.map.put(self.a, index, n);
+                var inner = Lexer{ .rest = body };
+                try ctx.parse(&inner, level + 1);
+                const next = switch (op) {
+                    '-' => n - by,
+                    '*' => n * by,
+                    '/' => n / by,
+                    else => n + by,
+                };
+                if (next <= n) return error.BadIncrement;
+                n = next;
+            }
+            try self.vars.map.put(self.a, index, n);
+            return true;
+        }
+        if (eq(word, "if")) {
+            const a = try self.value(l, 1);
+            var cond = a != 0;
+            if (!l.accept("then")) {
+                const op = l.take();
+                const b = try self.value(l, 1);
+                cond = if (eq(op, "==")) a == b else if (eq(op, "!=")) a != b else if (eq(op, ">")) a > b else if (eq(op, "<")) a < b else if (eq(op, ">=")) a >= b else if (eq(op, "<=")) a <= b else return error.Syntax;
+                try l.expect("then");
+            }
+            const yes = try @import("expand.zig").body(l);
+            const no = if (l.accept("else")) try @import("expand.zig").body(l) else "";
+            var inner = Lexer{ .rest = if (cond) yes else no };
+            try ctx.parse(&inner, level + 1);
+            return true;
+        }
+        return false;
+    }
     pub fn parse(self: *Layout, l: *Lexer, level: usize) anyerror!void {
         if (level > 40) return error.TooDeep;
         while (true) {
@@ -418,53 +470,7 @@ pub const Layout = struct {
                 l.rest = l.rest[end..];
                 continue;
             }
-            if (eq(word, "for")) {
-                const index = l.take();
-                if (!l.accept("=")) try l.expect("from");
-                var n = try self.value(l, 1);
-                try l.expect("to");
-                const stop = try self.value(l, 1);
-                var op: u8 = '+';
-                var by: f64 = 1;
-                if (l.accept("by")) {
-                    if (precedence(l.peek()) != 0) op = l.take()[0];
-                    by = try self.value(l, 1);
-                }
-                try l.expect("do");
-                const body = try @import("expand.zig").body(l);
-                var count: usize = 0;
-                while (n <= stop * 1.001) : (count += 1) {
-                    if (count >= 100000) return error.IterationLimit;
-                    try self.vars.map.put(self.a, index, n);
-                    var inner = Lexer{ .rest = body };
-                    try self.parse(&inner, level + 1);
-                    const next = switch (op) {
-                        '-' => n - by,
-                        '*' => n * by,
-                        '/' => n / by,
-                        else => n + by,
-                    };
-                    if (next <= n) return error.BadIncrement;
-                    n = next;
-                }
-                try self.vars.map.put(self.a, index, n);
-                continue;
-            }
-            if (eq(word, "if")) {
-                const a = try self.value(l, 1);
-                var cond = a != 0;
-                if (!l.accept("then")) {
-                    const op = l.take();
-                    const b = try self.value(l, 1);
-                    cond = if (eq(op, "==")) a == b else if (eq(op, "!=")) a != b else if (eq(op, ">")) a > b else if (eq(op, "<")) a < b else if (eq(op, ">=")) a >= b else if (eq(op, "<=")) a <= b else return error.Syntax;
-                    try l.expect("then");
-                }
-                const yes = try @import("expand.zig").body(l);
-                const no = if (l.accept("else")) try @import("expand.zig").body(l) else "";
-                var inner = Lexer{ .rest = if (cond) yes else no };
-                try self.parse(&inner, level + 1);
-                continue;
-            }
+            if (try self.control(self, l, word, level, true)) continue;
             if (l.accept("=")) {
                 const n = try self.value(l, 1);
                 if (eq(word, "scale")) for (defaults) |d| {
