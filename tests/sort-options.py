@@ -26,6 +26,15 @@ for opt in ("-k1,", "-k1.0", "-k1,0", "-k2n,2f", "-k1,2,3", "-k1z", "-k0",
             "-t", "-t:", "-k1b,2g", "-rw", "-grw", "-Mg", "-gn", "-dfiwr",
             "-k2n,2", "-k2,2", "-k1.", "-k.1", "-k2b,2br", "-k1,2b"):
     check(opt)
+# A character-only end is unbounded unless -k increments its missing
+# field to zero. Decimal offsets wrap as C int before the sign check.
+for opt in ("-.2", "-.", "-k1,.2", "-k1,.0", "-k1,.", "-k1,2147483648",
+            "-k2147483648", "-k2147483649", "-k4294967297", "+2147483648",
+            "-k1.4294967296", "-k1.99999999999999999999", "+", "-λ", "-k1é"):
+    check("-v", "-u", opt, data=b"ax2\nax1\nbx1\n")
+for field in ("-k1,1", "-k2,2", "-k2,2.2", "-k2b,2", "-k2.2,3"):
+    check("-v", "-u", "-tλ", field, data="αbλ βλ56\nabλ23λ56\nλβ5λλ\n".encode())
+check("-v", "-t:", "-t", "", "-k2,2")
 check("-k1n", "-q")
 check("-k2,2", "-b")
 check("-t", "\n")

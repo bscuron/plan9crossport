@@ -186,82 +186,77 @@ fn blank(c: u8) bool {
     return c == ' ' or c == '\t';
 }
 
+fn unknownOption(comptime prefix: Str, c: u8) error{Reported} {
+    // doargs and dofield print one signed char with lib9's %C.
+    return reject("unknown option: " ++ prefix ++ "{u}", .{@as(u21, if (c < 128) c else 0xfffd)});
+}
+
 const Position = struct {
-    field: usize = 0,
-    char: usize = 0,
-    explicit_field: bool = false,
-    explicit_char: bool = false,
+    field: i32 = -1,
+    char: i32 = -1,
 
     fn print(p: Position, sign: u8) void {
         std.debug.print(" {c}", .{sign});
-        if (p.explicit_field) std.debug.print("{d}", .{p.field}) else std.debug.print("*", .{});
-        if (p.explicit_char) std.debug.print(".{d}", .{p.char}) else std.debug.print(".*", .{});
+        if (p.field >= 0) std.debug.print("{d}", .{p.field}) else std.debug.print("*", .{});
+        if (p.char >= 0) std.debug.print(".{d}", .{p.char}) else std.debug.print(".*", .{});
     }
 
     fn parse(value: Str, posix: bool, end: bool, flags: *Flags) !Position {
         var rest = value;
         var pos = Position{};
-        if (rest.len > 0 and std.ascii.isDigit(rest[0])) {
-            pos.explicit_field = true;
-            pos.field = try number(&rest);
-            if (posix) {
-                if (pos.field == 0) return reject("field offset must be positive", .{});
-                pos.field -= 1;
-            }
-        }
+        pos.field = try number(&rest, posix, "field");
         if (rest.len != 0 and rest[0] == '.') {
             rest = rest[1..];
-            if (rest.len != 0 and std.ascii.isDigit(rest[0])) {
-                pos.explicit_char = true;
-                pos.char = try number(&rest);
-                if (posix and !end) {
-                    if (pos.char == 0) return reject("character offset must be positive", .{});
-                    pos.char -= 1;
-                }
-            }
+            pos.char = try number(&rest, posix and !end, "character");
         }
-        if (end and posix and pos.char == 0) {
-            if (pos.explicit_field) pos.field +|= 1;
-            pos.explicit_field = true;
-        }
-        for (rest) |c| flags.set(c, end) catch return reject("unknown option: field.{c}", .{c});
+        if (end and posix and pos.char <= 0) pos.field +%= 1;
+        for (rest) |c| flags.set(c, end) catch return unknownOption("field.", c);
         return pos;
     }
 
-    fn number(rest: *Str) !usize {
-        var n: usize = 0;
-        for (rest.*) |c| {
-            if (!std.ascii.isDigit(c)) break;
-            n += 1;
+    fn number(rest: *Str, one_based: bool, comptime kind: Str) !i32 {
+        if (rest.len == 0 or !std.ascii.isDigit(rest.*[0])) return -1;
+        // dofield checks the sign only after decimal accumulation and
+        // adjustment to zero-based offsets, both in a C int.
+        var value: i32 = 0;
+        while (rest.len != 0 and std.ascii.isDigit(rest.*[0])) {
+            value = value *% 10 +% (rest.*[0] - '0');
+            rest.* = rest.*[1..];
         }
-        const value = try std.fmt.parseInt(usize, rest.*[0..n], 10);
-        rest.* = rest.*[n..];
+        if (one_based) value -%= 1;
+        if (value < 0) return reject(kind ++ " offset must be positive", .{});
         return value;
     }
 
     fn offset(p: Position, line: Str, sep: ?Str, end: bool, trim: bool) usize {
+        if (end and p.field < 0) return line.len;
         var i: usize = 0;
-        for (0..p.field) |n| {
+        const fields: usize = @intCast(@max(0, p.field));
+        for (0..fields) |n| {
             if (i == line.len) return i;
             if (sep) |s| {
                 i += std.mem.find(u8, line[i..], s) orelse return line.len;
-                if (!end or n + 1 != p.field) i += s.len;
+                if (!end or n + 1 != fields) i += s.len;
             } else {
                 while (i < line.len and blank(line[i])) i += 1;
                 while (i < line.len and !blank(line[i])) i += 1;
             }
         }
+        // With a multibyte separator, skip reads the current rune and
+        // backs up just one byte before applying the character offset.
+        if (sep != null and sep.?.len > 1 and i < line.len)
+            i += utf.decode(line[i..]).?.width - 1;
         if (trim) while (i < line.len and blank(line[i])) {
             i += 1;
         };
-        for (0..p.char) |_| i += (utf.decode(line[i..]) orelse break).width;
+        for (0..@as(usize, @intCast(@max(0, p.char)))) |_| i += (utf.decode(line[i..]) orelse break).width;
         return i;
     }
 };
 
 const Field = struct {
     start: Position = .{},
-    end: ?Position = null,
+    end: Position = .{},
     flags: Flags = .{},
 };
 
@@ -289,6 +284,7 @@ const Options = struct {
         while (args.len != 0) {
             const arg = args[0];
             args = args[1..];
+            if (options and std.mem.eql(u8, arg, "+")) return unknownOption("+", 0);
             if (!options or arg.len < 2 or (arg[0] != '-' and arg[0] != '+')) {
                 if (std.mem.eql(u8, arg, "-")) options = false;
                 try o.files.append(a, arg);
@@ -300,7 +296,7 @@ const Options = struct {
             }
             if (arg[0] == '+' or std.ascii.isDigit(arg[1]) or arg[1] == '.') {
                 const end = arg[0] == '-';
-                if (!end and !std.ascii.isDigit(arg[1]) and arg[1] != '.') return reject("unknown option: +{c}", .{arg[1]});
+                if (!end and !std.ascii.isDigit(arg[1]) and arg[1] != '.') return unknownOption("+", arg[1]);
                 if (!end or !plus) try o.newField(a);
                 const field = &o.fields.items[o.fields.items.len - 1];
                 const pos = try Position.parse(arg[1..], false, end, &field.flags);
@@ -334,7 +330,10 @@ const Options = struct {
                             'o' => o.output = value,
                             'l' => o.limit = @max(1, try std.fmt.parseInt(usize, value, 10)),
                             't' => {
-                                const r = utf.decode(value) orelse continue;
+                                const r = utf.decode(value) orelse {
+                                    o.sep = null;
+                                    continue;
+                                };
                                 if (r.value == '\n') {
                                     std.debug.print("aw come on, rob\n", .{});
                                     return error.Reported;
@@ -353,7 +352,7 @@ const Options = struct {
                         }
                     },
                     else => {
-                        if (std.mem.findScalar(u8, "Mbdfginrw", c) == null) return reject("unknown option: -{c}", .{c});
+                        if (std.mem.findScalar(u8, "Mbdfginrw", c) == null) return unknownOption("-", c);
                         if (o.fields.items.len > 0) std.debug.print("sort: global field set after -k\n", .{});
                         try o.flags.set(c, true);
                     },
@@ -380,8 +379,7 @@ const Options = struct {
         for (o.fields.items) |f| {
             f.start.print('+');
             if (f.flags.left) std.debug.print("b", .{});
-            const end = f.end orelse Position{};
-            end.print('-');
+            f.end.print('-');
             f.flags.print("");
         }
         if (o.check) std.debug.print(" -c", .{});
@@ -395,7 +393,7 @@ const Options = struct {
         var k: List = .empty;
         for (o.fields.items) |field| {
             const start = field.start.offset(line, o.sep, false, field.flags.left);
-            const end = if (field.end) |pos| pos.offset(line, o.sep, true, field.flags.right) else line.len;
+            const end = field.end.offset(line, o.sep, true, field.flags.right);
             try field.flags.add(a, &k, line[start..@max(start, end)]);
         }
         if (!o.unique or k.items.len == 0) try o.flags.add(a, &k, line);
@@ -734,4 +732,21 @@ test "sort radix partition skips long identical prefixes" {
     try std.testing.expectEqualStrings("equal", records[27].text);
     try std.testing.expectEqualStrings("middle", records[28].text);
     try std.testing.expectEqualStrings("last", records[29].text);
+}
+
+test "sort omitted end fields and wrapped field positions" {
+    var flags = Flags{};
+    const line = "abc de";
+    const end = try Position.parse(".2", true, true, &flags);
+    try std.testing.expectEqual(line.len, end.offset(line, null, true, false));
+    const zero = try Position.parse(".0", true, true, &flags);
+    try std.testing.expectEqual(0, zero.offset(line, null, true, false));
+    const start = try Position.parse("4294967298", true, false, &flags);
+    try std.testing.expectEqual(3, start.offset(line, null, false, false));
+}
+
+test "sort multibyte delimiter leaves cursor on the last byte of the rune" {
+    const end = Position{ .field = 1 };
+    try std.testing.expectEqual(2, end.offset("aλβ", "λ", true, false));
+    try std.testing.expectEqual(4, end.offset("aλβ", "λ", false, false));
 }
