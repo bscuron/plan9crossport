@@ -11,7 +11,7 @@ cleanup() {
         kill "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
     fi
-    rm -f "$tmp/fsreopen" "$tmp/fsmutable" "$tmp/payload" "$tmp/image" "$tmp/conf" "$tmp/out" "$tmp/fstest"
+    rm -f "$tmp/scheduled" "$tmp/fsreopen" "$tmp/fsmutable" "$tmp/payload" "$tmp/image" "$tmp/conf" "$tmp/out" "$tmp/fstest"
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -137,6 +137,8 @@ fsys main open -V
 create /active/info adm adm 664
 wstat /active/info - - - 644 32
 stat /active/info
+snaptime -a none -s 15 -t 1440
+snaptime
 df
 epoch
 sync
@@ -151,3 +153,18 @@ grep -q 'main: .* used + .* free' out
 grep -q 'low 4 hi 4' out
 grep -q '^error: ReadOnly$' out
 grep -q 'main sync: wrote 0 blocks' out
+
+grep -q 'snaptime -a none -s 15 -t 1440' out
+"$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -V' \
+    -c 'snaptime -s 1' -c 'srv scheduled' &
+pid=$!
+i=0
+until test -S scheduled && "$nine" 9p -A main ls scheduled/snapshot/ >out && test -s out; do
+    i=$((i+1))
+    test "$i" -lt 100 || exit 1
+    sleep .1
+done
+"$nine" 9p create scheduled/work/after
+"$nine" 9p write scheduled/work/after <payload
+"$nine" 9p read scheduled/work/after >out
+cmp payload out

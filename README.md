@@ -389,6 +389,14 @@ contents under 512 MiB total, including snapshots. The editor accepts standard f
 including append and exclusive flags. It reserves 2048 additional entries
 per session.
 
+Configure a writable service with `snaptime -s minutes -a hhmm -t age`.
+`-s` sets the temporary snapshot interval, `-a` sets the daily Venti
+archive time in local time, and `-t` sets the snapshot retention age in
+minutes. All three default to `none`. Omit options to display the schedule.
+The scheduler checks for missing daily archives at startup and serializes
+snapshot work with 9P requests. Keep space for the snapshots and additional
+entries in the in-memory directory tree.
+
 For a local read-only Fossil service, start the foreground server with
 `9 fossil/fossil -c 'fsys main config image' -c 'fsys main open -rV' -c 'srv store'`.
 Use `-i` in place of the `srv` command to serve standard I/O. In a
