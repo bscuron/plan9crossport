@@ -415,7 +415,8 @@ const Editor = struct {
         if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
         switch (cmd) {
-            0, 'p' => try e.out.writeAll(s),
+            0 => if (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical) try e.out.writeAll(s),
+            'p' => try e.out.writeAll(s),
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
                 if (depth > 0 and cmd != 'r') return error.Command;
@@ -801,8 +802,20 @@ const Menu = struct {
         m.load(target);
         return target;
     }
-    fn command(m: *Menu, line: Str) !void {
+    fn command(m: *Menu, raw: Str) !void {
         m.serial += 1;
+        const line = std.mem.trimStart(u8, raw, " \t");
+        if (line.len == 0) {
+            const e = m.current orelse return error.NoFile;
+            // A newline first expands a partial selection to the containing
+            // lines. Only an already complete selection advances a line.
+            const dot = e.dot;
+            const first = lineStart(e.text, dot.start);
+            const last = if (dot.end == 0 or e.text[dot.end - 1] == '\n') dot.end else endLine(e.text, dot.end);
+            if (first == dot.start and last == dot.end) return e.command("+p");
+            e.dot = span(first, last);
+            return e.out.writeAll(e.text[first..last]);
+        }
         if (std.mem.startsWith(u8, line, "cd")) {
             if (line.len > 2 and !std.ascii.isWhitespace(line[2])) return error.Blank;
             return m.changeDir(std.mem.trim(u8, line[2..], " \t"));
@@ -922,7 +935,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
     const commands = if (stream) &source else &reader.interface;
     var warned = false;
     while (try readCommand(a, commands, 0)) |raw| {
-        const line = if (raw.len == 0) @as(Str, "+p") else raw;
+        const line = if (stream and raw.len == 0) @as(Str, "+p") else raw;
         if (std.mem.eql(u8, line, "q")) {
             if (stream or warned or !menu.dirty()) break;
             std.debug.print("?changed files\n", .{});
@@ -1158,7 +1171,7 @@ const Terminal = struct {
         }
         t.warned = false;
         const old = t.menu.current;
-        t.menu.command(if (script.len == 0) "+p" else script) catch |err| {
+        t.menu.command(script) catch |err| {
             try t.log.writer.print("?{s}\n", .{commandError(err)});
         };
         if (old != t.menu.current) t.origin = 0;
