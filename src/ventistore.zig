@@ -62,6 +62,41 @@ const Store = struct {
         return c.read(s.a, loc.arena, loc.offset, buf);
     }
 
+    /// The store lock serializes writers. Hash the complete arena with
+    /// its final sealed trailer and a zero checksum slot, then publish
+    /// the sealed bit and checksum together in one trailer write.
+    fn seal(s: *Store, arena: *va.Arena) !void {
+        const h = arena.head;
+        const trailer = h.size - h.blocksize;
+        const tail = try s.a.alloc(u8, h.blocksize);
+        defer s.a.free(tail);
+        try arena.disk.read(trailer, tail);
+        if (!std.meta.eql(try va.Trailer.unpack(h, tail), arena.tail)) return error.ChangedArena;
+        if (!std.meta.eql(arena.tail.current, arena.tail.disk)) return error.UncommittedClump;
+        var marker: [4]u8 = undefined;
+        try arena.disk.read(h.blocksize + arena.tail.current.used, &marker);
+        if (!std.mem.allEqual(u8, &marker, 0)) return error.UncommittedClump;
+        tail[if (h.version == 5) @as(usize, 108) else 104] = 1;
+        const buf = try s.a.alloc(u8, 256 * 1024);
+        defer s.a.free(buf);
+        var hash = std.crypto.hash.Sha1.init(.{});
+        var pos: u64 = 0;
+        while (pos < trailer) {
+            const n = @min(buf.len, trailer - pos);
+            try arena.disk.read(pos, buf[0..n]);
+            hash.update(buf[0..n]);
+            pos += n;
+        }
+        hash.update(tail);
+        hash.final(tail[tail.len - 20 ..][0..20]);
+        const updated = try va.Trailer.unpack(h, tail);
+        const file = arena.disk.source.file;
+        errdefer s.failed = true;
+        try file.writePositionalAll(s.io, tail, arena.disk.offset + trailer);
+        try file.sync(s.io);
+        arena.tail = updated;
+    }
+
     fn append(s: *Store, arena: *va.Arena, key: Key, data: Str) !?Location {
         const h = arena.head;
         const stats = arena.tail.current;
@@ -72,7 +107,10 @@ const Store = struct {
         if (number == std.math.maxInt(u32)) return null;
         const reserved = (@as(u64, (number + 1) / per) + 1) * bs;
         const used = stats.used +| data.len +| va.Clump.size;
-        if (used +| reserved +| 8 > h.size - 2 * bs) return null;
+        if (used +| reserved +| 8 > h.size - 2 * bs) {
+            try s.seal(arena);
+            return null;
+        }
         const file = arena.disk.source.file;
         const pos = bs + stats.used;
         const dir = h.size - (@as(u64, number / per) + 2) * bs + number % per * 25;
@@ -236,4 +274,38 @@ test "Venti append deduplicates by type, reads after reopen and keeps readonly s
     try t.expectEqualStrings(payload, try r.read(key, 8, &buf));
     try t.expectError(error.ReadOnly, r.write(0, "blocked"));
     try t.expectEqual(2, r.volumes.items[0].part.arenas[0].tail.disk.clumps);
+}
+
+test "full Venti arenas are sealed before the next arena is used" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u32{ 4, 5 }) |version| {
+        {
+            const file = try tmp.dir.createFile(t.io, "part", .{ .read = true });
+            defer file.close(t.io);
+            try file.setLength(t.io, 3 * 1024 * 1024);
+            const layout = va.Layout{ .block = 8192, .arena = 1024 * 1024, .version = version };
+            try t.expectEqual(2, try layout.format(t.io, t.allocator, file, "test"));
+        }
+        var store = Store{ .io = t.io, .a = t.allocator, .readonly = false };
+        defer store.deinit();
+        try store.load(tmp.dir, "part");
+        const arenas = store.volumes.items[0].part.arenas;
+        var payload: [56 * 1024]u8 = @splat(9);
+        for (0..18) |i| {
+            payload[0] = @intCast(i);
+            _ = try store.write(0, &payload);
+        }
+        try t.expect(arenas[0].tail.current.sealed);
+        try t.expect(!arenas[1].tail.current.sealed);
+        try t.expectEqual(1, arenas[1].tail.current.clumps);
+        var buffer: [8192]u8 = undefined;
+        var reader = store.volumes.items[0].file.reader(t.io, &buffer);
+        try reader.seekTo(arenas[0].disk.offset);
+        try t.expect((try va.verify(t.io, t.allocator, &reader.interface, 8192, 0)).verified);
+        const before = arenas[0].tail;
+        _ = try store.write(0, "after seal");
+        try t.expectEqual(before, arenas[0].tail);
+    }
 }
