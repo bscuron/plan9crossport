@@ -19,6 +19,8 @@ extern "user32" fn GetWindowTextW(HWND, [*]u16, i32) callconv(.winapi) i32;
 extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
 extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
 extern "user32" fn GetWindowRect(HWND, *Bounds) callconv(.winapi) i32;
+extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
+extern "user32" fn BringWindowToTop(HWND) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
 extern "user32" fn IsIconic(HWND) callconv(.winapi) i32;
@@ -51,6 +53,11 @@ pub const Client = struct {
         const h: HWND = @ptrFromInt(c.id);
         var pid: u32 = 0;
         return if (GetWindowThreadProcessId(h, &pid) == c.thread and pid == c.pid and IsWindowVisible(h) != 0) h else null;
+    }
+    pub fn activate(c: Client) void {
+        const h = c.window() orelse return;
+        _ = BringWindowToTop(h);
+        _ = SetForegroundWindow(h);
     }
     pub fn configure(c: Client, r: Rect) !void {
         if (r.width <= 0 or r.height <= 0 or r.width > 65535 or r.height > 65535) return error.BadSize;
@@ -114,3 +121,7 @@ pub const Query = struct {
         return result.clients.items;
     }
 };
+
+pub fn position(h: HWND, x: i32, y: i32) !void {
+    if (SetWindowPos(h, null, x, y, 0, 0, 0x15) == 0) return error.ConfigureWindow;
+}

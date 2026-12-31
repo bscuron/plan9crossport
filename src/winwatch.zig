@@ -1,14 +1,17 @@
 const std = @import("std");
 const X = @import("xclient.zig");
-const Window = @import("xwindow.zig");
+const native = @import("builtin").os.tag == .windows;
+const Window = if (native) @import("win32window.zig") else @import("xwindow.zig");
+const Win = @import("winclients.zig");
+const Id = if (native) usize else u32;
 const Str = []const u8;
 const d = @import("draw.zig");
 const Image = @import("memdraw.zig").Image;
 const Font = @import("font.zig").Font;
 const regex = @import("regexp.zig");
 const Item = struct {
-    id: u32,
-    frame: u32,
+    id: Id,
+    frame: Id,
     label: Str,
     r: d.Rectangle = undefined,
     fn less(sort: bool, l: Item, r: Item) bool {
@@ -17,7 +20,7 @@ const Item = struct {
         const cmp = std.ascii.orderIgnoreCase(l.label[0..n], r.label[0..n]);
         return if (cmp == .eq) l.label.len > r.label.len else cmp == .lt;
     }
-    fn hit(items: []const Item, m: Window.Mouse) ?u32 {
+    fn hit(items: []const Item, m: Window.Mouse) ?Id {
         for (items) |item| if (d.ptinrect(d.Pt(m.x, m.y), item.r)) return item.id;
         return null;
     }
@@ -67,7 +70,6 @@ fn activate(w: *Window, active: u32, id: u32) !void {
     try w.output.interface.flush();
 }
 pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
-    if (@import("builtin").os.tag == .windows) return error.NoDisplay;
     var sort = false;
     var titles = false;
     var fontname: Str = "/lib/font/bit/lucsans/unicode.8.font";
@@ -103,23 +105,26 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     if (spec.width < 16 or spec.height < font.height + 10 or spec.width > 8192 or spec.height > 8192) return error.BadSize;
     var im = try Image.init(a, d.Rect(0, 0, spec.width, spec.height), d.XRGB32);
     defer im.deinit();
-    var conn: Window = undefined;
-    try conn.openHidden(io, a, env);
-    defer conn.close();
+    var conn: if (native) void else Window = undefined;
+    if (!native) try conn.openHidden(io, a, env);
+    defer if (!native) conn.close();
     var w: Window = undefined;
-    try w.open(io, a, env, "winwatch", @intCast(spec.width), @intCast(spec.height));
+    if (native) try w.openResizable(io, a, env, "winwatch", @intCast(spec.width), @intCast(spec.height)) else try w.open(io, a, env, "winwatch", @intCast(spec.width), @intCast(spec.height));
     defer w.close();
-    if (spec.x != 0 or spec.y != 0) try spec.configure(&w, w.id);
+    if (spec.x != 0 or spec.y != 0) {
+        if (native) try Win.position(w.hwnd, spec.x, spec.y) else try spec.configure(&w, w.id);
+    }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const q = X.Query{ .w = &conn, .a = arena.allocator() };
-    const name = try q.intern("_NET_WM_NAME");
-    const active = try q.intern("_NET_ACTIVE_WINDOW");
-    var pressed: ?u32 = null;
+    const q = if (native) Win.Query{ .a = arena.allocator() } else X.Query{ .w = &conn, .a = arena.allocator() };
+    const name = if (native) 0 else try q.intern("_NET_WM_NAME");
+    const active = if (native) 0 else try q.intern("_NET_ACTIVE_WINDOW");
+    var pressed: ?Id = null;
     while (true) {
         _ = arena.reset(.retain_capacity);
         var items: std.ArrayList(Item) = .empty;
-        for (try q.list(name)) |client| {
+        const clients = try q.list(name);
+        for (clients) |client| {
             const instance = client.instance orelse continue;
             if (matcher) |*m| if (try m.matches(instance)) continue;
             try items.append(q.a, .{ .id = client.id, .frame = client.frame, .label = if (titles) client.name else instance });
@@ -135,7 +140,14 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
                 .mouse => |m| {
                     const id = Item.hit(items.items, m);
                     if (m.buttons == 4 and pressed == null) pressed = id else if (m.buttons != 4) {
-                        if (m.buttons == 0 and pressed != null and pressed == id) try activate(&w, active, id.?);
+                        if (m.buttons == 0 and pressed != null and pressed == id) {
+                            if (native) {
+                                for (clients) |client| if (client.id == id.?) {
+                                    client.activate();
+                                    break;
+                                };
+                            } else try activate(&w, active, id.?);
+                        }
                         pressed = null;
                     }
                 },
