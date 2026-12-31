@@ -62,3 +62,24 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   `qQ@`. After toggling Num Lock, keypad 1, plus and 2 appended `1+2`.
   The port originally returned no Russian or keypad characters and a
   plain `q` for AltGr-Q. Both layouts now match the reference editor.
+- **MOUSE-13, KEY-23, KEY-24** In both editors, button 3 on `buf` in
+  `buf->len,` selected the next `buf`. With local files present, clicking
+  `foo.c,` opened `foo.c` and `other:12:5: warning` selected line 12
+  including the newline. The column number was not part of the address.
+- **KEY-25, KEY-27** Files with lines named `line1 text` through
+  `line24 text` gave matching selections for `other:/line[35]/` and
+  `other:?line[56]/`, namely `line3` and `line6`. Plan9port closes
+  a backward pattern with a slash. The port also accepts sam's paired
+  question marks. With the caret between `abc3` and `abc2`, Shift and
+  button 3 on the earlier expression `:/abc[23]/` selected `abc3`.
+- **KEY-28, KEY-29** With a 15-pixel font, 800×600 frame, first body
+  row at y=50 and `word` on lines 1 and 101, right-clicking the first
+  match landed at (20,196) upstream and (20,331) before the change.
+  Both editors now land at (20,196) and wrap to (20,61).
+- **KEY-31** Skipped changing explicit include order. Executing
+  `Incl include-a include-b` and looking up `<abc.h>` present in both
+  directories opened `include-b/abc.h` in each editor. The host lacked
+  the differing system include roots needed to verify their precedence.
+- **KEY-32** With a regular file named `notdir`, clicking the word
+  component of `notdir/word` selected `word` in both editors after the
+  filename and literal lookup fix.
