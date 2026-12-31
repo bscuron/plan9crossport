@@ -202,6 +202,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `venti/printarenapart`, `venti/rdarena`, `venti/verifyarena` | Inspect Venti partitions, stream arenas and verify sealed arena scores |
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
 | `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
@@ -237,6 +238,12 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 `plan9.venti.Session` dials a TCP or Unix socket and negotiates version
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
+`plan9.ventiArena` reads version 3 partition maps and version 4 and 5
+arena headers and trailers. `venti/verifyarena` accepts a partition file
+with optional arena names or one raw arena on stdin. It returns a failing
+status for malformed records or mismatched checksums. The tools accept
+regular files and limit the partition table to 16 MiB.
+
 `plan9.serveVenti` serves a stream using a caller-provided store.
 `venti/devnull` returns scores and discards all payloads. `venti/ro`
 forwards reads and rejects writes. Both commands listen on all IPv4
