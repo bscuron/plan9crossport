@@ -137,6 +137,28 @@ dd if=/dev/zero of=mirror bs=1048576 count=3 2>/dev/null
 "$nine" venti/fmtarenas -a 1M dst mirror
 "$nine" venti/mirrorarenas dst mirror 0-
 cmp dst mirror
+# Layout is the default 8192-byte block, 512 KiB map and 1 MiB arenas.
+# Losing the reverse directory and trailer counts leaves the log intact.
+first=$((270336+524288))
+end=$((first+1048576))
+dd if=/dev/zero of=mirror bs=1 seek=$((end-16384)) count=25 conv=notrunc 2>/dev/null
+dd if=/dev/zero of=mirror bs=1 seek=$((end-8192+72)) count=8 conv=notrunc 2>/dev/null
+dd if=/dev/zero of=mirror bs=1 seek=$((end-8192+92)) count=16 conv=notrunc 2>/dev/null
+if "$nine" venti/checkarenas -a mirror 2>/dev/null; then exit 1; fi
+"$nine" venti/checkarenas -af mirror dst0
+cmp dst mirror
+printf '\000' | dd of=mirror bs=1 seek=270336 conv=notrunc 2>/dev/null
+cp mirror original
+"$nine" venti/fixarenas -v mirror 0-
+cmp original mirror
+"$nine" venti/fixarenas -f -a 1M -b 8K mirror none
+cmp dst mirror
+# Truncated logs and invalid clump scores are never discarded by -f.
+dd if=/dev/zero of=mirror bs=1 seek=$((first+8192+9)) count=20 conv=notrunc 2>/dev/null
+cp mirror original
+if "$nine" venti/fixarenas -f mirror 2>/dev/null; then exit 1; fi
+cmp original mirror
+cp dst mirror
 dd if=/dev/zero of=index bs=1048576 count=2 2>/dev/null
 dd if=/dev/zero of=bloom bs=1048576 count=1 2>/dev/null
 "$nine" venti/fmtbloom -N 8 bloom
