@@ -750,21 +750,29 @@ const Editor = struct {
         t.cut();
         try t.complete(e.io, base);
     }
+    fn plumbSpace(c: u21) bool {
+        return c == ' ' or c == '\t' or c == '\n';
+    }
     fn plumb(e: *Editor, t: *Text) !void {
         var i = @min(t.anchor, t.end);
         var j = @max(t.anchor, t.end);
+        var attr: [:0]const u8 = "";
+        var buf: [32]u8 = undefined;
         if (i == j) {
-            while (i > 0 and t.rune(i - 1) > ' ') i -= 1;
-            while (j < t.len() and t.rune(j) > ' ') j += 1;
+            i = t.cursor;
+            j = t.cursor;
+            while (i > 0 and !plumbSpace(t.rune(i - 1))) i -= 1;
+            while (j < t.len() and !plumbSpace(t.rune(j))) j += 1;
+            attr = try std.fmt.bufPrintSentinel(&buf, "click={d}", .{t.cursor - i}, 0);
         }
-        if (i == j) return;
+        if (j - i > 8192 - 1024) return;
         const bytes = try t.encode(i, j);
         defer t.a.free(bytes);
         const arg = try t.a.dupeSentinel(u8, bytes, 0);
         defer t.a.free(arg);
         const path = try t.a.dupeSentinel(u8, t.directory(), 0);
         defer t.a.free(path);
-        _ = try @import("plumb.zig").run(e.io, t.a, e.env.get("USER") orelse "none", e.env, &.{ "-s", "9term", "-w", path, "--", arg });
+        _ = try @import("plumb.zig").run(e.io, t.a, e.env.get("USER") orelse "none", e.env, &.{ "-s", "rio", "-w", path, "-a", attr, "--", arg });
     }
     fn action(e: *Editor, act: Action, t: *Text, g: *Grid, session: anytype) !void {
         switch (act) {

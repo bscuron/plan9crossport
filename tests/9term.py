@@ -3,6 +3,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import runpy
+import select
 import subprocess as sp
 import time
 
@@ -32,6 +33,54 @@ def defaults(prefix):
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def plumbing(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        children = []
+
+        def start(tool, *args):
+            child = sp.Popen([prefix / "bin" / tool, *args], cwd=cwd, env=env,
+                             stdin=sp.DEVNULL, stdout=sp.PIPE)
+            children.append(child)
+            return child
+
+        def plumb(offset, expected):
+            screen.move(300, 130)
+            screen.button(2, True)
+            if offset:
+                screen.move(300, 130 + offset)
+            screen.button(2, False)
+            check(select.select([reader.stdout], [], [], 4)[0], "No message from 9term")
+            message = reader.stdout.read1(512)
+            check(message == expected.encode(), f"Unexpected plumb message {message!r}")
+
+        try:
+            (cwd / "rules").write_text("type is text\nplumb to messages\n")
+            start("plumber", "-f", "-p", "rules")
+            for _ in range(60):
+                if (cwd / "ns/plumb").is_socket():
+                    break
+                time.sleep(.1)
+            check((cwd / "ns/plumb").is_socket(), "Private plumber did not start")
+            reader = start("9p", "read", "plumb/messages")
+            start("9term", "-c", "-W", "740x440", "/bin/sh", "-c", "echo 'one éclair xyz'; read done")
+            time.sleep(1)
+            # A point reports a rune offset in the expanded word. A selection
+            # sends its literal text without a click attribute.
+            screen.click(1, 80, 7)
+            plumb(51, "rio\nmessages\n.\ntext\nclick=3\n7\néclair")
+            screen.move(17, 7)
+            screen.button(1, True)
+            screen.move(44, 7)
+            screen.button(1, False)
+            plumb(0, "rio\nmessages\n.\ntext\n\n3\none")
+        finally:
+            for child in reversed(children):
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=5)
+                child.stdout.close()
 
 
 def control(screen, letter):
@@ -270,5 +319,6 @@ if __name__ == "__main__":
         prefixes.append(Path(os.environ["PLAN9"]).resolve())
     for root in prefixes:
         defaults(root)
+        plumbing(root)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
             exercise(root, size, step)
