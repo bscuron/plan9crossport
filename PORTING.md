@@ -56,7 +56,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/awd` | 1 | Pending |
 | `bin/bundle` | 1 | Pending |
 | `bin/disk` | 1 | Pending |
-| `bin/doctype` | 1 | Pending |
+| `bin/doctype` | 1 | Partial (also accepts standard input) |
 | `bin/fossil` | 1 | Pending |
 | `bin/fs` | 1 | Pending |
 | `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
@@ -80,7 +80,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/samsave` | 1 | Pending |
 | `bin/sig` | 1 | Pending |
 | `bin/slay` | 1 | Pending |
-| `bin/soelim` | 1 | Pending |
+| `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
 | `bin/spell` | 1 | Pending |
 | `bin/src` | 1 | Pending |
 | `bin/ssam` | 1 | Pending |

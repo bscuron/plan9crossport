@@ -35,6 +35,13 @@ compare echo
     compare man -w 1 basename
     compare lookman unicode
     compare lookman file system
+    export PATH="$PLAN9/bin:$PATH"
+    compare doctype man/man1/echo.1
+    printf ".G1\n.EQ\n.TS\n.PP\n" > "$tmp/lines"
+    compare doctype -n "$tmp/lines"
+    printf ".so %s\n.nx %s\nignored\n" "$tmp/lines" "$tmp/lines" > "$tmp/created"
+    compare soelim "$tmp/created"
+    rm -f "$tmp/created"
 )
 compare zerotrunc
 compare read
