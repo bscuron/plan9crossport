@@ -3279,7 +3279,7 @@ const View = struct {
         defer if (backward) |bytes| h.a.free(bytes);
         if (backward) |bytes| bytes[bytes.len - 1] = '?';
         target.dot = try @import("sam.zig").resolveAddress(h.a, target.doc.body.items, target.dot, backward orelse expression);
-        target.origin = backLines(target.doc.body.items, target.dot.start, 1);
+        try v.reveal(target);
     }
     fn replay(v: *View) !void {
         const replies = &v.host.replies;
@@ -4265,13 +4265,20 @@ const View = struct {
         const i = @min(v.selected, v.visible() - 1);
         if (w.id == v.focus and draw.Dy(v.bodyArea(i, w)) < v.bodyFont(w).height)
             v.growFile(i, w, 1);
-        if (w.dot.start < w.origin) w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
         defer frame.deinit();
-        if (w.dot.start > advance(w.doc.body.items, w.origin, frame.count()) or !draw.ptinrect(frame.pointOfChar(frame.p0), frame.r)) {
+        const end = advance(w.doc.body.items, w.origin, frame.count());
+        if (w.dot.start < w.origin or w.dot.start > end or
+            (w.dot.start == end and end < w.doc.body.items.len) or
+            !draw.ptinrect(frame.pointOfChar(frame.p0), frame.r))
+        {
+            // textshow gives a program reading events more context above
+            // the match. Avoid scrolling back when following a forward jump.
+            const lines = if (w.readers != 0) 3 * frame.maxlines / 4 else frame.maxlines / 4;
+            const origin = backLines(w.doc.body.items, w.dot.start, lines);
+            if (w.dot.start <= w.origin or origin > w.origin) w.origin = origin;
             // Narrow panes can wrap a physical line many times. Reduce
             // the context until the caret is actually visible in the frame.
-            w.origin = backLines(w.doc.body.items, w.dot.start, @max(1, frame.maxlines / 2));
             while (w.origin < w.dot.start) {
                 var trial = try v.bodyFrame(w, frame.entire);
                 defer trial.deinit();
@@ -8136,4 +8143,31 @@ test "Acme button three expands a file or address and otherwise searches the pla
     w.dot = .{ .start = 21, .end = 21 };
     try v.action(w, 'R', zero, false);
     try t.expectEqualStrings("abc3", w.doc.body.items[w.dot.start..w.dot.end]);
+}
+
+test "Acme reveals distant searches a quarter of the frame from the top" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "word abc\n");
+    for (0..99) |_| try w.doc.body.appendSlice(a, "other line\n");
+    const target = w.doc.body.items.len;
+    try w.doc.body.appendSlice(a, "word here\n");
+    for (0..99) |_| try w.doc.body.appendSlice(a, "more line\n");
+    try v.look(w, 1);
+    try t.expectEqual(target, w.dot.start);
+    const body = v.bodyArea(0, w);
+    const rows: usize = @intCast(@divTrunc(draw.Dy(body), font.height));
+    try t.expectEqual(target - "other line\n".len * (rows / 4), w.origin);
+    w.readers = 1;
+    w.origin = 0;
+    try v.reveal(w);
+    try t.expectEqual(target - "other line\n".len * (3 * rows / 4), w.origin);
 }
