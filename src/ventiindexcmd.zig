@@ -419,23 +419,25 @@ pub fn maintain(io: Io, a: Alloc, cmd: @import("command.zig").Command, argv: Arg
 }
 
 /// Store serializes prepare, arena append and commit under a single lock.
-/// Keep the section and filter files exclusively locked for its lifetime.
+/// Keep section and filter files locked for its lifetime. Read-only
+/// servers can share those locks with other readers.
 pub const Online = struct {
     idx: Index,
     filter: ?ix.Bloom = null,
     buf: []u8 = &.{},
     target: ?Section = null,
     off: u64 = 0,
+    cache: []?ix.Entry = &.{},
 
-    pub fn open(io: Io, a: Alloc, config: Str, volumes: anytype) !Online {
-        var o = Online{ .idx = .{ .io = io, .a = a, .installed = true } };
+    pub fn open(io: Io, a: Alloc, config: Str, volumes: anytype, readonly: bool, index_bytes: u64) !Online {
+        var o = Online{ .idx = .{ .io = io, .a = a, .installed = true, .readonly = readonly } };
         errdefer o.deinit();
         for (volumes) |vol| for (vol.part.arenas) |*ar| try o.idx.attach(ar, true);
         try o.idx.parseConfig(config, true);
         try o.idx.assign();
         try o.idx.install(false);
         if (o.idx.bloom) |path| {
-            const d = try locked(io, path, true);
+            const d = try locked(io, path, !readonly);
             o.idx.bloom_disk = d;
             var header: [16]u8 = undefined;
             try d.read(0, &header);
@@ -444,29 +446,76 @@ pub const Online = struct {
         // Require an offline syncindex if the previous write was interrupted.
         o.idx.readonly = true;
         try process(&o.idx, &.{}, o.filter != null);
-        o.idx.readonly = false;
+        o.idx.readonly = readonly;
+        const capacity = std.math.cast(usize, index_bytes / @sizeOf(?ix.Entry)) orelse return error.BadSize;
+        o.cache = try a.alloc(?ix.Entry, capacity);
+        @memset(o.cache, null);
         o.buf = try a.alloc(u8, o.idx.sections.items[0].h.block_size);
         return o;
     }
     pub fn deinit(o: *Online) void {
+        o.idx.a.free(o.cache);
         o.idx.a.free(o.buf);
         o.idx.deinit();
     }
-    pub fn prepare(o: *Online, score: vt.Score) !void {
+    fn loadBucket(o: *Online, score: vt.Score) !ix.Bucket {
         const div = ((@as(u64, 1) << 32) + o.idx.buckets - 1) / o.idx.buckets;
         const id: u32 = @intCast(mem.readInt(u32, score[0..4], .big) / div);
         for (o.idx.sections.items) |s| {
             if (id < s.h.start or id >= s.h.stop) continue;
             const off = try s.h.bucket(id);
             try s.disk.read(off, o.buf);
-            const bucket = try ix.Bucket.open(o.buf, s.h.bucket_magic);
-            if (bucket.count >= s.h.capacity()) return error.BucketFull;
             o.target = s;
             o.off = off;
-            return;
+            return ix.Bucket.open(o.buf, s.h.bucket_magic);
         }
         return error.BadRange;
     }
+
+    pub fn prepare(o: *Online, score: vt.Score) !void {
+        if (o.idx.readonly) return error.ReadOnly;
+        const bucket = try o.loadBucket(score);
+        if (bucket.count >= o.target.?.h.capacity()) return error.BucketFull;
+    }
+
+    const Location = struct { arena: *const va.Arena, offset: u64 };
+
+    fn locate(o: *Online, address: u64) !Location {
+        for (o.idx.arenas.items) |range| {
+            if (address < range.start or address >= range.stop) continue;
+            const arena = range.live orelse return error.BadRange;
+            const pos = address - range.start;
+            if (pos >= arena.tail.current.used) return error.BadRange;
+            return .{ .arena = arena, .offset = pos };
+        }
+        return error.BadRange;
+    }
+
+    /// Cached addresses refer to immutable clumps. Cache collisions cost
+    /// one bucket read. Never cache misses since blocks can be appended.
+    pub fn lookup(o: *Online, score: vt.Score, disk_kind: u8) !?Location {
+        const slot = if (o.cache.len == 0) null else &o.cache[mem.readInt(u32, score[0..4], .big) % o.cache.len];
+        if (slot) |p| if (p.*) |entry| {
+            if (vt.toDisk(entry.kind) == disk_kind and eq(&entry.score, &score)) return try o.locate(entry.address);
+        };
+        const bucket = try o.loadBucket(score);
+        var low: usize = 0;
+        var high: usize = bucket.count;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const e = try bucket.get(mid);
+            const order = mem.order(u8, &e.score, &score);
+            const kind = vt.toDisk(e.kind);
+            if (order == .eq and kind == disk_kind) {
+                const loc = try o.locate(e.address);
+                if (slot) |p| p.* = e;
+                return loc;
+            }
+            if (order == .lt or (order == .eq and kind < disk_kind)) low = mid + 1 else high = mid;
+        }
+        return null;
+    }
+
     pub fn commit(o: *Online, ar: *const va.Arena, offset: u64, score: vt.Score, kind: u8, length: u16, stored: u16) !void {
         const s = o.target orelse return error.BadRange;
         o.target = null;

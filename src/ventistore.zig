@@ -9,7 +9,7 @@ const va = @import("ventiarena.zig");
 const Disk = @import("diskfs.zig").Disk;
 const Score = vt.Score;
 
-const Location = struct { arena: *va.Arena, offset: u64, cached: ?*Lump = null };
+const Location = struct { arena: *const va.Arena, offset: u64, cached: ?*Lump = null };
 const Lump = struct {
     node: std.DoublyLinkedList.Node = .{},
     key: Key,
@@ -36,15 +36,18 @@ const Store = struct {
     lumps: std.DoublyLinkedList = .{},
     used: u64 = 0,
     limit: u64 = 0,
+    paged: bool = false,
 
     fn evict(s: *Store) void {
         const lump: *Lump = @fieldParentPtr("node", s.lumps.popLast().?);
-        s.index.getPtr(lump.key).?.cached = null;
+        if (s.paged) {
+            _ = s.index.remove(lump.key);
+        } else s.index.getPtr(lump.key).?.cached = null;
         s.used -= @sizeOf(Lump) + lump.bytes.len;
         s.a.free(lump.bytes);
         s.a.destroy(lump);
     }
-    fn remember(s: *Store, key: Key, loc: *Location, data: Str) void {
+    fn remember(s: *Store, key: Key, loc: Location, data: Str) void {
         const need = data.len + @sizeOf(Lump);
         if (need > s.limit) return;
         while (s.used > s.limit - need) s.evict();
@@ -54,10 +57,15 @@ const Store = struct {
             s.a.destroy(l);
             return;
         };
+        if (s.paged) s.index.put(s.a, key, loc) catch {
+            s.a.free(bytes);
+            s.a.destroy(l);
+            return;
+        };
         l.* = .{ .bytes = bytes, .key = key };
         s.lumps.prepend(&l.node);
         s.used += need;
-        loc.cached = l;
+        s.index.getPtr(key).?.cached = l;
     }
 
     fn initBlocks(s: *Store, bytes: u64) !void {
@@ -92,7 +100,7 @@ const Store = struct {
         const disk = Disk{ .io = s.io, .source = .{ .file = file }, .size = info.size };
         const part = try va.Partition.open(s.a, disk);
         errdefer part.deinit(s.a);
-        for (part.arenas) |*arena| {
+        if (!s.paged) for (part.arenas) |*arena| {
             const stats = arena.tail.current;
             var pos: u64 = 0;
             for (0..stats.clumps) |_| {
@@ -101,8 +109,15 @@ const Store = struct {
                 pos += va.Clump.size + @as(u64, c.stored);
             }
             if (pos != stats.used) return error.BadArenaStats;
-        }
+        };
         try s.volumes.append(s.a, .{ .file = file, .part = part });
+    }
+
+    fn find(s: *Store, key: Key) !?Location {
+        if (s.index.get(key)) |cached| return cached;
+        if (!s.paged) return null;
+        const entry = try s.online.?.lookup(key.score, key.kind) orelse return null;
+        return .{ .arena = entry.arena, .offset = entry.offset };
     }
 
     pub fn read(s: *Store, link: Score, kind: u8, buf: []u8) !Str {
@@ -110,7 +125,7 @@ const Store = struct {
         try s.lock.lock(s.io);
         defer s.lock.unlock(s.io);
         const key = Key{ .kind = vt.toDisk(kind), .score = link };
-        const loc = s.index.getPtr(key) orelse return error.NotFound;
+        const loc = try s.find(key) orelse return error.NotFound;
         if (loc.cached) |lump| {
             if (buf.len < lump.bytes.len) return error.BlockTooLarge;
             s.lumps.remove(&lump.node);
@@ -243,9 +258,9 @@ const Store = struct {
         try s.lock.lock(s.io);
         defer s.lock.unlock(s.io);
         if (s.failed) return error.WriteFailed;
-        if (s.index.contains(key)) return key.score;
+        if (try s.find(key) != null) return key.score;
         if (s.online) |*on| try on.prepare(key.score);
-        try s.index.ensureUnusedCapacity(s.a, 1);
+        if (!s.paged) try s.index.ensureUnusedCapacity(s.a, 1);
         if (s.compression == null) s.compression = try s.a.create(Compression);
         const c = s.compression.?;
         const stored = c.encoder.encode(data, &c.buffer) orelse data;
@@ -259,7 +274,7 @@ const Store = struct {
                     // The previous last clump may share a cached disk
                     // block with the newly appended record.
                     if (vol.cache) |*cache| cache.sync();
-                    s.index.putAssumeCapacity(key, loc);
+                    if (!s.paged) s.index.putAssumeCapacity(key, loc);
                     return key.score;
                 }
             }
@@ -289,6 +304,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     var readonly = false;
     var lump_bytes: ?u64 = null;
     var block_bytes: ?u64 = null;
+    var index_bytes: ?u64 = null;
     var store = Store{ .io = io, .a = a };
     defer store.deinit();
     while (args.len > 0) {
@@ -299,12 +315,13 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
             's' => {},
             'd' => store.verbose = true,
             'r' => readonly = true,
-            'c', 'a', 'B', 'C' => {
+            'c', 'a', 'B', 'C', 'I' => {
                 const v = try @import("services.zig").value(arg[end..], &args);
                 switch (flag) {
                     'c' => config = v,
                     'a' => address = v,
                     'B' => block_bytes = try va.units(v),
+                    'I' => index_bytes = try va.units(v),
                     else => lump_bytes = try va.units(v),
                 }
                 break;
@@ -316,6 +333,8 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     const bytes = try @import("partconf.zig").ventiConfig(io, a, config);
     defer a.free(bytes);
     var indexed = false;
+    var paths: std.ArrayList(Str) = .empty;
+    defer paths.deinit(a);
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.tokenizeAny(u8, line, " \t\r");
@@ -323,19 +342,23 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         if (key[0] == '#') continue;
         if (eq(key, "queuewrites")) continue;
         const v = fields.next() orelse return error.BadConfig;
-        if (!readonly and (eq(key, "isect") or eq(key, "bloom"))) indexed = true;
-        if (eq(key, "arenas")) try store.load(.cwd(), v) else if (eq(key, "addr")) {
+        if (eq(key, "isect") or eq(key, "bloom")) indexed = true;
+        if (eq(key, "arenas")) try paths.append(a, v) else if (eq(key, "addr")) {
             if (address == null) address = v;
         } else if (eq(key, "mem")) {
             if (lump_bytes == null) lump_bytes = try va.units(v);
         } else if (eq(key, "bcmem")) {
             if (block_bytes == null) block_bytes = try va.units(v);
-        } else if (!eq(key, "isect") and !eq(key, "index") and !eq(key, "bloom") and !eq(key, "icmem") and !eq(key, "httpaddr") and !eq(key, "webroot")) return error.BadConfig;
+        } else if (eq(key, "icmem")) {
+            if (index_bytes == null) index_bytes = try va.units(v);
+        } else if (!eq(key, "isect") and !eq(key, "index") and !eq(key, "bloom") and !eq(key, "httpaddr") and !eq(key, "webroot")) return error.BadConfig;
     }
-    if (store.volumes.items.len == 0) return error.MissingArenas;
+    if (paths.items.len == 0) return error.MissingArenas;
+    store.paged = indexed and index_bytes != null;
+    for (paths.items) |path| try store.load(.cwd(), path);
     store.limit = lump_bytes orelse 0;
     if (block_bytes) |n| try store.initBlocks(n);
-    if (indexed) store.online = try @import("ventiindexcmd.zig").Online.open(io, a, bytes, store.volumes.items);
+    if (indexed and (!readonly or store.paged)) store.online = try @import("ventiindexcmd.zig").Online.open(io, a, bytes, store.volumes.items, readonly, index_bytes orelse 0);
     var listener = try @import("post9p.zig").Listener.init(io, a, address orelse "tcp!*!venti");
     defer listener.deinit(io);
     try listener.run(io, &store, Store.session);

@@ -274,7 +274,7 @@ are separate processes and require an installation of their own.
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
-| `venti/venti [-rsd] [-a address] [-B blockbytes] [-C databytes] [-c config]` | Read and append blocks in Venti arena partitions |
+| `venti/venti [-rsd] [-a address] [-B blockbytes] [-C databytes] [-I indexbytes] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/wrarena [-v] [-h host] [-M limit] [-o offset] file [clumpoffset]` | Replay verified clumps from a raw arena or a partition |
@@ -555,8 +555,14 @@ with its checksum and moves on to the next arena. It skips sealed arenas
 and stops writing after an I/O failure. The server syncs configured
 index and Bloom updates before acknowledging a write. Use offline
 `syncindex` if an interrupted write left these files behind the arena log.
-Automatic crash recovery is pending. Use `-r` for read-only access
-without opening external indexes.
+Automatic crash recovery is pending. Use `-r` for read-only access.
+
+When index sections are configured, `icmem` or `-I` selects disk-based
+lookup and sets the byte limit for cached index entries. Use `-I 0` for
+direct bucket reads. Both writable and read-only servers validate the
+index on startup in this mode. The startup check still needs temporary
+memory proportional to the number of clumps. With no index cache setting,
+the server retains the full in-memory map and `-r` skips external indexes.
 
 `plan9.ventiIndex` encodes section headers, buckets, index entries and
 Bloom filter headers. The index formatters overwrite regular files.
