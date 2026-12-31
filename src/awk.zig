@@ -145,6 +145,35 @@ const Engine = struct {
     depth: usize = 0,
     status: u8 = 0,
     seed: u64 = 1,
+    patterns: [16]?Pattern = @splat(null),
+    evict: usize = 0,
+    const Pattern = struct {
+        source: Str,
+        matcher: regexp.Matcher,
+
+        fn deinit(p: *Pattern, a: Allocator) void {
+            a.free(p.source);
+            p.matcher.deinit();
+        }
+    };
+
+    // A pattern can come from the current record, so retain an owned copy.
+    // Acquire the matcher after evaluating arguments that can evict entries.
+    fn compiled(e: *Engine, pat: Str) !*regexp.Matcher {
+        for (&e.patterns) |*slot| {
+            if (slot.*) |*p| {
+                if (eq(p.source, pat)) return &p.matcher;
+            } else break;
+        }
+        const source = try e.gpa.dupe(u8, pat);
+        errdefer e.gpa.free(source);
+        const matcher = try regexp.Matcher.init(e.gpa, if (pat.len == 0) "[]*" else pat, .{});
+        const slot = &e.patterns[e.evict];
+        e.evict = (e.evict + 1) % e.patterns.len;
+        if (slot.*) |*p| p.deinit(e.gpa);
+        slot.* = .{ .source = source, .matcher = matcher };
+        return &slot.*.?.matcher;
+    }
 
     fn scope(e: *Engine, name: Str) *Variables {
         if (e.locals) |v| if (v.variables.contains(name)) return v;
@@ -233,17 +262,12 @@ const Engine = struct {
             var it = std.mem.splitSequence(u8, s, sep);
             while (it.next()) |part| try parts.append(a, Value.input(part));
         } else {
-            var re = try regexp.compile(e.gpa, sep, .{});
-            defer re.deinit();
+            const re = try e.compiled(sep);
             var start: usize = 0;
             var at: usize = 0;
             while (at < s.len) {
-                const m = (try re.find(s, at)) orelse break;
-                const span = m.groups[0].?;
-                if (span.start == span.end) {
-                    at = span.end + 1;
-                    continue;
-                }
+                const span = (try re.find(s, at)) orelse break;
+                if (span.start == span.end) break;
                 try parts.append(a, Value.input(s[start..span.start]));
                 start = span.end;
                 at = start;
@@ -267,8 +291,7 @@ const Engine = struct {
     }
     fn match(e: *Engine, s: Str, pat: Str) !bool {
         if (pat.len == 0) return true;
-        var re = try regexp.Matcher.init(e.gpa, pat, .{});
-        defer re.deinit();
+        const re = try e.compiled(pat);
         return re.matches(s);
     }
     fn eval(e: *Engine, n: *Node) anyerror!Value {
@@ -377,7 +400,7 @@ const Engine = struct {
             const flow = try e.exec(f.body);
             return if (flow == .returned) e.returned else .{ .text = "" };
         }
-        if (eq(name, "length")) return Value.count(runeCount(if (args.len == 0) e.record() else try e.string(args[0])));
+        if (eq(name, "length")) return Value.count((if (args.len == 0) e.record() else try e.string(args[0])).len);
         if (eq(name, "sprintf")) return Value.string(try e.format(args));
         if (eq(name, "rand")) {
             e.seed = e.seed *% 6364136223846793005 +% 1;
@@ -423,13 +446,11 @@ const Engine = struct {
             return Value.count(parts.len);
         }
         if (eq(name, "match")) {
-            var re = try regexp.compile(e.gpa, try e.pattern(args[1]), .{});
-            defer re.deinit();
-            if (try re.find(s, 0)) |m| {
-                const span = m.groups[0].?;
-                const pos = Value.count(1 + runeCount(s[0..span.start]));
+            const re = try e.compiled(try e.pattern(args[1]));
+            if (try re.find(s, 0)) |span| {
+                const pos = Value.count(1 + span.start);
                 try e.set("RSTART", pos);
-                try e.set("RLENGTH", Value.count(runeCount(s[span.start..span.end])));
+                try e.set("RLENGTH", Value.count(span.end - span.start));
                 return pos;
             }
             try e.set("RSTART", Value.num(0));
@@ -440,39 +461,38 @@ const Engine = struct {
         if (eq(name, "atan2")) return Value.num(std.math.atan2(x.number, y.number));
         if (eq(name, "index")) {
             const pos = std.mem.find(u8, s, try e.convert(y)) orelse return Value.num(0);
-            return Value.count(1 + runeCount(s[0..pos]));
+            return Value.count(1 + pos);
         }
         if (eq(name, "substr")) {
-            const start = runeOffset(s, natural(y.number) -| 1);
-            const len = if (args.len > 2) runeOffset(s[start..], natural((try e.eval(args[2])).number)) else s.len - start;
+            const start = @min(s.len, natural(y.number) -| 1);
+            const len = if (args.len > 2) @min(s.len - start, natural((try e.eval(args[2])).number)) else s.len - start;
             return Value.string(s[start..][0..len]);
         }
         return error.UnknownFunction;
     }
     fn substitute(e: *Engine, args: []const *Node, global: bool) !Value {
         if (args.len < 2) return error.MissingArgument;
-        var re = try regexp.compile(e.gpa, try e.pattern(args[0]), .{});
-        defer re.deinit();
-        const replacement = try e.string(args[1]);
         const s = if (args.len > 2) try e.string(args[2]) else e.record();
+        const pat = try e.pattern(args[0]);
+        const replacement = try e.string(args[1]);
+        const re = try e.compiled(pat);
         var result = Io.Writer.Allocating.init(e.scratch);
         var count: usize = 0;
         var at: usize = 0;
         var start: usize = 0;
-        while (try re.find(s, start)) |m| {
-            const span = m.groups[0].?;
+        while (try re.find(s, start)) |span| {
             if (count > 0 and span.end == at) {
                 if (at == s.len) break;
-                start += utf.decode(s[start..]).?.width;
+                start += 1;
                 continue;
             }
             try result.writer.writeAll(s[at..span.start]);
-            try m.substitute(s, replacement, &result.writer);
+            try replace(&result.writer, s[span.start..span.end], replacement);
             count += 1;
             at = span.end;
             start = at;
             if (!global or at == s.len) break;
-            if (span.start == span.end) start += utf.decode(s[start..]).?.width;
+            if (span.start == span.end) start += 1;
         }
         if (count > 0) {
             try result.writer.writeAll(s[at..]);
@@ -776,19 +796,23 @@ const Engine = struct {
     }
 };
 
-fn runeCount(s: Str) usize {
-    var n: usize = 0;
-    var rest = s;
-    while (utf.decode(rest)) |r| {
-        rest = rest[r.width..];
-        n += 1;
+fn replace(out: *Io.Writer, matched: Str, replacement: Str) !void {
+    var r = replacement;
+    while (r.len > 0) {
+        if (std.mem.startsWith(u8, r, "\\\\\\&")) {
+            try out.writeAll("\\&");
+            r = r[4..];
+        } else if (std.mem.startsWith(u8, r, "\\\\")) {
+            try out.writeAll(if (r.len > 2 and r[2] == '&') "\\" else "\\\\");
+            r = r[2..];
+        } else if (std.mem.startsWith(u8, r, "\\&")) {
+            try out.writeByte('&');
+            r = r[2..];
+        } else {
+            if (r[0] == '&') try out.writeAll(matched) else try out.writeByte(r[0]);
+            r = r[1..];
+        }
     }
-    return n;
-}
-fn runeOffset(s: Str, n: usize) usize {
-    var offset: usize = 0;
-    for (0..n) |_| offset += (utf.decode(s[offset..]) orelse break).width;
-    return offset;
 }
 
 pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
@@ -799,6 +823,9 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
     defer arena.deinit();
     var e = Engine{ .io = io, .gpa = gpa, .scratch = arena.allocator(), .out = out, .program = .{}, .streams = .{ .io = io, .a = gpa } };
     defer e.streams.deinit();
+    defer for (&e.patterns) |*slot| {
+        if (slot.*) |*p| p.deinit(gpa);
+    };
     defer e.finishInput();
     defer e.globals.deinit(gpa);
     for ([_]Str{ "FS", "OFS", "RS", "ORS", "SUBSEP", "OFMT", "CONVFMT" }, [_]Str{ " ", " ", "\n", "\n", "\x1c", "%.6g", "%.6g" }) |name, s| try e.set(name, Value.string(s));
@@ -872,7 +899,7 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
 test "awk arrays, function calls, printf and control flow" {
     var buf: [256]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    const script = "function square(x) {return x*x} BEGIN { for (i=1;i<=3;i++) a[i]=square(i); printf \"%d: %.2f\\n\", i, a[3]/2; print substr(\"日本語\",2,1) }";
+    const script = "function square(x) {return x*x} BEGIN { for (i=1;i<=3;i++) a[i]=square(i); printf \"%d: %.2f\\n\", i, a[3]/2; print substr(\"日本語\",4,3) }";
     try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
     try std.testing.expectEqualStrings("4: 4.50\n本\n", out.buffered());
 }

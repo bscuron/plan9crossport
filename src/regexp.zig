@@ -292,10 +292,11 @@ test "invalid expressions clean up partial programs" {
 
 /// Reusable workspace for repeated searches that don't need captures.
 pub const Matcher = struct {
+    const State = struct { pc: usize, start: usize };
     re: Regex,
     visited: []usize,
-    active: std.ArrayList(usize) = .empty,
-    next: std.ArrayList(usize) = .empty,
+    active: std.ArrayList(State) = .empty,
+    next: std.ArrayList(State) = .empty,
 
     pub fn init(alloc: Allocator, pattern: Str, options: Options) !Matcher {
         var re = try compile(alloc, pattern, options);
@@ -312,24 +313,42 @@ pub const Matcher = struct {
     }
 
     pub fn matches(m: *Matcher, input: Str) !bool {
+        return try m.search(input, 0, true) != null;
+    }
+
+    /// Leftmost longest span, without storing captures on every thread.
+    pub fn find(m: *Matcher, input: Str, offset: usize) !?Span {
+        return m.search(input, offset, false);
+    }
+
+    fn search(m: *Matcher, input: Str, offset: usize, comptime first: bool) !?Span {
+        if (offset > input.len) return null;
         const alloc = m.re.alloc;
+        var best: ?Span = null;
         @memset(m.visited, std.math.maxInt(usize));
         m.active.clearRetainingCapacity();
         m.next.clearRetainingCapacity();
-        var pos: usize = 0;
+        var pos = offset;
         while (true) {
             const rune = utf.decode(input[pos..]);
             const c = if (rune) |r| r.value else 0;
-            try m.active.append(alloc, m.re.start);
+            if (best == null) try m.active.append(alloc, .{ .pc = m.re.start, .start = pos });
+            // Earlier starts must visit each instruction before later ones.
+            if (!first) std.mem.reverse(State, m.active.items);
             while (m.active.pop()) |start| {
-                var pc = start;
+                var pc = start.pc;
                 while (m.visited[pc] != pos) {
                     m.visited[pc] = pos;
                     const inst = m.re.code.items[pc];
                     switch (inst.op) {
-                        .accept => return true,
+                        .accept => {
+                            const span: Span = .{ .start = start.start, .end = pos };
+                            if (first) return span;
+                            if (best == null or span.start <= best.?.start) best = span;
+                            break;
+                        },
                         .open, .close, .jump => {},
-                        .split => |other| try m.active.append(alloc, other),
+                        .split => |other| try m.active.append(alloc, .{ .pc = other, .start = start.start }),
                         .bol => if (pos != 0 and input[pos - 1] != '\n') break,
                         .eol => if (rune != null and c != '\n') break,
                         else => {
@@ -340,15 +359,15 @@ pub const Matcher = struct {
                                 .class => |cl| m.re.contains(cl, c),
                                 else => unreachable,
                             };
-                            if (ok) try m.next.append(alloc, inst.next);
+                            if (ok) try m.next.append(alloc, .{ .pc = inst.next, .start = start.start });
                             break;
                         },
                     }
                     pc = inst.next;
                 }
             }
-            if (rune == null) return false;
-            std.mem.swap(std.ArrayList(usize), &m.active, &m.next);
+            if (rune == null or (best != null and m.next.items.len == 0)) return best;
+            std.mem.swap(std.ArrayList(State), &m.active, &m.next);
             pos += rune.?.width;
         }
     }
@@ -359,5 +378,17 @@ test "reusable matcher resets both pending and visited states" {
     defer matcher.deinit();
     for ([_]Str{ "aab", "nothing", "日a", "日" }, [_]bool{ true, false, true, false }) |s, expected| {
         try std.testing.expectEqual(expected, try matcher.matches(s));
+    }
+}
+
+test "span-only execution agrees with capture search after offset and reuse" {
+    for ([_]Str{ "(a|aa)+", "ab|a.*b", "(a?)*", "日|b+", "^a|b$" }) |pattern| {
+        var m = try Matcher.init(std.testing.allocator, pattern, .{});
+        defer m.deinit();
+        const input = "aaabbb日ab\nab";
+        for (0..input.len + 2) |i| {
+            const expected = try m.re.find(input, i);
+            try std.testing.expectEqual(if (expected) |v| v.groups[0] else null, try m.find(input, i));
+        }
     }
 }
