@@ -175,7 +175,7 @@ const Map = struct {
             if (b[2] > b[3] and b != &m.window) b[3] += 360;
             if (b[1] <= b[0] or b[3] <= b[2] or b[3] - b[2] > 360 or @abs(b[2]) > 540) return error.Argument;
         }
-        if (m.projection.kind == .sp_mercator and @abs(orientation[0]) != 90) return error.Tilt;
+        if ((m.projection.kind == .sp_mercator or m.projection.kind == .sp_albers) and @abs(orientation[0]) != 90) return error.Tilt;
         if (!oriented) orientation[2] = (m.limits[2] + m.limits[3]) / 2;
         m.orientation = .init(orientation[0], orientation[1], orientation[2]);
         const center = m.orientation.pole.lat.angle / rad;
@@ -401,7 +401,22 @@ const Map = struct {
             if (m.projection.limb()) |lat| {
                 var conn: u8 = 0;
                 var lon: f64 = -180;
-                while (lon <= 180) : (lon += @min(m.dlat, m.dlon) / 4) conn = try m.plot(m.orientation.inverse().rotate(.degrees(lat, lon)), conn, true);
+                const step = @min(m.dlat, m.dlon) / 4;
+                if (m.projection.kind == .homing) {
+                    for ([_]f64{ -90, 90 }) |longitude| {
+                        conn = 0;
+                        var y: f64 = -90;
+                        while (y <= 90) : (y += step) conn = try m.plot(m.orientation.inverse().rotate(.degrees(y, longitude)), conn, true);
+                    }
+                } else while (lon <= 180) : (lon += step) {
+                    var y = lat;
+                    if (m.projection.kind == .mecca) {
+                        const a = m.projection.a;
+                        if (@abs(a.sin) < 0.01) break;
+                        y = std.math.atan(-@cos(lon * rad) / a.sin * a.cos) / rad;
+                    }
+                    conn = try m.plot(m.orientation.inverse().rotate(.degrees(y, lon)), conn, true);
+                }
             }
             try m.edges(m.limits, false);
             try m.edges(m.window, true);
