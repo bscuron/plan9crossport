@@ -18,11 +18,13 @@ const Store = struct {
     verbose: bool = false,
     readonly: bool = true,
     failed: bool = false,
+    online: ?@import("ventiindexcmd.zig").Online = null,
     volumes: std.ArrayList(Volume) = .empty,
     index: std.AutoHashMapUnmanaged(Key, Location) = .empty,
     lock: Io.Mutex = .init,
 
     fn deinit(s: *Store) void {
+        if (s.online) |*on| on.deinit();
         s.index.deinit(s.a);
         for (s.volumes.items) |vol| {
             vol.part.deinit(s.a);
@@ -172,10 +174,15 @@ const Store = struct {
         defer s.lock.unlock(s.io);
         if (s.failed) return error.WriteFailed;
         if (s.index.contains(key)) return key.score;
+        if (s.online) |*on| try on.prepare(key.score);
         try s.index.ensureUnusedCapacity(s.a, 1);
         for (s.volumes.items) |vol| {
             for (vol.part.arenas) |*arena| {
                 if (try s.append(arena, key, data)) |loc| {
+                    if (s.online) |*on| on.commit(arena, loc.offset, key.score, kind, @intCast(data.len)) catch |err| {
+                        s.failed = true;
+                        return err;
+                    };
                     s.index.putAssumeCapacity(key, loc);
                     return key.score;
                 }
@@ -225,6 +232,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     store.readonly = readonly;
     const bytes = try Io.Dir.cwd().readFileAlloc(io, config, a, .limited(1024 * 1024));
     defer a.free(bytes);
+    var indexed = false;
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.tokenizeAny(u8, line, " \t\r");
@@ -232,12 +240,13 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         if (key[0] == '#') continue;
         if (eq(key, "queuewrites")) continue;
         const v = fields.next() orelse return error.BadConfig;
-        if (!readonly and (eq(key, "isect") or eq(key, "bloom"))) return error.ExternalIndexRequiresReadOnly;
+        if (!readonly and (eq(key, "isect") or eq(key, "bloom"))) indexed = true;
         if (eq(key, "arenas")) try store.load(.cwd(), v) else if (eq(key, "addr")) {
             if (address == null) address = v;
         } else if (!eq(key, "isect") and !eq(key, "index") and !eq(key, "bloom") and !eq(key, "mem") and !eq(key, "bcmem") and !eq(key, "icmem") and !eq(key, "httpaddr") and !eq(key, "webroot")) return error.BadConfig;
     }
     if (store.volumes.items.len == 0) return error.MissingArenas;
+    if (indexed) store.online = try @import("ventiindexcmd.zig").Online.open(io, a, bytes, store.volumes.items);
     var listener = try @import("post9p.zig").Listener.init(io, a, address orelse "tcp!*!venti");
     defer listener.deinit(io);
     try listener.run(io, &store, Store.session);
