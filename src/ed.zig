@@ -1,0 +1,464 @@
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+const utf = @import("utf.zig");
+const regexp = @import("regexp.zig");
+const Env = std.process.Environ.Map;
+
+fn take(s: *Str, c: u8) bool {
+    if (s.len == 0 or s.*[0] != c) return false;
+    s.* = s.*[1..];
+    return true;
+}
+
+fn digits(s: *Str) ?usize {
+    var n: usize = 0;
+    if (s.len == 0 or !std.ascii.isDigit(s.*[0])) return null;
+    while (s.len != 0 and std.ascii.isDigit(s.*[0])) {
+        n = n *| 10 +| (s.*[0] - '0');
+        s.* = s.*[1..];
+    }
+    return n;
+}
+
+fn delimited(s: *Str, delim: u8) Str {
+    const text = s.*;
+    var n: usize = 0;
+    while (n < text.len and text[n] != delim) : (n += 1) {
+        if (text[n] == '\\' and n + 1 < text.len) n += 1;
+    }
+    s.* = text[n..];
+    return text[0..n];
+}
+
+fn readLine(a: Allocator, r: *Io.Reader) !?Str {
+    var w = Io.Writer.Allocating.init(a);
+    const n = try r.streamDelimiterEnding(&w.writer, '\n');
+    if (r.bufferedLen() > 0) r.toss(1) else if (n == 0) return null;
+    return w.written();
+}
+
+fn runes(text: Str) usize {
+    var rest = text;
+    var n: usize = 0;
+    while (utf.decode(rest)) |c| {
+        n += 1;
+        rest = rest[c.width..];
+    }
+    return n;
+}
+
+fn listing(w: *Io.Writer, line: Str) !void {
+    var s = line;
+    var col: usize = 0;
+    while (utf.decode(s)) |c| {
+        if (col > 64) {
+            try w.writeAll("\\\n\t");
+            col = 8;
+        }
+        var buf: [16]u8 = undefined;
+        const text: Str = switch (c.value) {
+            8 => "\\b",
+            '\t' => "\\t",
+            '\\' => "\\\\",
+            32...91, 93...126 => s[0..1],
+            128...65535 => try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c.value}),
+            65536...0x10ffff => try std.fmt.bufPrint(&buf, "\\U{x:0>8}", .{c.value}),
+            else => try std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{c.value}),
+        };
+        try w.writeAll(text);
+        col += text.len;
+        s = s[c.width..];
+    }
+    if (std.mem.endsWith(u8, line, " ")) try w.writeAll("\\n");
+}
+
+const Line = struct { id: usize, text: Str, selected: bool = false };
+const Editor = struct {
+    io: Io,
+    a: Allocator,
+    gpa: Allocator,
+    env: *const Env,
+    out: *Io.Writer,
+    stdout: *Io.Writer,
+    verbose: bool = true,
+    saved: Str = "",
+    lines: std.ArrayList(Line) = .empty,
+    dot: usize = 0,
+    counter: usize = 0,
+    marks: [26]usize = @splat(0),
+    changed: bool = false,
+    re: ?regexp.Regex = null,
+    previous: ?Line = null,
+    page: usize = 20,
+    browse_mode: u8 = 'p',
+    quitting: bool = false,
+
+    fn make(e: *Editor, text: Str) Line {
+        e.counter += 1;
+        return .{ .id = e.counter, .text = text };
+    }
+
+    fn print(e: *Editor, first: usize, last: usize, mode: u8) !void {
+        if (first == 0 or first > last or last > e.lines.items.len) return error.Address;
+        for (e.lines.items[first - 1 .. last], first..) |line, i| {
+            if (mode == 'n') try e.out.print("{d}\t", .{i});
+            if (mode == 'l') try listing(e.out, line.text) else try e.out.writeAll(line.text);
+            try e.out.writeByte('\n');
+        }
+        e.dot = last;
+    }
+
+    fn readFile(e: *Editor, path: Str, after: usize) !void {
+        const text = try Io.Dir.cwd().readFileAlloc(e.io, path, e.a, .unlimited);
+        if (text.len > 0 and text[text.len - 1] != '\n') try e.out.writeAll("'\\n' appended\n");
+        var new: std.ArrayList(Line) = .empty;
+        var rest = text;
+        var total: usize = 0;
+        while (rest.len > 0) {
+            const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+            const raw = rest[0..end];
+            try new.append(e.a, e.make(std.mem.sliceTo(raw, 0)));
+            total += runes(raw) + 1;
+            rest = rest[@min(end + 1, rest.len)..];
+        }
+        e.changed = e.lines.items.len != 0;
+        try e.lines.insertSlice(e.a, after, new.items);
+        e.dot = after + new.items.len;
+        if (e.verbose) try e.out.print("{d}\n", .{total});
+    }
+
+    fn writeFile(e: *Editor, path: Str, first: usize, last: usize, append: bool) !void {
+        const pipe = std.mem.eql(u8, path, "/dev/stdout");
+        const f = if (pipe) Io.File.stdout() else try Io.Dir.cwd().createFile(e.io, path, .{ .truncate = !append });
+        defer if (!pipe) f.close(e.io);
+        var buf: [8192]u8 = undefined;
+        var writer = f.writerStreaming(e.io, &buf);
+        if (append and !pipe) try e.io.vtable.fileSeekTo(e.io.userdata, f, (try f.stat(e.io)).size);
+        const w = if (pipe) e.stdout else &writer.interface;
+        var count: usize = 0;
+        for (e.lines.items[first -| 1..last]) |line| {
+            try w.print("{s}\n", .{line.text});
+            count += runes(line.text) + 1;
+        }
+        try w.flush();
+        if (e.verbose) try e.out.print("{d}\n", .{count});
+        if (first <= 1 and last == e.lines.items.len) e.changed = false;
+    }
+
+    fn compile(e: *Editor, s: *Str, delim: u8) !void {
+        const pattern = delimited(s, delim);
+        _ = take(s, delim);
+        if (pattern.len > 0) {
+            const re = try regexp.compile(e.gpa, pattern, .{});
+            if (e.re) |*old| old.deinit();
+            e.re = re;
+        }
+        if (e.re == null) return error.NoPattern;
+    }
+
+    fn address(e: *Editor, s: *Str) !?usize {
+        s.* = std.mem.trimStart(u8, s.*, " \t");
+        const len = e.lines.items.len;
+        var addr = e.dot;
+        if (digits(s)) |n| addr = n else if (take(s, '$')) addr = len else if (take(s, '\'')) {
+            if (s.len == 0 or !std.ascii.isLower(s.*[0])) return error.Address;
+            const id = e.marks[s.*[0] - 'a'];
+            s.* = s.*[1..];
+            for (e.lines.items, 1..) |line, i| {
+                if (line.id == id) {
+                    addr = i;
+                    break;
+                }
+            } else return error.Address;
+        } else if (s.len > 0 and (s.*[0] == '/' or s.*[0] == '?')) {
+            const delim = s.*[0];
+            s.* = s.*[1..];
+            try e.compile(s, delim);
+            for (0..len) |_| {
+                addr = if (delim == '/') if (addr == len) 1 else addr + 1 else if (addr <= 1) len else addr - 1;
+                if (try e.re.?.find(e.lines.items[addr - 1].text, 0) != null) break;
+            } else return error.Address;
+        } else if (!take(s, '.') and (s.len == 0 or std.mem.findScalar(u8, "+-^", s.*[0]) == null)) return null;
+        while (true) {
+            s.* = std.mem.trimStart(u8, s.*, " \t");
+            if (take(s, '+')) addr +|= digits(s) orelse 1 else if (take(s, '-') or take(s, '^')) addr -|= digits(s) orelse 1 else break;
+        }
+        if (addr > len) return error.Address;
+        return addr;
+    }
+
+    fn substitute(e: *Editor, s: *Str, first: usize, last: usize, global_cmd: bool) !bool {
+        const nth = digits(s) orelse 1;
+        if (s.len == 0) return error.Syntax;
+        const delim = s.*[0];
+        s.* = s.*[1..];
+        try e.compile(s, delim);
+        const replacement = delimited(s, delim);
+        const print_after = !take(s, delim);
+        const all = take(s, 'g');
+        var changed = false;
+        var offset: usize = 0;
+        for (first - 1..last) |original| {
+            const i = original + offset;
+            const line = e.lines.items[i];
+            var w = Io.Writer.Allocating.init(e.a);
+            var at: usize = 0;
+            var start: usize = 0;
+            var n: usize = 0;
+            while (try e.re.?.find(line.text, start)) |match| {
+                const span = match.groups[0].?;
+                n += 1;
+                if (n >= nth) {
+                    try w.writer.writeAll(line.text[at..span.start]);
+                    try match.substitute(line.text, replacement, &w.writer);
+                    at = span.end;
+                    if (!all) break;
+                }
+                start = span.end;
+                if (span.start == span.end) {
+                    if (start == line.text.len) break;
+                    start += utf.decode(line.text[start..]).?.width;
+                }
+            }
+            if (n == 0 or n < nth) continue;
+            try w.writer.writeAll(line.text[at..]);
+            var parts = std.mem.splitScalar(u8, w.written(), '\n');
+            e.previous = line;
+            e.lines.items[i].text = parts.next().?;
+            e.dot = i + 1;
+            while (parts.next()) |part| {
+                try e.lines.insert(e.a, e.dot, e.make(part));
+                e.dot += 1;
+                offset += 1;
+            }
+            changed = true;
+            e.changed = true;
+        }
+        if (!changed and !global_cmd) return error.NoMatch;
+        return print_after;
+    }
+
+    fn command(e: *Editor, text: Str, input: *Io.Reader, global_cmd: bool) anyerror!void {
+        var s = text;
+        const addr = try e.address(&s);
+        var given = addr != null;
+        var first = addr orelse e.dot;
+        var last = first;
+        const len = e.lines.items.len;
+        if (s.len != 0 and (s[0] == ',' or s[0] == ';')) {
+            const semi = s[0] == ';';
+            s = s[1..];
+            first = addr orelse @min(1, len);
+            if (semi) e.dot = first;
+            last = try e.address(&s) orelse len;
+            if (semi and s.len == 0) first = last;
+            given = true;
+        }
+        if (first > last) return error.Address;
+        if (s.len == 0) {
+            if (!given) {
+                first = e.dot + 1;
+                last = first;
+            }
+            return e.print(first, last, 'p');
+        }
+        const op = s[0];
+        s = s[1..];
+        if (!given and std.mem.findScalar(u8, "gwWvr=", op) != null) {
+            first = @min(1, len);
+            last = len;
+        }
+        if (first == 0 and std.mem.findScalar(u8, "cdjklnpmPstux", op) != null) return error.Address;
+        var suffix: u8 = 0;
+        switch (op) {
+            'p', 'P', 'l', 'n' => return e.print(first, last, op),
+            '=' => try e.out.print("{d}\n", .{last}),
+            'a', 'i', 'c' => {
+                const start = if (op == 'a') last else first -| 1;
+                var new: std.ArrayList(Line) = .empty;
+                while (try readLine(e.a, input)) |line| {
+                    if (std.mem.eql(u8, line, ".")) break;
+                    try new.append(e.a, e.make(line));
+                }
+                try e.lines.replaceRange(e.a, start, if (op == 'c') last - start else 0, new.items);
+                e.dot = start + new.items.len;
+                e.changed = true;
+            },
+            'd' => {
+                try e.lines.replaceRange(e.a, first - 1, last - first + 1, &.{});
+                e.dot = @min(first, e.lines.items.len);
+                e.changed = true;
+            },
+            'j' => {
+                if (!given) last += 1;
+                if (last > len) return error.Address;
+                var w = Io.Writer.Allocating.init(e.a);
+                for (e.lines.items[first - 1 .. last]) |line| try w.writer.writeAll(line.text);
+                try e.lines.replaceRange(e.a, first - 1, last - first + 1, &.{e.make(w.written())});
+                e.dot = first;
+                e.changed = true;
+            },
+            'k' => {
+                if (s.len == 0 or !std.ascii.isLower(s[0])) return error.Syntax;
+                e.marks[s[0] - 'a'] = e.lines.items[last - 1].id;
+                s = s[1..];
+            },
+            'b' => {
+                const back = take(&s, '-');
+                _ = take(&s, '+');
+                if (digits(&s)) |n| e.page = n;
+                if (s.len > 0) e.browse_mode = s[0];
+                return e.print(if (back) @max(1, last -| e.page) else last, if (back) last else @min(len, last +| e.page), e.browse_mode);
+            },
+            't', 'm' => {
+                var dest = try e.address(&s) orelse return error.Address;
+                const copy = try e.a.dupe(Line, e.lines.items[first - 1 .. last]);
+                if (op == 'm') {
+                    if (dest >= first and dest <= last) return error.Address;
+                    try e.lines.replaceRange(e.a, first - 1, copy.len, &.{});
+                    if (dest > last) dest -= copy.len;
+                } else for (copy) |*line| {
+                    line.* = e.make(line.text);
+                }
+                try e.lines.insertSlice(e.a, dest, copy);
+                e.dot = dest + copy.len;
+                e.changed = true;
+            },
+            's' => if (try e.substitute(&s, first, last, global_cmd)) {
+                suffix = 'p';
+            },
+            'u' => {
+                const old = e.previous orelse return error.NoUndo;
+                if (e.lines.items[last - 1].id != old.id) return error.NoUndo;
+                e.lines.items[last - 1] = old;
+                e.previous = null;
+                e.dot = last;
+            },
+            'g', 'v' => {
+                if (global_cmd or s.len == 0) return error.Syntax;
+                const delim = s[0];
+                s = s[1..];
+                try e.compile(&s, delim);
+                for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
+                const script = if (s.len == 0) "p" else s;
+                while (!e.quitting) {
+                    for (e.lines.items, 1..) |*line, i| {
+                        if (!line.selected) continue;
+                        line.selected = false;
+                        e.dot = i;
+                        var commands = Io.Reader.fixed(script);
+                        while (try readLine(e.a, &commands)) |sub| try e.command(sub, &commands, true);
+                        break;
+                    } else break;
+                }
+                return;
+            },
+            'e', 'E', 'r', 'f', 'w', 'W' => {
+                if (op == 'e' and e.verbose and e.changed) {
+                    e.changed = false;
+                    return error.Modified;
+                }
+                const quit_mode = if ((op == 'w' or op == 'W') and s.len != 0 and (s[0] == 'q' or s[0] == 'Q')) blk: {
+                    const q = s[0];
+                    s = s[1..];
+                    break :blk q;
+                } else 0;
+                if (s.len > 0 and s[0] != ' ') return error.Syntax;
+                const path = if (s.len == 0) e.saved else std.mem.trimStart(u8, s, " ");
+                if (path.len == 0 and op != 'f') return error.NoFile;
+                if (e.saved.len == 0 or op == 'e' or op == 'E' or op == 'f') e.saved = path;
+                if (op == 'f') return e.out.print("{s}\n", .{path});
+                if (op == 'e' or op == 'E') {
+                    e.lines.clearRetainingCapacity();
+                    e.dot = 0;
+                    e.changed = false;
+                    last = 0;
+                }
+                if (op == 'w' or op == 'W') {
+                    try e.writeFile(path, first, last, op == 'W');
+                    if (quit_mode != 0) try e.quit(quit_mode == 'Q');
+                } else try e.readFile(path, last);
+                return;
+            },
+            'q', 'Q' => return e.quit(op == 'Q'),
+            '!' => {
+                try e.out.flush();
+                _ = try @import("rc.zig").run(e.io, e.gpa, e.env, &.{ "-c", try e.a.dupeSentinel(u8, s, 0) }, e.stdout);
+                if (e.verbose) try e.out.writeAll("!\n");
+                return;
+            },
+            else => return error.Syntax,
+        }
+        if (s.len == 1 and std.mem.findScalar(u8, "pln", s[0]) != null) suffix = s[0] else if (s.len != 0) return error.Syntax;
+        if (suffix != 0) try e.print(e.dot, e.dot, suffix);
+    }
+
+    fn quit(e: *Editor, force: bool) !void {
+        if (!force and e.verbose and e.changed and e.lines.items.len != 0) {
+            e.changed = false;
+            return error.Modified;
+        }
+        e.quitting = true;
+    }
+
+    fn execute(e: *Editor, input: *Io.Reader) !void {
+        defer if (e.re) |*r| r.deinit();
+        while (!e.quitting) {
+            try e.out.flush();
+            var s = try readLine(e.a, input) orelse {
+                if (e.verbose and e.changed and e.lines.items.len > 0) try e.out.writeAll("?\n");
+                break;
+            };
+            while (s.len > 0 and s[s.len - 1] == '\\') {
+                const extra = try readLine(e.a, input) orelse break;
+                s = try std.mem.concat(e.a, u8, &.{ s[0 .. s.len - 1], "\n", extra });
+            }
+            e.command(s, input, false) catch |err| {
+                if (err == error.WriteFailed or err == error.OutOfMemory) return err;
+                try e.out.writeAll("?\n");
+            };
+        }
+        try e.out.flush();
+    }
+};
+
+pub fn run(io: Io, gpa: Allocator, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var args = argv;
+    var errbuf: [8192]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &errbuf);
+    var e = Editor{ .io = io, .a = arena.allocator(), .gpa = gpa, .env = env, .out = out, .stdout = out };
+    if (args.len > 0 and std.mem.eql(u8, args[0], "-o")) {
+        e.verbose = false;
+        e.out = &stderr.interface;
+        e.saved = "/dev/stdout";
+        args = args[1..];
+    }
+    if (args.len > 0 and std.mem.eql(u8, args[0], "-")) {
+        e.verbose = false;
+        args = args[1..];
+    }
+    var buf: [8192]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buf);
+    if (e.out != out) try e.command("a", &input.interface, false) else if (args.len > 0) {
+        e.saved = args[0];
+        e.readFile(e.saved, 0) catch try e.out.print("?{s}\n", .{e.saved});
+    }
+    try e.execute(&input.interface);
+    return 0;
+}
+
+test "ed global edits preserve marks and support undo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = Io.Writer.Allocating.init(std.testing.allocator);
+    defer w.deinit();
+    const env = Env.init(std.testing.allocator);
+    var e = Editor{ .io = std.testing.io, .a = arena.allocator(), .gpa = std.testing.allocator, .env = &env, .out = &w.writer, .stdout = &w.writer };
+    var r = Io.Reader.fixed("a\nred\nblue\nred\n.\n1ka\ng/red/s/r/R/\n,p\nu\n'ap\nQ\n");
+    try e.execute(&r);
+    try std.testing.expectEqualStrings("Red\nblue\nRed\nRed\n", w.written());
+}
