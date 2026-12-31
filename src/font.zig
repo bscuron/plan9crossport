@@ -200,13 +200,21 @@ pub const Font = struct {
     pub fn openSubfont(io: Io, gpa: Alloc, path: Str) !Font {
         var font = Font{ .io = io, .arena = std.heap.ArenaAllocator.init(gpa), .height = 0, .ascent = 0, .ranges = &.{} };
         errdefer font.deinit();
-        const sub = try font.read(path);
+        try font.initSubfont(try font.read(path));
+        return font;
+    }
+    pub fn embedded(io: Io, gpa: Alloc, comptime bytes: Str) !Font {
+        var font = Font{ .io = io, .arena = std.heap.ArenaAllocator.init(gpa), .height = 0, .ascent = 0, .ranges = &.{} };
+        errdefer font.deinit();
+        try font.initSubfont(try Subfont.load(font.arena.allocator(), bytes));
+        return font;
+    }
+    fn initSubfont(font: *Font, sub: Subfont) !void {
         if (sub.table.len < 12) return error.BadSubfont;
         font.ranges = try font.arena.allocator().alloc(Range, 1);
         font.height = draw.Dy(sub.bits.r);
         font.ascent = sub.ascent;
         font.ranges[0] = .{ .low = 0, .high = @intCast(sub.table.len / 6 - 2), .offset = 0, .path = "", .sub = sub };
-        return font;
     }
     fn read(f: *Font, path: Str) !Subfont {
         const a = f.arena.allocator();

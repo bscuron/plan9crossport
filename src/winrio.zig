@@ -766,7 +766,7 @@ fn placeDesktop(hwnd: HWND) void {
     const r = workarea();
     _ = SetWindowPos(hwnd, bottom, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x50);
 }
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, count: u8, action: ?usize) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, count: u8, action: ?usize) !u8 {
     if (action) |id| {
         const hwnd = FindWindowW(class_name, title) orelse return error.NoRio;
         if (PostMessageW(hwnd, 0x111, id, 0) == 0) return error.SendCommand;
@@ -774,7 +774,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     }
     if (FindWindowW(class_name, title) != null) return error.AlreadyRunning;
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
-    try ui.loadMenuFont(a);
+    try ui.loadMenuFont(io, a, font);
     defer ui.releaseMenuFont();
     var cls = Class{ .instance = instance, .cursor = LoadCursorW(null, @ptrFromInt(32512)) };
     if (RegisterClassW(&cls) == 0) return error.RegisterClass;

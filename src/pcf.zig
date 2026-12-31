@@ -24,6 +24,9 @@ flags: u32,
 encoding: []u16,
 ascent: i32,
 height: i32,
+// X11 logical line metrics can be smaller than the tallest glyphs.
+line: ?Line = null,
+const Line = struct { ascent: i32, height: i32 };
 
 fn metric(r: *Io.Reader, section: Section) !Metric {
     var values: [5]i16 = undefined;
@@ -48,11 +51,22 @@ fn parse(a: Alloc, data: Str) !Pcf {
     if (!std.mem.eql(u8, try src.take(4), "\x01fcp")) return error.BadPcf;
     const n = try src.takeInt(u32, .little);
     var sections: [6]?Section = @splat(null);
+    var line: ?Line = null;
     for (0..n) |_| {
         const ty = try src.takeInt(u32, .little);
         const flags = try src.takeInt(u32, .little);
         const len = try src.takeInt(u32, .little);
         const offset = try src.takeInt(u32, .little);
+        if (ty == 2 or ty == 256) {
+            // Some PCFs omit padding on the final accelerator table.n            if (offset > data.len or data.len - offset < 20 or len < 20) return error.BadPcf;
+            const order: Endian = if (flags & 4 == 0) .little else .big;
+            const section = data[offset..][0..20];
+            const up = std.mem.readInt(i32, section[12..16], order);
+            const down = std.mem.readInt(i32, section[16..20], order);
+            if (up > 0 and up <= 255 and down >= 0 and down <= 255 and (ty == 256 or line == null))
+                line = .{ .ascent = up, .height = up + down };
+            continue;
+        }
         if (ty != 4 and ty != 8 and ty != 32) continue;
         if (offset >= data.len or len < 4 or len > data.len - offset) return error.BadPcf;
         sections[@ctz(ty)] = .{ .flags = flags, .bytes = data[offset..][4..len] };
@@ -94,7 +108,7 @@ fn parse(a: Alloc, data: Str) !Pcf {
         if (index != 65535 and index >= count) return error.BadPcf;
         encoding[y * 256 + x] = index;
     };
-    return .{ .metrics = metrics, .offsets = offsets, .pixels = pixels, .flags = b.flags, .encoding = encoding, .ascent = ascent, .height = ascent + descent };
+    return .{ .line = line, .metrics = metrics, .offsets = offsets, .pixels = pixels, .flags = b.flags, .encoding = encoding, .ascent = ascent, .height = ascent + descent };
 }
 pub fn block(p: Pcf, a: Alloc, lo: u21) !font.Subfont {
     const indices = p.encoding[lo..][0..32];

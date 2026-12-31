@@ -342,8 +342,9 @@ one, or use the scroll wheel.
 
 Run `zig-out\bin\rio.exe exit` in a second shell for a clean exit. Rio restores
 the original decorations and geometry and shows windows it hid. Forcibly
-ending the process can leave those changes in place. The X11 font and
-stipple options have no effect on Windows.
+ending the process can leave those changes in place. On Windows, `-font` accepts a
+local PCF or PCF.gz file for the menu. The default uses bundled Lucida.
+The X11 stipple option has no effect on Windows.
 
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret
@@ -793,7 +794,12 @@ python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio
 Open `zig-out/rio.html` for side-by-side and difference views of 18 stages.
 The report includes the RGB mismatch count and bounding box at each step.
 Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
-the result. Both scripts use private 1280×800 Xvfb sessions and verify
+the result. To compare with the same X11 Lucida Typewriter Bold font,
+append `--font /usr/X11R6/lib/X11/fonts/75dpi/lutBS14-ISO8859-1.pcf.gz`
+to the `rio-visual.py` command on systems with that font. This copies it
+into the disposable Wine session and passes its filename to rio.
+
+Both scripts use private 1280×800 Xvfb sessions and verify
 interactive rc output. The reference script runs the installed rio with
 `-term '9term -w rc -i'` and records xshove coordinates in `geometry.json`.
 It opens New from the background because X11 9term handles button three
