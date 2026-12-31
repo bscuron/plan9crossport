@@ -790,3 +790,29 @@ test "PDF two-dimensional shading applies the inverse matrix and rejects points 
     for ([_][3]i32{ .{ 0, 3, 0 }, .{ 1, 3, 43 }, .{ 2, 3, 85 }, .{ 1, 2, 128 }, .{ 0, 1, 170 }, .{ 3, 3, 255 }, .{ 0, 0, 255 } }) |pt|
         try t.expectEqual(@as(u32, @intCast(pt[2])), im.pixel(draw.Pt(pt[0], pt[1])));
 }
+
+test "PDF free-form triangles reuse edges and packed lattices apply functions" {
+    const t = std.testing;
+    const head = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 4 4]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Shading<</A 5 0 R>>>>/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n0 0 4 3 re W n /A sh\nendstream\nendobj\n" ++
+        "5 0 obj<</ColorSpace/DeviceGray/Decode[0 4 0 4 0 1]";
+    for ([_]Str{
+        head ++ "/ShadingType 4/BitsPerCoordinate 8/BitsPerFlag 8/BitsPerComponent 8/Length 16>>stream\n" ++
+            "\x00\x00\x00\x00\x00\xff\x00\xff\x00\x00\xff\x00\x01\xff\xff\xff\nendstream\nendobj\n",
+        head ++ "/ShadingType 5/BitsPerCoordinate 4/BitsPerComponent 1/VerticesPerRow 2/Function 6 0 R/Length 8>>stream\n" ++
+            "\x00\x00\xf0\x80\x0f\x00\xff\x80\nendstream\nendobj\n" ++
+            "6 0 obj<</FunctionType 2/Domain[0 1]/C0[1]/C1[0]/N 1>>endobj\n",
+    }, 0..) |input, i| {
+        var out = Io.Writer.Allocating.init(t.allocator);
+        defer out.deinit();
+        try render(t.allocator, input, 72, false, false, &out.writer);
+        var r = Io.Reader.fixed(out.written());
+        var im = try mem.readmemimage(t.allocator, &r);
+        defer im.deinit();
+        for ([_]u32{ 32, 96, 159, 223 }, 0..) |ink, x| {
+            const k: i32 = @intCast(x);
+            try t.expectEqual(255, im.pixel(draw.Pt(k, 0)));
+            for (1..4) |y| try t.expectEqual(if (i == 0) ink else 255 - ink, im.pixel(draw.Pt(k, @intCast(y))));
+        }
+    }
+}
