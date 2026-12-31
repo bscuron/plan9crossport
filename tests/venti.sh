@@ -189,6 +189,9 @@ cmp index.conf out
 cp index original
 "$nine" venti/fmtindex -a index.conf
 cmp original index
+# A missing bucket must stop a paged service before it opens its listener.
+if "$nine" venti/venti -rs -c index -a invalid >out 2>&1; then exit 1; fi
+grep -q 'IndexMismatch' out
 "$nine" venti/buildindex index.conf
 "$nine" venti/checkindex index.conf
 cp index original
@@ -222,6 +225,11 @@ cmp payload out
 kill "$fs_pid"
 wait "$fs_pid" 2>/dev/null || :
 fs_pid=
+cp bloom original
+"$nine" venti/fmtbloom -N 8 bloom
+if "$nine" venti/venti -rs -c index -a invalid >out 2>&1; then exit 1; fi
+grep -q 'BloomMismatch' out
+cp original bloom
 "$nine" venti/clumpstats index >out
 grep -q '^clumps = [1-9]' out
 "$nine" venti/rdarena -q mirror dst0 >arena

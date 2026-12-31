@@ -241,6 +241,21 @@ fn less(_: void, l: Record, r: Record) bool {
     return mem.order(u8, l[26..34], r[26..34]) == .gt;
 }
 
+fn packRecord(range: *const Range, rec: va.Directory.Record) !Record {
+    const ar = &range.arena;
+    if (rec.kind == 255) return error.BadClumpType;
+    const c = try va.Clump.at(ar, rec.offset) orelse return error.TruncatedArena;
+    if (c.kind != rec.kind or c.stored != rec.stored or c.length != rec.length or !eq(&rec.score, &c.score)) return error.BadDirectory;
+    const entry = ix.Entry{
+        .score = rec.score,
+        .kind = rec.kind,
+        .length = rec.length,
+        .address = range.start + rec.offset,
+        .blocks = @intCast((@as(u32, rec.stored) + va.Clump.size + 511) / 512),
+    };
+    return entry.pack();
+}
+
 fn collect(idx: *Index) ![]Record {
     var count: usize = 0;
     for (idx.arenas.items) |range| count = try std.math.add(usize, count, range.arena.tail.current.clumps);
@@ -253,17 +268,7 @@ fn collect(idx: *Index) ![]Record {
         defer idx.a.free(data);
         var dir = va.Directory{ .arena = ar, .buffer = data };
         while (try dir.next()) |rec| {
-            if (rec.kind == 255) return error.BadClumpType;
-            const c = try va.Clump.at(ar, rec.offset) orelse return error.TruncatedArena;
-            if (c.kind != rec.kind or c.stored != rec.stored or c.length != rec.length or !eq(&rec.score, &c.score)) return error.BadDirectory;
-            const entry = ix.Entry{
-                .score = rec.score,
-                .kind = rec.kind,
-                .length = rec.length,
-                .address = range.start + rec.offset,
-                .blocks = @intCast((@as(u32, rec.stored) + va.Clump.size + 511) / 512),
-            };
-            records[n] = entry.pack();
+            records[n] = try packRecord(range, rec);
             n += 1;
         }
         if (dir.offset != ar.tail.current.used) return error.BadArenaStats;
@@ -429,7 +434,7 @@ pub const Online = struct {
     off: u64 = 0,
     cache: []?ix.Entry = &.{},
 
-    pub fn open(io: Io, a: Alloc, config: Str, volumes: anytype, readonly: bool, index_bytes: u64) !Online {
+    pub fn open(io: Io, a: Alloc, config: Str, volumes: anytype, readonly: bool, index_bytes: ?u64) !Online {
         var o = Online{ .idx = .{ .io = io, .a = a, .installed = true, .readonly = readonly } };
         errdefer o.deinit();
         for (volumes) |vol| for (vol.part.arenas) |*ar| try o.idx.attach(ar, true);
@@ -444,13 +449,17 @@ pub const Online = struct {
             o.filter = try ix.Bloom.unpack(&header);
         }
         // Require an offline syncindex if the previous write was interrupted.
-        o.idx.readonly = true;
-        try process(&o.idx, &.{}, o.filter != null);
-        o.idx.readonly = readonly;
-        const capacity = std.math.cast(usize, index_bytes / @sizeOf(?ix.Entry)) orelse return error.BadSize;
-        o.cache = try a.alloc(?ix.Entry, capacity);
-        @memset(o.cache, null);
         o.buf = try a.alloc(u8, o.idx.sections.items[0].h.block_size);
+        if (index_bytes) |bytes| {
+            try o.verifyPaged();
+            const capacity = std.math.cast(usize, bytes / @sizeOf(?ix.Entry)) orelse return error.BadSize;
+            o.cache = try a.alloc(?ix.Entry, capacity);
+            @memset(o.cache, null);
+        } else {
+            o.idx.readonly = true;
+            try process(&o.idx, &.{}, o.filter != null);
+            o.idx.readonly = readonly;
+        }
         return o;
     }
     pub fn deinit(o: *Online) void {
@@ -470,6 +479,74 @@ pub const Online = struct {
             return ix.Bucket.open(o.buf, s.h.bucket_magic);
         }
         return error.BadRange;
+    }
+
+    // Each directory record has a distinct physical address. Requiring
+    // every packed record to be present, then checking the total number
+    // of bucket entries, also catches extras without a full in-memory sort.
+    fn verifyPaged(o: *Online) !void {
+        defer o.target = null;
+        var expected: u64 = 0;
+        for (o.idx.arenas.items) |*range| {
+            const arena = &range.arena;
+            const data = try o.idx.a.alloc(u8, arena.head.blocksize);
+            defer o.idx.a.free(data);
+            var dir = va.Directory{ .arena = arena, .buffer = data };
+            while (try dir.next()) |rec| {
+                const record = try packRecord(range, rec);
+                const b = try o.loadBucket(rec.score);
+                var low: usize = 0;
+                var high: usize = b.count;
+                while (low < high) {
+                    const mid = low + (high - low) / 2;
+                    const found = b.bytes[6 + mid * ix.Entry.size ..][0..ix.Entry.size];
+                    if (eq(found, &record)) break;
+                    if (less({}, found.*, record)) low = mid + 1 else high = mid;
+                } else return error.IndexMismatch;
+                expected += 1;
+            }
+            if (dir.offset != arena.tail.current.used) return error.BadArenaStats;
+        }
+
+        // Rebuild and compare large Bloom files one window at a time.
+        // The additional passes are sequential reads of the index alone.
+        const size = if (o.filter) |f| f.size else 0;
+        if (size != 0 and size > o.idx.bloom_disk.?.size) return error.BadBloom;
+        const bits = try o.idx.a.alloc(u8, @min(size, 8 * 1024 * 1024));
+        defer o.idx.a.free(bits);
+        var base: usize = 0;
+        while (true) {
+            @memset(bits, 0);
+            var count: u64 = 0;
+            for (o.idx.sections.items) |s| {
+                var id = s.h.start;
+                while (id < s.h.stop) : (id += 1) {
+                    try s.disk.read(try s.h.bucket(id), o.buf);
+                    const bucket = try ix.Bucket.open(o.buf, s.h.bucket_magic);
+                    count += bucket.count;
+                    if (o.filter) |f| for (0..bucket.count) |i| {
+                        const score = bucket.bytes[6 + i * ix.Entry.size ..][0..20].*;
+                        const offsets = positions(f, score);
+                        for (offsets[0..f.hashes]) |bit| {
+                            const off = (bit >> 5) * 4;
+                            if (off >= base and off < base + bits.len) setBit(bits[off - base ..][0..4], bit);
+                        }
+                    };
+                }
+            }
+            if (count != expected) return error.IndexMismatch;
+            const f = o.filter orelse break;
+            if (base == 0) @memcpy(bits[0..16], &f.pack());
+            var pos: usize = 0;
+            while (pos < bits.len) {
+                const n = @min(bits.len - pos, o.buf.len);
+                try o.idx.bloom_disk.?.read(base + pos, o.buf[0..n]);
+                if (!eq(o.buf[0..n], bits[pos..][0..n])) return error.BloomMismatch;
+                pos += n;
+            }
+            base += bits.len;
+            if (base == size) break;
+        }
     }
 
     pub fn prepare(o: *Online, score: vt.Score) !void {
