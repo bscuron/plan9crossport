@@ -35,6 +35,7 @@ const Clipboard = struct {
     compound: u32,
     property: u32,
     values: std.ArrayList(u8) = .empty,
+    private_pasteboard: bool = false,
     fn init(a: Alloc, w: *Window) !Clipboard {
         return .{ .a = a, .w = w, .selection = try intern(w, "CLIPBOARD"), .utf8 = try intern(w, "UTF8_STRING"), .targets = try intern(w, "TARGETS"), .text = try intern(w, "TEXT"), .compound = try intern(w, "COMPOUND_TEXT"), .property = try intern(w, "_PLAN9_SNARF") };
     }
@@ -93,7 +94,12 @@ const Clipboard = struct {
         return false;
     }
     fn take(c: *Clipboard) !void {
-        if (!try c.fetch(c.utf8)) _ = try c.fetch(string);
+        const found = try c.fetch(c.utf8) or try c.fetch(string);
+        if (@import("builtin").os.tag == .macos and found) {
+            const board = try @import("cocoa.zig").Pasteboard.init(c.private_pasteboard);
+            defer board.deinit();
+            try board.write(c.values.items);
+        }
         try c.w.request(22, 0, &.{ c.w.id, c.selection, 0 }, "");
         try c.w.output.interface.flush();
     }
@@ -106,6 +112,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
     defer w.close();
     var clip = try Clipboard.init(a, &w);
     defer clip.values.deinit(a);
+    clip.private_pasteboard = env.get("PLAN9_TEST_PRIVATE_PASTEBOARD") != null;
     try clip.take();
     while (true) {
         const msg = try receive(&w);

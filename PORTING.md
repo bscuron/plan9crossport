@@ -154,7 +154,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dd.c` | 1 | Partial (device error recovery needs native checks) |
 | `src/cmd/delatex.lx` | 1 | Partial |
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
-| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching and strings. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Resize, window stacking and macOS and Windows runtime testing pending) |
+| `src/cmd/devdraw` | 29 | Partial (offscreen stdio server, allocation, masks, compositing, raw and compressed transfers, glyph caching and strings. Optional local X11, AppKit and Win32 presentation, keyboard and mouse. Native macOS pasteboard support. Resize, window stacking and macOS and Windows runtime testing pending) |
 | `src/cmd/dial.c` | 1 | Partial (TCP and Unix full-duplex transfer, -e and common service names. UDP and address diagnostics pending) |
 | `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
@@ -235,7 +235,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sha1sum.c` | 1 | Partial |
 | `src/cmd/sleep.c` | 1 | Partial |
 | `src/cmd/smugfs` | 16 | Pending |
-| `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. Windows execution, INCR, large transfers and native macOS clipboard sync pending) |
+| `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. XQuartz to macOS pasteboard transfer. Windows and macOS execution, INCR and large transfers pending) |
 | `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
 | `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial |

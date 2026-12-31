@@ -25,3 +25,16 @@ test "AppKit bitmap presentation, title and close event" {
     }
     return error.NoClose;
 }
+test "round trip a private macOS pasteboard" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const board = try Cocoa.Pasteboard.init(true);
+    defer board.deinit();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(t.allocator);
+    for ([_][]const u8{ "hello 🌕\n", "λ", "" }) |text| {
+        try board.write(text);
+        try board.read(t.allocator, &bytes);
+        try t.expectEqualStrings(text, bytes.items);
+    }
+}

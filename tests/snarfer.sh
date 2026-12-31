@@ -1,6 +1,7 @@
 #!/bin/sh
 # Test clipboard ownership on an isolated, authenticated X server only.
 set -eu
+export PLAN9_TEST_PRIVATE_PASTEBOARD=1
 tmp=$(mktemp -d)
 server=
 manager=
