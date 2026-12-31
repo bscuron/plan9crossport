@@ -177,7 +177,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/grap` | 15 | Partial (numeric series, frames, labels, linear and logarithmic axes, ticks, grids, drawing and pic output. Loops, branches and copy thru supported. Named coordinate systems, independent series, arithmetic and geometric tick iterators, numeric format strings and grid labels. Multi-string styles, label shifts and numeric sprintf. Combined tick lists, per-list directions and grid styles, and side-specific label suppression. print, declaration-only graphs, marker formats and frame defaults across graphs. Full statement grammar and diagnostics pending) |
 | `src/cmd/graph` | 5 | Partial (streamed grid marks, linked color palettes and overlays. Empty input uses deterministic zero bounds. Malformed values may differ) |
 | `src/cmd/grep` | 6 | Partial (grep-specific character classes and 16 KiB read boundaries. Pipe chunk sizes, malformed input and diagnostics may differ) |
-| `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip implemented, debug tracing and ZIP64 writing pending) |
+| `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip including ZIP64 sizes, offsets, counts and streaming descriptors. Debug tracing pending) |
 | `src/cmd/hget.c` | 1 | Partial (HTTP only. Alternate network mounts, authentication, cookies, TLS, FTP and retry logic pending) |
 | `src/cmd/hist.c` | 1 | Partial (file versions, dated searches and diffs. Forced scans end at gaps beyond ten days) |
 | `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
