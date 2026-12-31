@@ -84,3 +84,18 @@ line 8
 ROFF
 compare troff
 compare nroff
+cat >"$tmp/in" <<'ROFF'
+.hy 1
+.ll 12m
+.na
+see wonderful example hyphenation alphabetical
+.br
+.nh
+see wonderful example hyphenation alphabetical
+.br
+.hw wond-erful
+.hy 1
+see wonderful example hyphenation alphabetical
+ROFF
+compare nroff
+compare troff
