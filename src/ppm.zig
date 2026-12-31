@@ -326,6 +326,16 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
         var reader = file.readerStreaming(io, &buf);
         const data = try reader.interface.allocRemaining(a, .unlimited);
         defer a.free(data);
+        if (format == .gif and display) {
+            const gif = @import("gif.zig");
+            var frames = Io.Writer.Allocating.init(a);
+            defer frames.deinit();
+            var anim = gif.Animation{ .out = &frames.writer };
+            defer anim.delays.deinit(a);
+            try gif.animate(a, data, opt, &anim);
+            if (try viewer.play(io, a, env, "gif", frames.written(), size, anim.delays.items, anim.loops)) return 0;
+            continue;
+        }
         var im = switch (format) {
             .ppm => try read(a, data, opt),
             .png => try @import("png.zig").read(a, data, opt),

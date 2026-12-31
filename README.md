@@ -187,7 +187,7 @@ are separate processes and require an installation of their own.
 | `jpg [-39cdefJkrtvy] [files ...]` | Decode sequential and progressive JPEG pictures and paired fields, with YCbCr or RGB dithering |
 | `yuv` | Convert 8-bit or 10-bit PAL and NTSC Abekas frames |
 | `bmp` | Convert Windows bitmaps with indexed, RGB, bitfield or run-length encoding |
-| `gif`, `togif` | Read GIF images and write single or multi-frame GIFs with transparency |
+| `gif`, `togif` | Play animated GIFs in X11, convert the first frame and write multi-frame GIFs with transparency |
 | `mk` | Evaluate mkfiles with includes, variables, virtual targets, pattern rules and `-n` dry runs. Recipes use sh on Unix and the bundled rc on Windows. |
 | `9ar`, `9c`, `9l` | Invoke the native archiver, compiler and linker with Plan 9 options |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |

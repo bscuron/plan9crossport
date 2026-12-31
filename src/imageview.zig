@@ -58,6 +58,9 @@ const View = struct {
     }
 };
 pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size) !bool {
+    return play(io, a, env, title, data, size, &.{}, 1);
+}
+pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size, delays: []const i32, loops: u16) !bool {
     if (@import("builtin").os.tag == .windows) return error.DisplayUnavailable;
     if (data.len == 0) return false;
     var src = Io.Reader.fixed(data);
@@ -75,6 +78,9 @@ pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?
     defer offsets.deinit(a);
     try offsets.append(a, 0);
     var index: usize = 0;
+    var repeats: u16 = loops;
+    var playing = delays.len > 1;
+    var started = Io.Timestamp.now(io, .awake).toMilliseconds();
     var dirty = true;
     while (true) {
         if (dirty) {
@@ -83,13 +89,45 @@ pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?
             dirty = false;
         }
         var direction: i32 = 0;
+        const elapsed = Io.Timestamp.now(io, .awake).toMilliseconds() - started;
+        const wait: i32 = if (playing) @intCast(std.math.clamp(delays[index] - elapsed, 0, std.math.maxInt(i32))) else -1;
+        if (playing and !try win.waitEvent(wait)) {
+            if (index + 1 == delays.len) {
+                if (repeats == 1) {
+                    playing = false;
+                    continue;
+                }
+                if (repeats != 0) repeats -= 1;
+                index = 0;
+                src.seek = 0;
+            } else {
+                index += 1;
+                if (index == offsets.items.len) try offsets.append(a, src.seek);
+            }
+            const next = try mem.readmemimage(a, &src);
+            im.deinit();
+            im = next;
+            dirty = true;
+            started = Io.Timestamp.now(io, .awake).toMilliseconds();
+            continue;
+        }
         switch (try win.event()) {
             .ignored => continue,
             .close => return true,
             .expose => try win.present(canvas),
             .key => |key| switch (key) {
                 'q', 127, 4 => return true,
-                ' ', 10, 'n', 0xf012, 0xf013, 0x80 => direction = 1,
+                10 => {
+                    if (delays.len > 0) return false;
+                    direction = 1;
+                },
+                ' ' => {
+                    if (delays.len > 1) {
+                        playing = !playing;
+                        started = Io.Timestamp.now(io, .awake).toMilliseconds();
+                    } else direction = 1;
+                },
+                'n', 0xf012, 0xf013, 0x80 => direction = 1,
                 'p', 8, 0xf011, 0xf00f, 0xf00e => direction = -1,
                 '+', '=' => {
                     view.factor = @min(512, view.factor * 2);
@@ -123,6 +161,7 @@ pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?
             },
         }
         if (direction == 0) continue;
+        playing = false;
         if (direction < 0) {
             if (index == 0) continue;
             index -= 1;
