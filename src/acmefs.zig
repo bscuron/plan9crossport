@@ -2562,7 +2562,75 @@ const View = struct {
         w.dot = .{ .start = match, .end = match + needle.len };
         w.origin = backLines(text, match, 1);
     }
+    fn editStatus(v: *View, w: *Window, source: *Window) !void {
+        const h = v.host;
+        const msg = try std.fmt.allocPrint(h.a, "{c}+{c} {s}\n", .{
+            if (w.modified()) @as(u8, '\'') else ' ',
+            if (w.doc == source.doc) @as(u8, '.') else ' ',
+            w.tag.items[0..w.name_len],
+        });
+        defer h.a.free(msg);
+        try h.output(w.id, msg);
+    }
+    fn editPath(v: *View, w: *Window, a: Alloc, file: Str) !Str {
+        const cwd = try std.process.currentPathAlloc(v.host.io, a);
+        defer a.free(cwd);
+        const name = w.tag.items[0..w.name_len];
+        const dir = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
+        return std.fs.path.resolve(a, &.{ cwd, dir, file });
+    }
+    fn editFileCommand(v: *View, w: *Window, script: Str) !bool {
+        const h = v.host;
+        const line = std.mem.trim(u8, script, " \t");
+        if (line.len == 0) return false;
+        const arg = std.mem.trimStart(u8, line[1..], " \t");
+        switch (line[0]) {
+            'u' => {
+                const redo = std.mem.startsWith(u8, arg, "-");
+                const digits = if (redo) arg[1..] else arg;
+                var n = if (digits.len == 0) @as(usize, 1) else try std.fmt.parseInt(usize, digits, 10);
+                while (n != 0) : (n -= 1) {
+                    const revision = w.doc.revision;
+                    try w.history(h, redo);
+                    if (revision == w.doc.revision) break;
+                }
+                w.origin = backLines(w.doc.body.items, w.dot.start, 1);
+                return true;
+            },
+            'b', 'f' => if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Command,
+            else => return false,
+        }
+        if (line[0] == 'b') {
+            for (h.windows.items) |other| {
+                if (other.deleted or other.isdir or other.scratch()) continue;
+                if (!eq(other.tag.items[0..other.name_len], arg)) continue;
+                try v.editStatus(other, w);
+                v.activate(other.id);
+                return true;
+            }
+            return error.FileNotFound;
+        }
+        if (arg.len != 0) {
+            const path = try v.editPath(w, h.a, arg);
+            defer h.a.free(path);
+            for (h.windows.items) |other| {
+                if (other.deleted or other.doc == w.doc or !eq(path, other.tag.items[0..other.name_len])) continue;
+                const msg = try std.fmt.allocPrint(h.a, "warning: duplicate file name \"{s}\"\n", .{path});
+                defer h.a.free(msg);
+                try h.output(w.id, msg);
+                break;
+            }
+            if (!eq(w.tag.items[0..w.name_len], path)) {
+                try w.changeName(h, path);
+                w.doc.dirty = true;
+                w.doc.warned = false;
+            }
+        }
+        try v.editStatus(w, w);
+        return true;
+    }
     fn editCommand(v: *View, w: *Window, script: Str) !void {
+        if (try v.editFileCommand(w, script)) return;
         const h = v.host;
         var arena = std.heap.ArenaAllocator.init(h.a);
         defer arena.deinit();
@@ -2588,11 +2656,8 @@ const View = struct {
             if (op == 'B') return error.NoName;
             return v.execute(w, "Del");
         }
-        const cwd = try std.process.currentPathAlloc(h.io, h.a);
-        defer h.a.free(cwd);
-        const name = w.tag.items[0..w.name_len];
         // D can remove its source window before processing the next name.
-        const dir = try std.fs.path.resolve(h.a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+        const dir = try v.editPath(w, h.a, ".");
         defer h.a.free(dir);
         var names = std.mem.tokenizeAny(u8, list, " \r\n\t");
         var item = names.next();
@@ -4960,4 +5025,32 @@ test "Acme root editout collects UTF-8 names until command and 9P writer finish"
     try v.finishCollection();
     try t.expect(h.get(2) == null and h.get(3) == null);
     try t.expectEqual(w, try v.current());
+}
+
+test "Edit b f and counted u use Acme files, status marks and persistent history" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const first = try h.create("first");
+    const other = try h.create("other λ");
+    try v.editCommand(first, "b other λ");
+    try t.expectEqual(other, try v.current());
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings(" +  other λ\n", log.doc.body.items);
+    try t.expectError(error.FileNotFound, v.editCommand(first, "b +Errors"));
+    try v.editCommand(other, "f");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, " +. other λ\n"));
+    try v.editCommand(other, "a/abc/");
+    try v.editCommand(other, "f renamed");
+    try t.expectEqualStrings("renamed", std.fs.path.basename(try other.path()));
+    try t.expect(std.mem.find(u8, log.doc.body.items, "'+. ") != null);
+    try v.editCommand(other, "u2");
+    try t.expectEqualStrings("other λ", try other.path());
+    try t.expectEqualStrings("", other.doc.body.items);
+    try t.expect(!other.doc.dirty);
+    try v.editCommand(other, "u-2");
+    try t.expectEqualStrings("renamed", std.fs.path.basename(try other.path()));
+    try t.expectEqualStrings("abc", other.doc.body.items);
 }
