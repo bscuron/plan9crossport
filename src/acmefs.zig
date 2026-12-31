@@ -91,6 +91,28 @@ const Node = struct {
     }
 };
 const Stamp = @import("metadata.zig").Stamp;
+
+// A file replaced or touched without changing its contents does not
+// require confirmation. Keep a digest with the metadata across renames.
+const DiskState = struct {
+    stamp: Stamp,
+    digest: ?[32]u8,
+
+    fn init(stamp: Stamp, bytes: Str) DiskState {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        return .{ .stamp = stamp, .digest = digest };
+    }
+
+    fn sameContents(state: DiskState, h: *Host, name: Str, now: Stamp) bool {
+        const original = state.digest orelse return false;
+        if (now.size != state.stamp.size) return false;
+        const bytes = Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .limited64(now.size +| 1)) catch return false;
+        defer h.a.free(bytes);
+        return std.mem.eql(u8, &original, &DiskState.init(now, bytes).digest.?);
+    }
+};
+
 const Dump = @import("acmedump.zig");
 // A document owns the bytes, on-disk identity and history. A Zerox
 // window has its own tag, selections, viewport, font and event readers.
@@ -103,7 +125,7 @@ const Document = struct {
     saved_revision: ?usize = 0,
     dirty: bool = false,
     warned: bool = false,
-    stamp: ?Stamp = null,
+    stamp: ?DiskState = null,
     generation: u64 = 0,
 
     fn create(a: Alloc, w: *Window) !*Document {
@@ -171,7 +193,7 @@ const Window = struct {
         at: usize,
         continued: bool = false,
         rename: bool = false,
-        name_stamp: ?Stamp = null,
+        name_stamp: ?DiskState = null,
         file_crlf: ?bool = null,
         before: Str,
         after: Buffer,
@@ -190,6 +212,28 @@ const Window = struct {
     fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
         w.join_next = false;
         return w.replaceFrom(h, where, data, 'K');
+    }
+    // Coalesce the current keyboard run in history, while publishing
+    // each insertion or erase separately to 9P event readers and Zerox.
+    fn typedReplace(w: *Window, h: *Host, where: Range, data: Str, extend: bool) !void {
+        const d = w.doc;
+        if (extend and d.revision != 0 and d.revision == d.changes.items.len and d.saved_revision != d.revision) {
+            const c = &d.changes.items[d.revision - 1];
+            if (!c.rename and c.at <= where.start and c.at + c.after.items.len == where.end) {
+                const retained = where.start - c.at;
+                try c.after.ensureTotalCapacity(h.a, retained + data.len);
+                try w.editFrom(h, where, data, 'K');
+                c.after.shrinkRetainingCapacity(retained);
+                c.after.appendSliceAssumeCapacity(data);
+                if (c.after.items.len == 0 and c.before.len == 0) {
+                    d.changes.pop().?.free(h.a);
+                    d.revision -= 1;
+                    d.dirty = d.saved_revision != d.revision;
+                }
+                return;
+            }
+        }
+        try w.replace(h, where, data);
     }
     fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
         if (where.start == where.end and data.len == 0) return;
@@ -221,16 +265,6 @@ const Window = struct {
         while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(h.a);
         const continued = w.join_next and w.doc.revision > 0 and w.doc.saved_revision != w.doc.revision;
         w.join_next = false;
-        if (w.doc.revision >= 1024 and !continued) {
-            // Trim only on an undo boundary. A long nomark batch must
-            // remain reversible even if it spans the history limit.
-            var discard: usize = 1;
-            while (discard < w.doc.revision and w.doc.changes.items[discard].continued) discard += 1;
-            for (w.doc.changes.items[0..discard]) |c| c.free(h.a);
-            w.doc.changes.replaceRangeAssumeCapacity(0, discard, &.{});
-            w.doc.revision -= discard;
-            if (w.doc.saved_revision) |n| w.doc.saved_revision = if (n < discard) null else n - discard;
-        }
         w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name });
         w.doc.revision += 1;
     }
@@ -248,8 +282,7 @@ const Window = struct {
                 w.doc.warned = false;
             } else {
                 try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
-                const pos = c.at + to.len;
-                w.dot = .{ .start = pos, .end = pos };
+                w.dot = .{ .start = c.at, .end = c.at + to.len };
             }
             if (c.file_crlf) |crlf| {
                 w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1].file_crlf = w.doc.crlf;
@@ -456,7 +489,7 @@ const Window = struct {
     }
     fn scratch(w: *Window) bool {
         const name = w.tag.items[0..w.name_len];
-        return std.mem.endsWith(u8, name, "/guide") or std.mem.endsWith(u8, name, "+Errors");
+        return (eq(std.fs.path.basename(name), "guide") and std.fs.path.dirname(name) != null) or std.mem.endsWith(u8, name, "+Errors");
     }
     fn modified(w: *Window) bool {
         return w.doc.dirty and !w.isdir and !w.scratch();
@@ -490,15 +523,40 @@ const Window = struct {
         // Preserve raw 9P offsets. Only newly typed or pasted newlines
         // follow the file's first line ending.
         w.doc.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
-        w.doc.stamp = before;
+        w.doc.stamp = .init(before, contents);
         w.doc.resetViews();
     }
     fn putFile(w: *Window, h: *Host) !void {
-        const name = try w.path();
-        w.doc.stamp = try Stamp.save(h.io, name, w.doc.stamp, w.doc.body.items);
-        w.doc.warned = false;
-        w.doc.dirty = false;
-        w.doc.saved_revision = w.doc.revision;
+        return w.saveFile(h, try w.path(), false);
+    }
+    fn saveFile(w: *Window, h: *Host, name: Str, automatic: bool) !void {
+        const same = eq(name, w.tag.items[0..w.name_len]);
+        const disk = Stamp.get(h.io, name);
+        if (disk == null and automatic) {
+            try h.warn("no auto-Put of {s}: No such file or directory\n", .{name});
+            return;
+        }
+        if (same) if (disk) |now| {
+            const prev = w.doc.stamp;
+            if (prev == null or (!std.meta.eql(prev.?.stamp, now) and !prev.?.sameContents(h, name, now))) {
+                // A repeated Put acknowledges just this version. Stamp.save
+                // rechecks the opened handle before writing any bytes.
+                w.doc.stamp = .{ .stamp = now, .digest = null };
+                if (prev == null) {
+                    try h.warn("{s} not written; file already exists\n", .{name});
+                    return error.PathAlreadyExists;
+                }
+                try h.warn("{s} modified since last read\n", .{name});
+                return error.FileChanged;
+            }
+        };
+        const saved = try Stamp.save(h.io, name, disk, w.doc.body.items);
+        if (same) {
+            w.doc.stamp = .init(saved, w.doc.body.items);
+            w.doc.warned = false;
+            w.doc.dirty = false;
+            w.doc.saved_revision = w.doc.revision;
+        }
         h.logWindow(w, "put");
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
@@ -742,6 +800,7 @@ const Host = struct {
     error_window: ?u32 = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
+    click_focus: bool = false,
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
@@ -926,6 +985,11 @@ const Host = struct {
             }
         }
         for (state.headers, 0..) |text, i| if (text) |value| try h.headers[i].init(h.a, value);
+    }
+    fn warn(h: *Host, comptime format: Str, args: anytype) !void {
+        const message = try std.fmt.allocPrint(h.a, format, args);
+        defer h.a.free(message);
+        try h.output(0, message);
     }
     fn output(h: *Host, source: u32, bytes: Str) !void {
         if (bytes.len == 0) return;
@@ -1455,6 +1519,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         if (eq(arg, "--")) break;
         for (arg[1..], 2..) |flag, next| switch (flag) {
             'a' => h.autoindent = true,
+            'b' => h.click_focus = true,
             'r' => h.reverse_scroll = true,
             'c', 'W', 'f', 'F', 'l' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
@@ -1577,6 +1642,7 @@ const View = struct {
     top: i32,
     target: Image,
     warp: ?draw.Point = null,
+    pointer: ?draw.Point = null,
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
@@ -2318,11 +2384,18 @@ const View = struct {
         if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
         if (eq(cmd, "Newcol")) return v.addColumn();
         if (eq(cmd, "Putall")) {
-            for (v.host.windows.items) |other| if (!other.deleted and other.doc.dirty) {
-                other.putFile(v.host) catch |err| {
-                    v.warning = @errorName(err);
+            // Warnings can add a window. Visit each document just once,
+            // so a second view cannot confirm a refused Put in this pass.
+            var seen: std.AutoHashMapUnmanaged(*Document, void) = .empty;
+            defer seen.deinit(v.host.a);
+            for (0..v.host.windows.items.len) |i| {
+                const other = v.host.windows.items[i];
+                if (other.deleted or other.name_len == 0 or other.readers != 0 or !other.modified()) continue;
+                if ((try seen.getOrPut(v.host.a, other.doc)).found_existing) continue;
+                other.saveFile(v.host, try other.path(), true) catch |err| {
+                    if (err != error.FileChanged and err != error.PathAlreadyExists) v.warning = @errorName(err);
                 };
-            };
+            }
             return;
         }
         if (eq(cmd, "Exit")) {
@@ -2886,10 +2959,10 @@ const View = struct {
             if (same and whole) return w.putFile(h);
             // A new target has no trusted file identity. An export must
             // not replace an unrelated existing file or mark the source clean.
-            const stamp = try Stamp.save(h.io, path, if (same) w.doc.stamp else null, w.doc.body.items[where.start..where.end]);
+            const stamp = try Stamp.save(h.io, path, if (same and w.doc.stamp != null) w.doc.stamp.?.stamp else null, w.doc.body.items[where.start..where.end]);
             if (w.name_len == 0) try w.changeName(h, path);
             if (eq(w.tag.items[0..w.name_len], path)) {
-                w.doc.stamp = stamp;
+                w.doc.stamp = .init(stamp, w.doc.body.items);
                 w.doc.dirty = !whole;
                 w.doc.warned = false;
                 w.doc.saved_revision = if (whole) w.doc.revision else null;
@@ -2921,7 +2994,7 @@ const View = struct {
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         if (whole and (same or rename)) {
             if (rename or where.end != 0 or contents.len != 0) w.doc.changes.items[w.doc.revision - 1].file_crlf = w.doc.crlf;
-            w.doc.stamp = stamp;
+            w.doc.stamp = .init(stamp, w.doc.body.items);
             w.doc.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
             w.doc.dirty = n != raw.len;
             w.doc.warned = false;
@@ -3136,16 +3209,16 @@ const View = struct {
     fn cursorRight(text: Str, pos: usize) usize {
         return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else advance(text, pos, 1);
     }
-    fn insertBreak(v: *View, w: *Window, where: Range) !void {
+    fn insertBreak(v: *View, w: *Window, where: Range, extend: bool) !void {
         const linebreak: Str = if (w.doc.crlf) "\r\n" else "\n";
-        if (!(w.indent orelse v.host.autoindent)) return w.replace(v.host, where, linebreak);
+        if (!(w.indent orelse v.host.autoindent)) return w.typedReplace(v.host, where, linebreak, extend);
         const before = w.doc.body.items[0..where.start];
         const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
         var end = start;
         while (end < before.len and (before[end] == ' ' or before[end] == '\t')) end += 1;
         const data = try std.mem.concat(v.host.a, u8, &.{ linebreak, before[start..end] });
         defer v.host.a.free(data);
-        try w.replace(v.host, where, data);
+        try w.typedReplace(v.host, where, data, extend);
     }
     fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
         if (!w.doc.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
@@ -3263,6 +3336,49 @@ const View = struct {
         const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
         w.origin = advance(w.doc.body.items, w.origin, n);
     }
+    // rowtype chooses a Text at key time. Pointer motion changes neither
+    // the selection nor the keyboard insertion point within that Text.
+    fn typeKey(v: *View, k: u32) !void {
+        if (v.prompt != .none or v.host.click_focus) return v.key(k);
+        const point = v.pointer orelse return v.key(k);
+        if (!draw.ptinrect(point, v.target.r)) return;
+        if (point.y < v.headerHeight(0)) {
+            if (point.x < gutter) return;
+            v.focusHeader(0);
+        } else {
+            if (v.ncol == 0) return;
+            const i = v.hitColumn(point.x);
+            const pane_rect = v.pane(i);
+            if (point.x >= pane_rect.max.x) return;
+            if (point.y < v.bodyTop(i)) {
+                if (point.x < pane_rect.min.x + gutter) return;
+                v.focusHeader(1 + v.columnAt(i));
+            } else {
+                const w = v.paneWindow(i, point.y) orelse return;
+                const r = v.slot(i, w);
+                if (!draw.ptinrect(point, r)) return;
+                const tag_hit = point.y < r.min.y + v.fileHeight(w);
+                if (tag_hit and point.x < r.min.x + gutter) return;
+                if (v.focus != w.id) v.activate(w.id);
+                if (tag_hit and (!v.tagging or v.header != null)) {
+                    v.cursor = w.tag_dot.end;
+                    v.tag_anchor = w.tag_dot.start;
+                }
+                v.tagging = tag_hit;
+                v.header = null;
+            }
+        }
+        return v.key(k);
+    }
+    fn focusHeader(v: *View, index: usize) void {
+        if (v.tagging and v.header == index) return;
+        v.typed = null;
+        v.tagging = true;
+        v.header = index;
+        const dot = v.host.headers[index].dot;
+        v.cursor = dot.end;
+        v.tag_anchor = dot.start;
+    }
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         v.sweep = null;
@@ -3297,9 +3413,9 @@ const View = struct {
                 start = t.span.start;
             }
         }
-        if (v.tagging) try v.editEntry(w, k) else try v.bodyKey(w, k);
+        if (v.tagging) try v.editEntry(w, k) else try v.bodyKey(w, k, start < dot.start);
         switch (k) {
-            6, 8, 9, 10, 21, 23, 32...126, 127, 0xa0...0xefff, 0xf014, 0x10000...0x10ffff => {
+            8, 9, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
                     v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len };
             },
@@ -3309,7 +3425,7 @@ const View = struct {
     fn typingText(v: *View, w: *Window) Str {
         return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.tag.items else w.doc.body.items;
     }
-    fn bodyKey(v: *View, w: *Window, k: u32) !void {
+    fn bodyKey(v: *View, w: *Window, k: u32, extend: bool) !void {
         const text = w.doc.body.items;
         var where = w.dot;
         var buf: [4]u8 = undefined;
@@ -3348,8 +3464,7 @@ const View = struct {
             19, 0xf100 + 's' => {
                 if (w.name_len == 0) return v.requestEntry(.put, "");
                 w.putFile(v.host) catch |err| {
-                    v.warning = @errorName(err);
-                    std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
+                    if (err != error.FileChanged and err != error.PathAlreadyExists) v.warning = @errorName(err);
                 };
                 return;
             },
@@ -3377,7 +3492,7 @@ const View = struct {
                 };
                 w.dot = .{ .start = pos, .end = pos };
             },
-            10 => try v.insertBreak(w, where),
+            10 => try v.insertBreak(w, where, extend),
             8, 127, 21, 23, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (k == 8 or k == 127) {
                     if (where.start == where.end) {
@@ -3386,7 +3501,7 @@ const View = struct {
                 } else if (k == 21 or k == 23) {
                     if (where.start == where.end) where.start = @max(@min(where.start, w.origin), eraseStart(text, where.start, k));
                 } else try @import("utf.zig").write(&writer, @intCast(k));
-                try w.replace(v.host, where, writer.buffered());
+                try w.typedReplace(v.host, where, writer.buffered(), extend);
             },
             else => return,
         }
@@ -3775,6 +3890,7 @@ const View = struct {
             v.chord = false;
             return;
         }
+        v.pointer = draw.Pt(event.x, event.y);
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
@@ -3938,7 +4054,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             switch (event) {
                 .key => |k| {
-                    try view.key(k);
+                    try view.typeKey(k);
                     repaint = true;
                 },
                 .mouse => |m| {
@@ -3986,6 +4102,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         if (repaint) try x.present(view.target);
         if (view.warp) |pt| {
             view.warp = null;
+            view.pointer = pt;
             x.warp(pt);
         }
         repaint = false;
@@ -4305,7 +4422,7 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try v.key(8);
     try t.expectEqualStrings("a  β", w.doc.body.items);
     try v.key(26);
-    try v.key(0xf011);
+    try t.expectEqualStrings("\r\n", w.doc.body.items[w.dot.start..w.dot.end]);
     try t.expectEqual(1, w.dot.start);
     var f = try v.bodyFrame(w, v.bodyArea(0, w));
     defer f.deinit();
@@ -6286,4 +6403,138 @@ test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire onl
         try t.expectEqualStrings(if (cancel) "" else "NoCommandEnvironment", v.warning);
         try t.expectEqual(0, h.windows.items.len);
     }
+}
+
+test "Acme keyboard follows the pointer across text objects unless -b is set" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    v.ncol = 2;
+    const first = try v.newWindow();
+    v.selected = 1;
+    const second = try v.newWindow();
+    const y = 3 * v.top + 4;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 0 });
+    try v.typeKey('a');
+    try t.expectEqualStrings("a", first.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y - v.top, .time = 1 });
+    try v.typeKey('t');
+    try t.expect(std.mem.endsWith(u8, second.tag.items, "t"));
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y, .time = 2 });
+    try v.typeKey('b');
+    try t.expectEqualStrings("b", second.doc.body.items);
+    h.click_focus = true;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 3 });
+    try v.typeKey('c');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    h.click_focus = false;
+    try v.mouse(.{ .buttons = 0, .x = 5, .y = y - v.top, .time = 4 });
+    try v.typeKey('x');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = 5, .time = 5 });
+    try v.typeKey('r');
+    try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "r"));
+}
+
+test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    w.readers = 1;
+    for ("abcd\nxy") |ch| try v.key(ch);
+    try v.key(8);
+    try v.key('β');
+    try t.expectEqual(2, w.doc.revision);
+    try t.expect(std.mem.find(u8, w.events.items, "KD6 7") != null);
+    try v.key(26);
+    try t.expectEqualStrings("abcd\n", w.doc.body.items);
+    try v.key(25);
+    try t.expectEqualStrings("xβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('k');
+    try v.key(26);
+    try t.expectEqualStrings("xβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    try v.key(26);
+    try t.expect(!w.doc.dirty);
+    try v.key('x');
+    try v.key(8);
+    try t.expect(!w.doc.dirty);
+    w.readers = 0;
+    for (0..1025) |_| try w.replace(&h, zero, "x");
+    for (0..1025) |_| try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
+}
+
+
+test "Put confirms only the last observed disk version, accepts touches and recreates a removed file" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "disk" });
+    const w = try h.create(path);
+    try w.write(&h, .body, "local");
+    try t.expectError(error.PathAlreadyExists, w.putFile(&h));
+    try w.putFile(&h);
+    w.doc.stamp.?.stamp.mtime -= 1;
+    try w.write(&h, .body, "!");
+    try w.putFile(&h);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external" });
+    try t.expectError(error.FileChanged, w.putFile(&h));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external again" });
+    try t.expectError(error.FileChanged, w.putFile(&h));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("external again", try tmp.dir.readFile(t.io, "file", &buf));
+    try w.putFile(&h);
+    try t.expectEqualStrings("local!", try tmp.dir.readFile(t.io, "file", &buf));
+    try tmp.dir.deleteFile(t.io, "file");
+    try w.putFile(&h);
+    try t.expectEqualStrings("local!", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Putall skips absent, guide and event-client files and cannot acknowledge its own warning" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    for ([_]Str{ "guide", "client", "file", "changed", "missing" }) |file| {
+        const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, file });
+        defer a.free(path);
+        const w = try h.create(path);
+        if (!eq(file, "missing")) {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "disk" });
+            try w.getFile(&h);
+        }
+        if (eq(file, "client")) w.readers = 1;
+        try w.write(&h, .body, "!");
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "changed", .data = "external" });
+    _ = try h.zerox(h.get(4).?);
+    try v.execute(h.get(1).?, "Putall");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("disk!", try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expectEqualStrings("disk", try tmp.dir.readFile(t.io, "guide", &buf));
+    try t.expectEqualStrings("disk", try tmp.dir.readFile(t.io, "client", &buf));
+    try t.expectEqualStrings("external", try tmp.dir.readFile(t.io, "changed", &buf));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "missing", .{}));
 }

@@ -623,8 +623,13 @@ const Manager = struct {
             6 => m.restore(null),
             7 => m.exit = true,
             8 => {
-                m.switchTo(0);
-                m.tile(host);
+                // Keep this process and its job object alive across restart.
+                // Rebuild monitor geometry and frames without moving clients.
+                m.cancel();
+                ui.cancel(host);
+                placeDesktop(host);
+                m.refresh();
+                for (m.clients.items) |c| c.repaint();
             },
             101...112 => m.switchTo(@intCast(id - 101)),
             201...65535 => if (id - 201 < m.hidden.items.len) m.restore(m.hidden.items[id - 201]),
