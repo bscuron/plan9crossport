@@ -710,3 +710,12 @@ compare troff
 compare nroff
 printf '.pl 5\n.de XX\nHello \\\\$1.\n..\n.XX reader\n.nr X 4\nValue \\nX\n.sp\nEnd\n' > "$tmp/input"
 compare troff -N
+printf 'P3\n3 2\n255\n255 0 0 0 255 0 0 0 255 10 20 30 40 50 60 70 80 90\n' > "$tmp/input"
+"$nine" ppm -t < "$tmp/input" > "$tmp/lines"
+"$nine" topng -c sample -g 0.5 < "$tmp/lines" > "$tmp/input"
+compare png -9
+compare png -k9
+compare png -t
+compare png -ce
+"$nine" png -t < "$tmp/input" > "$tmp/got"
+cmp "$tmp/lines" "$tmp/got"
