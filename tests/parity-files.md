@@ -202,3 +202,18 @@ first three operations by button 2 on the port. The drag selects
 each command in the document and excludes those command lines from
 the edit. One nested operation can run against multiple ordered ranges.
 Mixing separate file or shell commands within a group remains open.
+
+For CMD-41 and CMD-42, open file and second with one and two on their
+first lines. Put xx and a newline in source. Sweep
+`Edit X/file|second/ 1r source` with button 2. The original replaced
+both first lines and set both dirty bits. The old port reported an
+error. The new port stages the reads relative to each file, then
+applies them in the same undo group. A missing source in the second
+directory leaves the first file untouched.
+
+Sweep `Edit X/file|second/ 1|tr a-z A-Z` over two files with one and
+two on their first lines. The reference returned ONE and TWO, then
+restored both on a single Undo. The old port opened +Errors. The new
+port runs each filter with its own winid and directory, checks that
+both inputs are still current and applies the results together.
+`tests/acme-edit.py` drives both cases with button 2 and verifies Redo.

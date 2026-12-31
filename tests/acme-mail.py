@@ -34,6 +34,46 @@ with fixture["private_display"](root) as (screen, env, cwd):
         return sp.check_output([bin_dir / "9p", "read", "acme/" + leaf],
                                cwd=cwd, env=env, timeout=4).decode()
 
+    def test_watcher():
+        (cwd / "rules").write_text("plumb to seemail\n")
+        start("plumber", "-f", "-p", "rules")
+        wait_for((Path(env["NAMESPACE"]) / "plumb").is_socket, "private plumber")
+        start("upas/fs", "-p", "-S", "silent", "-f", "inbox")
+        wait_for((Path(env["NAMESPACE"]) / "silent").is_socket, "non-polling mailbox")
+        mail = start("9", "Mail")
+        wait_for(lambda: "Mail/mbox/" in read("index"), "missing mailbox")
+        wait_for(lambda: read("2/body").startswith("2/"), "mailbox startup")
+        reader = sp.Popen([bin_dir / "9p", "read", "plumb/seemail"], env=env,
+                          cwd=cwd, stdout=sp.PIPE)
+        processes.append(reader)
+        first = (cwd / "inbox").read_bytes()
+        second = first[first.index(b"From joe", 1):]
+        added = second.replace(b"Demo 2", b"Demo 3").replace(b"sample 2", b"sample 3")
+        with (cwd / "inbox").open("ab") as inbox:
+            inbox.write(added)
+
+        def notice(kind, number, raw):
+            check(select.select([reader.stdout], [], [], 22)[0], f"no {kind} notice")
+            frame = reader.stdout.read1(4096).decode()
+            attrs = ("filetype=mail sender='New User <joe@example.invalid>' "
+                     f"length={len(raw)} mailtype={kind} date='Mon Jan 02 01:02:03 UTC 2006' "
+                     f"digest={hashlib.sha1(raw).hexdigest()}")
+            check(frame == f"mailfs\nseemail\n/mail/fs\ntext\n{attrs}\n15\n/mail/fs/mbox/{number}",
+                  f"unexpected notification {frame!r}")
+
+        notice("new", 3, added)
+        wait_for(lambda: read("2/body").startswith("3/"), "new message did not reach Mail")
+        quiet = sp.check_output([bin_dir / "9p", "ls", "silent/mbox"], cwd=cwd, env=env)
+        check(b"3" not in quiet, "-p did not disable polling")
+        sp.run([bin_dir / "9p", "write", "mail/ctl"], cwd=cwd, env=env,
+               input=b"delete mbox 2", timeout=4, check=True)
+        notice("delete", 2, second)
+        wait_for(lambda: "2/" not in read("2/body"), "deletion did not reach Mail")
+        check((cwd / "inbox").read_bytes() == first[:-len(second)] + added,
+              "unrelated messages changed")
+        check(mail.poll() is None, "Mail exited")
+        print("Automatic private delivery, removal and disabled polling passed")
+
     def test_plumbing():
         (cwd / "rules").write_text("plumb to seemail\nplumb to showmail\nplumb to sendmail\nplumb to image\n")
         start("plumber", "-f", "-p", "rules")
@@ -115,15 +155,29 @@ with fixture["private_display"](root) as (screen, env, cwd):
         check("2/" in read("2/body"), "stale digest removed message")
         check((cwd / "inbox").read_bytes() == original + mixed, "plumber changed mailbox")
         check(mail.poll() is None, "Mail exited")
-        # Removing a menu line leaves the index dirty, as in Mail.
-        sp.run([bin_dir / "9p", "write", "acme/2/ctl"], input=b"clean\n",
+        # Mail closes clean children first and leaves an unsaved draft
+        # open until Del is explicitly repeated.
+        sp.run([bin_dir / "9p", "write", "acme/4/body"], input=b"not sent\n",
                cwd=cwd, env=env, check=True, timeout=4)
+        draft = read("4/body")
         time.sleep(.2)
         shot = screen.snapshot("shutdown")
         tops = [y for y in range(22, 600) if shot.color(775, y) == "ffffea"
                 and shot.color(775, y-1) != "ffffea"]
         screen.click(2, 16 + (read("2/tag").index("Del") + 1) * 9, tops[1]-9)
+        wait_for(lambda: "+Errors" in read("index") and "Mail/mbox/3/" not in read("index"),
+                 "Del did not close the clean message or warn for the dirty draft")
+        check(mail.poll() is None and read("4/body") == draft, "Del discarded unsent draft")
+        sp.run([bin_dir / "9p", "write", "acme/2/ctl"], input=b"show\n",
+               cwd=cwd, env=env, check=True, timeout=4)
+        time.sleep(.25)
+        shot = screen.snapshot("warned")
+        # Acme can collapse the fixture to its tag when +Errors opens.
+        tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
+                and shot.color(775, y-1) != "eaffff"]
+        screen.click(2, 16 + (read("2/tag").index("Del") + 1) * 9, tags[1]+7)
         check(mail.wait(timeout=5) == 0, "Mail did not stop its plumber subscribers")
+        check("Mail/mbox/" not in read("index"), "Mail left windows open after repeated Del")
         print("Private Mail plumb notifications, multipart display and unsent draft passed")
 
     try:
@@ -136,6 +190,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "watch":
+            test_watcher()
+            sys.exit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "plumb":
             test_plumbing()
             sys.exit(0)
@@ -148,7 +205,9 @@ with fixture["private_display"](root) as (screen, env, cwd):
         recorder.chmod(0o700)
         if mode != "unconfigured":
             env["PLAN9_MAIL_MARSHAL"] = str(recorder)
-        mail = start("9", "Mail")
+        archive = cwd / "outgoing"
+        archive.write_bytes(b"original\n")
+        mail = start("9", "Mail", "-o", str(archive))
         env.pop("PLAN9_MAIL_MARSHAL", None)
         wait_for(lambda: "Mail/mbox/" in read("index"), "missing mailbox")
         expected = "".join(f"{i}/\tNew User <joe@example.invalid>\tMon 02 Jan 2006 \n\tDemo {i}\n"
@@ -197,7 +256,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
             screen.click(2, 16 + (read(number + "/tag").index("Del") + 1)*9, y-9)
             wait_for(lambda: name not in read("index"), "Del did not close " + name)
 
-        write("4/body", b"hello offline")
+        write("4/body", b"hello offline\nFrom some line")
         draft = read("4/body")
         y = bottom("post")
         screen.click(2, 16 + (read("4/tag").index("Post") + 2)*9, y-9)
@@ -209,6 +268,7 @@ with fixture["private_display"](root) as (screen, env, cwd):
                   "failed Post changed the draft")
             check(read("2/body") == saved, "failed Post marked the original")
             check((cwd / "input").exists() == (mode == "reject"), "wrong recorder invocation")
+            check(archive.read_bytes() == b"original\n", "failed Post wrote an archive copy")
             print("Mail Post retained the draft with helper mode", mode)
             raise SystemExit(0)
         wait_for(lambda: "Reply1-R " in read("4/tag"), "Post did not rename the draft")
@@ -218,7 +278,15 @@ with fixture["private_display"](root) as (screen, env, cwd):
         check((cwd / "args").read_text().splitlines() ==
               ["-8", "-R", "Mail/mbox/2/", "-A", "Mail/mbox/2/raw"], "marshal arguments")
         check((cwd / "input").read_bytes() ==
-              b"To: joe@example.invalid\nSubject: Re: Demo 2\n\nhello offline\n\n", "marshal stdin")
+              b"To: joe@example.invalid\nSubject: Re: Demo 2\n\nhello offline\nFrom some line\n\n", "marshal stdin")
+        lines = archive.read_text().splitlines(keepends=True)
+        check(lines[0] == "original\n" and lines[1].startswith("From rio "), "outgoing envelope")
+        date = lines[1][len("From rio "):]
+        check("".join(lines[2:]) == (
+            "From: rio\nDate: " + date + "Include: Mail/mbox/2/raw\n"
+            'Content-Type: text/plain; charset="UTF-8"\nContent-Transfer-Encoding: 8bit\n'
+            "To: joe@example.invalid\nSubject: Re: Demo 2\n\nhello offline\n From some line\n\n"
+            "=====> Include: Mail/mbox/2/raw\n\n"), "incorrect outgoing copy")
         saved = saved.replace("[saved]", "[saved]\t[replied]")
         wait_for(lambda: read("2/body") == saved, "Post did not mark the original")
         close_window("4", "Mail/mbox/Reply1")

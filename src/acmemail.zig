@@ -170,6 +170,7 @@ const App = struct {
     message_arena: std.heap.ArenaAllocator,
     env: *const std.process.Environ.Map,
     service: Str,
+    outgoing: ?Str,
     short: u8,
     mail_address: Str,
     plumber: Str,
@@ -177,9 +178,13 @@ const App = struct {
     mailbox_name: Str,
     next: std.atomic.Value(u32) = .init(1),
     group: Io.Group = .init,
+    children: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    warned: bool = false,
+    closing: bool = false,
 
     fn window(app: *App, w: *acme.Window, a: Alloc, name: Str, tag: Str, body: Str) !void {
         try w.connect(app.io, app.address, app.user, null);
+        w.session.client.quiet = true;
         errdefer w.close(app.io);
         errdefer w.ctl("delete\n") catch {};
         try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{name}));
@@ -276,6 +281,7 @@ const App = struct {
                 const event = plumb.Message.unpack(arena.allocator(), &rest) catch |err| if (err == error.Incomplete) break else return;
                 try app.mutex.lock(app.io);
                 defer app.mutex.unlock(app.io);
+                if (app.closing) return;
                 app.notification(arena.allocator(), port, event) catch |err| {
                     if (err == error.Canceled) return error.Canceled;
                     std.debug.print("Mail: {s}: {s}\n", .{ @tagName(port), @errorName(err) });
@@ -300,11 +306,14 @@ const App = struct {
             // a separate user action, including for a configured marshal.
             return app.draft(a, null, "Mail", event.data, event.attrs.items);
         }
-        if (!std.mem.startsWith(u8, event.data, app.name)) return;
-        const component = std.mem.sliceTo(event.data[app.name.len..], '/');
+        const prefix = if (std.mem.startsWith(u8, event.data, app.name)) app.name else try std.fmt.allocPrint(a, "/mail/fs/{s}/", .{app.mailbox_name});
+        if (!std.mem.startsWith(u8, event.data, prefix)) return;
+        const component = std.mem.sliceTo(event.data[prefix.len..], '/');
         const id = std.fmt.parseInt(usize, component, 10) catch return;
         const digest = event.lookup("digest") orelse "";
-        const target = if (digest.len == 0) stateById(app.states, id) else blk: {
+        const exact = stateById(app.states, id);
+        const target = if (digest.len == 0 or (exact != null and matches(exact.?.message, digest))) exact else blk: {
+            if (port == .seemail) break :blk null;
             for (app.states) |*st| if (!st.removed and matches(st.message, digest)) break :blk st;
             break :blk null;
         };
@@ -312,7 +321,7 @@ const App = struct {
             if (target) |state| {
                 const already_open = state.opened;
                 try app.show(state);
-                const path = std.mem.trim(u8, event.data[app.name.len + component.len ..], "/");
+                const path = std.mem.trim(u8, event.data[prefix.len + component.len ..], "/");
                 if (already_open or path.len != 0) _ = try app.viewer(a, state.message, path);
             }
             return;
@@ -324,6 +333,7 @@ const App = struct {
             // The service has already removed this message. Never send a
             // delete to the service in response to a plumber notification.
             const state = target orelse return;
+            if (state.marked) return; // Keep conflicting marks for explicit review.
             const text = try app.boxText(a, "body");
             if (row(text, state.message.remote_id.?)) |r| try app.change(text, r.start, r.end, "");
             state.marked = false;
@@ -485,6 +495,7 @@ const App = struct {
         if (std.mem.startsWith(u8, text[r.start..], deleted) != enabled)
             try app.change(text, r.start, if (enabled) r.start else r.start + deleted.len, if (enabled) deleted else "");
         state.marked = enabled;
+        app.warned = false;
     }
     fn save(app: *App, a: Alloc, state: *State, target: Str) !void {
         const dest = if (target.len == 0) "stored" else target;
@@ -600,10 +611,16 @@ const App = struct {
         {
             try app.mutex.lock(app.io);
             defer app.mutex.unlock(app.io);
+            if (app.closing) {
+                try w.ctl("del\n");
+                return;
+            }
+            try app.children.put(app.allocator, w.id, {});
             if (stateById(app.states, id)) |item| {
                 if (eq(item.message.raw, raw)) item.window_id = w.id;
             }
         }
+        defer app.unregister(w.id);
         try app.serve(&w, m, null);
     }
     fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str, attrs: []const plumb.Attribute) !void {
@@ -650,6 +667,8 @@ const App = struct {
         const owned = try app.allocator.dupe(u8, name);
         errdefer app.allocator.free(owned);
         const info = Draft{ .name = owned, .reply = if (m) |msg| msg.remote_id else null };
+        try app.children.put(app.allocator, w.id, {});
+        errdefer _ = app.children.remove(w.id);
         try app.group.concurrent(app.io, handleDraft, .{ app, w, info });
     }
     const Draft = struct { name: Str, reply: ?usize };
@@ -657,6 +676,7 @@ const App = struct {
         defer app.allocator.free(info.name);
         defer app.allocator.destroy(w);
         defer w.close(app.io);
+        defer app.unregister(w.id);
         app.serve(w, null, info) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             std.debug.print("Mail: {s}\n", .{@errorName(err)});
@@ -669,7 +689,7 @@ const App = struct {
         var snapshot = Io.Writer.Allocating.init(a);
         try w.read("body", &snapshot.writer);
         const source = if (draft_info.reply) |id| try std.fmt.allocPrint(a, "{s}{d}/", .{ app.name, id }) else null;
-        @import("mailpost.zig").run(app.io, a, app.env, source, snapshot.written()) catch |err| {
+        const sent = @import("mailpost.zig").run(app.io, a, app.env, source, snapshot.written()) catch |err| {
             const why: Str = switch (err) {
                 error.Canceled => return error.Canceled,
                 error.DeliveryUnavailable => "delivery is unavailable",
@@ -679,6 +699,11 @@ const App = struct {
                 else => "marshal failed",
             };
             return w.write("errors", try std.fmt.allocPrint(a, "Mail: {s}. Draft kept open.\n", .{why}));
+        };
+        // A local archiving failure must never invite a duplicate Post.
+        if (app.outgoing) |path| sent.archive(app.io, a, app.env, app.user, path) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            try w.write("errors", "Mail: Post succeeded but the outgoing copy could not be saved\n");
         };
         var current = Io.Writer.Allocating.init(a);
         try w.read("body", &current.writer);
@@ -697,6 +722,49 @@ const App = struct {
         for (app.states) |item| if (item.marked) return;
         try app.box.ctl("clean\n");
     }
+    fn unregister(app: *App, id: u32) void {
+        app.mutex.lockUncancelable(app.io);
+        defer app.mutex.unlock(app.io);
+        _ = app.children.remove(id);
+    }
+
+    // Each event reader owns its connection. Use a separate ctl fid for
+    // Del so blocked readers see their window closing and release it.
+    fn closeChildren(app: *App) !bool {
+        var ok = true;
+        for (app.states) |st| if (!st.removed and st.opened and st.window_id == null) return false;
+        var it = app.children.keyIterator();
+        while (it.next()) |id| {
+            var child: acme.Window = undefined;
+            child.connect(app.io, app.address, app.user, id.*) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                ok = false;
+                continue;
+            };
+            defer child.close(app.io);
+            child.session.client.quiet = true;
+            child.ctl("del\n") catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                ok = false;
+            };
+        }
+        return ok;
+    }
+
+    fn closeMailbox(app: *App, w: *acme.Window) !bool {
+        if (!app.warned) for (app.states) |item| {
+            if (item.marked) {
+                try w.write("errors", "mail: mailbox not written\n");
+                app.warned = true;
+                return false;
+            }
+        };
+        if (!try app.closeChildren()) return false;
+        try w.ctl("delete\n");
+        app.closing = true;
+        return true;
+    }
+
     fn serve(app: *App, w: *acme.Window, m: ?*const Message, info: ?Draft) anyerror!void {
         const composing = info != null;
         var events = try acme.Events.open(w);
@@ -706,6 +774,7 @@ const App = struct {
             try w.write("tag", "fmt Look Post Undo");
         }
         while (events.next() catch |err| {
+            if (err == error.Remote and eq(w.session.client.remote_error, "deleted window")) return;
             // Io.Reader reports a canceled socket read as ReadFailed when
             // closing the mailbox cancels its outstanding window readers.
             if (w.session.input.err) |cause| {
@@ -745,6 +814,10 @@ const App = struct {
             }
             if (op == 'X' or op == 'x') {
                 if (eq(text, "Del") or eq(text, "Delete")) {
+                    if (m == null and !composing) {
+                        if (try app.closeMailbox(w)) return;
+                        continue;
+                    }
                     w.ctl(if (eq(text, "Del")) "del\n" else "delete\n") catch continue;
                     return;
                 }
@@ -800,15 +873,16 @@ const App = struct {
 
 pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, args: []const [:0]const u8) !u8 {
     var service: Str = "mail";
+    var outgoing: ?Str = null;
     var name: Str = "mbox";
     var short: u8 = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const opt = args[i];
-        if (eq(opt, "-s")) short = 1 else if (eq(opt, "-S")) short = 2 else if (eq(opt, "-n")) {
+        if (eq(opt, "-s")) short = 1 else if (eq(opt, "-S")) short = 2 else if (eq(opt, "-n") or eq(opt, "-o")) {
             i += 1;
             if (i == args.len) return error.Usage;
-            service = args[i];
+            if (eq(opt, "-n")) service = args[i] else outgoing = args[i];
         } else if (i + 1 == args.len and !std.mem.startsWith(u8, opt, "-")) name = opt else return error.Usage;
     }
     for ([_]Str{ service, name }) |part| if (!@import("post9p.zig").validName(part) or std.mem.findAny(u8, part, "\r\n!") != null) return error.BadServiceName;
@@ -820,6 +894,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         .message_arena = .init(gpa),
         .env = env,
         .service = service,
+        .outgoing = outgoing,
         .short = short,
         .io = io,
         .allocator = gpa,
@@ -833,6 +908,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, user: Str, a
         .control_path = try std.fmt.allocPrint(a, "{s}/ctl", .{name}),
     };
     defer app.message_arena.deinit();
+    defer app.children.deinit(gpa);
     // Subscribe before taking the initial snapshot, so deliveries during
     // the mailbox scan queue up at the plumber until the menu is ready.
     var subscriptions: [3]?*App.Session = @splat(null);

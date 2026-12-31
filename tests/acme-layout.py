@@ -164,6 +164,35 @@ def main(prefix):
         wait("clear-tag", lambda im: im.color(640, 79) == "8888cc"
              and screen.pointer_state()[:2] == (141, 69))
 
+    # A 9P client's first window uses the last column. A button 1
+    # selection gives the first column to the next two requests.
+    with acme(prefix, ["-W", "800x600", "-c2"], ["one"], "a\n"*60) as (screen, wait, ninep):
+        for number, point, boxes, order in [
+                (2, (495, 52), {0: [34], 480: [34]}, [1, 2]),
+                (3, (15, 340), {0: [34, 322], 480: [34]}, [1, 3, 2]),
+                (4, (15, 418), {0: [34, 322, 400], 480: [34]}, [1, 3, 4, 2])]:
+            if number == 3:
+                screen.click(1, 25, 55)
+            assert int(ninep("new/ctl").split()[0]) == number
+            ninep(f"{number}/body", b"b\n"*60)
+            positions(f"client-{number}", boxes, point, order)
+        ninep("3/ctl", b"delete\n")
+        wait("client-close", lambda im: tags(im) == [34, 322] and screen.pointer_state()[1] == 333)
+        assert [int(line.split()[0]) for line in ninep("index").splitlines()] == [1, 4, 2]
+
+    # cons and window/errors open distinct +Errors windows. Each one
+    # takes unused text lines at the bottom of the last column.
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one", "two"], "a\n"*2) as (screen, wait, ninep):
+        screen.click(1, 26, 55)
+        ninep("cons", b"first\n")
+        positions("cons", {0: [34, 82, 130]}, (15, 148), [1, 2, 3])
+        ninep("1/errors", b"second\n")
+        positions("errors", {0: [34, 82, 130, 163]}, (15, 181), [1, 2, 3, 4])
+        screen.move(26, 55)
+        ninep("cons", b"again\n")
+        assert ninep("3/body") == b"first\nagain\n"
+        positions("reuse", {0: [34, 82, 130, 163]}, (26, 55), [1, 2, 3, 4])
+
     # devdraw reads Xft.dpi only in the absence of explicit geometry.
     if shutil.which("xrdb"):
         for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),
@@ -201,7 +230,7 @@ def main(prefix):
             wait(f"look-{i}", lambda im: screen.pointer_state()[:2] == (20, y)
                  and im.color(1, thumb) == "ffffea" and im.color(1, thumb-1) != "ffffea")
 
-        # Console writes follow the end without moving focus to +Errors.
+        # Console writes follow the end of the +Errors window.
         for i, (data, thumb) in enumerate(((b"warning\n", 50), (b"second\n"*50, 503),
                                            (b"last\n", 496))):
             ninep("cons", data)

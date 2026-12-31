@@ -260,7 +260,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (rune limits, lib9 number parsing, dimension diagnostics, definition and prompt recovery. Very large powers and prefix overflow may differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
-| `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Local upas/fs snapshots, refresh, save and checked deletion of mbox messages. Nedmail browsing and offline drafts via marshal -o. Automatic change notifications, transport and advanced filters pending) |
+| `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Local upas/fs snapshots, refresh, save, checked deletion, polling and seemail notifications. Nedmail browsing and offline drafts via marshal -o. Transport, remote mailboxes and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, dated snapshots, merges, ordered path filters and incremental writes, unvac including incremental restore, vacfs over stdio or namespace, native mounts pending) |
 | `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and parallel writes, block deduplication probes and sparse restoration. disknfs and vnfs over loopback UDP with snapshot namespaces, nested mounts, live reconfiguration and disk refresh. vmount0 native read-only NFSv3 adapters for Linux, OpenBSD, FreeBSD and NetBSD. Linux, BSD and macOS mount-path discovery for vbackup. Kernel mount verification pending) |
@@ -292,7 +292,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libmach` | 74 | Partial (ELF, PE and Mach-O section lookup and embedded DWARF source lines. Other formats, register and stack APIs pending) |
 | `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Filled and outlined ellipses. Arcs and winding-rule polygon fills. Stroked lines and polylines with square, disc and arrow ends. Large coordinates and nonuniform source parity pending) |
 | `src/libmemlayer` | 13 | Partial (saved backgrounds, stacking, origin changes, hit testing and refresh callbacks on exposed regions. Callback layers still allocate full backing storage) |
-| `src/libmp` | 38 | Pending |
+| `src/libmp` | 38 | Partial (signed and unsigned conversion, byte order, base 10, 16, 32 and 64, basic arithmetic, comparisons and shifts. Low-level vector APIs, number theory and other routines pending) |
 | `src/libmux` | 6 | Partial (synchronous and polled tagged RPCs, cancellation and EOF. Dedicated I/O workers pending) |
 | `src/libndb` | 23 | Partial (tuple parser, relative includes, lookup, subnet inheritance, index writer. Linear scans, no DNS resolver or index reader) |
 | `src/libplumb` | 5 | Partial (message framing and attributes) |

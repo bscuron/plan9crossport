@@ -371,10 +371,12 @@ with tempfile.TemporaryDirectory() as root:
                        input=b"font /mnt/font/Fixed/24/font\n",check=True)
         custom,tab=ctl()
         assert custom==b"/mnt/font/Fixed/24/font" and int(tab)>45,(custom,tab)
-        # Showing a distant selection in a different file must leave the
-        # current typing focus alone. Click to select that file explicitly.
+        # Creation focuses the new window. Select the first file again
+        # to verify a later show does not redirect typing.
         target=subprocess.check_output([sys.argv[1],"9p","read","acme/new/ctl"]).split()[0].decode()
         path="acme/"+target+"/"
+        subprocess.run([sys.argv[2],"focus","370","55"],check=True)
+        time.sleep(.2)
         lines=b"test\n"*200
         for leaf,data in (("body",lines),("addr",b"200"),("ctl",b"dot=addr\nshow\n")):
             subprocess.run([sys.argv[1],"9p","write",path+leaf],input=data,check=True)
@@ -406,6 +408,9 @@ with tempfile.TemporaryDirectory() as root:
         assert result,index
         output=subprocess.check_output([sys.argv[1],"9p","read","acme/"+result+"/body"])
         assert output==b"ready\n",output
+        # Creating +Errors takes click-to-type focus. Return to the client.
+        subprocess.run([sys.argv[2],"focus","20","120"],check=True)
+        time.sleep(.2)
         # Drive a real selection pipe through the command entry field.
         # Supply enough input to fill the child process's pipe buffer.
         data=b"abc\n"*50000

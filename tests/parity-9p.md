@@ -197,3 +197,32 @@ absent from the table is silently acknowledged. The test compares exit
 status and stderr. I also checked `plumber -fd` on both implementations.
 The Zig trace shows the 9P tags in its direct connection. The installed
 plumber logs remapped 9pserve tags and additional Fcall details.
+
+## Automatic local mailbox updates
+
+The installed tree has no upas/fs binary. I checked the 15-second poll,
+the `-p` switch and the seemail frame layout in the pinned upas/fs
+fs.c and mbox.c. `python3 tests/acme-mail.py zig-out watch` runs the Zig
+server on a synthetic mbox. It appends a message, checks every field of
+the resulting notification and waits for the new Mail row without using
+Get. A second server with polling disabled retains its old view. The
+test also deletes one entry through the private control file and checks
+the notification, menu and remaining bytes. The default notification
+prefix is /mail/fs. The -m option selects another prefix. The port can
+combine closely spaced changes into the difference between two snapshots.
+
+I passed `Mail -o` an existing temporary archive and set PLAN9 to a
+temporary tree with the recording stub as its only marshal. The installed
+Mail appends an mbox envelope, From and Date, Include lines, MIME headers,
+the outgoing message and attachment markers. A body line starting with
+From gains a space only in the archive. The Zig Mail tests compare both
+streams. The port writes only to an explicitly named existing regular
+archive after the configured helper succeeds. Rejecting the draft or
+leaving the helper unconfigured does not append a record.
+
+In a private Xvfb session the installed Mail closed its clean message
+window on mailbox Del and warned in +Errors about a modified reply. The
+draft and mailbox stayed open until the second Del. The Zig client now
+tracks child windows and requests Acme's checked del for each of them.
+The plumb case in tests/acme-mail.py checks this with an unsent synthetic
+draft and verifies shutdown of the local plumber subscriptions.

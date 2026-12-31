@@ -1,7 +1,7 @@
 // Plan 9 dc uses a decimal scale and truncates discarded digits toward zero.
 // Intermediate limbs belong to the caller's per-operation scratch arena.
 const std = @import("std");
-const Big = std.math.big.int.Managed;
+const Big = @import("mp.zig").mpint;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 

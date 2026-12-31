@@ -1105,7 +1105,12 @@ const Window = struct {
                 const end = w.doc.body.items.len;
                 const ins = try Insertion.init(h.a, w.doc.body.items, end, bytes);
                 defer ins.deinit(h.a);
+                const follow = h.editor != null and (w.reveal_output or (w.origin <= end and end <= w.frame_end));
                 try w.edit(h, .{ .start = ins.at, .end = end }, ins.text, 'E');
+                if (follow and bytes.len != 0) {
+                    w.dot = .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len };
+                    w.reveal_output = true;
+                }
             },
             .data, .xdata => {
                 const current = w.address();
@@ -1199,6 +1204,9 @@ const Host = struct {
     command_bin: Str = "",
     error_window: ?u32 = null,
     visible_columns: usize = 1,
+    // The graphical server and the UI share the same layout lock.
+    // Offscreen services have no display or pointer.
+    editor: ?*View = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
     click_focus: bool = false,
@@ -1528,6 +1536,9 @@ const Host = struct {
             const out = try h.create(name);
             out.column = h.visible_columns -| 1;
             out.file_menu = false;
+            // errorwin1 uses coladd at the bottom of the last column,
+            // independent of the current selection.
+            if (h.editor) |v| v.placeFile(out, out.column, null);
             break :blk out;
         };
         h.error_window = w.id;
@@ -1931,7 +1942,9 @@ const Session = struct {
                     // Unlike the local Del command, ctl del checks even
                     // when the document has another live view.
                     if (eq(line, "del") and w.otherView() and !try w.canDiscard(h)) return error.Dirty;
-                    try w.control(h, line);
+                    if (h.editor != null and (eq(line, "del") or eq(line, "delete"))) {
+                        try h.editor.?.closeFile(w, line);
+                    } else try w.control(h, line);
                 }
                 if (w.deleted) return;
             }
@@ -1997,7 +2010,18 @@ const Session = struct {
         if (n.kind == .draw) return null;
         // /acme is an empty directory when listed, but accepts root walks.
         if (n.kind == .root or n.kind == .acme) {
-            for (roots) |kind| if (eq(name, @tagName(kind))) return if (kind == .new) .{ .kind = .dir, .id = (try s.h.create("")).id } else .{ .kind = kind };
+            for (roots) |kind| {
+                if (!eq(name, @tagName(kind))) continue;
+                if (kind != .new) return .{ .kind = kind };
+                const w = try s.h.create("");
+                if (s.h.editor) |v| {
+                    const column = @min(v.client_column orelse v.ncol, v.ncol -| 1);
+                    v.client_column = column;
+                    v.placeFile(w, column, null);
+                    w.frame_width = draw.Dx(v.bodyArea(column, w));
+                }
+                return .{ .kind = .dir, .id = w.id };
+            }
             const id = std.fmt.parseInt(u32, name, 10) catch return null;
             if (s.h.get(id) == null) return null;
             return .{ .kind = .dir, .id = id };
@@ -2302,6 +2326,20 @@ const Command = struct {
         return launchRanges(h, owner, script, address, list, chord_address, context, &.{}, null);
     }
     fn launchRanges(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !void {
+        const job = try prepare(h, owner, script, address, list, chord_address, context, ranges, directory);
+        errdefer job.discard();
+        try h.commands.concurrent(h.io, worker, .{job});
+    }
+    fn discard(job: *Command) void {
+        const h = job.host;
+        if (job.is_filter) {
+            if (h.get(job.id)) |w| w.endFilter(h.a);
+        }
+        if (job.collecting) h.clearCollection();
+        job.unlink();
+        job.free();
+    }
+    fn prepare(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8, chord_address: ?Str, context: Context, ranges: []const Range, directory: ?Str) !*Command {
         // A row or column tag can be the only text on the desktop.
         // Run it from the process directory without inventing a file ID.
         if (owner == null and (address != null or list != null)) return error.NoWindow;
@@ -2363,8 +2401,7 @@ const Command = struct {
         h.running = job;
         h.active_commands += 1;
         h.changed = true;
-        errdefer job.unlink();
-        try h.commands.concurrent(h.io, worker, .{job});
+        return job;
     }
     fn unlink(job: *Command) void {
         const h = job.host;
@@ -2537,6 +2574,72 @@ const Command = struct {
         const data = try std.mem.concat(job.arena.allocator(), u8, &.{ warning, result.out, result.diagnostics });
         try h.outputIn(job.id, job.output_dir, data);
     }
+    // X and Y run the filter once per matching document. Keep the
+    // processes ordered, without holding the editor mutex while they run.
+    const BatchItem = struct { job: *Command, result: Result = .{} };
+    fn launchBatch(h: *Host, windows: []const *Window, documents: []const @import("sam.zig").AcmeFile) !void {
+        var batch: std.ArrayList(BatchItem) = .empty;
+        errdefer {
+            for (batch.items) |item| item.job.discard();
+            batch.deinit(h.a);
+        }
+        try batch.ensureTotalCapacity(h.a, windows.len);
+        for (windows, documents) |win, file| {
+            const n = file.nested;
+            if (n.op == 0) continue;
+            const cmd = try std.fmt.allocPrint(h.a, "{c} {s}", .{ n.op, n.arg });
+            defer h.a.free(cmd);
+            const ranges = n.ranges.items;
+            const job = try prepare(h, win, cmd, ranges[0], null, null, .window, ranges, null);
+            batch.appendAssumeCapacity(.{ .job = job });
+        }
+        try h.commands.concurrent(h.io, batchWorker, .{ h, batch });
+    }
+    fn batchWorker(h: *Host, jobs: std.ArrayList(BatchItem)) Io.Cancelable!void {
+        var batch = jobs;
+        var complete = true;
+        var buf: [256]u8 = undefined;
+        for (batch.items) |*item| {
+            item.result = item.job.capture() catch |err| .{
+                .status = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n",
+            };
+            if (!item.result.success) {
+                complete = false;
+                break;
+            }
+        }
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        defer {
+            for (batch.items) |item| item.job.discard();
+            batch.deinit(h.a);
+        }
+        // Check every source before committing any changes.
+        for (batch.items) |item| {
+            const job = item.job;
+            const w = h.get(job.id);
+            if (job.control.stopped or w == null or w.?.doc.generation != job.generation) {
+                complete = false;
+                h.outputIn(job.id, job.output_dir, if (job.control.stopped) "Edit: command stopped\n" else "Edit: buffer changed\n") catch {};
+                break;
+            }
+        }
+        h.edit_serial += 1;
+        for (batch.items) |item| {
+            const job = item.job;
+            var result = item.result;
+            if (!complete) result.success = false;
+            const w = h.get(job.id);
+            const before = if (w) |win| win.doc.revision else 0;
+            job.publish(result) catch |err| {
+                std.debug.print("acme: {s}\n", .{@errorName(err)});
+                continue;
+            };
+            if (complete and job.replace and w.?.doc.revision > before)
+                w.?.doc.changes.items[w.?.doc.revision - 1].edit_group = h.edit_serial;
+        }
+    }
+
     fn worker(job: *Command) Io.Cancelable!void {
         defer job.free();
         const h = job.host;
@@ -2760,6 +2863,9 @@ const View = struct {
     drag: ?struct { band: Band, id: u32, column: usize, start: draw.Point, button: u32 } = null,
     ncol: usize = 1,
     selected: usize = 0,
+    // activecol follows typing and button 1, independent of which file
+    // is currently executing a command.
+    client_column: ?usize = null,
     warning: Str = "",
     closing: bool = false,
     prompt: Prompt = .none,
@@ -2785,8 +2891,19 @@ const View = struct {
             const w = (if (v.selection_owner) |id| v.host.get(id) else fallback) orelse return null;
             return .{ .id = w.id, .dot = if (v.selection_tag) w.tag_dot else w.dot, .generation = Sweep.version(w, v.selection_tag), .tag = v.selection_tag, .header = null };
         }
-        const Value = struct { text: Str, location: Str };
-        fn resolve(arg: Argument, h: *Host) !Value {
+        const Value = struct {
+            text: Str,
+            location: Str,
+            path: ?Str = null,
+
+            fn deinit(value: Value, a: Alloc) void {
+                a.free(value.location);
+                if (value.path) |path| a.free(path);
+            }
+        };
+        fn resolve(arg: Argument, v: *View) !Value {
+            const h = v.host;
+            var owner: ?*Window = null;
             var name: Str = "";
             const text = if (arg.header) |i| blk: {
                 const state = &h.headers[i];
@@ -2796,19 +2913,25 @@ const View = struct {
             } else blk: {
                 const w = h.get(arg.id) orelse return error.SelectionChanged;
                 if (Sweep.version(w, arg.tag) != arg.generation or !std.meta.eql(arg.dot, if (arg.tag) w.tag_dot else w.dot)) return error.SelectionChanged;
+                owner = w;
                 if (!arg.tag) name = w.tag.items[0..w.name_len];
                 break :blk if (arg.tag) w.tag.items else w.doc.body.items;
             };
-            var r = arg.dot;
-            if (r.start == r.end) {
-                while (r.start > 0 and word(text[r.start - 1])) r.start -= 1;
-                while (r.end < text.len and word(text[r.end])) r.end += 1;
-            }
+            // getarg uses the full source range for $acmeaddr. The
+            // argument itself omits the address of a resolved file.
+            const point = arg.dot.start == arg.dot.end;
+            var r = if (point) lookupRange(text, arg.dot.start, true) else arg.dot;
+            const token = text[r.start..r.end];
+            const include = r.start > 0 and r.end < text.len and text[r.start - 1] == '<' and text[r.end] == '>';
+            const end = addressSeparator(token) orelse token.len;
+            const path = try v.resolvedPath(owner, token[0..end], include);
+            errdefer if (path) |resolved| h.a.free(resolved);
+            if (point and path == null and end != 0) r = lookupRange(text, arg.dot.start, false);
             const value = text[r.start..r.end];
-            if (name.len == 0) return .{ .text = value, .location = "" };
             const q0 = runes(text[0..r.start]);
             const q1 = q0 + runes(value);
-            return .{ .text = value, .location = if (q0 == q1) try std.fmt.allocPrint(h.a, "{s}:#{d}", .{ name, q0 }) else try std.fmt.allocPrint(h.a, "{s}:#{d},#{d}", .{ name, q0, q1 }) };
+            const location = if (name.len == 0) "" else if (q0 == q1) try std.fmt.allocPrint(h.a, "{s}:#{d}", .{ name, q0 }) else try std.fmt.allocPrint(h.a, "{s}:#{d},#{d}", .{ name, q0, q1 });
+            return .{ .text = value, .location = location, .path = path };
         }
     };
     const Sweep = struct {
@@ -3397,6 +3520,11 @@ const View = struct {
             rect.max.y = rect.min.y + height - 1;
             // winresize keeps the pointer in the same Text when a tag
             // gains or loses rows. Explicit look and drag targets win.
+            // coladd targets the first body row before winsetname.
+            // A long name can already have wrapped by the first paint.
+            if (w.last_slot == null and v.warp != null and draw.eqpt(v.warp.?, v.newPointer(slot_rect.min))) {
+                v.warp.?.y = rect.max.y + 3;
+            }
             if (v.pointer) |pt| {
                 if (v.warp == null and height != w.tag_height and w.last_slot != null and
                     draw.ptinrect(pt, w.last_slot.?) and draw.ptinrect(pt, slot_rect))
@@ -3721,27 +3849,30 @@ const View = struct {
         };
         if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
-            const column = w.column;
-            const s = v.stack(column);
-            const index = std.mem.findScalar(*Window, s.windows[0..s.len], w);
-            if (index != null) v.measureStack(column, s);
-            w.control(v.host, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
+            v.closeFile(w, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
                 if (err != error.Dirty) v.warning = @errorName(err);
-                return;
             };
-            if (index) |j| v.giveSpace(w, s, j);
-            const saved = v.saved_pointer;
-            v.saved_pointer = null;
-            if (saved != null and saved.?.id == w.id) {
-                v.warp = saved.?.point;
-            } else if (index) |j| {
-                if (j + 1 < s.len) v.warp_del = s.windows[j + 1].id;
-            }
-            if (v.columns[column] == w.id) v.columns[column] = 0;
-            if (v.focus == w.id) v.focusAfterDelete(column);
             return;
         }
         if (eq(cmd, "Delcol")) return v.deleteColumn(w.column);
+    }
+
+    fn closeFile(v: *View, w: *Window, command: Str) !void {
+        const column = w.column;
+        const s = v.stack(column);
+        const index = std.mem.findScalar(*Window, s.windows[0..s.len], w);
+        if (index != null) v.measureStack(column, s);
+        try w.control(v.host, command);
+        if (index) |j| v.giveSpace(w, s, j);
+        const saved = v.saved_pointer;
+        v.saved_pointer = null;
+        if (saved != null and saved.?.id == w.id) {
+            v.warp = saved.?.point;
+        } else if (index) |j| {
+            if (j + 1 < s.len) v.warp_del = s.windows[j + 1].id;
+        }
+        if (v.columns[column] == w.id) v.columns[column] = 0;
+        if (v.focus == w.id) v.focusAfterDelete(column);
     }
 
     fn focusAfterDelete(v: *View, column: usize) void {
@@ -3788,6 +3919,7 @@ const View = struct {
         v.columns[end] = 0;
         v.widths[end] = 1000;
         v.ncol = end;
+        if (v.client_column) |i| v.client_column = if (i == column) null else if (i > column) i - 1 else i;
         v.host.visible_columns = v.ncol;
         v.focusAfterDelete(@min(column, v.ncol -| 1));
     }
@@ -4060,11 +4192,11 @@ const View = struct {
                 if (w.doc.generation != click.generation or Sweep.version(w, true) != click.tag_version or click.command.end > text.len) continue;
                 const needle = text[click.command.start..click.command.end];
                 if (click.argument) |argument| {
-                    const src = argument.resolve(v.host) catch |err| switch (err) {
+                    const src = argument.resolve(v) catch |err| switch (err) {
                         error.SelectionChanged => continue,
                         else => return err,
                     };
-                    defer v.host.a.free(src.location);
+                    defer src.deinit(v.host.a);
                     try v.executeArgument(w, needle, src);
                 } else if (std.mem.findScalar(u8, needle, 0) == null) try v.selectedCommand(w, needle);
                 continue;
@@ -4092,16 +4224,26 @@ const View = struct {
     // Expanded events keep the source coordinates but carry the full
     // filename as seen by the remote client, followed by any address.
     fn eventFilename(v: *View, w: *Window, needle: Str, literal: bool, include: bool) !?Str {
-        const a = v.host.a;
         const end = if (literal) needle.len else addressSeparator(needle) orelse needle.len;
-        if (end == 0) return null;
-        const name = needle[0..end];
+        const path = try v.resolvedPath(w, needle[0..end], include) orelse return null;
+        if (end == needle.len) return path;
+        defer v.host.a.free(path);
+        return try std.mem.concat(v.host.a, u8, &.{ path, needle[end..] });
+    }
+    fn resolvedPath(v: *View, w: ?*Window, name: Str, include: bool) !?Str {
+        const a = v.host.a;
+        if (name.len == 0) return null;
         if (std.mem.findAny(u8, name, "\x00\n\r") != null) return null;
-        const inc = if (include) try v.includePath(w, name) else null;
-        const path = inc orelse try v.editPath(w, a, name);
-        defer a.free(path);
-        if (inc == null and !try v.lookupExists(path)) return null;
-        return try std.mem.concat(a, u8, &.{ path, needle[end..] });
+        const inc = if (include and w != null) try v.includePath(w.?, name) else null;
+        const path = inc orelse if (w) |owner| try v.editPath(owner, a, name) else blk: {
+            const cwd = try std.process.currentPathAlloc(v.host.io, a);
+            defer a.free(cwd);
+            break :blk try std.fs.path.resolve(a, &.{ cwd, name });
+        };
+        errdefer a.free(path);
+        if (inc != null or try v.lookupExists(path)) return path;
+        a.free(path);
+        return null;
     }
     fn look(v: *View, w: *Window, pos: usize) !void {
         try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
@@ -4113,7 +4255,8 @@ const View = struct {
         return v.commandArgument(w, needle, src, .window);
     }
     fn commandArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value, context: Command.Context) !void {
-        const argtext = src.text;
+        const cmd = commandWord(needle);
+        const argtext = if (eq(cmd, "Look") or eq(cmd, "Kill")) src.text else src.path orelse src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
         var line = Io.Writer.Allocating.init(v.host.a);
         defer line.deinit();
@@ -4215,9 +4358,9 @@ const View = struct {
         if (hi == lo) return;
         const needle = text[lo..hi];
         const bracketed = !w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
-        const source = if (argument) |arg| try arg.resolve(v.host) else null;
-        defer if (source) |src| v.host.a.free(src.location);
-        const argtext = if (source) |src| src.text else "";
+        const source = if (argument) |arg| try arg.resolve(v) else null;
+        defer if (source) |src| src.deinit(v.host.a);
+        const argtext = if (source) |src| src.path orelse src.text else "";
         if (!external and w.readers != 0) {
             if (argtext.len > 256) return error.ArgumentTooLong;
             // Publish a chord as one group. A partial event would leave the
@@ -4432,8 +4575,7 @@ const View = struct {
         }
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
-        var nested: sam.AcmeNested = .{};
-        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, if (local) &nested else null, h.extensions) catch |err| switch (err) {
+        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, local, h.extensions) catch |err| switch (err) {
             error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
             error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
             else => return err,
@@ -4443,34 +4585,59 @@ const View = struct {
             h.edit_pattern.clearRetainingCapacity();
             h.edit_pattern.appendSliceAssumeCapacity(result.pattern);
         }
-        if (nested.op != 0) {
+        // Collect the operands per file. Addresses in each file refer to
+        // its original contents, even when an earlier read changes length.
+        var reads = false;
+        var processes: usize = 0;
+        var other: ?usize = null;
+        for (buffers, 0..) |f, i| {
+            if (f.nested.op == 0) continue;
+            if (f.nested.op == 'r') {
+                reads = true;
+            } else {
+                if (std.mem.findScalar(u8, "<>|", f.nested.op) != null) processes += 1;
+                if (other) |prev| if (buffers[prev].nested.op != f.nested.op or !eq(buffers[prev].nested.arg, f.nested.arg) or processes == 0) return error.MixedCommands;
+                other = i;
+            }
+        }
+        if (other) |i| {
+            if (reads) return error.MixedCommands;
+            if (processes > 1) return Command.launchBatch(h, windows.items, buffers);
+            const nested = buffers[i].nested;
             const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
             const ranges = nested.ranges.items;
-            if (nested.op == 'r' and ranges.len > 1) {
-                const path = if (nested.arg.len == 0) try w.path() else try v.editPath(w, a, nested.arg);
+            const win = windows.items[i];
+            if (nested.op == 'e' or nested.op == 'w') {
+                for (ranges) |r| try v.editFileIO(win, r, cmd);
+                return;
+            }
+            return Command.launchRanges(h, win, cmd, ranges[0], null, null, .window, ranges, null);
+        }
+        if (reads) {
+            for (windows.items, buffers) |win, *f| {
+                if (f.nested.op != 'r') continue;
+                const ranges = f.nested.ranges.items;
+                const arg = f.nested.arg;
+                if (buffers.len == 1 and ranges.len == 1) {
+                    return v.editFileIO(win, ranges[0], try std.mem.concat(a, u8, &.{ "r ", arg }));
+                }
+                const path = if (arg.len == 0) try win.path() else try v.editPath(win, a, arg);
                 const info = try Io.Dir.cwd().statFile(h.io, path, .{});
                 if (info.kind != .file) return error.NotRegularFile;
                 const file = try Window.readText(h, path);
                 defer h.a.free(file.text);
-                const old = w.doc.body.items;
                 var out = Io.Writer.Allocating.init(a);
                 var pos: usize = 0;
                 for (ranges) |r| {
-                    try out.writer.writeAll(old[pos..r.start]);
+                    try out.writer.writeAll(f.text[pos..r.start]);
+                    const start = out.written().len;
                     try out.writer.writeAll(file.text);
+                    f.dot = .{ .start = start, .end = out.written().len };
                     pos = r.end;
                 }
-                try out.writer.writeAll(old[pos..]);
-                var f = buffers[0];
+                try out.writer.writeAll(f.text[pos..]);
                 f.text = out.written();
-                f.dot = zero;
-                return applyEdit(h, w, f);
             }
-            if (std.mem.findScalar(u8, "erw", nested.op) != null) {
-                for (ranges) |r| try v.editFileIO(w, r, cmd);
-                return;
-            }
-            return Command.launchRanges(h, w, cmd, ranges[0], null, null, .window, ranges, null);
         }
         h.edit_serial += 1;
         for (windows.items, buffers) |win, f| {
@@ -5041,7 +5208,13 @@ const View = struct {
             };
         }
         defer v.literal_key = false;
-        if (v.prompt != .none or v.host.click_focus) return v.key(k);
+        const typing = k != 0x80 and k != 0xf011 and k != 0xf012;
+        if (v.prompt != .none or v.host.click_focus) {
+            if (typing and v.prompt == .none and v.header != 0) {
+                v.client_column = if (v.header) |i| i - 1 else v.selected;
+            }
+            return v.key(k);
+        }
         const point = v.pointer orelse return v.key(k);
         if (!draw.ptinrect(point, v.target.r)) return;
         if (point.y < v.headerHeight(0)) {
@@ -5069,6 +5242,7 @@ const View = struct {
                 v.tagging = tag_hit;
                 v.header = null;
             }
+            if (typing) v.client_column = v.columnAt(i);
         }
         return v.key(k);
     }
@@ -5383,6 +5557,7 @@ const View = struct {
                 w.column = mapping[w.column];
             };
             v.selected = mapping[v.selected];
+            if (v.client_column) |i| v.client_column = mapping[i];
         } else {
             // rowdragcol places the divider at the pointer, leaving
             // 80 pixels of text and a scrollbar on either side.
@@ -5444,10 +5619,10 @@ const View = struct {
         if (v.pointer) |pt| {
             if (draw.ptinrect(pt, v.target.r)) v.saved_pointer = .{ .id = w.id, .point = pt };
         }
-        if (v.buttons == 0) {
-            const origin = v.slot(column, w).min;
-            v.warp = draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
-        }
+        if (v.buttons == 0) v.warp = v.newPointer(v.slot(column, w).min);
+    }
+    fn newPointer(v: *View, origin: draw.Point) draw.Point {
+        return draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
     }
     fn usedLines(v: *View, member: *Window, body: draw.Rectangle) i32 {
         var f = v.bodyFrame(member, body) catch return @divTrunc(draw.Dy(body), v.bodyFont(member).height);
@@ -5776,8 +5951,8 @@ const View = struct {
         for ([_]Str{ "Del", "Delete", "Get", "Put", "Font", "ID", "Incl", "Look", "Send", "Tab", "Undo", "Redo" }) |name| if (eq(command, name)) return;
         const owner = if (eq(command, "New") or eq(command, "Local")) null else if (eq(command, "Edit")) selected else v.host.get(v.focus);
         if (argument) |arg| {
-            const src = try arg.resolve(v.host);
-            defer v.host.a.free(src.location);
+            const src = try arg.resolve(v);
+            defer src.deinit(v.host.a);
             return v.commandArgument(owner, needle, src, .header);
         }
         if (!v.builtin(command)) {
@@ -6039,12 +6214,16 @@ const View = struct {
         }
         if (v.ncol == 0) return;
         const i = v.hitColumn(m.x);
-        if (pressed != 0 and v.beginDrag(i, m)) return;
+        if (pressed != 0 and v.beginDrag(i, m)) {
+            v.client_column = v.columnAt(i);
+            return;
+        }
         if (pressed != 0 and m.y >= v.headerHeight(0)) {
             if (v.paneWindow(i, m.y)) |pane_window| {
                 // Selecting a collapsed window restores its previous height.
                 // Keep this click relative to the tag that was hit.
                 const old_top = v.slot(i, pane_window).min.y;
+                if (pressed == 1 and m.x >= v.pane(i).min.x + v.scroll_width) v.client_column = v.columnAt(i);
                 v.activate(pane_window.id);
                 if (m.y >= old_top and m.y < old_top + v.fileHeight(pane_window)) {
                     m.y += v.slot(i, pane_window).min.y - old_top;
@@ -6053,6 +6232,7 @@ const View = struct {
                 if (m.y < v.bodyTop(i) and (pressed & 6 != 0 or m.x >= v.pane(i).min.x + v.text_gutter)) {
                     const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
+                    if (pressed == 1) v.client_column = v.selected;
                     return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
                 }
                 if (m.y >= v.bodyTop(i) and pressed & 7 != 0) {
@@ -6177,6 +6357,14 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     view.clip.attach(io, env, &x);
     defer view.clip.deinit(a);
     view.initialLayout(start_directory);
+    h.editor = &view;
+    defer {
+        // Commands may still complete and write to +Errors after the
+        // service stops. Detach the view before releasing its images.
+        h.mutex.lockUncancelable(io);
+        h.editor = null;
+        h.mutex.unlock(io);
+    }
     // Try the same namespace lookup as the 9P client. A Windows desktop
     // can still edit files without a namespace or Unix socket support.
     var listener = post.listen(io, a, h.user, env, "acme") catch |err| {
@@ -6233,6 +6421,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
     // rio Delete can close the X connection without sending DestroyNotify.
     // Losing devdraw is a hangup in plan9port, including during a repaint.
     while (!hung_up.load(.monotonic)) {
+        var warp: ?draw.Point = null;
         const timeout = if (repaint) 0 else view.scrollWait(Io.Timestamp.now(io, .awake).toMilliseconds());
         const event: XWindow.Event = if (try x.waitEvent(timeout)) x.event() catch |err| {
             if (using_x11 and (err == error.EndOfStream or err == error.ReadFailed)) break;
@@ -6302,16 +6491,15 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             pending = 0;
             if (repaint) try view.paint();
+            warp = view.warp;
+            view.warp = null;
+            if (warp) |pt| view.pointer = pt;
         }
         if (repaint) x.present(view.target) catch |err| {
             if (using_x11 and err == error.WriteFailed) break;
             return err;
         };
-        if (view.warp) |pt| {
-            view.warp = null;
-            view.pointer = pt;
-            x.warp(pt);
-        }
+        if (warp) |pt| x.warp(pt);
         repaint = false;
     }
     hung_up.store(true, .monotonic);
@@ -9199,6 +9387,64 @@ test "Acme overtyping snarfs, Paste selects, Backspace and Escape cut" {
     try t.expectEqualStrings("ψ", try v.clip.read(a));
 }
 
+test "Acme X filters run in sequence and undo across all matching files" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const x = try h.create("first");
+    const y = try h.create("second");
+    try x.doc.body.appendSlice(a, "one\nend");
+    try y.doc.body.appendSlice(a, "two\nend");
+    try v.editCommand(x, "X/first|second/ 1|printf '%s' $winid");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("1end", x.doc.body.items);
+    try t.expectEqualStrings("2end", y.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try t.expectEqualStrings("two\nend", y.doc.body.items);
+    try v.editCommand(x, "X/first|second/ 1|echo changed; test $winid = 1");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try t.expectEqualStrings("two\nend", y.doc.body.items);
+    try t.expect(x.edit_output == null and y.edit_output == null and h.running == null);
+}
+
+test "Acme X reads each document's relative file before applying any changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    try tmp.dir.createDir(t.io, "sub", .default_dir);
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "first" });
+    defer a.free(path);
+    const second = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "sub", "second" });
+    defer a.free(second);
+    const x = try h.create(path);
+    const y = try h.create(second);
+    try x.doc.body.appendSlice(a, "one\nend");
+    try y.doc.body.appendSlice(a, "two\nend");
+    const script = "X/first|second/ 1r source";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "source", .data = "abc\n" });
+    try t.expectError(error.FileNotFound, v.editCommand(x, script));
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sub/source", .data = "λ\n" });
+    try v.editCommand(x, script);
+    try t.expectEqualStrings("abc\nend", x.doc.body.items);
+    try t.expectEqualStrings("λ\nend", y.doc.body.items);
+    try y.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try t.expectEqualStrings("two\nend", y.doc.body.items);
+}
+
 test "Acme Get repositions each view and named Get and Put preserve the original file identity" {
     const t = std.testing;
     const a = t.allocator;
@@ -9341,18 +9587,50 @@ test "Acme 2-1 expands an empty body dot and passes tag selections without an ad
     try w.rename(a, "file");
     try w.write(&h, .body, "λ word def");
     w.dot = .{ .start = 4, .end = 4 };
-    const body = try View.Argument.capture(&v, w).?.resolve(&h);
-    defer a.free(body.location);
+    const body = try View.Argument.capture(&v, w).?.resolve(&v);
+    defer body.deinit(a);
     try t.expectEqualStrings("word", body.text);
     try t.expectEqualStrings("file:#2,#6", body.location);
     v.selection_tag = true;
     w.tag_dot = .{ .start = 1, .end = 4 };
     const tag = View.Argument.capture(&v, w).?;
-    const value = try tag.resolve(&h);
+    const value = try tag.resolve(&v);
+    defer value.deinit(a);
     try t.expectEqualStrings("ile", value.text);
     try t.expectEqualStrings("", value.location);
     w.tag_dot = zero;
-    try t.expectError(error.SelectionChanged, tag.resolve(&h));
+    try t.expectError(error.SelectionChanged, tag.resolve(&v));
+}
+
+test "Acme 2-1 passes resolved filenames with addresses in the original rune range" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create("one");
+    try w.doc.body.appendSlice(a, "Undo\n./two:10\n./missing.txt\n");
+    const path = try v.editPath(w, a, "two");
+    defer a.free(path);
+    _ = try h.create(path);
+    w.readers = 1;
+    for ([_]Range{ .{ .start = 8, .end = 8 }, .{ .start = 5, .end = 13 } }) |r| {
+        w.dot = r;
+        try v.actionWithArg(w, 'X', .{ .start = 1, .end = 1 }, false, View.Argument.capture(&v, w));
+        const expected = try std.fmt.allocPrint(a, "MX0 0 0 {d} {s}\nMX0 0 0 10 one:#5,#13\n", .{ runes(path), path });
+        defer a.free(expected);
+        try t.expect(std.mem.endsWith(u8, w.events.items, expected));
+        w.events.clearRetainingCapacity();
+    }
+    w.dot = .{ .start = 17, .end = 17 };
+    const missing = try View.Argument.capture(&v, w).?.resolve(&v);
+    defer missing.deinit(a);
+    try t.expect(missing.path == null);
+    try t.expectEqualStrings("missing", missing.text);
+    try t.expectEqualStrings("one:#16,#23", missing.location);
 }
 
 test "Acme direct filters retain failed output, split UTF-8 and undo the whole replacement" {

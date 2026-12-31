@@ -51,3 +51,56 @@ with fixture["private_display"](root) as (screen, env, cwd):
     finally:
         editor.terminate()
         editor.wait(timeout=5)
+
+
+def multi_file(command, first, second):
+    with fixture["private_display"](root) as (screen, env, cwd):
+        env["PLAN9_DISPLAY"] = "x11"
+        (cwd / "file").write_text(f"one\n{command}\nUndo\nRedo\n")
+        (cwd / "second").write_bytes(b"two\n")
+        (cwd / "source").write_bytes(b"xx\n")
+        editor = sp.Popen([bin_dir / "acme", "-c1", "-W", "800x600",
+                           "file", "second"], env=env, cwd=cwd)
+
+        def line(number):
+            data = sp.check_output([bin_dir / "9p", "read", f"acme/{number}/body"],
+                                   cwd=cwd, env=env, timeout=4)
+            return data.split(b"\n", 1)[0]
+
+        try:
+            for _ in range(100):
+                if (Path(env["NAMESPACE"]) / "acme").is_socket():
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError("No Acme service")
+            time.sleep(.5)
+            # Default 15-pixel font. Keep the initial origin since Acme
+            # highlights the first line on completion.
+            shot = screen.snapshot("two-files")
+            top = next(y for y in range(580) if shot.color(400, y) == "ffffea")
+            changed = first, second
+            for i, expected in enumerate((changed, (b"one", b"two"), changed)):
+                y = top + 15 * (i + 1) + 6
+                if not i:
+                    screen.move(16, y)
+                    screen.button(2, True)
+                    screen.move(400, y)
+                    screen.button(2, False)
+                else:
+                    screen.click(2, 32, y)
+                for _ in range(80):
+                    actual = line(1), line(2)
+                    if actual == expected:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError((command, i, actual))
+            print("Two-file Edit, Undo and Redo passed", command)
+        finally:
+            editor.terminate()
+            editor.wait(timeout=5)
+
+
+multi_file("Edit X/file|second/ 1r source", b"xx", b"xx")
+multi_file("Edit X/file|second/ 1|tr a-z A-Z", b"ONE", b"TWO")

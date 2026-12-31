@@ -342,3 +342,28 @@ the pointer now match for all five counts. The layout suite checks all
 20 tag positions and the 9P index order. With two Zerox operations
 followed by opening another file and executing New twice, the final
 six tags now start at y=34,172,310,448,511,528 in both editors.
+
+### VIS-04, FS-15 and FS-20 client windows
+
+In a two-column 800×600 editor with a long file on the left, walking
+`acme/new/ctl` put the pointer at (495,52). After a button 1 click in the
+left body the next two client tags started at y=322 and y=400, with index
+order 1,3,4,2. Closing 3 via ctl moved 4 up to 322 with the pointer at
+y=333. The port previously stacked clients uniformly on the left.
+`tests/acme-layout.py` now reproduces these measurements on both editors.
+Both follow appended body output when its old EOF is visible. With `-b`,
+creating a client gives it keyboard focus. After a fresh button 1 click in
+the original file, another client's show does not take that focus. The
+Netfiles fixture now clicks its tag below the two-line starter file at
+y=90, within the tag starting at y=82 on both editors.
+
+### Layout and focus of +Errors
+
+At 800×600 with two short files, writes to `cons` and `1/errors` opened
+two windows at y=130 and 163 upstream. The port put them at 431 and 516.
+Both now reuse the blank lines after each file, leave the pointer alone
+on a subsequent `cons` write, and put the pointer just below the tag on
+creation. On a two-column display the second tag wraps and the pointer
+ends at (495,100). With `-b` in either editor, typing x after the first
+`cons` write appends x to +Errors. The X11 filter fixture now selects
+the intended client again before running its next command.
