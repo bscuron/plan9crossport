@@ -218,9 +218,10 @@ const Editor = struct {
         const pattern = delimited(s, delim);
         _ = takeDelimiter(s, delim);
         if (pattern.len > 0) {
-            const re = try regexp.EditorMatcher.init(e.gpa, pattern, .{});
             if (e.re) |*old| old.deinit();
-            e.re = re;
+            e.re = null;
+            if (pattern.len > 256) return error.Syntax;
+            e.re = try regexp.EditorMatcher.init(e.gpa, pattern, .{});
         }
         if (e.re == null) return error.NoPattern;
     }
@@ -256,6 +257,20 @@ const Editor = struct {
         return addr;
     }
 
+    fn replacementPart(rhs: *Str, line: Str, groups: []const ?regexp.Span) !Str {
+        var index: usize = 0;
+        if (!take(rhs, '&')) {
+            if (!take(rhs, '\\')) return delimiter(rhs);
+            if (rhs.len == 0) return error.Syntax;
+            // ed reserves only slots 1..8. Escaped 0 and 9 are literals.
+            if (rhs.*[0] < '1' or rhs.*[0] > '8') return delimiter(rhs);
+            index = rhs.*[0] - '0';
+            rhs.* = rhs.*[1..];
+        }
+        const capture = groups[index] orelse return error.NoMatch;
+        return line[capture.start..capture.end];
+    }
+
     fn substitute(e: *Editor, s: *Str, first: usize, last: usize, global_cmd: bool) !bool {
         const nth = @max(1, digits(s) orelse 1);
         if (s.len == 0) return error.Syntax;
@@ -263,6 +278,8 @@ const Editor = struct {
         if (delim[0] == ' ') return error.Syntax;
         try e.compile(s, delim);
         const replacement = delimited(s, delim);
+        // An escaped newline is stored as two runes in rhsbuf.
+        if (runes(replacement) + std.mem.countScalar(u8, replacement, '\n') >= line_size / 4) return error.Syntax;
         const print_after = !takeDelimiter(s, delim);
         const all = take(s, 'g');
         if (!validSuffix(s.*)) return error.Syntax;
@@ -272,6 +289,7 @@ const Editor = struct {
             const i = original + offset;
             const line = e.lines.items[i];
             var w = Io.Writer.Allocating.init(e.a);
+            var length = runes(line.text);
             var at: usize = 0;
             var start: usize = 0;
             var n: usize = 0;
@@ -280,7 +298,16 @@ const Editor = struct {
                 n += 1;
                 if (n >= nth) {
                     try w.writer.writeAll(line.text[at..span.start]);
-                    try match.substitute(line.text, replacement, &w.writer);
+                    // dosub checks each intermediate line, including the
+                    // untouched suffix, before looking for the next match.
+                    length -= runes(line.text[span.start..span.end]);
+                    var rhs = replacement;
+                    while (rhs.len != 0) {
+                        const part = try replacementPart(&rhs, line.text, &match.groups);
+                        length += runes(part);
+                        if (length >= line_size) return error.LineTooLong;
+                        try w.writer.writeAll(part);
+                    }
                     at = span.end;
                     if (!all) break;
                 }
@@ -359,7 +386,12 @@ const Editor = struct {
                 if (!given) last += 1;
                 if (last > len) return error.Address;
                 var w = Io.Writer.Allocating.init(e.a);
-                for (e.lines.items[first - 1 .. last]) |line| try w.writer.writeAll(line.text);
+                var length: usize = 0;
+                for (e.lines.items[first - 1 .. last]) |line| {
+                    length += runes(line.text);
+                    if (length > line_size - 2) return error.LineTooLong;
+                    try w.writer.writeAll(line.text);
+                }
                 try e.lines.replaceRange(e.a, first - 1, last - first + 1, &.{e.make(w.written())});
                 e.dot = first;
                 e.changed = true;
@@ -409,6 +441,7 @@ const Editor = struct {
                 const delim = try delimiter(&s);
                 try e.compile(&s, delim);
                 for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
+                if (runes(s) >= 256 - 2) return error.Syntax;
                 const script = if (s.len == 0) "p" else s;
                 while (!e.quitting) {
                     for (e.lines.items, 1..) |*line, i| {

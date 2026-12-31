@@ -55,3 +55,17 @@ with tempfile.TemporaryDirectory() as tmp:
         check(cmd + b"\nf\nQ\n")
     check(b"a\nabc\x80X\nfoo\xffbbbbar\n.\n,p\nQ\n")
     check(b"r .\nQ\n")
+
+    for char in (b"x", "界".encode()):
+        for n in (4094, 4095, 4096):
+            check(b"a\n" + char * 2000 + b"\n" + char * (n - 2000)
+                  + b"\n.\n1,2j\n=\nw dest\nQ\n")
+            check(b"a\n" + char * (n - 4) + b"\n.\ns/./&&&&&/\nw dest\nQ\n")
+        for n in (1023, 1024):
+            check(b"a\nx\n.\ns/x/" + char * n + b"/\nw dest\nQ\n")
+        for n in (253, 254):
+            check(b"a\nx\n.\ng/x/s/x/" + char * (n - 5) + b"/\nw dest\nQ\n")
+    for command in (rb"s/a/\0\9/", rb"s/(a)/\1\2/", rb"s/(b)?a/\1/",
+                    rb"s/(a)/\1\&\q&/", rb"s/a/\8/", rb"s/a/\//"):
+        check(b"a\na\n.\n" + command + b"\np\nQ\n")
+    check(b"a\na\n.\n/a/p\n/" + b"a" * 257 + b"/p\n//p\nQ\n")
