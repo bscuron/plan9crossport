@@ -78,14 +78,8 @@ pub const Stream = struct {
 const Pipe = struct {
     reader: Io.File,
     writer: Io.File,
-    const Win = struct {
-        extern "kernel32" fn CreatePipe(*Io.File.Handle, *Io.File.Handle, ?*anyopaque, u32) callconv(.winapi) i32;
-    };
     fn open() !Pipe {
-        var ends: [2]Io.File.Handle = undefined;
-        if (@import("builtin").os.tag == .windows) {
-            if (Win.CreatePipe(&ends[0], &ends[1], null, 0) == 0) return error.CreatePipe;
-        } else ends = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        const ends = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
         return .{
             .reader = .{ .handle = ends[0], .flags = .{ .nonblocking = false } },
             .writer = .{ .handle = ends[1], .flags = .{ .nonblocking = false } },
@@ -98,10 +92,14 @@ fn feed(io: Io, file: Io.File, data: Str) anyerror!void {
     file.writeStreamingAll(io, data) catch |err| if (err != error.BrokenPipe) return err;
 }
 pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
-    const merged = if (job.stream != null) try Pipe.open() else null;
+    // Windows spawn reopens .file relative to its handle. Anonymous
+    // pipes cannot be reopened, so use its own .pipe pair there.
+    const merged: ?Pipe = if (job.stream != null and !Control.windows) try Pipe.open() else null;
     defer if (merged) |pipe| pipe.reader.close(io);
     var writer_open = merged != null;
-    defer if (writer_open) merged.?.writer.close(io);
+    defer if (merged) |pipe| {
+        if (writer_open) pipe.writer.close(io);
+    };
     const output: std.process.SpawnOptions.StdIo = if (merged) |pipe| .{ .file = pipe.writer } else .pipe;
     var child = try std.process.spawn(io, .{
         .argv = if (job.shell) |shell| &.{ shell, "-c", job.command } else &.{ job.runner, "rc", "-c", job.command },
@@ -143,6 +141,15 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
     streams.init(a, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer streams.deinit();
     while (streams.fill(4096, .none)) |_| {
+        if (job.stream) |sink| {
+            for (0..2) |i| {
+                const reader = streams.reader(i);
+                const bytes = reader.buffered();
+                if (bytes.len == 0) continue;
+                try sink.emit(sink.context, bytes);
+                reader.toss(bytes.len);
+            }
+        }
         if (streams.reader(0).bufferedLen() > job.cap or streams.reader(1).bufferedLen() > job.cap) return error.StreamTooLong;
     } else |err| if (err != error.EndOfStream) return err;
     try streams.checkAnyError();
