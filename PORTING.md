@@ -138,7 +138,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/basename.c` | 1 | Partial |
 | `src/cmd/bc.y` | 1 | Pending |
 | `src/cmd/bzip2` | 36 | Pending |
-| `src/cmd/cal.c` | 1 | Pending |
+| `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Pending |
 | `src/cmd/cat.c` | 1 | Partial |
 | `src/cmd/cb` | 5 | Pending |
