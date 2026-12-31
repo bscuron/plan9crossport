@@ -309,6 +309,10 @@ compare wc -lwrbc
 compare wc -rb "$tmp/input" src/main.zig
 compare sleep 0
 compare time
+if "$nine" time "$tmp/missing" 2>"$tmp/err"; then exit 1; fi
+grep -Fq "time: $tmp/missing: No such file or directory" "$tmp/err"
+grep -Fq "$tmp/missing  # status=1" "$tmp/err"
+test "$(PATH=/nonexistent "$nine" time echo fallback 2>"$tmp/err")" = fallback
 "$nine" time /bin/echo timed > "$tmp/got" 2> "$tmp/err"
 test "$(cat "$tmp/got")" = timed
 grep -q "r .* /bin/echo timed" "$tmp/err"

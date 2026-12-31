@@ -80,6 +80,22 @@ fn cpuMillis(t: win.FILETIME) u64 {
     return ((@as(u64, t.dwHighDateTime) << 32) | t.dwLowDateTime) / 10_000;
 }
 
+fn launch(io: Io, alloc: std.mem.Allocator, argv: []const []const u8) !std.process.Child {
+    var opts = std.process.SpawnOptions{ .argv = argv, .request_resource_usage_statistics = !windows };
+    return std.process.spawn(io, opts) catch |err| {
+        const name = argv[0];
+        if (windows or std.mem.startsWith(u8, name, "/") or std.mem.startsWith(u8, name, "./") or std.mem.startsWith(u8, name, "../")) return err;
+        switch (err) {
+            error.FileNotFound, error.AccessDenied, error.NotDir => {},
+            else => return err,
+        }
+        const path = try std.mem.concat(alloc, u8, &.{ "/bin/", name });
+        defer alloc.free(path);
+        opts.exe = .{ .explicit = .{ .dir = .cwd(), .path = path } };
+        return std.process.spawn(io, opts);
+    };
+}
+
 pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
     if (args.len == 0) {
         std.debug.print("usage: time command\n", .{});
@@ -89,8 +105,13 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
     defer alloc.free(argv);
     for (args, 0..) |arg, i| argv[i] = arg;
     const start = Io.Timestamp.now(io, .awake);
-    var child = std.process.spawn(io, .{ .argv = argv, .request_resource_usage_statistics = !windows }) catch |err| {
-        std.debug.print("time: {s}: {s}\n", .{ args[0], @errorName(err) });
+    var buf: [512]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &buf);
+    var child = launch(io, alloc, argv) catch |err| {
+        const elapsed = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
+        try stderr.interface.print("time: {s}: {s}\n", .{ args[0], @import("metadata.zig").errorText(err) });
+        try report(&stderr.interface, .{ 0, 0, @intCast(@max(0, elapsed)) }, args, .{ .exited = 1 });
+        try stderr.interface.flush();
         return 1;
     };
     defer child.kill(io);
@@ -138,10 +159,8 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
         },
         else => {},
     }
-    var buf: [512]u8 = undefined;
-    var err = Io.File.stderr().writerStreaming(io, &buf);
-    try report(&err.interface, times, args, term);
-    try err.interface.flush();
+    try report(&stderr.interface, times, args, term);
+    try stderr.interface.flush();
     return @intFromBool(!term.success());
 }
 
