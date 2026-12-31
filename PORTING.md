@@ -228,7 +228,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/rm.c` | 1 | Partial |
 | `src/cmd/sam` | 26 | Pending |
 | `src/cmd/samterm` | 14 | Pending |
-| `src/cmd/scat` | 18 | Pending |
+| `src/cmd/scat` | 18 | Partial (astro, catalogue and name queries, patch decoding, flat, print, keep, drop and gamma. Expand, plot, DSS plates and validation with the optional full catalogue pending) |
 | `src/cmd/sed.c` | 1 | Partial (error diagnostics, non-ASCII delimiters, script limits and some label parsing differ) |
 | `src/cmd/seq.c` | 1 | Partial (finite values, single floating conversion, precision up to 200, rounding and input parsing may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |

@@ -21,6 +21,7 @@ pub const Command = enum {
     rc,
     p,
     @"9p",
+    scat,
     astro,
     date,
     calendar,
