@@ -26,7 +26,7 @@ fn awaitsBody(words: Words) bool {
         if (eq(words[i], ")")) depth += 1;
         if (eq(words[i], "(")) {
             depth -= 1;
-            if (depth == 0) return i > 0 and is(words[i - 1], &.{ "if", "while", "for" });
+            if (depth == 0) return i > 0 and is(words[i - 1], &.{ "if", "while", "for", "switch" });
         }
     }
     return false;
@@ -251,6 +251,35 @@ const Shell = struct {
         }
     }
 
+    fn runSwitch(sh: *Shell, cond: Words, body: Words) anyerror!void {
+        if (body.len < 2 or !eq(body[0], "{") or try closing(body) != body.len - 1) return error.Syntax;
+        const value = try std.mem.join(sh.a, " ", try sh.expandAll(cond));
+        // Only a case at the start of a top-level statement ends an arm.
+        var statements = body[1 .. body.len - 1];
+        var matched = false;
+        var arm: ?Words = null;
+        while (statements.len != 0) {
+            const end = try separator(statements, &.{";"});
+            const stmt = statements[0..end];
+            const next = statements[@min(end + 1, statements.len)..];
+            if (stmt.len != 0 and eq(stmt[0], "case")) {
+                if (matched) break;
+                arm = next;
+                for (stmt[1..]) |word| {
+                    for (try sh.expand(try glob.mark(sh.a, word))) |pattern| {
+                        if (glob.matches(pattern, value)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) break;
+                }
+            } else if (stmt.len != 0 and arm == null) return error.Syntax;
+            statements = next;
+        }
+        if (matched) try sh.eval(arm.?[0 .. arm.?.len - statements.len]);
+    }
+
     fn command(sh: *Shell, words: Words) anyerror!void {
         if (words.len == 0) return;
         const cmd = words[0];
@@ -274,10 +303,11 @@ const Shell = struct {
             if (!sh.last_if) try sh.eval(words[2..]);
             return;
         }
-        if (words.len > 1 and eq(words[1], "(") and is(cmd, &.{ "if", "for", "while" })) {
+        if (words.len > 1 and eq(words[1], "(") and is(cmd, &.{ "if", "for", "while", "switch" })) {
             const end = 1 + try closing(words[1..]);
             const body = words[end + 1 ..];
             const cond = words[2..end];
+            if (eq(cmd, "switch")) return sh.runSwitch(cond, body);
             if (eq(cmd, "for")) {
                 if (cond.len == 0) return error.Syntax;
                 const items = if (cond.len == 1) try sh.get("*") else if (eq(cond[1], "in")) try sh.expandAll(cond[2..]) else return error.Syntax;
