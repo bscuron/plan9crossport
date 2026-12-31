@@ -827,7 +827,7 @@ fn placeDesktop(hwnd: HWND) void {
     std.mem.swap(std.ArrayList(Rect), &m.areas, &survey.areas);
     _ = SetWindowPos(hwnd, bottom, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x50);
 }
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, count: u8, action: ?usize) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, count: u8, action: ?usize) !u8 {
     if (action) |id| {
         const hwnd = FindWindowW(class_name, title) orelse return error.NoRio;
         if (PostMessageW(hwnd, 0x111, id, 0) == 0) return error.SendCommand;
@@ -844,7 +844,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     if (RegisterClassW(&cls) == 0) return error.RegisterFrame;
     const bin = try std.process.executableDirPathAlloc(io, a);
     defer a.free(bin);
-    const default = try std.fmt.allocPrint(a, "\"{s}\\9.exe\" 9term \"{s}\\9.exe\" rc -i", .{ bin, bin });
+    const default = try std.fmt.allocPrint(a, "\"{s}\\9.exe\" 9term {s} \"{s}\\9.exe\" rc -i", .{ bin, if (scrolling) "-ws" else "-w", bin });
     defer a.free(default);
     var vars = try env.clone(a);
     defer vars.deinit();

@@ -23,4 +23,8 @@ fi
 if [ -n "${RIO_X11_MANAGER:-}" ]; then
     python3 "$dir/rio-reference.py" "$shots/zig-x11" --manager "$RIO_X11_MANAGER"
     python3 "$dir/rio-compare.py" "$shots/x11" "$shots/zig-x11" "$shots/zig-x11.html" --x11-port --exact
+    if [ "${RIO_X11_CLIENTS:-}" = 1 ]; then
+        python3 "$dir/rio-reference.py" "$shots/zig-clients" --manager "$RIO_X11_MANAGER" --clients
+        python3 "$dir/rio-compare.py" "$shots/x11" "$shots/zig-clients" "$shots/zig-clients.html" --x11-port --exact
+    fi
 fi
