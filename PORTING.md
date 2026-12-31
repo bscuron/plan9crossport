@@ -276,10 +276,10 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libacme` | 2 | Pending |
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
-| `src/libavl` | 2 | Pending |
+| `src/libavl` | 2 | Partial |
 | `src/libbin` | 3 | Pending |
 | `src/libbio` | 22 | Partial |
-| `src/libcomplete` | 3 | Pending |
+| `src/libcomplete` | 3 | Partial |
 | `src/libdisk` | 6 | Pending |
 | `src/libdiskfs` | 18 | Pending |
 | `src/libdraw` | 61 | Pending |

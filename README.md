@@ -63,13 +63,23 @@ attach only. Use it with trusted services. Authenticated mounts, descriptor
 passing, `con`, and long listings remain pending. The codec supports the
 base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 
+## Zig libraries
+
+The build exports the `plan9` module rooted at `src/plan9.zig`. It includes
+an intrusive AVL tree, filename completion, rune I/O, the 9P2000 codec,
+a synchronous client and the stream-based RAM filesystem server.
+Keep registered AVL walks at a stable address until `end()`. Release an
+owned filename completion with `deinit()`.
+
 ## Verification
 
 Run `sh tests/compare.sh` from the project root for optional output and exit status comparisons.
 It expects a built plan9port at `../plan9port` or the directory named by
 `PLAN9`. The Zig tests run independently and use an ephemeral loopback TCP socket.
 
-Cross-compile into separate output directories with e.g.
+Use `zig build check -Dtarget=x86_64-windows` to compile the commands
+and tests for a foreign target without running them. To install cross-builds
+in separate directories, run
 
 ```sh
 zig build -Dtarget=x86_64-linux -p zig-out/linux
