@@ -63,12 +63,12 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/ipso` | 1 | Pending |
 | `bin/kill` | 1 | Pending |
 | `bin/label` | 1 | Pending |
-| `bin/lc` | 1 | Pending |
+| `bin/lc` | 1 | Partial |
 | `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Pending |
 | `bin/man` | 1 | Partial (indexed paths and raw source, formatters pending) |
 | `bin/mount` | 1 | Pending |
-| `bin/nobs` | 1 | Pending |
+| `bin/nobs` | 1 | Partial |
 | `bin/nroff` | 1 | Pending |
 | `bin/osxvers` | 1 | Pending |
 | `bin/ps` | 1 | Pending |
@@ -159,7 +159,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/dict` | 28 | Pending |
 | `src/cmd/diff` | 6 | Partial |
 | `src/cmd/disk` | 3 | Pending |
-| `src/cmd/draw` | 13 | Pending |
+| `src/cmd/draw` | 13 | Partial (mc fixed-width text only, terminal sizing and other draw commands pending) |
 | `src/cmd/du.c` | 1 | Partial (directory identity uses the host inode without device number) |
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Pending |

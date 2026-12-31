@@ -132,6 +132,14 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .dd => return @import("dd.zig").run(io, alloc, args, out),
         .du => return @import("du.zig").run(io, alloc, args, out),
         .ls => return @import("ls.zig").run(io, alloc, env.get("timezone"), args, out),
+        .mc, .lc => return @import("columns.zig").run(io, alloc, env.get("timezone"), cmd == .lc, args, out),
+        .nobs => {
+            const sed_args = try alloc.alloc([:0]const u8, args.len + 1);
+            defer alloc.free(sed_args);
+            sed_args[0] = "s/.\x08//g";
+            @memcpy(sed_args[1..], args);
+            return @import("sed.zig").run(io, alloc, sed_args, out);
+        },
         .file => return @import("file.zig").run(io, alloc, args, out),
         .gzip, .gunzip => return @import("gzip.zig").run(io, alloc, env.get("timezone"), cmd == .gunzip, args, out),
         .tail => return @import("tail.zig").run(io, alloc, args, out),

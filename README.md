@@ -65,6 +65,9 @@ are separate processes and require an installation of their own.
 | `dd [-if file] [-of file] [-bs size] [-count n] [-conv list] ...` | Copy, reblock and convert records |
 | `du [-asfntuq] [-b blocksize] [file ...]` | Report disk use, byte counts, timestamps or qid paths |
 | `ls [-dlmnpqrstuFQ] [file ...]` | List files with Plan 9 quoting, ordering and metadata |
+| `lc [ls options] [file ...]` | List names in columns |
+| `mc [-] [-width] [-t] [file ...]` | Arrange lines in columns, defaulting to 80 characters |
+| `nobs [file ...]` | Remove overstruck characters |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
 | `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
 | `gunzip [-ctvTD] [file ...]` | Extract or list gzip members with CRC checks |
