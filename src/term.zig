@@ -31,6 +31,8 @@ const Text = struct {
     scroll: usize = 0,
     escape: enum { none, esc, csi, osc, osc_end } = .none,
     cr: bool = false,
+    csi_count: ?u16 = 0,
+    columns: u16 = 80,
     osc: std.ArrayList(u8) = .empty,
     title: std.ArrayList(u8) = .empty,
     relabel: bool = false,
@@ -158,11 +160,15 @@ const Text = struct {
         t.anchor = 0;
         t.end = 0;
     }
+    fn rewindLine(t: *Text) void {
+        while (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
+    }
     fn receive(t: *Text, data: Str) !void {
         for (data) |byte| {
             switch (t.escape) {
                 .esc => {
                     if (byte == ']') t.osc.clearRetainingCapacity();
+                    if (byte == '[') t.csi_count = 0;
                     t.escape = switch (byte) {
                         '[' => .csi,
                         ']' => .osc,
@@ -171,7 +177,18 @@ const Text = struct {
                     continue;
                 },
                 .csi => {
-                    if (byte >= 0x40 and byte <= 0x7e) t.escape = .none;
+                    if (byte >= 0x40 and byte <= 0x7e) {
+                        t.escape = .none;
+                        // ConPTY can echo spaces as erase-to-end followed
+                        // by cursor-forward. Keep that gap in the transcript.
+                        if (byte == 'C') if (t.csi_count) |count| {
+                            if (t.cr) t.rewindLine();
+                            t.cr = false;
+                            try t.output.appendNTimes(t.a, ' ', @min(t.columns, @max(1, count)));
+                        };
+                    } else if (std.ascii.isDigit(byte)) {
+                        if (t.csi_count) |v| t.csi_count = v *| 10 +| (byte - '0');
+                    } else t.csi_count = null;
                     continue;
                 },
                 .osc => {
@@ -192,9 +209,7 @@ const Text = struct {
                 t.escape = .esc;
                 continue;
             }
-            if (t.cr and byte != '\n') {
-                while (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
-            }
+            if (t.cr and byte != '\n') t.rewindLine();
             t.cr = false;
             if (byte == '\r') {
                 t.cr = true;
@@ -722,7 +737,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     const tab = std.fmt.parseInt(u16, env.get("tabstop") orelse env.get("TABSTOP") orelse "4", 10) catch 4;
     var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height, .rio = rio };
     defer grid.lines.deinit(a);
-    var text = Text{ .a = a };
+    var text = Text{ .a = a, .columns = cols };
     defer text.deinit();
     var screen = try mem.Image.init(a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
     defer screen.deinit();
@@ -837,6 +852,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     const columns: u16 = @intCast(@max(1, @divTrunc(@as(i32, size.w) - left - pad, cw)));
                     grid.rows = rows;
                     grid.cols = columns;
+                    text.columns = columns;
                     try session.resize(.{ .rows = rows, .cols = columns, .width = size.w, .height = size.h });
                     dirty = true;
                 }
@@ -946,6 +962,19 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     t.local_echo = true;
     for ("echo ok\n") |ch| try t.key(fake, ch, true, 20);
     try std.testing.expect(std.mem.endsWith(u21, t.output.items, &.{ 'e', 'c', 'h', 'o', ' ', 'o', 'k', '\n' }));
+}
+
+test "9term preserves ConPTY cursor-forward spaces across reads" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a, .columns = 12 };
+    defer t.deinit();
+    try t.receive("echo\x1b[?25l\x1b[K\x1b[1");
+    try t.receive("C\x1b[?25hhi\x1b[Cthere\x1b[?3C");
+    const encoded = try t.encode(0, t.len());
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings("echo hi there", encoded);
+    try t.receive("\r\x1b[999999999C!");
+    try std.testing.expectEqual(13, t.len());
 }
 
 test "queued 9term snapshots accept independently of the window pump" {
