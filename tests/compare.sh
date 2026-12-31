@@ -294,3 +294,12 @@ compare tr -ds 'b' 'acλ'
 compare tr -cs 'a-c' '\012'
 compare tr -s 'a-c\x03bb' 'XY'
 compare tr -cd '日λ'
+
+printf 'a\nb\nc\nd\ne\n' > "$tmp/input"
+printf 'A\nB\nC\n' > "$tmp/created"
+compare pr -t -2b
+compare pr -t -a2 -s:
+compare pr -t -n:2 -o3
+compare pr -l12 -h title "$tmp/input"
+compare pr -t -l3 -2 -s:
+compare pr -tm "$tmp/input" "$tmp/created"
