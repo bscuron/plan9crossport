@@ -79,7 +79,8 @@ const Manager = struct {
     target: u32 = 0,
     drag: ?Drag = null,
     frame: Frame = .{},
-    new_rect: ?X.Rect = null,
+    awaiting_class: bool = false,
+    terminal_min: Point = .{ .x = 100, .y = 50 },
     restarting: bool = false,
     tabcode: u8 = 0,
     fn popup(m: *Manager, button: u8, p: Point) !void {
@@ -99,7 +100,7 @@ const Manager = struct {
         }
         try m.menu.open(p.x, p.y);
     }
-    fn terminal(m: *Manager, r: X.Rect) !void {
+    fn terminal(m: *Manager) !void {
         const io = m.w.io;
         const a = m.q.a;
         var vars = try m.env.clone(a);
@@ -112,10 +113,9 @@ const Manager = struct {
             _ = try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "/bin/sh", "-c", command } });
         } else {
             const path = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "9term" });
-            const size = try std.fmt.allocPrint(a, "{d}x{d}", .{ r.width, r.height });
-            _ = std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ path, if (m.scrolling) "-ws" else "-w", "-W", size } }) catch try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "xterm", "-ut" } });
+            _ = std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ path, if (m.scrolling) "-ws" else "-w" } }) catch try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "xterm", "-ut" } });
         }
-        m.new_rect = r;
+        m.awaiting_class = true;
     }
     fn closeClient(m: *Manager, id: u32, force: bool) !void {
         var protocols: Str = if (force) "" else try m.q.property(id, m.atoms.protocols);
@@ -144,6 +144,7 @@ const Manager = struct {
             // ButtonRelease reports the state before removing this button.
             if (@popCount(state & 0x1f00) > 1) return;
             switch (item.action) {
+                .new => m.terminal() catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)}),
                 .desktop => try m.changeDesktop(@intCast(item.id)),
                 .restore => {
                     for (m.screens) |*screen| {
@@ -158,7 +159,7 @@ const Manager = struct {
                     m.pending = item.action;
                     m.target = 0;
                     // Subsequent presses over clients must come to the manager.
-                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + @as(u32, if (item.action == .new) 13 else 12), 0 }, "");
+                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 12, 0 }, "");
                 },
             }
             return;
@@ -179,18 +180,21 @@ const Manager = struct {
             return;
         };
         try m.cancel();
-        if (button != drag.button) return;
+        if (button != drag.button) {
+            if (action == .new) try m.closeClient(id, true);
+            return;
+        }
         if (drag.original != null and p.x == drag.from.x and p.y == drag.from.y) return;
         // Sweep dimensions include both edges of the four-pixel frame.
         var r = drag.rect(p);
         const border: i32 = if (action == .new) 4 else X.half(&try m.q.dimensions(id), 20);
         r.width -= 2 * border;
         r.height -= 2 * border;
-        if (r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535) return;
+        const invalid = r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535;
         if (action == .new) {
-            if (r.width < 32 or r.height < 24) return;
-            m.terminal(r) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)});
-        } else if (m.find(id) != null) {
+            if (invalid or r.width < m.terminal_min.x or r.height < m.terminal_min.y) return m.closeClient(id, true);
+            try m.manage(id, false, r);
+        } else if (!invalid and m.find(id) != null) {
             try r.configure(m.w, id);
             try m.focus(id, true);
         }
@@ -198,7 +202,10 @@ const Manager = struct {
     fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point) !void {
         if (m.menu.n != 0) return;
         if (m.pending) |action| {
-            if (button != 3 or m.drag != null) return m.cancel();
+            if (button != 3 or m.drag != null) {
+                if (action == .new) try m.closeClient(m.target, true);
+                return m.cancel();
+            }
             if (action == .new or (action == .reshape and m.target != 0)) {
                 try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                 m.drag = .{ .from = p, .button = button };
@@ -354,7 +361,7 @@ const Manager = struct {
         }
         try m.focus(c.id, true);
     }
-    fn manage(m: *Manager, id: u32, already: bool) !void {
+    fn manage(m: *Manager, id: u32, already: bool, placement: ?X.Rect) !void {
         if (m.find(id)) |i| return m.activate(i);
         const attr = try m.q.attributes(id);
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
@@ -372,24 +379,40 @@ const Manager = struct {
         // manage.c only places unpositioned clients. A fixed-size
         // transient receives focus if its owner was already current.
         const place = !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0));
+        // New starts the command first. Only the next terminal-class
+        // window waits for a sweep. Other programs map normally.
+        if (!already and placement == null and m.awaiting_class) {
+            const class = try m.q.property(id, 67);
+            if (std.mem.cutScalar(u8, class, 0)) |pair| {
+                m.awaiting_class = false;
+                const name = std.mem.sliceTo(pair[1], 0);
+                const term = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
+                if (term and place and m.pending == null) {
+                    m.terminal_min = if (flags & (16 | 256) != 0) Drag.Hints.parse(normal).min else .{ .x = 100, .y = 50 };
+                    m.pending = .new;
+                    m.target = id;
+                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 13, 0 }, "");
+                    return;
+                }
+            }
+        }
         const g = try m.q.dimensions(id);
         const border = X.half(&g, 20);
         const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else Frame.thickness;
         const frame: i32 = @intCast(thickness);
         var x = X.signed(&g, 12);
         var y = X.signed(&g, 14);
-        if (place and x == 0 and y == 0 and frame != 0 and m.new_rect == null) {
+        if (place and x == 0 and y == 0 and frame != 0 and placement == null) {
             x = 20 * m.cascade + frame;
             y = x;
             m.cascade = @mod(m.cascade + 1, 10);
         }
         try m.w.request(12, 0, &.{ id, 19, @bitCast(x - frame), @bitCast(y - frame), thickness }, "");
         var outer = X.Rect{ .x = x - frame, .y = y - frame, .width = @as(i32, X.half(&g, 16)) + 8, .height = @as(i32, X.half(&g, 18)) + 8 };
-        if (!already) if (m.new_rect) |rect| {
+        if (placement) |rect| {
             outer = .{ .x = rect.x, .y = rect.y, .width = rect.width + 8, .height = rect.height + 8 };
             try rect.configure(m.w, id);
-            m.new_rect = null;
-        };
+        }
         // The X server remaps save-set members if the manager dies, even
         // on SIGKILL where process cleanup cannot run.
         try m.w.request(6, 0, &.{id}, "");
@@ -408,6 +431,7 @@ const Manager = struct {
         if (place or (parent != 0 and parent == m.focused)) try m.focus(id, true);
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
+        if (m.target == id and m.pending == .new) return m.cancel();
         const i = m.find(id) orelse return;
         if (unmap and m.clients.items[i].unmaps > 0) {
             m.clients.items[i].unmaps -= 1;
@@ -487,7 +511,11 @@ const Manager = struct {
     fn event(m: *Manager, msg: Str) !?Result {
         const id = X.word(msg, 8);
         switch (msg[0] & 127) {
-            1 => if (msg[1] != 0) try m.cancel(),
+            1 => if (msg[1] != 0) {
+                const deferred_client = if (m.pending == .new) m.target else 0;
+                try m.cancel();
+                if (deferred_client != 0) try m.manage(deferred_client, false, null);
+            },
             2 => if (m.tabcode != 0 and msg[1] == m.tabcode and X.half(msg, 28) & 8 != 0)
                 try m.shuffle(X.half(msg, 28) & 1 != 0),
             4, 5, 6, 7 => {
@@ -526,7 +554,7 @@ const Manager = struct {
                 };
             },
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
-            20 => try m.manage(id, false),
+            20 => try m.manage(id, false, null),
             22 => if (m.find(id)) |i| {
                 const b: i32 = X.half(msg, 24);
                 if (m.frame.client == id) try m.frame.hide(m.w);
@@ -601,7 +629,7 @@ const Manager = struct {
         try m.property(m.atoms.number, 6, m.count);
         try m.property(m.atoms.current, 6, 0);
         var ids = try m.q.children(w.root);
-        while (ids.len >= 4) : (ids = ids[4..]) m.manage(X.word(ids, 0), true) catch |err| if (err != error.WindowGone) return err;
+        while (ids.len >= 4) : (ids = ids[4..]) m.manage(X.word(ids, 0), true, null) catch |err| if (err != error.WindowGone) return err;
     }
 };
 
