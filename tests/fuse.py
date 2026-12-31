@@ -26,6 +26,10 @@ def exercise(server):
     def number_at(data, pos=0):
         return struct.unpack_from("<Q", data, pos)[0]
 
+    def setattr_in(mask, handle=0, size=0, mode=0):
+        return pack("<II6Q8I", mask, 0, handle, size, 0, 17, 19, 0,
+                    0, 0, 0, mode, 0, 0, 0, 0)
+
     init = request(26, 0, pack("<IIII", 7, 38, 0, 0))
     assert len(init) == 64 and init[:8] == pack("<II", 7, 23)
     assert len(request(3)) == 104
@@ -41,16 +45,42 @@ def exercise(server):
     assert number_at(request(3, file), 24) == len(payload)
     assert request(15, file, io) == payload
     assert number_at(request(1, folder, b"data\0")) == file
+    # A partial Twstat must leave every unspecified field unchanged.
+    request(4, file, bytes(87), status=-22)
+    request(4, file, setattr_in(2 | 8), status=-1)
+    request(4, file, setattr_in(64, 0xdead), status=-116)
+    request(4, 0xdead, setattr_in(1), status=-116)
+    attr = request(4, file, setattr_in(1, mode=0o100640))
+    assert len(attr) == 104 and number_at(attr, 24) == len(payload)
+    assert struct.unpack_from("<I", attr, 76)[0] == 0o100640
+    assert not request(20, file, pack("<QII", fh, 0, 0))
+    request(20, file, pack("<QII", 0xdead, 0, 0), status=-116)
+    assert request(15, file, io) == payload
+    request(12, folder, pack("<Q", 1) + b"data\0other\0", status=-18)
+    request(12, folder, pack("<Q", folder) + b"data\0missing", status=-22)
+    request(12, folder, pack("<Q", folder) + b"data\0new\0")
+    request(1, folder, b"data\0", status=-2)
+    assert number_at(request(1, folder, b"new\0")) == file
+    assert request(15, file, io) == payload
+    attr = request(4, file, setattr_in(64 | 8, fh, 75))
+    assert number_at(attr, 24) == 75 and request(15, file, io) == payload[:75]
+    request(12, folder, pack("<Q", folder) + b"new\0data\0")
     request(18, file, pack("<QQQ", fh, 0, 0))
     dh = number_at(request(27, folder, bytes(8)))
     entries = request(28, folder, pack("<QQIIQQ", dh, 0, 8192, 0, 0, 0))
     assert entries[24:28] == b"data", entries
     assert not request(28, folder, pack("<QQIIQQ", dh, number_at(entries,8),8192,0,0,0))
+    request(30, folder, pack("<QII", dh, 0, 0))
     request(29, folder, pack("<QQQ", dh, 0, 0))
     new = number_at(request(14, file, bytes(8)))
-    request(2, file, pack("<Q", 2))
+    request(2, file, pack("<Q", 3))
     assert request(15, file, pack("<QQIIQQ", new, 33, 20, 0, 0, 0)) == payload[33:53]
+    request(4, file, setattr_in(8), status=-116)
+    assert number_at(request(4, file, setattr_in(64 | 8, new, 82)), 24) == 82
+    assert request(15, file, pack("<QQIIQQ", new, 75, 7, 0, 0, 0)) == bytes(7)
     request(18, file, pack("<QQQ", new, 0, 0))
+    file = number_at(request(1, folder, b"data\0"))
+    assert number_at(request(4, file, setattr_in(8)), 24) == 0
     request(10, folder, b"data\0")
     request(1, folder, b"data\0", status=-2)
     request(11, 1, b"dir\0")
