@@ -59,6 +59,7 @@ are separate processes and require an installation of their own.
 | `awk [-F fs] [-v name=value] [-f scriptfile] [program] [files ...]` | Execute pattern-action programs and process records |
 | `ed [-] [-o] [file]` | Edit lines with addresses, marks, substitutions and global commands |
 | `deroff [-wi_] [-m mode] [files ...]` | Strip troff requests and produce plain text or words |
+| `delatex [files ...]` | Extract words from TeX and LaTeX files |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
