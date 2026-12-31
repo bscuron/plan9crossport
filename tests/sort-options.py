@@ -34,3 +34,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check(path)
     check("-c", path, path)
     check("-o", path / "child")
+
+for options in (
+    [], ["-k1"], ["-k1.1,1.0"], ["-k1b,2b"], ["-b", "-k1,1"],
+    ["+1"], ["-2"], ["-rn"], ["-M"], ["-c"], ["-u", "-k2.1,2.2"],
+    ["-fr"], ["-fiw"], ["-d"], ["-r"], ["-k1f,1", "-k2nr,2"],
+    ["-ng"], ["-k1,"], ["-l100"], ["-t:", "-k2,2"],
+):
+    check("-v", *options, data="Åæ 2\nZy 3\n-0.04 apple\n2e3 may\nmar 5\n".encode())

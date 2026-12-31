@@ -51,6 +51,46 @@ const Flags = packed struct {
         }
     }
 
+    fn mapped(f: Flags, c: u21) ?u21 {
+        if (f.ascii and (c < 32 or c > 126)) return null;
+        if (c < 128) {
+            const b: u8 = @intCast(c);
+            if ((f.spaces and blank(b)) or (f.directory and !blank(b) and !std.ascii.isAlphanumeric(b))) return null;
+            return if (f.fold) std.ascii.toUpper(b) else c;
+        }
+        const latin = "AAAAAAACEEEEIIIIDNOOOOO\x00OUUUUY\x00\x00";
+        const replacement = if (c >= 0xc0 and c <= 0xff) latin[(c - 0xc0) % 32] else 0;
+        if (f.directory and replacement == 0) return null;
+        return if (f.fold and replacement != 0) replacement else c;
+    }
+
+    fn printMap(f: Flags) void {
+        if (!f.month and !f.directory and !f.ascii and !f.spaces and !f.fold) return;
+        var bytes: [16 * 50]u8 = undefined;
+        var out = Io.Writer.fixed(&bytes);
+        for (0..256) |i| {
+            if (i % 16 == 0) out.writeByte('\t') catch unreachable;
+            const b: u8 = @intCast(i);
+            const value: u8 = if (f.month) blk: {
+                if (blank(b)) break :blk 0;
+                break :blk if (std.ascii.isAlphabetic(b)) std.ascii.toUpper(b) else 1;
+            } else if (f.mapped(b)) |c| blk: {
+                const byte: u8 = @intCast(c);
+                break :blk if (f.reverse and b > 0 and b < 128) ~byte else byte;
+            } else 0;
+            out.print(" {x:0>2}", .{value}) catch unreachable;
+            if (i % 16 == 15) out.writeByte('\n') catch unreachable;
+        }
+        std.debug.print("{s}", .{out.buffered()});
+    }
+
+    fn print(f: Flags, prefix: Str) void {
+        const values = [_]bool{ f.right, f.directory, f.fold, f.exponent, f.ascii, f.month, f.numeric, f.reverse, f.spaces };
+        for (values, "bdfgiMnrw") |yes, c| if (yes) {
+            std.debug.print("{s}{c}", .{ prefix, c });
+        };
+    }
+
     fn add(f: Flags, a: Allocator, key: *List, text: Str) !void {
         if (f.numeric or f.exponent) return numericKey(a, key, text, f);
         const start = key.items.len;
@@ -74,18 +114,7 @@ const Flags = packed struct {
             var rest = text;
             while (utf.decode(rest)) |r| {
                 rest = rest[r.width..];
-                var c = r.value;
-                if (f.ascii and (c < 32 or c > 126)) continue;
-                if (c < 128) {
-                    const b: u8 = @intCast(c);
-                    if ((f.spaces and blank(b)) or (f.directory and !blank(b) and !std.ascii.isAlphanumeric(b))) continue;
-                    if (f.fold) c = std.ascii.toUpper(b);
-                } else {
-                    const latin = "AAAAAAACEEEEIIIIDNOOOOO\x00OUUUUY\x00\x00";
-                    const mapped = if (c >= 0xc0 and c <= 0xff) latin[(c - 0xc0) % 32] else 0;
-                    if (f.directory and mapped == 0) continue;
-                    if (f.fold and mapped != 0) c = mapped;
-                }
+                const c = f.mapped(r.value) orelse continue;
                 var buf: [4]u8 = undefined;
                 const n = try std.unicode.wtf8Encode(c, &buf);
                 try key.appendSlice(a, buf[0..n]);
@@ -160,11 +189,20 @@ fn blank(c: u8) bool {
 const Position = struct {
     field: usize = 0,
     char: usize = 0,
+    explicit_field: bool = false,
+    explicit_char: bool = false,
+
+    fn print(p: Position, sign: u8) void {
+        std.debug.print(" {c}", .{sign});
+        if (p.explicit_field) std.debug.print("{d}", .{p.field}) else std.debug.print("*", .{});
+        if (p.explicit_char) std.debug.print(".{d}", .{p.char}) else std.debug.print(".*", .{});
+    }
 
     fn parse(value: Str, posix: bool, end: bool, flags: *Flags) !Position {
         var rest = value;
         var pos = Position{};
         if (rest.len > 0 and std.ascii.isDigit(rest[0])) {
+            pos.explicit_field = true;
             pos.field = try number(&rest);
             if (posix) {
                 if (pos.field == 0) return reject("field offset must be positive", .{});
@@ -174,6 +212,7 @@ const Position = struct {
         if (rest.len != 0 and rest[0] == '.') {
             rest = rest[1..];
             if (rest.len != 0 and std.ascii.isDigit(rest[0])) {
+                pos.explicit_char = true;
                 pos.char = try number(&rest);
                 if (posix and !end) {
                     if (pos.char == 0) return reject("character offset must be positive", .{});
@@ -181,7 +220,10 @@ const Position = struct {
                 }
             }
         }
-        if (end and posix and pos.char == 0) pos.field +|= 1;
+        if (end and posix and pos.char == 0) {
+            if (pos.explicit_field) pos.field +|= 1;
+            pos.explicit_field = true;
+        }
         for (rest) |c| flags.set(c, end) catch return reject("unknown option: field.{c}", .{c});
         return pos;
     }
@@ -319,15 +361,34 @@ const Options = struct {
             }
         }
         try o.flags.validate();
+        if (o.verbose) o.flags.printMap();
         for (o.fields.items) |*field| {
             if (std.meta.eql(field.flags, Flags{})) {
                 field.flags = o.flags;
                 field.flags.left = o.flags.right;
             }
             try field.flags.validate();
+            if (o.verbose) field.flags.printMap();
         }
         if (o.check and o.files.items.len > 1) return reject("-c can have at most one input file", .{});
         if (o.files.items.len == 0) try o.files.append(a, "-");
+    }
+
+    fn print(o: *const Options) void {
+        std.debug.print("sort", .{});
+        o.flags.print(" -");
+        for (o.fields.items) |f| {
+            f.start.print('+');
+            if (f.flags.left) std.debug.print("b", .{});
+            const end = f.end orelse Position{};
+            end.print('-');
+            f.flags.print("");
+        }
+        if (o.check) std.debug.print(" -c", .{});
+        if (o.unique) std.debug.print(" -u", .{});
+        if (o.output) |path| std.debug.print(" -o {s}", .{path});
+        if (o.limit != 500000) std.debug.print(" -l {d}", .{o.limit});
+        std.debug.print("\n", .{});
     }
 
     fn key(o: *const Options, a: Allocator, line: Str) !Str {
@@ -338,7 +399,20 @@ const Options = struct {
             try field.flags.add(a, &k, line[start..@max(start, end)]);
         }
         if (!o.unique or k.items.len == 0) try o.flags.add(a, &k, line);
-        if (o.verbose) std.debug.print("{s}\n{x}\n", .{ line, k.items });
+        if (o.verbose) {
+            std.debug.print("{s}\n", .{line});
+            var buf: [4096]u8 = undefined;
+            var w = Io.Writer.fixed(&buf);
+            for (k.items) |byte| {
+                if (w.end + 4 > buf.len) {
+                    std.debug.print("{s}", .{w.buffered()});
+                    w.end = 0;
+                }
+                w.print(" {x:0>2}", .{byte}) catch unreachable;
+                if (byte == 0 or byte == 0xff) w.writeByte('\n') catch unreachable;
+            }
+            std.debug.print("{s}", .{w.buffered()});
+        }
         return k.items;
     }
 };
@@ -501,6 +575,7 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
         std.debug.print("sort: invalid option or field\n", .{});
         return 1;
     };
+    if (opts.verbose) opts.print();
     var sorter = Sorter{ .io = io, .alloc = alloc, .o = &opts, .arena = std.heap.ArenaAllocator.init(alloc) };
     defer sorter.deinit();
     var buf: [16384]u8 = undefined;
@@ -518,6 +593,7 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
         }
     }
     if (opts.check) return 0;
+    if (opts.verbose) std.debug.print("=========\n", .{});
     if (opts.output) |path| {
         const file = Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
             std.debug.print("sort: create {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
