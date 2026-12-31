@@ -1,0 +1,108 @@
+"""Run the same fixtures on native Windows, Wine, or a native Unix control."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+def exercise(prefix, runner, env, cwd, windows, desktop):
+    ext = ".exe" if windows else ""
+    nine = prefix / "bin" / ("9" + ext)
+    if not nine.is_file():
+        raise FileNotFoundError(nine)
+    env.pop("PLAN9_DISPLAY", None)
+    env.pop("PLAN9", None)
+    env.pop("DEVDRAW", None)
+    checks = 0
+
+    def run(executable, args, data=b"", status=0, output=b""):
+        nonlocal checks
+        result = subprocess.run([*runner, str(executable), *args], cwd=cwd, env=env,
+                                input=data, capture_output=True, timeout=90)
+        if result.returncode != status or (output is not None and result.stdout != output):
+            raise RuntimeError(
+                f"{executable.name} {args!r}: expected exit {status}, got {result.returncode}, "
+                f"stdout {result.stdout[:200]!r}, stderr {result.stderr[-1000:]!r}")
+        checks += 1
+        return result
+
+    raw = bytes(range(256)) * 257 + b"\x1a\x00\r\n"
+    filename = "Plan 9 α 日本語.txt"
+    (cwd / filename).write_bytes(raw)
+    run(nine, ["echo", "hello world", "α", "🚀"], output="hello world α 🚀\n".encode())
+    run(nine, ["cat"], raw, output=raw)
+    run(nine, ["cat", filename], output=raw)
+    run(nine, ["cleanname", "C:/foo/../bar"], output=b"C:/bar\n")
+    run(nine, ["test", "1", "=", "2"], status=1)
+    run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
+    run(nine, ["cp", filename, "copied data"])
+    if (cwd / "copied data").read_bytes() != raw:
+        raise RuntimeError("cp changed binary data")
+    run(prefix / "bin" / ("cat" + ext), ["copied data"], output=raw)
+    run(nine, ["rm", "copied data"])
+    if (cwd / "copied data").exists():
+        raise RuntimeError("rm left copied data behind")
+
+    def packet(tag, kind, body):
+        return struct.pack(">IBB", 6 + len(body), tag, kind) + body
+
+    def counted(data):
+        return struct.pack(">I", len(data)) + data
+
+    # Keep the clipboard test offscreen even on a logged-in desktop.
+    text = "α🚀\n".encode()
+    area = struct.pack("<5I", 0, 0, 0, 2, 1)
+    pixels = bytes.fromhex("0000ff00ff000000")
+    commands = b"y" + area + pixels + b"vr" + area
+    request = (packet(1, 14, counted(b"80x64") + counted(b"test"))
+               + packet(2, 18, counted(text)) + packet(3, 16, b"")
+               + packet(4, 22, counted(commands)) + packet(5, 20, struct.pack(">I", 8)))
+    expected = (packet(1, 15, b"") + packet(2, 19, b"") + packet(3, 17, counted(text))
+                + packet(4, 23, struct.pack(">I", len(commands))) + packet(5, 21, counted(pixels)))
+    run(nine, ["devdraw"], request, output=expected)
+    print(f"{checks} command checks passed", flush=True)
+    if desktop:
+        result = run(prefix / "window-test.exe", [], output=None)
+        sys.stdout.buffer.write(result.stdout)
+        sys.stderr.buffer.write(result.stderr)
+        print("Desktop test executable passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix", type=Path)
+    parser.add_argument("--desktop", action="store_true", help="also open Win32 test windows")
+    parser.add_argument("--host", action="store_true", help="Unix control run using native binaries")
+    args = parser.parse_args()
+    if args.host and (os.name == "nt" or args.desktop):
+        parser.error("--host is for Unix command checks only")
+    wine = not args.host and os.name != "nt"
+    env = os.environ.copy()
+    runner = []
+    if wine:
+        binary = shutil.which("wine") or shutil.which("wine64")
+        if not binary:
+            parser.error("wine or wine64 is required on Unix")
+        runner = [binary]
+        subprocess.run([binary, "--version"], check=True)
+    print("Wine" if wine else "Native " + sys.platform, flush=True)
+    with tempfile.TemporaryDirectory(prefix="p9-windows-") as root:
+        cwd = Path(root).resolve() / "work"
+        cwd.mkdir()
+        if wine:
+            env.update(WINEPREFIX=str(cwd.parent / "prefix"), WINEDEBUG="-all",
+                       WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=")
+        try:
+            exercise(args.prefix.resolve(), runner, env, cwd, not args.host, args.desktop)
+        finally:
+            server = shutil.which("wineserver") if wine else None
+            if server:
+                subprocess.run([server, "-w"], env=env, timeout=60, check=True)
+
+
+if __name__ == "__main__":
+    main()

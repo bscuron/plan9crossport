@@ -19,6 +19,19 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     const installed = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&installed.step);
+    if (target.result.os.tag == .windows) {
+        const desktop = b.createModule(.{
+            .root_source_file = b.path("src/win32_smoke.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        desktop.linkSystemLibrary("user32", .{});
+        desktop.linkSystemLibrary("gdi32", .{});
+        const smoke = b.addTest(.{ .root_module = desktop });
+        const windows_tests = b.step("windows-tests", "Install Windows binaries and the desktop test without running them");
+        windows_tests.dependOn(b.getInstallStep());
+        windows_tests.dependOn(&b.addInstallFile(smoke.getEmittedBin(), "window-test.exe").step);
+    }
     if (target.result.os.tag == .macos) {
         b.installDirectory(.{ .source_dir = b.path("mac"), .install_dir = .prefix, .install_subdir = "mac" });
         for ([_][]const u8{ "mac/9term.app/Contents/MacOS/9term", "mac/Plumb.app/Contents/MacOS/plumb" }) |dest| {
