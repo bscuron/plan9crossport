@@ -23,6 +23,8 @@ root_width: u16,
 root_height: u16,
 hold_atom: u32,
 limit: usize,
+min_keycode: u8 = 8,
+max_keycode: u8 = 255,
 keys: [256][2]u32,
 width: u16,
 height: u16,
@@ -133,6 +135,9 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
         root = root[len..];
     }
     w.bitmap_msb = setup[23] == 1;
+    w.min_keycode = setup[26];
+    w.max_keycode = setup[27];
+    if (w.min_keycode == 0 or w.min_keycode > w.max_keycode) return error.InvalidKeyboard;
     w.root = u32le(root);
     w.root_width = u16le(root[20..]);
     w.root_height = u16le(root[22..]);
