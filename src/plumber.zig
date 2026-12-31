@@ -25,6 +25,7 @@ const Hub = struct {
     home: Str = "",
     root: Str = "",
     writing: bool = false,
+    detached: bool = false,
     descriptors: Io.Group = .init,
     children: Io.Group = .init,
     held: std.AutoHashMapUnmanaged(usize, std.ArrayList(u8)) = .empty,
@@ -121,7 +122,7 @@ const Hub = struct {
             if (queue.items.len + bytes.len > max_buffer) return error.QueueFull;
             try queue.ensureUnusedCapacity(h.a, bytes.len);
         }
-        const child = try std.process.spawn(h.io, .{ .argv = args, .stdin = .ignore });
+        const child = try std.process.spawn(h.io, .{ .argv = args, .stdin = .ignore, .stdout = if (h.detached) .ignore else .inherit });
         try h.children.concurrent(h.io, wait, .{ h.io, child });
         if (d.hold) h.held.getPtr(id.?).?.appendSliceAssumeCapacity(bytes);
     }
@@ -477,13 +478,50 @@ fn session(h: *Hub, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
         if (fdpass.supported) if (peer) |end| try fdpass.send(stream, end);
     }
 }
-pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, argv: []const [:0]const u8) !u8 {
+// Re-exec the same command instead of forking a running Zig I/O pool.
+// Wait for the child to post its service before the original caller exits.
+fn background(io: Io, env: *const std.process.Environ.Map, self: Str, direct: bool, file: Str) !u8 {
+    const windows = @import("builtin").os.tag == .windows;
+    const argv: []const Str = if (direct) &.{ self, "--ready", "-p", file } else &.{ self, "plumber", "--ready", "-p", file };
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .environ_map = env,
+        .pgid = if (windows) null else 0,
+        .create_no_window = true,
+    });
+    var byte: [1]u8 = undefined;
+    var buffers = [_][]u8{&byte};
+    const n = child.stdout.?.readStreaming(io, &buffers) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => {
+            child.kill(io);
+            return err;
+        },
+    };
+    if (n != 1 or byte[0] != '1') {
+        _ = try child.wait(io);
+        return error.PlumberStartupFailed;
+    }
+    child.stdout.?.close(io);
+    if (windows) {
+        std.os.windows.CloseHandle(child.thread_handle);
+        std.os.windows.CloseHandle(child.id.?);
+    }
+    return 0;
+}
+
+pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, self: Str, direct: bool, argv: []const [:0]const u8) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const root = env.get("PLAN9") orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
     const dir = try std.fs.path.join(a, &.{ root, "plumb" });
     var path: ?Str = null;
+    var foreground = env.get("NOLIBTHREADDAEMONIZE") != null or std.mem.find(u8, env.get("LIBTHREAD") orelse "", "nodaemon") != null;
+    var notify = false;
     var args = argv;
     while (args.len != 0) {
         if (std.mem.eql(u8, args[0], "-p") and args.len > 1) {
@@ -491,7 +529,10 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, a
             args = args[2..];
             continue;
         }
-        if (!std.mem.eql(u8, args[0], "-f") and !std.mem.eql(u8, args[0], "-d")) return error.Usage;
+        if (std.mem.eql(u8, args[0], "--ready")) {
+            notify = true;
+            foreground = true;
+        } else if (std.mem.eql(u8, args[0], "-f")) foreground = true else if (!std.mem.eql(u8, args[0], "-d")) return error.Usage;
         args = args[1..];
     }
     const home = env.get("HOME") orelse ".";
@@ -508,7 +549,12 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, a
     var h = Hub{ .a = gpa, .io = io, .user = user, .rule_arena = &rule_arena, .root = root, .home = home, .rules = .{ .a = a, .io = io, .dir = dir } };
     defer h.deinit();
     try h.reload(text, true);
-    try @import("post9p.zig").serve(io, gpa, user, env, "plumb", &h, session);
+    if (!foreground) return background(io, env, self, direct, file);
+    var service = try @import("post9p.zig").listen(io, gpa, user, env, "plumb");
+    defer service.deinit(io);
+    h.detached = notify;
+    if (notify) try Io.File.stdout().writeStreamingAll(io, "1");
+    try service.run(io, &h, session);
     return 0;
 }
 
