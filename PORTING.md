@@ -139,7 +139,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/bc.y` | 1 | Partial (array arguments, local arrays, stacked assignments, lexical quit, abbreviated keywords, constants spanning comments and escapes, continuous input across files and stdin, same-line error recovery. Nested diagnostics and quoting may differ) |
 | `src/cmd/bzip2` | 36 | Implemented bzip2 and bunzip2, adaptive Huffman tables, legacy randomized blocks and checksum verification. Upstream accepts -D silently |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
-| `src/cmd/calendar.c` | 1 | Partial (skips lines over 8191 bytes, timezone limitations as for date, host diagnostics differ) |
+| `src/cmd/calendar.c` | 1 | Partial (matches Brdline limits, embedded NUL handling, numeric prefixes and missing-file diagnostics. Timezone limitations as for date) |
 | `src/cmd/cat.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/cb` | 5 | Partial (initializer nesting, comments, whitespace and long-line wrapping may differ) |
 | `src/cmd/cleanname.c` | 1 | Partial |
