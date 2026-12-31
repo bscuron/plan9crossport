@@ -18,7 +18,7 @@ pub fn rune(e: *const Encoding, c: u16) u21 {
     return if (r == 65535) '?' else r;
 }
 
-fn name(s: Str) ?u21 {
+pub fn name(s: Str) ?u21 {
     const n = s[1..];
     if (n.len == 1) return n[0];
     if (n.len == 7 and pdf.starts(n, "uni")) return std.fmt.parseInt(u16, n[3..], 16) catch null;
@@ -32,6 +32,9 @@ fn name(s: Str) ?u21 {
     return @import("../tcs.zig").htmlEntity(n);
 }
 pub fn simple(e: *Encoding, a: Alloc, doc: *const pdf.Document, encoding: Str) !void {
+    return simpleNames(e, a, doc, encoding, null);
+}
+pub fn simpleNames(e: *Encoding, a: Alloc, doc: *const pdf.Document, encoding: Str, slots: ?*[256]Str) !void {
     const base = if (pdf.starts(encoding, "<<")) doc.resolve(pdf.get(encoding, "/BaseEncoding")) else encoding;
     if (eq(base, "/WinAnsiEncoding")) e.base = data.tabcp1252;
     if (eq(base, "/MacRomanEncoding")) e.base = data.tabmacroman;
@@ -43,6 +46,7 @@ pub fn simple(e: *Encoding, a: Alloc, doc: *const pdf.Document, encoding: Str) !
             continue;
         }
         if (c > 255) return error.InvalidEncoding;
+        if (slots) |names| names[c] = item;
         if (name(item)) |r| try e.map.put(a, c, r);
         c += 1;
     }

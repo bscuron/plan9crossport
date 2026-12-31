@@ -15,10 +15,16 @@ fn real(n: anytype) f64 {
 }
 
 const Range = struct { first: u16, last: u16, value: f64 };
+const Type3 = struct {
+    matrix: [6]f64,
+    resources: Str,
+    glyphs: [256]Str = @splat(""),
+};
 const Ttf = @import("../ttf.zig");
 
 encoding: @import("encoding.zig") = .{},
 composite: bool = false,
+type3: ?*const Type3 = null,
 cid_map: ?Str = null,
 default_width: f64 = 1,
 ranges: []const Range = &.{},
@@ -34,6 +40,37 @@ pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font 
     const raw = get(font, "/BaseFont");
     const base = if (std.mem.findScalar(u8, raw, '+')) |i| raw[i + 1 ..] else std.mem.trimStart(u8, raw, "/");
     var f: Font = .{ .composite = composite };
+    if (eq(get(font, "/Subtype"), "/Type3")) {
+        const t = try a.create(Type3);
+        t.* = .{ .matrix = undefined, .resources = doc.resolve(get(font, "/Resources")) };
+        try @import("function.zig").numbers(doc.resolve(get(font, "/FontMatrix")), &t.matrix);
+        const procs = doc.resolve(get(font, "/CharProcs"));
+        if (!pdf.starts(procs, "<<")) return error.InvalidCharProcs;
+        // Differences provide arbitrary glyph names. For unchanged codes,
+        // match standard names in CharProcs to the base encoding.
+        var names: [256]Str = @splat("");
+        try f.encoding.simpleNames(a, doc, doc.resolve(get(font, "/Encoding")), &names);
+        var table: std.StringHashMapUnmanaged(Str) = .empty;
+        var base_names: std.AutoHashMapUnmanaged(u21, Str) = .empty;
+        var items = Lexer{ .data = procs[2..] };
+        while (items.next()) |key_name| {
+            if (eq(key_name, ">>")) break;
+            if (key_name[0] != '/' or table.count() >= 4096) return error.InvalidCharProcs;
+            const proc = items.value() orelse return error.InvalidCharProcs;
+            try table.put(a, key_name, proc);
+            if (@import("encoding.zig").name(key_name)) |scalar| try base_names.put(a, scalar, proc);
+        }
+        for (&t.glyphs, names, 0..) |*glyph, name, i| {
+            const entry = if (name.len != 0) table.get(name) else base_names.get(f.encoding.rune(@intCast(i)));
+            glyph.* = entry orelse table.get("/.notdef") orelse "";
+        }
+        var widths = Lexer.array(doc.resolve(get(font, "/Widths")));
+        const first = try std.fmt.parseInt(u8, doc.resolve(get(font, "/FirstChar")), 10);
+        f.widths = @splat(0);
+        for (f.widths[first..]) |*width| width.* = try num(widths.next() orelse break);
+        f.type3 = t;
+        return f;
+    }
     if (!composite) try f.encoding.simple(a, doc, doc.resolve(get(font, "/Encoding")));
     if (pdf.ref(get(parent, "/ToUnicode"))) |id| {
         if (doc.objects.get(id)) |obj| {

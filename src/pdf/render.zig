@@ -96,6 +96,7 @@ const Page = struct {
     raster: *Raster,
     state: State,
     initial: Matrix = .{},
+    stencil: bool = false,
     depth: u8 = 0,
     remaining: *usize,
     clip_budget: *usize,
@@ -166,6 +167,25 @@ const Page = struct {
         const m = s.ctm.concat(p.tm);
         const pt = m.point(0, s.rise);
         const size = @abs(s.size) * @sqrt(m.c * m.c + m.d * m.d);
+        if (s.font.type3) |font| {
+            const v = font.matrix;
+            const source = font.glyphs[c];
+            if (source.len != 0 and s.mode != 3) {
+                if (p.depth >= 16 or p.remaining.* == 0) return error.InvalidCharProcs;
+                p.remaining.* -= 1;
+                const glyph = m.concat(.{ .a = s.size * s.stretch, .d = s.size, .f = s.rise });
+                const matrix = glyph.concat(.{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] });
+                var arena = std.heap.ArenaAllocator.init(p.raster.image.a);
+                defer arena.deinit();
+                var child = Page{ .doc = p.doc, .a = arena.allocator(), .resources = if (font.resources.len != 0) font.resources else p.resources, .raster = p.raster, .state = s, .initial = matrix, .depth = p.depth + 1, .remaining = p.remaining, .clip_budget = p.clip_budget };
+                child.state.ctm = matrix;
+                child.state.mode = 0;
+                try child.stream(source);
+            }
+            const width = s.font.widths[c] * s.size;
+            p.tm.translate(s.stretch * (v[0] * width + s.spacing + (if (c == 32) s.word_spacing else 0)), v[1] * width);
+            return;
+        }
         if (s.mode >= 4 and p.text_clip == null) p.text_clip = .empty;
         if (s.mode != 3 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
             const code = s.font.fallback(c);
@@ -192,7 +212,14 @@ const Page = struct {
     }
     fn op(p: *Page, key: Str, args: []const Str) !void {
         const s = &p.state;
-        if (eq(key, "q")) {
+        if (eq(key, "d1")) {
+            // An uncolored Type 3 glyph is a stencil in the caller's
+            // nonstroking color, even when it draws with strokes.
+            if (args.len != 6) return error.InvalidCharProcs;
+            p.stencil = true;
+            s.stroke = s.fill;
+            s.stroke_pattern = s.fill_pattern;
+        } else if (eq(key, "q")) {
             if (p.stack.items.len > 1024) return error.GraphicsStackOverflow;
             try p.stack.append(p.a, s.*);
         } else if (eq(key, "Q")) {
@@ -213,6 +240,7 @@ const Page = struct {
             if (!eq(kind, "/Form")) return error.UnsupportedXObject;
             const resources = p.doc.resolve(get(obj.value, "/Resources"));
             var child = Page{ .doc = p.doc, .a = p.a, .raster = p.raster, .resources = if (resources.len != 0) resources else p.resources, .state = s.*, .depth = p.depth + 1, .remaining = p.remaining, .clip_budget = p.clip_budget };
+            child.stencil = p.stencil;
             child.state.ctm = s.ctm.concat(try Matrix.fromArray(p.doc.resolve(get(obj.value, "/Matrix"))));
             child.initial = child.state.ctm;
             const box = p.doc.resolve(get(obj.value, "/BBox"));
@@ -959,4 +987,36 @@ test "PDF fallback glyphs trace stroke-only and fill-plus-stroke contours" {
         }
     }
     try t.expect(stroke > 100 and fill > 100);
+}
+
+test "PDF Type 3 glyphs select named procedures and use custom matrix advances" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 8 2]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Font<</F 5 0 R>>>>/Contents 4 0 R>>endobj\n" ++
+        "4 0 obj<<>>stream\n.5 g BT /F 2 Tf (ABBA) Tj ET\nendstream\nendobj\n" ++
+        "5 0 obj<</Type/Font/Subtype/Type3/FontMatrix[.05 0 0 .05 0 0]/FontBBox[0 0 20 20]/Encoding<</Differences[65/mark]>>" ++
+        "/CharProcs<</mark 6 0 R/B 7 0 R>>/FirstChar 65/LastChar 66/Widths[20 20]>>endobj\n" ++
+        "6 0 obj<<>>stream\n20 0 0 0 20 20 d1 0 0 10 20 re f\nendstream\nendobj\n" ++
+        "7 0 obj<<>>stream\n20 0 d0 0 g 10 0 10 20 re f\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    for ([_]u32{ 128, 255, 255, 0, 255, 0, 128, 255 }, 0..) |ink, x| {
+        try t.expectEqual(ink, im.pixel(draw.Pt(@intCast(x), 0)));
+        try t.expectEqual(ink, im.pixel(draw.Pt(@intCast(x), 1)));
+    }
+}
+
+test "PDF recursive Type 3 glyph does not exhaust the interpreter stack" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 2 2]>>endobj\n" ++
+        "3 0 obj<</Type/Page/Resources<</Font<</F 5 0 R>>>>/Contents 4 0 R>>endobj\n" ++
+        "4 0 obj<<>>stream\nBT /F 2 Tf (A) Tj ET\nendstream\nendobj\n" ++
+        "5 0 obj<</Type/Font/Subtype/Type3/FontMatrix[.5 0 0 .5 0 0]/CharProcs<</A 4 0 R>>/FirstChar 65/LastChar 65/Widths[1]>>endobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try t.expectError(error.InvalidCharProcs, render(t.allocator, input, 72, false, false, &out.writer));
 }
