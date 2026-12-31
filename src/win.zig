@@ -12,7 +12,7 @@ const Input = struct {
     a: Alloc,
     chars: std.ArrayList(u21) = .empty,
     start: usize = 0,
-    fn edit(in: *Input, event: acme.Event, session: anytype) !void {
+    fn edit(in: *Input, event: acme.Event, text: Str, out: *Io.Writer) !void {
         const e = event.original;
         if (e.origin != 'K' and e.origin != 'M') return;
         if (e.op == 'D') {
@@ -23,20 +23,22 @@ const Input = struct {
             return;
         }
         if (e.op != 'I') return;
-        if (in.chars.items.len == 0) in.start = e.q0;
         if (e.q0 < in.start) {
             in.start += e.q1 -| e.q0;
             return;
         }
         const index = e.q0 - in.start;
         if (index > in.chars.items.len) return;
-        var bytes = e.text.bytes();
+        try in.insert(index, text, out);
+    }
+    fn insert(in: *Input, index: usize, text: Str, out: *Io.Writer) !void {
+        var bytes = text;
         var pos: usize = index;
         while (utf.decode(bytes)) |r| {
             bytes = bytes[r.width..];
             if (r.value == 127) {
                 in.chars.clearRetainingCapacity();
-                return session.send("\x03");
+                return out.writeByte(3);
             }
             try in.chars.insert(in.a, pos, r.value);
             pos += 1;
@@ -46,42 +48,88 @@ const Input = struct {
             n = i + 1;
         };
         if (n == 0) return;
-        var out = Io.Writer.Allocating.init(in.a);
-        defer out.deinit();
-        for (in.chars.items[0..n]) |r| try utf.write(&out.writer, r);
-        try session.send(out.written());
+        for (in.chars.items[0..n]) |r| try utf.write(out, r);
         in.start += n;
         in.chars.replaceRangeAssumeCapacity(0, n, &.{});
     }
 };
-fn input(events: *acme.Events, session: *pty.Session, a: Alloc, debug: bool) anyerror!void {
-    var in = Input{ .a = a };
-    defer in.chars.deinit(a);
+// Serialize the address/data pair with updates to the rune position where
+// program output ends and editable, unsent input begins. A blocking PTY
+// write must release this lock so that output can still be drained.
+const Console = struct {
+    io: Io,
+    window: *acme.Window,
+    typing: Input,
+    mutex: Io.Mutex = .init,
+
+    fn writeAt(c: *Console, at: usize, bytes: Str) !void {
+        var buf: [32]u8 = undefined;
+        try c.window.write("addr", try std.fmt.bufPrint(&buf, "#{d}", .{at}));
+        try c.window.write("data", bytes);
+    }
+    fn display(c: *Console, bytes: Str) !void {
+        try c.mutex.lock(c.io);
+        defer c.mutex.unlock(c.io);
+        try c.writeAt(c.typing.start, bytes);
+        c.typing.start += utf.utflen(bytes);
+        try c.window.ctl("show\n");
+    }
+    fn handle(c: *Console, event: acme.Event, out: *Io.Writer) !void {
+        try c.mutex.lock(c.io);
+        defer c.mutex.unlock(c.io);
+        const in = &c.typing;
+        const e = event.original;
+        if (e.origin == 'E') {
+            if (e.op == 'I') in.start += e.q1 -| e.q0;
+            if (e.op == 'D') in.start -|= e.q1 -| e.q0;
+            return;
+        }
+        if (e.op == 'D') return in.edit(event, "", out);
+        const target = if (e.op == 'I') &event.original else event.target();
+        var text = Io.Writer.Allocating.init(in.a);
+        defer text.deinit();
+        if (target.nr == 0 and target.q1 > target.q0) {
+            // Acme omits the inline text of long insertions/selections.
+            var buf: [48]u8 = undefined;
+            try c.window.write("addr", try std.fmt.bufPrint(&buf, "#{d},#{d}", .{ target.q0, target.q1 }));
+            try c.window.read("xdata", &text.writer);
+        } else try text.writer.writeAll(target.text.bytes());
+        if (e.op == 'I') return in.edit(event, text.written(), out);
+        if (event.arg.bytes().len != 0) {
+            if (text.written().len != 0) try text.writer.writeByte(' ');
+            try text.writer.writeAll(event.arg.bytes());
+        }
+        if (text.written().len == 0) return;
+        if (!std.mem.endsWith(u8, text.written(), "\n")) try text.writer.writeByte('\n');
+        // An executed command joins pending input and appears in the
+        // transcript before any response from the child.
+        try c.writeAt(in.start + in.chars.items.len, text.written());
+        try c.window.ctl("dot=addr\nshow\n");
+        try in.insert(in.chars.items.len, text.written(), out);
+    }
+};
+fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: bool) anyerror!void {
     while (try events.next()) |event| {
         const e = event.original;
         if (debug) std.debug.print("win: {c}{c} {d} {d}\n", .{ e.origin, e.op, e.q0, e.q1 });
-        if (e.origin != 'K' and e.origin != 'M') continue;
+        if (e.origin != 'K' and e.origin != 'M' and e.origin != 'E') continue;
         switch (e.op) {
-            'I', 'D' => try in.edit(event, session),
+            'I', 'D' => {},
             'x', 'X', 'L', 'l', 'R', 'r' => {
-                const command = event.target().text.bytes();
                 if (e.flag & 1 != 0 or (e.op != 'x' and e.op != 'X')) {
                     try events.reply(&event);
                     continue;
                 }
-                if (command.len == 0) continue;
-                try session.send(command);
-                if (event.arg.bytes().len != 0) {
-                    try session.send(" ");
-                    try session.send(event.arg.bytes());
-                }
-                if (!std.mem.endsWith(u8, command, "\n")) try session.send("\n");
             },
-            else => {},
+            else => continue,
         }
+        var pending = Io.Writer.Allocating.init(console.typing.a);
+        defer pending.deinit();
+        try console.handle(event, &pending.writer);
+        if (pending.written().len != 0) try session.send(pending.written());
     }
 }
-fn output(window: *acme.Window, session: *pty.Session) anyerror!void {
+fn output(console: *Console, session: *pty.Session) anyerror!void {
     var buf: [4096]u8 = undefined;
     var n: usize = 0;
     while (true) {
@@ -103,10 +151,7 @@ fn output(window: *acme.Window, session: *pty.Session) anyerror!void {
             }
             end += r.width;
         }
-        if (written > 0) {
-            try window.write("body", buf[0..written]);
-            try window.ctl("clean\nshow\n");
-        }
+        if (written > 0) try console.display(buf[0..written]);
         n -= end;
         std.mem.copyForwards(u8, buf[0..n], buf[end..][0..n]);
     }
@@ -151,10 +196,12 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
     defer session.deinit();
     const Result = union(enum) { in: anyerror!void, out: anyerror!void };
     var results: [2]Result = undefined;
+    var console = Console{ .io = io, .window = &window, .typing = .{ .a = a } };
+    defer console.typing.chars.deinit(a);
     var tasks = Io.Select(Result).init(io, &results);
     defer tasks.cancelDiscard();
-    try tasks.concurrent(.in, input, .{ &events, &session, a, debug });
-    try tasks.concurrent(.out, output, .{ &window, &session });
+    try tasks.concurrent(.in, input, .{ &events, &session, &console, debug });
+    try tasks.concurrent(.out, output, .{ &console, &session });
     switch (try tasks.await()) {
         inline else => |result| try result,
     }
@@ -162,16 +209,11 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
 }
 test "Acme win forwards an edited UTF-8 line once and ignores generated output" {
     var events = Io.Reader.fixed("FI0 3 0 3 out\nKI3 4 0 1 a\nKI4 5 0 1 c\nKI4 5 0 1 β\nKD5 6 0 0 \nKI5 6 0 1 \n\n");
-    const Fake = struct {
-        w: *Io.Writer,
-        fn send(s: @This(), data: Str) !void {
-            try s.w.writeAll(data);
-        }
-    };
     var out = Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
     var in = Input{ .a = std.testing.allocator };
     defer in.chars.deinit(in.a);
-    while (try acme.Event.read(&events)) |event| try in.edit(event, Fake{ .w = &out.writer });
+    in.start = 3;
+    while (try acme.Event.read(&events)) |event| try in.edit(event, event.original.text.bytes(), &out.writer);
     try std.testing.expectEqualStrings("aβ\n", out.written());
 }
