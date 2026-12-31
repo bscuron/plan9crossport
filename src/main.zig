@@ -165,7 +165,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .lpdaemon => return @import("lpdaemon.zig").run(io, alloc, env, out),
         .LOCK, .UNLOCK => return @import("lp.zig").lock(io, args, cmd == .UNLOCK),
         .lp => return @import("lp.zig").run(io, alloc, env, args, out),
-        .page, .psv => return @import("imageview.zig").rendered(io, alloc, env, args, out, @tagName(cmd), @import("page.zig").run),
+        .page, .psv => return @import("page.zig").run(io, alloc, env, args, out, @tagName(cmd)),
         .proof => return @import("proof.zig").run(io, alloc, env, args, out),
         .postreverse => return @import("postreverse.zig").run(io, alloc, args, out),
         .hardcopy, .printfont, .psencoding => return @import("postscript/tools.zig").run(io, alloc, env.get("PLAN9"), switch (cmd) {
