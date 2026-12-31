@@ -217,7 +217,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/plumb` | 7 | Partial (sender and foreground plumber, dynamic rules, process launch and flush pending) |
 | `src/cmd/postscript` | 86 | Partial (psdownload and psfonts support document comments, resident lists and map files. Trailer scans buffer in memory. tr2post supports fonts, charlib, drawings, picture inclusion, page lists and setup options. Legacy postreverse, hardcopy, printfont, psencoding, text2post, laserbar, ibmfont and macfont available. Miscellaneous converters and diagnostics pending) |
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
-| `src/cmd/primes.c` | 1 | Pending |
+| `src/cmd/primes.c` | 1 | Partial (next prime and inclusive ranges, OpenBSD differential tests. Native target validation pending) |
 | `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11, AppKit and Win32, Times fonts, drawing primitives, magnification, offsets and split views. Tracking, custom fonts and MAP files pending) |
 | `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
 | `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, switch and nested case matching, rune-aware patterns and filename expansion. Job control, signal traps and full startup behavior pending) |

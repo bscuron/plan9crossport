@@ -155,6 +155,7 @@ pub const Command = enum {
     route,
     dc,
     cal,
+    primes,
     seq,
     ascii,
     unicode,
