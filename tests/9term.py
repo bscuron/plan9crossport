@@ -64,17 +64,27 @@ def defaults(prefix):
 
 def transcript(prefix):
     with private_display(prefix) as (screen, env, cwd):
-        lines = b"".join(b"line %03d\n" % i for i in range(72))
+        lines = b"% echo one\nuser$ echo two\n; echo one\n"
+        lines += b"".join(b"line %03d\n" % i for i in range(72)) + b"%  \n"
         controls = b"HELLO\x1b[32mword\x1b[m\nabc\b!\nX\n\bY\n"
         (cwd / "lines").write_bytes(lines + controls + b"\x1b];work/-host\x07")
+        script = ("quote1 >empty && cat lines && sleep 1 && wintext >seen && quote1 >last && "
+                  "quote1 echo >commands && quote2 echo >result 2>command && touch ready")
         proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
-                         record_listener + "cat lines; sleep 1; wintext >seen && touch ready" + wait_for_done],
+                         record_listener + script + wait_for_done],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
             for _ in range(80):
                 if (cwd / "ready").exists():
                     break
                 time.sleep(.1)
+            check((cwd / "ready").exists(), "Transcript or history command failed")
+            check((cwd / "empty").read_bytes() == b"", "Expected an empty initial history")
+            check((cwd / "last").read_bytes() == b"\t \n", "Unexpected last prompt")
+            check((cwd / "commands").read_bytes() == b"\techo two\n\techo one\n",
+                  "History order or duplicate suppression changed")
+            check((cwd / "result").read_bytes() == b"one\n", "quote2 did not repeat the last echo")
+            check((cwd / "command").read_bytes() == b"\t echo one\n", "Unexpected quote2 diagnostic")
             expected = lines + b"HELLO\x1b[32mword\x1b[m\nab!\nXY\n"
             check((cwd / "seen").read_bytes() == expected, "wintext changed scrollback or control bytes")
             listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
@@ -218,6 +228,50 @@ def raw_input(prefix, custom_interrupt=False):
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5)
+
+
+def cooked_input(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        lines = b"".join(b"line %03d\n" % i for i in range(80))
+        (cwd / "lines").write_bytes(lines)
+        script = ("cat lines; read x; cat lines; sleep 1; stty -echo; wintext >first; "
+                  "read x; echo ok; sleep 1; wintext >second")
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         record_listener + script + wait_for_done],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+
+        def expect(name, data):
+            path = cwd / name
+            for _ in range(80):
+                if path.exists() and path.read_bytes() == data:
+                    return
+                time.sleep(.1)
+            raise RuntimeError(f"Incorrect cooked input transcript in {name}")
+
+        try:
+            time.sleep(.8)
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+            screen.type("abcd\n")
+            first = lines + b"abcd\n" + lines
+            expect("first", first)
+            # Home and End stop at the last typed line before jumping
+            # to the corresponding edge of the transcript.
+            for step, (symbol, top) in enumerate(((0xff50, 219), (0xff50, 1),
+                                                  (0xff57, 219), (0xff57, 376))):
+                key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+                for down in (1, 0):
+                    screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+                screen.x.XSync(screen.display, 0)
+                time.sleep(.2)
+                got = thumb_top(screen.snapshot(f"jump-{step}"))
+                check(got == top, f"Expected scrollbar at {top}, got {got}")
+            screen.type("testline\n")
+            expect("second", first + b"testline\nok\n")
+        finally:
+            finish(proc, cwd)
 
 
 def thumb_top(im):
@@ -482,6 +536,7 @@ if __name__ == "__main__":
     for root in prefixes:
         defaults(root)
         transcript(root)
+        cooked_input(root)
         plumbing(root)
         raw_input(root)
         raw_input(root, custom_interrupt=True)

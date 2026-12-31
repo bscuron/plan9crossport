@@ -1,0 +1,61 @@
+"""Compare grap error context, document recovery, diagnostics and exit status."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+reference = Path(os.environ["PLAN9"]).resolve() / "bin/grap"
+tools = Path(sys.argv[1]).resolve() / "bin"
+cases = [
+    "print 2/0", "print 3%0", "print 2/0+3", "print 1/0; print 2",
+    "print 1/0\nprint 3", "print a=3\nprint a", "a=1/0", "print z",
+    "print x", "print z+2", "print tan(1)", "a=1\na+=2\nprint a",
+    "a=2\nprint a++", "print 1+", "print (2+3", "print 1+\nprint 2",
+    "frame bad", "ticks x at 1,2", 'label left up .1 "test"',
+    "coord log\n1 1\n2 2", "coord log x\n0 1", "coord log y\n1 0",
+    "coord log x x 0,100 y 1,10\n1 1\n10 10", "coord log x\nplot 0 at 0,1",
+    "coord log log x 1,100 y 1,100\n1 1\n10 10",
+    "print sqrt(-1)\nprint log(0)\nprint exp(500)",
+]
+
+
+def run(exe, prefix, source):
+    result = subprocess.run([exe, *prefix, "-l"], cwd=cwd, text=True, input=source,
+                            capture_output=True, timeout=5)
+    err = result.stderr.replace(str(exe) + ":", "grap:")
+    if not source.endswith("\n.G2\nafter\n"):
+        # EOF context includes the process-specific pid macro in C.
+        err = err.partition(" context is\n")[0]
+    return result.returncode, result.stdout, err
+
+
+with tempfile.TemporaryDirectory() as cwd:
+    documents = [f"before\n.G1\n{case}\n.G2\nafter\n" for case in cases]
+    documents.extend([".G1\nprint 2\n", ".G1\n2 2", ".G1\n1 1\n.G2"])
+    Path(cwd, "values").write_text("print 1\nprint 1/0\nprint 8\n")
+    Path(cwd, "nested").write_text('copy "values"\nprint 3\n')
+    Path(cwd, "good").write_text("1 2\n2 4\n3 6\n")
+    Path(cwd, "badlog").write_text("coord log y\n1 0\n2 3\n")
+    Path(cwd, "missing").write_text('copy "absent"\nprint 2\n')
+    for filename in ("absent", "missing", "values", "nested", "badlog", "good"):
+        documents.append(f'before\n.G1\nprint 1\ncopy "{filename}"\nprint 4\n.G2\nafter\n')
+    documents.append('before\n.G1\ncopy "good"\nprint 3/0\n.G2\nafter\n')
+    Path(cwd, "data").write_text("10\n20\n30\n")
+    for case in (
+        "define bad { print $1/0 }\nbad(4)",
+        "define bad {print 1/0}\ndefine outer {bad}\nouter\nprint 4",
+        "define row {print $1/0}\nrow(10); print 99\nprint 4",
+        "define bad {print $1/0}\ncopy thru bad\n10\n20\n30",
+        'define bad {print $1/0}\ncopy "data" thru bad\nprint 8',
+        "define x1 {1}\nprint x1/0\nprint 6",
+        "define trouble { print tan(5) }\ntrouble\nprint 4",
+    ):
+        documents.append(f"before\n.G1\n{case}\n.G2\nafter\n")
+    for source in documents:
+        expected = run(reference, [], source)
+        for exe, prefix in ((tools / "grap", []), (tools / "9", ["grap"])):
+            actual = run(exe, prefix, source)
+            if expected != actual:
+                raise AssertionError((source, exe, expected, actual))
+    print(f"grap matched {len(documents)} documents")

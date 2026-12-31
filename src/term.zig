@@ -41,11 +41,13 @@ const Text = struct {
     // Like 9term's q0/q1, the caret and selection are absolute rune
     // offsets. Only text from output.len (qh) onwards belongs to the child.
     cursor: usize = 0,
+    last_input: usize = 0, // iq1 follows edits, but not the child output after it.
     anchor: usize = 0,
     end: usize = 0,
     hold: bool = false,
     intr: u8 = 3,
     local_echo: bool = false,
+    echo: pty.Echo = .{},
     conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
@@ -61,6 +63,7 @@ const Text = struct {
     incomplete: [4]u8 = undefined,
     used: usize = 0,
     fn deinit(t: *Text) void {
+        t.echo.bytes.deinit(t.a);
         t.input.deinit(t.a);
         t.osc.deinit(t.a);
         t.title.deinit(t.a);
@@ -162,6 +165,7 @@ const Text = struct {
                 bytes = bytes[r.width..];
             }
             t.show = t.cursor;
+            t.last_input = t.cursor;
         } else {
             var candidates = Io.Writer.Allocating.init(t.a);
             defer candidates.deinit();
@@ -275,6 +279,13 @@ const Text = struct {
         for ([_]*usize{ &t.cursor, &t.anchor, &t.end }) |pos| {
             pos.* = if (pos.* >= boundary) t.output.items.len + (pos.* - boundary) else @min(pos.*, t.output.items.len);
         }
+        t.last_input = if (t.last_input > boundary)
+            t.output.items.len + (t.last_input - boundary)
+        else
+            @min(t.last_input, t.output.items.len);
+        t.trim();
+    }
+    fn trim(t: *Text) void {
         if (t.output.items.len > 1024 * 1024) {
             const keep = 768 * 1024;
             const dropped = t.output.items.len - keep;
@@ -282,6 +293,7 @@ const Text = struct {
             t.output.items.len = keep;
             t.dropped += dropped;
             if (t.show) |*at| at.* -|= dropped;
+            t.last_input -|= dropped;
             t.cursor -|= dropped;
             t.anchor -|= dropped;
             t.end -|= dropped;
@@ -293,6 +305,7 @@ const Text = struct {
         const boundary = t.output.items.len;
         if (stop > boundary) t.input.replaceRangeAssumeCapacity(begin -| boundary, stop - @max(begin, boundary), &.{});
         if (begin < boundary) t.output.replaceRangeAssumeCapacity(begin, @min(stop, boundary) - begin, &.{});
+        t.last_input -= @min(stop, t.last_input) -| begin;
         t.cursor = begin;
     }
     fn cut(t: *Text) void {
@@ -317,13 +330,24 @@ const Text = struct {
     }
     fn commitLines(t: *Text, session: anytype) !void {
         const n = (std.mem.lastIndexOfScalar(u21, t.input.items, '\n') orelse return) + 1;
+        try t.submit(session, n);
+    }
+    fn submit(t: *Text, session: anytype, n: usize) !void {
         const bytes = try t.encode(t.output.items.len, t.output.items.len + n);
         defer t.a.free(bytes);
+        if (!windows and t.local_echo and session.cooked()) try t.echo.expect(t.a, bytes);
         try session.send(bytes);
-        if (t.local_echo) try t.receive(bytes);
+        // Advance qh in place, even when forced cooked mode is used
+        // with a child that disabled echo. Keep partial lines editable.
+        if (t.local_echo) {
+            try t.output.appendSlice(t.a, t.input.items[0..n]);
+            t.input.replaceRangeAssumeCapacity(0, n, &.{});
+            t.trim();
+            return;
+        }
         const boundary = t.output.items.len;
         t.input.replaceRangeAssumeCapacity(0, n, &.{});
-        for ([_]*usize{ &t.cursor, &t.anchor, &t.end }) |pos| {
+        for ([_]*usize{ &t.cursor, &t.anchor, &t.end, &t.last_input }) |pos| {
             if (pos.* > boundary) pos.* = @max(boundary, pos.* -| n);
         }
     }
@@ -332,6 +356,7 @@ const Text = struct {
         if (t.cursor < boundary) {
             try t.output.insertSlice(t.a, t.cursor, chars);
         } else try t.input.insertSlice(t.a, t.cursor - boundary, chars);
+        if (t.cursor < t.last_input) t.last_input += chars.len;
         t.cursor += chars.len;
     }
     fn insert(t: *Text, ch: u21) !void {
@@ -344,11 +369,7 @@ const Text = struct {
         return bytes.toOwnedSlice();
     }
     fn commit(t: *Text, session: anytype) !void {
-        const bytes = try t.encode(t.output.items.len, t.len());
-        defer t.a.free(bytes);
-        try session.send(bytes);
-        if (t.local_echo) try t.receive(bytes);
-        t.input.clearRetainingCapacity();
+        try t.submit(session, t.input.items.len);
         t.cursor = t.output.items.len;
     }
     fn localKey(t: *const Text, k: u32, cooked: bool) bool {
@@ -380,14 +401,6 @@ const Text = struct {
             return session.send(buf[0..n]);
         }
         switch (k) {
-            0xf00d => {
-                t.top = 0;
-                return;
-            },
-            0xf018 => {
-                t.show = t.len();
-                return;
-            },
             0xf00e, 0xf00f => {
                 t.top -|= @max(1, rows * (if (k == 0xf00e) @as(usize, 1) else 2) / 3);
                 return;
@@ -436,13 +449,18 @@ const Text = struct {
                 t.input.clearRetainingCapacity();
                 if (k == 127) t.hold = false;
                 t.show = t.len();
+                t.last_input = t.cursor;
                 return session.send(&.{t.intr});
             },
             else => {},
         }
         t.cut();
         const history = t.cursor < t.output.items.len;
-        defer t.show = t.cursor;
+        if ((k == 8 or k == 21 or k == 23) and t.cursor == t.output.items.len) return;
+        defer {
+            t.show = t.cursor;
+            t.last_input = t.cursor;
+        }
         const stop = if (history) 0 else t.output.items.len;
         switch (k) {
             4 => {
@@ -578,12 +596,28 @@ const Grid = struct {
     lh: i32,
     lines: std.ArrayList(usize) = .empty,
     first: usize = 0,
+    fn jump(g: *Grid, t: *Text, home: bool) !void {
+        const lines = g.lines.items;
+        const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else t.len();
+        if (if (home) lines[g.first] > t.last_input else end < t.last_input) {
+            // wbacknl counts at most 128 runes, stepping over a final newline.
+            var start = t.last_input -| 1;
+            while (start > t.last_input -| 128 and t.rune(start - 1) != '\n') start -= 1;
+            t.top = 0;
+            try g.reflow(t, start);
+        } else {
+            t.show = if (home) 0 else t.len();
+        }
+    }
     fn layout(g: *Grid, t: *Text) !void {
         // wresize keeps the first visible rune, even partway through
         // a wrapped line. Account for scrollback removed since the last frame.
         const origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
         if (t.dropped != 0 and origin == 0) t.top = 0;
         t.dropped = 0;
+        try g.reflow(t, origin);
+    }
+    fn reflow(g: *Grid, t: *Text, origin: usize) !void {
         g.lines.clearRetainingCapacity();
         try g.lines.append(g.a, 0);
         var x: usize = 0;
@@ -999,7 +1033,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     const tab = std.fmt.parseInt(u16, env.get("tabstop") orelse env.get("TABSTOP") orelse "4", 10) catch 4;
     var grid = Grid{ .a = a, .cols = cols, .rows = rows, .tab = if (tab == 0) 4 else tab, .cw = cw, .lh = font.height };
     defer grid.lines.deinit(a);
-    var text = Text{ .a = a, .columns = cols };
+    var text = Text{ .a = a, .columns = cols, .local_echo = !windows };
     defer text.deinit();
     var screen = try mem.Image.init(a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
     defer screen.deinit();
@@ -1101,8 +1135,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
         }
         if (output) {
             var buf: [8192]u8 = undefined;
-            const n = try session.read(&buf);
-            if (n == 0) return 0;
+            const count = try session.read(&buf);
+            if (count == 0) return 0;
+            const n = if (windows) count else text.echo.cancel(buf[0..count]);
             const follow = editor.scroll and grid.visible(text.output.items.len);
             try text.receive(buf[0..n]);
             if (follow) text.show = text.output.items.len;
@@ -1152,7 +1187,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     dirty = true;
                     continue;
                 }
-                if (editing and (k == 6 or k == 0xf014)) {
+                if (editing and (k == 0xf00d or k == 0xf018)) {
+                    if (dirty) try grid.layout(&text);
+                    try grid.jump(&text, k == 0xf00d);
+                } else if (editing and (k == 6 or k == 0xf014)) {
                     editor.complete(&text, .cwd()) catch {};
                 } else {
                     if (editing and text.anchor != text.end and (k == 3 or k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
@@ -1245,6 +1283,9 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
         out: *Io.Writer,
         fn send(f: @This(), s: Str) !void {
             try f.out.writeAll(s);
+        }
+        fn cooked(_: @This()) bool {
+            return true;
         }
     };
     const fake = Fake{ .out = &writer.writer };
@@ -1595,6 +1636,9 @@ test "9term cooked line navigation and erasure respect held line boundaries" {
         fn send(f: @This(), s: Str) !void {
             try f.out.writeAll(s);
         }
+        fn cooked(_: @This()) bool {
+            return true;
+        }
     }{ .out = &writer.writer };
     try t.receive("% ");
     for ([_]u32{ 27, 'a', 'b', 10, 'π', 'z', 1, 'x', 5, '!', 1, 21, 1, '>', 5, 10, 23 }) |k| try t.key(fake, k, true, 20);
@@ -1711,6 +1755,9 @@ test "9term DEL interrupts with the configured byte and preserves transcript and
         fn send(f: @This(), s: Str) !void {
             try f.out.writeAll(s);
         }
+        fn cooked(_: @This()) bool {
+            return true;
+        }
     }{ .out = &out.writer };
     try t.insert('x');
     t.end = 1;
@@ -1724,4 +1771,27 @@ test "9term DEL interrupts with the configured byte and preserves transcript and
     try std.testing.expectEqualStrings("\x18", out.written());
     try t.key(fake, 10, true, 20);
     try std.testing.expectEqualStrings("\x18\x03\n", out.written());
+}
+
+test "9term remembers the input line across incoming output and history edits" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    try text.receive("one\ncmd\n");
+    text.last_input = text.len();
+    try text.receive("two\nthree\n");
+    try t.expectEqual(8, text.last_input);
+    text.cursor = 1;
+    try text.insert('π');
+    try t.expectEqual(9, text.last_input);
+    text.erase(0, 5);
+    try t.expectEqual(4, text.last_input);
+    text.erase(2, 6);
+    try t.expectEqual(2, text.last_input);
+
+    text.cursor = text.len();
+    try text.insert('x');
+    text.last_input = text.cursor;
+    try text.receive("more\n");
+    try t.expectEqual(text.len(), text.last_input);
 }

@@ -193,7 +193,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .text2post => return @import("text2post.zig").convert(io, alloc, env.get("PLAN9") orelse ".", env.get("tabstop"), args, null, out),
         .tr2post => return @import("tr2post.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .psdownload, .psfonts => return @import("psdownload.zig").run(io, alloc, env.get("PLAN9"), args, cmd == .psfonts, out),
-        .grap => return @import("grap.zig").run(io, alloc, env.get("PLAN9"), args, out),
+        .grap => return @import("grap.zig").run(io, alloc, env.get("PLAN9"), if (direct != null) self else argv[0], args, out),
         .graph => return @import("graph.zig").run(io, alloc, args, out),
         .hoc => return @import("hoc.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
         .bc => return @import("bc.zig").run(io, alloc, env, args, out),

@@ -105,7 +105,7 @@ const PosixSession = struct {
         try ioctl(pair.slave.handle, if (os == .linux) posix.T.IOCSWINSZ else 0x80087467, @intFromPtr(&size));
         var attr = try posix.tcgetattr(pair.slave.handle);
         attr.lflag.ICANON = true;
-        attr.lflag.ECHO = !std.mem.eql(u8, program, "win");
+        attr.lflag.ECHO = true;
         attr.oflag.ONLCR = false;
         if (os != .macos and @hasField(@TypeOf(attr.oflag), "ONOCR")) attr.oflag.ONOCR = true;
         attr.cc[@backingInt(posix.V.ERASE)] = 8;
@@ -155,4 +155,57 @@ const PosixSession = struct {
 };
 test {
     _ = @import("conpty.zig");
+}
+
+// 9term and win already display locally edited text. Keep the PTY's
+// normal echo settings for child programs and consume only matching echo.
+pub const Echo = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    pos: usize = 0,
+    const limit = 1 << 20;
+
+    pub fn expect(e: *Echo, a: Alloc, data: Str) !void {
+        if (e.pos != 0) {
+            e.bytes.replaceRangeAssumeCapacity(0, e.pos, &.{});
+            e.pos = 0;
+        }
+        if (data.len > limit - e.bytes.items.len) e.bytes.clearRetainingCapacity();
+        if (data.len <= limit) try e.bytes.appendSlice(a, data);
+    }
+    pub fn cancel(e: *Echo, data: []u8) usize {
+        var i: usize = 0;
+        while (i < data.len and e.pos < e.bytes.items.len) : (i += 1) {
+            const next = e.bytes.items[e.pos];
+            if (data[i] == next) {
+                e.pos += 1;
+            } else if (next == '\n' and data[i] == '\r') {
+                continue;
+            } else if (data[i] == 8) {
+                if (std.mem.startsWith(u8, data[i..], "\x08 \x08")) i += 2;
+            } else {
+                e.pos = e.bytes.items.len;
+                break;
+            }
+        }
+        if (i > 0) std.mem.copyForwards(u8, data, data[i..]);
+        return data.len - i;
+    }
+};
+
+test "PTY cancels split echo and stops at the first byte of program output" {
+    const t = std.testing;
+    var e: Echo = .{};
+    defer e.bytes.deinit(t.allocator);
+    try e.expect(t.allocator, "aβ\n");
+    var first = "a\xce".*;
+    try t.expectEqual(0, e.cancel(&first));
+    try e.expect(t.allocator, "c\n");
+    var second = "\xb2\r\nc\nreply".*;
+    const n = e.cancel(&second);
+    try t.expectEqualStrings("reply", second[0..n]);
+    try e.expect(t.allocator, "unexpected");
+    var plain = "text".*;
+    try t.expectEqual(plain.len, e.cancel(&plain));
+    var rest = "unexpected".*;
+    try t.expectEqual(rest.len, e.cancel(&rest));
 }

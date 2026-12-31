@@ -52,11 +52,13 @@ def exercise(prefix, mode="cooked"):
             window = C.c_ulong(int(windows[-1].split()[0], 16))
             screen.x.XSetInputFocus(screen.display, window, 1, 0)
             screen.x.XSync(screen.display, 0)
-            script = (r"printf '\033];work/\007run\n'; while ! test -f trigger; do sleep .1; done; "
+            script = (r"stty echo; printf '\033];work/\007run\n'; while ! test -f trigger; do sleep .1; done; "
                       r"printf '\033];work/-host\007delay\n'; "
                       'while read l; do echo "got-$l"; done')
             if mode == "raw":
                 script = "stty -echo; echo 'nocook cook'; while read x; do echo got-$x; done"
+            elif mode == "prompt":
+                script = "stty -echo; printf 'Enter passphrase: '; read discard; stty echo; echo ok; read done"
             elif mode == "interrupt":
                 script = "stty -a >modes; echo run; stty raw -echo; exec /bin/dd bs=1 of=typed 2>/dev/null"
             child = sp.Popen([tools / "win", "-n", "test", "/bin/sh", "-c", script],
@@ -66,14 +68,25 @@ def exercise(prefix, mode="cooked"):
                                                  timeout=4, **opts):
                     break
                 time.sleep(.05)
-            expect(b"nocook cook\n" if mode == "raw" else b"run\n")
+            initial = {"raw": b"nocook cook\n", "prompt": b"Enter passphrase: "}.get(mode, b"run\n")
+            expect(initial)
             time.sleep(.3)
             shot = screen.snapshot("terminal")
             # The two editors divide vertical space differently.
             top = max(y for y in range(1, 590)
                       if shot.color(500, y) == "ffffea" and shot.color(500, y - 1) != "ffffea")
+            if mode == "prompt":
+                screen.click(1, 18, 460)
+                screen.type("xy")
+                expect(initial)
+                screen.type("\n")
+                expect(initial + b"ok\n")
+                screen.type("z")
+                expect(initial + b"ok\nz")
+                return
             if mode == "interrupt":
                 modes = (cwd / "modes").read_bytes()
+                assert b"echo" in modes.split(), modes
                 assert b"intr = ^?" in modes and b"erase = ^H" in modes, modes
                 screen.click(1, 18, 460)
                 screen.type("ab")
@@ -99,7 +112,6 @@ def exercise(prefix, mode="cooked"):
                 assert (cwd / "typed").read_bytes() == b"\x7fabz\n\x7fw\n"
                 return
             if mode == "raw":
-                initial = b"nocook cook\n"
                 screen.click(2, 22, top + 5)
                 screen.click(1, 18, 460)
                 screen.type("ab")
@@ -144,4 +156,5 @@ if __name__ == "__main__":
     exercise(Path(sys.argv[1]))
     exercise(Path(sys.argv[1]), "raw")
     exercise(Path(sys.argv[1]), "interrupt")
+    exercise(Path(sys.argv[1]), "prompt")
     print("Acme win interrupted typing, B2 echo, Send and raw input passed")

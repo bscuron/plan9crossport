@@ -16,7 +16,7 @@ fn object(s: Str) ?usize {
     return null;
 }
 fn numeric(s: Str) f64 {
-    const n = std.fmt.parseFloat(f64, s) catch return 0;
+    const n = @import("atof.zig").atof(s);
     return if (@abs(n) <= 1e9) n else 0;
 }
 fn fields(comptime count: usize, s: Str) [count]f64 {
@@ -93,7 +93,10 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
                         value = args[0];
                         args = args[1..];
                     }
-                    if (flag == 'c') periods = @max(1, std.fmt.parseInt(usize, value, 10) catch 1);
+                    if (flag == 'c') {
+                        const count = @import("calendar.zig").integerPrefix(value);
+                        periods = std.math.cast(usize, @max(1, count)) orelse 1;
+                    }
                     if (flag == 'C' and value.len != 0) period = numeric(value);
                     if (flag == 'e') {
                         first = object(value);
@@ -121,7 +124,12 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
     }
     var clock = Clock{ .speak = flags['s'] };
     var tzbuf: [65536]u8 = undefined;
-    if (flags['k']) clock.tz = Io.Dir.cwd().readFile(io, env.get("timezone") orelse "/etc/localtime", &tzbuf) catch "";
+    if (flags['k']) {
+        const path = env.get("timezone");
+        if (@import("builtin").os.tag == .windows and path == null) {
+            clock.native_zone = io;
+        } else clock.tz = Io.Dir.cwd().readFile(io, path orelse "/etc/localtime", &tzbuf) catch "";
+    }
     var buf: [4096]u8 = undefined;
     var day = @as(f64, @floatFromInt(Io.Timestamp.now(io, .real).toSeconds())) / 86400 + 25567.5;
     if (flags['d']) {
@@ -186,4 +194,24 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
         day += period;
     }
     return 0;
+}
+
+test "astro accepts numeric prefixes for calendar fields, locations and intervals" {
+    const t = std.testing;
+    try t.expectEqual([5]f64{ 2024, 4, 8, 18, 0 }, fields(5, "2024 4 8 18h 00m"));
+    try t.expectEqual([3]f64{ 40, 74, 15 }, fields(3, "40N 74W 15m"));
+    try t.expectEqual(0.25, numeric(".25d"));
+    try t.expectEqual(0, numeric("NaN"));
+}
+
+test "astro applies hexadecimal count and fractional interval arguments" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("2024 4 8 18h 00m\n40N 74W 0m\n");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    const code = try runWithInput(t.io, t.allocator, &std.process.Environ.Map.init(t.allocator), &.{ "-djpl", "-c", "0x2", "-C", ".25d" }, &in, &out.writer);
+    try t.expectEqual(0, code);
+    try t.expectEqual(2, std.mem.count(u8, out.written(), " GMT "));
+    try t.expect(std.mem.find(u8, out.written(), "2024  4  8 18:00:00 GMT") != null);
+    try t.expect(std.mem.find(u8, out.written(), "2024  4  9 00:00:00 GMT") != null);
 }

@@ -74,6 +74,13 @@ fn labelCommand(buf: []u8, dir: Str, name: Str) ?Str {
     return std.fmt.bufPrint(buf, "name {s}{s}-{s}\n", .{ dir, sep, name }) catch null;
 }
 
+fn noEchoPrompt(bytes: Str) bool {
+    const line = std.mem.trimEnd(u8, bytes, " ");
+    return std.mem.endsWith(u8, line, ":") and
+        (std.ascii.findIgnoreCase(line, "password") != null or
+            std.ascii.findIgnoreCase(line, "passphrase") != null);
+}
+
 // Serialize the address/data pair with updates to the rune position where
 // program output ends and editable, unsent input begins. A blocking PTY
 // write must release this lock so that output can still be drained.
@@ -83,6 +90,8 @@ const Console = struct {
     name: Str,
     typing: Input,
     cook: bool = true,
+    prompt: bool = false,
+    echo: pty.Echo = .{},
     mutex: Io.Mutex = .init,
 
     fn writeAt(c: *Console, at: usize, bytes: Str) !void {
@@ -100,11 +109,12 @@ const Console = struct {
     fn display(c: *Console, bytes: Str) !void {
         try c.mutex.lock(c.io);
         defer c.mutex.unlock(c.io);
+        c.prompt = noEchoPrompt(bytes);
         try c.writeAt(c.typing.start, bytes);
         c.typing.start += utf.utflen(bytes);
         try c.window.ctl("show\n");
     }
-    fn handle(c: *Console, received: acme.Event, echo: bool, out: *Io.Writer) !void {
+    fn handle(c: *Console, received: acme.Event, echoed: bool, out: *Io.Writer) !void {
         try c.mutex.lock(c.io);
         defer c.mutex.unlock(c.io);
         const in = &c.typing;
@@ -115,7 +125,7 @@ const Console = struct {
             if (e.op == 'D') in.start -|= e.q1 -| e.q0;
             return;
         }
-        const raw = !c.cook and !echo;
+        const raw = (!c.cook or c.prompt) and !echoed;
         if (e.op == 'D') return in.edit(event, "", raw, out);
         // A burst of key events may already be queued before Acme
         // processes our deletion of the previous raw character.
@@ -183,17 +193,57 @@ fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: 
         }
         var pending = Io.Writer.Allocating.init(console.typing.a);
         defer pending.deinit();
-        try console.handle(event, session.cooked(), &pending.writer);
-        if (pending.written().len != 0) try session.send(pending.written());
+        const echoed = session.cooked();
+        try console.handle(event, echoed, &pending.writer);
+        const data = pending.written();
+        if (data.len == 0) continue;
+        if (@import("builtin").os.tag != .windows and echoed and !std.mem.eql(u8, data, "\x7f")) {
+            try console.mutex.lock(console.io);
+            defer console.mutex.unlock(console.io);
+            try console.echo.expect(console.typing.a, data);
+        }
+        try session.send(data);
     }
 }
+// Acme win removes the terminal's BS-space-BS feedback. A stand-alone
+// carriage return starts a new line at the head of a read, or overwrites
+// the current line when its beginning is within the same read.
+fn transcript(bytes: []u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    var line: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const byte = bytes[i];
+        if (byte == 8) {
+            if (std.mem.startsWith(u8, bytes[i..], "\x08 \x08")) i += 2;
+            continue;
+        }
+        if (byte == '\r') {
+            if (i + 1 < bytes.len and (bytes[i + 1] == '\r' or bytes[i + 1] == '\n')) continue;
+            if (line != 0) {
+                n = line;
+                continue;
+            }
+        }
+        bytes[n] = if (byte == '\r') '\n' else byte;
+        n += 1;
+        if (bytes[n - 1] == '\n') line = n;
+    }
+    return n;
+}
+
 fn output(console: *Console, session: *pty.Session) anyerror!void {
     var buf: [4096]u8 = undefined;
     var n: usize = 0;
     while (true) {
         const count = try session.read(buf[n..]);
         if (count == 0) return;
-        n += count;
+        if (@import("builtin").os.tag != .windows) {
+            try console.mutex.lock(console.io);
+            defer console.mutex.unlock(console.io);
+            const data = buf[n..][0..count];
+            n += transcript(data[0..console.echo.cancel(data)]);
+        } else n += count;
         var end: usize = 0;
         var written: usize = 0;
         while (end < n) {
@@ -282,6 +332,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
     var results: [2]Result = undefined;
     var console = Console{ .io = io, .window = &window, .name = label, .typing = .{ .a = a } };
     defer console.typing.chars.deinit(a);
+    defer console.echo.bytes.deinit(a);
     var tasks = Io.Select(Result).init(io, &results);
     defer tasks.cancelDiscard();
     try tasks.concurrent(.in, input, .{ &events, &session, &console, debug });
@@ -323,4 +374,17 @@ test "Acme win appends its own name to directory labels only when needed" {
     try std.testing.expectEqualStrings("name /tmp/-test\n", labelCommand(&buf, "/tmp", "test").?);
     try std.testing.expect(labelCommand(&buf, "*9term-hold+", "test") == null);
     try std.testing.expect(labelCommand(&buf, "a\nb", "test") == null);
+}
+
+test "win only recognizes a prompt ending in a colon" {
+    try std.testing.expect(noEchoPrompt("Password:  "));
+    try std.testing.expect(noEchoPrompt("Enter passphrase: "));
+    try std.testing.expect(!noEchoPrompt("Password changed\n"));
+    try std.testing.expect(!noEchoPrompt("Ready: "));
+}
+
+test "win drops CRLF and erase feedback and replaces progress lines" {
+    var buf = "old\rnew\nsecond\rreplace\r\nprev\x08!\nabc\x08 \x08D\n".*;
+    const n = transcript(&buf);
+    try std.testing.expectEqualStrings("old\nnew\nreplace\nprev!\nabcD\n", buf[0..n]);
 }

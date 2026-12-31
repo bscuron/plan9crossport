@@ -472,11 +472,17 @@ Run `zig-out\bin\rio.exe -virtuals 2` to manage windows on the current
 desktop. Rio places a gray background behind applications and gives ordinary
 top-level windows a colored border. It finds windows that were open before
 startup and windows started by other programs. Explorer and the taskbar stay
-running. Minimized, maximized, owned, utility, shell and elevated windows may
-be skipped. The background covers each monitor’s work area, leaving taskbars
+running. Rio recognizes resizable windows and taskbar applications even when
+they draw their own title bars. A maximized application gets a Rio border
+inside its monitor's work area. Exiting Rio normally restores its original
+maximized state and its earlier Restore Down size. Minimized windows are
+picked up when restored. Shell surfaces, tool windows, ordinary owned
+popups and windows at higher privilege levels may be skipped.nThe background covers each monitor’s work area, leaving taskbars
 and gaps between displays clear. Menus stay on the monitor where you
 clicked. Tiling arranges windows independently on each monitor. Use `-grey`
 for the original staggered black and white dot pattern.
+With `rio -debug`, changing focus prints the window class, style flags, owner
+status and whether Rio manages the window. Window titles are omitted.
 
 Hold the right mouse button on the background and release over a menu item.
 A plain right-click in 9term text leaves the terminal unobscured.
@@ -1161,7 +1167,11 @@ tests exercise GDI readback, input, cursors, window resizing and Acme startup
 without a namespace. Only the disposable Wine session and hosted CI desktop
 also run the rio tests. They start an independent client before rio, then test
 tiling, focus, hiding, restoration, desktop switching, client deletion and
-cleanup on exit. A second run opens the default 9term and sends a conditional
+cleanup on exit. A maximized captionless fixture checks frame and size
+restoration. On the hosted Windows desktop, `tests/rio-chrome.py` opens
+Chrome with a temporary profile and restricts Rio to that process. It checks
+adoption, virtual desktops, tiling and maximization on exit.
+A second run opens the default 9term and sends a conditional
 exit command to rc. Wine results are separate from native Windows checks.
 
 On a Windows desktop, run `zig test src/win32_smoke.zig -luser32 -lgdi32`

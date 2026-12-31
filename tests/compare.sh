@@ -576,6 +576,8 @@ compare astro -dlsmop
 compare astro -dl -e sun moon
 compare astro -dlo
 compare astro -dl -c 2 -C .25
+printf '2024 4 8 18h 00m\n40N 74W 0m\n' > "$tmp/input"
+compare astro -djpl -c 0x2 -C .25d
 printf 'intro\n.PS\nA: box "start"; arrow; circle fill\n.PE\n.PS\narc; spline right 1 then up 1\n.PE\n' > "$tmp/input"
 compare pic
 compare svgpic
@@ -584,6 +586,9 @@ compare pic
 compare svgpic
 printf '.G1\n1 2\n2 4\n.G2\n' > "$tmp/input"
 compare grap -l
+printf '.G1\ncoord log log x 1,100 y 1,100\n1 1\n10 10\n.G2\n' > "$tmp/input"
+compare grap -l
+compare grap -l "$tmp/lines-do-not-exist"
 printf '.G1\ncoord x 0,10 y 0,20\nticks off\nlabel left "time"\nlabel bot "day"\ndraw dashed\n0 0\n1 2\n.G2\n' > "$tmp/input"
 compare grap -l
 printf '.G1\nticks off\nfor i=1 to 3 do {next at i,i*i}\n.G2\n' > "$tmp/input"
