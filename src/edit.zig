@@ -17,6 +17,7 @@ fn request(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, fil
         try pipe.writeStreamingAll(io, bytes);
         return 0;
     }
+    if (try @import("samopen.zig").send(io, a, user, env, file)) return 0;
     return @import("plumb.zig").run(io, a, user, env, &.{ "-s", "B", "-d", "edit", "--", file });
 }
 pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer, wait: bool) !u8 {

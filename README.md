@@ -246,7 +246,7 @@ are separate processes and require an installation of their own.
 | `mk2make`, `make2mk` | Translate variable references, includes and Make append assignments using the bundled sed |
 | `9ar`, `9c`, `9l` | Invoke the native archiver, compiler and linker with Plan 9 options |
 | `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
-| `B`, `E` | Open paths at an optional line in sam or via plumbing. E waits for the first file to change. |
+| `B`, `E` | Open paths at an optional line through the original sam pipe, the graphical sam socket or plumber. E waits for the first file to change. |
 | `bundle` | Generate a self-extracting shell archive of text files |
 | `sam -d`, `ssam` | Apply addressed edits, substitutions, loops and undo across text buffers. Run explicit shell commands and selection filters with bundled rc |
 | `sam` | Resizable file and command panes. Graphical by default on Windows. Escape switches between commands and body editing. In the body, Ctrl-A/C/X/V select, copy, cut and paste. Ctrl-Z undoes, Ctrl-Y redoes and Ctrl-S saves. Hold the middle button for editing or the right button to manage files |
