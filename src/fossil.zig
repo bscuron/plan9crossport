@@ -254,15 +254,7 @@ pub const Archive = struct {
         const root = try vt.Root.unpack(try c.read(score, vt.root_type, &root_buf));
         if (!mem.eql(u8, root.kind, "vac") or root.blocksize > bs) return error.BadRoot;
         var ar = Archive{ .entries = @splat(0), .qid = 0 };
-        var raw = try c.read(root.link, vt.dir_type, &ar.entries);
-        if (raw.len <= 80) {
-            vt.extend(vt.dir_type, &ar.entries, raw.len);
-            const outer = try vt.Entry.unpack(ar.entries[0..40]);
-            if (outer.kind != vt.dir_type or outer.flags & vt.Entry.active == 0) return error.BadRoot;
-            raw = try c.read(outer.link, vt.dir_type, &ar.entries);
-        }
-        if (raw.len <= 80) return error.BadRoot;
-        vt.extend(vt.dir_type, &ar.entries, raw.len);
+        try vac.rootEntries(c, root.link, &ar.entries);
         for (0..3) |i| {
             const block = ar.entries[i * 40 ..][0..40];
             const e = try vt.Entry.unpack(block);
@@ -556,6 +548,12 @@ const Export = struct {
 };
 
 pub fn exportVac(a: Alloc, r: *const Reader, path: Str) !vt.Score {
+    return exportTree(a, r, path, false);
+}
+pub fn archiveRoot(a: Alloc, r: *const Reader) !vt.Score {
+    return exportTree(a, r, "/", true);
+}
+fn exportTree(a: Alloc, r: *const Reader, path: Str, archive: bool) !vt.Score {
     const bs = r.image.header.block_size;
     const scratch = try a.alloc(u8, bs);
     defer a.free(scratch);
@@ -581,5 +579,5 @@ pub fn exportVac(a: Alloc, r: *const Reader, path: Str) !vt.Score {
         } else return error.FileNotFound;
     }
     try x.dir(&b, pair, 0);
-    return b.publish(r.image.super.qid, r.image.super.last);
+    return b.publishRoot(r.image.super.qid, r.image.super.last, archive);
 }

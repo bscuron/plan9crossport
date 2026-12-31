@@ -169,6 +169,13 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     const d = try @import("ventimove.zig").locked(io, o.path.?, editing or writable);
     defer d.close();
     var im = try fs.Image.open(d);
+    var session: vt.Session = undefined;
+    const online = !o.offline and o.host != null;
+    if (online) try session.connect(io, o.host.?);
+    defer if (online) session.close(io);
+    if (online) for (o.edits.items) |*action| {
+        action.client = &session.client;
+    };
     var state = if (editing or writable) try writes.Editor.open(a, im) else null;
     defer if (state) |*editor| editor.deinit();
     if (state) |*editor| {
@@ -180,10 +187,6 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     var cache = try disk.Cache.init(a, d, h.block_size, @min(o.cache, h.end));
     defer cache.deinit();
     im.disk = cache.disk();
-    var session: vt.Session = undefined;
-    const online = !o.offline and o.host != null;
-    if (online) try session.connect(io, o.host.?);
-    defer if (online) session.close(io);
     var cat = Catalog{ .io = io, .a = a, .arena = alloc, .reader = .{ .image = im, .client = if (online) &session.client else null }, .scratch = try alloc.alloc(u8, h.block_size) };
     if (o.check) try @import("fossilcheck.zig").check(a, cat.reader, false, out);
     if (o.export_path) |path| {

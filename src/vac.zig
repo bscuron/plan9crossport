@@ -150,13 +150,25 @@ pub const Pair = struct {
 };
 
 const RootInfo = struct { pair: Pair, meta: [40]u8, blocksize: u32 };
+/// Fossil stores the three root entries behind one more directory entry.
+pub fn rootEntries(c: *vt.Client, link: vt.Score, buf: *[120]u8) !void {
+    var raw = try c.read(link, vt.dir_type, buf);
+    if (raw.len <= 80) {
+        vt.extend(vt.dir_type, buf, raw.len);
+        const outer = try vt.Entry.unpack(buf[0..40]);
+        if (outer.kind != vt.dir_type or outer.flags & vt.Entry.active == 0) return error.BadRoot;
+        raw = try c.read(outer.link, vt.dir_type, buf);
+    }
+    if (raw.len <= 80) return error.BadRoot;
+    vt.extend(vt.dir_type, buf, raw.len);
+}
+
 fn readRoot(c: *vt.Client, link: vt.Score) !RootInfo {
     var root_buf: [vt.Root.size]u8 = undefined;
     const root = try vt.Root.unpack(try c.read(link, vt.root_type, &root_buf));
     if (!mem.eql(u8, root.kind, "vac")) return error.NotVac;
     var buf: [120]u8 = undefined;
-    const b = try c.read(root.link, vt.dir_type, &buf);
-    vt.extend(vt.dir_type, &buf, b.len);
+    try rootEntries(c, root.link, &buf);
     const p = Pair{ .data = try vt.Entry.unpack(buf[0..40]), .meta = try vt.Entry.unpack(buf[40..80]) };
     if (p.data.kind < vt.dir_type or p.meta.kind >= vt.dir_type) return error.BadDirectory;
     return .{ .pair = p, .meta = buf[80..120].*, .blocksize = root.blocksize };
@@ -371,6 +383,9 @@ pub const Builder = struct {
     }
 
     pub fn publish(b: *Builder, maxqid: u64, prev: vt.Score) !vt.Score {
+        return b.publishRoot(maxqid, prev, false);
+    }
+    pub fn publishRoot(b: *Builder, maxqid: u64, prev: vt.Score, fossil: bool) !vt.Score {
         const pair = try b.finish();
         var parent = Builder{ .a = b.a, .client = b.client, .blocksize = b.blocksize };
         defer parent.deinit();
@@ -385,8 +400,12 @@ pub const Builder = struct {
         @memcpy(block[0..40], &try pair.data.pack());
         @memcpy(block[40..80], &try pair.meta.pack());
         @memcpy(block[80..120], &try meta.pack());
-        const link = try b.client.write(vt.dir_type, vt.truncate(vt.dir_type, &block));
-        const root = vt.Root{ .name = "", .kind = "vac", .link = link, .blocksize = b.blocksize, .prev = prev };
+        var link = try b.client.write(vt.dir_type, vt.truncate(vt.dir_type, &block));
+        if (fossil) {
+            const outer = vt.Entry{ .kind = vt.dir_type, .dsize = b.blocksize, .psize = b.blocksize - b.blocksize % 40, .size = 120, .link = link };
+            link = try b.client.write(vt.dir_type, vt.truncate(vt.dir_type, &try outer.pack()));
+        }
+        const root = vt.Root{ .name = if (fossil) "fossil" else "", .kind = "vac", .link = link, .blocksize = b.blocksize, .prev = prev };
         const result = try b.client.write(vt.root_type, &try root.pack());
         try b.client.sync();
         return result;

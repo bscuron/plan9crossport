@@ -299,7 +299,7 @@ test "local Fossil transaction reopens nested data and retains the old root on i
     try t.expectEqualStrings("hello world", &buf);
 }
 
-pub const Action = struct { op: Str, args: Str, zone: ?Str = null };
+pub const Action = struct { op: Str, args: Str, zone: ?Str = null, client: ?*vt.Client = null };
 
 fn parseMode(raw: Str) !u32 {
     var m: u32 = 0;
@@ -377,7 +377,7 @@ pub const Editor = struct {
         defer it.deinit();
         while (try it.next()) |item| {
             const is_snapshot = item.dir.mode & snapshot_bit != 0;
-            if ((!is_snapshot and item.data.snap != 0) or item.data.archive != 0 or item.data.file.flags & vt.Entry.noarchive != 0) return error.UnsupportedSource;
+            if ((!is_snapshot and (item.data.snap != 0 or item.data.archive != 0)) or item.data.archive > 1 or item.data.file.flags & vt.Entry.noarchive != 0) return error.UnsupportedSource;
             const i = try e.insert(parent, item.dir);
             e.nodes.items[i].?.readonly = e.nodes.items[parent].?.readonly or is_snapshot;
             if (is_snapshot) {
@@ -492,14 +492,14 @@ pub const Editor = struct {
         }
         return pair;
     }
-    fn dated(e: *Editor, zone: ?Str, buf: []u8) !Str {
+    fn dated(e: *Editor, zone: ?Str, buf: []u8, archive: bool) !Str {
         const now = @import("calendar.zig").Civil.localTime(e.im.disk.io, zone, Io.Timestamp.now(e.im.disk.io, .real).toSeconds());
-        const year = try std.fmt.bufPrint(buf, "/snapshot/{d}", .{@as(u32, @intCast(now.year))});
+        const year = try std.fmt.bufPrint(buf, "/{s}/{d}", .{ if (archive) "archive" else "snapshot", @as(u32, @intCast(now.year)) });
         try e.ensureDir(year);
         const day = try std.fmt.bufPrint(buf[year.len..], "/{d:0>2}{d:0>2}", .{ now.month, now.day });
         const base = year.len + day.len;
-        try e.ensureDir(buf[0..base]);
-        const minute = try std.fmt.bufPrint(buf[base..], "/{d:0>2}{d:0>2}", .{ now.time.getHoursIntoDay(), now.time.getMinutesIntoHour() });
+        if (!archive) try e.ensureDir(buf[0..base]);
+        const minute = if (archive) "" else try std.fmt.bufPrint(buf[base..], "/{d:0>2}{d:0>2}", .{ now.time.getHoursIntoDay(), now.time.getMinutesIntoHour() });
         const n = base + minute.len;
         var name: Str = buf[0..n];
         var suffix: u32 = 0;
@@ -519,13 +519,15 @@ pub const Editor = struct {
         if (!e.nodes.items[i].?.isDir()) return error.NotDir;
     }
 
-    fn snapshot(e: *Editor, args: Str, zone: ?Str) !void {
+    fn snapshot(e: *Editor, args: Str, zone: ?Str, client: ?*vt.Client) !void {
         var words = std.mem.tokenizeAny(u8, args, " \t\r");
+        var archive = false;
         var src: Str = "/active";
         var dest: ?Str = null;
         while (words.next()) |arg| {
-            if (eq(arg, "-s")) src = words.next() orelse return error.MissingPath else if (eq(arg, "-d")) dest = words.next() orelse return error.MissingPath else return error.UnsupportedOption;
+            if (eq(arg, "-a")) archive = true else if (eq(arg, "-s")) src = words.next() orelse return error.MissingPath else if (eq(arg, "-d")) dest = words.next() orelse return error.MissingPath else return error.UnsupportedOption;
         }
+        if (archive and client == null) return error.NoVentiAddress;
         const origin = try e.resolve(src);
         if (origin == 0 or e.nodes.items[origin].?.readonly) return error.BadSnapshot;
         // Reopening a writable service materializes snapshot data as well.
@@ -539,10 +541,12 @@ pub const Editor = struct {
             if (total >= max_file) return error.FileTooBig;
         };
         var pair = try e.sourcePair(src);
+        pair.data.archive = @intFromBool(archive);
+        pair.metadata.archive = @intFromBool(archive);
         pair.data.snap = e.im.super.high;
         pair.metadata.snap = e.im.super.high;
         var path: [96]u8 = undefined;
-        const name = dest orelse try e.dated(zone, &path);
+        const name = dest orelse try e.dated(zone, &path, archive);
         try e.edit("create", name, &.{ "adm", "adm", "d555" });
         const index = try e.resolve(name);
         try e.snapshots.put(e.a, index, pair);
@@ -584,6 +588,13 @@ pub const Editor = struct {
             try file.writePositionalAll(io, &l.pack(), try h.labelOffset(addr));
         }
         try file.sync(io);
+        if (archive) {
+            const score = try fs.archiveRoot(e.a, &.{ .image = im, .client = client });
+            try file.writePositionalAll(io, &score, h.blockOffset(h.super) + 34);
+            try file.sync(io);
+            im.super.last = score;
+            std.debug.print("archive vac:{x}\n", .{&score});
+        }
         const updated = try Editor.open(e.a, im);
         e.deinit();
         e.* = updated;
@@ -680,7 +691,7 @@ pub const Editor = struct {
             }
             if (eq(action.op, "snap")) {
                 if (changed) try e.flush();
-                try e.snapshot(action.args, action.zone);
+                try e.snapshot(action.args, action.zone, action.client);
                 changed = false;
                 continue;
             }
