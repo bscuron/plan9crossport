@@ -62,6 +62,8 @@ const api = struct {
     extern "user32" fn FindWindowW(Wide, Wide) callconv(.winapi) ?HWND;
     extern "user32" fn IsIconic(HWND) callconv(.winapi) i32;
     extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
+    extern "user32" fn AllowSetForegroundWindow(u32) callconv(.winapi) i32;
+    extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
     extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
     extern "user32" fn MapWindowPoints(HWND, HWND, *Point, u32) callconv(.winapi) i32;
     extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
@@ -265,7 +267,11 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
                     var p = pt;
                     _ = api.MapWindowPoints(hwnd, manager, &p, 1);
                     const xy = (@as(u32, @bitCast(p.y)) << 16) | (@as(u32, @bitCast(p.x)) & 0xffff);
-                    _ = api.SetForegroundWindow(manager);
+                    // Let rio activate its capture window. Raising the desktop
+                    // here would temporarily cover this and every other client.
+                    var pid: u32 = 0;
+                    if (api.GetWindowThreadProcessId(manager, &pid) != 0)
+                        _ = api.AllowSetForegroundWindow(pid);
                     if (api.PostMessageW(manager, id, w, @bitCast(@as(usize, xy))) != 0) return 0;
                 }
             }

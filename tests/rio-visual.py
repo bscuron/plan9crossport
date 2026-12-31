@@ -134,13 +134,13 @@ def watch_pixel(display, pipe, x, y):
 
 
 @contextmanager
-def steady_terminal(screen, enabled=True):
+def steady_terminal(screen, enabled=True, point=(550, 360)):
     if not enabled:
         yield
         return
     ctx = multiprocessing.get_context("spawn")
     reader, child = ctx.Pipe()
-    probe = ctx.Process(target=watch_pixel, args=(screen.env["DISPLAY"], child, 550, 360))
+    probe = ctx.Process(target=watch_pixel, args=(screen.env["DISPLAY"], child, *point))
     probe.start()
     try:
         check(reader.poll(10) and reader.recv(), "Flash monitor failed to start")
@@ -148,9 +148,9 @@ def steady_terminal(screen, enabled=True):
         reader.send(True)
         check(reader.poll(5), "Flash monitor stalled")
         count, rgb = reader.recv()
-        check(rgb == 0xffffff, f"First terminal flashed at sample {count}, got {rgb!r}")
+        check(rgb == 0xffffff, f"Terminal at {point} flashed at sample {count}, got {rgb!r}")
         check(count > 10, "Insufficient flash samples")
-        print(f"First terminal remained visible for {count} samples", flush=True)
+        print(f"Terminal at {point} remained visible for {count} samples", flush=True)
     finally:
         if probe.is_alive():
             probe.terminate()
@@ -496,10 +496,11 @@ def exercise(screen, rio, env, wine, font):
     check_frame(shaped, 115, 145, 430, 515, True)
     # Open New from the first terminal. Both corners of the new sweep
     # lie over that same client so mouse capture must survive the drag.
-    screen.drag(3, 320, 310, 0, -16)
-    nested = screen.drag(3, 170, 235, 315, 270, "08-nested-sweep")
-    check_outline(nested, 170, 235, 315, 270)
-    time.sleep(1)
+    with steady_terminal(screen, point=(800, 350)):
+        screen.drag(3, 320, 310, 0, -16)
+        nested = screen.drag(3, 170, 235, 315, 270, "08-nested-sweep")
+        check_outline(nested, 170, 235, 315, 270)
+        time.sleep(1)
     inside = screen.snapshot("08-nested")
     check_frame(inside, 170, 235, 315, 270, True)
     check_frame(inside, 115, 145, 430, 515, False)
