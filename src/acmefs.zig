@@ -2933,6 +2933,11 @@ const View = struct {
                 v.widths[i] = @intFromFloat(@max(1, 10 * ((stop - starts[i]) * width / 100 - column_base)));
             }
         }
+        // coladd splits the previous last body for each command-line file.
+        // Keep pending files outside the live stacks until their turn.
+        for (windows) |w| {
+            if (w.dump_id == null) w.column = v.ncol;
+        }
         for (windows, 0..) |w, i| {
             if (w.dump_id != null) {
                 var stop: f64 = 100;
@@ -2942,7 +2947,12 @@ const View = struct {
                 };
                 const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.headerHeight(0));
                 if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.headerHeight(0)))))));
-            } else w.column = if (start_directory or w.scratch()) v.ncol - 1 else @min(i / 8, v.ncol - 1);
+            } else {
+                const to = if (start_directory or w.scratch()) v.ncol - 1 else @min(i / 8, v.ncol - 1);
+                v.insertFile(w, to, null, null);
+                const origin = v.slot(to, w).min;
+                v.warp = draw.Pt(origin.x + v.scroll_width + 3, origin.y + v.font.height + 3);
+            }
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
         if (windows.len != 0) v.activate(windows[0].id);
@@ -3020,7 +3030,7 @@ const View = struct {
                 weights[j] = @min(used, left) * 10;
                 left -= @min(used, left);
             }
-            weights[s.len - 1] = left * 10;
+            weights[s.len - 1] = (left + v.divider) * 10;
             for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
         }
         v.widths = widths;
@@ -3069,7 +3079,9 @@ const View = struct {
         const s = v.stack(i);
         var r = v.pane(i);
         const y = v.bodyTop(i);
-        const height = @max(0, r.max.y - y);
+        // Account for the inter-window border uniformly. The last
+        // tag ends at the screen edge, with no border following it.
+        const height = @max(0, r.max.y - y) + v.divider;
         var index: usize = 0;
         const weights = v.host.layout.items(.weight);
         for (s.windows[0..s.len], 0..) |member, j| {
@@ -3088,7 +3100,7 @@ const View = struct {
             } else {
                 var reclaimed: i32 = 0;
                 for (s.windows[0..s.len], 0..) |member, j| {
-                    if (@as(i64, weights[j]) * spare < total * (v.bodyFont(member).height + @as(i32, @intFromBool(j + 1 < s.len)))) {
+                    if (@as(i64, weights[j]) * spare < total * (v.bodyFont(member).height + 1)) {
                         reclaimed += weights[j];
                         weights[j] = 0;
                     }
@@ -5193,7 +5205,7 @@ const View = struct {
         const weights = v.host.layout.items(.measured);
         for (s.windows[0..s.len], 0..) |member, j| {
             const r = v.slot(i, member);
-            weights[j] = @max(0, (draw.Dy(r) + v.dividerBefore(j + 1 < s.len) - v.headerHeight(0)) * 10);
+            weights[j] = @max(0, (draw.Dy(r) + v.divider - v.headerHeight(0)) * 10);
         }
         for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
     }
@@ -5205,7 +5217,7 @@ const View = struct {
         if (divider > body) divider -= @mod(divider - body, line);
         const boundary_y = std.math.clamp(divider + v.divider, start + minimum, @max(start + minimum, end - minimum));
         upper.weight = @max(0, (boundary_y - start - minimum) * 10);
-        lower.weight = @max(0, (end - boundary_y - minimum) * 10);
+        lower.weight = @max(0, (end + v.dividerBefore(end == v.target.r.max.y) - boundary_y - minimum) * 10);
     }
     fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
         // Closing a window gives its height to the next one, or the
@@ -5325,7 +5337,7 @@ const View = struct {
         if (s.len <= 1) return;
         const height = v.bodyFont(w).height;
         const lines = @divTrunc(draw.Dy(v.bodyArea(i, w)), height);
-        var want: i32 = @max(2, @divTrunc(lines, 2));
+        var want: i32 = @max(std.math.clamp(lines, 2, 5), @divTrunc(lines, 2));
         v.measureStack(i, s);
         for (1..s.len) |distance| {
             for ([_]usize{ s.active + distance, s.active -% distance }) |j| {
@@ -5333,7 +5345,7 @@ const View = struct {
                 if (j >= s.len) continue;
                 const donor = s.windows[j];
                 const unit = 10 * v.bodyFont(donor).height;
-                const available = @divTrunc(donor.weight - 10 * @as(i32, @intFromBool(j + 1 < s.len)), unit);
+                const available = @divTrunc(donor.weight - 10, unit);
                 if (available == 0) continue;
                 const take = @min(want, @max(1, @divTrunc(available, 2)));
                 // colgrow can take the final line. Return the unused
@@ -7466,7 +7478,7 @@ test "Acme square clicks grow, pack to tags and fill one column" {
             },
             1 => {
                 try t.expectEqual(v.font.height, draw.Dy(v.slot(0, first)));
-                try t.expectEqual(v.font.height + 2, draw.Dy(v.slot(0, last)));
+                try t.expectEqual(v.font.height, draw.Dy(v.slot(0, last)));
             },
             2 => {
                 try t.expectEqual(1, v.stack(0).len);
