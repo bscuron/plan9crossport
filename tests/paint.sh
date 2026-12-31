@@ -66,6 +66,28 @@ static int plotcheck(Display *d,Window w){
     }
     return 0;
 }
+static int liveplot(Display *d, Window w, int idle){
+    if(!idle){
+        for(int stage=0;stage<2;stage++){
+            if(stage){
+                XResizeWindow(d,w,280,200);
+                XSync(d,False);
+            }
+            int ok=0;
+            for(int i=0;i<80;i++){
+                XImage *im=XGetImage(d,w,stage ? 140:50,stage ? 100:50,1,1,AllPlanes,ZPixmap);
+                ok=XGetPixel(im,0,0)==0xff0000;
+                XDestroyImage(im);
+                if(ok) break;
+                usleep(25000);
+            }
+            if(!ok) return 1;
+        }
+    }
+    key(d,w,'q');
+    XSync(d,False);
+    return 0;
+}
 static int proofcheck(Display *d,Window w){
     key(d,w,'p');
     key(d,w,'7');
@@ -194,6 +216,7 @@ int main(int argc, char **argv){
                 XSync(d,False);
                 return 0;
             }
+            if(s && argc==3 && !strcmp(s,"plot")) return liveplot(d,w,!strcmp(argv[2],"idle"));
             if(s && argc==2 && !strcmp(s,"plot")) return plotcheck(d,w);
             if(s && argc==2 && !strcmp(s,"proof")) return proofcheck(d,w);
             if(s && argc==2 && !strcmp(s,"ico")){
@@ -325,6 +348,35 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         if p.poll() is None: p.kill()
         p.wait()
+    # Keep input open during resize and quit. In double-buffered mode the
+    # red front frame must survive resize while blue is drawn offscreen.
+    for mode in ["pipe","buffered","socket","idle"]:
+        server=mode in ("socket","idle")
+        args=["-s"] if server else (["-d"] if mode=="buffered" else [])
+        p=subprocess.Popen(run+args,env=dict(env,PLAN9_DISPLAY="x11"),stdin=subprocess.PIPE)
+        conn=None
+        try:
+            payload=b"co red\ndi .5 .5 .4\n"
+            if mode=="buffered": payload+=b"erase\nco blue\ndi .5 .5 .4\n"
+            payload+=b"m .2"
+            if server:
+                for _ in range(100):
+                    if os.path.exists(tmp+'/plot'): break
+                    time.sleep(.02)
+                if mode=="socket":
+                    conn=socket.socket(socket.AF_UNIX)
+                    conn.connect(tmp+'/plot')
+                    conn.sendall(payload)
+            else:
+                p.stdin.write(payload)
+                p.stdin.flush()
+            subprocess.run([sys.argv[2],"plot",mode],check=True,timeout=6)
+            assert p.wait(timeout=4)==0 and not os.path.exists(tmp+'/plot')
+        finally:
+            if conn is not None: conn.close()
+            p.stdin.close()
+            if p.poll() is None: p.kill()
+            p.wait()
     for args in [["plot","-W","100x100",plot],["proof","-m.3",proof],["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
         p=subprocess.Popen([os.path.abspath(sys.argv[1])]+args,cwd=tmp,env=dict(os.environ,PLAN9_DISPLAY="x11"))
         try:
