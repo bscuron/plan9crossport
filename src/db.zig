@@ -108,7 +108,14 @@ const Session = struct {
         try s.emit("\t");
     }
     fn address(s: *Session, v: u64) !void {
-        if (s.image.nameAt(v)) |sym| return s.emit(sym);
+        if (s.image.nameAt(v)) |sym| {
+            try s.emit(sym.name);
+            if (v != sym.address) {
+                try s.emit("+");
+                try s.value(v - sym.address, 16, 0, false);
+            }
+            return;
+        }
         try s.value(v, 16, 0, false);
     }
     fn read(s: *Session, at: u64, n: usize) !u64 {
@@ -219,7 +226,15 @@ const Session = struct {
             'n', 'N' => try s.emit("\n"),
             't', 'T' => try s.tab(count),
             '"' => try s.emit(text),
-            'z' => try s.emit("\n"),
+            'z' => {
+                if (s.image.nameAt(s.dot)) |sym| {
+                    if (std.ascii.toLower(sym.kind) == 't') {
+                        try s.emit(sym.name);
+                        try s.emit("() ");
+                    }
+                }
+                try s.emit("\n");
+            },
             'S', 's', 'R' => {
                 var i: u64 = 0;
                 const bytes: usize = if (c == 'R') 2 else 1;
@@ -340,6 +355,7 @@ const Session = struct {
                 'q', 'Q' => return true,
                 'w' => s.width = addr orelse 80,
                 's' => {},
+                'S' => try s.image.list(s.out),
                 'm' => try s.image.maps(s.out),
                 0, '?' => try s.emit("no process\nregisters not mapped\n"),
                 'r', 'R' => try s.emit("registers not mapped\n"),
