@@ -52,6 +52,7 @@ const Stamp = @import("metadata.zig").Stamp;
 const Window = struct {
     name_len: usize = 0,
     fixed: bool = false,
+    crlf: bool = false,
     stamp: ?Stamp = null,
     id: u32,
     number: Str,
@@ -163,6 +164,7 @@ const Window = struct {
         w.resetHistory(h.a);
         w.body.deinit(h.a);
         w.body = listing;
+        w.crlf = false;
         w.stamp = null;
         w.addr = zero;
         w.dot = zero;
@@ -179,6 +181,9 @@ const Window = struct {
         w.resetHistory(h.a);
         w.body.deinit(h.a);
         w.body = .fromOwnedSlice(contents);
+        // Preserve raw 9P offsets. Only newly typed or pasted newlines
+        // follow the file's first line ending.
+        w.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
         w.stamp = before;
         w.addr = zero;
         w.dot = zero;
@@ -265,6 +270,7 @@ const Host = struct {
     fonts: [2]Str = .{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" },
     tabs: [2]i32 = .{ 28, 36 },
     changed: bool = false,
+    autoindent: bool = false,
     windows: std.ArrayList(*Window) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
@@ -474,6 +480,9 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         rest = rest[1..];
         if (eq(arg, "--")) break;
         switch (arg[1]) {
+            'a' => if (arg.len == 2) {
+                h.autoindent = true;
+            } else return error.Usage,
             'f', 'F' => h.fonts[@intFromBool(arg[1] == 'F')] = try @import("services.zig").value(arg[2..], &rest),
             else => return error.Usage,
         }
@@ -861,6 +870,7 @@ const View = struct {
     fn bodyFrame(v: *View, w: *Window, rect: draw.Rectangle) !Frame {
         var f = try Frame.init(v.host.a, if (w.fixed) v.alternate else v.font, rect);
         f.maxtab = v.host.tabs[@intFromBool(w.fixed)];
+        f.join_crlf = true;
         errdefer f.deinit();
         const text = w.body.items;
         w.origin = @min(w.origin, text.len);
@@ -929,7 +939,9 @@ const View = struct {
             break :blk pos + stop + 1;
         } else if (start == 0) return 0 else if (std.mem.findScalarLast(u8, text[0 .. start - 1], '\n')) |i| i + 1 else 0;
         const line = text[next..];
-        return next + advance(line[0 .. std.mem.findScalar(u8, line, '\n') orelse line.len], 0, column);
+        const end = std.mem.findScalar(u8, line, '\n') orelse line.len;
+        const limit = if (end != line.len and end > 0 and line[end - 1] == '\r') end - 1 else end;
+        return next + advance(line[0..limit], 0, column);
     }
     fn requestPath(v: *View, prompt: Prompt, name: Str) !void {
         v.entry.clearRetainingCapacity();
@@ -1059,6 +1071,33 @@ const View = struct {
         try v.entry.insertSlice(v.host.a, v.cursor, insert);
         v.cursor += insert.len;
     }
+    fn cursorLeft(text: Str, pos: usize) usize {
+        return if (pos >= 2 and eq(text[pos - 2 .. pos], "\r\n")) pos - 2 else previous(text, pos);
+    }
+    fn cursorRight(text: Str, pos: usize) usize {
+        return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else advance(text, pos, 1);
+    }
+    fn insertBreak(v: *View, w: *Window, where: Range) !void {
+        const linebreak: Str = if (w.crlf) "\r\n" else "\n";
+        if (!v.host.autoindent) return w.replace(v.host, where, linebreak);
+        const before = w.body.items[0..where.start];
+        const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
+        var end = start;
+        while (end < before.len and (before[end] == ' ' or before[end] == '\t')) end += 1;
+        const data = try std.mem.concat(v.host.a, u8, &.{ linebreak, before[start..end] });
+        defer v.host.a.free(data);
+        try w.replace(v.host, where, data);
+    }
+    fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
+        if (!w.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
+        var converted: Buffer = .empty;
+        defer converted.deinit(v.host.a);
+        for (data, 0..) |c, i| {
+            if (c == '\n' and (i == 0 or data[i - 1] != '\r')) try converted.append(v.host.a, '\r');
+            try converted.append(v.host.a, c);
+        }
+        try w.replace(v.host, where, converted.items);
+    }
     fn key(v: *View, k: u32) !void {
         const w = try v.current();
         v.warning = "";
@@ -1082,7 +1121,7 @@ const View = struct {
                     std.debug.print("acme: Paste: {s}\n", .{@errorName(err)});
                     return;
                 };
-                if (data.len != 0) try w.replace(v.host, where, data);
+                if (data.len != 0) try v.paste(w, where, data);
             },
             25, 26, 0xf100 + 'z' => try w.history(v.host, k == 25),
             15, 0xf100 + 'o' => return v.requestPath(.open, ""),
@@ -1105,17 +1144,18 @@ const View = struct {
             0xf011, 0xf012, 0xf00d, 0xf018, 0xf00e, 0x80 => {
                 const pos = switch (k) {
                     0xf00e, 0x80 => vertical(text, where.start, k == 0x80),
-                    0xf011 => previous(text, where.start),
-                    0xf012 => advance(text, where.end, 1),
+                    0xf011 => cursorLeft(text, where.start),
+                    0xf012 => cursorRight(text, where.end),
                     0xf00d => @as(usize, 0),
                     else => text.len,
                 };
                 w.dot = .{ .start = pos, .end = pos };
             },
-            8, 127, 21, 9, 10, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
+            10 => try v.insertBreak(w, where),
+            8, 127, 21, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (k == 8 or k == 127) {
                     if (where.start == where.end) {
-                        if (k == 8) where.start = previous(text, where.start) else where.end = advance(text, where.end, 1);
+                        if (k == 8) where.start = cursorLeft(text, where.start) else where.end = cursorRight(text, where.end);
                     }
                 } else if (k == 21) {
                     while (where.start != 0 and text[where.start - 1] != '\n') where.start -= 1;
@@ -1576,4 +1616,40 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try v.key('c');
     try t.expectEqualStrings("bc", lower.body.items);
     try v.paint();
+}
+
+test "CRLF keeps raw event positions while cursor movement, paste and indentation treat the pair as one break" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test", .autoindent = true };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    w.crlf = true;
+    w.readers = 1;
+    try w.replace(&h, zero, "a\r\n  β");
+    try v.key(10);
+    try t.expectEqualStrings("a\r\n  β\r\n  ", w.body.items);
+    try t.expectEqualStrings("KI0 6 0 6 a\r\n  β\nKI6 10 0 4 \r\n  \n", w.events.items);
+    try v.key(26);
+    try v.key(0xf00e);
+    try t.expectEqual(1, w.dot.start);
+    try v.key(0xf012);
+    try t.expectEqual(3, w.dot.start);
+    try v.key(8);
+    try t.expectEqualStrings("a  β", w.body.items);
+    try v.key(26);
+    try v.key(0xf011);
+    try t.expectEqual(1, w.dot.start);
+    var f = try v.bodyFrame(w, v.bodyArea(0, w));
+    defer f.deinit();
+    try t.expectEqual(f.pointOfChar(1), f.pointOfChar(2));
+    try t.expectEqual(1, f.charOfPoint(draw.Pt(300, f.r.min.y)));
+    try v.key(127);
+    try t.expectEqualStrings("a  β", w.body.items);
+    try v.paste(w, w.dot, "\n1\r\n2\n");
+    try t.expectEqualStrings("a\r\n1\r\n2\r\n  β", w.body.items);
 }

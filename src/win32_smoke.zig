@@ -220,10 +220,10 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const file = "sample δ.txt";
-    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "file" });
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "first\r\n  file" });
     const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(path);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", std.fs.path.dirname(path).? } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-a", std.fs.path.dirname(path).? } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
@@ -232,11 +232,12 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     const point = 20 | (50 << 16);
     try t.expect(PostMessageW(h, 0x204, 2, point) != 0);
     try t.expect(PostMessageW(h, 0x205, 0, point) != 0);
-    for ([_]u16{ '!', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
+    for ([_]u16{ '!', 13, 'x', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
     try t.expect((try editor.wait(io)).success());
     const saved = try tmp.dir.readFileAlloc(io, file, t.allocator, .limited(100));
     defer t.allocator.free(saved);
-    try t.expectEqualStrings("!file", saved);
+    try t.expectEqualStrings("first\r\n  file!\r\n  x", saved);
 }
