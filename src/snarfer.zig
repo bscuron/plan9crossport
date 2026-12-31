@@ -100,7 +100,7 @@ const Clipboard = struct {
 };
 pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     if (args.len > 1 or (args.len == 1 and !std.mem.eql(u8, args[0], "-v"))) return error.Usage;
-    if (@import("builtin").os.tag == .windows) return error.DisplayUnavailable;
+    if (@import("builtin").os.tag == .windows) return @import("winclip.zig").run(io, a, args.len == 1, out);
     var w: Window = undefined;
     try w.openHidden(io, a, env);
     defer w.close();
@@ -122,4 +122,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
             else => {},
         }
     }
+}
+test {
+    _ = @import("winclip.zig");
 }

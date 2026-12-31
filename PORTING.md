@@ -235,7 +235,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/sha1sum.c` | 1 | Partial |
 | `src/cmd/sleep.c` | 1 | Partial |
 | `src/cmd/smugfs` | 16 | Pending |
-| `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers and verbose logging. INCR, large transfers and native macOS clipboard sync pending) |
+| `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. Windows execution, INCR, large transfers and native macOS clipboard sync pending) |
 | `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
 | `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial |
