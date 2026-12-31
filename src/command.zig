@@ -13,6 +13,7 @@ pub const Command = enum {
     units,
     graph,
     hoc,
+    bc,
     dc,
     cal,
     seq,

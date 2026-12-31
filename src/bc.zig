@@ -1,0 +1,425 @@
+// Compile the Plan 9 bc grammar to dc instructions. Both -c and normal
+// execution use the same compiler, including for the bundled math library.
+const std = @import("std");
+const Io = std.Io;
+const Machine = @import("dc.zig").Machine;
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+const Args = []const [:0]const u8;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn digit(c: u8) bool {
+    return std.ascii.isDigit(c) or (c >= 'A' and c <= 'F');
+}
+
+const Lexer = struct {
+    text: Str,
+    fn next(l: *Lexer) !Str {
+        while (true) {
+            l.text = std.mem.trimStart(u8, l.text, " \t\r");
+            if (std.mem.startsWith(u8, l.text, "/*")) {
+                const end = std.mem.find(u8, l.text[2..], "*/") orelse return error.Syntax;
+                l.text = l.text[end + 4 ..];
+            } else if (std.mem.startsWith(u8, l.text, "\\\n")) l.text = l.text[2..] else break;
+        }
+        if (l.text.len == 0) return "";
+        const text = l.text;
+        var i: usize = 1;
+        const c = text[0];
+        if (c == '"') {
+            i = (std.mem.findScalar(u8, text[1..], '"') orelse return error.Syntax) + 2;
+        } else if (std.ascii.isLower(c)) {
+            while (i < text.len and std.ascii.isLower(text[i])) i += 1;
+        } else if (digit(c) or c == '.' or c == '_') {
+            while (i < text.len and digit(text[i])) i += 1;
+            if (c != '.' and i < text.len and text[i] == '.') {
+                i += 1;
+                while (i < text.len and digit(text[i])) i += 1;
+            }
+        } else if (text.len > 1 and ((text[1] == '=' and std.mem.findScalar(u8, "+-*/%^<>=!", c) != null) or (c == text[1] and (c == '+' or c == '-')))) i = 2;
+        l.text = text[i..];
+        return text[0..i];
+    }
+};
+
+const Expr = struct {
+    code: Str,
+    store: ?Str = null,
+    setting: bool = false,
+    assigned: bool = false,
+};
+
+const Compiler = struct {
+    a: Allocator,
+    lexer: Lexer,
+    token: Str = "",
+    emitted: std.ArrayList(u8) = .empty,
+    next_reg: usize,
+    level: usize = 0,
+    loop_level: usize = 0,
+    restore: Str = "",
+    silent: bool,
+    expression_result: bool = false,
+    depth: usize = 0,
+
+    fn join(p: *Compiler, parts: []const Str) !Str {
+        return std.mem.concat(p.a, u8, parts);
+    }
+    fn decimal(p: *Compiler, n: usize) !Str {
+        return std.fmt.allocPrint(p.a, " {d}", .{n});
+    }
+    fn reg(p: *Compiler, n: usize) !Str {
+        return std.fmt.allocPrint(p.a, "<{d}>", .{n});
+    }
+    fn take(p: *Compiler) !Str {
+        const token = p.token;
+        p.token = try p.lexer.next();
+        return token;
+    }
+    fn accept(p: *Compiler, what: Str) !bool {
+        if (!eq(p.token, what)) return false;
+        _ = try p.take();
+        return true;
+    }
+    fn expect(p: *Compiler, what: Str) !void {
+        if (!try p.accept(what)) return error.Syntax;
+    }
+    fn letter(p: *Compiler) !Str {
+        if (p.token.len != 1 or !std.ascii.isLower(p.token[0])) return error.Syntax;
+        return p.take();
+    }
+    fn emit(p: *Compiler, parts: []const Str) !void {
+        for (parts) |part| try p.emitted.appendSlice(p.a, part);
+    }
+    fn tail(p: *Compiler) !bool {
+        return try p.accept(";") or try p.accept("\n");
+    }
+    fn setting(name: Str) ?Expr {
+        if (eq(name, "scale")) return .{ .code = "K", .store = "k", .setting = true };
+        if (eq(name, "ibase") or eq(name, "base")) return .{ .code = "I", .store = "i", .setting = true };
+        if (eq(name, "obase")) return .{ .code = "O", .store = "o", .setting = true };
+        return null;
+    }
+    fn primary(p: *Compiler) anyerror!Expr {
+        const s = try p.take();
+        if (s.len == 0) return error.Syntax;
+        if (eq(s, "(")) {
+            const inner = try p.expr(1);
+            try p.expect(")");
+            return .{ .code = inner.code };
+        }
+        if (eq(s, "-")) return .{ .code = try p.join(&.{ " 0", (try p.expr(3)).code, "-" }) };
+        if (eq(s, ".")) return .{ .code = "l." };
+        if (eq(s, "?")) return .{ .code = "?" };
+        if (eq(s, "~")) return .{ .code = try p.join(&.{ "L", try p.letter() }) };
+        if (digit(s[0]) or s[0] == '.' or s[0] == '_') return .{ .code = try p.join(&.{ " ", s, " " }) };
+        if (try p.accept("(")) {
+            if (eq(s, "scale") or eq(s, "sqrt") or eq(s, "length")) {
+                const arg = try p.expr(1);
+                try p.expect(")");
+                return .{ .code = try p.join(&.{ arg.code, if (eq(s, "scale")) "X" else if (eq(s, "sqrt")) "v" else "Z" }) };
+            }
+            if (s.len != 1 or !std.ascii.isLower(s[0])) return error.Syntax;
+            var args: std.ArrayList(u8) = .empty;
+            if (!try p.accept(")")) {
+                while (true) {
+                    try args.appendSlice(p.a, (try p.expr(1)).code);
+                    if (!try p.accept(",")) break;
+                }
+                try p.expect(")");
+            }
+            return .{ .code = try p.join(&.{ args.items, "l", try p.reg(s[0] - 'a' + 1), "x" }) };
+        }
+        if (setting(s)) |e| return e;
+        if (s.len != 1 or !std.ascii.isLower(s[0])) return error.Syntax;
+        if (try p.accept("[")) {
+            const register = try p.reg(s[0] - 'a' + 221);
+            if (try p.accept("]")) return .{ .code = try p.join(&.{ "l", register }) };
+            const index = (try p.expr(1)).code;
+            try p.expect("]");
+            return .{ .code = try p.join(&.{ index, ";", register }), .store = try p.join(&.{ index, ":", register }) };
+        }
+        return .{ .code = try p.join(&.{ "l", s }), .store = try p.join(&.{ "s", s }) };
+    }
+
+    fn increment(p: *Compiler) !?Str {
+        if (try p.accept("++")) return "1+";
+        if (try p.accept("--")) return "1-";
+        return null;
+    }
+    fn precedence(op: Str) u8 {
+        if (eq(op, "=") or (op.len == 2 and op[1] == '=' and std.mem.findScalar(u8, "+-*/%^", op[0]) != null)) return 1;
+        if (eq(op, "+") or eq(op, "-")) return 2;
+        if (eq(op, "*") or eq(op, "/") or eq(op, "%")) return 3;
+        if (eq(op, "^")) return 4;
+        return 0;
+    }
+    fn expr(p: *Compiler, min: u8) anyerror!Expr {
+        if (p.depth >= 100) return error.Syntax;
+        p.depth += 1;
+        defer p.depth -= 1;
+        const pre = try p.increment();
+        var left = try p.primary();
+        if (pre) |op| left = .{ .code = try p.join(&.{ left.code, op, "d", left.store orelse return error.Syntax }) } else if (try p.increment()) |op| left = .{ .code = try p.join(&.{ left.code, "d", op, left.store orelse return error.Syntax }) };
+        while (precedence(p.token) >= min) {
+            const op = try p.take();
+            const level = precedence(op);
+            const right = try p.expr(if (level == 1 or level == 4) level else level + 1);
+            if (level == 1) {
+                const dest = left.store orelse return error.Syntax;
+                const value = if (op.len == 1) right.code else try p.join(&.{ left.code, right.code, op[0..1] });
+                left = .{ .code = try p.join(&.{ value, if (left.setting) "" else "d", dest }), .assigned = true, .setting = left.setting };
+            } else left = .{ .code = try p.join(&.{ left.code, right.code, op }) };
+        }
+        return left;
+    }
+
+    fn condition(p: *Compiler) !Str {
+        const lhs = (try p.expr(1)).code;
+        const ops = [_]Str{ "==", "<", ">", "!=", ">=", "<=" };
+        const dc_ops = [_]Str{ "=", ">", "<", "!=", "!>", "!<" };
+        for (ops, dc_ops) |op, dc_op| if (try p.accept(op)) return p.join(&.{ lhs, (try p.expr(1)).code, dc_op });
+        return p.join(&.{ lhs, " 0!=" });
+    }
+    fn control(p: *Compiler, kind: Str) !Str {
+        try p.expect("(");
+        const counted = eq(kind, "for");
+        const loop = !eq(kind, "if");
+        var initial: Str = "";
+        if (counted) {
+            initial = try p.join(&.{ (try p.expr(1)).code, "s." });
+            try p.expect(";");
+        }
+        if (p.next_reg > 220) return error.Syntax;
+        const register = try p.reg(p.next_reg);
+        p.next_reg += 1;
+        const test_code = try p.join(&.{ try p.condition(), register });
+        var update: Str = "";
+        if (counted) {
+            try p.expect(";");
+            update = try p.join(&.{ (try p.expr(1)).code, "s." });
+        }
+        try p.expect(")");
+        const outer = p.loop_level;
+        if (loop) p.loop_level = p.level;
+        p.level += 1;
+        const body = try p.statement(false);
+        p.level -= 1;
+        p.loop_level = outer;
+        try p.emit(&.{ "[", body, update, if (loop) test_code else "", "]s", register, "\n" });
+        return p.join(&.{ initial, test_code, " " });
+    }
+    fn block(p: *Compiler) anyerror!Str {
+        var body: std.ArrayList(u8) = .empty;
+        while (!try p.accept("}")) {
+            if (try p.tail()) continue;
+            if (p.token.len == 0) return error.Syntax;
+            try body.appendSlice(p.a, try p.statement(false));
+            if (!eq(p.token, "}") and !try p.tail()) return error.Syntax;
+        }
+        return body.items;
+    }
+    fn statement(p: *Compiler, top: bool) anyerror!Str {
+        if (p.depth >= 100) return error.Syntax;
+        p.depth += 1;
+        defer p.depth -= 1;
+        if (p.token.len == 0 or eq(p.token, ";") or eq(p.token, "\n")) return "";
+        if (try p.accept("{")) return p.block();
+        if (eq(p.token, "for") or eq(p.token, "while") or eq(p.token, "if")) return p.control(try p.take());
+        if (try p.accept("print")) return p.join(&.{ (try p.expr(1)).code, "ps." });
+        if (try p.accept("break")) return p.join(&.{ try p.decimal(p.level - p.loop_level), "Q" });
+        if (try p.accept("return")) {
+            const value = if (eq(p.token, ";") or eq(p.token, "\n") or eq(p.token, "}")) "0" else (try p.expr(1)).code;
+            return p.join(&.{ value, p.restore, try p.decimal(p.level), "Q" });
+        }
+        if (p.token[0] == '"') {
+            const text = try p.take();
+            return p.join(&.{ "[", text[1 .. text.len - 1], "]P" });
+        }
+        const e = try p.expr(1);
+        if (e.assigned) return if (e.setting) e.code else p.join(&.{ e.code, "s." });
+        if (top) p.expression_result = true;
+        if (top and !p.silent) return p.join(&.{ e.code, "ps." });
+        if (!top and p.silent) return p.join(&.{ e.code, "s." });
+        return e.code;
+    }
+
+    fn bind(p: *Compiler, pre: *Str, local: bool) !void {
+        while (true) {
+            var name = try p.letter();
+            if (try p.accept("[")) {
+                try p.expect("]");
+                name = try p.reg(name[0] - 'a' + 221);
+            }
+            pre.* = try p.join(&.{ if (local) "0S" else "S", name, pre.* });
+            p.restore = try p.join(&.{ p.restore, "L", name, "s." });
+            if (!try p.accept(",")) return;
+        }
+    }
+    fn definition(p: *Compiler) !void {
+        const name = try p.letter();
+        const register = try p.reg(name[0] - 'a' + 1);
+        var pre: Str = "";
+        try p.expect("(");
+        if (!eq(p.token, ")")) try p.bind(&pre, false);
+        try p.expect(")");
+        try p.expect("{");
+        while (try p.tail()) {}
+        while (try p.accept("auto")) {
+            try p.bind(&pre, true);
+            while (try p.tail()) {}
+        }
+        p.level = 1;
+        const body = try p.block();
+        try p.emit(&.{ "[", pre, body, p.restore, "0 1Q]s", register, "\n\n" });
+    }
+};
+
+const Session = struct {
+    machine: *Machine,
+    silent: bool = false,
+    compile_only: bool = false,
+    reserved: usize = 128,
+    quit: bool = false,
+
+    fn output(s: *Session, code: Str) !void {
+        if (s.compile_only) try s.machine.out.writeAll(code) else try s.machine.program(code);
+        try s.machine.out.flush();
+    }
+    fn compile(s: *Session, a: Allocator, text: Str) !void {
+        var p = Compiler{ .a = a, .lexer = .{ .text = text }, .silent = s.silent, .next_reg = s.reserved };
+        p.token = try p.lexer.next();
+        while (p.token.len > 0) {
+            if (eq(p.token, "quit")) {
+                s.quit = true;
+                return;
+            }
+            if (try p.accept("define")) {
+                try p.definition();
+                s.reserved = p.next_reg;
+                p.level = 0;
+                p.restore = "";
+            } else {
+                p.expression_result = false;
+                const code = try p.statement(true);
+                if (!try p.tail()) return error.Syntax;
+                try p.emit(&.{ code, if (s.silent and !p.expression_result) "0" else "", "\n" });
+            }
+            try s.output(p.emitted.items);
+            p.emitted.clearRetainingCapacity();
+            p.next_reg = s.reserved;
+        }
+    }
+
+    fn source(s: *Session, input: *Io.Reader, filename: Str) !void {
+        var lineno: usize = 1;
+        while (!s.quit) {
+            var scratch = std.heap.ArenaAllocator.init(s.machine.gpa);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            var code: std.ArrayList(u8) = .empty;
+            var braces: usize = 0;
+            var quoted = false;
+            var comment = false;
+            const first = lineno;
+            while (try input.takeDelimiter('\n')) |line| {
+                lineno += 1;
+                try code.appendSlice(a, line);
+                try code.append(a, '\n');
+                var i: usize = 0;
+                while (i < line.len) : (i += 1) {
+                    if (comment) {
+                        if (std.mem.startsWith(u8, line[i..], "*/")) {
+                            comment = false;
+                            i += 1;
+                        }
+                    } else if (line[i] == '"') quoted = !quoted else if (!quoted) {
+                        if (std.mem.startsWith(u8, line[i..], "/*")) {
+                            comment = true;
+                            i += 1;
+                        } else if (line[i] == '{') braces += 1 else if (line[i] == '}') braces -|= 1;
+                    }
+                }
+                if (braces == 0 and !quoted and !comment and !std.mem.endsWith(u8, line, "\\")) break;
+            }
+            if (code.items.len == 0) return;
+            s.compile(a, code.items) catch |err| switch (err) {
+                error.Syntax => try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ first, filename })),
+                else => return err,
+            };
+        }
+    }
+    fn file(s: *Session, io: Io, path: Str) !void {
+        const f = Io.Dir.cwd().openFile(io, path, .{}) catch {
+            std.debug.print("open {s}: cannot open input file\n", .{path});
+            return;
+        };
+        defer f.close(io);
+        var buf: [16384]u8 = undefined;
+        var input = f.readerStreaming(io, &buf);
+        try s.source(&input.interface, path);
+    }
+};
+
+pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+    var buf: [16384]u8 = undefined;
+    var stdin = Io.File.stdin().readerStreaming(io, &buf);
+    var machine = Machine{ .io = io, .gpa = gpa, .env = env, .stdin = &stdin.interface, .out = out };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine };
+    var mathlib = false;
+    var args = argv;
+    while (args.len != 0 and args[0].len >= 2 and args[0][0] == '-') {
+        const flag = args[0];
+        args = args[1..];
+        if (eq(flag, "--")) break;
+        for (flag[1..]) |c| switch (c) {
+            'c' => s.compile_only = true,
+            's' => s.silent = true,
+            'l' => mathlib = true,
+            else => {
+                std.debug.print("Usage: bc [-l] [-c] [file ...]\n", .{});
+                return 1;
+            },
+        };
+    }
+    if (mathlib) {
+        if (env.get("PLAN9")) |root| {
+            const path = try std.fs.path.join(gpa, &.{ root, "lib", "bclib" });
+            defer gpa.free(path);
+            try s.file(io, path);
+        } else {
+            var in = Io.Reader.fixed(@embedFile("data/bclib"));
+            try s.source(&in, "lib/bclib");
+        }
+    }
+    for (args) |path| {
+        if (s.quit) break;
+        try s.file(io, path);
+    }
+    if (!s.quit) try s.source(&stdin.interface, "");
+    if (s.compile_only) try out.writeByte('q');
+    return 0;
+}
+
+test "bc emits dc code and evaluates recursive functions and the math library" {
+    const gpa = std.testing.allocator;
+    var input = Io.Reader.fixed("");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var machine = Machine{ .io = std.testing.io, .gpa = gpa, .env = &std.process.Environ.Map.init(gpa), .stdin = &input, .out = &out.writer };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine, .compile_only = true };
+    var example = Io.Reader.fixed("x=2; x^3\n");
+    try s.source(&example, "");
+    try std.testing.expectEqualStrings(" 2 dsxs.\nlx 3 ^ps.\n", out.written());
+    s.compile_only = false;
+    var lib = Io.Reader.fixed(@embedFile("data/bclib"));
+    try s.source(&lib, "");
+    var math = Io.Reader.fixed("scale=10; s(1); j(2,1)\nscale=0\ndefine f(x) {\nif(x<=1) return 1\nreturn x*f(x-1)\n}\nf(10)\n");
+    try s.source(&math, "");
+    try std.testing.expectEqualStrings(" 2 dsxs.\nlx 3 ^ps.\n.8414709848\n.1149034849\n3628800\n", out.written());
+}

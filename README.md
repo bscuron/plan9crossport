@@ -87,6 +87,7 @@ are separate processes and require an installation of their own.
 | `graph [options]` | Generate plot instructions from data, including overlays and logarithmic scales |
 | `hoc [file ...] [-e expression]` | Evaluate floating point expressions, functions and control flow |
 | `dc [file]` | Run a reverse Polish desk calculator with decimal scales, registers and macros |
+| `bc [-cls] [file ...]` | Compile arithmetic expressions, loops and functions to dc or execute them with the math library |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |
