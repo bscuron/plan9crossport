@@ -76,26 +76,116 @@ fn append(io: Io, path: Str, data: Str) !void {
     try io.vtable.fileSeekTo(io.userdata, file, try file.length(io));
     try file.writeStreamingAll(io, data);
 }
+fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message) !void {
+    var words = std.mem.tokenizeAny(u8, m.unixheader, " \t\n\r");
+    _ = words.next();
+    const fallback = words.next() orelse "";
+    const addresses = try mailbox.addresses(a, m.field("from"), ", ");
+    defer a.free(addresses);
+    const from = if (addresses.len == 0) fallback else addresses;
+    if (from.len == 0) return out.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, m.raw.len, m.filename });
+    const date = if (m.unixheader.len == 0) m.field("date") else std.mem.trim(u8, words.rest(), " \t\r\n");
+    try out.print("{s:<3} {c}   {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', m.raw.len, date, from, m.field("subject") });
+}
 const Reader = struct {
     io: Io,
     a: Alloc,
     out: *Io.Writer,
     messages: []const Message,
     cur: usize = 0,
+    last_pattern: [255]u8 = undefined,
+    pattern_len: usize = 0,
+
+    const Search = struct {
+        re: @import("regexp.zig").Regex,
+        delimiter: u8,
+        fn matches(search: *const Search, r: *Reader, id: usize) !bool {
+            const m = &r.messages[id - 1];
+            if (search.delimiter == '%') return try search.re.find(m.raw[m.unixheader.len..], 0) != null;
+            var line = Io.Writer.Allocating.init(r.a);
+            defer line.deinit();
+            var numberbuf: [24]u8 = undefined;
+            try summary(r.a, &line.writer, try std.fmt.bufPrint(&numberbuf, "{d}", .{id}), m);
+            return try search.re.find(line.written(), 0) != null;
+        }
+    };
+
+    fn compile(r: *Reader, s: *Str) !Search {
+        const delimiter = s.*[0];
+        s.* = s.*[1..];
+        const end = std.mem.findScalar(u8, s.*, delimiter) orelse s.len;
+        var pattern = s.*[0..end];
+        s.* = s.*[@min(end + 1, s.len)..];
+        if (pattern.len == 0) {
+            pattern = r.last_pattern[0..r.pattern_len];
+        } else {
+            r.pattern_len = @min(pattern.len, r.last_pattern.len);
+            @memcpy(r.last_pattern[0..r.pattern_len], pattern[0..r.pattern_len]);
+        }
+        return .{ .re = try @import("regexp.zig").compile(r.a, pattern, .{}), .delimiter = delimiter };
+    }
+
+    fn address(r: *Reader, s: *Str, default: usize) !usize {
+        const last = r.messages.len;
+        var id = r.cur;
+        var first = true;
+        while (true) {
+            if (s.len != 0 and std.mem.findScalar(u8, "/%?", s.*[0]) != null) {
+                var search = try r.compile(s);
+                defer search.re.deinit();
+                while (true) {
+                    if (search.delimiter == '?') {
+                        if (id <= 1) return error.Search;
+                        id -= 1;
+                    } else {
+                        if (id >= last) return error.Search;
+                        id += 1;
+                    }
+                    if (try search.matches(r, id)) break;
+                }
+            } else if (s.len != 0 and (s.*[0] == '+' or s.*[0] == '-')) {
+                const forward = s.*[0] == '+';
+                s.* = s.*[1..];
+                const n = if (s.len > 0 and std.ascii.isDigit(s.*[0])) (try number(s, id, last)).? else 1;
+                if (forward) {
+                    if (n > last - id) return error.Address;
+                    id += n;
+                } else {
+                    if (n != 0 and n >= id) return error.Address;
+                    id -= n;
+                }
+            } else if (first) {
+                id = try number(s, id, last) orelse default;
+            } else break;
+            first = false;
+            if (id > last) return error.Address;
+            if (s.len == 0 or std.mem.findScalar(u8, "+-/%", s.*[0]) == null) break;
+        }
+        return id;
+    }
     fn command(r: *Reader, input: Str) !bool {
         var s = std.mem.trim(u8, input, " \t\r");
         const last = r.messages.len;
         if (eq(s, "x") or eq(s, "q")) return false;
         if (eq(s, "help")) {
-            try r.out.writeAll("b        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns file   append raw message to file\nw file   store message contents as file\n=        print current message number\nq        exit\n");
+            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns file   append raw message to file\nw file   store message contents as file\n=        print current message number\nq        exit\n");
             return true;
         }
-        var from = if (s.len == 0) r.cur + 1 else try number(&s, r.cur, last) orelse r.cur;
-        var to = from;
-        if (s.len != 0 and s[0] == ',') {
-            if (input[0] == ',') from = 1;
+        const global = s.len != 0 and s[0] == 'g';
+        var search: ?Search = null;
+        defer if (search) |*re| re.re.deinit();
+        if (global) {
             s = s[1..];
-            to = try number(&s, r.cur, last) orelse last;
+            if (s.len != 0 and (s[0] == '/' or s[0] == '%')) search = try r.compile(&s);
+        }
+        const omitted = s.len != 0 and s[0] == ',';
+        var from = if (global) @as(usize, 1) else if (s.len == 0) r.cur + 1 else try r.address(&s, r.cur);
+        var to = if (global) last else from;
+        if (!global and s.len != 0 and s[0] == ',') {
+            if (from == 0 or omitted) from = 1;
+            s = s[1..];
+            to = try r.address(&s, last);
+            if (to < from) return error.NullRange;
         }
         var mpart: Str = "";
         while (s.len >= 2 and s[0] == '.' and std.ascii.isDigit(s[1])) {
@@ -105,6 +195,7 @@ const Reader = struct {
             mpart = try std.mem.concat(r.a, u8, &.{ mpart, start[0 .. start.len - s.len] });
         }
         s = std.mem.trimStart(u8, s, " \t");
+        if (s.len > 1 and !std.ascii.isWhitespace(s[1])) return error.IllegalCommand;
         const op = if (s.len == 0) 'p' else s[0];
         if (op == 'b') {
             from = @max(1, from);
@@ -114,8 +205,10 @@ const Reader = struct {
             try r.out.writeAll("0\n");
             return true;
         }
+        if (global and last == 0) return true;
         if (from == 0 or to < from or to > last) return error.Address;
         for (from..to + 1) |id| {
+            if (search) |*pattern| if (!try pattern.matches(r, id)) continue;
             var m = &r.messages[id - 1];
             var parts = std.mem.tokenizeScalar(u8, mpart, '.');
             while (parts.next()) |key| {
@@ -127,7 +220,10 @@ const Reader = struct {
             switch (op) {
                 '=' => try r.out.print("{d}\n", .{id}),
                 'H' => try header(r.a, m, label, r.out),
-                'h', 'b' => try r.out.print("{s:<3} {c}   {d:>6}  {s} {s} {s}\n", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', m.raw.len, m.field("date"), m.field("from"), m.field("subject") }),
+                'h', 'b' => {
+                    try summary(r.a, r.out, label, m);
+                    try r.out.writeByte('\n');
+                },
                 'p' => try print(r.a, m, r.out),
                 'P' => try r.out.writeAll(m.raw),
                 's', 'w' => {
@@ -160,7 +256,10 @@ const Reader = struct {
             if (in.bufferedLen() != 0) in.toss(1) else if (n == 0) return;
             if (!(r.command(line.written()) catch |err| {
                 try r.out.writeAll(switch (err) {
-                    error.Address => "!address\n",
+                    error.Address, error.Overflow => "!address\n",
+                    error.NullRange => "!null address range\n",
+                    error.Search => "!search\n",
+                    error.InvalidPattern, error.TooManyGroups => "!badly formed regular expression\n",
                     error.IllegalCommand => "!illegal command\n",
                     error.MissingFilename => "!missing filename\n",
                     else => return err,
