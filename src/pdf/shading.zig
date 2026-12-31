@@ -15,11 +15,74 @@ fn numbers(list: Str, dst: []f64) !void {
     if (it.next() != null) return error.InvalidShading;
 }
 
+// Type 0 functions used by axial/radial shadings have one input.
+// Consecutive components are packed most significant bit first, without
+// alignment between samples (including 12-bit channels).
+const Samples = struct {
+    data: Str,
+    count: usize,
+    bits: u8,
+    max: f64,
+    encode: [2]f64,
+    decode: [8]f64,
+
+    fn parse(p: anytype, source: Str, f: *const Function) !Samples {
+        const obj = p.doc.objects.get(pdf.ref(source) orelse return error.MissingStream) orelse return error.MissingStream;
+        const dict = obj.value;
+        const order = p.doc.resolve(get(dict, "/Order"));
+        if (order.len != 0 and !eq(order, "1")) return error.UnsupportedShadingFunction;
+        var sizes = pdf.Lexer.array(p.doc.resolve(get(dict, "/Size")));
+        const count = try std.fmt.parseInt(usize, sizes.next() orelse return error.InvalidShading, 10);
+        if (count == 0 or count > 1 << 24 or sizes.next() != null) return error.InvalidShading;
+        const bits = try std.fmt.parseInt(u8, p.doc.resolve(get(dict, "/BitsPerSample")), 10);
+        switch (bits) {
+            1, 2, 4, 8, 12, 16, 24, 32 => {},
+            else => return error.InvalidSampleDepth,
+        }
+        const data = try obj.contents(p.a);
+        if (data.len < (count * f.count * bits + 7) / 8) return error.TruncatedSamples;
+        var samples = Samples{
+            .data = data,
+            .count = count,
+            .bits = bits,
+            .max = @floatFromInt((@as(u64, 1) << @intCast(bits)) - 1),
+            .encode = .{ 0, @floatFromInt(count - 1) },
+            .decode = f.limits,
+        };
+        const encode = p.doc.resolve(get(dict, "/Encode"));
+        const decode = p.doc.resolve(get(dict, "/Decode"));
+        if (encode.len != 0) try numbers(encode, &samples.encode);
+        if (decode.len != 0) try numbers(decode, samples.decode[0 .. f.count * 2]);
+        return samples;
+    }
+    fn value(s: *const Samples, index: usize) f64 {
+        const start = index * s.bits;
+        const end = start + s.bits;
+        var packed_value: u64 = 0;
+        for (s.data[start / 8 .. (end + 7) / 8]) |b| packed_value = (packed_value << 8) | b;
+        const shift: u6 = @intCast((8 - end % 8) % 8);
+        const mask = (@as(u64, 1) << @intCast(s.bits)) - 1;
+        return @as(f64, @floatFromInt((packed_value >> shift) & mask)) / s.max;
+    }
+    fn eval(s: *const Samples, t: f64, result: []f64) void {
+        const position = std.math.clamp(s.encode[0] + t * (s.encode[1] - s.encode[0]), 0, @as(f64, @floatFromInt(s.count - 1)));
+        const i: usize = @intFromFloat(position);
+        const j = @min(i + 1, s.count - 1);
+        const mix = position - @floor(position);
+        for (result, 0..) |*dest, k| {
+            const a = s.value(i * result.len + k);
+            const b = s.value(j * result.len + k);
+            dest.* = s.decode[k * 2] + (a + mix * (b - a)) * (s.decode[k * 2 + 1] - s.decode[k * 2]);
+        }
+    }
+};
+
 const Function = struct {
     count: usize,
     domain: [2]f64 = .{ 0, 1 },
     limits: [8]f64 = .{ 0, 1, 0, 1, 0, 1, 0, 1 },
     kind: union(enum) {
+        samples: Samples,
         power: struct { from: Color, to: Color, exponent: f64 },
         stitch: []const Part,
     },
@@ -28,10 +91,11 @@ const Function = struct {
         encode: [2]f64,
         child: *Function,
     };
-    fn parse(p: anytype, dict: Str, n: usize, depth: usize) anyerror!*Function {
+    fn parse(p: anytype, reference: Str, n: usize, depth: usize) anyerror!*Function {
         if (depth >= 8 or p.remaining.* == 0) return error.ShadingTooComplex;
         p.remaining.* -= 1;
         const doc = p.doc;
+        const dict = doc.resolve(reference);
         const f = try p.a.create(Function);
         f.* = .{ .count = n, .kind = undefined };
         const domain = doc.resolve(get(dict, "/Domain"));
@@ -41,7 +105,10 @@ const Function = struct {
         if (limits.len != 0) try numbers(limits, f.limits[0 .. n * 2]);
         for (0..n) |i| if (f.limits[2 * i] > f.limits[2 * i + 1]) return error.InvalidShading;
         const kind = get(dict, "/FunctionType");
-        if (eq(kind, "2")) {
+        if (eq(kind, "0")) {
+            if (limits.len == 0 or domain.len == 0) return error.InvalidShading;
+            f.kind = .{ .samples = try Samples.parse(p, reference, f) };
+        } else if (eq(kind, "2")) {
             var from: Color = @splat(0);
             var to: Color = @splat(1);
             const c0 = doc.resolve(get(dict, "/C0"));
@@ -61,7 +128,7 @@ const Function = struct {
                 try pieces.append(p.a, .{
                     .end = end,
                     .encode = .{ try pdf.num(encode.next() orelse return error.InvalidShading), try pdf.num(encode.next() orelse return error.InvalidShading) },
-                    .child = try parse(p, doc.resolve(source), n, depth + 1),
+                    .child = try parse(p, source, n, depth + 1),
                 });
                 previous = end;
             }
@@ -75,6 +142,7 @@ const Function = struct {
         const x = std.math.clamp(input, f.domain[0], f.domain[1]);
         var result: Color = @splat(0);
         switch (f.kind) {
+            .samples => |*samples| samples.eval((x - f.domain[0]) / (f.domain[1] - f.domain[0]), result[0..f.count]),
             .power => |power| {
                 const t = if (power.exponent == 1) x else std.math.pow(f64, x, power.exponent);
                 if (!std.math.isFinite(t)) return error.InvalidShading;
@@ -205,13 +273,14 @@ pub fn paint(p: anytype, key: Str) !void {
         }
         if (l.next() != null) return error.InvalidShading;
     }
-    const function = doc.resolve(get(dict, "/Function"));
+    const source = get(dict, "/Function");
+    const function = doc.resolve(source);
     if (pdf.starts(function, "[")) {
         g.separate = true;
         var l = pdf.Lexer.array(function);
-        for (g.functions[0..n]) |*f| f.* = try Function.parse(p, doc.resolve(l.value() orelse return error.InvalidShading), 1, 0);
+        for (g.functions[0..n]) |*f| f.* = try Function.parse(p, l.value() orelse return error.InvalidShading, 1, 0);
         if (l.next() != null) return error.InvalidShading;
-    } else g.functions[0] = try Function.parse(p, function, n, 0);
+    } else g.functions[0] = try Function.parse(p, source, n, 0);
     const m = p.state.ctm;
     const det = m.a * m.d - m.b * m.c;
     if (!std.math.isFinite(det)) return error.InvalidMatrix;
