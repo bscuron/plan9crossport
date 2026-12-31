@@ -54,3 +54,6 @@ test "$(cat "$PLAN9/lp/queue/ps/LOCK")" = "testhost 123"
 grep -q '^showpage$' "$PLAN9/result"
 test "$(wc -c < "$PLAN9/result")" -gt 1000
 test -z "$("$nine" lp -q -dps)"
+printf 'one\ntwo\n' | "$nine" lp -d stream -p ppost -l1 -fCourier.12 -r > "$PLAN9/text"
+grep -q '/pointsize 12 def' "$PLAN9/text"
+test "$(grep '^%%Page:' "$PLAN9/text" | head -1)" = '%%Page: 2 2'

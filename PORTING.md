@@ -192,7 +192,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/lex` | 8 | Partial (C scanner output with NFA tables. REJECT, variable trailing context, legacy internals and diagnostics pending) |
 | `src/cmd/listen1.c` | 1 | Pending |
 | `src/cmd/look.c` | 1 | Partial |
-| `src/cmd/lp` | 8 | Partial (local FIFO queue, query, cancellation, direct output, noproc, PostScript and tr2post processing. lpsend and lpdsend support TCP submission and queue operations using unprivileged source ports. lpdaemon accepts local generic queue requests up to 256 MiB per connection. LOCK uses an exclusive owner file, psdev drains the FIFO synchronously. Background monitoring, process-group signaling and advanced filters pending) |
+| `src/cmd/lp` | 8 | Partial (local FIFO queue, query, cancellation, direct output, noproc, PostScript, text and tr2post processing. lpsend and lpdsend support TCP submission and queue operations using unprivileged source ports. lpdaemon accepts local generic queue requests up to 256 MiB per connection. LOCK uses an exclusive owner file, psdev drains the FIFO synchronously. Background monitoring, process-group signaling and advanced filters pending) |
 | `src/cmd/ls.c` | 1 | Partial (Windows owner and permission mappings incomplete, Unix names from local account files only) |
 | `src/cmd/map` | 50 | Partial (route, mapd with 40 projections, grids, tracks and indexed data. map feature wrapper and track symbols. mapdemo, MAPPROG, some clipping and syntax cases pending) |
 | `src/cmd/md5sum.c` | 1 | Partial |
@@ -215,7 +215,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
 | `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout. Windows, pause, server mode, non-ASCII glyphs and pixel parity pending) |
 | `src/cmd/plumb` | 7 | Partial (sender and foreground plumber, dynamic rules, process launch and flush pending) |
-| `src/cmd/postscript` | 86 | Partial (psdownload and psfonts support document comments, resident lists and map files. Trailer scans buffer in memory. tr2post supports fonts, charlib, drawings, picture inclusion, page lists and setup options. Legacy postreverse, hardcopy, printfont and psencoding available. text2post, miscellaneous converters and diagnostics pending) |
+| `src/cmd/postscript` | 86 | Partial (psdownload and psfonts support document comments, resident lists and map files. Trailer scans buffer in memory. tr2post supports fonts, charlib, drawings, picture inclusion, page lists and setup options. Legacy postreverse, hardcopy, printfont, psencoding, text2post, laserbar, ibmfont and macfont available. Miscellaneous converters and diagnostics pending) |
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Partial (offscreen letter pages, Times fonts, drawing primitives, magnification, offsets and split views. Interactive controls, tracking, custom fonts and MAP files pending) |
