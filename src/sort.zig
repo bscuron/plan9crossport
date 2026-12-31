@@ -270,6 +270,7 @@ const Options = struct {
     sep: ?Str = null,
     output: ?Str = null,
     tmp: Str,
+    explicit_tmp: bool = false,
     limit: usize = 500000,
 
     fn newField(o: *Options, a: Allocator) !void {
@@ -326,7 +327,10 @@ const Options = struct {
                             break :blk v;
                         };
                         switch (c) {
-                            'T' => o.tmp = value,
+                            'T' => {
+                                o.tmp = value;
+                                o.explicit_tmp = true;
+                            },
                             'o' => o.output = value,
                             'l' => o.limit = @max(1, try std.fmt.parseInt(usize, value, 10)),
                             't' => {
@@ -533,16 +537,45 @@ const Sorter = struct {
         }
     }
 
+    fn createTemp(s: *Sorter) !void {
+        const dir = s.o.tmp;
+        if (s.o.explicit_tmp and dir.len >= 80) {
+            std.debug.print("temp file directory name is too long: {f}\n", .{utf.fmtString(dir)});
+            return error.Reported;
+        }
+        const pid = switch (@import("builtin").os.tag) {
+            .windows => std.os.windows.GetCurrentProcessId(),
+            .linux => std.os.linux.getpid(),
+            else => std.c.getpid(),
+        };
+        // Preserve the name in sort.c's diagnostics. On collision use a
+        // fresh name and never truncate or unlink another process's file.
+        for (0..2) |attempt| {
+            const path = if (attempt == 0)
+                try std.fmt.allocPrint(s.alloc, "{s}/sort.{d:0>4}.0000", .{ dir, @as(u32, @intCast(@mod(pid, 10000))) })
+            else blk: {
+                var random: [16]u8 = undefined;
+                s.io.random(&random);
+                break :blk try std.fmt.allocPrint(s.alloc, "{s}/sort-{x}.tmp", .{ dir, random });
+            };
+            s.temp = Io.Dir.cwd().createFile(s.io, path, .{
+                .read = true,
+                .exclusive = true,
+                .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+            }) catch |err| {
+                defer s.alloc.free(path);
+                if (err == error.PathAlreadyExists and attempt == 0) continue;
+                return reject("create {f}: {s}", .{ utf.fmtString(path), @import("metadata.zig").errorText(err) });
+            };
+            s.path = path;
+            return;
+        }
+        unreachable;
+    }
+
     fn spill(s: *Sorter) !void {
         if (s.lines.items.len == 0) return;
-        if (s.temp == null) {
-            var random: [16]u8 = undefined;
-            s.io.random(&random);
-            const path = try std.fmt.allocPrint(s.alloc, "{s}/sort-{x}.tmp", .{ s.o.tmp, random });
-            errdefer s.alloc.free(path);
-            s.temp = try Io.Dir.cwd().createFile(s.io, path, .{ .read = true, .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
-            s.path = path;
-        }
+        if (s.temp == null) try s.createTemp();
         const start = if (s.runs.items.len == 0) 0 else s.runs.items[s.runs.items.len - 1].end;
         var buf: [16384]u8 = undefined;
         var writer = s.temp.?.writer(s.io, &buf);
@@ -552,7 +585,8 @@ const Sorter = struct {
         try writer.interface.flush();
         try s.runs.append(s.alloc, .{ .start = start, .end = writer.logicalPos() });
         s.lines.clearRetainingCapacity();
-        _ = s.arena.reset(.retain_capacity);
+        // Avoid retaining two whole runs while alternating arenas.
+        _ = s.arena.reset(.{ .retain_with_limit = 64 * 1024 });
     }
 
     // As in sort.c, merge the earliest ten runs and enqueue their
@@ -620,12 +654,17 @@ const Sorter = struct {
     fn input(s: *Sorter, r: *Io.Reader) !bool {
         var prev: List = .empty;
         defer prev.deinit(s.alloc);
+        // sort.c builds the next line's key before trying the first
+        // spill. Keep it alive while resetting the previous run's arena.
+        var next = std.heap.ArenaAllocator.init(s.alloc);
+        defer next.deinit();
         while (true) {
-            if (!s.o.check and s.lines.items.len >= s.o.limit) {
-                _ = r.peekByte() catch |err| if (err == error.EndOfStream) break else return err;
+            const full = !s.o.check and s.lines.items.len >= s.o.limit;
+            const line = try Line.read(r, if (full) next.allocator() else s.arena.allocator(), s.o) orelse break;
+            if (full) {
                 try s.spill();
+                std.mem.swap(std.heap.ArenaAllocator, &s.arena, &next);
             }
-            const line = try Line.read(r, s.arena.allocator(), s.o) orelse break;
             if (!s.o.check) {
                 try s.lines.append(s.alloc, line);
                 continue;
@@ -676,7 +715,11 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
         };
         defer if (!stdin) file.close(io);
         var reader = file.readerStreaming(io, &buf);
-        if (!try sorter.input(&reader.interface)) {
+        const ordered = sorter.input(&reader.interface) catch |err| {
+            if (err == error.Reported) return 1;
+            return err;
+        };
+        if (!ordered) {
             std.debug.print("sort: -c file not in sort\n", .{});
             return 1;
         }

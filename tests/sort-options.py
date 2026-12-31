@@ -9,10 +9,17 @@ reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin/sort"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 
-def check(*options, data=b"B 2\nA 1\nC 3\n"):
+def check(*options, data=b"B 2\nA 1\nC 3\n", cwd=None):
     def run(*command):
-        result = subprocess.run([*command, *options], input=data, capture_output=True, timeout=20)
-        return result.returncode, result.stdout, result.stderr
+        with subprocess.Popen([*command, *options], cwd=cwd, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                out, err = proc.communicate(data, timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+            name = f"/sort.{proc.pid % 10000:04d}.0000".encode()
+            return proc.returncode, out, err.replace(name, b"/sort.PID.0000")
 
     expected = run(reference)
     for cmd in ((nine, "sort"), (nine.with_name("sort"),)):
@@ -52,6 +59,31 @@ for options in (
     ["-ng"], ["-k1,"], ["-l100"], ["-t:", "-k2,2"],
 ):
     check("-v", *options, data="Åæ 2\nZy 3\n-0.04 apple\n2e3 may\nmar 5\n".encode())
+
+# sort tests the directory on the first spill, after reading the next
+# line and before creating the output. Keep even relative names isolated.
+with tempfile.TemporaryDirectory() as tmp:
+    file = Path(tmp) / "file"
+    file.write_bytes(b"keep")
+    for directory in ("missing", "file", "a" * 79, "a" * 80, "é" * 40):
+        check("-T", directory, "-l1", "-v", "-o", "out", cwd=tmp, data=b"b\na")
+        check("-T", directory, "-l1", cwd=tmp, data=b"one\n")
+        assert list(Path(tmp).iterdir()) == [file]
+    check("-T", ".", "-l1", "-o", "missing/out", cwd=tmp)
+    assert list(Path(tmp).iterdir()) == [file]
+    assert file.read_bytes() == b"keep"
+
+    # Only run the port here. The C implementation overwrites collisions.
+    for cmd in ((nine, "sort"), (nine.with_name("sort"),)):
+        with subprocess.Popen([*cmd, "-T", ".", "-l1"], cwd=tmp, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            collision = Path(tmp) / f"sort.{proc.pid % 10000:04d}.0000"
+            collision.write_bytes(b"keep")
+            out, err = proc.communicate(b"b\na\n", timeout=20)
+            assert (proc.returncode, out, err) == (0, b"a\nb\n", b"")
+            assert collision.read_bytes() == b"keep"
+            collision.unlink()
+            assert list(Path(tmp).iterdir()) == [file]
 
 # Run counts just before and after the ten-way merge boundary, including
 # more than one pass. Duplicate-selected keys expose cursor ordering.
