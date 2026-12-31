@@ -317,3 +317,93 @@ test "compressed image round trip across dictionary and block boundaries" {
     try std.testing.expectEqual(im.r, result.r);
     try std.testing.expectEqualSlices(u8, im.data, result.data);
 }
+
+pub const Op = enum(u4) { clear, DoutS, SoutD, SxorD, DinS, D, DatopS, DoverS, SinD, SatopD, S, SoverD };
+fn div255(x: u32) u32 {
+    const t = x + 128;
+    return (t + (t >> 8)) >> 8;
+}
+/// Source and destination contain premultiplied RGBA components.
+pub fn composite(src: u32, dst: u32, coverage: u8, op: Op) u32 {
+    const m: u32 = coverage;
+    const sa = div255(m * (src & 255));
+    const da = dst & 255;
+    const fs = switch (op) {
+        .SinD, .SatopD => div255(m * da),
+        .SoutD, .SxorD, .DatopS, .DoverS => div255(m * (255 - da)),
+        .S, .SoverD => m,
+        else => 0,
+    };
+    const fd: u32 = switch (op) {
+        .DinS, .DatopS => sa,
+        .DoutS, .SxorD, .SatopD, .SoverD => 255 - sa,
+        .D, .DoverS => 255,
+        else => 0,
+    };
+    var result: u32 = 0;
+    inline for (.{ 0, 8, 16, 24 }) |shift| {
+        result |= @as(u32, @min(255, div255(fs * ((src >> shift) & 255) + fd * ((dst >> shift) & 255)))) << shift;
+    }
+    return result;
+}
+fn sample(im: Image, pt: P) ?u32 {
+    if (!draw.ptinrect(pt, im.clipr)) return null;
+    const p = if (im.repl) draw.drawrepl(im.r, pt) else pt;
+    if (!draw.ptinrect(p, im.r)) return null;
+    return im.rgba(p);
+}
+fn alphaChannel(chan: u32) bool {
+    var desc = chan;
+    while (desc != 0) : (desc >>= 8) if ((desc >> 4) & 15 == 4) return true;
+    return false;
+}
+/// A simultaneous draw must sample the old pixels even when a mask, source
+/// and destination use the same storage.
+pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, op: Op) !void {
+    var r = rect;
+    if (op == .D or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
+    var src = source;
+    var stencil = mask;
+    const alias = src.data.ptr == dst.data.ptr or (stencil != null and stencil.?.data.ptr == dst.data.ptr);
+    const saved = if (alias) try dst.a.dupe(u8, dst.data) else null;
+    defer if (saved) |bytes| dst.a.free(bytes);
+    if (saved) |bytes| {
+        if (src.data.ptr == dst.data.ptr) src.data = bytes;
+        if (stencil) |*m| if (m.data.ptr == dst.data.ptr) {
+            m.data = bytes;
+        };
+    }
+    const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
+    var y = r.min.y;
+    while (y < r.max.y) : (y += 1) {
+        var x = r.min.x;
+        while (x < r.max.x) : (x += 1) {
+            const p = draw.Pt(x, y);
+            const delta = draw.subpt(p, rect.min);
+            const s = sample(src, draw.addpt(sp, delta)) orelse continue;
+            const coverage: u8 = if (stencil) |m| blk: {
+                const v = sample(m, draw.addpt(mp, delta)) orelse continue;
+                break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
+            } else 255;
+            const color = composite(s, dst.rgba(p), coverage, op);
+            dst.put(p, encode(dst.chan, color));
+        }
+    }
+}
+
+test "all twelve compositing operations match libmemdraw at partial coverage" {
+    const expected = [_]u32{ 0x00000000, 0x0a283a58, 0x19100825, 0x2438427c, 0x040f1620, 0x0e375078, 0x1d1e1d45, 0x2747589d, 0x170e0721, 0x21364178, 0x301d0e45, 0x3a45499d };
+    for (expected, 0..) |color, i| try std.testing.expectEqual(color, composite(0x5a371b82, 0x0e375078, 136, @fromBackingInt(@intCast(i))));
+}
+test "clipped self-copy uses simultaneous input and repeated masks" {
+    var im = try Image.init(std.testing.allocator, draw.Rect(0, 0, 6, 1), draw.GREY8);
+    defer im.deinit();
+    @memcpy(im.data, "abcdef");
+    var m = try Image.init(std.testing.allocator, draw.Rect(0, 0, 2, 1), draw.GREY1);
+    defer m.deinit();
+    m.repl = true;
+    m.clipr = im.r;
+    m.put(draw.ZP, 1);
+    try memimagedraw(im, draw.Rect(1, 0, 7, 1), im, draw.ZP, m, draw.ZP, .SoverD);
+    try std.testing.expectEqualStrings("aaccee", im.data);
+}

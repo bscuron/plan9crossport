@@ -93,7 +93,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
 | `bin/unmount` | 1 | Pending |
 | `bin/upas` | 6 | Pending |
-| `bin/venti` | 1 | Pending |
+| `bin/venti` | 1 | Partial (nested command installation) |
 | `bin/vmount` | 1 | Pending |
 | `bin/vwhois` | 1 | Partial (plumb to seemail) |
 | `bin/web` | 1 | Partial (one browser executable, file URLs and remote flags. Windows uses Explorer) |
@@ -209,7 +209,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
-| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP and troff streams, reversal, resolution and native tr2post text and drawings. Embedded pictures, PostScript setup transforms, general PostScript, PDF, DVI, other formats and interactive viewing pending) |
+| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP and troff streams, reversal, resolution native tr2post text and drawings, unencrypted PDF page trees and text including FlateDecode. Embedded pictures, PostScript setup transforms, general PostScript, PDF graphics and advanced fonts, DVI, other formats and interactive viewing pending) |
 | `src/cmd/paint` | 3 | Pending |
 | `src/cmd/pbd.c` | 1 | Pending |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
@@ -264,7 +264,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Pending |
 | `src/cmd/vbackup` | 28 | Pending |
-| `src/cmd/venti` | 90 | Pending |
+| `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot) |
 | `src/cmd/wc.c` | 1 | Partial |
 | `src/cmd/xd.c` | 1 | Partial |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
@@ -284,14 +284,14 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti and NFS wire integration pending) |
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap font loading and glyph rendering, display protocol pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
-| `src/libframe` | 11 | Pending |
+| `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Pending |
 | `src/libip` | 25 | Partial (IP and Ethernet parsing, masks, protocol sums. Interface APIs and legacy syntax pending) |
 | `src/libmach` | 74 | Pending |
-| `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion and compressed image I/O) |
-| `src/libmemlayer` | 13 | Pending |
+| `src/libmemdraw` | 29 | Partial (packed pixels, channel conversion, compressed image I/O, twelve compositing operations, masks, clipping and replication. Vector primitives pending) |
+| `src/libmemlayer` | 13 | Partial (saved backgrounds, stacking, origin changes, hit testing and repaint. Refresh callbacks pending) |
 | `src/libmp` | 38 | Pending |
 | `src/libmux` | 6 | Pending |
 | `src/libndb` | 23 | Partial (tuple parser, relative includes, lookup, subnet inheritance, index writer. Linear scans, no DNS resolver or index reader) |

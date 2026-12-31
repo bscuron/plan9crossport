@@ -76,7 +76,7 @@ fn document(a: Alloc, options: Options, bytes: Str, name: Str, out: *Io.Writer) 
         if (options.reverse) try native(a, rendered.written(), true, out);
         return;
     }
-    if (starts(bytes, "%PDF-")) return error.UnsupportedPdf;
+    if (starts(bytes, "%PDF-")) return @import("pdf/render.zig").render(a, bytes, options.ppi orelse 100, options.exact, options.reverse, out);
     if (options.ppi != null) return error.ResolutionOnGraphics;
     const opts: ppm.Options = .{ .chan = draw.RGB24 };
     var image = if (starts(bytes, "\x89PNG\r\n\x1a\n"))

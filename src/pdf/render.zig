@@ -1,0 +1,265 @@
+// Native interpreter for PDF page-description streams. Font widths are in
+// thousandths of an em, text matrices use points, and Raster uses tenths of pt.
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+const pdf = @import("document.zig");
+const Lexer = pdf.Lexer;
+const get = pdf.get;
+const eq = pdf.eq;
+const num = pdf.num;
+const dpost = @import("../postscript/dpost.zig");
+const Raster = @import("../raster.zig").Raster;
+const mem = @import("../memdraw.zig");
+const draw = @import("../draw.zig");
+const plot = @import("../plot/canvas.zig");
+const XY = plot.XY;
+fn real(n: anytype) f64 {
+    return @floatFromInt(n);
+}
+fn numbers(comptime n: usize, s: Str) ![n]f64 {
+    var l = Lexer.array(s);
+    var values: [n]f64 = undefined;
+    for (&values) |*v| v.* = try num(l.next() orelse return error.MissingNumber);
+    return values;
+}
+const Matrix = struct {
+    a: f64 = 1,
+    b: f64 = 0,
+    c: f64 = 0,
+    d: f64 = 1,
+    e: f64 = 0,
+    f: f64 = 0,
+    fn point(m: Matrix, x: f64, y: f64) XY {
+        return .{ .x = m.a * x + m.c * y + m.e, .y = m.b * x + m.d * y + m.f };
+    }
+    fn translate(m: *Matrix, x: f64, y: f64) void {
+        const p = m.point(x, y);
+        m.e = p.x;
+        m.f = p.y;
+    }
+    fn concat(m: Matrix, n: Matrix) Matrix {
+        const p = m.point(n.e, n.f);
+        return .{ .a = m.a * n.a + m.c * n.b, .b = m.b * n.a + m.d * n.b, .c = m.a * n.c + m.c * n.d, .d = m.b * n.c + m.d * n.d, .e = p.x, .f = p.y };
+    }
+    fn parse(args: []const Str) !Matrix {
+        if (args.len < 6) return error.MissingMatrix;
+        return .{ .a = try num(args[0]), .b = try num(args[1]), .c = try num(args[2]), .d = try num(args[3]), .e = try num(args[4]), .f = try num(args[5]) };
+    }
+};
+const Font = struct {
+    face: Str = "R",
+    widths: [256]f64 = @splat(0.5),
+    fn load(doc: *const pdf.Document, resources: Str, key: Str) !Font {
+        const fonts = doc.resolve(get(resources, "/Font"));
+        const font = doc.resolve(get(fonts, key));
+        const raw = get(font, "/BaseFont");
+        const base = if (std.mem.findScalar(u8, raw, '+')) |i| raw[i + 1 ..] else std.mem.trimStart(u8, raw, "/");
+        var f: Font = .{};
+        const bold = std.mem.find(u8, base, "Bold") != null or std.mem.find(u8, base, "Demi") != null;
+        const italic = std.mem.find(u8, base, "Italic") != null or std.mem.find(u8, base, "Oblique") != null;
+        f.face = if (bold) if (italic) "BI" else "B" else if (italic) "I" else "R";
+        var metrics: dpost.Metrics = .{};
+        metrics.load(if (raw.len == 0) "Times-Roman" else base);
+        for (metrics.widths, 0..) |width, i| f.widths[i] = real(width) / 100;
+        const first = std.fmt.parseInt(usize, get(font, "/FirstChar"), 10) catch 0;
+        var widths = Lexer.array(doc.resolve(get(font, "/Widths")));
+        if (first < 256) for (f.widths[first..]) |*width| {
+            width.* = (try num(widths.next() orelse break)) / 1000;
+        };
+        return f;
+    }
+};
+const State = struct {
+    ctm: Matrix,
+    font: *const Font,
+    size: f64 = 12,
+    spacing: f64 = 0,
+    word_spacing: f64 = 0,
+    leading: f64 = 0,
+    stretch: f64 = 1,
+    rise: f64 = 0,
+    mode: f64 = 0,
+    fill: u32 = 0,
+    stroke: u32 = 0,
+};
+const Page = struct {
+    doc: *const pdf.Document,
+    a: Alloc,
+    resources: Str,
+    raster: *Raster,
+    state: State,
+    stack: std.ArrayList(State) = .empty,
+    fonts: std.StringHashMapUnmanaged(*Font) = .empty,
+    tm: Matrix = .{},
+    line: Matrix = .{},
+    fn select(p: *Page, key: Str, size: f64) !void {
+        const entry = try p.fonts.getOrPut(p.a, key);
+        if (!entry.found_existing) {
+            const f = try p.a.create(Font);
+            f.* = try Font.load(p.doc, p.resources, key);
+            entry.value_ptr.* = f;
+        }
+        p.state.font = entry.value_ptr.*;
+        p.state.size = size;
+    }
+    fn nextLine(p: *Page, x: f64, y: f64) void {
+        p.line.translate(x, y);
+        p.tm = p.line;
+    }
+    fn showByte(p: *Page, c: u8) !void {
+        const s = p.state;
+        const m = s.ctm.concat(p.tm);
+        const pt = m.point(0, s.rise);
+        const size = @abs(s.size) * @sqrt(m.c * m.c + m.d * m.d);
+        if (s.mode != 3 and s.mode != 7 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
+            const code = if (c == 173) "-" else if (c >= 128) "?" else &[_]u8{c};
+            try p.raster.glyph(code, s.font.face, @intFromFloat(@round(size)), @intFromFloat(@round(pt.x * 10)), @intFromFloat(@round(pt.y * 10)));
+        }
+        const step = s.size * s.font.widths[c] + s.spacing + (if (c == ' ') s.word_spacing else 0);
+        p.tm.translate(s.stretch * step, 0);
+    }
+    fn show(p: *Page, token: Str) !void {
+        if (token.len < 2) return error.InvalidString;
+        var s = token[1 .. token.len - 1];
+        if (token[0] == '<') {
+            var high: ?u8 = null;
+            for (s) |c| {
+                if (std.ascii.isWhitespace(c)) continue;
+                const nibble = try std.fmt.charToDigit(c, 16);
+                if (high) |first| {
+                    try p.showByte(first * 16 + nibble);
+                    high = null;
+                } else high = nibble;
+            }
+            if (high) |first| try p.showByte(first * 16);
+        } else if (token[0] == '(') {
+            while (s.len != 0) {
+                if (pdf.starts(s, "\\\r\n")) {
+                    s = s[3..];
+                    continue;
+                }
+                if (pdf.starts(s, "\\\n") or pdf.starts(s, "\\\r")) {
+                    s = s[2..];
+                    continue;
+                }
+                try p.showByte(try dpost.character(&s));
+            }
+        } else return error.InvalidString;
+    }
+    fn op(p: *Page, key: Str, args: []const Str) !void {
+        const s = &p.state;
+        if (eq(key, "q")) {
+            if (p.stack.items.len > 1024) return error.GraphicsStackOverflow;
+            try p.stack.append(p.a, s.*);
+        } else if (eq(key, "Q")) {
+            s.* = p.stack.pop() orelse return error.InvalidGraphicsStack;
+        } else if (eq(key, "cm")) {
+            s.ctm = s.ctm.concat(try Matrix.parse(args));
+        } else if (eq(key, "BT")) {
+            p.tm = .{};
+            p.line = .{};
+        } else if (eq(key, "Tm")) {
+            p.tm = try Matrix.parse(args);
+            p.line = p.tm;
+        } else if (eq(key, "T*")) {
+            p.nextLine(0, -s.leading);
+        } else if (eq(key, "Td") or eq(key, "TD")) {
+            if (args.len < 2) return error.MissingPosition;
+            const dy = try num(args[1]);
+            if (eq(key, "TD")) s.leading = -dy;
+            p.nextLine(try num(args[0]), dy);
+        } else if (eq(key, "Tf")) {
+            if (args.len < 2) return error.MissingFont;
+            try p.select(args[0], try num(args[1]));
+        } else if (eq(key, "Tj") or eq(key, "'") or eq(key, "\"")) {
+            if (args.len == 0) return error.MissingString;
+            if (eq(key, "\"") and args.len >= 3) {
+                s.word_spacing = try num(args[0]);
+                s.spacing = try num(args[1]);
+            }
+            if (!eq(key, "Tj")) p.nextLine(0, -s.leading);
+            try p.show(args[args.len - 1]);
+        } else if (eq(key, "TJ")) {
+            if (args.len == 0) return error.MissingString;
+            var l = Lexer.array(args[0]);
+            while (l.next()) |v| {
+                if (v[0] == '(' or v[0] == '<') try p.show(v) else p.tm.translate(-(try num(v)) * s.size * s.stretch / 1000, 0);
+            }
+        } else if (key.len == 2 and key[0] == 'T' and args.len != 0) {
+            switch (key[1]) {
+                'c' => s.spacing = try num(args[0]),
+                'w' => s.word_spacing = try num(args[0]),
+                'L' => s.leading = try num(args[0]),
+                'z' => s.stretch = (try num(args[0])) / 100,
+                's' => s.rise = try num(args[0]),
+                'r' => s.mode = try num(args[0]),
+                else => {},
+            }
+        }
+    }
+    fn stream(p: *Page, source: Str) !void {
+        const id = pdf.ref(source) orelse return error.MissingContents;
+        const obj = p.doc.objects.get(id) orelse return error.MissingStream;
+        const data = try obj.contents(p.a);
+        var l = Lexer{ .data = data };
+        var args: [128]Str = undefined;
+        var n: usize = 0;
+        while (l.value()) |token| {
+            const c = token[0];
+            if (std.ascii.isDigit(c) or std.mem.findScalar(u8, "/([<.+-", c) != null) {
+                if (n == args.len) return error.TooManyOperands;
+                args[n] = token;
+                n += 1;
+            } else {
+                if (eq(token, "BI")) return error.UnsupportedInlineImage;
+                try p.op(token, args[0..n]);
+                n = 0;
+            }
+        }
+    }
+};
+fn drawPage(gpa: Alloc, doc: *const pdf.Document, page: pdf.Page, dpi: i32, exact: bool, out: *Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw_box = if (exact and page.crop.len != 0) page.crop else page.box;
+    const box = if (raw_box.len == 0) [_]f64{ 0, 0, 612, 792 } else try numbers(4, raw_box);
+    const factor = real(dpi) / 72;
+    const width = @ceil((box[2] - box[0]) * factor);
+    const height = @ceil((box[3] - box[1]) * factor);
+    if (width < 1 or height < 1 or width > 32000 or height > 32000 or width * height > 128 * 1024 * 1024) return error.InvalidPageSize;
+    var raster = try Raster.init(gpa, @intFromFloat(width), @intFromFloat(height), dpi);
+    defer raster.deinit();
+    const font = Font{};
+    var p = Page{ .doc = doc, .a = a, .resources = page.resources, .raster = &raster, .state = .{ .ctm = .{ .d = -1, .e = -box[0], .f = box[3] }, .font = &font } };
+    const contents = get(page.dict, "/Contents");
+    const resolved = doc.resolve(contents);
+    if (pdf.starts(resolved, "[")) {
+        var l = Lexer.array(resolved);
+        while (l.value()) |part| try p.stream(part);
+    } else if (contents.len != 0) try p.stream(contents);
+    try mem.writememimage(raster.image, out);
+}
+pub fn render(a: Alloc, input: Str, dpi: i32, exact: bool, reverse: bool, out: *Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const doc = try pdf.Document.parse(arena.allocator(), input);
+    const pages = doc.pages.items;
+    for (0..pages.len) |i| try drawPage(a, &doc, pages[if (reverse) pages.len - 1 - i else i], dpi, exact, out);
+}
+
+test "PDF inherited coordinates, font scaling and text strings" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 120 64]>>endobj\n3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\nBT /F 12 Tf 10 20 Td [(A) -250 <4243>] TJ ET\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    try t.expectEqual(draw.Rect(0, 0, 120, 64), im.r);
+    try t.expectEqual(@as(u8, 255), std.mem.min(u8, im.data[0 .. 120 * 30]));
+    try t.expect(std.mem.min(u8, im.data[30 * 120 .. 45 * 120]) < 128);
+}
