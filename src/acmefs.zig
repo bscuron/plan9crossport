@@ -1717,9 +1717,21 @@ const View = struct {
         if (v.ncol != before) _ = try v.newWindow();
     }
     fn addColumn(v: *View) void {
-        if (v.ncol >= v.columns.len or draw.Dx(v.target.r) < (v.ncol + 1) * 200) {
+        if (v.ncol >= v.columns.len or (v.ncol > 0 and draw.Dx(v.pane(v.ncol - 1)) < 100)) {
             v.warning = "Not enough room for another column";
             return;
+        }
+        if (v.ncol > 0) {
+            // rowadd takes 40 percent of the last column, leaving every
+            // previous divider in place. Freeze widths before the split.
+            var widths = v.widths;
+            const last = v.ncol - 1;
+            for (0..last) |i| widths[i] = v.pane(i + 1).min.x - v.pane(i).min.x - column_base;
+            const span = draw.Dx(v.pane(last));
+            const left = std.math.clamp(@divTrunc(3 * span, 5), 50, span - 50);
+            widths[last] = left - column_base;
+            widths[v.ncol] = span - left - column_base;
+            v.widths = widths;
         }
         v.selected = v.ncol;
         v.ncol += 1;
@@ -1736,8 +1748,8 @@ const View = struct {
         try v.layoutHeaders();
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
-            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 200), column_base);
-            try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 200)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
+            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 50), column_base);
+            try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 50)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
         }
         try out.print("w {s}\n", .{h.headers[0].contents(0)});
         for (0..v.ncol) |i| try out.print("c{d:>11} {s}\n", .{ i, h.headers[i + 1].contents(i + 1) });
@@ -1784,7 +1796,8 @@ const View = struct {
     fn initialLayout(v: *View, start_directory: bool) void {
         const windows = v.host.windows.items;
         const count = v.host.columns orelse @max(2, (windows.len + 7) / 8);
-        v.ncol = @min(count, v.columns.len, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
+        v.ncol = 1;
+        while (v.ncol < @min(count, v.columns.len) and draw.Dx(v.pane(v.ncol - 1)) >= 100) v.addColumn();
         if (v.host.dump_starts) |starts| {
             v.ncol = count;
             const width: f64 = @floatFromInt(draw.Dx(v.target.r));
@@ -1808,7 +1821,7 @@ const View = struct {
         if (windows.len != 0) v.activate(windows[0].id);
     }
     fn visible(v: *const View) usize {
-        return @min(v.ncol, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
+        return v.ncol;
     }
     // Divide the space left after the minimum tag and text sizes
     // proportionally. Keep those proportions when the desktop resizes.
@@ -1856,7 +1869,8 @@ const View = struct {
     fn pane(v: *const View, i: usize) draw.Rectangle {
         const widths = v.widths[0..v.visible()];
         const width = draw.Dx(v.target.r);
-        return draw.Rect(boundary(widths, i, width, column_base), v.headerHeight(0), boundary(widths, i + 1, width, column_base) - @as(i32, @intFromBool(i + 1 < widths.len)), v.target.r.max.y);
+        const minimum = @min(column_base, @divTrunc(width, @as(i32, @intCast(@max(1, widths.len)))));
+        return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - @as(i32, @intFromBool(i + 1 < widths.len)), v.target.r.max.y);
     }
     fn hitColumn(v: *const View, x: i32) usize {
         for (1..v.visible()) |i| if (x < v.pane(i).min.x) return i - 1;
@@ -1868,7 +1882,8 @@ const View = struct {
         active: usize = 0,
     };
     fn columnAt(v: *const View, i: usize) usize {
-        return if (i == @min(v.selected, v.visible() - 1)) v.selected else i;
+        _ = v;
+        return i;
     }
     fn stack(v: *View, i: usize) Stack {
         var s = Stack{};
@@ -2468,7 +2483,7 @@ const View = struct {
             if (s.len == 0) {
                 var r = v.pane(i);
                 r.min.y = v.bodyTop(i);
-                v.fill(r, 0xffffea);
+                v.fill(r, 0xffffff);
             }
             for (s.windows[0..s.len]) |w| {
                 if (!(v.tagging and v.header == null and v.focus == w.id)) try w.syncMenu(v.host.a);
@@ -4030,11 +4045,11 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 2 });
     try t.expectEqual(2, v.ncol);
     try t.expectEqual(0, v.stack(1).len);
-    try v.mouse(.{ .buttons = 2, .x = 420, .y = v.top + 2, .time = 3 });
-    try v.mouse(.{ .buttons = 0, .x = 420, .y = v.top + 2, .time = 4 });
+    try v.mouse(.{ .buttons = 2, .x = 500, .y = v.top + 2, .time = 3 });
+    try v.mouse(.{ .buttons = 0, .x = 500, .y = v.top + 2, .time = 4 });
     try v.key('B');
     try v.paint();
-    try t.expectEqual(0, v.target.pixel(draw.Pt(399, 100)));
+    try t.expectEqual(0, v.target.pixel(draw.Pt(479, 100)));
     try t.expectEqualStrings("B", (try v.current()).doc.body.items);
     try v.mouse(.{ .buttons = 1, .x = 30, .y = 3 * v.top + 2, .time = 3 });
     try t.expectEqual(w.id, v.focus);
@@ -4042,7 +4057,7 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     v.target.deinit();
     v.target = narrow;
     try v.paint();
-    try t.expectEqual(1, v.visible());
+    try t.expectEqual(2, v.visible());
     try t.expectEqual(2, v.ncol);
     try w.rename(a, "file");
     try v.execute(w, "Exit");
@@ -4214,9 +4229,9 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     const upper = try v.current();
     const lower = try v.newWindow();
     try v.key('b');
-    try v.mouse(.{ .buttons = 1, .x = 405, .y = v.top + 4, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 485, .y = v.top + 4, .time = 1 });
     try v.mouse(.{ .buttons = 1, .x = 525, .y = v.top + 4, .time = 2 });
-    try t.expectEqual(400, v.pane(1).min.x);
+    try t.expectEqual(480, v.pane(1).min.x);
     try t.expect(v.drag != null);
     try v.mouse(.{ .buttons = 0, .x = 525, .y = v.top + 4, .time = 3 });
     try t.expectEqual(526, v.pane(1).min.x);
@@ -4364,6 +4379,8 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     v.initialLayout(true);
     try v.paint();
     try t.expectEqual(2, v.ncol);
+    try t.expectEqual(480, v.pane(1).min.x);
+    try t.expectEqual(0xffffff, v.target.pixel(draw.Pt(315, 210)));
     try t.expectEqual(1, dir.column);
     try t.expectEqual(0, v.stack(0).len);
     try v.mouse(.{ .buttons = 2, .x = 20, .y = v.top + 2, .time = 1 });
@@ -4376,6 +4393,8 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     v.columns = @splat(0);
     v.initialLayout(false);
     try t.expectEqual(3, v.ncol);
+    try t.expectEqual(480, v.pane(1).min.x);
+    try t.expectEqual(672, v.pane(2).min.x);
     try t.expectEqual(8, v.stack(0).len);
     try t.expectEqual(1, v.stack(1).len);
 }
@@ -6008,8 +6027,8 @@ test "Acme column drops carry headers, hidden panes and focus without renumberin
     try h.headers[3].init(a, "third");
     const y = v.top + 3;
     try v.mouse(.{ .buttons = 4, .x = 4, .y = y, .time = 1 });
-    try v.mouse(.{ .buttons = 0, .x = 730, .y = y, .time = 2 });
-    try t.expectEqual(730, v.pane(2).min.x);
+    try v.mouse(.{ .buttons = 0, .x = 810, .y = y, .time = 2 });
+    try t.expectEqual(810, v.pane(2).min.x);
     try t.expectEqual(2, first.column);
     try t.expectEqual(2, extra.column);
     try t.expectEqual(0, second.column);
@@ -6018,7 +6037,7 @@ test "Acme column drops carry headers, hidden panes and focus without renumberin
     try t.expectEqualStrings("third", h.headers[2].contents(2));
     try t.expectEqual(1, v.selected);
     try t.expectEqual(first, h.get(1).?);
-    try v.mouse(.{ .buttons = 2, .x = 735, .y = y, .time = 3 });
+    try v.mouse(.{ .buttons = 2, .x = 815, .y = y, .time = 3 });
     try v.mouse(.{ .buttons = 0, .x = 230, .y = y, .time = 4 });
     try t.expectEqual(230, v.pane(1).min.x);
     try t.expectEqual(1, first.column);
@@ -6061,7 +6080,7 @@ test "Acme window drops split the landing pane, reorder within a column and flic
     try t.expectEqualSlices(*Window, &.{ right, one, far }, v.stack(1).windows[0..3]);
     try t.expectEqual(one.id, v.focus);
     try t.expectEqual(three.id, v.columns[0]);
-    try t.expectEqual(draw.Pt(406, v.slot(1, one).min.y + @divTrunc(font.height, 2)), v.warp.?);
+    try t.expectEqual(draw.Pt(486, v.slot(1, one).min.y + @divTrunc(font.height, 2)), v.warp.?);
     try v.paint();
 }
 
