@@ -101,6 +101,16 @@ to release each reference. `InputStack` follows nested `#include` directives
 relative to the directory passed to its initializer. It reports excessive
 nesting as an error at 32 open files.
 
+## Regular expressions
+
+`plan9.regexp.compile(allocator, pattern, .{})` builds a Plan 9 regular
+expression. Call `deinit()` on the result when done. Options include
+`.literal` and `.dot_newline`. Use `find(input, start)` for UTF-8 byte
+offsets or `findRunes(input, start)` for rune offsets. Both return an
+optional match with group zero spanning the entire leftmost longest match.
+`match.substitute(input, replacement, writer)` expands `&` and numbered
+captures in UTF-8 replacements.
+
 ## Verification
 
 Run `sh tests/compare.sh` from the project root for optional output and exit status comparisons.
