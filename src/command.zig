@@ -93,6 +93,7 @@ pub const Command = enum {
     @"venti/dump",
     @"venti/copy",
     @"venti/readlist",
+    @"venti/randtest",
     @"venti/venti",
     @"venti/fmtarenas",
     @"venti/printarenapart",
