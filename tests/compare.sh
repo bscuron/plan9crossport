@@ -653,3 +653,11 @@ compare mk -n -f "$tmp/created"
 compare mk -f "$tmp/created" O=three.o all
 compare mk -f "$tmp/created" README.md
 compare mk -f "$tmp/created" absent-target
+(
+    trap 'rm -f "$tmp/hello.c" "$tmp/hello.o" "$tmp/libhello.a"' EXIT
+    printf 'int main(void) {return 0;}\n' > "$tmp/hello.c"
+    compare 9c -o "$tmp/hello.o" "$tmp/hello.c"
+    test -s "$tmp/hello.o"
+    compare 9ar rcs "$tmp/libhello.a" "$tmp/hello.o"
+    compare 9ar t "$tmp/libhello.a"
+)

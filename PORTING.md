@@ -45,8 +45,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `acid` | 24 | Pending |
 | `bin/9` | 1 | Partial |
 | `bin/9.rc` | 1 | Partial (executable, sourcing pending) |
-| `bin/9ar` | 1 | Pending |
-| `bin/9c` | 1 | Pending |
+| `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
+| `bin/9c` | 1 | Partial (GNU and Clang drivers, diagnostic filtering and legacy hosts pending) |
 | `bin/9fs` | 1 | Pending |
 | `bin/9l` | 1 | Pending |
 | `bin/B` | 1 | Pending |
