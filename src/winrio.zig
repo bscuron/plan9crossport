@@ -538,6 +538,7 @@ const Manager = struct {
         _ = SetCapture(m.host orelse return);
         cursor(if (!resize) @as(usize, 32646) else if (!vert) @as(usize, 32644) else if (!horiz) @as(usize, 32645) else if (left == top) @as(usize, 32642) else @as(usize, 32643));
         m.update(h);
+        ui.preview(m.host.?, b.x, b.y, b.w, b.h);
     }
     // Some Wine X11 drivers leave capture set but deliver a fresh press
     // over a client to that client. Check only the target-selection button
@@ -561,7 +562,6 @@ const Manager = struct {
     fn track(m: *Manager, host: HWND, msg: u32, w: usize, l: isize) bool {
         if (m.select == null and m.drag == null) return false;
         if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27)) {
-            if (m.drag) |drag| if (m.client(drag.frame)) |c| c.layout(host, drag.base);
             m.cancel();
             return true;
         }
@@ -637,10 +637,15 @@ const Manager = struct {
             b.x += dx;
             b.y += dy;
         }
-        c.layout(host, b);
-        if (msg == 0x202 or msg == 0x205 or msg == 0x208) {
+        if (msg == 0x200) {
+            const box = b.fit(host);
+            ui.preview(host, box.x, box.y, box.w, box.h);
+        } else {
             m.cancel();
-            if (c.window()) |h| m.focus(h);
+            if (msg == 0x202 or msg == 0x205 or msg == 0x208) {
+                c.layout(host, b);
+                if (c.window()) |h| m.focus(h);
+            }
         }
         return true;
     }
@@ -649,6 +654,7 @@ const Manager = struct {
         m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
         m.drag = null;
+        ui.clearOutline();
         _ = ReleaseCapture();
         cursor(32512);
     }

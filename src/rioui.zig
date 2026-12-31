@@ -34,7 +34,7 @@ extern "user32" fn GetDC(HWND) callconv(.winapi) ?HDC;
 extern "user32" fn ReleaseDC(HWND, HDC) callconv(.winapi) i32;
 extern "user32" fn ValidateRect(HWND, ?*const Rect) callconv(.winapi) i32;
 extern "user32" fn FillRect(HDC, *const Rect, Handle) callconv(.winapi) i32;
-extern "user32" fn DrawFocusRect(HDC, *const Rect) callconv(.winapi) i32;
+extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn DrawTextW(HDC, Wide, i32, *Rect, u32) callconv(.winapi) i32;
 extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
@@ -152,13 +152,52 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
     };
     paint(state.popup.?);
 }
-fn outline(host: HWND) void {
-    const dc = GetDC(host) orelse return;
-    defer _ = ReleaseDC(host, dc);
-    _ = DrawFocusRect(dc, &state.rectangle());
+// Four nonactivating, topmost strips remain visible over native clients.
+// Unlike XOR drawing, moving or cancelling never changes client pixels.
+threadlocal var edges: [4]?HWND = @splat(null);
+const edge_class = wide("Plan9RioOutline");
+fn edgeProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
+    if (msg == 0x84) return -1; // HTTRANSPARENT
+    if (msg == 20) return 1;
+    if (msg != 15) return DefWindowProcW(hwnd, msg, w, l);
+    if (GetDC(hwnd)) |dc| {
+        defer _ = ReleaseDC(hwnd, dc);
+        var rect: Rect = undefined;
+        if (GetClientRect(hwnd, &rect) != 0) fill(dc, rect, 0x0000dd);
+    }
+    _ = ValidateRect(hwnd, null);
+    return 0;
 }
-fn cancel(host: HWND) void {
-    if (state.mode == .drag) outline(host);
+pub fn clearOutline() void {
+    for (&edges) |*edge| {
+        const hwnd = edge.* orelse continue;
+        edge.* = null;
+        _ = DestroyWindow(hwnd);
+    }
+}
+pub fn preview(host: HWND, x: i32, y: i32, width: i32, height: i32) void {
+    if (width <= 0 or height <= 0) return clearOutline();
+    const instance = GetModuleHandleW(null) orelse return;
+    if (edges[0] == null) _ = RegisterClassW(&.{ .instance = instance, .name = edge_class, .proc = edgeProc });
+    const dx = @min(width, 4);
+    const dy = @min(height, 4);
+    const boxes = [_][4]i32{
+        .{ x, y, width, dy },  .{ x, y + height - dy, width, dy },
+        .{ x, y, dx, height }, .{ x + width - dx, y, dx, height },
+    };
+    for (&edges, boxes) |*edge, b| {
+        if (edge.* == null) edge.* = CreateWindowExW(0x080000a8, edge_class, wide(""), 0x80000000, b[0], b[1], b[2], b[3], host, null, instance, null) orelse return clearOutline();
+        _ = SetWindowPos(edge.*.?, null, b[0], b[1], b[2], b[3], 0x54);
+    }
+}
+fn outline(host: HWND) void {
+    const r = state.rectangle();
+    var p = Point{ .x = r.left, .y = r.top };
+    _ = ClientToScreen(host, &p);
+    preview(host, p.x, p.y, r.right - r.left, r.bottom - r.top);
+}
+fn cancel(_: HWND) void {
+    clearOutline();
     state.mode = .idle;
     if (state.popup) |menu| {
         _ = DestroyWindow(menu);
@@ -255,7 +294,6 @@ fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
         return 0;
     }
     if ((msg == 0x200 or msg == 0x205) and state.mode == .drag) {
-        outline(host);
         var area: Rect = undefined;
         _ = GetClientRect(host, &area);
         state.end = .{ .x = std.math.clamp(p.x, 0, area.right), .y = std.math.clamp(p.y, 0, area.bottom) };
