@@ -1270,7 +1270,7 @@ const Host = struct {
             s.reset();
             s.reply.deinit(h.a);
         }
-        try lib.serve(h.io, in, out, .{ .mutex = &h.mutex }, &s, Session.dispatch);
+        try s.serve(in, out);
     }
 };
 const Fid = struct {
@@ -1343,6 +1343,108 @@ const Session = struct {
     limit: u32 = lib.max_frame,
     buf: [lib.max_frame]u8 = undefined,
     reply: Buffer = .empty,
+    pending: std.ArrayList(Pending) = .empty,
+    send_lock: Io.Mutex = .init,
+
+    // Only log and event reads are deferred. Keep request metadata, never
+    // slices into the receive buffer or pointers into a growable fid map.
+    const Pending = struct {
+        fid: u32,
+        tag: u16,
+        count: u32,
+        offset: u64,
+
+        fn request(r: Pending) Msg {
+            return .{ .kind = .Tread, .fid = r.fid, .tag = r.tag, .count = r.count, .offset = r.offset };
+        }
+    };
+    fn blocked(s: *Session, t: *const Msg) bool {
+        if (t.kind != .Tread or t.count == 0) return false;
+        const f = s.fids.getPtr(t.fid) orelse return false;
+        if (f.mode == null or f.mode == 1) return false;
+        return switch (f.node.kind) {
+            .log => f.log_at == s.h.log_end,
+            .event => if (s.h.get(f.node.id)) |w| w.events.items.len == 0 else false,
+            else => false,
+        };
+    }
+    fn deferRead(s: *Session, t: *const Msg) bool {
+        if (t.kind != .Tread or t.count == 0) return false;
+        // A new read must not consume bytes that just woke an older reader.
+        for (s.pending.items) |r| if (r.fid == t.fid) return true;
+        return s.blocked(t);
+    }
+    fn readyRead(s: *Session) ?usize {
+        for (s.pending.items, 0..) |r, i| if (!s.blocked(&r.request())) return i;
+        return null;
+    }
+    fn encodeReply(s: *Session, t: *const Msg, storage: []u8) !Str {
+        var r = try s.dispatch(t, s.h.io);
+        r.tag = t.tag;
+        return r.encode(storage[0..s.limit]) catch {
+            r = failure("too large");
+            r.tag = t.tag;
+            return try r.encode(storage[0..s.limit]);
+        };
+    }
+    fn deliver(s: *Session, out: *Io.Writer) anyerror!void {
+        const h = s.h;
+        var output: [lib.max_frame]u8 = undefined;
+        while (true) {
+            {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                while (s.readyRead() == null) try h.ready.wait(h.io, &h.mutex);
+            }
+            // Reserve the wire before taking a read off the list. A flush
+            // either removes it first or sends Rflush after the reply.
+            try s.send_lock.lock(h.io);
+            defer s.send_lock.unlock(h.io);
+            const frame = blk: {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                const i = s.readyRead() orelse continue;
+                const r = s.pending.orderedRemove(i);
+                break :blk try s.encodeReply(&r.request(), &output);
+            };
+            try lib.send(out, frame);
+        }
+    }
+    fn serve(s: *Session, in: *Io.Reader, out: *Io.Writer) !void {
+        const h = s.h;
+        var input: [lib.max_frame]u8 = undefined;
+        var output: [lib.max_frame]u8 = undefined;
+        var worker: ?Io.Future(anyerror!void) = null;
+        defer s.pending.deinit(h.a);
+        defer if (worker) |*task| task.cancel(h.io) catch {};
+        while (try lib.receive(in, input[0..s.limit])) |t| {
+            const frame = blk: {
+                try h.mutex.lock(h.io);
+                defer h.mutex.unlock(h.io);
+                if (s.deferRead(&t)) {
+                    if (worker == null) worker = try h.io.concurrent(deliver, .{ s, out });
+                    try s.pending.append(h.a, .{ .fid = t.fid, .tag = t.tag, .offset = t.offset, .count = t.count });
+                    continue;
+                }
+                switch (t.kind) {
+                    .Tversion => s.pending.clearRetainingCapacity(),
+                    .Tflush, .Tclunk, .Tremove => {
+                        var i = s.pending.items.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const r = s.pending.items[i];
+                            if (if (t.kind == .Tflush) r.tag == t.oldtag else r.fid == t.fid) _ = s.pending.orderedRemove(i);
+                        }
+                    },
+                    else => {},
+                }
+                break :blk try s.encodeReply(&t, &output);
+            };
+            try s.send_lock.lock(h.io);
+            defer s.send_lock.unlock(h.io);
+            try lib.send(out, frame);
+        }
+    }
     fn release(s: *Session, w: *Window) void {
         w.ctl_owner = null;
         s.h.ready.broadcast(s.h.io);
