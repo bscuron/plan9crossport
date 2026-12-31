@@ -117,3 +117,12 @@ cmp "$tmp/expected" "$tmp/good"
 "$nine" faces -i -m "$tmp/mbox" -W 108x84 >"$tmp/faces"
 "$nine" topng "$tmp/faces" >"$tmp/faces.png"
 test -s "$tmp/faces.png"
+(
+    export PLAN9="$tmp/distribution" sysname=here
+    mkdir -p "$PLAN9/mail/lib"
+    printf 'names.local\n' >"$PLAN9/mail/lib/namefiles"
+    printf 'group\tone two@example.invalid\nself\tself@here\n' >"$PLAN9/mail/lib/names.local"
+    "$nine" upas/aliasmail Group SELF 'other%%21user' >"$tmp/got"
+    printf 'one\ntwo@example.invalid\nlocal!self\nlocal!other!user\n' >"$tmp/expected"
+    cmp "$tmp/expected" "$tmp/got"
+)
