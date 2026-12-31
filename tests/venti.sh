@@ -54,7 +54,10 @@ printf '%s 16\n' "${score#file:}" >list
 "$nine" venti/readlist list
 dd if=/dev/zero bs=8192 count=3 2>/dev/null >>payload
 printf 'tail\n' >>payload
-"$nine" vac -f archive.vac payload
+printf 'include payload\nexclude ...\n' >list
+"$nine" vac -x list -e payload -f archive.vac payload dump
+"$nine" unvac -t archive.vac >out
+test "$(cat out)" = payload
 "$nine" venti/copy -m "$venti" "$dst" "$(cat archive.vac)"
 "$nine" unvac -c -h "$dst" archive.vac >out
 cmp payload out

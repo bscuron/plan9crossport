@@ -179,7 +179,9 @@ pub fn unvac(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8
 }
 
 const metadata = @import("metadata.zig");
+const Rules = @import("vacglob.zig").Rules;
 const Create = struct {
+    rules: *Rules,
     a: Alloc,
     io: Io,
     user: Str,
@@ -226,6 +228,10 @@ const Create = struct {
         const directory = info.kind == .directory;
         const base = std.fs.path.basename(path);
         if (directory and (base.len == 0 or eq(base, ".") or eq(base, ".."))) return x.children(b, path, depth);
+        if (!try x.rules.accept(path)) {
+            std.debug.print("vac: excluding {s}{s}\n", .{ path, if (directory) "/" else "" });
+            return;
+        }
         if (!vac.validName(base)) return error.BadName;
         if (x.verbose) std.debug.print("{s}{s}\n", .{ path, if (directory) "/" else "" });
         const stamp = metadata.seconds(info, false);
@@ -272,6 +278,8 @@ fn blockSize(raw: Str) !u32 {
 pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var host = env.get("venti");
+    var rules = Rules{ .a = a };
+    defer rules.deinit();
     var scorefile: ?Str = null;
     var input: ?Str = null;
     var size: u32 = 8192;
@@ -286,12 +294,18 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
             'v' => verbose = true,
             'V' => debug = true,
             's' => stats = true,
-            'h', 'i', 'f', 'b' => {
+            'h', 'i', 'f', 'b', 'x', 'e' => {
                 const v = try value(arg[end..], &args);
                 switch (flag) {
                     'h' => host = v,
                     'i' => input = v,
                     'f' => scorefile = v,
+                    'e' => try rules.add(v, false),
+                    'x' => {
+                        const text = try Io.Dir.cwd().readFileAlloc(io, v, a, .limited(16 * 1024 * 1024));
+                        defer a.free(text);
+                        try rules.load(text);
+                    },
                     else => size = try blockSize(v),
                 }
                 break;
@@ -309,7 +323,7 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var x = Create{ .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
+    var x = Create{ .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
     if (input) |name| {
         if (!vac.validName(name)) return error.BadName;
         var reader = Io.File.stdin().readerStreaming(io, &.{});
