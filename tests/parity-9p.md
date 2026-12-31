@@ -48,3 +48,10 @@ Index now lists only view 2 after cloning and omits text after the first
 newline in a tag. Open log, create 265 windows with walks to new/ctl,
 then read log. Both editors return the first new record. The old ring
 buffer returned a read error.
+
+FS-36 and FS-38. Walk two fids to 1/rdsel. The reference rejected the
+second concurrent open with `already in use`. The port allowed both.
+A test now checks that another client can open the file after the first
+clunks its fid. Walking a missing name returned `file does not exist` and
+walking 1/bad returned one qid on both servers, so those paths were left
+unchanged.

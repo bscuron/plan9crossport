@@ -201,6 +201,7 @@ const Window = struct {
     dump_top: f64 = 0,
     deleted: bool = false,
     readers: usize = 0,
+    rdsel_open: bool = false,
     ctl_owner: ?*Session = null,
     origin: usize = 0,
     scroll_counts: ?struct { generation: u64, len: usize, origin: usize, first: usize, total: usize } = null,
@@ -1427,6 +1428,7 @@ const Fid = struct {
     fn openSelection(f: *Fid, h: *Host, w: *Window) !void {
         if (f.node.kind == .rdsel) {
             f.snapshot = try h.a.dupe(u8, w.doc.body.items[w.dot.start..w.dot.end]);
+            w.rdsel_open = true;
             return;
         }
         w.join_next = false;
@@ -1644,7 +1646,10 @@ const Session = struct {
             s.h.log_readers -= 1;
             if (s.h.log_readers == 0) s.h.clearLog();
         }
-        if (f.snapshot) |snapshot| s.h.a.free(snapshot);
+        if (f.snapshot) |snapshot| {
+            s.h.windows.items[f.node.id - 1].rdsel_open = false;
+            s.h.a.free(snapshot);
+        }
         if (f.node.kind == .wrsel and f.mode != null) {
             const w = s.h.get(f.node.id) orelse return;
             if (w.doc.generation == f.generation) {
@@ -1867,6 +1872,7 @@ const Session = struct {
                     f.log_at = h.log_end;
                     h.log_readers += 1;
                 }
+                if (n.kind == .rdsel and h.get(n.id).?.rdsel_open) return failure("already in use");
                 if (n.kind == .rdsel or n.kind == .wrsel) try f.openSelection(h, h.get(n.id).?);
                 if (n.kind == .addr) {
                     const w = h.get(n.id).?;
@@ -6174,6 +6180,13 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     try t.expectEqualStrings("αβ", w.doc.body.items[w.dot.start..w.dot.end]);
     const old = try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 100 }, h.io);
     try t.expectEqualStrings("yλ", old.data);
+    var second = Session{ .h = &h };
+    defer second.reset();
+    try second.fids.put(h.a, 1, .{ .node = .{ .kind = .rdsel, .id = w.id } });
+    const open = Msg{ .kind = .Topen, .fid = 1, .mode = 0 };
+    try t.expectEqualStrings("already in use", (try second.dispatch(&open, h.io)).ename);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expectEqual(.Ropen, (try second.dispatch(&open, h.io)).kind);
     try w.history(&h, false);
     try t.expectEqualStrings("xyλz", w.doc.body.items);
     try w.history(&h, true);
