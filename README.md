@@ -161,6 +161,12 @@ See [the source inventory](PORTING.md) for the full remaining scope.
 
 ## 9P services
 
+`plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
+`plan9.post9p.serve` runs a session callback for each concurrent connection.
+Callbacks share their context and receive a reader and writer. Cancel the
+serving task to close clients and remove its socket. An abrupt process exit
+can leave a stale socket, which the listener will refuse to overwrite.
+
 `zig-out/bin/ramfs -i` reads binary requests from stdin and writes replies
 to stdout. The initial root contains an empty file named `file`. A session
 lasts until EOF. Service posting, mounting and private mode remain pending.
