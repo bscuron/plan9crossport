@@ -245,8 +245,7 @@ const Page = struct {
                 args[n] = token;
                 n += 1;
             } else {
-                if (eq(token, "BI")) return error.UnsupportedInlineImage;
-                try p.op(token, args[0..n]);
+                if (eq(token, "BI")) try @import("image.zig").inlineImage(p, &l) else try p.op(token, args[0..n]);
                 n = 0;
             }
         }
@@ -381,4 +380,23 @@ test "font ink and form image bounds observe the active clip" {
         else => try t.expectEqual(255, v),
     };
     try t.expect(ink > 0);
+}
+
+test "inline PNG-style Flate, hex RGB, raw EI bytes and following operators" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 40 10]>>endobj\n3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "q 10 0 0 10 0 0 cm BI /W 4 /H 1 /BPC 8 /CS /G ID  EI  EI Q\n" ++
+        "q 10 0 0 10 10 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID ff0000> EI Q\n" ++
+        "q 10 0 0 10 20 0 cm BI /W 1 /H 1 /BPC 8 /CS /G /F /Fl ID \x78\x9c\x63\x00\x00\x00\x01\x00\x01 EI Q\n" ++
+        "0.5 g 30 0 10 10 re f\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var reader = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &reader);
+    defer im.deinit();
+    try t.expectEqual(69, im.pixel(draw.Pt(3, 5)));
+    try t.expectEqual(76, im.pixel(draw.Pt(13, 5)));
+    try t.expectEqual(0, im.pixel(draw.Pt(23, 5)));
+    try t.expectEqual(128, im.pixel(draw.Pt(33, 5)));
 }

@@ -7,7 +7,7 @@ const Str = []const u8;
 const eq = pdf.eq;
 const Io = std.Io;
 const limit = 128 * 1024 * 1024;
-pub const Result = struct { data: Str, jpeg: bool = false };
+pub const Result = struct { data: Str, jpeg: bool = false, encoded: ?usize = null };
 fn space(c: u8) bool {
     return c == 0 or std.ascii.isWhitespace(c);
 }
@@ -61,7 +61,7 @@ fn ascii85(a: Alloc, data: Str) !Str {
     }
     return out.items;
 }
-fn rle(a: Alloc, data: Str) !Str {
+fn rle(a: Alloc, data: Str, consumed: *usize) !Str {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < data.len) {
@@ -80,6 +80,7 @@ fn rle(a: Alloc, data: Str) !Str {
             i += 1;
         }
     }
+    consumed.* = i;
     return out.items;
 }
 fn param(params: Str, key: Str, default: usize) !usize {
@@ -108,17 +109,25 @@ fn predict(rows: []u8, params: Str) !Str {
     for (0..n) |i| std.mem.copyForwards(u8, rows[i * stride ..][0..stride], rows[i * (stride + 1) + 1 ..][0..stride]);
     return rows[0 .. n * stride];
 }
-fn apply(a: Alloc, data: Str, name: Str, params: Str) !Str {
-    if (eq(name, "/ASCIIHexDecode") or eq(name, "/AHx")) return hex(a, data);
-    if (eq(name, "/ASCII85Decode") or eq(name, "/A85")) return ascii85(a, data);
-    if (eq(name, "/RunLengthDecode") or eq(name, "/RL")) return rle(a, data);
+fn apply(a: Alloc, data: Str, name: Str, params: Str, consumed: *usize) !Str {
+    if (eq(name, "/ASCIIHexDecode") or eq(name, "/AHx")) {
+        consumed.* = if (std.mem.findScalar(u8, data, '>')) |i| i + 1 else data.len;
+        return hex(a, data);
+    }
+    if (eq(name, "/ASCII85Decode") or eq(name, "/A85")) {
+        consumed.* = if (std.mem.find(u8, data, "~>")) |i| i + 2 else data.len;
+        return ascii85(a, data);
+    }
+    if (eq(name, "/RunLengthDecode") or eq(name, "/RL")) return rle(a, data, consumed);
     if (!eq(name, "/FlateDecode") and !eq(name, "/Fl")) return error.UnsupportedFilter;
     var input = Io.Reader.fixed(data);
     const flate = std.compress.flate;
     const window = try a.alloc(u8, flate.max_window_len);
     defer a.free(window);
     var decoder = flate.Decompress.init(&input, .zlib, window);
-    return predict(try decoder.reader.allocRemaining(a, .limited(limit)), params);
+    const bytes = try decoder.reader.allocRemaining(a, .limited(limit));
+    consumed.* = input.seek;
+    return predict(bytes, params);
 }
 pub fn decode(a: Alloc, obj: pdf.Object) !Result {
     var data = obj.stream orelse return error.MissingStream;
@@ -128,16 +137,19 @@ pub fn decode(a: Alloc, obj: pdf.Object) !Result {
     var filters = if (pdf.starts(filter, "[")) pdf.Lexer.array(filter) else pdf.Lexer{ .data = filter };
     var options = if (pdf.starts(params, "[")) pdf.Lexer.array(params) else pdf.Lexer{ .data = params };
     var i: usize = 0;
+    var encoded: ?usize = null;
     while (filters.next()) |f| {
         if (eq(f, "/DCTDecode") or eq(f, "/DCT")) {
             if (filters.next() != null) return error.UnsupportedFilter;
-            return .{ .data = data, .jpeg = true };
+            return .{ .data = data, .jpeg = true, .encoded = encoded };
         }
         if (i == 16) return error.TooManyFilters;
-        data = try apply(a, data, f, options.value() orelse "");
+        var n: usize = undefined;
+        data = try apply(a, data, f, options.value() orelse "", &n);
+        if (i == 0) encoded = n;
         i += 1;
     }
-    return .{ .data = data };
+    return .{ .data = data, .encoded = encoded };
 }
 test "PDF filter arrays, ASCII85, RunLength and PNG/TIFF predictors" {
     const t = std.testing;
