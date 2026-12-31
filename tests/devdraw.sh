@@ -90,6 +90,30 @@ void main(int argc, char **argv){
                memcmp(actual,expected,sizeof expected))
                 sysfatal("polygon mismatch %d",t);
         }
+        for(t=0;t<4;t++)
+        for(a=0;a<=2;a++)
+        for(b=0;b<8;b++){
+            Point v[]={{2,5},{34,5},{2,30},{38,18},{16,2},{9,21},{2,5},{20,14},{20,28}};
+            draw(canvas,r,display->black,nil,ZP);
+            memfillcolor(reference,DBlack);
+            line(canvas,v[b],v[b+1],a,a,t,display->white,ZP);
+            memline(reference,v[b],v[b+1],a,a,t,memwhite,ZP,SoverD);
+            if(unloadmemimage(reference,r,expected,sizeof expected)!=sizeof expected ||
+               unloadimage(canvas,r,actual,sizeof actual)!=sizeof actual ||
+               memcmp(actual,expected,sizeof expected))
+                sysfatal("line mismatch %d %d %d",a,b,t);
+        }
+        {
+            Point v[]={{2,5},{34,5},{2,30},{38,18},{16,2}};
+            draw(canvas,r,display->black,nil,ZP);
+            memfillcolor(reference,DBlack);
+            poly(canvas,v,5,Endsquare,Enddisc,2,display->white,ZP);
+            mempoly(reference,v,5,Endsquare,Enddisc,2,memwhite,ZP,SoverD);
+            if(unloadmemimage(reference,r,expected,sizeof expected)!=sizeof expected ||
+               unloadimage(canvas,r,actual,sizeof actual)!=sizeof actual ||
+               memcmp(actual,expected,sizeof expected))
+                sysfatal("polyline mismatch");
+        }
         freeimage(canvas);
         freememimage(reference);
     }

@@ -262,12 +262,25 @@ pub const Device = struct {
                     if (n > 11) return error.BadOperator;
                     d.op = @fromBackingInt(@intCast(n));
                 },
-                'P' => {
+                'L' => {
+                    const dst = try d.image(try number(&r));
+                    const from = try point(&r);
+                    const to = try point(&r);
+                    const left = try number(&r);
+                    const right = try number(&r);
+                    const radius = try r.takeInt(i32, .little);
+                    const src = try d.image(try number(&r));
+                    const sp = try point(&r);
+                    const op = d.op;
+                    d.op = .SoverD;
+                    try mem.memline(dst.*, from, to, left, right, radius, src.*, sp, op);
+                },
+                'p', 'P' => {
                     const dst = try d.image(try number(&r));
                     const n = @as(usize, try r.takeInt(u16, .little)) + 1;
-                    const winding = try r.takeInt(i32, .little);
-                    _ = try number(&r);
-                    _ = try number(&r);
+                    const left = try number(&r);
+                    const right = try number(&r);
+                    const radius = try r.takeInt(i32, .little);
                     const src = try d.image(try number(&r));
                     const sp = try point(&r);
                     const vertices = try d.a.alloc(Point, n);
@@ -279,7 +292,7 @@ pub const Device = struct {
                     }
                     const op = d.op;
                     d.op = .SoverD;
-                    try mem.memfillpoly(dst.*, vertices, winding, src.*, sp, op);
+                    if (cmd == 'P') try mem.memfillpoly(dst.*, vertices, @bitCast(left), src.*, sp, op) else try mem.mempoly(dst.*, vertices, left, right, radius, src.*, sp, op);
                 },
                 'e', 'E' => {
                     const dst = try d.image(try number(&r));

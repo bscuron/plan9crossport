@@ -529,17 +529,29 @@ const Brush = struct {
     }
 };
 
+const ScanMode = enum { normal, arrow, vertical };
 const Crossing = struct {
+    raw: i64,
+    remainder: i64,
+    denominator: i64,
     x: i32,
     direction: i32,
     fn less(_: void, l: Crossing, r: Crossing) bool {
-        return l.x < r.x;
+        return l.raw < r.raw;
     }
 };
 
 /// Intersect each scanline at pixel centers, with half-open vertical edges.
 /// A winding mask of 1 chooses odd-even, -1 chooses nonzero winding.
 pub fn memfillpoly(dst: Image, points: []const P, wind: i32, src: Image, sp: P, op: Op) !void {
+    if (points.len < 3) return;
+    return fillScaled(dst, points, wind, src, draw.subpt(sp, points[0]), op, 1, .normal);
+}
+
+fn fillScaled(dst: Image, points: []const P, wind: i32, src: Image, offset: P, op: Op, comptime shift: u5, comptime mode: ScanMode) !void {
+    const unit = 1 << shift;
+    const half = unit >> 1;
+    const factor = if (shift == 1) 2 else 1;
     if (points.len < 3 or wind == 0) return;
     const crossings = try dst.a.alloc(Crossing, points.len);
     defer dst.a.free(crossings);
@@ -549,33 +561,53 @@ pub fn memfillpoly(dst: Image, points: []const P, wind: i32, src: Image, sp: P, 
         low = @min(low, p.y);
         high = @max(high, p.y);
     }
-    var y = @max(low, dst.clipr.min.y, dst.r.min.y);
+    var clip = dst.r;
+    if (!draw.rectclip(&clip, dst.clipr)) return;
+    if (mode == .vertical) {
+        std.mem.swap(i32, &clip.min.x, &clip.min.y);
+        std.mem.swap(i32, &clip.max.x, &clip.max.y);
+    }
+    var y = @max((low * factor + half) >> shift, clip.min.y);
     const first_row = y;
-    const end = @min(high, dst.clipr.max.y, dst.r.max.y);
-    const offset = draw.subpt(sp, points[0]);
+    const end = @min((high * factor + half) >> shift, clip.max.y);
     while (y < end) : (y += 1) {
         var n: usize = 0;
         var prev = points[points.len - 1];
         for (points) |p| {
             defer prev = p;
-            if ((prev.y > y) == (p.y > y)) continue;
+            const scan = @as(i64, y) * unit + half;
+            if ((prev.y * factor >= scan) == (p.y * factor >= scan)) continue;
             const dx = @as(i64, p.x) - prev.x;
             const dy = @as(i64, p.y) - prev.y;
             // libmemdraw truncates the initial intersection toward zero,
             // then carries a positive remainder down the entire edge.
-            const initial = 2 * (@as(i64, @max(first_row, @min(prev.y, p.y))) - @min(prev.y, p.y)) + 1;
+            const bottom = @min(prev.y, p.y) * factor;
+            const initial = @as(i64, @max(first_row, (bottom + half) >> shift)) * unit + half - bottom;
             const bias: i64 = if ((dx < 0) != (dy < 0) and @rem(initial * dx, dy) != 0) 1 else 0;
-            const x2 = bias + 2 * @as(i64, prev.x) + @divFloor((2 * (@as(i64, y) - prev.y) + 1) * dx, dy);
-            crossings[n] = .{ .x = @intCast((x2 + 1) >> 1), .direction = if (dy > 0) 1 else -1 };
+            const x2 = bias + factor * @as(i64, prev.x) + @divFloor((scan - prev.y * factor) * dx, dy);
+            const den = if (dy < 0) -dy else dy;
+            const num = if (dy < 0) -dx else dx;
+            crossings[n] = .{ .raw = x2, .denominator = den, .remainder = @mod((scan - bottom) * num, den), .x = @intCast((x2 + half) >> shift), .direction = if (dy > 0) 1 else -1 };
             n += 1;
         }
         std.mem.sortUnstable(Crossing, crossings[0..n], {}, Crossing.less);
         var count: i32 = 0;
-        var start: i32 = 0;
+        var first: Crossing = undefined;
         for (crossings[0..n]) |c| {
-            if (count & wind == 0) start = c.x;
+            if (count & wind == 0) first = c;
             count += c.direction;
-            if (count & wind == 0 and start < c.x) try memimagedraw(dst, draw.Rect(start, y, c.x, y + 1), src, draw.Pt(start + offset.x, y + offset.y), null, draw.ZP, op);
+            if (count & wind != 0 or first.x >= clip.max.x or c.x <= clip.min.x) continue;
+            const start = @max(clip.min.x, first.x);
+            const stop = @min(clip.max.x, c.x);
+            if (mode != .vertical and start < stop) {
+                try memimagedraw(dst, draw.Rect(start, y, stop, y + 1), src, draw.Pt(start + offset.x, y + offset.y), null, draw.ZP, op);
+            } else if (mode != .normal and start == stop) {
+                // Preserve arrow tips narrower than a pixel on either axis.
+                const bump: i64 = @intFromBool(first.remainder * c.denominator + c.remainder * first.denominator > first.denominator * c.denominator);
+                const mid: i32 = @intCast((first.raw + c.raw + bump) >> (shift + 1));
+                const at = if (mode == .vertical) draw.Pt(y, mid) else draw.Pt(mid, y);
+                try memimagedraw(dst, draw.Rpt(at, draw.addpt(at, draw.Pt(1, 1))), src, draw.addpt(at, offset), null, draw.ZP, op);
+            }
         }
     }
 }
@@ -620,4 +652,70 @@ pub fn memarc(dst: Image, center: P, a: i32, b: i32, t: i32, src: Image, sp: P, 
     defer mask.deinit();
     try memellipse(mask, center, a, b, t, wedge, center, .S);
     try memimagedraw(dst, bounds, src, draw.addpt(sp, draw.subpt(bounds.min, center)), mask, bounds.min, op);
+}
+
+// libdraw interpolates between slopes spaced at hundredths. Use the same
+// integer interpolation so line edges land on the same side of pixel centers.
+fn slope(i: i32) P {
+    const t = @as(f64, @floatFromInt(i)) / 100;
+    const c = 1024 / @sqrt(1 + t * t);
+    return draw.Pt(@intFromFloat(@round(c)), @intFromFloat(@round(t * c)));
+}
+pub fn icossin2(x: i32, y: i32) P {
+    if (x == 0) return draw.Pt(0, if (y < 0) -1024 else 1024);
+    const ax = @abs(x);
+    const ay = @abs(y);
+    const k: i32 = @intCast((1000 * @as(u64, @min(ax, ay))) / @max(ax, ay));
+    const lo = slope(@divTrunc(k, 10));
+    const hi = slope(@divTrunc(k, 10) + 1);
+    var v = draw.addpt(lo, draw.divpt(draw.mulpt(draw.subpt(hi, lo), @rem(k, 10)), 10));
+    if (ay > ax) std.mem.swap(i32, &v.x, &v.y);
+    if (x < 0) v.x = -v.x;
+    if (y < 0) v.y = -v.y;
+    return v;
+}
+
+fn lineEnd(dst: Image, p: P, v: P, style: u32, radius: i32, src: Image, d: P, op: Op) ![2]P {
+    const tip = draw.addpt(draw.addpt(draw.mulpt(p, 1024), draw.Pt(512, 512)), draw.divpt(v, 2));
+    const normal = draw.Pt(v.y, -v.x);
+    const half = draw.divpt(draw.mulpt(normal, 2 * radius + 1), 2);
+    if (style & 31 == 1) try memellipse(dst, p, radius, radius, -1, src, draw.addpt(p, d), op);
+    if (style & 31 != 2) return .{ draw.addpt(tip, half), draw.subpt(tip, half) };
+    const shaft = draw.subpt(tip, draw.mulpt(v, if (style == 2) 8 else @intCast((style >> 5) & 511)));
+    const back = draw.subpt(tip, draw.mulpt(v, if (style == 2) 10 else @intCast((style >> 14) & 511)));
+    const wing = draw.addpt(half, draw.mulpt(normal, if (style == 2) 3 else @intCast(style >> 23)));
+    const head = [_]P{ draw.addpt(shaft, half), draw.addpt(back, wing), tip, draw.subpt(back, wing), draw.subpt(shaft, half) };
+    try fillScaled(dst, &head, -1, src, d, op, 10, .arrow);
+    var rotated = head;
+    for (&rotated) |*point| std.mem.swap(i32, &point.x, &point.y);
+    try fillScaled(dst, &rotated, -1, src, d, op, 10, .vertical);
+    return .{ head[0], head[4] };
+}
+pub fn memline(dst: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i32, src: Image, sp: P, op: Op) !void {
+    if (radius < 0 or radius > 500000 or @max(@abs(p0.x), @abs(p0.y), @abs(p1.x), @abs(p1.y)) > 1000000) return error.InvalidLine;
+    const delta = draw.subpt(p1, p0);
+    const reverse = if (@abs(delta.x) > @abs(delta.y)) delta.x < 0 else delta.y < 0;
+    const a = if (reverse) p1 else p0;
+    const b = if (reverse) p0 else p1;
+    if ((a.x == b.x or a.y == b.y) and end0 & 31 == 0 and end1 & 31 == 0) {
+        var r = draw.Rpt(a, b);
+        if (a.x == b.x) {
+            r.min.x -= radius;
+            r.max.x += radius + 1;
+        } else {
+            r.min.y -= radius;
+            r.max.y += radius + 1;
+        }
+        return memimagedraw(dst, r, src, sp, null, draw.ZP, op);
+    }
+    const d = draw.subpt(sp, p0);
+    const v = icossin2(b.x - a.x, b.y - a.y);
+    const start = try lineEnd(dst, a, draw.mulpt(v, -1), if (reverse) end1 else end0, radius, src, d, op);
+    const finish = try lineEnd(dst, b, v, if (reverse) end0 else end1, radius, src, d, op);
+    try fillScaled(dst, &(start ++ finish), -1, src, d, op, 10, .normal);
+}
+pub fn mempoly(dst: Image, points: []const P, end0: u32, end1: u32, radius: i32, src: Image, sp: P, op: Op) !void {
+    if (points.len < 2) return;
+    const d = draw.subpt(sp, points[0]);
+    for (points[1..], 1..) |p, i| try memline(dst, points[i - 1], p, if (i == 1) end0 else 1, if (i == points.len - 1) end1 else 1, radius, src, draw.addpt(d, points[i - 1]), op);
 }
