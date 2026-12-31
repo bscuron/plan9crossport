@@ -102,7 +102,7 @@ const Editor = struct {
     counter: usize = 0,
     marks: [26]usize = @splat(0),
     changed: bool = false,
-    re: ?regexp.Regex = null,
+    re: ?regexp.EditorMatcher = null,
     previous: ?Line = null,
     page: usize = 20,
     browse_mode: u8 = 'p',
@@ -166,7 +166,7 @@ const Editor = struct {
         const pattern = delimited(s, delim);
         _ = takeDelimiter(s, delim);
         if (pattern.len > 0) {
-            const re = try regexp.compile(e.gpa, pattern, .{});
+            const re = try regexp.EditorMatcher.init(e.gpa, pattern, .{});
             if (e.re) |*old| old.deinit();
             e.re = re;
         }
