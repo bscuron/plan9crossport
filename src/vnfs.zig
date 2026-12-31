@@ -93,6 +93,38 @@ const Node = struct {
     mounted: ?*Mount = null,
     children: std.StringArrayHashMapUnmanaged(*Node) = .empty,
 
+    fn owner(n: *Node) ?*Node {
+        var cur = n;
+        while (cur.source == null) cur = cur.parent orelse return null;
+        return cur;
+    }
+
+    const Directory = struct { fs: *disk.FileSystem, id: disk.FileId };
+
+    // A configured path between two mounts is also a directory in the
+    // enclosing snapshot, when it exists. Resolve it with the caller's
+    // credentials, never a cached privileged lookup.
+    fn directory(n: *Node, t: *Tree, user: disk.User) !?Directory {
+        if (n.control != .none) return null;
+        const base = n.owner() orelse return null;
+        const fs = try base.volume(t);
+        var id = fs.root();
+        if (base != n) {
+            var parts: std.ArrayList(Str) = .empty;
+            defer parts.deinit(t.a);
+            var cur = n;
+            while (cur != base) : (cur = cur.parent.?) try parts.append(t.a, cur.name);
+            while (parts.pop()) |name| {
+                id = fs.lookup(user, id, name) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDirectory => return null,
+                    else => return err,
+                };
+            }
+            if ((try fs.getattr(id)).mode & 0xf000 != 0x4000) return null;
+        }
+        return .{ .fs = fs, .id = id };
+    }
+
     fn volume(n: *Node, t: *Tree) !*disk.FileSystem {
         if (n.mounted == null) {
             const path = n.source orelse return error.FileNotFound;
@@ -211,7 +243,7 @@ const Tree = struct {
                     if (!entry.found_existing) entry.value_ptr.* = try t.new(node, part);
                     node = entry.value_ptr.*;
                     if (node.control != .none) return error.BadConfig;
-                    node.stamp = @max(node.stamp, stamp);
+                    if (node.source == null) node.stamp = @max(node.stamp, stamp);
                 }
                 node.source = source;
                 node.stamp = stamp;
@@ -255,7 +287,11 @@ const Tree = struct {
             const old = prior.fid.node;
             const n = paths.get(old) orelse continue;
             if (old.parent != null and !eq(old.source orelse "", n.source orelse "")) continue;
-            if (prior.fid.inner != null and (!eq(old.source orelse "", n.source orelse "") or old.stamp != n.stamp)) continue;
+            if (prior.fid.inner != null) {
+                const prev = old.owner() orelse continue;
+                const current = n.owner() orelse continue;
+                if (paths.get(prev) != current or !eq(prev.source.?, current.source.?) or prev.stamp != current.stamp) continue;
+            }
             var h = prior.*;
             h.fid.node = n;
             try next.handles.put(t.a, h.fid, h);
@@ -308,7 +344,7 @@ const Tree = struct {
         const h = try t.decodeHandle(&prior.bytes);
         const n = h.fid.node;
         if (h.fid.inner) |id| {
-            const fs = try n.volume(t);
+            const fs = try (n.owner() orelse return error.BadHandle).volume(t);
             var attr = try fs.getattr(id);
             attr.blocks *|= fs.blockSize();
             return attr;
@@ -317,8 +353,8 @@ const Tree = struct {
         return .{ .mode = 0o40555, .uid = 0, .gid = 0, .size = 1024, .links = 10, .blocks = 0, .atime = n.stamp, .mtime = n.stamp, .ctime = n.stamp };
     }
 
-    fn child(t: *Tree, n: *Node, fs: *const disk.FileSystem, id: disk.FileId) !Handle {
-        if (std.meta.eql(id, fs.root())) return t.identify(.{ .node = n });
+    fn child(t: *Tree, n: *Node, base: disk.FileId, id: disk.FileId) !Handle {
+        if (std.meta.eql(id, base)) return t.identify(.{ .node = n });
         return t.identify(.{ .node = n, .inner = id });
     }
     pub fn lookup(t: *Tree, user: disk.User, h: Handle, name: Str) !Handle {
@@ -328,9 +364,9 @@ const Tree = struct {
             if (eq(name, "..")) return t.identify(.{ .node = n.parent orelse n });
             if (n.children.get(name)) |kid| return t.identify(.{ .node = kid });
         }
-        const fs = try n.volume(t);
-        const id = try fs.lookup(user, h.fid.inner orelse fs.root(), name);
-        return t.child(n, fs, id);
+        const dir = try n.directory(t, user) orelse return error.FileNotFound;
+        const id = try dir.fs.lookup(user, h.fid.inner orelse dir.id, name);
+        return t.child(n, dir.id, id);
     }
     pub fn readDir(t: *Tree, user: disk.User, h: Handle, cookie: *u64) !?Entry {
         const n = h.fid.node;
@@ -341,13 +377,15 @@ const Tree = struct {
             const kid = n.children.values()[i];
             return try Entry.init(try t.identify(.{ .node = kid }), kid.name);
         }
-        if (n.source == null) return null;
-        const fs = try n.volume(t);
+        const dir = try n.directory(t, user) orelse return null;
         var c = cookie.* - count;
-        while (try fs.readDir(user, h.fid.inner orelse fs.root(), &c)) |entry| {
+        while (try dir.fs.readDir(user, h.fid.inner orelse dir.id, &c)) |entry| {
             cookie.* = try std.math.add(u64, c, count);
             if (h.fid.inner == null and n.children.contains(entry.name())) continue;
-            const kid = try t.child(n, fs, entry.id);
+            const kid = if (h.fid.inner == null and eq(entry.name(), ".."))
+                try t.identify(.{ .node = n.parent orelse n })
+            else
+                try t.child(n, dir.id, entry.id);
             return try Entry.init(kid, entry.name());
         }
         return null;
@@ -364,11 +402,11 @@ const Tree = struct {
             return len;
         }
         const id = h.fid.inner orelse return error.NotFile;
-        return (try h.fid.node.volume(t)).readFile(user, id, offset, buf);
+        return (try (h.fid.node.owner() orelse return error.BadHandle).volume(t)).readFile(user, id, offset, buf);
     }
     pub fn readLink(t: *Tree, user: disk.User, h: Handle, buf: []u8) !Str {
         const id = h.fid.inner orelse return error.NotLink;
-        return (try h.fid.node.volume(t)).readLink(user, id, buf);
+        return (try (h.fid.node.owner() orelse return error.BadHandle).volume(t)).readLink(user, id, buf);
     }
 };
 
@@ -512,4 +550,61 @@ test "vnfs refresh preserves matching handles, drops removed snapshots and rejec
     try t.expectEqual(file.number, live.number);
     try t.expectEqualStrings("new", buf[0..try tree.readFile(user, live, 12288, &buf)]);
     _ = try tree.lookup(user, tree.root(), "new");
+}
+
+test "vnfs nested mounts retain neighboring files and invalidate inherited handles on parent change" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Make inode 5 point at the original directory containing abc and l.
+    // Replace the root directory with one entry named sub.
+    var image = @import("ext2.zig").testImage();
+    image[3073] = 1; // mark block 9 allocated
+    const root_inode = image[4096 + 128 ..][0..128];
+    @memcpy(image[4096 + 4 * 128 ..][0..128], root_inode);
+    std.mem.writeInt(u32, root_inode[40..44], 9, .little);
+    const root = image[9 * 1024 ..];
+    root[0] = 5;
+    root[5] = 4;
+    root[6] = 3;
+    @memcpy(root[8..11], "sub");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "disk", .data = &image });
+    const cwd = try std.process.currentPathAlloc(t.io, t.allocator);
+    defer t.allocator.free(cwd);
+    const path = try std.fs.path.join(t.allocator, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer t.allocator.free(path);
+    const config = try std.fs.path.join(t.allocator, &.{ path, "config" });
+    defer t.allocator.free(config);
+    const spec = try std.fmt.allocPrint(t.allocator, "mount /image {s}/disk 1\nmount /image/sub/l {s}/disk 5\nmount /image/sub/new/deep /dev/null 7\n", .{ path, path });
+    defer t.allocator.free(spec);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config", .data = spec });
+    var tree = Tree{ .io = t.io, .a = t.allocator, .config_path = config };
+    defer tree.deinit();
+    try tree.load();
+    const user = disk.User{ .uid = 42, .gid = 42, .groups = &.{12} };
+    const m = try tree.lookup(user, tree.root(), "image");
+    const sub = try tree.lookup(user, m, "sub");
+    const nested = try tree.lookup(user, sub, "l");
+    try t.expectEqual(sub.bytes, (try tree.lookup(user, nested, "..")).bytes);
+    const nested_sub = try tree.lookup(user, nested, "sub");
+    const outer = try tree.lookup(user, sub, "abc");
+    const inner = try tree.lookup(user, nested_sub, "abc");
+    try t.expect(outer.number != inner.number);
+    var cookie: u64 = 0;
+    for ([_]Str{ "l", "new", "abc" }) |name| try t.expectEqualStrings(name, (try tree.readDir(user, sub, &cookie)).?.name());
+    try t.expect(try tree.readDir(user, sub, &cookie) == null);
+    const absent = try tree.lookup(user, sub, "new");
+    cookie = 0;
+    try t.expectEqualStrings("deep", (try tree.readDir(user, absent, &cookie)).?.name());
+    try t.expect(try tree.readDir(user, absent, &cookie) == null);
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("end", buf[0..try tree.readFile(user, outer, 12288, &buf)]);
+    try t.expectEqual(12291, (try tree.getattr(outer)).size);
+    try t.expectError(error.PermissionDenied, tree.readFile(.{ .uid = 42, .gid = 42 }, outer, 12288, &buf));
+    spec[std.mem.indexOfScalar(u8, spec, '\n').? - 1] = '2';
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config", .data = spec });
+    try tree.reload();
+    try t.expectError(error.BadHandle, tree.decodeHandle(&outer.bytes));
+    const retained = try tree.decodeHandle(&inner.bytes);
+    try t.expectEqualStrings("end", buf[0..try tree.readFile(user, retained, 12288, &buf)]);
 }
