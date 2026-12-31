@@ -93,6 +93,7 @@ are separate processes and require an installation of their own.
 | `dblook name domain` | Resolve face dictionaries and domain aliases in user and distribution face directories. |
 | `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. Interactive windows are pending. |
 | `upas/aliasmail [-df] [-n namefiles] names ...` | Resolve system aliases and local self references. |
+| `upas/filter [-hb] recipient mailbox [regexp mailbox ...]` | Select a local mailbox by sender, header or message pattern and append under an exclusive lock. |
 | `auxpm [-mpercent] [files ...]` | Single-column troff page composition with margins, spacing and page titles. |
 | `troff2png [troff options] [files ...]` | Render a cropped manuscript page with embedded Times bitmap fonts at 144 dpi. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |

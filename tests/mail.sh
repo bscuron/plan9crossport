@@ -126,3 +126,7 @@ test -s "$tmp/faces.png"
     printf 'one\ntwo@example.invalid\nlocal!self\nlocal!other!user\n' >"$tmp/expected"
     cmp "$tmp/expected" "$tmp/got"
 )
+"$nine" upas/filter -h user "$tmp/default" '^Subject:' "$tmp/headers" < "$tmp/msg/rawunix"
+"$nine" upas/filter -b user "$tmp/default" 'One=20message' "$tmp/headers" < "$tmp/msg/rawunix"
+test "$(grep -c '^From local' "$tmp/headers")" = 2
+test ! -f "$tmp/default"
