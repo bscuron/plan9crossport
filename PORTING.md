@@ -44,7 +44,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `.github` | 2 | Partial (native Zig CI for Linux, macOS and Windows with optional Windows desktop checks, weekly action updates. All four jobs passed at [ea73414](https://github.com/bscuron/plan9crossport/actions/runs/52918828721). New master pushes leave the active build running) |
 | `acid` | 24 | Partial (port source, addsrcdir and findsrc helpers, machine-specific initial paths and loaded source lists. Other debugger modules remain) |
 | `bin/9` | 1 | Partial |
-| `bin/9.rc` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
+| `bin/9.rc` | 1 | Partial (executable and rc sourcing. Sourced aliases honor rc path order, direct invocation still uses the bundled command table) |
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
 | `bin/9c` | 1 | Partial (GNU and Clang drivers, diagnostic filtering and legacy hosts pending) |
 | `bin/9fs` | 1 | Partial (existing service check, foreground bridge, preserves stale sockets) |
@@ -89,8 +89,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/stop` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/tref` | 1 | Partial (inputfile assignments and reference substitution) |
 | `bin/troff2png` | 1 | Partial (first page with Times subfonts, PostScript graphics, glyph coverage and exact rasterization pending) |
-| `bin/u` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
-| `bin/u.rc` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
+| `bin/u` | 1 | Partial (executable and rc sourcing. Sourced aliases honor rc path order, direct invocation still uses the bundled command table) |
+| `bin/u.rc` | 1 | Partial (executable and rc sourcing. Sourced aliases honor rc path order, direct invocation still uses the bundled command table) |
 | `bin/unmount` | 1 | Partial (host umount and Linux fusermount dispatch, no live unmounts tested) |
 | `bin/upas` | 6 | Partial (msgcat reads rawunix files, local messages and stdin. Profile scripts read local or 9P messages. Updates replace each file separately, concurrent writers and live mailbox changes pending) |
 | `bin/venti` | 1 | Installed Venti command aliases |
@@ -220,7 +220,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/primes.c` | 1 | Partial (next prime and inclusive ranges, OpenBSD differential tests. Native target validation pending) |
 | `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11, AppKit and Win32, Times fonts, drawing primitives, magnification, offsets and split views. Custom bitmap fonts, special character maps and fallback names via -F and -M. Live page selection, magnification, offsets, split panels, resizing and pan menu. Streams completed sheets to stdout. Accepts -t with disabled timer like the pinned X11 implementation. Interactive input updates as complete lines arrive and keeps the stream history in memory for previous-page navigation) |
 | `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
-| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, switch and nested case matching, rune-aware patterns and filename expansion. Job control, signal traps and full startup behavior pending) |
+| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, switch and nested case matching, explicit path and PATH search, rune-aware patterns and filename expansion. Job control, signal traps and full startup behavior pending) |
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
