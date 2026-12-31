@@ -10,6 +10,21 @@ const Clipboard = @import("clipboard.zig");
 const Window = @import("window.zig").Window;
 const windows = @import("builtin").os.tag == .windows;
 const pty = @import("pty.zig");
+const cursors = @import("cursor.zig");
+
+// 9term/data.c whitearrow uses the normal arrow's outline with a
+// two-pixel black edge and the hotspot at the upper left.
+const hold_arrow: cursors.Cursor2 = blk: {
+    const rows = [_]u16{
+        0xffff, 0xffff, 0xc006, 0xc01c, 0xc030, 0xc030, 0xc038, 0xc01c,
+        0xc00e, 0xc007, 0xce0e, 0xdf1c, 0xd3b8, 0xf1f0, 0xe0e0, 0xc040,
+    };
+    var shape = cursors.bigarrow;
+    shape.offset = d.Pt(0, 0);
+    for (&shape.clr, shape.set) |*clear, black| clear.* |= black;
+    for (rows, 0..) |row, i| std.mem.writeInt(u16, shape.set[i * 4 ..][0..2], row, .big);
+    break :blk shape;
+};
 const utf = @import("utf.zig");
 const Runes = std.ArrayList(u21);
 const Size = @import("imageview.zig").Size;
@@ -800,7 +815,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     try win.openResizable(io, a, &env, "9term", size.w, size.h);
     defer win.close();
     if (windows and rio) win.rio_pointers = true;
-    try win.setCursor(@import("cursor.zig").bigarrow);
+    try win.setCursor(cursors.bigarrow);
     var editor = Editor{ .io = io, .env = &env, .cook = cooked, .scroll = scroll };
     editor.clip.attach(io, &env, &win);
     defer editor.clip.deinit(a);
@@ -838,8 +853,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     defer if (@hasDecl(Window, "setHold") and hold_frame) win.setHold(false) catch {};
     while (true) {
         if (dirty) {
-            if (@hasDecl(Window, "setHold") and hold_frame != text.hold) {
-                try win.setHold(text.hold);
+            if (hold_frame != text.hold) {
+                if (@hasDecl(Window, "setHold")) try win.setHold(text.hold);
+                try win.setCursor(if (text.hold) hold_arrow else cursors.bigarrow);
                 hold_frame = text.hold;
             }
             try grid.render(&text, &font, screen);
