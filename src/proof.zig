@@ -5,6 +5,7 @@ const Str = []const u8;
 const Alloc = std.mem.Allocator;
 const mem = @import("memdraw.zig");
 const draw = @import("draw.zig");
+const Book = @import("proofmap.zig").Book;
 const Raster = @import("raster.zig").Raster;
 const ditroff = @import("ditroff.zig");
 const plot = @import("plot/canvas.zig");
@@ -19,6 +20,8 @@ fn eq(a: Str, b: Str) bool {
 }
 const Options = struct {
     ppi: ?i32 = null,
+    font_dir: ?Str = null,
+    debug: bool = false,
     views: i32 = 1,
     mag: f64 = 10.0 / 11.0,
     offset: XY = .{},
@@ -28,12 +31,19 @@ const Options = struct {
             const arg = args[i];
             i += 1;
             if (eq(arg, "--")) break;
-            if (eq(arg, "-d")) continue;
+            if (eq(arg, "-d")) {
+                o.debug = !o.debug;
+                continue;
+            }
             const value: Str = if (arg.len > 2) arg[2..] else blk: {
                 if (i == args.len) return error.Usage;
                 i += 1;
                 break :blk args[i - 1];
             };
+            if (arg[1] == 'F') {
+                o.font_dir = value;
+                continue;
+            }
             const n = try std.fmt.parseFloat(f64, value);
             if (!std.math.isFinite(n)) return error.InvalidArgument;
             switch (arg[1]) {
@@ -55,6 +65,7 @@ pub const Preview = struct {
     a: Alloc,
     out: *Io.Writer,
     options: Options,
+    book: ?*Book = null,
     faces: [33]Str = @splat("R"),
     face: usize = 1,
     size: i64 = 10,
@@ -159,6 +170,10 @@ pub const Preview = struct {
         const r = if (d.raster) |*r| r else return;
         const point = d.pos.mul(720 / real(d.resolution)).add(d.options.offset.mul(720 / real(r.dpi)));
         if (@abs(point.x) > 1e8 or @abs(point.y) > 1e8) return;
+        if (d.book) |book| {
+            const pixel = point.mul(real(r.dpi) / 720);
+            if (try book.glyph(r.image, draw.Pt(@intFromFloat(pixel.x), @intFromFloat(pixel.y)), d.faces[d.face], code, d.size, d.options.mag)) return;
+        }
         try r.glyph(code, d.faces[d.face], d.size, @intFromFloat(@round(point.x)), @intFromFloat(@round(point.y)));
     }
     fn delta(data: *Str) !XY {
@@ -220,7 +235,14 @@ pub fn render(a: Alloc, data: Str, ppi: i32, out: *Io.Writer) !void {
 pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var options: Options = .{};
     const i = try options.parse(args);
+    const bin = try std.process.executableDirPathAlloc(io, gpa);
+    defer gpa.free(bin);
+    const default = try std.fs.path.join(gpa, &.{ bin, "../font" });
+    defer gpa.free(default);
+    var book: ?Book = Book.open(io, gpa, options.font_dir orelse default, options.debug) catch |err| if (err == error.FileNotFound and options.font_dir == null) null else return err;
+    defer if (book) |*b| b.deinit();
     var preview = Preview.init(gpa, options, out);
+    if (book) |*b| preview.book = b;
     defer preview.deinit();
     var buf: [8192]u8 = undefined;
     const file = if (i == args.len or eq(args[i], "-")) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
@@ -245,4 +267,20 @@ test "split pages keep clipped line and text in distinct panels" {
     try t.expectEqual(@as(u32, 0), image.pixel(draw.Pt(0, 10)));
     try t.expectEqual(@as(u32, 255), image.pixel(draw.Pt(255, 10)));
     try t.expect(std.mem.min(u8, image.data[15 * 510 ..]) < 128);
+}
+
+test "proof -F loads the requested font MAP in a ditroff stream" {
+    const t = std.testing;
+    var opt = Options{};
+    try t.expectEqual(3, try opt.parse(&.{ "-F", "src/font", "-d", "input" }));
+    try t.expect(opt.debug);
+    var book = try Book.open(t.io, t.allocator, opt.font_dir.?, false);
+    defer book.deinit();
+    var bytes = Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    var d = Preview.init(t.allocator, opt, &bytes.writer);
+    defer d.deinit();
+    d.book = &book;
+    try ditroff.convert(&d, "x res 720 1 1\np1\nH720\nV720\ns16\nf1\nCfi\n");
+    try t.expect(book.cache.count() > 0);
 }
