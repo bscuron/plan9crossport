@@ -583,3 +583,221 @@ pub fn resolveAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range
     if (p.s.len != 0) return error.Address;
     return result;
 }
+
+// In-process sam terminal. The command and file panes use the same Editor
+// objects as sam -d. Consecutive typed characters form a single undo record.
+const Terminal = struct {
+    const Frame = @import("frame.zig").Frame;
+    const Font = @import("font.zig").Font;
+    const Image = @import("memdraw.zig").Image;
+    const draw = @import("draw.zig");
+    const X = @import("xwindow.zig");
+    const top = 124;
+    menu: *Menu,
+    font: *Font,
+    image: Image,
+    log: *Io.Writer.Allocating,
+    line: std.ArrayList(u8) = .empty,
+    typing: ?std.ArrayList(u8) = null,
+    command_focus: bool = true,
+    warned: bool = false,
+    origin: usize = 0,
+    anchor: ?usize = null,
+    buttons: u32 = 0,
+
+    fn back(text: Str, pos: usize) usize {
+        var p = pos -| 1;
+        while (p > 0 and text[p] & 0xc0 == 0x80) p -= 1;
+        return p;
+    }
+    fn offset(text: Str, count: usize) usize {
+        var p: usize = 0;
+        for (0..count) |_| {
+            if (p == text.len) break;
+            p = next(text, p);
+        }
+        return p;
+    }
+    fn body(t: *Terminal, e: *Editor) !Frame {
+        var f = try Frame.init(t.menu.scratch, t.font, draw.Rect(14, top, 800, 600));
+        errdefer f.deinit();
+        t.origin = @min(t.origin, e.text.len);
+        const rest = e.text[t.origin..];
+        const bytes = rest[0..@min(rest.len, 16384)];
+        try f.insert(0, bytes);
+        f.select(runeCount(bytes[0..@min(bytes.len, e.dot.start -| t.origin)]), runeCount(bytes[0..@min(bytes.len, e.dot.end -| t.origin)]));
+        return f;
+    }
+    fn paint(t: *Terminal) !void {
+        const a = t.menu.scratch;
+        t.image.fill(0x555555ff);
+        var cmd = try Frame.init(a, t.font, draw.Rect(4, 1, 800, 106));
+        defer cmd.deinit();
+        const log = t.log.written();
+        var i = log.len;
+        var n: usize = 0;
+        while (i != 0 and n < 6 and log.len - i < 430) {
+            i = back(log, i);
+            if (log[i] == '\n') n += 1;
+        }
+        if (i < log.len and log[i] == '\n') i += 1;
+        try cmd.insert(0, log[i..]);
+        try cmd.insert(cmd.count(), t.line.items);
+        try cmd.redraw(t.image, .{ .back = 0xeaffffff }, t.command_focus);
+        var label = try Frame.init(a, t.font, draw.Rect(4, 107, 800, 123));
+        defer label.deinit();
+        if (t.menu.current) |e| {
+            try label.insert(0, if (e.dirty()) "'-. " else " -. ");
+            try label.insert(label.count(), e.name);
+            var f = try t.body(e);
+            defer f.deinit();
+            try f.redraw(t.image, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, !t.command_focus and e.dot.start >= t.origin and e.dot.start <= t.origin + offset(e.text[t.origin..], f.count()));
+            const len = @max(1, e.text.len);
+            const y0 = top + (600 - top) * t.origin / len;
+            const y1 = @min(600, @max(y0 + 2, top + (600 - top) * (t.origin + offset(e.text[t.origin..], f.count())) / len));
+            for (y0..y1) |y| for (1..12) |x| t.image.put(draw.Pt(@intCast(x), @intCast(y)), 0xffffff);
+        } else try label.insert(0, "no current file");
+        try label.redraw(t.image, .{ .back = 0x9999ccff }, false);
+    }
+    fn execute(t: *Terminal) !bool {
+        t.typing = null;
+        const script = try t.menu.a.dupe(u8, t.line.items);
+        defer t.line.clearRetainingCapacity();
+        try t.log.writer.print("{s}\n", .{script});
+        if (std.mem.eql(u8, script, "q")) {
+            if (!t.menu.dirty() or t.warned) return false;
+            t.warned = true;
+            try t.log.writer.writeAll("?changed files\n");
+            return true;
+        }
+        t.warned = false;
+        const old = t.menu.current;
+        if (std.mem.eql(u8, script, "n")) {
+            for (t.menu.files.items) |e| try t.log.writer.print("{s}{s} {s}\n", .{ if (e.dirty()) "'" else " ", if (e == old) "-." else "- ", e.name });
+        } else t.menu.command(if (script.len == 0) "+p" else script) catch |err| {
+            try t.log.writer.print("?{s}\n", .{@errorName(err)});
+        };
+        if (old != t.menu.current) t.origin = 0;
+        if (t.menu.current) |e| try t.reveal(e);
+        return true;
+    }
+    fn reveal(t: *Terminal, e: *Editor) !void {
+        if (e.dot.start < t.origin) t.origin = e.dot.start;
+        var f = try t.body(e);
+        defer f.deinit();
+        if (f.full and f.p0 == f.count()) {
+            t.origin = e.dot.start;
+            var lines: usize = 0;
+            var chars: usize = 0;
+            while (t.origin != 0 and lines < 16 and chars < 1200) : (chars += 1) {
+                t.origin = back(e.text, t.origin);
+                if (e.text[t.origin] == '\n') lines += 1;
+            }
+        }
+    }
+    fn key(t: *Terminal, k: u32) !bool {
+        if (k == 27) {
+            t.command_focus = !t.command_focus;
+            t.typing = null;
+            return true;
+        }
+        if (t.command_focus and k == 10) return t.execute();
+        if (!t.command_focus and (k == 0xf011 or k == 0xf012)) {
+            const e = t.menu.current orelse return true;
+            t.typing = null;
+            const p = if (k == 0xf011) back(e.text, e.dot.start) else @min(e.text.len, next(e.text, e.dot.end));
+            e.dot = span(p, p);
+            try t.reveal(e);
+            return true;
+        }
+        const erase = k == 8 or k == 127;
+        var buf: [4]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        if (!erase) {
+            if (k != 9 and k != 10 and (k < 32 or (k >= 0xf000 and k <= 0xf1ff) or k > 0x10ffff)) return true;
+            try @import("utf.zig").write(&w, @intCast(k));
+        }
+        if (t.command_focus) {
+            if (erase) t.line.shrinkRetainingCapacity(back(t.line.items, t.line.items.len)) else try t.line.appendSlice(t.menu.a, w.buffered());
+        } else if (t.menu.current) |e| {
+            if (t.typing == null) {
+                var copy: std.ArrayList(u8) = .empty;
+                try copy.appendSlice(e.a, e.text);
+                try e.history.append(e.a, .{ .text = e.text, .dot = e.dot });
+                t.typing = copy;
+            }
+            var d = e.dot;
+            if (erase and d.start == d.end) d.start = back(e.text, d.start);
+            try t.typing.?.replaceRange(e.a, d.start, d.end - d.start, w.buffered());
+            e.text = t.typing.?.items;
+            const p = d.start + w.buffered().len;
+            e.dot = span(p, p);
+            e.mark = span(@min(e.mark.start, e.text.len), @min(e.mark.end, e.text.len));
+            t.warned = false;
+            try t.reveal(e);
+        }
+        return true;
+    }
+    fn mouse(t: *Terminal, m: X.Mouse) !void {
+        const pressed = m.buttons & ~t.buttons;
+        t.buttons = m.buttons;
+        if (m.buttons & 1 == 0) t.anchor = null;
+        if (pressed != 0) t.typing = null;
+        if (m.y < top) {
+            if (pressed & 1 != 0) t.command_focus = true;
+            return;
+        }
+        const e = t.menu.current orelse return;
+        if (pressed & 24 != 0) {
+            for (0..3) |_| {
+                if (pressed & 8 != 0) {
+                    t.origin = t.origin -| 1;
+                    while (t.origin != 0 and e.text[t.origin - 1] != '\n') t.origin -= 1;
+                } else t.origin = endLine(e.text, t.origin);
+            }
+        }
+        if (m.buttons & 1 != 0) {
+            t.command_focus = false;
+            var f = try t.body(e);
+            defer f.deinit();
+            const p = t.origin + offset(e.text[t.origin..], f.charOfPoint(draw.Pt(m.x, m.y)));
+            const anchor = @min(e.text.len, t.anchor orelse p);
+            t.anchor = anchor;
+            e.dot = span(@min(p, anchor), @max(p, anchor));
+        }
+    }
+};
+pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: Args) !u8 {
+    if (@import("builtin").os.tag == .windows) return error.NoDisplay;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = env.get("PLAN9") orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
+    var font = try Terminal.Font.open(io, gpa, try std.fs.path.join(a, &.{ base, "font/fixed/unicode.9x15.font" }));
+    defer font.deinit();
+    var x: Terminal.X = undefined;
+    try x.open(io, gpa, env, "sam", 800, 600);
+    defer x.close();
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = io, .scratch = gpa, .out = &log.writer };
+    for (args) |path| {
+        if (std.mem.startsWith(u8, path, "-")) return error.Usage;
+        _ = try menu.add(path);
+    }
+    if (args.len == 0) _ = try menu.add("");
+    menu.current = menu.files.items[0];
+    menu.load(menu.current.?);
+    var t = Terminal{ .menu = &menu, .font = &font, .log = &log, .image = try Terminal.Image.init(gpa, Terminal.draw.Rect(0, 0, 800, 600), Terminal.draw.XRGB32) };
+    defer t.image.deinit();
+    while (true) {
+        try t.paint();
+        try x.present(t.image);
+        switch (try x.event()) {
+            .key => |k| if (!try t.key(k)) break,
+            .mouse => |m| try t.mouse(m),
+            .close => break,
+            else => {},
+        }
+    }
+    return 0;
+}
