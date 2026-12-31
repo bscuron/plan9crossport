@@ -54,6 +54,15 @@ pub fn listen(io: Io, a: Allocator, user: Str, env: *const Env, name: Str) !Serv
     defer a.free(namespace);
     if (namespace.len == 0) return error.NamespaceNotSet;
     const path = try std.fs.path.join(a, &.{ namespace, name });
+    return listenOwned(io, a, path);
+}
+
+pub fn listenPath(io: Io, a: Allocator, path: Str) !Service {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.BadServiceName;
+    return listenOwned(io, a, try a.dupe(u8, path));
+}
+
+fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
     errdefer a.free(path);
     if (@import("builtin").os.tag == .openbsd and path.len >= 104) return error.NameTooLong;
     const address = try Io.net.UnixAddress.init(path);

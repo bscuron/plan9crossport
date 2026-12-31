@@ -123,7 +123,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9import.c` | 1 | Pending |
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Pending |
-| `src/cmd/9pserve.c` | 1 | Pending |
+| `src/cmd/9pserve.c` | 1 | Partial (Unix listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
 | `src/cmd/9term` | 22 | Pending |
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
