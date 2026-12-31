@@ -14,7 +14,7 @@ import time
 private_display = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))["private_display"]
 
 
-def exercise(prefix, raw=False):
+def exercise(prefix, mode="cooked"):
     prefix = prefix.resolve()
     tools = prefix / "bin"
     with private_display(prefix) as (screen, env, cwd):
@@ -55,8 +55,10 @@ def exercise(prefix, raw=False):
             script = (r"printf '\033];work/\007run\n'; while ! test -f trigger; do sleep .1; done; "
                       r"printf '\033];work/-host\007delay\n'; "
                       'while read l; do echo "got-$l"; done')
-            if raw:
+            if mode == "raw":
                 script = "stty -echo; echo 'nocook cook'; while read x; do echo got-$x; done"
+            elif mode == "interrupt":
+                script = "stty -a >modes; echo run; stty raw -echo; exec /bin/dd bs=1 of=typed 2>/dev/null"
             child = sp.Popen([tools / "win", "-n", "test", "/bin/sh", "-c", script],
                              start_new_session=True, **opts)
             for _ in range(100):
@@ -64,13 +66,39 @@ def exercise(prefix, raw=False):
                                                  timeout=4, **opts):
                     break
                 time.sleep(.05)
-            expect(b"nocook cook\n" if raw else b"run\n")
+            expect(b"nocook cook\n" if mode == "raw" else b"run\n")
             time.sleep(.3)
             shot = screen.snapshot("terminal")
             # The two editors divide vertical space differently.
             top = max(y for y in range(1, 590)
                       if shot.color(500, y) == "ffffea" and shot.color(500, y - 1) != "ffffea")
-            if raw:
+            if mode == "interrupt":
+                modes = (cwd / "modes").read_bytes()
+                assert b"intr = ^?" in modes and b"erase = ^H" in modes, modes
+                screen.click(1, 18, 460)
+                screen.type("ab")
+                expect(b"run\nab")
+                key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(0xffff))
+                for down in (1, 0):
+                    screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+                screen.x.XSync(screen.display, 0)
+                time.sleep(.3)
+                # DEL itself disappears, leaving the partial line editable.
+                expect(b"run\nab")
+                screen.type("z\n")
+                expect(b"run\nabz\n")
+                assert (cwd / "typed").read_bytes() == b"\x7fabz\n"
+                # Ctrl-C discards the partial line but retains its transcript.
+                screen.type("xy")
+                for symbol, down in ((0xffe3, 1), (ord("c"), 1), (ord("c"), 0), (0xffe3, 0)):
+                    key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+                    screen.xt.XTestFakeKeyEvent(screen.display, key, down, C.c_ulong(20))
+                screen.x.XSync(screen.display, 0)
+                screen.type("w\n")
+                expect(b"run\nabz\nxy\x03w\n")
+                assert (cwd / "typed").read_bytes() == b"\x7fabz\n\x7fw\n"
+                return
+            if mode == "raw":
                 initial = b"nocook cook\n"
                 screen.click(2, 22, top + 5)
                 screen.click(1, 18, 460)
@@ -114,5 +142,6 @@ def exercise(prefix, raw=False):
 
 if __name__ == "__main__":
     exercise(Path(sys.argv[1]))
-    exercise(Path(sys.argv[1]), raw=True)
+    exercise(Path(sys.argv[1]), "raw")
+    exercise(Path(sys.argv[1]), "interrupt")
     print("Acme win interrupted typing, B2 echo, Send and raw input passed")
