@@ -9,6 +9,7 @@ fonts: [2]Str,
 columns: usize = 0,
 starts: [8]f64 = @splat(0),
 remaining: Str,
+headers: [9]?Str = @splat(null),
 
 pub const Record = struct {
     column: usize,
@@ -59,7 +60,18 @@ pub fn next(state: *dump) !?Record {
         const head = try line(&state.remaining);
         if (head.len == 0) return error.InvalidDump;
         switch (head[0]) {
-            'c', 'w' => continue,
+            'w' => {
+                if (head.len < 2 or head[1] != ' ') return error.InvalidDump;
+                state.headers[0] = head[2..];
+                continue;
+            },
+            'c' => {
+                if (head.len < 13 or head[12] != ' ') return error.InvalidDump;
+                const col = try field(head[1..], 0);
+                if (col >= state.columns) return error.InvalidDump;
+                state.headers[1 + col] = head[13..];
+                continue;
+            },
             'e' => {
                 // A dump is a document. Never relaunch stored commands.
                 _ = try line(&state.remaining);
