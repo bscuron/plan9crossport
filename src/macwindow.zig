@@ -60,7 +60,7 @@ pub const Window = union(enum) {
         return switch (w.*) {
             .cocoa => |*window| try window.event(),
             .x11 => |*window| switch (try window.event()) {
-                .mouse => |m| .{ .mouse = .{ .x = m.x, .y = m.y, .time = m.time, .buttons = m.buttons } },
+                .mouse => |m| .{ .mouse = .{ .x = m.x, .y = m.y, .time = m.time, .buttons = m.buttons, .primary = m.primary } },
                 .key => |k| .{ .key = k },
                 .ignored => .ignored,
                 .expose => .expose,

@@ -56,6 +56,7 @@ const api = struct {
     extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
     extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
     extern "user32" fn ScreenToClient(HWND, *Point) callconv(.winapi) i32;
+    extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
     extern "user32" fn GetMessageTime() callconv(.winapi) i32;
     extern "user32" fn PeekMessageW(*Message, ?HWND, u32, u32, u32) callconv(.winapi) i32;
     extern "user32" fn TranslateMessage(*const Message) callconv(.winapi) i32;
@@ -63,7 +64,7 @@ const api = struct {
     extern "user32" fn MsgWaitForMultipleObjectsEx(u32, ?[*]const Handle, u32, u32, u32) callconv(.winapi) u32;
     extern "gdi32" fn SetDIBitsToDevice(HDC, i32, i32, u32, u32, i32, i32, u32, u32, [*]const u8, *const Bitmap, u32) callconv(.winapi) i32;
 };
-pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32 };
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1 };
 pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
 a: Alloc,
 hwnd: HWND = undefined,
@@ -198,7 +199,7 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
             } else if (id != 0x200) {
                 if (b != 0) _ = api.SetCapture(hwnd) else _ = api.ReleaseCapture();
             }
-            var m = Mouse{ .x = pt.x, .y = pt.y, .buttons = b, .time = @bitCast(api.GetMessageTime()) };
+            var m = Mouse{ .x = pt.x, .y = pt.y, .buttons = b, .time = @bitCast(api.GetMessageTime()), .primary = if (w & 8 != 0) 2 else if (api.GetKeyState(0x12) < 0) 4 else 1 };
             self.push(.{ .mouse = m });
             if (id == 0x20a) {
                 m.buttons &= 7;
