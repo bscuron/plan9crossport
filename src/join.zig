@@ -7,30 +7,38 @@ const Field = struct { side: usize, index: usize };
 const Options = struct {
     key: [2]usize = .{ 0, 0 },
     extra: [2]bool = .{ false, false },
-    only_extra: bool = false,
     separator: ?Str = null,
     empty: Str = "",
     list: [200]?Field = undefined,
     count: usize = 0,
 
-    fn append(o: *Options, value: Str) !void {
-        if (o.count == o.list.len) return error.InvalidFields;
-        o.list[o.count] = if (std.mem.eql(u8, value, "0")) null else if (value.len >= 3 and value[1] == '.') .{
-            .side = try side(value[0..1]),
-            .index = try index(value[2..]),
-        } else return error.InvalidFields;
-        o.count += 1;
-    }
-
-    fn side(s: Str) !usize {
-        if (s.len != 1 or (s[0] != '1' and s[0] != '2')) return error.Usage;
-        return s[0] - '1';
-    }
-
-    fn index(s: Str) !usize {
-        const n = std.fmt.parseInt(usize, s, 10) catch return error.InvalidFields;
-        if (n == 0 or n > 100) return error.InvalidFields;
+    fn number(s: Str) !usize {
+        var n: usize = 0;
+        for (s) |c| {
+            if (!std.ascii.isDigit(c)) break;
+            n = n *| 10 +| (c - '0');
+        }
+        if (n == 0) return error.InvalidFields;
         return n - 1;
+    }
+
+    fn append(o: *Options, value: Str) !usize {
+        if (value.len == 0) return error.InvalidFields;
+        if (value[0] == '0') {
+            o.list[o.count] = null;
+            o.count += 1;
+            return 1;
+        }
+        if (value.len < 3 or value[1] != '.' or (value[0] != '1' and value[0] != '2')) return error.InvalidFields;
+        o.list[o.count] = .{ .side = value[0] - '1', .index = try number(value[2..]) };
+        o.count += 1;
+        // oparse reads the full index with atoi but advances by one digit.
+        return 3;
+    }
+
+    fn incomplete(flag: u8) error{Incomplete} {
+        std.debug.print("join: incomplete option -{c}\n", .{flag});
+        return error.Incomplete;
     }
 
     fn parse(args: *Args) !Options {
@@ -38,42 +46,61 @@ const Options = struct {
         while (args.len > 0 and args.*[0].len > 1 and args.*[0][0] == '-') {
             const arg = args.*[0];
             args.* = args.*[1..];
-            if (std.mem.eql(u8, arg, "--")) break;
-            if (arg[1] == 'o' and arg.len == 2 and args.len > 0 and std.mem.findScalar(u8, args.*[0], ',') == null) {
-                o.count = 0;
-                while (args.len > 2) {
-                    try o.append(args.*[0]);
+            switch (arg[1]) {
+                '-' => break,
+                'o' => {
+                    o.count = 0;
+                    if (arg.len == 2 and (args.len == 0 or std.mem.findScalar(u8, args.*[0], ',') == null)) {
+                        while (args.len > 0 and o.count < o.list.len) {
+                            _ = o.append(args.*[0]) catch break;
+                            args.* = args.*[1..];
+                        }
+                        continue;
+                    }
+                },
+                'j' => {
+                    if (args.len == 0) continue;
+                    const field = try number(args.*[0]);
                     args.* = args.*[1..];
-                }
-                continue;
+                    if (arg.len > 2 and (arg[2] == '1' or arg[2] == '2')) {
+                        o.key[arg[2] - '1'] = field;
+                    } else o.key = @splat(field);
+                    continue;
+                },
+                'a', '1', '2', 't', 'e' => {},
+                // join.1 documents -v, but join.c skips it along with
+                // other unknown options and consumes no following argument.
+                else => continue,
             }
-            const value = if (arg.len > 2 and arg[1] != 'j') arg[2..] else blk: {
-                if (args.len == 0) return error.Usage;
+            const value: Str = if (arg.len > 2) arg[2..] else blk: {
+                if (args.len == 0 or std.mem.startsWith(u8, args.*[0], "-")) return incomplete(arg[1]);
                 const s = args.*[0];
                 args.* = args.*[1..];
                 break :blk s;
             };
             switch (arg[1]) {
-                'a', 'v' => {
-                    o.extra[try side(value)] = true;
-                    if (arg[1] == 'v') o.only_extra = true;
+                'a' => {
+                    if (value.len == 0 or (value[0] != '1' and value[0] != '2')) return incomplete('a');
+                    o.extra[value[0] - '1'] = true;
                 },
-                '1', '2' => o.key[arg[1] - '1'] = try index(value),
-                'j' => {
-                    if (arg.len == 2) o.key = @splat(try index(value)) else o.key[try side(arg[2..])] = try index(value);
-                },
+                '1', '2' => o.key[arg[1] - '1'] = try number(value),
                 't' => {
                     if (value.len == 0) return error.Usage;
                     o.separator = value;
                 },
                 'e' => o.empty = value,
                 'o' => {
-                    o.count = 0;
-                    var it = std.mem.splitScalar(u8, value, ',');
-                    while (it.next()) |v| try o.append(v);
+                    var rest = value;
+                    while (rest.len > 0 and o.count < o.list.len) {
+                        rest = rest[try o.append(rest)..];
+                        if (std.mem.startsWith(u8, rest, ",")) rest = rest[1..];
+                    }
                 },
-                else => return error.Usage,
+                else => unreachable,
             }
+        }
+        for (o.list[0..o.count]) |item| {
+            if (item) |field| if (field.index >= 100) return error.FieldTooBig;
         }
         if (args.len != 2) return error.Usage;
         return o;
@@ -148,7 +175,9 @@ fn join(inputs: *[2]Input, inner: usize, o: *const Options, out: *Io.Writer) !vo
     const b = &inputs[inner];
     try a.advance(o);
     try b.advance(o);
-    while (a.count != 0 or b.count != 0) {
+    while ((a.count != 0 and b.count != 0) or
+        ((o.extra[0] or o.extra[1]) and (a.count != 0 or b.count != 0)))
+    {
         const ordering = if (a.count == 0) std.math.Order.gt else if (b.count == 0) std.math.Order.lt else std.mem.order(u8, a.key(), b.key());
         if (ordering != .eq) {
             const side = if (ordering == .lt) 1 - inner else inner;
@@ -163,10 +192,14 @@ fn join(inputs: *[2]Input, inner: usize, o: *const Options, out: *Io.Writer) !vo
         @memcpy(key, a.key());
         while (true) {
             while (b.count != 0 and std.mem.eql(u8, key, b.key())) {
-                if (!o.only_extra) try emit(out, o, inputs, null);
+                try emit(out, o, inputs, null);
                 try b.advance(o);
             }
             try a.advance(o);
+            // seek1/seek2 advance the outer file past keys below
+            // the run being replayed, including a split-off blank line
+            // after a record exactly fills the input buffer.
+            while (a.count != 0 and std.mem.lessThan(u8, a.key(), key)) try a.advance(o);
             if (a.count == 0 or !std.mem.eql(u8, key, a.key())) break;
             try b.reader.seekTo(start);
             try b.advance(o);
@@ -177,7 +210,12 @@ fn join(inputs: *[2]Input, inner: usize, o: *const Options, out: *Io.Writer) !vo
 pub fn run(io: Io, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     const options = Options.parse(&args) catch |err| {
-        if (err == error.InvalidFields) std.debug.print("join: invalid -o list\n", .{}) else std.debug.print("join: usage: join [-1 x -2 y] [-o list] file1 file2\n", .{});
+        switch (err) {
+            error.InvalidFields => std.debug.print("join: invalid -o list\n", .{}),
+            error.FieldTooBig => std.debug.print("join: field number too big in -o\n", .{}),
+            error.Incomplete => {},
+            else => std.debug.print("join: usage: join [-1 x -2 y] [-o list] file1 file2\n", .{}),
+        }
         return 1;
     };
     var buffers: [2][1023]u8 = undefined;
