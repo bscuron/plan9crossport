@@ -117,6 +117,29 @@ const Shell = struct {
     cwd: Str,
     bin: ?Str,
     depth: usize = 0,
+    custom_path: bool = false,
+
+    // rc/var.c converts the list and scalar in both directions. An empty
+    // component in a nonempty PATH denotes the shell's current directory.
+    fn setPath(sh: *Shell, scalar: Str) !void {
+        var dirs: std.ArrayList(Str) = .empty;
+        if (scalar.len != 0) {
+            var parts = std.mem.splitScalar(u8, scalar, std.fs.path.delimiter);
+            while (parts.next()) |dir| try dirs.append(sh.a, if (dir.len == 0) "." else dir);
+        }
+        try sh.vars.put(sh.a, "path", dirs.items);
+        try sh.vars.put(sh.a, "PATH", try sh.one(scalar));
+        sh.custom_path = true;
+    }
+
+    fn searchPath(sh: *Shell, name: Str) !Words {
+        const dirs = try sh.get("path");
+        if (dirs.len == 0 or std.fs.path.isAbsolute(name) or
+            std.mem.startsWith(u8, name, "./") or std.mem.startsWith(u8, name, "../") or
+            (@import("builtin").os.tag == .windows and
+                (std.mem.startsWith(u8, name, ".\\") or std.mem.startsWith(u8, name, "..\\")))) return &.{"."};
+        return dirs;
+    }
 
     fn one(sh: *Shell, s: Str) !Words {
         const v = try sh.a.alloc(Str, 1);
@@ -125,7 +148,6 @@ const Shell = struct {
     }
 
     fn get(sh: *Shell, name: Str) !Words {
-        if (eq(name, "PATH")) if (sh.vars.get("path")) |paths| return sh.one(try std.mem.join(sh.a, &.{std.fs.path.delimiter}, paths));
         if (eq(name, "status")) return sh.one(sh.pipe_status orelse if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status}));
         if (std.fmt.parseInt(usize, name, 10)) |i| {
             if (i > 0) {
@@ -354,6 +376,22 @@ const Shell = struct {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.expandAll(words[2 .. n - 1]);
             } else try sh.expandAll(&.{pair[1]});
+            if (is(pair[0], &.{ "path", "PATH" })) {
+                const old = try sh.get("path");
+                const old_scalar = try sh.get("PATH");
+                const custom = sh.custom_path;
+                try sh.setPath(if (eq(pair[0], "path")) try std.mem.join(sh.a, &.{std.fs.path.delimiter}, value) else if (value.len == 0) "" else value[0]);
+                sh.status = 0;
+                if (n < words.len) {
+                    defer {
+                        sh.vars.getPtr("path").?.* = old;
+                        sh.vars.getPtr("PATH").?.* = old_scalar;
+                        sh.custom_path = custom;
+                    }
+                    try sh.eval(words[n..]);
+                }
+                return;
+            }
             const old = try sh.get(pair[0]);
             try sh.vars.put(sh.a, pair[0], value);
             sh.status = 0;
@@ -381,7 +419,7 @@ const Shell = struct {
         }
         if (eq(args[0], "flag") and args.len == 2 and args[1].len == 1) {
             sh.status = @intFromBool(!sh.flags[args[1][0]]);
-        } else if (eq(args[0], "echo")) {
+        } else if (eq(args[0], "echo") and !sh.custom_path) {
             const no_newline = args.len > 1 and eq(args[1], "-n");
             for (args[if (no_newline) @as(usize, 2) else 1..], 0..) |arg, i| {
                 if (i != 0) try sh.out.writeByte(' ');
@@ -439,27 +477,33 @@ const Shell = struct {
         const root = (try sh.get("PLAN9"));
         const plan = if (root.len != 0) root[0] else if (sh.bin) |dir| std.fs.path.dirname(dir) orelse "." else ".";
         const planbin = try std.fs.path.join(sh.a, &.{ plan, "bin" });
-        const parent = std.fs.path.dirname(name);
         const basename = std.fs.path.basename(name);
-        if (is(basename, &.{ "9.rc", "u.rc" }) and (parent == null or eq(parent.?, planbin) or eq(parent.?, sh.bin orelse ""))) {
-            const unix = eq(basename, "u.rc");
-            if (!unix and root.len == 0) try sh.vars.put(sh.a, "PLAN9", try sh.one(plan));
-            const before = try sh.get("path");
-            var updated: std.ArrayList(Str) = .empty;
-            if (!unix and (before.len == 0 or !eq(before[0], planbin))) try updated.append(sh.a, planbin);
-            for (before) |dir| if (!unix or !eq(dir, planbin)) try updated.append(sh.a, dir);
-            if (unix) try updated.append(sh.a, planbin);
-            try sh.vars.put(sh.a, "path", updated.items);
-            sh.status = 0;
-            if (params.len != 0) {
-                try sh.pipeline(&.{"exec"}, params);
-                sh.exiting = true;
-            }
-            return;
-        }
-        const dirs: Words = if (parent == null) try sh.get("path") else &.{"."};
+        const dirs = try sh.searchPath(name);
         for (dirs) |dir| {
             const path = try std.fs.path.resolve(sh.a, &.{ sh.cwd, dir, name });
+            // Only the installed scripts are compiled aliases. A script
+            // of the same name earlier in path is ordinary rc source.
+            const parent = std.fs.path.dirname(path) orelse "";
+            if (is(basename, &.{ "9.rc", "u.rc" }) and
+                (eq(parent, sh.bin orelse "") or eq(parent, try std.fs.path.resolve(sh.a, &.{ sh.cwd, planbin }))))
+            {
+                const unix = eq(basename, "u.rc");
+                if (!unix and root.len == 0) try sh.vars.put(sh.a, "PLAN9", try sh.one(plan));
+                if (!unix or root.len == 1) {
+                    const before = try sh.get("path");
+                    var updated: std.ArrayList(Str) = .empty;
+                    if (!unix and (before.len == 0 or !eq(before[0], planbin))) try updated.append(sh.a, planbin);
+                    for (before) |part| if (!unix or !eq(part, planbin)) try updated.append(sh.a, part);
+                    if (unix) try updated.append(sh.a, planbin);
+                    try sh.setPath(try std.mem.join(sh.a, &.{std.fs.path.delimiter}, updated.items));
+                }
+                sh.status = 0;
+                if (params.len != 0) {
+                    try sh.pipeline(&.{"exec"}, params);
+                    sh.exiting = true;
+                }
+                return;
+            }
             const body = Io.Dir.cwd().readFileAlloc(sh.io, path, sh.a, .unlimited) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir => continue,
                 else => return err,
@@ -485,6 +529,40 @@ const Shell = struct {
         }
     }
 
+    fn spawn(sh: *Shell, argv: []Str, options: std.process.SpawnOptions) !std.process.Child {
+        const program = argv[0];
+        defer argv[0] = program;
+        const ext = @import("builtin").target.exeFileExt();
+        if (!sh.custom_path) {
+            if (sh.bin) |bin| {
+                if (std.meta.stringToEnum(@import("command.zig").Command, program) != null) {
+                    const name = try std.mem.concat(sh.a, u8, &.{ program, ext });
+                    argv[0] = try std.fs.path.join(sh.a, &.{ bin, name });
+                }
+            }
+            return std.process.spawn(sh.io, options);
+        }
+        // spawn would search the parent process PATH. Resolve each candidate
+        // in rc's own cwd and let the OS decide whether it is executable.
+        const executable = if (ext.len > 0 and std.fs.path.extension(program).len == 0)
+            try std.mem.concat(sh.a, u8, &.{ program, ext })
+        else
+            program;
+        var denied = false;
+        for (try sh.searchPath(program)) |dir| {
+            argv[0] = try std.fs.path.resolve(sh.a, &.{ sh.cwd, dir, executable });
+            return std.process.spawn(sh.io, options) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                error.AccessDenied => {
+                    denied = true;
+                    continue;
+                },
+                else => return err,
+            };
+        }
+        return if (denied) error.AccessDenied else error.FileNotFound;
+    }
+
     fn pipeline(sh: *Shell, words: Words, expanded: ?Words) anyerror!void {
         try sh.out.flush();
         var child_env = Env.init(sh.a);
@@ -493,7 +571,7 @@ const Shell = struct {
         while (it.next()) |entry| {
             if (Env.validateKeyForPut(entry.key_ptr.*)) try child_env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
         }
-        if (sh.vars.get("path")) |paths| try child_env.put("PATH", try std.mem.join(sh.a, &.{std.fs.path.delimiter}, paths));
+        if (sh.vars.get("PATH")) |paths| try child_env.put("PATH", paths[0]);
         var relays: Io.Group = .init;
         defer relays.cancel(sh.io);
         var children: std.ArrayList(std.process.Child) = .empty;
@@ -533,24 +611,19 @@ const Shell = struct {
                 }
             }
             if (argv.items.len == 0) return error.Syntax;
-            if (sh.bin) |bin| {
-                if (std.meta.stringToEnum(@import("command.zig").Command, argv.items[0]) != null) {
-                    const name = try std.mem.concat(sh.a, u8, &.{ argv.items[0], @import("builtin").target.exeFileExt() });
-                    argv.items[0] = try std.fs.path.join(sh.a, &.{ bin, name });
-                }
-            }
             const previous = children.getLastOrNull();
             const pipe = if (previous) |p| p.stdout else null;
             try children.ensureUnusedCapacity(sh.a, 1);
             const bridge = @import("builtin").os.tag == .windows and pipe != null and input == null;
-            var child = std.process.spawn(sh.io, .{
+            var child = sh.spawn(argv.items, .{
                 .cwd = .{ .path = sh.cwd },
                 .argv = argv.items,
                 .environ_map = &child_env,
                 .stdin = if (bridge) .pipe else if (input orelse pipe) |f| .{ .file = f } else .inherit,
                 .stdout = if (output) |f| .{ .file = f } else if (more or sh.capture) .pipe else .inherit,
             }) catch |err| {
-                std.debug.print("{s}: {s}\n", .{ argv.items[0], @errorName(err) });
+                const message = @import("metadata.zig").errorText(err);
+                std.debug.print("{s}: {s}\n", .{ argv.items[0], message });
                 sh.status = 1;
                 return;
             };
@@ -685,10 +758,8 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
     prompt[0] = env.get("prompt") orelse "% ";
     prompt[1] = "\t";
     try sh.vars.put(a, "prompt", prompt);
-    var paths: std.ArrayList(Str) = .empty;
-    var parts = std.mem.splitScalar(u8, env.get("PATH") orelse "", std.fs.path.delimiter);
-    while (parts.next()) |part| try paths.append(a, part);
-    try sh.vars.put(a, "path", if (sh.flags['p']) &.{ "/bin", "/usr/bin" } else paths.items);
+    try sh.setPath(if (sh.flags['p']) "/bin" ++ &[_]u8{std.fs.path.delimiter} ++ "/usr/bin" else env.get("PATH") orelse "");
+    sh.custom_path = sh.flags['p'];
     const root = env.get("PLAN9") orelse if (sh.bin) |bin| std.fs.path.dirname(bin) orelse "." else ".";
     const rcname = try std.fs.path.join(a, &.{ root, "bin", "rc" });
     try sh.vars.put(a, "rcname", try sh.one(rcname));

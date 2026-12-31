@@ -217,6 +217,13 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["devdraw"], request, output=expected)
     run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
     run(nine, ["rc", "-c", "cat | cat | cat"], raw, output=raw)
+    # A custom path must override even a command installed beside rc.
+    tools = cwd / "rc tools"
+    tools.mkdir()
+    shutil.copy2(prefix / "bin" / ("cat" + ext), tools / ("cat" + ext))
+    run(nine, ["rc", "-c", "path=('rc tools'); cat | cat"], raw, output=raw)
+    run(nine, ["rc", "-c", "path=(missing); cat"], status=1)
+    run(nine, ["rc", "-c", "PATH='rc tools'; cat"], raw, output=raw)
     print(f"{checks} command checks passed", flush=True)
     if not desktop:
         return
