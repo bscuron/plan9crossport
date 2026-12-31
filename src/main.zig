@@ -19,6 +19,7 @@ pub fn main(init: std.process.Init) !u8 {
     const name = if (@import("builtin").os.tag == .windows) std.fs.path.stem(file_name) else file_name;
     // libdraw launches DEVDRAW with its own client name in argv[0].
     if (argv.len == 3 and eq(argv[0], argv[1]) and eq(argv[2], "(devdraw)")) return @import("devdraw.zig").run(init.io, init.gpa, init.environ_map, &.{}, out);
+    if (argv.len > 1 and (eq(name, "9") or eq(name, "9term") or eq(name, "9.rc") or eq(name, "win")) and eq(argv[1], @import("pty.zig").helper)) return @import("pty.zig").attach(init.io, init.gpa, argv[2..]);
     var command = @import("command.zig").lookupExecutable(if (argv.len > 0) argv[0] else "", name);
     var args = if (argv.len > 0) argv[1..] else argv;
     const invoked = if (command == null and args.len > 0) @import("command.zig").lookup(args[0]) else command;
@@ -34,7 +35,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (args.len == 0) return 0;
         if (@import("command.zig").lookup(args[0]) == null) return @import("launcher.zig").external(init, argv[0], args, false);
     }
-    const status = dispatch(init.io, init.gpa, init.environ_map, command, args, out) catch |err| {
+    const status = dispatch(init.io, init.gpa, init.environ_map, argv[0], command, args, out) catch |err| {
         if (err == error.Usage) {
             std.debug.print("usage: 9 command [args...]\ncommands:", .{});
             for (std.meta.fieldNames(Command)) |field| std.debug.print(" {s}", .{field});
@@ -46,7 +47,7 @@ pub fn main(init: std.process.Init) !u8 {
     return status;
 }
 
-fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, direct: ?Command, argv: Args, out: *Io.Writer) !u8 {
+fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, self: Str, direct: ?Command, argv: Args, out: *Io.Writer) !u8 {
     const user = env.get("USER") orelse env.get("USERNAME") orelse "none";
     const namespace = env.get("NAMESPACE");
     var args = argv;
@@ -270,6 +271,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mc, .lc => return @import("columns.zig").run(io, alloc, env.get("timezone"), cmd == .lc, args, out),
         .crop => return @import("crop.zig").run(io, alloc, args, out),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
+        .@"9term" => return @import("term.zig").run(io, alloc, env, self, args),
         .paint => return @import("paint.zig").run(io, alloc, env, args),
         .ico => return @import("imageview.zig").rendered(io, alloc, env, args, out, "ico", @import("ico.zig").extract),
         .toico => return @import("ico.zig").run(io, alloc, args, true, out),
@@ -447,7 +449,7 @@ test "command output" {
     for (cases) |case| {
         var buf: [256]u8 = undefined;
         var out = Io.Writer.fixed(&buf);
-        try std.testing.expectEqual(0, try dispatch(std.testing.io, std.testing.allocator, &std.process.Environ.Map.init(std.testing.allocator), null, case[0], &out));
+        try std.testing.expectEqual(0, try dispatch(std.testing.io, std.testing.allocator, &std.process.Environ.Map.init(std.testing.allocator), "9", null, case[0], &out));
         try std.testing.expectEqualStrings(case[1], out.buffered());
     }
 }
