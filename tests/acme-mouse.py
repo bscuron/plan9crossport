@@ -1,0 +1,197 @@
+"""Drive Acme through XTest on an isolated X11 or Wine desktop."""
+import argparse
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess as sp
+import time
+
+fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
+check = fixture["check"]
+
+
+def exercise(screen, editor, cwd):
+    # Locate the first column square without assuming Wine titlebar metrics.
+    square = bytes.fromhex("8888cc") * 12
+    for _ in range(30):
+        check(editor.poll() is None, "Acme exited on startup")
+        time.sleep(.2)
+        image = screen.snapshot("start")
+        for row in range(image.height):
+            start = image.row(0, row, image.width).find(square)
+            if start >= 0:
+                break
+        else:
+            continue
+        break
+    else:
+        raise RuntimeError("Missing column square")
+    x = start // 3
+    bar = x + 6
+    body = next(y for y in range(row, row+150) if image.color(bar, y) == "ffffea")
+    end = next(y for y in range(body+10, image.height)
+               if image.color(bar, y) not in ("99994c", "ffffea"))
+
+    def thumb(shot):
+        return next(y for y in range(body, end) if shot.color(bar, y) == "ffffea")
+
+    def wait_thumb(name, changed):
+        # XSync flushes XTest events, but the editor can still be painting.
+        for _ in range(20):
+            y = thumb(screen.snapshot(name))
+            if changed(y):
+                return y
+            time.sleep(.05)
+        return y
+
+    screen.move(bar, body + 60)
+    screen.button(3, True)
+    early = wait_thumb("scroll-first", lambda y: y > body)
+    time.sleep(.55)
+    late = wait_thumb("scroll-repeat", lambda y: y > early)
+    screen.button(3, False)
+    check(body < early < late, f"No B3 repeat {body}, {early}, {late}")
+    released = thumb(screen.snapshot("released"))
+    time.sleep(.3)
+    check(thumb(screen.snapshot("stationary")) == released, "Scrolling continued after release")
+    screen.button(1, True)
+    time.sleep(.6)
+    screen.button(1, False)
+    check(thumb(screen.snapshot("back")) < released, "No B1 repeat")
+    screen.move(bar, body + (end-body)//2)
+    screen.button(2, True)
+    middle = thumb(screen.snapshot("middle"))
+    screen.move(bar, body + (end-body)*3//4)
+    screen.button(2, False)
+    check(thumb(screen.snapshot("drag")) > middle > body + (end-body)//3, "No B2 drag")
+    screen.click(2, bar, body+1)
+    check(thumb(screen.snapshot("reset")) == body, "B2 did not return to top")
+    # Search twice without moving the mouse. The second click must wrap.
+    screen.click(3, x+32, body+20)
+    for target in (body+41, body+26):
+        for _ in range(40):
+            point = screen.pointer_state()[:2]
+            if point == (x+20, target):
+                break
+            time.sleep(.05)
+        check(point == (x+20, target), f"Search pointer {point}, expected {(x+20, target)}")
+        if target == body+41:
+            screen.button(3, True)
+            screen.button(3, False)
+    # An intentional B2 sweep should run a local rc command on release.
+    marker = cwd / "clicked"
+    screen.move(x+16, body+51)
+    screen.button(2, True)
+    screen.move(x+16+9*len("echo clicked >clicked"), body+51)
+    check(not marker.exists(), "Command executed before release")
+    screen.button(2, False)
+    for _ in range(50):
+        if marker.exists() and marker.read_bytes() == b"clicked\n":
+            break
+        time.sleep(.1)
+    else:
+        raise RuntimeError("B2 selection did not execute the rc command")
+    # Middle-click the word Newcol in the body, then drag its new square.
+    screen.click(2, x+30, body+6)
+    divider = x + 480
+    before = screen.snapshot("newcol")
+    check(before.color(divider+5, row+4) == "8888cc", "Body B2 did not execute Newcol")
+    screen.move(divider+5, row+4)
+    screen.button(1, True)
+    screen.move(divider+100, row+4)
+    during = screen.snapshot("dragging")
+    check(during.color(divider+5, row+4) == "8888cc", "Column moved before release")
+    screen.button(1, False)
+    check(screen.snapshot("moved").color(divider+104, row+4) == "8888cc", "Divider did not move")
+    # Put a new buffer in the right column, then delete the left. Moving
+    # the file to the right or deleting the right column leaves a scrollbar.
+    screen.click(2, divider+122, row+5)
+    screen.click(2, x+16+9*len("New Cut Paste Snarf Sort Zerox ")+5, row+5)
+    after = screen.snapshot("delcol")
+    check(after.color(divider+104, row+4) != "8888cc", "Delcol left both columns")
+    check(not any(after.color(bar, y) == "99994c" for y in range(body+30, end-5)),
+          "Delcol retained the original document")
+    print("Acme scrollbar, search, B2 execution, deferred resize and Delcol passed")
+
+
+def background_paint(screen, cmd, cwd, env):
+    shell = sp.Popen(cmd + ["-i"], cwd=cwd, env=env, stdin=sp.PIPE)
+    marker = cwd / "front"
+    try:
+        shell.stdin.write(b"paint &\necho ready >front\nwait $apid\nexit\n")
+        shell.stdin.flush()
+        for _ in range(50):
+            time.sleep(.15)
+            check(shell.poll() is None, "rc exited before Paint closed")
+            if marker.exists() and marker.read_bytes() == b"ready\n":
+                image = screen.snapshot("paint")
+                palette = bytes.fromhex("68372b") * 30
+                for y in range(image.height):
+                    offset = image.row(0, y, image.width).find(palette)
+                    if offset >= 0:
+                        break
+                else:
+                    continue
+                break
+        else:
+            raise RuntimeError("rc did not stay responsive with Paint running")
+        x, y = offset // 3 + 110, y - 120
+        check(image.color(x, y) == "ffffff", "Missing blank Paint canvas")
+        screen.click(1, x, y)
+        check(screen.snapshot("paint-dot").color(x, y) == "000000", "Paint did not draw")
+        screen.type("q")
+        check(shell.wait(timeout=10) == 0, "Background Paint failed")
+        print("Interactive rc ran paint &, accepted input and waited for Paint")
+    finally:
+        shell.stdin.close()
+        if shell.poll() is None:
+            shell.terminate()
+            shell.wait(timeout=10)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix", type=Path)
+    parser.add_argument("--wine", action="store_true")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.output:
+        args.output.mkdir(parents=True, exist_ok=True)
+    with fixture["private_display"](args.prefix, args.output) as (screen, env, cwd):
+        path = cwd / "lines"
+        path.write_text("Newcol\nneedle\nneedle\necho clicked >clicked\n" + "".join(f"line {i:04}\n" for i in range(500)))
+        bin_dir = args.prefix.resolve() / "bin"
+        cmd = [str(bin_dir / "acme")]
+        rc = [str(bin_dir / "rc")]
+        if args.wine:
+            wine = shutil.which("wine") or shutil.which("wine64")
+            check(wine and shutil.which("wineserver"), "Wine required")
+            cmd = [wine, cmd[0] + ".exe"]
+            rc = [wine, rc[0] + ".exe"]
+            env = dict(os.environ, **env)
+            for name in ("PLAN9", "PLAN9_DISPLAY", "NAMESPACE", "WAYLAND_DISPLAY"):
+                env.pop(name, None)
+            env.update(WINEPREFIX=str(cwd/"wine"), WINEDEBUG="-all",
+                       WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,winedbg.exe=")
+        else:
+            env["PLAN9_DISPLAY"] = "x11"
+        try:
+            if args.wine:
+                sp.run([wine, "wineboot", "-i"], cwd=cwd, env=env, timeout=90, check=True)
+            background_paint(screen, rc, cwd, env)
+            editor = sp.Popen(cmd + ["-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "lines"],
+                              cwd=cwd, env=env, stdin=sp.DEVNULL)
+            try:
+                exercise(screen, editor, cwd)
+            finally:
+                editor.terminate()
+                editor.wait(timeout=10)
+        finally:
+            if args.wine:
+                for flag in ("-k", "-w"):
+                    sp.run(["wineserver", flag], env=env, timeout=30)
+
+
+if __name__ == "__main__":
+    main()

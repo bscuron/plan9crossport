@@ -37,24 +37,32 @@ test "native window presents top-down BGR pixels and dispatches UTF-16 and mouse
         try t.expectEqual(0x0000ff, GetPixel(dc, 4, 3));
         try t.expectEqual(0xff0000, GetPixel(dc, 4, 124));
     }
+    w.notify_capture_loss = true;
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xd83d, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x102, 0xde80, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x201, 5, (7 << 16) | 5) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x202, 0, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x207, 16, (7 << 16) | 5) != 0);
+    try t.expect(PostMessageW(w.hwnd, 0x215, 0, 0) != 0);
     try t.expect(PostMessageW(w.hwnd, 0x10, 0, 0) != 0);
     var key = false;
     var button = false;
+    var cancellations: usize = 0;
     for (0..100) |_| {
         if (!try w.waitEvent(100)) continue;
         switch (try w.event()) {
             .key => |k| key = key or k == 0x1f680,
-            .mouse => |m| button = button or (m.x == 5 and m.y == 7 and m.buttons == 1 and m.shift),
+            .mouse => |m| {
+                if (m.cancelled) cancellations += 1;
+                button = button or (m.x == 5 and m.y == 7 and m.buttons == 1 and m.shift);
+            },
             .expose => try w.present(frame),
             .close => break,
             else => {},
         }
     } else return error.NoClose;
     try t.expect(key and button);
+    try t.expectEqual(1, cancellations);
 }
 
 extern "user32" fn SetWindowPos(win.HWND, ?win.HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
@@ -122,7 +130,7 @@ test "installed acme opens a visible window without a namespace or explicit disp
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 399, 120) == 0 and GetPixel(dc, 398, 120) == 0xeaffff and GetPixel(dc, 414, 120) == 0xeaffff) break;
+        if (GetPixel(dc, 479, 120) == 0 and GetPixel(dc, 477, 120) == 0xffffff and GetPixel(dc, 494, 120) == 0xeaffff) break;
     } else return error.AcmeMissingDivider;
     // New in the right-hand column adds a second file tag halfway
     // between the bottom of the column tag and the bottom of the client.
@@ -131,33 +139,34 @@ test "installed acme opens a visible window without a namespace or explicit disp
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 790, 315) == 0 and GetPixel(dc, 790, 316) == 0xffffea and GetPixel(dc, 390, 316) == 0xeaffff) break;
+        if (GetPixel(dc, 790, 315) == 0 and GetPixel(dc, 790, 316) == 0 and GetPixel(dc, 790, 317) == 0xffffea and GetPixel(dc, 390, 316) == 0xffffff) break;
     } else return error.AcmeMissingFileTag;
-    // Move the right column's square 120 pixels across the client.
-    try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 405) != 0);
+    // Move the right column's square 40 pixels across the client.
+    try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 485) != 0);
     try t.expect(PostMessageW(h, 0x200, 1, (21 << 16) | 525) != 0);
     // A column drag shows only the box cursor until release.
     try t.expectEqual(258, WaitForSingleObject(editor.id.?, 100));
     {
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        try t.expectEqual(0, GetPixel(dc, 399, 120));
+        try t.expectEqual(0, GetPixel(dc, 479, 120));
     }
     try t.expect(PostMessageW(h, 0x202, 0, (21 << 16) | 525) != 0);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 525, 120) == 0 and GetPixel(dc, 399, 120) == 0xeaffff) break;
+        if (GetPixel(dc, 525, 120) == 0 and GetPixel(dc, 479, 120) == 0xffffff) break;
     } else return error.AcmeDividerDidNotMove;
     // Send a harmless built-in rc command through the GUI. Its output
     // should add a third file tag without changing either existing file.
+    try t.expect(PostMessageW(h, 0x200, 0, (450 << 16) | 650) != 0);
     for ([_]u16{ 18, 'e', 'c', 'h', 'o', ' ', 'r', 'e', 'a', 'd', 'y', 13 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     for (0..200) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 790, 409) == 0 and GetPixel(dc, 790, 410) == 0xffffea) break;
+        if (GetPixel(dc, 790, 410) == 0 and GetPixel(dc, 790, 411) == 0xffffea) break;
     } else return error.AcmeMissingCommandOutput;
     try t.expect(SetWindowPos(h, null, 0, 0, 580, 400, 6) != 0);
     // Allow late namespace errors to surface before closing.
@@ -212,13 +221,13 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "old" });
     const dir = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
     defer t.allocator.free(dir);
-    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", dir } });
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-b", dir } });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
     const h = try editorWindow(editor.id.?, "acme");
-    try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
+    try t.expect(PostMessageW(h, 0x102, 5, 0) != 0); // Ctrl-E
     // Save once, replace the entire buffer, undo, redo and undo again,
     // then append Unicode input and save a second time.
     try t.expect(PostMessageW(h, 0x102, '!', 0) != 0);
@@ -226,7 +235,7 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old!", "first Put after close warning");
-    for ([_]u16{ 2, 'x', 26, 25, 26, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for ([_]u16{ 2, 'x', 26, 25, 26, 5, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old! λ🚀", "second Put after undo and redo");
     const new_file = "new α.txt";
     const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
@@ -326,8 +335,10 @@ test "Acme button 3 opens a Unicode directory entry in a private folder" {
     try t.expect(PostMessageW(h, 0x205, 0, point) != 0);
     // Opening a directory entry splits the 800x600 client into two
     // panes. Do not send edits while the directory still owns the focus.
-    _ = try acmeBodyY(h, editor.id.?, .lower);
-    try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
+    const lower = try acmeBodyY(h, editor.id.?, .lower);
+    try t.expect(PostMessageW(h, 0x200, 0, 20 | lower) != 0);
+    try t.expect(PostMessageW(h, 0x102, 2, 0) != 0); // Select all
+    try t.expect(PostMessageW(h, 0x100, 0x27, 0) != 0); // Right
     for ([_]u16{ '!', 13, 'x', 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "first\r\n  file!\r\n  x", "directory entry Put");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
@@ -431,7 +442,8 @@ test "Acme inline path editing, modified square and Put on Windows" {
     try t.expect(PostMessageW(h, 0x202, 0, 18 | (37 << 16)) != 0);
     try t.expect(PostMessageW(h, 0x102, 2, 0) != 0);
     for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
-    for ([_]u16{ 27, 'Z' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x200, 0, 36 | (150 << 16)) != 0);
+    try t.expect(PostMessageW(h, 0x102, 'Z', 0) != 0);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;

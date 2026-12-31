@@ -91,6 +91,28 @@ const Node = struct {
     }
 };
 const Stamp = @import("metadata.zig").Stamp;
+
+// A file replaced or touched without changing its contents does not
+// require confirmation. Keep a digest with the metadata across renames.
+const DiskState = struct {
+    stamp: Stamp,
+    digest: ?[32]u8,
+
+    fn init(stamp: Stamp, bytes: Str) DiskState {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        return .{ .stamp = stamp, .digest = digest };
+    }
+
+    fn sameContents(state: DiskState, h: *Host, name: Str, now: Stamp) bool {
+        const original = state.digest orelse return false;
+        if (now.size != state.stamp.size) return false;
+        const bytes = Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .limited64(now.size +| 1)) catch return false;
+        defer h.a.free(bytes);
+        return std.mem.eql(u8, &original, &DiskState.init(now, bytes).digest.?);
+    }
+};
+
 const Dump = @import("acmedump.zig");
 // A document owns the bytes, on-disk identity and history. A Zerox
 // window has its own tag, selections, viewport, font and event readers.
@@ -103,7 +125,7 @@ const Document = struct {
     saved_revision: ?usize = 0,
     dirty: bool = false,
     warned: bool = false,
-    stamp: ?Stamp = null,
+    stamp: ?DiskState = null,
     generation: u64 = 0,
 
     fn create(a: Alloc, w: *Window) !*Document {
@@ -118,6 +140,7 @@ const Document = struct {
             view.addr = zero;
             view.dot = zero;
             view.origin = 0;
+            view.last_input = 0;
             view.search_limit = null;
             view.join_next = false;
         }
@@ -151,10 +174,11 @@ const Window = struct {
     addr_open: usize = 0,
     data_open: usize = 0,
     dot: Range = zero,
+    last_input: usize = 0,
     isdir: bool = false,
     column: usize = 0,
     weight: i32 = 1000,
-    zoom: enum { normal, tags, full } = .normal,
+    zoom: enum { normal, full } = .normal,
     dump_command: ?Str = null,
     dump_dir: ?Str = null,
     dump_id: ?usize = null,
@@ -171,7 +195,7 @@ const Window = struct {
         at: usize,
         continued: bool = false,
         rename: bool = false,
-        name_stamp: ?Stamp = null,
+        name_stamp: ?DiskState = null,
         file_crlf: ?bool = null,
         before: Str,
         after: Buffer,
@@ -190,6 +214,28 @@ const Window = struct {
     fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
         w.join_next = false;
         return w.replaceFrom(h, where, data, 'K');
+    }
+    // Coalesce the current keyboard run in history, while publishing
+    // each insertion or erase separately to 9P event readers and Zerox.
+    fn typedReplace(w: *Window, h: *Host, where: Range, data: Str, extend: bool) !void {
+        const d = w.doc;
+        if (extend and d.revision != 0 and d.revision == d.changes.items.len and d.saved_revision != d.revision) {
+            const c = &d.changes.items[d.revision - 1];
+            if (!c.rename and c.at <= where.start and c.at + c.after.items.len == where.end) {
+                const retained = where.start - c.at;
+                try c.after.ensureTotalCapacity(h.a, retained + data.len);
+                try w.editFrom(h, where, data, 'K');
+                c.after.shrinkRetainingCapacity(retained);
+                c.after.appendSliceAssumeCapacity(data);
+                if (c.after.items.len == 0 and c.before.len == 0) {
+                    d.changes.pop().?.free(h.a);
+                    d.revision -= 1;
+                    d.dirty = d.saved_revision != d.revision;
+                }
+                return;
+            }
+        }
+        try w.replace(h, where, data);
     }
     fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
         if (where.start == where.end and data.len == 0) return;
@@ -221,16 +267,6 @@ const Window = struct {
         while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(h.a);
         const continued = w.join_next and w.doc.revision > 0 and w.doc.saved_revision != w.doc.revision;
         w.join_next = false;
-        if (w.doc.revision >= 1024 and !continued) {
-            // Trim only on an undo boundary. A long nomark batch must
-            // remain reversible even if it spans the history limit.
-            var discard: usize = 1;
-            while (discard < w.doc.revision and w.doc.changes.items[discard].continued) discard += 1;
-            for (w.doc.changes.items[0..discard]) |c| c.free(h.a);
-            w.doc.changes.replaceRangeAssumeCapacity(0, discard, &.{});
-            w.doc.revision -= discard;
-            if (w.doc.saved_revision) |n| w.doc.saved_revision = if (n < discard) null else n - discard;
-        }
         w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name });
         w.doc.revision += 1;
     }
@@ -248,8 +284,7 @@ const Window = struct {
                 w.doc.warned = false;
             } else {
                 try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
-                const pos = c.at + to.len;
-                w.dot = .{ .start = pos, .end = pos };
+                w.dot = .{ .start = c.at, .end = c.at + to.len };
             }
             if (c.file_crlf) |crlf| {
                 w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1].file_crlf = w.doc.crlf;
@@ -456,7 +491,7 @@ const Window = struct {
     }
     fn scratch(w: *Window) bool {
         const name = w.tag.items[0..w.name_len];
-        return std.mem.endsWith(u8, name, "/guide") or std.mem.endsWith(u8, name, "+Errors");
+        return (eq(std.fs.path.basename(name), "guide") and std.fs.path.dirname(name) != null) or std.mem.endsWith(u8, name, "+Errors");
     }
     fn modified(w: *Window) bool {
         return w.doc.dirty and !w.isdir and !w.scratch();
@@ -473,32 +508,130 @@ const Window = struct {
         w.doc.warned = true;
         return false;
     }
+    // Keep per-view positions by line and rune. A selection's second
+    // endpoint is measured from its first, as in Acme's nlcounttopos.
+    fn remap(old: Str, text: Str, from: usize) usize {
+        var pos = from;
+        var tail = old;
+        while (std.mem.findScalar(u8, tail, '\n')) |end| {
+            const next = std.mem.findScalar(u8, text[pos..], '\n') orelse return text.len;
+            pos += next + 1;
+            tail = tail[end + 1 ..];
+        }
+        const end = pos + (std.mem.findScalar(u8, text[pos..], '\n') orelse text.len - pos);
+        return advance(text[0..end], pos, runes(tail));
+    }
+
     fn getFile(w: *Window, h: *Host) !void {
-        if (w.doc.body.items.len != 0 and !try w.canDiscard(h)) return error.Dirty;
         if (w.isdir) return w.getDirectory(h);
-        const name = try w.path();
-        const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
-        const contents = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
-        errdefer h.a.free(contents);
-        if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
-        w.doc.dirty = false;
+        return w.getPath(h, try w.path());
+    }
+
+    fn getPath(w: *Window, h: *Host, name: Str) !void {
+        if (w.doc.body.items.len != 0 and !try w.canDiscard(h)) return error.Dirty;
+        const same = eq(name, w.tag.items[0..w.name_len]);
+        const file = try readText(h, name);
+        const contents = file.text;
+        w.doc.dirty = !same;
         w.doc.warned = false;
         w.resetHistory(h.a);
+        if (same) {
+            const old = w.doc.body.items;
+            for (w.doc.views.items) |peer| {
+                const start = remap(old[0..peer.dot.start], contents, 0);
+                const end = remap(old[peer.dot.start..peer.dot.end], contents, start);
+                peer.dot = .{ .start = start, .end = end };
+                peer.origin = remap(old[0..peer.origin], contents, 0);
+                peer.addr = zero;
+                peer.search_limit = null;
+                peer.join_next = false;
+            }
+            w.doc.stamp = file.state;
+        } else w.doc.resetViews();
         w.doc.body.deinit(h.a);
         w.doc.generation +%= 1;
         w.doc.body = .fromOwnedSlice(contents);
-        // Preserve raw 9P offsets. Only newly typed or pasted newlines
-        // follow the file's first line ending.
+        // Preserve line endings and byte offsets for the 9P interface.
         w.doc.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
-        w.doc.stamp = before;
-        w.doc.resetViews();
     }
+
+    const FileText = struct { text: []u8, state: DiskState, converted: bool = false };
+    fn readText(h: *Host, name: Str) !FileText {
+        const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
+        const raw = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
+        errdefer h.a.free(raw);
+        if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
+        const state = DiskState.init(before, raw);
+        const nul = std.mem.findScalar(u8, raw, 0) != null;
+        if (!nul and std.unicode.utf8ValidateSlice(raw)) return .{ .text = raw, .state = state };
+        var out: Buffer = .empty;
+        defer out.deinit(h.a);
+        var rest: Str = raw;
+        while (@import("utf.zig").decode(rest)) |r| {
+            if (r.value != 0) {
+                if ((r.value == 0xfffd and r.width == 1) or (r.value >= 0xd800 and r.value <= 0xdfff))
+                    try out.appendSlice(h.a, "\u{fffd}")
+                else
+                    try out.appendSlice(h.a, rest[0..r.width]);
+            }
+            rest = rest[r.width..];
+        }
+        if (nul) try h.warn("{s}: NUL bytes elided\n", .{name});
+        const text = try out.toOwnedSlice(h.a);
+        h.a.free(raw);
+        return .{ .text = text, .state = state, .converted = true };
+    }
+
     fn putFile(w: *Window, h: *Host) !void {
-        const name = try w.path();
-        w.doc.stamp = try Stamp.save(h.io, name, w.doc.stamp, w.doc.body.items);
-        w.doc.warned = false;
-        w.doc.dirty = false;
-        w.doc.saved_revision = w.doc.revision;
+        return w.saveFile(h, try w.path(), false);
+    }
+    fn trimSpaces(w: *Window, h: *Host) !void {
+        // Delete backwards to keep earlier offsets valid. One Undo restores
+        // all the whitespace removed by this Put, including at EOF.
+        var pos = w.doc.body.items.len;
+        var first = true;
+        while (true) {
+            const body = w.doc.body.items;
+            const end = if (pos < body.len and pos > 0 and body[pos - 1] == '\r') pos - 1 else pos;
+            const start = std.mem.trimEnd(u8, body[0..end], " \t").len;
+            if (start < end) {
+                w.join_next = !first;
+                defer w.join_next = false;
+                try w.replaceFrom(h, .{ .start = start, .end = end }, "", 'K');
+                first = false;
+            }
+            pos = std.mem.findScalarLast(u8, w.doc.body.items[0..start], '\n') orelse break;
+        }
+    }
+    fn saveFile(w: *Window, h: *Host, name: Str, automatic: bool) !void {
+        const same = eq(name, w.tag.items[0..w.name_len]);
+        const disk = Stamp.get(h.io, name);
+        if (disk == null and automatic) {
+            try h.warn("no auto-Put of {s}: No such file or directory\n", .{name});
+            return;
+        }
+        if (w.indent orelse h.autoindent) try w.trimSpaces(h);
+        if (same) if (disk) |now| {
+            const prev = w.doc.stamp;
+            if (prev == null or (!std.meta.eql(prev.?.stamp, now) and !prev.?.sameContents(h, name, now))) {
+                // A repeated Put acknowledges just this version. Stamp.save
+                // rechecks the opened handle before writing any bytes.
+                w.doc.stamp = .{ .stamp = now, .digest = null };
+                if (prev == null) {
+                    try h.warn("{s} not written; file already exists\n", .{name});
+                    return error.PathAlreadyExists;
+                }
+                try h.warn("{s} modified since last read\n", .{name});
+                return error.FileChanged;
+            }
+        };
+        const saved = try Stamp.save(h.io, name, disk, w.doc.body.items);
+        if (same) {
+            w.doc.stamp = .init(saved, w.doc.body.items);
+            w.doc.warned = false;
+            w.doc.dirty = false;
+            w.doc.saved_revision = w.doc.revision;
+        }
         h.logWindow(w, "put");
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
@@ -669,6 +802,7 @@ const Window = struct {
             if (limit.end >= where.start) limit.end = where.start + text.len + (limit.end -| where.end);
         }
         if (w.origin > where.start) w.origin = where.start;
+        if (w.last_input > where.start) w.last_input = where.start + text.len + (w.last_input -| where.end);
     }
     fn reply(w: *Window, h: *Host, bytes: Str) !void {
         // The service thread only parses replies. Run commands and update
@@ -706,6 +840,9 @@ const Header = struct {
     dot: Range = zero,
     origin: usize = 0,
 
+    fn initial(len: usize) Header {
+        return .{ .dot = .{ .start = len, .end = len } };
+    }
     fn contents(header: *const Header, index: usize) Str {
         return if (header.text) |t| t.items else if (index == 0) View.row_text else View.col_text;
     }
@@ -715,13 +852,14 @@ const Header = struct {
             c.* = ' ';
         };
         if (header.text) |*t| t.deinit(a);
-        header.* = .{ .text = .fromOwnedSlice(bytes) };
+        header.* = initial(bytes.len);
+        header.text = .fromOwnedSlice(bytes);
     }
 };
 
 const Host = struct {
     // The first tag spans the row. The remaining eight follow the columns.
-    headers: [9]Header = @splat(.{}),
+    headers: [9]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([8]Header, @splat(Header.initial(View.col_text.len))),
     io: Io,
     a: Alloc,
     user: Str,
@@ -738,6 +876,7 @@ const Host = struct {
     error_window: ?u32 = null,
     autoindent: bool = false,
     reverse_scroll: bool = false,
+    click_focus: bool = false,
     wheel_setting: ?Str = null,
     columns: ?usize = null,
     dump_starts: ?[8]f64 = null,
@@ -922,6 +1061,11 @@ const Host = struct {
             }
         }
         for (state.headers, 0..) |text, i| if (text) |value| try h.headers[i].init(h.a, value);
+    }
+    fn warn(h: *Host, comptime format: Str, args: anytype) !void {
+        const message = try std.fmt.allocPrint(h.a, format, args);
+        defer h.a.free(message);
+        try h.output(0, message);
     }
     fn output(h: *Host, source: u32, bytes: Str) !void {
         if (bytes.len == 0) return;
@@ -1341,38 +1485,44 @@ const Command = struct {
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
     }
-    fn start(h: *Host, w: *Window, script: Str, address: ?Range, list: ?u8) !void {
-        const where = address orelse w.dot;
+    fn start(h: *Host, owner: ?*Window, script: Str, address: ?Range, list: ?u8) !void {
+        // A row or column tag can be the only text on the desktop.
+        // Run it from the process directory without inventing a file ID.
+        if (owner == null and (address != null or list != null)) return error.NoWindow;
+        const where = address orelse if (owner) |w| w.dot else zero;
         if (h.active_commands >= 16) return error.TooManyCommands;
         if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
         const job = try std.heap.page_allocator.create(Command);
-        job.* = .{ .host = h, .id = w.id };
+        job.* = .{ .host = h, .id = if (owner) |w| w.id else 0 };
         errdefer job.free();
         const a = job.arena.allocator();
         job.env = try parent.clone(a);
-        const name = w.tag.items[0..w.name_len];
-        try job.env.put("winid", w.number);
-        try job.env.put("samfile", name);
-        try job.env.put("%", name);
-        try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..where.start]), runes(w.doc.body.items[0..where.end]) }));
         const cwd = try std.process.currentPathAlloc(h.io, a);
-        job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+        job.dir = cwd;
+        if (owner) |w| {
+            const name = w.tag.items[0..w.name_len];
+            try job.env.put("winid", w.number);
+            try job.env.put("samfile", name);
+            try job.env.put("%", name);
+            try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..where.start]), runes(w.doc.body.items[0..where.end]) }));
+            job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+            job.generation = w.doc.generation;
+        }
         const mode = script[0];
         const pipe = mode == '|' or mode == '<' or mode == '>';
         const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
         if (command.len == 0) return error.InvalidCommand;
-        job.generation = w.doc.generation;
         job.where = where;
-        if (mode == '|' or mode == '>') job.input = try a.dupe(u8, w.doc.body.items[where.start..where.end]);
-        job.replace = mode == '|' or mode == '<';
+        if (mode == '|' or mode == '>') job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
+        job.replace = owner != null and (mode == '|' or mode == '<');
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
         job.is_filter = job.replace and address != null;
-        if (job.is_filter) try w.beginFilter();
-        errdefer if (job.is_filter) w.endFilter(h.a);
+        if (job.is_filter) try owner.?.beginFilter();
+        errdefer if (job.is_filter) owner.?.endFilter(h.a);
         job.collecting = list != null;
-        if (list) |op| try h.beginCollection(w, op);
+        if (list) |op| try h.beginCollection(owner.?, op);
         errdefer if (job.collecting) h.clearCollection();
         h.active_commands += 1;
         errdefer h.active_commands -= 1;
@@ -1445,6 +1595,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         if (eq(arg, "--")) break;
         for (arg[1..], 2..) |flag, next| switch (flag) {
             'a' => h.autoindent = true,
+            'b' => h.click_focus = true,
             'r' => h.reverse_scroll = true,
             'c', 'W', 'f', 'F', 'l' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
@@ -1565,9 +1716,10 @@ const View = struct {
     font: *Font,
     alternate: *Font,
     top: i32,
-    header_heights: [9]i32 = @splat(0),
     target: Image,
     warp: ?draw.Point = null,
+    pointer: ?draw.Point = null,
+    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
     anchor: ?usize = null,
@@ -1576,6 +1728,8 @@ const View = struct {
     selection_owner: ?u32 = null,
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
+    chord_op: u32 = 0,
+    chord_change: ?struct { id: u32, generation: u64 } = null,
     buttons: u32 = 0,
     shift: bool = false,
     clip: @import("clipboard.zig") = .{},
@@ -1655,9 +1809,15 @@ const View = struct {
     const menu = " Del Snarf |";
     const file_text = menu ++ " Look ";
     const gutter = 16;
+    const border = 2;
+    fn dividerBefore(has_next: bool) i32 {
+        return if (has_next) border else 0;
+    }
     const Band = enum { row, column, file };
 
-    fn current(v: *View) !*Window {
+    // Painting and input routing must not create a 9P window. In
+    // particular the final Del or Delcol can leave only the row tag.
+    fn activeWindow(v: *View) ?*Window {
         if (v.host.get(v.focus)) |w| {
             v.selected = w.column;
             v.columns[v.selected] = w.id;
@@ -1667,7 +1827,10 @@ const View = struct {
             v.activate(w.id);
             return w;
         };
-        return v.newWindow();
+        return null;
+    }
+    fn current(v: *View) !*Window {
+        return v.activeWindow() orelse v.newWindow();
     }
     fn newWindow(v: *View) !*Window {
         const w = try v.host.create("");
@@ -1677,6 +1840,7 @@ const View = struct {
     }
     fn activate(v: *View, id: u32) void {
         const w = v.host.get(id) orelse return;
+        v.ncol = @max(v.ncol, w.column + 1);
         v.selected = w.column;
         v.prompt = .none;
         v.tagging = false;
@@ -1700,13 +1864,29 @@ const View = struct {
         }
     }
     fn split(v: *View) !void {
-        if (v.ncol >= v.columns.len or draw.Dx(v.target.r) < (v.ncol + 1) * 200) {
+        const before = v.ncol;
+        v.addColumn();
+        if (v.ncol != before) _ = try v.newWindow();
+    }
+    fn addColumn(v: *View) void {
+        if (v.ncol >= v.columns.len or (v.ncol > 0 and draw.Dx(v.pane(v.ncol - 1)) < 100)) {
             v.warning = "Not enough room for another column";
             return;
         }
+        if (v.ncol > 0) {
+            // rowadd takes 40 percent of the last column, leaving every
+            // previous divider in place. Freeze widths before the split.
+            var widths = v.widths;
+            const last = v.ncol - 1;
+            for (0..last) |i| widths[i] = v.pane(i + 1).min.x - v.pane(i).min.x - column_base;
+            const span = draw.Dx(v.pane(last));
+            const left = std.math.clamp(@divTrunc(3 * span, 5), 50, span - 50);
+            widths[last] = left - column_base;
+            widths[v.ncol] = span - left - column_base;
+            v.widths = widths;
+        }
         v.selected = v.ncol;
         v.ncol += 1;
-        _ = try v.newWindow();
     }
     fn percent(pos: i32, total: i32) f64 {
         return 100 * @as(f64, @floatFromInt(pos)) / @as(f64, @floatFromInt(@max(1, total)));
@@ -1717,11 +1897,10 @@ const View = struct {
         defer h.a.free(cwd);
         try out.print("{s}\n{s}\n{s}\n", .{ cwd, h.fonts[0], h.fonts[1] });
         const width = draw.Dx(v.target.r);
-        try v.layoutHeaders();
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
-            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 200), column_base);
-            try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 200)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
+            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 50), column_base);
+            try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 50)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
         }
         try out.print("w {s}\n", .{h.headers[0].contents(0)});
         for (0..v.ncol) |i| try out.print("c{d:>11} {s}\n", .{ i, h.headers[i + 1].contents(i + 1) });
@@ -1768,7 +1947,8 @@ const View = struct {
     fn initialLayout(v: *View, start_directory: bool) void {
         const windows = v.host.windows.items;
         const count = v.host.columns orelse @max(2, (windows.len + 7) / 8);
-        v.ncol = @min(count, v.columns.len, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
+        v.ncol = 1;
+        while (v.ncol < @min(count, v.columns.len) and draw.Dx(v.pane(v.ncol - 1)) >= 100) v.addColumn();
         if (v.host.dump_starts) |starts| {
             v.ncol = count;
             const width: f64 = @floatFromInt(draw.Dx(v.target.r));
@@ -1784,15 +1964,15 @@ const View = struct {
                     stop = other.dump_top;
                     break;
                 };
-                const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.top);
-                if (stop > w.dump_top) w.weight = @intFromFloat(@max(1, 10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(2 * v.top)))));
+                const height: f64 = @floatFromInt(draw.Dy(v.target.r) - v.headerHeight(0));
+                if (stop > w.dump_top) w.weight = @intFromFloat(@max(0, @round(10 * ((stop - w.dump_top) * height / 100 - @as(f64, @floatFromInt(v.headerHeight(0)))))));
             } else w.column = if (start_directory or std.mem.endsWith(u8, w.tag.items[0..w.name_len], "/guide")) v.ncol - 1 else @min(i / 8, v.ncol - 1);
             if (v.columns[w.column] == 0) v.columns[w.column] = w.id;
         }
         if (windows.len != 0) v.activate(windows[0].id);
     }
     fn visible(v: *const View) usize {
-        return @min(v.ncol, @max(1, @as(usize, @intCast(draw.Dx(v.target.r))) / 200));
+        return v.ncol;
     }
     // Divide the space left after the minimum tag and text sizes
     // proportionally. Keep those proportions when the desktop resizes.
@@ -1812,35 +1992,17 @@ const View = struct {
         return minimum * @as(i32, @intCast(index)) + @as(i32, @intCast(@divTrunc(free * before, total)));
     }
     fn headerHeight(v: *const View, index: usize) i32 {
-        return @max(v.top, v.header_heights[index]);
+        _ = index;
+        return v.font.height + border;
     }
     fn bodyTop(v: *const View, i: usize) i32 {
         return v.headerHeight(0) + v.headerHeight(1 + v.columnAt(i));
     }
-    fn layoutHeaders(v: *View) !void {
-        // Leave space for the file tag and at least one body line. The stock
-        // controls stay compact even when the desktop is narrow.
-        v.header_heights = @splat(0);
-        for (0..1 + v.visible()) |n| {
-            const index = if (n == 0) 0 else 1 + v.columnAt(n - 1);
-            const header = &v.host.headers[index];
-            const text = (header.text orelse continue).items;
-            if (std.mem.eql(u8, text, if (index == 0) row_text else col_text)) continue;
-            var r = if (n == 0) v.target.r else v.pane(n - 1);
-            r.min.x = @min(r.max.x, r.min.x + gutter);
-            r.max.y = @max(r.min.y + v.font.height, r.max.y - 2 * v.top - 1 - @as(i32, if (n == 0) v.top else 0));
-            var f = try Frame.init(v.host.a, v.font, r);
-            defer f.deinit();
-            f.maxtab = v.host.tabs[0];
-            try f.insert(0, text);
-            v.header_heights[index] = @as(i32, @intCast(f.nlines)) * v.font.height + 1;
-            if (advance(text, 0, f.count()) == text.len) header.origin = 0;
-        }
-    }
     fn pane(v: *const View, i: usize) draw.Rectangle {
         const widths = v.widths[0..v.visible()];
         const width = draw.Dx(v.target.r);
-        return draw.Rect(boundary(widths, i, width, column_base), v.headerHeight(0), boundary(widths, i + 1, width, column_base) - @as(i32, @intFromBool(i + 1 < widths.len)), v.target.r.max.y);
+        const minimum = @min(column_base, @divTrunc(width, @as(i32, @intCast(@max(1, widths.len)))));
+        return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
     fn hitColumn(v: *const View, x: i32) usize {
         for (1..v.visible()) |i| if (x < v.pane(i).min.x) return i - 1;
@@ -1852,7 +2014,8 @@ const View = struct {
         active: usize = 0,
     };
     fn columnAt(v: *const View, i: usize) usize {
-        return if (i == @min(v.selected, v.visible() - 1)) v.selected else i;
+        _ = v;
+        return i;
     }
     fn stack(v: *View, i: usize) Stack {
         var s = Stack{};
@@ -1864,8 +2027,8 @@ const View = struct {
                 return s;
             }
         }
-        // Reserve room for at least one body line below every file tag.
-        const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - v.bodyTop(i), 2 * v.top)))));
+        // Fit a tag per window and leave room for one body line in the column.
+        const capacity = @min(s.windows.len, @as(usize, @intCast(@max(1, @divTrunc(v.target.r.max.y - v.bodyTop(i) - v.top, v.headerHeight(0))))));
         for (v.host.order.items) |w| {
             if (w.deleted or w.column != col) continue;
             if (s.len < capacity) {
@@ -1890,29 +2053,43 @@ const View = struct {
             if (member == w) index = j;
             weights[j] = member.weight;
         }
-        if (s.len > 1 and s.windows[s.active].zoom == .tags) {
-            const spare = height - v.top * @as(i32, @intCast(s.len));
-            r.min.y = y + v.top * @as(i32, @intCast(index)) + if (index > s.active) spare else 0;
-            r.max.y = r.min.y + v.top + if (index == s.active) spare else 0;
-            return r;
+        if (s.len > 1) {
+            // Keep complete tags visible. If a share cannot fit even one
+            // line, return those pixels to the active pane. A zero weight
+            // records a deliberately packed tag across focus changes.
+            const spare = height - v.headerHeight(0) * @as(i32, @intCast(s.len));
+            var total: i64 = 0;
+            for (weights[0..s.len]) |weight| total += weight;
+            if (total == 0) {
+                weights[s.active] = 1;
+            } else {
+                var reclaimed: i32 = 0;
+                for (s.windows[0..s.len], 0..) |member, j| {
+                    if (@as(i64, weights[j]) * spare < total * (v.bodyFont(member).height + @as(i32, @intFromBool(j + 1 < s.len)))) {
+                        reclaimed += weights[j];
+                        weights[j] = 0;
+                    }
+                }
+                weights[s.active] += reclaimed;
+            }
         }
-        r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, 2 * v.top));
-        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, 2 * v.top) - 1;
+        r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, v.headerHeight(0)));
+        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, v.headerHeight(0)) - border;
         return r;
     }
     fn fileHeight(v: *View, w: *Window) i32 {
         return @max(v.top, w.tag_height);
     }
-    fn area(v: *View, i: usize, band: Band, w: *Window) draw.Rectangle {
+    fn area(v: *View, i: usize, band: Band, w: ?*Window) draw.Rectangle {
         var r = switch (band) {
             .row => v.target.r,
             .column => v.pane(i),
-            .file => v.slot(i, w),
+            .file => v.slot(i, w.?),
         };
         r.max.y = r.min.y + switch (band) {
-            .row => v.headerHeight(0) - 1,
-            .column => v.headerHeight(1 + v.columnAt(i)) - 1,
-            .file => v.fileHeight(w) - 1,
+            .row => v.headerHeight(0) - border,
+            .column => v.headerHeight(1 + v.columnAt(i)) - border,
+            .file => v.fileHeight(w.?) - 1,
         };
         return r;
     }
@@ -1925,7 +2102,7 @@ const View = struct {
             while (x < r.max.x) : (x += 1) v.target.put(draw.Pt(x, y), color);
         }
     }
-    fn headerTag(v: *View, index: usize, w: *Window, f: *Frame, hit: ?draw.Point) !void {
+    fn headerTag(v: *View, index: usize, w: ?*Window, f: *Frame, hit: ?draw.Point) !void {
         const tagstate = &v.host.headers[index];
         const text = tagstate.contents(index);
         const active = v.tagging and v.header == index;
@@ -1934,7 +2111,7 @@ const View = struct {
         try f.insert(0, text[tagstate.origin..]);
         const visible_end = advance(text, tagstate.origin, f.count());
         if (active and (v.cursor > visible_end or (v.cursor == visible_end and f.end.x >= f.r.max.x))) {
-            // The desktop cannot fit another line. Keep the caret visible.
+            // Row and column tags stay on one line. Scroll the text to the caret.
             var at = v.cursor;
             var room = draw.Dx(f.r) - 4;
             while (at > 0) {
@@ -1963,7 +2140,7 @@ const View = struct {
                 if (v.header_sweep) |*sweep| {
                     sweep.point = at;
                 } else {
-                    v.header_sweep = .{ .index = index, .id = w.id, .anchor = at, .point = at, .stamp = std.hash.Wyhash.hash(0, text) };
+                    v.header_sweep = .{ .index = index, .id = if (w) |owner| owner.id else 0, .anchor = at, .point = at, .stamp = std.hash.Wyhash.hash(0, text) };
                 }
                 return;
             }
@@ -1986,7 +2163,7 @@ const View = struct {
                         v.warning = @errorName(err);
                         return;
                     }
-                    search(w, needle, w.dot.end) catch |search_err| {
+                    if (w) |owner| search(owner, needle, owner.dot.end) catch |search_err| {
                         v.warning = @errorName(search_err);
                     };
                 };
@@ -1997,6 +2174,14 @@ const View = struct {
         if (index == 0 and v.warning.len != 0 and !eq(v.warning, "Dirty")) {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
+        }
+        if (v.header_sweep) |sweep| {
+            if (sweep.index == index and sweep.stamp == std.hash.Wyhash.hash(0, text)) {
+                const lo = @min(sweep.anchor, sweep.point) -| tagstate.origin;
+                const hi = @max(sweep.anchor, sweep.point) -| tagstate.origin;
+                f.select(runes(visible_text[0..lo]), runes(visible_text[0..hi]));
+                return f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0xaa0000ff, .htext = 0xffffffff }, false);
+            }
         }
         if (tagstate.dot.start != tagstate.dot.end) {
             const begin = runes(visible_text[0..tagstate.dot.start -| tagstate.origin]);
@@ -2009,8 +2194,8 @@ const View = struct {
         }
         try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF }, tagstate.dot.start >= tagstate.origin);
     }
-    fn tag(v: *View, i: usize, band: Band, w: *Window, hit: ?draw.Point) !void {
-        var rect = v.area(i, band, w);
+    fn tag(v: *View, i: usize, band: Band, owner: ?*Window, hit: ?draw.Point) !void {
+        var rect = v.area(i, band, owner);
         const left = rect.min.x;
         if (hit == null and band != .file) {
             v.fill(rect, 0xeaffff);
@@ -2021,6 +2206,7 @@ const View = struct {
         } else if (hit == null) {
             // Lay out the entire command bar first. Leave one line of text
             // available where possible and never grow a collapsed pane.
+            const w = owner.?;
             const slot_rect = v.slot(i, w);
             rect.max.y = if (w.tag_expanded) @max(rect.min.y + v.font.height, slot_rect.max.y - v.bodyFont(w).height - 1) else rect.min.y + v.font.height;
         }
@@ -2054,7 +2240,8 @@ const View = struct {
             try f.redraw(v.target, .{ .back = 0xeaffffff }, true);
             return;
         }
-        if (band != .file) return v.headerTag(if (band == .row) 0 else 1 + v.columnAt(i), w, &f, hit);
+        if (band != .file) return v.headerTag(if (band == .row) 0 else 1 + v.columnAt(i), owner, &f, hit);
+        const w = owner.?;
         const commands = w.tag.items;
         try f.insert(0, commands);
         if (hit == null) {
@@ -2064,7 +2251,9 @@ const View = struct {
             rect.max.y = rect.min.y + w.tag_height - 1;
             try f.setRects(rect);
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
-            const square = draw.Rect(left, rect.min.y, left + 12, rect.min.y + v.font.height);
+            const line = @as(i32, @intFromBool(rect.max.y < v.slot(i, w).max.y));
+            v.fill(draw.Rect(left, rect.max.y, rect.max.x, rect.max.y + line), 0x8888cc);
+            const square = draw.Rect(left, rect.min.y, left + 12, rect.min.y + v.font.height + line);
             v.fill(square, 0x8888cc);
             v.fill(draw.insetrect(square, 2), if (w.modified()) 0x000099 else 0xeaffff);
         }
@@ -2156,27 +2345,58 @@ const View = struct {
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
-    fn selectedCommand(v: *View, w: *Window, selected: Str) !void {
+    fn selectedCommand(v: *View, owner: ?*Window, selected: Str) !void {
         const text = std.mem.trim(u8, selected, " \t");
         const end = std.mem.findAny(u8, text, " \t") orelse text.len;
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
-        if ((arg.len == 0 and builtin(cmd)) or eq(cmd, "Del") or eq(cmd, "Delete") or eq(cmd, "Delcol")) return v.execute(w, cmd);
+        if (eq(cmd, "Newcol")) return v.addColumn();
         if (eq(cmd, "New")) {
+            if (arg.len == 0) {
+                _ = try v.newWindow();
+                return;
+            }
             const h = v.host;
             const cwd = try std.process.currentPathAlloc(h.io, h.a);
             defer h.a.free(cwd);
-            const name = w.tag.items[0..w.name_len];
-            const dir = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
+            const name = if (owner) |w| w.tag.items[0..w.name_len] else "";
+            const dir = if (owner != null and owner.?.isdir) name else std.fs.path.dirname(name) orelse cwd;
             const column = v.selected;
             var paths = std.mem.tokenizeAny(u8, arg, " \t");
             while (paths.next()) |file| {
                 const path = try std.fs.path.resolve(h.a, &.{ cwd, dir, file });
                 defer h.a.free(path);
-                v.openPathFrom(path, w, column, true) catch |err| {
+                v.openPathFrom(path, owner, column, true) catch |err| {
                     v.warning = @errorName(err);
                 };
             }
+            return;
+        }
+        const w = owner orelse {
+            if (eq(cmd, "Exit")) {
+                v.closing = true;
+            } else if (!builtin(cmd)) {
+                Command.start(v.host, null, text, null, null) catch |err| {
+                    v.warning = @errorName(err);
+                };
+            }
+            return;
+        };
+        if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
+        if (eq(cmd, "Get") or eq(cmd, "Put")) {
+            const h = v.host;
+            if (w.isdir) return;
+            const name = try v.editPath(w, h.a, arg);
+            defer h.a.free(name);
+            if (eq(cmd, "Get")) {
+                w.getPath(h, name) catch |err| {
+                    if (err != error.Dirty) try h.warn("can't open {s}: {s}\n", .{ name, @errorName(err) });
+                    return;
+                };
+                h.logWindow(w, "get");
+            } else w.saveFile(h, name, false) catch |err| {
+                if (err != error.FileChanged and err != error.PathAlreadyExists) try h.warn("can't write {s}: {s}\n", .{ name, @errorName(err) });
+            };
             return;
         }
         if (eq(cmd, "Incl")) {
@@ -2205,6 +2425,7 @@ const View = struct {
         if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
             v.warning = @errorName(err);
         };
+        if (builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
     }
     fn sendSelection(v: *View, w: *Window) !void {
@@ -2221,7 +2442,7 @@ const View = struct {
         w.dot = .{ .start = end, .end = end };
         try v.reveal(w);
     }
-    fn execute(v: *View, w: *Window, cmd: Str) !void {
+    fn execute(v: *View, w: *Window, cmd: Str) anyerror!void {
         v.warning = "";
         if (eq(cmd, "Incl")) {
             if (w.includes.items.len == 0) return;
@@ -2255,13 +2476,20 @@ const View = struct {
             return;
         }
         if (eq(cmd, "Name")) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
-        if (eq(cmd, "Newcol")) return v.split();
+        if (eq(cmd, "Newcol")) return v.addColumn();
         if (eq(cmd, "Putall")) {
-            for (v.host.windows.items) |other| if (!other.deleted and other.doc.dirty) {
-                other.putFile(v.host) catch |err| {
-                    v.warning = @errorName(err);
+            // Warnings can add a window. Visit each document just once,
+            // so a second view cannot confirm a refused Put in this pass.
+            var seen: std.AutoHashMapUnmanaged(*Document, void) = .empty;
+            defer seen.deinit(v.host.a);
+            for (0..v.host.windows.items.len) |i| {
+                const other = v.host.windows.items[i];
+                if (other.deleted or other.name_len == 0 or other.readers != 0 or !other.modified()) continue;
+                if ((try seen.getOrPut(v.host.a, other.doc)).found_existing) continue;
+                other.saveFile(v.host, try other.path(), true) catch |err| {
+                    if (err != error.FileChanged and err != error.PathAlreadyExists) v.warning = @errorName(err);
                 };
-            };
+            }
             return;
         }
         if (eq(cmd, "Exit")) {
@@ -2349,15 +2577,16 @@ const View = struct {
         const headers = &h.headers;
         if (headers[column + 1].text) |*t| t.deinit(h.a);
         std.mem.copyForwards(Header, headers[column + 1 .. v.ncol], headers[column + 2 .. v.ncol + 1]);
-        headers[v.ncol] = .{};
+        headers[v.ncol] = Header.initial(col_text.len);
         v.columns[end] = 0;
         v.widths[end] = 1000;
-        v.ncol = @max(1, end);
-        v.focusAfterDelete(@min(column, v.ncol - 1));
+        v.ncol = end;
+        v.focusAfterDelete(@min(column, v.ncol -| 1));
     }
     fn bodyArea(v: *View, i: usize, w: *Window) draw.Rectangle {
         var rect = v.slot(i, w);
         rect.min.y = @min(rect.max.y, rect.min.y + v.fileHeight(w));
+        if (draw.Dy(rect) < v.bodyFont(w).height) rect.min.y = rect.max.y;
         rect.min.x = @min(rect.max.x, rect.min.x + gutter);
         return rect;
     }
@@ -2396,9 +2625,8 @@ const View = struct {
         return s.windows[s.active];
     }
     fn paint(v: *View) !void {
-        const active = try v.current();
-        try v.layoutHeaders();
-        v.target.fill(0x000000ff);
+        const active = v.activeWindow();
+        v.target.fill(if (v.ncol == 0) 0xffffffff else 0x000000ff);
         try v.tag(0, .row, active, null);
         for (0..v.visible()) |i| {
             const s = v.stack(i);
@@ -2406,7 +2634,7 @@ const View = struct {
             if (s.len == 0) {
                 var r = v.pane(i);
                 r.min.y = v.bodyTop(i);
-                v.fill(r, 0xffffea);
+                v.fill(r, 0xffffff);
             }
             for (s.windows[0..s.len]) |w| {
                 if (!(v.tagging and v.header == null and v.focus == w.id)) try w.syncMenu(v.host.a);
@@ -2660,7 +2888,6 @@ const View = struct {
     }
     fn placeLook(v: *View, jump: bool) !void {
         const target = try v.current();
-        try v.layoutHeaders();
         try v.reveal(target);
         if (!jump) return;
         const body = v.bodyArea(@min(v.selected, v.visible() - 1), target);
@@ -2801,7 +3028,7 @@ const View = struct {
             item = names.next();
             if (item == null) break;
         }
-        _ = try v.current();
+        _ = v.activeWindow();
     }
     fn finishCollection(v: *View) !void {
         const h = v.host;
@@ -2826,10 +3053,10 @@ const View = struct {
             if (same and whole) return w.putFile(h);
             // A new target has no trusted file identity. An export must
             // not replace an unrelated existing file or mark the source clean.
-            const stamp = try Stamp.save(h.io, path, if (same) w.doc.stamp else null, w.doc.body.items[where.start..where.end]);
+            const stamp = try Stamp.save(h.io, path, if (same and w.doc.stamp != null) w.doc.stamp.?.stamp else null, w.doc.body.items[where.start..where.end]);
             if (w.name_len == 0) try w.changeName(h, path);
             if (eq(w.tag.items[0..w.name_len], path)) {
-                w.doc.stamp = stamp;
+                w.doc.stamp = .init(stamp, w.doc.body.items[where.start..where.end]);
                 w.doc.dirty = !whole;
                 w.doc.warned = false;
                 w.doc.saved_revision = if (whole) w.doc.revision else null;
@@ -2842,16 +3069,10 @@ const View = struct {
         // both the original buffer and its on-disk stamp intact.
         const info = try Io.Dir.cwd().statFile(h.io, path, .{});
         if (info.kind != .file) return error.NotRegularFile;
-        const stamp = Stamp.get(h.io, path) orelse return error.FileNotFound;
-        const raw = try Io.Dir.cwd().readFileAlloc(h.io, path, h.a, .unlimited);
-        defer h.a.free(raw);
-        if (!std.meta.eql(stamp, Stamp.get(h.io, path) orelse return error.FileChanged)) return error.FileChanged;
-        var n: usize = 0;
-        for (raw) |byte| if (byte != 0) {
-            raw[n] = byte;
-            n += 1;
-        };
-        const contents = raw[0..n];
+        const file = try Window.readText(h, path);
+        const contents = file.text;
+        defer h.a.free(contents);
+        const n = contents.len;
         const rename = !same and (op == 'e' or w.name_len == 0);
         if (rename) try w.changeName(h, path);
         w.join_next = rename;
@@ -2861,14 +3082,13 @@ const View = struct {
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         if (whole and (same or rename)) {
             if (rename or where.end != 0 or contents.len != 0) w.doc.changes.items[w.doc.revision - 1].file_crlf = w.doc.crlf;
-            w.doc.stamp = stamp;
+            w.doc.stamp = file.state;
             w.doc.crlf = if (std.mem.findScalar(u8, contents, '\n')) |i| i != 0 and contents[i - 1] == '\r' else false;
-            w.doc.dirty = n != raw.len;
+            w.doc.dirty = file.converted;
             w.doc.warned = false;
             w.doc.saved_revision = if (w.doc.dirty) null else w.doc.revision;
             h.logWindow(w, "get");
         }
-        if (n != raw.len) try h.output(w.id, "Edit: NUL bytes elided\n");
     }
     fn submitEntry(v: *View, w: *Window) !void {
         const h = v.host;
@@ -2918,7 +3138,7 @@ const View = struct {
         v.cursor = @min(suffix.len, v.cursor);
         while (v.cursor != 0 and v.cursor < suffix.len and suffix[v.cursor] & 0xc0 == 0x80) v.cursor -= 1;
     }
-    fn changeEntry(v: *View, w: *Window, lo: usize, hi: usize, insert: Str) !void {
+    fn changeEntry(v: *View, w: ?*Window, lo: usize, hi: usize, insert: Str) !void {
         const h = v.host;
         if (v.header) |index| {
             const header = &h.headers[index];
@@ -2927,14 +3147,56 @@ const View = struct {
             header.origin = 0;
             header.dot = zero;
         } else if (v.tagging) {
-            try w.changeTag(h, lo, hi, insert, 'K');
-            w.tag_dot = zero;
+            try w.?.changeTag(h, lo, hi, insert, 'K');
+            w.?.tag_dot = zero;
         } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
         v.cursor = lo + insert.len;
     }
-    fn editEntry(v: *View, w: *Window, k: u32) !void {
-        const dot = if (v.header) |index| &v.host.headers[index].dot else &w.tag_dot;
-        const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.tag.items else v.entry.items;
+    // Acme completes the last path component at the caret. Resolve relative
+    // paths in the window's directory, including when editing its file tag.
+    fn completePath(v: *View, w: ?*Window, text: Str, where: Range, entry: bool) !void {
+        if (where.end < text.len and text[where.end] > ' ') return;
+        const h = v.host;
+        var start = where.start;
+        while (start > 0 and text[start - 1] > ' ') start -= 1;
+        const token = text[start..where.start];
+        const slash = std.mem.lastIndexOfAny(u8, token, if (@import("builtin").os.tag == .windows) "/\\" else "/");
+        const component = if (slash) |i| i + 1 else 0;
+        const prefix = token[component..];
+        const directory = if (component == 0) "." else token[0..component];
+        const dir = if (entry and v.header != null) try h.a.dupe(u8, directory) else try v.editPath(w.?, h.a, directory);
+        defer h.a.free(dir);
+        var result = try @import("complete.zig").complete(h.a, h.io, .cwd(), dir, prefix) orelse return;
+        defer result.deinit();
+        if (!result.advance) {
+            var message = Io.Writer.Allocating.init(h.a);
+            defer message.deinit();
+            const sep: Str = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+            try message.writer.print("{s}{s}{s}*{s}\n", .{ dir, sep, prefix, if (result.nmatch == 0) ": no matches in:" else "" });
+            for (result.filename) |item| try message.writer.print(" {s}\n", .{item});
+            return h.output(if (w) |owner| owner.id else 0, message.written());
+        }
+        const suffix = result.string orelse return;
+        if (!std.unicode.utf8ValidateSlice(suffix) or std.mem.findAny(u8, suffix, "\r\n") != null) return error.InvalidFilename;
+        if (entry) return v.changeEntry(w, where.start, where.end, suffix);
+        try w.?.replace(h, where, suffix);
+        try v.reveal(w.?);
+    }
+    fn snarfTyping(v: *View, k: u32, text: Str, selection: Range) bool {
+        if (selection.start != selection.end) switch (k) {
+            6, 8, 9, 10, 21, 23, 27, 32...126, 0xa0...0xefff, 0xf014, 0x10000...0x10ffff => {
+                v.clip.write(v.host.a, text[selection.start..selection.end]) catch |err| {
+                    v.warning = @errorName(err);
+                    return false;
+                };
+            },
+            else => {},
+        };
+        return true;
+    }
+    fn editEntry(v: *View, w: ?*Window, k: u32) !void {
+        const dot = if (v.header) |index| &v.host.headers[index].dot else &w.?.tag_dot;
+        const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.?.tag.items else v.entry.items;
         var selection: Range = zero;
         // Text objects keep separate selections when typing focus moves.
         const editing_tag = v.tagging;
@@ -2950,13 +3212,16 @@ const View = struct {
                 return;
             }
             if (selection.start != selection.end) {
+                if (!v.snarfTyping(k, text, selection)) return;
                 switch (k) {
                     3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
                         v.clip.write(v.host.a, text[selection.start..selection.end]) catch return;
                         if (k == 3 or k == 0xf100 + 'c') return;
                         return v.changeEntry(w, selection.start, selection.end, "");
                     },
-                    8, 127 => return v.changeEntry(w, selection.start, selection.end, ""),
+                    27, 127 => return v.changeEntry(w, selection.start, selection.end, ""),
+                    8 => return v.changeEntry(w, previous(text, selection.start), selection.end, ""),
+                    21, 23 => return v.changeEntry(w, eraseStart(text, selection.start, k), selection.end, ""),
                     0xf011, 0xf012 => {
                         v.cursor = if (k == 0xf011) selection.start else selection.end;
                         dot.* = zero;
@@ -2975,12 +3240,19 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         const insert: Str = switch (k) {
+            6, 0xf014 => {
+                const where = if (selection.start != selection.end) selection else Range{ .start = v.cursor, .end = v.cursor };
+                v.completePath(w, text, where, true) catch |err| {
+                    v.warning = @errorName(err);
+                };
+                return;
+            },
             27 => {
                 v.prompt = .none;
                 return;
             },
             10, 13 => {
-                v.submitEntry(w) catch |err| {
+                v.submitEntry(w orelse return) catch |err| {
                     v.warning = @errorName(err);
                     std.debug.print("acme: {s}: {s}\n", .{ @tagName(v.prompt), v.warning });
                 };
@@ -2994,11 +3266,10 @@ const View = struct {
                 return;
             },
             21, 23 => {
-                if (selection.start != selection.end) return v.changeEntry(w, selection.start, selection.end, "");
                 return v.changeEntry(w, eraseStart(text, v.cursor, k), v.cursor, "");
             },
             0xf00e, 0x80 => {
-                if (editing_tag and v.header == null) w.tag_expanded = k == 0x80;
+                if (editing_tag and v.header == null) w.?.tag_expanded = k == 0x80;
                 return;
             },
             0xf011 => {
@@ -3039,16 +3310,16 @@ const View = struct {
     fn cursorRight(text: Str, pos: usize) usize {
         return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else advance(text, pos, 1);
     }
-    fn insertBreak(v: *View, w: *Window, where: Range) !void {
+    fn insertBreak(v: *View, w: *Window, where: Range, extend: bool) !void {
         const linebreak: Str = if (w.doc.crlf) "\r\n" else "\n";
-        if (!(w.indent orelse v.host.autoindent)) return w.replace(v.host, where, linebreak);
+        if (!(w.indent orelse v.host.autoindent)) return w.typedReplace(v.host, where, linebreak, extend);
         const before = w.doc.body.items[0..where.start];
         const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
         var end = start;
         while (end < before.len and (before[end] == ' ' or before[end] == '\t')) end += 1;
         const data = try std.mem.concat(v.host.a, u8, &.{ linebreak, before[start..end] });
         defer v.host.a.free(data);
-        try w.replace(v.host, where, data);
+        try w.typedReplace(v.host, where, data, extend);
     }
     fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
         if (!w.doc.crlf or std.mem.findScalar(u8, data, '\n') == null) return w.replace(v.host, where, data);
@@ -3134,6 +3405,7 @@ const View = struct {
     fn wheel(v: *View, m: XWindow.Mouse, down: bool) !void {
         // Wheel input belongs to the text under the pointer. It neither
         // redirects keyboard input nor creates a window in an empty column.
+        if (v.ncol == 0) return;
         const col = v.hitColumn(m.x);
         if (m.y < v.bodyTop(col)) return;
         const w = v.paneWindow(col, m.y) orelse return;
@@ -3165,15 +3437,106 @@ const View = struct {
         const n = frame.charOfPoint(draw.Pt(rect.min.x, y));
         w.origin = advance(w.doc.body.items, w.origin, n);
     }
+    // rowtype chooses a Text at key time. Pointer motion changes neither
+    // the selection nor the keyboard insertion point within that Text.
+    fn typeKey(v: *View, k: u32) !void {
+        if (v.prompt != .none or v.host.click_focus) return v.key(k);
+        const point = v.pointer orelse return v.key(k);
+        if (!draw.ptinrect(point, v.target.r)) return;
+        if (point.y < v.headerHeight(0)) {
+            if (point.x < gutter) return;
+            v.focusHeader(0);
+        } else {
+            if (v.ncol == 0) return;
+            const i = v.hitColumn(point.x);
+            const pane_rect = v.pane(i);
+            if (point.x >= pane_rect.max.x) return;
+            if (point.y < v.bodyTop(i)) {
+                if (point.x < pane_rect.min.x + gutter) return;
+                v.focusHeader(1 + v.columnAt(i));
+            } else {
+                const w = v.paneWindow(i, point.y) orelse return;
+                const r = v.slot(i, w);
+                if (!draw.ptinrect(point, r)) return;
+                const tag_hit = point.y < r.min.y + v.fileHeight(w);
+                if (tag_hit and point.x < r.min.x + gutter) return;
+                if (v.focus != w.id) v.activate(w.id);
+                if (tag_hit and (!v.tagging or v.header != null)) {
+                    v.cursor = w.tag_dot.end;
+                    v.tag_anchor = w.tag_dot.start;
+                }
+                v.tagging = tag_hit;
+                v.header = null;
+            }
+        }
+        return v.key(k);
+    }
+    fn focusHeader(v: *View, index: usize) void {
+        if (v.tagging and v.header == index) return;
+        v.typed = null;
+        v.tagging = true;
+        v.header = index;
+        const dot = v.host.headers[index].dot;
+        v.cursor = dot.end;
+        v.tag_anchor = dot.start;
+    }
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         v.sweep = null;
         v.header_sweep = null;
-        const w = try v.current();
+        if (v.tagging and v.header != null) return v.editEntry(null, k);
+        const w = v.activeWindow() orelse {
+            if (k == 14) _ = try v.newWindow();
+            return;
+        };
         v.warning = "";
-        if (v.prompt != .none or v.tagging) return v.editEntry(w, k);
+        // Track the beginning of contiguous keyboard input (Acme's eq0).
+        // A 9P edit or a changed selection invalidates the saved byte offsets.
+        const last = v.typed;
+        v.typed = null;
+        if (v.prompt != .none) return v.editEntry(w, k);
+        const dot = if (v.header) |i| &v.host.headers[i].dot else if (v.tagging) &w.tag_dot else &w.dot;
+        const text = v.typingText(w);
+        var start = if (v.tagging and dot.start == dot.end) v.cursor else dot.start;
+        if (last) |t| {
+            if (w.id == t.id and w.doc.generation == t.generation and v.tagging == t.tag and v.header == t.header and
+                text.len == t.len and dot.start == dot.end and start == t.span.end and
+                (t.span.start == 0 or text[t.span.start] & 0xc0 != 0x80))
+            {
+                if (k == 27) {
+                    dot.* = t.span;
+                    if (!v.tagging) {
+                        v.selection_owner = w.id;
+                        w.last_input = w.dot.start;
+                        try v.reveal(w);
+                    }
+                    return;
+                }
+                start = t.span.start;
+            }
+        }
+        const generation = w.doc.generation;
+        if (v.tagging) {
+            try v.editEntry(w, k);
+        } else {
+            try v.bodyKey(w, k, start < dot.start);
+            if (w.doc.generation != generation) w.last_input = w.dot.end;
+        }
+        switch (k) {
+            8, 9, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
+                if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
+                    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len };
+            },
+            else => {},
+        }
+    }
+    fn typingText(v: *View, w: *Window) Str {
+        return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.tag.items else w.doc.body.items;
+    }
+    fn bodyKey(v: *View, w: *Window, k: u32, extend: bool) !void {
         const text = w.doc.body.items;
         var where = w.dot;
+        if (!v.snarfTyping(k, text, where)) return;
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
@@ -3194,18 +3557,27 @@ const View = struct {
                     std.debug.print("acme: Paste: {s}\n", .{@errorName(err)});
                     return;
                 };
-                if (data.len != 0) try v.paste(w, where, data);
+                if (data.len != 0) {
+                    try v.paste(w, where, data);
+                    w.dot.start = where.start;
+                    v.selection_owner = w.id;
+                }
             },
             25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
             18 => return v.requestEntry(.run, ""),
             7 => return v.requestEntry(.edit, ""),
-            6, 12, 0xf100 + 'f' => return v.requestEntry(.look, ""),
+            6, 0xf014 => {
+                v.completePath(w, text, where, false) catch |err| {
+                    v.warning = @errorName(err);
+                };
+                return;
+            },
+            12, 0xf100 + 'f' => return v.requestEntry(.look, ""),
             15, 0xf100 + 'o' => return v.requestEntry(.open, ""),
             19, 0xf100 + 's' => {
                 if (w.name_len == 0) return v.requestEntry(.put, "");
                 w.putFile(v.host) catch |err| {
-                    v.warning = @errorName(err);
-                    std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
+                    if (err != error.FileChanged and err != error.PathAlreadyExists) v.warning = @errorName(err);
                 };
                 return;
             },
@@ -3223,26 +3595,44 @@ const View = struct {
                 const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
                 return v.scroll(w, k == 0x80, lines / 3);
             },
-            0xf011, 0xf012, 0xf00d, 0xf018, 1, 5 => {
+            0xf00d, 0xf018 => {
+                // Home and End scroll via the last typing position without
+                // displacing a selection that may be outside the frame.
+                const at = @min(w.last_input, text.len);
+                const home = k == 0xf00d;
+                var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
+                defer frame.deinit();
+                if (if (home) at < w.origin else at > advance(text, w.origin, frame.count())) {
+                    w.origin = backLines(text, at, 1);
+                    return;
+                }
+                const pos = if (home) 0 else text.len;
+                defer w.dot = where;
+                w.dot = .{ .start = pos, .end = pos };
+                return v.reveal(w);
+            },
+            0xf011, 0xf012, 1, 5 => {
                 const pos = switch (k) {
                     1, 5 => lineEdge(text, where.start, k == 5),
                     0xf011 => cursorLeft(text, where.start),
                     0xf012 => cursorRight(text, where.end),
-                    0xf00d => @as(usize, 0),
-                    else => text.len,
+                    else => unreachable,
                 };
                 w.dot = .{ .start = pos, .end = pos };
             },
-            10 => try v.insertBreak(w, where),
+            27 => {
+                if (where.start == where.end) return;
+                try w.replace(v.host, where, "");
+            },
+            10 => try v.insertBreak(w, where, extend),
             8, 127, 21, 23, 9, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
-                if (k == 8 or k == 127) {
-                    if (where.start == where.end) {
-                        if (k == 8) where.start = cursorLeft(text, where.start) else where.end = cursorRight(text, where.end);
-                    }
-                } else if (k == 21 or k == 23) {
-                    if (where.start == where.end) where.start = @max(@min(where.start, w.origin), eraseStart(text, where.start, k));
+                if (k == 127) {
+                    if (where.start == where.end) where.end = cursorRight(text, where.end);
+                } else if (k == 8 or k == 21 or k == 23) {
+                    const from = if (k == 8) cursorLeft(text, where.start) else eraseStart(text, where.start, k);
+                    where.start = @max(@min(where.start, w.origin), from);
                 } else try @import("utf.zig").write(&writer, @intCast(k));
-                try w.replace(v.host, where, writer.buffered());
+                try w.typedReplace(v.host, where, writer.buffered(), extend);
             },
             else => return,
         }
@@ -3260,6 +3650,9 @@ const View = struct {
         return true;
     }
     fn reveal(v: *View, w: *Window) !void {
+        const i = @min(v.selected, v.visible() - 1);
+        if (w.id == v.focus and draw.Dy(v.bodyArea(i, w)) < v.bodyFont(w).height)
+            v.growFile(i, w, 1);
         if (w.dot.start < w.origin) w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         var frame = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
         defer frame.deinit();
@@ -3335,14 +3728,12 @@ const View = struct {
             // with the column. Preserve window IDs and open 9P fids.
             const columns = v.columns;
             const headers = v.host.headers;
-            const heights = v.header_heights;
             var mapping = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
             for (order[0..n], 0..) |old, j| {
                 const new = v.columnAt(j);
                 mapping[old] = new;
                 v.columns[new] = columns[old];
                 v.host.headers[new + 1] = headers[old + 1];
-                v.header_heights[new + 1] = heights[old + 1];
             }
             for (v.host.windows.items) |w| if (!w.deleted) {
                 w.column = mapping[w.column];
@@ -3351,10 +3742,10 @@ const View = struct {
         } else {
             // rowdragcol places the divider at the pointer, leaving
             // 80 pixels of text and a scrollbar on either side.
-            const lo = starts[from - 1] + 93;
+            const lo = starts[from - 1] + 92 + border;
             const hi = starts[from + 1] - 92;
             if (lo > hi) return;
-            starts[from] = std.math.clamp(x, lo - 1, hi - 1) + 1;
+            starts[from] = std.math.clamp(x, lo - border, hi - border) + border;
         }
         for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - column_base;
         v.warp = draw.Pt(starts[target] + 6, v.headerHeight(0) + @divTrunc(v.font.height, 2));
@@ -3364,24 +3755,24 @@ const View = struct {
         v.warp = draw.Pt(origin.x + 6, origin.y + @divTrunc(v.font.height, 2));
     }
     // Freeze the current pixel heights before changing one divider. A
-    // window's weight measures its spare space beyond its tag and one line.
+    // window's weight measures the space beyond one tag line.
     fn measureStack(v: *View, i: usize, s: Stack) void {
         var weights: [16]i32 = undefined;
         for (s.windows[0..s.len], 0..) |member, j| {
             const r = v.slot(i, member);
-            weights[j] = @max(1, (draw.Dy(r) + @as(i32, @intFromBool(j + 1 < s.len)) - 2 * v.top) * 10);
+            weights[j] = @max(0, (draw.Dy(r) + dividerBefore(j + 1 < s.len) - v.headerHeight(0)) * 10);
         }
         for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
     }
     fn divideFiles(v: *View, upper: *Window, lower: *Window, start: i32, end: i32, y: i32) void {
-        const minimum = 2 * v.top;
+        const minimum = v.headerHeight(0);
         const body = start + v.fileHeight(upper);
         const line = v.bodyFont(upper).height;
         var divider = y;
         if (divider > body) divider -= @mod(divider - body, line);
-        const boundary_y = std.math.clamp(divider + 1, start + minimum, @max(start + minimum, end - minimum));
-        upper.weight = @max(1, (boundary_y - start - minimum) * 10);
-        lower.weight = @max(1, (end - boundary_y - minimum) * 10);
+        const boundary_y = std.math.clamp(divider + border, start + minimum, @max(start + minimum, end - minimum));
+        upper.weight = @max(0, (boundary_y - start - minimum) * 10);
+        lower.weight = @max(0, (end - boundary_y - minimum) * 10);
     }
     fn moveFile(v: *View, from: usize, to: usize, w: *Window, s: Stack, y: i32) void {
         // Closing a window gives its height to the next one, or the
@@ -3389,7 +3780,7 @@ const View = struct {
         v.measureStack(from, s);
         if (s.len > 1) {
             const neighbour = s.windows[if (s.active + 1 < s.len) s.active + 1 else s.active - 1];
-            neighbour.weight += w.weight + 20 * v.top;
+            neighbour.weight += w.weight + 10 * v.headerHeight(0);
             v.columns[w.column] = neighbour.id;
         } else v.columns[w.column] = 0;
         w.column = v.ncol; // omit it from the destination stack until the divider
@@ -3408,7 +3799,7 @@ const View = struct {
             const body = v.bodyArea(to, landing);
             const divider = if (y < v.bodyTop(to)) body.min.y + @divTrunc(draw.Dy(body), 2) else y;
             v.measureStack(to, members);
-            v.divideFiles(landing, w, r.min.y, r.max.y + @as(i32, @intFromBool(landing != members.windows[members.len - 1])), divider);
+            v.divideFiles(landing, w, r.min.y, r.max.y + dividerBefore(landing != members.windows[members.len - 1]), divider);
             // Only presentation order changes. File IDs, 9P references
             // and the underlying document remain stable.
             const order = v.host.order.items;
@@ -3425,6 +3816,47 @@ const View = struct {
         w.column = dest;
         v.activate(w.id);
         v.warpFile(to, w);
+    }
+    fn growFile(v: *View, i: usize, w: *Window, button: u32) void {
+        w.zoom = .normal;
+        const s = v.stack(i);
+        if (button == 4) {
+            // A full-column window stays first when the others reappear.
+            const order = v.host.order.items;
+            const first = std.mem.findScalar(*Window, order, s.windows[0]).?;
+            const here = std.mem.findScalar(*Window, order, w).?;
+            if (here != first) std.mem.swap(*Window, &order[first], &order[here]);
+            w.zoom = .full;
+            return;
+        }
+        if (button == 2) {
+            for (s.windows[0..s.len]) |member| member.weight = if (member == w) 1000 else 0;
+            return;
+        }
+        // colgrow takes lines from the nearest lower window, then the
+        // nearest upper one, working outwards until the request is met.
+        if (s.len <= 1) return;
+        const height = v.bodyFont(w).height;
+        const lines = @divTrunc(draw.Dy(v.bodyArea(i, w)), height);
+        var want: i32 = @max(2, @divTrunc(lines, 2));
+        v.measureStack(i, s);
+        for (1..s.len) |distance| {
+            for ([_]usize{ s.active + distance, s.active -% distance }) |j| {
+                if (want == 0) return;
+                if (j >= s.len) continue;
+                const donor = s.windows[j];
+                const unit = 10 * v.bodyFont(donor).height;
+                const available = @divTrunc(donor.weight - 10 * @as(i32, @intFromBool(j + 1 < s.len)), unit);
+                if (available == 0) continue;
+                const take = @min(want, @max(1, @divTrunc(available, 2)));
+                // colgrow can take the final line. Return the unused
+                // fraction of a line to the growing pane as well.
+                const left = if (take == available) 0 else (available - take) * unit + 10;
+                w.weight += donor.weight - left;
+                donor.weight = left;
+                want -= take;
+            }
+        }
     }
     fn dragTag(v: *View, m: XWindow.Mouse) void {
         const drag = v.drag orelse return;
@@ -3447,26 +3879,7 @@ const View = struct {
         if (w.column != v.columnAt(i)) return;
         v.activate(w.id);
         if (click) {
-            w.zoom = switch (drag.button) {
-                4 => .full,
-                2 => .tags,
-                else => .normal,
-            };
-            if (drag.button == 1) {
-                // Grow by half the current body, sharing the remaining space
-                // among the other windows in their existing proportions.
-                const members = v.stack(i);
-                var total: i64 = 0;
-                for (members.windows[0..members.len]) |member| total += member.weight;
-                const others = total - w.weight;
-                const extra = @min(@divTrunc(others, 2), @max(1, @divTrunc(w.weight, 2)));
-                for (members.windows[0..members.len]) |member| {
-                    if (member == w) continue;
-                    const transfer: i32 = @intCast(@divTrunc(extra * member.weight, others));
-                    member.weight -= transfer;
-                    w.weight += transfer;
-                }
-            }
+            v.growFile(i, w, drag.button);
             v.warpFile(i, w);
             return;
         }
@@ -3485,7 +3898,7 @@ const View = struct {
         if (s.active == 0) return;
         const above = s.windows[s.active - 1];
         const start = v.slot(i, above).min.y;
-        const end = v.slot(i, w).max.y + @as(i32, @intFromBool(s.active + 1 < s.len));
+        const end = v.slot(i, w).max.y + dividerBefore(s.active + 1 < s.len);
         v.measureStack(i, s);
         v.divideFiles(above, w, start, end, m.y);
         v.warpFile(i, w);
@@ -3532,7 +3945,7 @@ const View = struct {
         const w = v.host.get(s.id);
         const state = &v.host.headers[s.index];
         const text = state.contents(s.index);
-        if (w == null or s.index > v.ncol or m.buttons & ~@as(u32, 2) != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
+        if ((s.id != 0 and w == null) or s.index > v.ncol or m.buttons & ~@as(u32, 2) != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
             v.header_sweep = null;
             v.chord = m.buttons != 0;
             return;
@@ -3545,18 +3958,18 @@ const View = struct {
             if (s.index != 0) v.selected = s.index - 1;
             // Row and column tags have no owning window. In an empty
             // column the layout owner may belong to another column.
-            const command = needle[0 .. std.mem.findAny(u8, needle, " \t") orelse needle.len];
+            const command = commandWord(needle);
             if (eq(command, "Del") or eq(command, "Delete")) return;
             if (eq(command, "Delcol")) {
                 if (s.index != 0) try v.deleteColumn(s.index - 1);
                 return;
             }
-            return v.selectedCommand(w.?, needle);
+            return v.selectedCommand(w, needle);
         }
         const band: Band = if (s.index == 0) .row else .column;
         const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
-        const rect = v.area(i, band, w.?);
-        return v.tag(i, band, w.?, draw.Pt(std.math.clamp(m.x, rect.min.x + gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+        const rect = v.area(i, band, w);
+        return v.tag(i, band, w, draw.Pt(std.math.clamp(m.x, rect.min.x + gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
     }
     fn sweepMouse(v: *View, m: XWindow.Mouse) !void {
         const s = v.sweep.?;
@@ -3594,10 +4007,68 @@ const View = struct {
         defer f.deinit();
         v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
     }
+    fn mouseChord(v: *View, button: u32) !void {
+        const w = v.activeWindow();
+        v.chord = true;
+        v.last_click = null;
+        if (v.chord_op == button) return;
+        if (!v.tagging and v.chord_op != 0) {
+            // Only undo the immediately preceding operation in this chord.
+            // A concurrent file-server write must never become its target.
+            const owner = w orelse return;
+            if (v.chord_change) |change| {
+                if (change.id != owner.id or change.generation != owner.doc.generation) return;
+                try owner.history(v.host, false);
+                try v.reveal(owner);
+            }
+            v.chord_op = 0;
+            v.chord_change = null;
+            return;
+        }
+        v.chord_op = button;
+        if (v.tagging) {
+            const dot = if (v.header) |index| &v.host.headers[index].dot else &(w orelse return).tag_dot;
+            if (button == 2) {
+                if (dot.start != dot.end) try v.editEntry(w, 24);
+            } else {
+                const start = dot.start;
+                try v.editEntry(w, 22);
+                dot.start = @min(start, dot.end);
+            }
+            return;
+        }
+        const owner = w orelse return;
+        const before = owner.doc.generation;
+        const start = owner.dot.start;
+        try v.key(if (button == 2) 24 else 22);
+        if (before == owner.doc.generation) return;
+        v.chord_change = .{ .id = owner.id, .generation = owner.doc.generation };
+        if (button == 4) {
+            owner.dot.start = start;
+            v.selection_owner = owner.id;
+        }
+    }
     fn mouse(v: *View, event: XWindow.Mouse) !void {
+        // Losing Win32 capture must not commit a drag or run a partial
+        // command, and a held scrollbar must stop even without a release.
+        if (@import("builtin").os.tag == .windows and event.cancelled) {
+            v.drag = null;
+            v.sweep = null;
+            v.header_sweep = null;
+            v.scroll_hold = null;
+            v.warp = null;
+            v.anchor = null;
+            v.buttons = 0;
+            v.chord = false;
+            v.chord_op = 0;
+            v.chord_change = null;
+            return;
+        }
+        v.pointer = draw.Pt(event.x, event.y);
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
+        if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
         v.shift = m.shift;
         if (v.scroll_hold) |*hold| {
@@ -3616,6 +4087,12 @@ const View = struct {
         if (v.drag != null) return v.dragTag(m);
         if (v.header_sweep != null) return v.headerSweepMouse(m);
         if (v.sweep != null) return v.sweepMouse(m);
+        if (m.buttons == 0) {
+            v.chord_op = 0;
+            v.chord_change = null;
+        } else if (m.buttons & 1 != 0 and pressed & 6 != 0 and (v.anchor != null or v.tagging)) {
+            return v.mouseChord(if (pressed & 2 != 0) 2 else 4);
+        } else if (v.chord_op != 0) return;
         if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
         if (pressed != 0) {
             v.prompt = .none;
@@ -3623,7 +4100,7 @@ const View = struct {
             v.header = null;
         }
         if (v.tagging and m.buttons & 1 != 0) {
-            const owner = try v.current();
+            const owner = v.activeWindow();
             if (v.header) |index| {
                 const band: Band = if (index == 0) .row else .column;
                 const col = if (index == 0) 0 else @min(index - 1, v.visible() - 1);
@@ -3637,12 +4114,13 @@ const View = struct {
         }
         if (m.buttons & 1 == 0) v.anchor = null;
         if (m.buttons == 0) v.chord = false;
-        if (m.buttons & 1 != 0 and pressed & 6 != 0 and v.anchor != null) {
-            v.chord = true;
-            return v.key(if (pressed & 2 != 0) @as(u32, 24) else 22);
-        }
         if (v.chord) return;
         if (pressed & ~@as(u32, 1) != 0) v.last_click = null;
+        if (m.y < v.headerHeight(0) and v.anchor == null) {
+            if (pressed & 7 != 0) try v.tag(0, .row, v.activeWindow(), draw.Pt(m.x, m.y));
+            return;
+        }
+        if (v.ncol == 0) return;
         const i = v.hitColumn(m.x);
         if (pressed != 0 and v.beginDrag(i, m)) return;
         if (pressed != 0 and m.y >= v.headerHeight(0)) {
@@ -3656,16 +4134,14 @@ const View = struct {
                 }
             } else {
                 if (m.y < v.bodyTop(i) and (pressed & 6 != 0 or m.x >= v.pane(i).min.x + gutter)) {
-                    const owner = try v.current();
+                    const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
                     return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
                 }
-                v.selected = v.columnAt(i);
-                _ = try v.newWindow();
-                if (m.y >= v.bodyTop(i)) return;
+                return;
             }
         }
-        const w = try v.current();
+        const w = v.activeWindow() orelse return;
         const text = w.doc.body.items;
         if (m.y < v.slot(i, w).min.y + v.fileHeight(w) and v.anchor == null) {
             const band: Band = if (m.y < v.headerHeight(0)) .row else if (m.y < v.bodyTop(i)) .column else .file;
@@ -3715,6 +4191,7 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     if (font.height > 290 or alternate.height > 290) return error.FontTooLarge;
     var x: XWindow = undefined;
     try x.openResizable(io, a, env, "acme", h.size.w, h.size.h);
+    if (@import("builtin").os.tag == .windows) x.notify_capture_loss = true;
     defer x.close();
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, h.size.w, h.size.h), draw.XRGB32) };
     defer view.target.deinit();
@@ -3753,7 +4230,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             }
             switch (event) {
                 .key => |k| {
-                    try view.key(k);
+                    try view.typeKey(k);
                     repaint = true;
                 },
                 .mouse => |m| {
@@ -3767,7 +4244,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                     if (@import("builtin").os.tag != .windows) return;
                     x.closing = false;
                     view.prompt = .none;
-                    try view.execute(try view.current(), "Exit");
+                    if (view.activeWindow()) |w| try view.execute(w, "Exit") else view.closing = true;
                     repaint = true;
                 },
                 .expose => repaint = true,
@@ -3801,6 +4278,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         if (repaint) try x.present(view.target);
         if (view.warp) |pt| {
             view.warp = null;
+            view.pointer = pt;
             x.warp(pt);
         }
         repaint = false;
@@ -3874,12 +4352,15 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.paint();
     try t.expectEqual(0x000099, v.target.pixel(draw.Pt(5, 2 * v.top + 5)));
     try v.mouse(.{ .buttons = 2, .x = 20, .y = 4, .time = 1 });
-    try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 2 });
     try t.expectEqual(2, v.ncol);
+    try t.expectEqual(0, v.stack(1).len);
+    try v.mouse(.{ .buttons = 2, .x = 500, .y = v.top + 2, .time = 3 });
+    try v.mouse(.{ .buttons = 0, .x = 500, .y = v.top + 2, .time = 4 });
     try v.key('B');
     try v.paint();
-    try t.expectEqual(0, v.target.pixel(draw.Pt(399, 100)));
+    try t.expectEqual(0, v.target.pixel(draw.Pt(478, 100)));
+    try t.expectEqual(0, v.target.pixel(draw.Pt(479, 100)));
     try t.expectEqualStrings("B", (try v.current()).doc.body.items);
     try v.mouse(.{ .buttons = 1, .x = 30, .y = 3 * v.top + 2, .time = 3 });
     try t.expectEqual(w.id, v.focus);
@@ -3887,7 +4368,7 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     v.target.deinit();
     v.target = narrow;
     try v.paint();
-    try t.expectEqual(1, v.visible());
+    try t.expectEqual(2, v.visible());
     try t.expectEqual(2, v.ncol);
     try w.rename(a, "file");
     try v.execute(w, "Exit");
@@ -4018,8 +4499,15 @@ test "Stacked Acme file panes keep focus and selection through resizing and dele
     const top = v.bodyArea(0, first);
     const bottom = v.bodyArea(0, second);
     try t.expectEqual(2, v.stack(0).len);
-    try t.expectEqual(top.max.y + 1 + v.top, bottom.min.y);
-    try t.expectEqual(0, v.target.pixel(draw.Pt(790, top.max.y)));
+    try t.expectEqual(top.max.y + 2 + v.top, bottom.min.y);
+    for (0..2) |dy| {
+        const offset: i32 = @intCast(dy);
+        try t.expectEqual(0, v.target.pixel(draw.Pt(790, top.max.y + offset)));
+        try t.expectEqual(0, v.target.pixel(draw.Pt(790, font.height + offset)));
+        try t.expectEqual(0, v.target.pixel(draw.Pt(790, 2 * font.height + 2 + offset)));
+    }
+    try t.expectEqual(0x8888cc, v.target.pixel(draw.Pt(790, top.min.y - 1)));
+    try t.expectEqual(0x8888cc, v.target.pixel(draw.Pt(5, top.min.y - 1)));
     try v.mouse(.{ .buttons = 1, .x = 18, .y = top.min.y + 1, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = 18, .y = top.min.y + 1, .time = 2 });
     try v.key('!');
@@ -4059,22 +4547,22 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     const upper = try v.current();
     const lower = try v.newWindow();
     try v.key('b');
-    try v.mouse(.{ .buttons = 1, .x = 405, .y = v.top + 4, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 485, .y = v.top + 4, .time = 1 });
     try v.mouse(.{ .buttons = 1, .x = 525, .y = v.top + 4, .time = 2 });
-    try t.expectEqual(400, v.pane(1).min.x);
+    try t.expectEqual(480, v.pane(1).min.x);
     try t.expect(v.drag != null);
     try v.mouse(.{ .buttons = 0, .x = 525, .y = v.top + 4, .time = 3 });
-    try t.expectEqual(526, v.pane(1).min.x);
-    try t.expectEqual(draw.Pt(532, v.top + @divTrunc(font.height, 2)), v.warp.?);
+    try t.expectEqual(527, v.pane(1).min.x);
+    try t.expectEqual(draw.Pt(533, v.top + 1 + @divTrunc(font.height, 2)), v.warp.?);
     const y = v.slot(1, lower).min.y + 4;
     try v.mouse(.{ .buttons = 1, .x = 531, .y = y, .time = 4 });
     try v.mouse(.{ .buttons = 1, .x = 531, .y = y - 80, .time = 5 });
     try t.expectEqual(y - 4, v.slot(1, lower).min.y);
     try v.mouse(.{ .buttons = 0, .x = 531, .y = y - 80, .time = 5 });
     const changed = v.slot(1, lower).min.y;
-    try t.expectEqual(y - 79 - @mod(y - 80 - v.bodyArea(1, upper).min.y, font.height), changed);
-    try t.expectEqual(draw.Pt(532, changed + @divTrunc(font.height, 2)), v.warp.?);
-    try t.expectEqual(v.slot(1, upper).max.y + 1, changed);
+    try t.expectEqual(y - 78 - @mod(y - 80 - v.bodyArea(1, upper).min.y, font.height), changed);
+    try t.expectEqual(draw.Pt(533, changed + @divTrunc(font.height, 2)), v.warp.?);
+    try t.expectEqual(v.slot(1, upper).max.y + 2, changed);
     try v.mouse(.{ .buttons = 1, .x = 531, .y = changed + 4, .time = 6 });
     try v.mouse(.{ .buttons = 0, .x = 100, .y = 250, .time = 7 });
     try t.expectEqual(0, lower.column);
@@ -4110,7 +4598,7 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try v.key(8);
     try t.expectEqualStrings("a  β", w.doc.body.items);
     try v.key(26);
-    try v.key(0xf011);
+    try t.expectEqualStrings("\r\n", w.doc.body.items[w.dot.start..w.dot.end]);
     try t.expectEqual(1, w.dot.start);
     var f = try v.bodyFrame(w, v.bodyArea(0, w));
     defer f.deinit();
@@ -4187,13 +4675,21 @@ test "Acme double-click selection and button chords use the active buffer and de
     const line = View.doubleClick(text, "x λabc (x(y)z)".len);
     try t.expectEqualStrings("x λabc (x(y)z)\r\n", text[line.start..line.end]);
     const x = View.gutter + try font.stringWidth("x λa") + 1;
-    const y = 3 * v.top + 1;
+    const y = v.bodyArea(0, w).min.y + 1;
     for ([_]u32{ 1, 0, 1, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(10 * i) });
     try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.doc.body.items);
     try t.expectEqualStrings("λabc", try v.clip.read(a));
     const insert = View.gutter + try font.stringWidth("x ") + 1;
     for ([_]u32{ 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(100 + 10 * i) });
     try t.expectEqualStrings(text, w.doc.body.items);
+    try t.expectEqualStrings("λabc", text[w.dot.start..w.dot.end]);
+    const rev = w.doc.revision;
+    for ([_]u32{ 1, 5, 1, 5, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(1100 + 10 * i) });
+    try t.expectEqualStrings(text, w.doc.body.items);
+    try t.expectEqual(rev, w.doc.revision);
+    try t.expectEqual(rev + 1, w.doc.changes.items.len);
+    for ([_]u32{ 1, 5, 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = 18, .y = 3, .time = @intCast(2100 + 10 * i) });
+    try t.expectEqualStrings("λabc" ++ View.row_text, h.headers[0].contents(0));
 }
 
 test "Acme starts with two columns and a directory at right, then New opens one file at left" {
@@ -4209,6 +4705,8 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     v.initialLayout(true);
     try v.paint();
     try t.expectEqual(2, v.ncol);
+    try t.expectEqual(480, v.pane(1).min.x);
+    try t.expectEqual(0xffffff, v.target.pixel(draw.Pt(315, 210)));
     try t.expectEqual(1, dir.column);
     try t.expectEqual(0, v.stack(0).len);
     try v.mouse(.{ .buttons = 2, .x = 20, .y = v.top + 2, .time = 1 });
@@ -4221,18 +4719,20 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     v.columns = @splat(0);
     v.initialLayout(false);
     try t.expectEqual(3, v.ncol);
+    try t.expectEqual(480, v.pane(1).min.x);
+    try t.expectEqual(672, v.pane(2).min.x);
     try t.expectEqual(8, v.stack(0).len);
     try t.expectEqual(1, v.stack(1).len);
 }
 
-test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor in a narrow pane" {
+test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in a narrow pane" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
     defer h.deinit();
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 130, 3 * (font.height + 1) + font.height * 6), draw.XRGB32), .top = font.height + 1 };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 130, 3 * (font.height + 1) + 2 + font.height * 6), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const w = try v.newWindow();
     for (0..1000) |_| try w.doc.body.appendSlice(a, "x\r\n");
@@ -4248,16 +4748,21 @@ test "Acme pages preserve selection and long UTF-8 lines reveal the End cursor i
     try v.key(0xf00f);
     try t.expectEqual(0, w.origin);
     h.reverse_scroll = true;
-    try v.mouse(.{ .buttons = 1, .x = 5, .y = 3 * v.top + font.height * 2, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 5, .y = v.bodyArea(0, w).min.y + font.height * 2, .time = 1 });
     try t.expectEqual(6, w.origin);
     for (0..50000) |_| try w.doc.body.appendSlice(a, "λ");
     try v.key(0xf018);
-    try t.expectEqual(w.doc.body.items.len, w.dot.start);
-    try t.expect(w.origin < w.dot.start and w.origin % 2 == 0);
+    try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
+    try t.expect(w.origin > 3000 and w.origin % 2 == 0);
     var frame = try v.bodyFrame(w, v.bodyArea(0, w));
     defer frame.deinit();
-    try t.expect(draw.ptinrect(frame.pointOfChar(frame.p0), frame.r));
-    try t.expectEqual(w.doc.body.items.len, advance(w.doc.body.items, w.origin, frame.p0));
+    try t.expectEqual(w.doc.body.items.len, advance(w.doc.body.items, w.origin, frame.count()));
+    w.last_input = 1200;
+    try v.key(0xf00d);
+    try t.expectEqual(1197, w.origin);
+    try v.key(0xf00d);
+    try t.expectEqual(0, w.origin);
+    try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
 }
 
 test "Acme Look wraps and Edit applies sam substitutions as one undoable change" {
@@ -4333,7 +4838,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     defer h.deinit();
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 250, 95), draw.XRGB32), .top = font.height + 1 };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 250, 4 * (font.height + 1) + 4), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const first = try v.newWindow();
     const other = try h.create("sheet");
@@ -4365,6 +4870,7 @@ test "Acme B2 submits local commands and never executes external 9P event replie
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try v.newWindow();
     try w.doc.body.appendSlice(a, "echo hello");
@@ -4723,6 +5229,7 @@ test "Acme dragging across the file tag selects a command without executing on r
     defer font.deinit();
     var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
+    defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try h.create("λ");
     const x = View.gutter + try font.stringWidth(w.tag.items) + 1;
@@ -4790,7 +5297,7 @@ test "Acme row and column tag editing preserves body and runs on B2 release" {
     try t.expectEqualStrings("", w.doc.body.items);
     try t.expect(!w.doc.dirty);
     try t.expectEqualStrings(View.col_text, h.headers[1].contents(1));
-    try v.execute(try v.current(), "Delcol");
+    try v.deleteColumn(1);
     try t.expectEqual(1, v.ncol);
     try t.expectEqualStrings(View.col_text, h.headers[2].contents(2));
 }
@@ -5021,6 +5528,7 @@ test "Acme square clicks grow, pack to tags and fill one column" {
     const middle = try v.newWindow();
     const last = try v.newWindow();
     const height = draw.Dy(v.slot(0, middle));
+    const above = v.slot(0, first);
     for ([_]u32{ 1, 2, 4, 1 }, [_]*Window{ middle, middle, last, last }, 0..) |button, window, index| {
         const y = v.slot(0, window).min.y + 4;
         try v.mouse(.{ .buttons = button, .x = 4, .y = y, .time = 1 });
@@ -5028,18 +5536,58 @@ test "Acme square clicks grow, pack to tags and fill one column" {
         try v.paint();
         try t.expectEqual(window.id, v.focus);
         switch (index) {
-            0 => try t.expect(draw.Dy(v.slot(0, middle)) > height),
+            0 => {
+                try t.expect(draw.Dy(v.slot(0, middle)) > height);
+                try t.expectEqual(above, v.slot(0, first));
+            },
             1 => {
-                try t.expectEqual(v.top, draw.Dy(v.slot(0, first)));
-                try t.expectEqual(v.top, draw.Dy(v.slot(0, last)));
+                try t.expectEqual(v.font.height, draw.Dy(v.slot(0, first)));
+                try t.expectEqual(v.font.height + 2, draw.Dy(v.slot(0, last)));
             },
             2 => {
                 try t.expectEqual(1, v.stack(0).len);
-                try t.expectEqual(600 - 2 * v.top, draw.Dy(v.slot(0, last)));
+                try t.expectEqual(600 - v.bodyTop(0), draw.Dy(v.slot(0, last)));
             },
-            else => try t.expectEqual(3, v.stack(0).len),
+            else => try t.expectEqualSlices(*Window, &.{ last, middle, first }, v.stack(0).windows[0..3]),
         }
     }
+}
+
+test "Acme crowded columns can grow a tag by taking the final line from a neighbour" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    const top = font.height + 1;
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 8 * top + 6), draw.XRGB32), .top = top };
+    defer v.target.deinit();
+    const panes = [_]*Window{ try v.newWindow(), try v.newWindow(), try v.newWindow(), try v.newWindow() };
+    try v.paint();
+    try t.expectEqual(4, v.stack(0).len);
+    // Upstream colgrow: pack the first pane, click the second twice.
+    // The first click leaves one line above, the second only its tag.
+    for ([_]u32{ 2, 1, 1 }, [_]usize{ 0, 1, 1 }, [_]usize{ 1, 2, 1 }) |button, index, expected| {
+        const y = v.slot(0, panes[index]).min.y + 5;
+        for ([_]u32{ button, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = 5, .y = y, .time = 1 });
+        try v.paint();
+        var bodies: usize = 0;
+        for (panes) |file| {
+            const size = draw.Dy(v.bodyArea(0, file));
+            if (size > 0) {
+                try t.expect(size >= font.height);
+                bodies += 1;
+            }
+        }
+        try t.expectEqual(expected, bodies);
+        try t.expect(draw.Dy(v.bodyArea(0, panes[index])) >= font.height);
+    }
+    try t.expectEqual(0, draw.Dy(v.bodyArea(0, panes[0])));
+    try t.expectEqual(panes[1].id, v.focus);
+    try panes[0].write(&h, .ctl, "show");
+    try t.expect(try v.showRequested());
+    try t.expect(draw.Dy(v.bodyArea(0, panes[0])) >= font.height);
 }
 
 test "Acme event text is included up to 256 runes" {
@@ -5159,7 +5707,7 @@ test "Acme right button sweeps a phrase, cancels on a chord and sends direct ML 
     const w = try v.newWindow();
     const phrase = "λ and ψ";
     try w.write(&h, .body, phrase ++ "\n" ++ phrase);
-    const y = v.top * 3 + 2;
+    const y = v.bodyArea(0, w).min.y + 2;
     for (0..3) |i| {
         if (i != 0) w.readers = 1;
         try v.mouse(.{ .buttons = 4, .x = 200, .y = y, .time = 1 });
@@ -5247,7 +5795,7 @@ test "Acme QIDs and editout permissions match the idle file service" {
     try t.expect(!h.editout_busy);
 }
 
-test "wrapped Acme command bars grow per column, accept second-line clicks and drag across lines" {
+test "Acme row and column tags start at the end and scroll within one line" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -5259,32 +5807,24 @@ test "wrapped Acme command bars grow per column, accept second-line clicks and d
     defer v.entry.deinit(a);
     defer v.clip.deinit(a);
     const w = try v.newWindow();
-    const space = try font.stringWidth(" ");
-    const n: usize = @intCast(@divTrunc(800 - View.gutter, space));
-    const blank: [800]u8 = @splat(32);
-    try h.headers[0].init(a, blank[0..n]);
-    try h.headers[0].text.?.appendSlice(a, " Newcol");
     try v.paint();
-    try t.expectEqual(v.top + font.height, v.headerHeight(0));
-    const x = View.gutter + space + 1;
-    const y = font.height + 2;
-    try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
-    try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 2 });
-    try t.expectEqual(2, v.ncol);
-    const count: usize = @intCast(@divTrunc(draw.Dx(v.pane(0)) - View.gutter, space));
-    try h.headers[1].init(a, blank[0..count]);
-    try h.headers[1].text.?.appendSlice(a, " λ New");
-    try v.paint();
-    try t.expectEqual(v.bodyTop(1) + font.height, v.slot(0, w).min.y);
     const top = v.headerHeight(0);
-    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = top + 2, .time = 3 });
-    try v.mouse(.{ .buttons = 1, .x = x + try font.stringWidth("λ"), .y = top + y, .time = 4 });
-    try v.mouse(.{ .buttons = 0, .x = x + try font.stringWidth("λ"), .y = top + y, .time = 5 });
-    try t.expectEqual(count + " λ".len, h.headers[1].dot.end);
-    try v.key('X');
-    try v.paint();
-    try t.expectEqualStrings("X New", h.headers[1].contents(1));
-    try t.expectEqual(v.bodyTop(0), v.bodyTop(1));
+    for ([_]usize{ 0, 1 }) |index| {
+        const header = &h.headers[index];
+        const initial = header.contents(index).len;
+        try t.expectEqual(initial, header.dot.start);
+        try t.expectEqual(initial, header.dot.end);
+        const y = if (index == 0) 4 else top + 4;
+        for ([_]u32{ 1, 0 }) |button| try v.mouse(.{ .buttons = button, .x = 500, .y = y, .time = 1 });
+        for (0..140) |_| try v.key('x');
+        try v.paint();
+        try t.expectEqual(initial + 140, header.contents(index).len);
+        try t.expect(header.origin > 0);
+        try t.expectEqual(2 * top, v.slot(0, w).min.y);
+        try v.key(1);
+        try v.paint();
+        try t.expectEqual(0, header.origin);
+    }
     try t.expect(!w.doc.dirty);
 }
 
@@ -5306,7 +5846,7 @@ test "Acme file tags wrap commands and selections above an independently editabl
     try w.tag.appendSlice(a, blank[0..n]);
     try w.tag.appendSlice(a, " Font λ");
     try v.paint();
-    try t.expectEqual(3 * v.top + font.height, v.bodyArea(0, w).min.y);
+    try t.expectEqual(3 * v.top + 2 + font.height, v.bodyArea(0, w).min.y);
     const x = View.gutter + space + 1;
     const y = 2 * v.top + font.height + 2;
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
@@ -5317,8 +5857,8 @@ test "Acme file tags wrap commands and selections above an independently editabl
     try v.mouse(.{ .buttons = 0, .x = 475, .y = y, .time = 5 });
     try v.key(8);
     try v.paint();
-    try t.expectEqualStrings(View.file_text, w.tag.items);
-    try t.expectEqual(3 * v.top, v.bodyArea(0, w).min.y);
+    try t.expectEqualStrings(View.file_text[0 .. View.file_text.len - 1], w.tag.items);
+    try t.expectEqual(3 * v.top + 2, v.bodyArea(0, w).min.y);
     try t.expect(!w.doc.dirty);
 }
 
@@ -5385,7 +5925,7 @@ test "Acme displays tag and body carets at the same time through focus changes" 
     const tx2 = View.gutter + try font.stringWidth(w.tag.items);
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
-    try v.key(27);
+    try v.key(10);
     try v.paint();
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
@@ -5423,6 +5963,8 @@ test "Acme edits the full path and generated file menu directly with independent
     try t.expect(w.doc.dirty);
     try v.key('β');
     try v.key(27);
+    try t.expectEqualStrings("δβ", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.key(10);
     try v.key(26);
     try t.expectEqualStrings("my λ file", try copy.path());
     try t.expect(!w.doc.dirty);
@@ -5621,7 +6163,7 @@ test "Acme wheels use the hovered pane height without moving typing focus" {
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
     const top = font.height + 1;
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 3 * top + 6 * font.height), draw.XRGB32), .top = top };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 3 * top + 2 + 6 * font.height), draw.XRGB32), .top = top };
     defer v.target.deinit();
     const w = try v.newWindow();
     for (0..60) |_| try w.doc.body.appendSlice(a, "λ\n");
@@ -5660,7 +6202,7 @@ test "scrollbar repeats after debounce without mouse motion and stops on button 
     defer h.deinit();
     var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
     defer font.deinit();
-    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 3 * (font.height + 1) + 10 * font.height + 2), draw.XRGB32), .top = font.height + 1 };
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 3 * (font.height + 1) + 10 * font.height + 4), draw.XRGB32), .top = font.height + 1 };
     defer v.target.deinit();
     const w = try v.newWindow();
     for (0..50) |_| try w.doc.body.appendSlice(a, "λ\n");
@@ -5812,8 +6354,8 @@ test "Acme column drops carry headers, hidden panes and focus without renumberin
     try h.headers[3].init(a, "third");
     const y = v.top + 3;
     try v.mouse(.{ .buttons = 4, .x = 4, .y = y, .time = 1 });
-    try v.mouse(.{ .buttons = 0, .x = 730, .y = y, .time = 2 });
-    try t.expectEqual(730, v.pane(2).min.x);
+    try v.mouse(.{ .buttons = 0, .x = 810, .y = y, .time = 2 });
+    try t.expectEqual(810, v.pane(2).min.x);
     try t.expectEqual(2, first.column);
     try t.expectEqual(2, extra.column);
     try t.expectEqual(0, second.column);
@@ -5822,7 +6364,7 @@ test "Acme column drops carry headers, hidden panes and focus without renumberin
     try t.expectEqualStrings("third", h.headers[2].contents(2));
     try t.expectEqual(1, v.selected);
     try t.expectEqual(first, h.get(1).?);
-    try v.mouse(.{ .buttons = 2, .x = 735, .y = y, .time = 3 });
+    try v.mouse(.{ .buttons = 2, .x = 815, .y = y, .time = 3 });
     try v.mouse(.{ .buttons = 0, .x = 230, .y = y, .time = 4 });
     try t.expectEqual(230, v.pane(1).min.x);
     try t.expectEqual(1, first.column);
@@ -5865,7 +6407,7 @@ test "Acme window drops split the landing pane, reorder within a column and flic
     try t.expectEqualSlices(*Window, &.{ right, one, far }, v.stack(1).windows[0..3]);
     try t.expectEqual(one.id, v.focus);
     try t.expectEqual(three.id, v.columns[0]);
-    try t.expectEqual(draw.Pt(406, v.slot(1, one).min.y + @divTrunc(font.height, 2)), v.warp.?);
+    try t.expectEqual(draw.Pt(486, v.slot(1, one).min.y + @divTrunc(font.height, 2)), v.warp.?);
     try v.paint();
 }
 
@@ -5911,4 +6453,397 @@ test "Acme Ctrl-A E W U edit UTF-8 lines in the body and tags" {
     try t.expect(!w.tag_expanded);
     try v.key(0x80);
     try t.expect(w.tag_expanded);
+}
+
+test "Acme Ctrl-F and Insert complete body and tag paths relative to the window" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    for ([_]Str{ "work/café", "work/cat", "work/dog" }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create(name);
+    try w.replace(&h, zero, "open wo");
+    try v.key(6);
+    try t.expectEqualStrings("open work/", w.doc.body.items);
+    try v.key('c');
+    try v.key(0xf014);
+    try t.expectEqualStrings("open work/ca", w.doc.body.items);
+    try v.key(6);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "ca*\n café\n cat\n"));
+    try v.key('f');
+    try v.key(6);
+    try t.expectEqualStrings("open work/café ", w.doc.body.items);
+    try v.key(26);
+    try t.expectEqualStrings("open work/caf", w.doc.body.items);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    for (" work/do") |ch| try v.key(ch);
+    try v.key(0xf014);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, " work/dog "));
+}
+
+test "Acme Escape selects recent typing until navigation or an external edit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "pre");
+    try v.key('ω');
+    try v.key('β');
+    try v.key(8);
+    try v.key('x');
+    try v.key(27);
+    try t.expectEqualStrings("ωx", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('z');
+    try t.expectEqualStrings("prez", w.doc.body.items);
+    try v.key(0xf011);
+    try v.key(0xf012);
+    try v.key(27);
+    try t.expectEqual(w.dot.start, w.dot.end);
+    try v.key('k');
+    try w.replace(&h, .{ .start = 4, .end = 5 }, "l");
+    try v.key(27);
+    try t.expectEqual(w.dot.start, w.dot.end);
+}
+
+test "Acme final Del and Delcol leave no replacement files and row Newcol restores an empty column" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try v.execute(w, "Del");
+    try v.paint();
+    try t.expectEqual(1, v.ncol);
+    try t.expectEqual(0, v.stack(0).len);
+    try t.expect(v.activeWindow() == null);
+    try t.expectEqual(1, h.windows.items.len);
+    const x = View.gutter + try font.stringWidth("New Cut Paste Snarf Sort Zerox D");
+    for ([_]u32{ 2, 0 }) |button| try v.mouse(.{ .buttons = button, .x = x, .y = v.top + 2, .time = 1 });
+    try v.paint();
+    try t.expectEqual(0, v.ncol);
+    try t.expectEqual(0xffffff, v.target.pixel(draw.Pt(25, v.top + 20)));
+    for ([_]u32{ 1, 0, 8, 0, 2, 0 }) |button| try v.mouse(.{ .buttons = button, .x = 20, .y = 100, .time = 2 });
+    try v.key('x');
+    try t.expectEqual(1, h.windows.items.len);
+    for ([_]u32{ 2, 0 }) |button| try v.mouse(.{ .buttons = button, .x = 18, .y = 2, .time = 3 });
+    try v.paint();
+    try t.expectEqual(1, v.ncol);
+    try t.expectEqual(0, v.stack(0).len);
+    for ([_]u32{ 2, 0 }) |button| try v.mouse(.{ .buttons = button, .x = 18, .y = v.top + 2, .time = 4 });
+    try t.expectEqual(2, h.windows.items.len);
+    try t.expectEqual(2, v.focus);
+    try v.deleteColumn(0);
+    const next = try h.create("9P file");
+    try v.paint();
+    try t.expectEqual(next.id, v.focus);
+    try t.expectEqual(1, v.ncol);
+}
+
+test "Acme B2 expands execution characters, respects selection endpoints and recognizes builtin arguments" {
+    const t = std.testing;
+    const command = "echo foo:|λ/ab_cd-1+@.x!tail";
+    const point = Range{ .start = 10, .end = 10 };
+    const word_range = View.executionRange(command, zero, point);
+    try t.expectEqualStrings("|λ/ab_cd-1+@.x", command[word_range.start..word_range.end]);
+    const selected = Range{ .start = 0, .end = 8 };
+    try t.expectEqual(selected, View.executionRange(command, selected, .{ .start = 8, .end = 8 }));
+    try t.expect(View.builtin(View.commandWord(" \tEdit 1s/x/y/")));
+}
+
+test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire only on B2 release" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    try h.headers[0].init(a, "echo row");
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32), .top = font.height + 1, .ncol = 0 };
+    defer v.target.deinit();
+    try v.paint();
+    for ([_]bool{ true, false }) |cancel| {
+        try v.mouse(.{ .buttons = 2, .x = 17, .y = 2, .time = 1 });
+        try v.mouse(.{ .buttons = 2, .x = 180, .y = 2, .time = 2 });
+        try v.paint();
+        try t.expectEqual(0xaa0000, v.target.pixel(draw.Pt(18, 0)));
+        try t.expectEqualStrings("", v.warning);
+        if (cancel) try v.mouse(.{ .buttons = 6, .x = 180, .y = 2, .time = 3 });
+        try v.mouse(.{ .buttons = 0, .x = 180, .y = 2, .time = 4 });
+        try t.expectEqualStrings(if (cancel) "" else "NoCommandEnvironment", v.warning);
+        try t.expectEqual(0, h.windows.items.len);
+    }
+}
+
+test "Acme keyboard follows the pointer across text objects unless -b is set" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    v.ncol = 2;
+    const first = try v.newWindow();
+    v.selected = 1;
+    const second = try v.newWindow();
+    const y = 3 * v.top + 4;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 0 });
+    try v.typeKey('a');
+    try t.expectEqualStrings("a", first.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y - v.top, .time = 1 });
+    try v.typeKey('t');
+    try t.expect(std.mem.endsWith(u8, second.tag.items, "t"));
+    try v.mouse(.{ .buttons = 0, .x = 450, .y = y, .time = 2 });
+    try v.typeKey('b');
+    try t.expectEqualStrings("b", second.doc.body.items);
+    h.click_focus = true;
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 3 });
+    try v.typeKey('c');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    h.click_focus = false;
+    try v.mouse(.{ .buttons = 0, .x = 5, .y = y - v.top, .time = 4 });
+    try v.typeKey('x');
+    try t.expectEqualStrings("bc", second.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 200, .y = 5, .time = 5 });
+    try v.typeKey('r');
+    try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "r"));
+}
+
+test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    w.readers = 1;
+    for ("abcd\nxy") |ch| try v.key(ch);
+    try v.key(8);
+    try v.key('β');
+    try t.expectEqual(2, w.doc.revision);
+    try t.expect(std.mem.find(u8, w.events.items, "KD6 7") != null);
+    try v.key(26);
+    try t.expectEqualStrings("abcd\n", w.doc.body.items);
+    try v.key(25);
+    try t.expectEqualStrings("xβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('k');
+    try v.key(26);
+    try t.expectEqualStrings("xβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    try v.key(26);
+    try t.expect(!w.doc.dirty);
+    try v.key('x');
+    try v.key(8);
+    try t.expect(!w.doc.dirty);
+    w.readers = 0;
+    for (0..1025) |_| try w.replace(&h, zero, "x");
+    for (0..1025) |_| try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
+}
+
+test "Put confirms only the last observed disk version, accepts touches and recreates a removed file" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "disk" });
+    const w = try h.create(path);
+    try w.write(&h, .body, "local");
+    try t.expectError(error.PathAlreadyExists, w.putFile(&h));
+    try w.putFile(&h);
+    w.doc.stamp.?.stamp.mtime -= 1;
+    try w.write(&h, .body, "!");
+    try w.putFile(&h);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external" });
+    try t.expectError(error.FileChanged, w.putFile(&h));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external again" });
+    try t.expectError(error.FileChanged, w.putFile(&h));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("external again", try tmp.dir.readFile(t.io, "file", &buf));
+    try w.putFile(&h);
+    try t.expectEqualStrings("local!", try tmp.dir.readFile(t.io, "file", &buf));
+    try tmp.dir.deleteFile(t.io, "file");
+    try w.putFile(&h);
+    try t.expectEqualStrings("local!", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Putall skips absent, guide and event-client files and cannot acknowledge its own warning" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    for ([_]Str{ "guide", "client", "file", "changed", "missing" }) |file| {
+        const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, file });
+        defer a.free(path);
+        const w = try h.create(path);
+        if (!eq(file, "missing")) {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "disk" });
+            try w.getFile(&h);
+        }
+        if (eq(file, "client")) w.readers = 1;
+        try w.write(&h, .body, "!");
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "changed", .data = "external" });
+    _ = try h.zerox(h.get(4).?);
+    try v.execute(h.get(1).?, "Putall");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("disk!", try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expectEqualStrings("disk", try tmp.dir.readFile(t.io, "guide", &buf));
+    try t.expectEqualStrings("disk", try tmp.dir.readFile(t.io, "client", &buf));
+    try t.expectEqualStrings("external", try tmp.dir.readFile(t.io, "changed", &buf));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "missing", .{}));
+}
+
+test "Acme overtyping snarfs, Paste selects, Backspace and Escape cut" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    try w.replace(&h, zero, "aβword");
+    w.dot = .{ .start = 3, .end = 7 };
+    try v.key('z');
+    try t.expectEqualStrings("word", try v.clip.read(a));
+    try v.key(22);
+    try t.expectEqualStrings("aβzword", w.doc.body.items);
+    try t.expectEqualStrings("word", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(8);
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+    try t.expectEqualStrings("word", try v.clip.read(a));
+    try v.key('ψ');
+    try v.key(27);
+    try v.key(27);
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+    try t.expectEqualStrings("ψ", try v.clip.read(a));
+}
+
+test "Acme Get repositions each view and named Get and Put preserve the original file identity" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "abc\nλxx\nend" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other", .data = "alternate" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "copy", .data = "existing copy" });
+    const w = try h.create(path);
+    try w.getFile(&h);
+    const peer = try h.zerox(w);
+    w.dot = .{ .start = 6, .end = 8 };
+    w.origin = 4;
+    peer.dot = .{ .start = 9, .end = 12 };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "longer\nzxx\nhi" });
+    try w.getFile(&h);
+    try t.expectEqual(7, w.origin);
+    try t.expectEqualStrings("xx", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqualStrings("hi", w.doc.body.items[peer.dot.start..peer.dot.end]);
+    const saved = w.doc.stamp;
+    try v.selectedCommand(w, "Get other");
+    try t.expect(w.doc.dirty and std.meta.eql(saved, w.doc.stamp));
+    try t.expectEqualStrings("alternate", peer.doc.body.items);
+    try t.expectEqual(zero, w.dot);
+    try v.selectedCommand(w, "Put copy");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("alternate", try tmp.dir.readFile(t.io, "copy", &buf));
+    try t.expectEqualStrings(path, try w.path());
+    try t.expect(w.doc.dirty and std.meta.eql(saved, w.doc.stamp));
+    try w.putFile(&h);
+    try t.expectEqualStrings("alternate", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Acme Get elides NUL, replaces malformed UTF-8, and compares the original disk bytes until Put" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const bytes = "A\x00B\xffC\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = bytes });
+    const w = try h.create(path);
+    try w.getFile(&h);
+    try t.expect(!w.doc.dirty);
+    try t.expectEqualStrings("AB�C\n", w.doc.body.items);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, ": NUL bytes elided\n"));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings(bytes, try tmp.dir.readFile(t.io, "file", &buf));
+    w.doc.stamp.?.stamp.mtime -= 1;
+    try w.putFile(&h);
+    try t.expectEqualStrings("AB�C\n", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Acme autoindent Put trims spaces and tabs as one undo group and keeps line endings" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test", .autoindent = true };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const original = " spaces   \nxx\t\t\n \r\nend  ";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = original });
+    const w = try h.create(path);
+    try w.getFile(&h);
+    try w.putFile(&h);
+    try t.expectEqualStrings(" spaces\nxx\n\r\nend", w.doc.body.items);
+    try t.expect(!w.doc.dirty);
+    try w.history(&h, false);
+    try t.expectEqualStrings(original, w.doc.body.items);
+    try t.expect(w.doc.dirty);
+    w.indent = false;
+    try w.putFile(&h);
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings(original, try tmp.dir.readFile(t.io, "file", &buf));
 }

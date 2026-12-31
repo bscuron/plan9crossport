@@ -371,7 +371,7 @@ fn outline(host: HWND) void {
     _ = ClientToScreen(host, &p);
     preview(host, p.x, p.y, r.right - r.left, r.bottom - r.top);
 }
-fn cancel(host: HWND) void {
+pub fn cancel(host: HWND) void {
     grabPointer(host, null);
     clearOutline();
     state.mode = .idle;
