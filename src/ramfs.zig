@@ -56,7 +56,7 @@ const Node = struct {
     }
 };
 
-const Fid = struct { id: u32, user: Str, index: usize, path: u64, mode: ?u8 = null };
+const Fid = struct { id: u32, root: usize = 0, user: Str, index: usize, path: u64, mode: ?u8 = null };
 pub const ImageReader = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque, u64, []u8) anyerror!void,
@@ -71,6 +71,8 @@ pub const Image = struct {
     fold: bool = false,
     enforce_permissions: bool = false,
     preserve_qids: bool = false,
+    // When set, accept "volume/path" attaches and default to "volume/active".
+    volume: ?Str = null,
 
     pub fn serve(image: *const Image, user: Str, env: *const std.process.Environ.Map, service: ?Str, out: *Io.Writer) !void {
         const io = image.disk.io;
@@ -124,10 +126,10 @@ const Server = struct {
         for (s.fids.items, 0..) |f, i| if (f.id == id) return i;
         return null;
     }
-    fn bind(s: *Server, id: u32, index: usize, user: Str) !void {
+    fn bind(s: *Server, id: u32, index: usize, user: Str, root: usize) !void {
         const copy = try s.a.dupe(u8, user);
         errdefer s.a.free(copy);
-        try s.fids.append(s.a, .{ .id = id, .index = index, .user = copy, .path = s.nodes[index].?.stat.qid.path });
+        try s.fids.append(s.a, .{ .id = id, .index = index, .root = root, .user = copy, .path = s.nodes[index].?.stat.qid.path });
     }
     fn child(s: *Server, parent: usize, name: Str) ?usize {
         for (s.nodes, 0..) |node, i| if (node) |n| {
@@ -169,7 +171,7 @@ const Server = struct {
             if (s.image) |image| if (image.enforce_permissions and !node.permits(f.user, 1)) return denied;
             if (!eq(name, ".")) {
                 if (s.image == null and !s.nodes[node.parent].?.permits(f.user, 1)) return denied;
-                index = if (eq(name, "..")) node.parent else s.child(index, name) orelse break;
+                index = if (eq(name, "..")) (if (index == f.root) index else node.parent) else s.child(index, name) orelse break;
             }
             r.qids[r.nwalk] = s.nodes[index].?.stat.qid;
             if (s.image != null and !s.image.?.preserve_qids) r.qids[r.nwalk].version = 0;
@@ -179,7 +181,7 @@ const Server = struct {
         if (t.newfid == t.fid) {
             f.index = index;
             f.path = s.nodes[index].?.stat.qid.path;
-        } else try s.bind(t.newfid, index, f.user);
+        } else try s.bind(t.newfid, index, f.user, f.root);
         return null;
     }
     fn create(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node, now: u32) !?Str {
@@ -314,8 +316,24 @@ const Server = struct {
             .Tflush => return null,
             .Tattach => {
                 if (s.lookup(t.fid) != null) return badfid;
-                try s.bind(t.fid, 0, if (t.uname.len == 0) "none" else t.uname);
-                r.qid = s.nodes[0].?.stat.qid;
+                const user: Str = if (t.uname.len == 0) "none" else t.uname;
+                var root: usize = 0;
+                if (s.image) |image| if (image.volume) |volume| {
+                    if (t.aname.len == 0) {
+                        root = s.child(0, "active") orelse return missing;
+                    } else {
+                        var path = std.mem.splitScalar(u8, t.aname, '/');
+                        if (!eq(path.next().?, volume)) return missing;
+                        while (path.next()) |part| {
+                            if (part.len == 0 or eq(part, ".")) continue;
+                            if (eq(part, "..")) return missing;
+                            if (image.enforce_permissions and !s.nodes[root].?.permits(user, 1)) return denied;
+                            root = s.child(root, part) orelse return missing;
+                        }
+                    }
+                };
+                try s.bind(t.fid, root, user, root);
+                r.qid = s.nodes[root].?.stat.qid;
                 return null;
             },
             else => {},

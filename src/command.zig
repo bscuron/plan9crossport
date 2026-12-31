@@ -68,6 +68,7 @@ pub const Command = enum {
     @"venti/sync",
     @"venti/root",
     @"venti/mkroot",
+    @"fossil/fossil",
     @"fossil/flchk",
     @"fossil/conf",
     @"fossil/flfmt",
