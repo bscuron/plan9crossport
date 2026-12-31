@@ -62,41 +62,6 @@ const Input = struct {
         in.chars.replaceRangeAssumeCapacity(0, n, &.{});
     }
 };
-// Acme already displays the text typed into the body. Keep the PTY's
-// normal echo settings for child programs and consume only matching echo.
-const Echo = struct {
-    bytes: std.ArrayList(u8) = .empty,
-    pos: usize = 0,
-    const limit = 1 << 20;
-
-    fn expect(e: *Echo, a: Alloc, data: Str) !void {
-        if (e.pos != 0) {
-            e.bytes.replaceRangeAssumeCapacity(0, e.pos, &.{});
-            e.pos = 0;
-        }
-        if (data.len > limit - e.bytes.items.len) e.bytes.clearRetainingCapacity();
-        if (data.len <= limit) try e.bytes.appendSlice(a, data);
-    }
-    fn cancel(e: *Echo, data: []u8) usize {
-        var i: usize = 0;
-        while (i < data.len and e.pos < e.bytes.items.len) : (i += 1) {
-            const next = e.bytes.items[e.pos];
-            if (data[i] == next) {
-                e.pos += 1;
-            } else if (next == '\n' and data[i] == '\r') {
-                continue;
-            } else if (data[i] == 8) {
-                if (std.mem.startsWith(u8, data[i..], "\x08 \x08")) i += 2;
-            } else {
-                e.pos = e.bytes.items.len;
-                break;
-            }
-        }
-        if (i > 0) std.mem.copyForwards(u8, data, data[i..]);
-        return data.len - i;
-    }
-};
-
 // win labels are directory changes, with an optional /-sysname suffix.
 // Keep control characters out of the line-oriented Acme ctl file.
 fn labelCommand(buf: []u8, dir: Str, name: Str) ?Str {
@@ -126,7 +91,7 @@ const Console = struct {
     typing: Input,
     cook: bool = true,
     prompt: bool = false,
-    echo: Echo = .{},
+    echo: pty.Echo = .{},
     mutex: Io.Mutex = .init,
 
     fn writeAt(c: *Console, at: usize, bytes: Str) !void {
@@ -409,24 +374,6 @@ test "Acme win appends its own name to directory labels only when needed" {
     try std.testing.expectEqualStrings("name /tmp/-test\n", labelCommand(&buf, "/tmp", "test").?);
     try std.testing.expect(labelCommand(&buf, "*9term-hold+", "test") == null);
     try std.testing.expect(labelCommand(&buf, "a\nb", "test") == null);
-}
-
-test "win cancels split echo and stops at the first byte of program output" {
-    const t = std.testing;
-    var e: Echo = .{};
-    defer e.bytes.deinit(t.allocator);
-    try e.expect(t.allocator, "aβ\n");
-    var first = "a\xce".*;
-    try t.expectEqual(0, e.cancel(&first));
-    try e.expect(t.allocator, "c\n");
-    var second = "\xb2\r\nc\nreply".*;
-    const n = e.cancel(&second);
-    try t.expectEqualStrings("reply", second[0..n]);
-    try e.expect(t.allocator, "unexpected");
-    var plain = "text".*;
-    try t.expectEqual(plain.len, e.cancel(&plain));
-    var rest = "unexpected".*;
-    try t.expectEqual(rest.len, e.cancel(&rest));
 }
 
 test "win only recognizes a prompt ending in a colon" {

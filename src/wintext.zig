@@ -36,8 +36,11 @@ fn prompted(line: Str) ?Str {
     const space = std.mem.indexOfAny(u8, line, " \t") orelse return null;
     if (space == 0 or std.mem.indexOfScalar(u8, "%;$#", line[space - 1]) == null) return null;
     const cmd = std.mem.trimStart(u8, line[space..], " \t");
-    if (cmd.len == 0 or cmd[0] == '"') return null;
-    return cmd;
+    if (cmd.len != 0 and cmd[0] != '"') return cmd;
+    // In quote1 the prompt pattern ends in [ \t]+([^"]). A greedy
+    // match can give back one separator for the captured character.
+    const end = line.len - cmd.len;
+    return if (end > space + 1) line[end - 1 ..] else null;
 }
 
 fn history(a: std.mem.Allocator, gpa: std.mem.Allocator, text: Str, args: []const [:0]const u8, out: *Io.Writer) !?Str {
@@ -74,9 +77,10 @@ pub fn quote(io: Io, gpa: std.mem.Allocator, user: Str, env: *const std.process.
     defer arena.deinit();
     const a = arena.allocator();
     var text = Io.Writer.Allocating.init(a);
-    _ = try run(io, a, user, env, &text.writer);
+    const status = try run(io, a, user, env, &text.writer);
     var discard = Io.Writer.Discarding.init(&.{});
     const cmd = try history(a, gpa, text.written(), args, if (execute) &discard.writer else out) orelse {
+        if (!execute and args.len == 0) return status;
         if (execute) std.debug.print("no such command found\n", .{});
         return 1;
     };
@@ -86,6 +90,10 @@ pub fn quote(io: Io, gpa: std.mem.Allocator, user: Str, env: *const std.process.
     while (words.next()) |word| {
         if (command.written().len != 0) try command.writer.writeByte(' ');
         try command.writer.writeAll(word);
+    }
+    if (command.written().len == 0) {
+        std.debug.print("no such command found\n", .{});
+        return 1;
     }
     const line = try a.dupeSentinel(u8, command.written(), 0);
     std.debug.print("\t {s}\n", .{line});
@@ -100,4 +108,13 @@ test "quote lists distinct matching commands by their last occurrence" {
     const last = try history(a, std.testing.allocator, "% echo one\nuser$ echo two\n# echo one\n; \"ignore\n% ls\n", &.{"e.*"}, &out.writer);
     try std.testing.expectEqualStrings("echo one", last.?);
     try std.testing.expectEqualStrings("\techo two\n\techo one\n", out.written());
+}
+
+test "quote1 retains a separator when the prompt would consume the last character" {
+    const t = std.testing;
+    try t.expect(prompted("% ") == null);
+    try t.expect(prompted("% \"ignored") == null);
+    try t.expectEqualStrings(" ", prompted("%    ").?);
+    try t.expectEqualStrings("\t\"quoted", prompted("user$ \t\"quoted").?);
+    try t.expectEqualStrings("echo  value", prompted("host#   echo  value").?);
 }
