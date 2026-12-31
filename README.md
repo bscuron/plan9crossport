@@ -345,7 +345,10 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Drag to select text, then type to replace it or middle-click a selected
   command. In a file tag or body, drag with the middle button to select
   a command in red. Release to use it or press the right button while
-  dragging to cancel. External commands require confirmation in Run.
+  dragging to cancel. To pass a body selection as an argument, hold
+  the middle button on the command, click the left button and release
+  both. The selection may come from another file. External commands
+  without an event client require confirmation in Run.
   Press Enter or Escape while editing the tag to return to the body.
   Click the file name to edit its path in the top row.
 - **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle

@@ -1280,7 +1280,7 @@ const View = struct {
     focus: u32 = 1,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
-
+    selection_owner: ?u32 = null,
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
     buttons: u32 = 0,
@@ -1301,12 +1301,35 @@ const View = struct {
     header: ?usize = null,
     tag_anchor: usize = 0,
 
+    const Argument = struct {
+        id: u32,
+        dot: Range,
+        generation: u64,
+
+        fn capture(w: *Window) Argument {
+            return .{ .id = w.id, .dot = w.dot, .generation = w.doc.generation };
+        }
+        fn resolve(arg: Argument, h: *Host) !*Window {
+            const w = h.get(arg.id) orelse return error.SelectionChanged;
+            if (w.doc.generation != arg.generation or !std.meta.eql(arg.dot, w.dot)) return error.SelectionChanged;
+            return w;
+        }
+        fn location(w: *Window, a: Alloc) !Str {
+            if (w.name_len == 0) return "";
+            const q0 = runes(w.doc.body.items[0..w.dot.start]);
+            const q1 = q0 + runes(w.doc.body.items[w.dot.start..w.dot.end]);
+            const name = w.tag.items[0..w.name_len];
+            if (q0 == q1) return std.fmt.allocPrint(a, "{s}:#{d}", .{ name, q0 });
+            return std.fmt.allocPrint(a, "{s}:#{d},#{d}", .{ name, q0, q1 });
+        }
+    };
     const Sweep = struct {
         id: u32,
         in_tag: bool,
         anchor: usize,
         point: usize,
         stamp: u64,
+        argument: ?Argument = null,
 
         fn version(w: *Window, in_tag: bool) u64 {
             return if (in_tag) std.hash.Wyhash.hash(0, w.tag.items) else w.doc.generation;
@@ -2127,6 +2150,9 @@ const View = struct {
         try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
     }
     fn action(v: *View, w: *Window, op: u8, where: Range, external: bool) !void {
+        return v.actionWithArg(w, op, where, external, null);
+    }
+    fn actionWithArg(v: *View, w: *Window, op: u8, where: Range, external: bool, argument: ?Argument) !void {
         const in_tag = std.ascii.isLower(op);
         const lookup = op == 'l' or op == 'L';
         const text = if (in_tag) w.tag.items else w.doc.body.items;
@@ -2146,8 +2172,15 @@ const View = struct {
         }
         if (hi == lo) return;
         const needle = text[lo..hi];
+        const source = if (argument) |arg| try arg.resolve(v.host) else null;
+        const argtext = if (source) |src| src.doc.body.items[src.dot.start..src.dot.end] else "";
         if (!external and w.readers != 0) {
-            var flags: u8 = 0;
+            if (argtext.len > 256) return error.ArgumentTooLong;
+            // Publish a chord as one group. A partial event would leave the
+            // client waiting for a missing expansion, argument or location.
+            const queued = w.events.items.len;
+            errdefer w.events.shrinkRetainingCapacity(queued);
+            var flags: u8 = if (source != null) 8 else 0;
             if (lookup) {
                 if (w.isdir and !in_tag) flags |= 4;
             } else {
@@ -2161,9 +2194,27 @@ const View = struct {
                 const q0 = runes(text[0..lo]);
                 try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, needle);
             }
+            if (source) |src| {
+                const location = try Argument.location(src, v.host.a);
+                defer v.host.a.free(location);
+                try w.record(v.host, 'M', op, 0, 0, 0, argtext);
+                try w.record(v.host, 'M', op, 0, 0, 0, location);
+            }
             return;
         }
         if (!lookup) {
+            if (!external and source != null) {
+                if (std.mem.findAny(u8, needle, "\r\n\x00") != null or std.mem.findAny(u8, argtext, "\r\n\x00") != null) return error.MultilineArgument;
+                var line = Io.Writer.Allocating.init(v.host.a);
+                defer line.deinit();
+                try line.writer.print("{s} ", .{needle});
+                if (builtin(needle)) {
+                    try line.writer.writeAll(argtext);
+                    return v.selectedCommand(w, line.written());
+                }
+                try @import("flags.zig").quote(&line.writer, argtext);
+                return v.requestEntry(.run, line.written());
+            }
             if (external and (eq(needle, "Run") or eq(needle, "Send"))) return;
             if (!external and (where.start != where.end or (selection.start == lo and selection.end == hi))) {
                 const selected = std.mem.trimEnd(u8, needle, "\r\n");
@@ -2406,7 +2457,10 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
-            1, 0xf100 + 'a' => w.dot = .{ .start = 0, .end = text.len },
+            1, 0xf100 + 'a' => {
+                w.dot = .{ .start = 0, .end = text.len };
+                v.selection_owner = w.id;
+            },
             3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
                 if (where.start == where.end) return;
                 v.clip.write(v.host.a, text[where.start..where.end]) catch |err| {
@@ -2596,16 +2650,22 @@ const View = struct {
             v.chord = m.buttons != 0;
             return;
         };
-        if (m.buttons & 5 != 0 or v.focus != s.id or Sweep.version(w, s.in_tag) != s.stamp) {
+        if (m.buttons & 4 != 0 or v.focus != s.id or Sweep.version(w, s.in_tag) != s.stamp) {
             v.sweep = null;
             v.chord = m.buttons != 0;
             return;
         }
-        if (m.buttons & 2 == 0) {
+        if (m.buttons == 0) {
             v.sweep = null;
-            v.action(w, if (s.in_tag) 'x' else 'X', s.range(), false) catch |err| {
+            v.actionWithArg(w, if (s.in_tag) 'x' else 'X', s.range(), false, s.argument) catch |err| {
                 v.warning = @errorName(err);
             };
+            return;
+        }
+        if (s.argument != null) return;
+        if (m.buttons & 1 != 0) {
+            const owner = if (v.selection_owner) |id| v.host.get(id) orelse w else w;
+            v.sweep.?.argument = Argument.capture(owner);
             return;
         }
         const i = @min(v.selected, v.visible() - 1);
@@ -2713,6 +2773,7 @@ const View = struct {
                 return;
             }
             if (pressed & 1 != 0) {
+                v.selection_owner = w.id;
                 if (v.last_click) |click| if (click.id == w.id and click.pos == pos and m.time -% click.time < 500) {
                     v.last_click = null;
                     w.dot = doubleClick(text, pos);
@@ -4069,4 +4130,51 @@ test "middle button sweeps command text and cancels on a right chord or a concur
     try v.paint();
     try v.mouse(.{ .buttons = 0, .x = 700, .y = y - v.top, .time = 7 });
     try t.expectEqual(7, w.tabstop);
+}
+
+test "middle-left Acme chord supplies a selection from another file and its rune address" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const src = try v.newWindow();
+    try src.rename(a, "dir/ψ");
+    try src.write(&h, .body, "λ's");
+    try v.key(1);
+    const dst = try v.newWindow();
+    try dst.write(&h, .tag, "echo ");
+    const x = View.gutter + try font.stringWidth(View.file_text) + 1;
+    const y = v.slot(0, dst).min.y + 2;
+    for (0..3) |index| {
+        dst.readers = if (index == 0) 0 else 1;
+        try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
+        try v.mouse(.{ .buttons = 3, .x = x, .y = y, .time = 2 });
+        if (index == 2) try src.write(&h, .body, "!");
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = 3 });
+        try t.expectEqual(0, dst.events.items.len);
+        try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 4 });
+        if (index == 0) {
+            try t.expectEqual(.run, v.prompt);
+            try t.expectEqualStrings("echo 'λ''s'", v.entry.items);
+            try t.expectEqual(0, h.active_commands);
+            try v.key(27);
+        } else if (index == 1) {
+            var input = Io.Reader.fixed(dst.events.items);
+            const event = (try @import("acme.zig").Event.read(&input)).?;
+            try t.expectEqual(10, event.original.flag);
+            try t.expectEqualStrings("echo", event.target().text.bytes());
+            try t.expectEqualStrings("λ's", event.arg.bytes());
+            try t.expectEqualStrings("dir/ψ:#0,#3", event.loc.bytes());
+            try t.expectEqual(0, input.bufferedLen());
+            dst.events.clearRetainingCapacity();
+        } else {
+            try t.expectEqualStrings("SelectionChanged", v.warning);
+            try t.expectEqual(0, dst.events.items.len);
+        }
+    }
 }
