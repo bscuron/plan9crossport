@@ -151,3 +151,11 @@ compare look -n 02 "$tmp/input"
     test "$expected" = "$actual"
     cmp "$tmp/ref" "$tmp/got"
 )
+
+printf 'a one\na two\nb three\nd four\n' > "$tmp/input"
+printf 'a x\na y\nc z\nd w\n' > "$tmp/created"
+compare join "$tmp/input" "$tmp/created"
+compare join -a1 -a2 -e NA -o 0,1.2,2.2 - "$tmp/created"
+printf 'one:a\ntwo:a\nthree:b\n' > "$tmp/input"
+printf 'a:x\nb:y\nc:z\n' > "$tmp/created"
+compare join -t: -1 2 -a2 -o 0 1.1 2.2 "$tmp/input" "$tmp/created"

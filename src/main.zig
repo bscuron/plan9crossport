@@ -97,6 +97,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         },
         .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
         .look => return @import("look.zig").run(io, args, out),
+        .join => return @import("join.zig").run(io, args, out),
         .sleep => {
             if (args.len == 0) return 0;
             const seconds = fs.number(args[0], 10);
