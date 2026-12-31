@@ -65,7 +65,59 @@ const Window = struct {
     deleted: bool = false,
     readers: usize = 0,
     origin: usize = 0,
+    changes: std.ArrayList(Change) = .empty,
+    revision: usize = 0,
+    saved_revision: ?usize = 0,
+
+    const Change = struct {
+        at: usize,
+        before: Str,
+        after: Str,
+        fn free(c: Change, a: Alloc) void {
+            a.free(c.before);
+            a.free(c.after);
+        }
+    };
+    fn resetHistory(w: *Window, a: Alloc) void {
+        for (w.changes.items) |change| change.free(a);
+        w.changes.clearRetainingCapacity();
+        w.revision = 0;
+        w.saved_revision = if (w.dirty) null else 0;
+    }
+    fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
+        if (where.start == where.end and data.len == 0) return;
+        const old = try h.a.dupe(u8, w.body.items[where.start..where.end]);
+        errdefer h.a.free(old);
+        const new = try h.a.dupe(u8, data);
+        errdefer h.a.free(new);
+        try w.changes.ensureUnusedCapacity(h.a, 1);
+        try w.editFrom(h, where, new, 'K');
+        if (w.saved_revision) |n| if (n > w.revision) {
+            w.saved_revision = null;
+        };
+        while (w.changes.items.len > w.revision) w.changes.pop().?.free(h.a);
+        if (w.revision >= 1024) {
+            w.changes.orderedRemove(0).free(h.a);
+            w.revision -= 1;
+            if (w.saved_revision) |n| w.saved_revision = if (n == 0) null else n - 1;
+        }
+        w.changes.appendAssumeCapacity(.{ .at = where.start, .before = old, .after = new });
+        w.revision += 1;
+    }
+    fn history(w: *Window, h: *Host, redo: bool) !void {
+        if (if (redo) w.revision >= w.changes.items.len else w.revision == 0) return;
+        const c = w.changes.items[if (redo) w.revision else w.revision - 1];
+        const from = if (redo) c.before else c.after;
+        const to = if (redo) c.after else c.before;
+        try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
+        const pos = c.at + to.len;
+        w.dot = .{ .start = pos, .end = pos };
+        w.revision = if (redo) w.revision + 1 else w.revision - 1;
+        w.dirty = w.saved_revision != w.revision;
+    }
     fn deinit(w: *Window, a: Alloc) void {
+        w.resetHistory(a);
+        w.changes.deinit(a);
         w.tag.deinit(a);
         w.body.deinit(a);
         w.events.deinit(a);
@@ -93,6 +145,7 @@ const Window = struct {
         const contents = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
         errdefer h.a.free(contents);
         if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
+        w.resetHistory(h.a);
         w.body.deinit(h.a);
         w.body = .fromOwnedSlice(contents);
         w.stamp = before;
@@ -115,6 +168,7 @@ const Window = struct {
         const saved = try file.stat(h.io);
         w.stamp = .{ .inode = saved.inode, .mtime = saved.mtime.nanoseconds, .size = saved.size };
         w.dirty = false;
+        w.saved_revision = w.revision;
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
@@ -144,6 +198,7 @@ const Window = struct {
     }
     fn edit(w: *Window, h: *Host, where: Range, text: Str) !void {
         try w.editFrom(h, where, text, 'F');
+        w.resetHistory(h.a);
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
         const q0 = runes(w.body.items[0..where.start]);
@@ -472,6 +527,7 @@ const View = struct {
     focus: u32 = 1,
     anchor: ?usize = null,
     buttons: u32 = 0,
+    clip: @import("clipboard.zig") = .{},
 
     const height = 600;
 
@@ -531,6 +587,16 @@ const View = struct {
         const y1 = @min(height, @max(y0 + 3, top + scale * advance(w.body.items, w.origin, f.count()) / total));
         for (y0..y1) |y| for (1..12) |x| v.target.put(draw.Pt(@intCast(x), @intCast(y)), 0xffffff);
     }
+    fn vertical(text: Str, pos: usize, down: bool) usize {
+        const start = if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
+        const column = runes(text[start..pos]);
+        const next = if (down) blk: {
+            const stop = std.mem.findScalar(u8, text[pos..], '\n') orelse return text.len;
+            break :blk pos + stop + 1;
+        } else if (start == 0) return 0 else if (std.mem.findScalarLast(u8, text[0 .. start - 1], '\n')) |i| i + 1 else 0;
+        const line = text[next..];
+        return next + advance(line[0 .. std.mem.findScalar(u8, line, '\n') orelse line.len], 0, column);
+    }
     fn key(v: *View, k: u32) !void {
         const w = try v.current();
         const text = w.body.items;
@@ -538,7 +604,24 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
-            19 => {
+            1, 0xf100 + 'a' => w.dot = .{ .start = 0, .end = text.len },
+            3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
+                if (where.start == where.end) return;
+                v.clip.write(v.host.a, text[where.start..where.end]) catch |err| {
+                    std.debug.print("acme: Snarf: {s}\n", .{@errorName(err)});
+                    return;
+                };
+                if (k == 24 or k == 0xf100 + 'x') try w.replace(v.host, where, "");
+            },
+            22, 0xf100 + 'v' => {
+                const data = v.clip.read(v.host.a) catch |err| {
+                    std.debug.print("acme: Paste: {s}\n", .{@errorName(err)});
+                    return;
+                };
+                if (data.len != 0) try w.replace(v.host, where, data);
+            },
+            25, 26, 0xf100 + 'z' => try w.history(v.host, k == 25),
+            19, 0xf100 + 's' => {
                 w.putFile(v.host) catch |err| std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
                 return;
             },
@@ -550,8 +633,9 @@ const View = struct {
                 v.cycle();
                 return;
             },
-            0xf011, 0xf012, 0xf00d, 0xf018 => {
+            0xf011, 0xf012, 0xf00d, 0xf018, 0xf00e, 0x80 => {
                 const pos = switch (k) {
+                    0xf00e, 0x80 => vertical(text, where.start, k == 0x80),
                     0xf011 => previous(text, where.start),
                     0xf012 => advance(text, where.end, 1),
                     0xf00d => @as(usize, 0),
@@ -561,11 +645,13 @@ const View = struct {
             },
             8, 127, 21, 9, 10, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (k == 8 or k == 127) {
-                    if (where.start == where.end) where.start = previous(text, where.start);
+                    if (where.start == where.end) {
+                        if (k == 8) where.start = previous(text, where.start) else where.end = advance(text, where.end, 1);
+                    }
                 } else if (k == 21) {
                     while (where.start != 0 and text[where.start - 1] != '\n') where.start -= 1;
                 } else try @import("utf.zig").write(&writer, @intCast(k));
-                try w.editFrom(v.host, where, writer.buffered(), 'K');
+                try w.replace(v.host, where, writer.buffered());
             },
             else => return,
         }
@@ -633,6 +719,8 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     defer x.close();
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 3, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32) };
     defer view.target.deinit();
+    view.clip.attach(io, env, &x);
+    defer view.clip.deinit(a);
     if (h.windows.items.len == 0) _ = try h.create("");
     // Try the same namespace lookup as the 9P client. A Windows desktop
     // can still edit files without a namespace or Unix socket support.
@@ -688,4 +776,39 @@ test "keyboard changes report rune ranges and update the 9P selection" {
     try std.testing.expectEqualStrings("KI0 4 0 4 λabc\nKD1 3 0 0 \nKI1 2 0 1 Ω\n", w.events.items);
     try std.testing.expectEqual(2, previous(w.body.items, 4));
     try std.testing.expectEqual(4, advance(w.body.items, 0, 2));
+}
+
+test "Acme Unicode movement, forward delete, clip and branching undo" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("scratch");
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var view = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 3 };
+    defer view.target.deinit();
+    defer view.clip.deinit(a);
+    try w.replace(&h, zero, "ab\nλ🚀\nZ");
+    try view.key(0xf00e);
+    try t.expectEqual(5, w.dot.start);
+    try view.key(127);
+    try t.expectEqualStrings("ab\nλ\nZ", w.body.items);
+    try view.key(26);
+    try t.expectEqualStrings("ab\nλ🚀\nZ", w.body.items);
+    try view.key(25);
+    try view.key(1);
+    try view.key(24);
+    try t.expectEqual(0, w.body.items.len);
+    try view.key(22);
+    try t.expectEqualStrings("ab\nλ\nZ", w.body.items);
+    try view.key(26);
+    try view.key('x');
+    try view.key(25);
+    try t.expectEqualStrings("x", w.body.items);
+    try view.key(26);
+    try view.key(26);
+    try view.key(26);
+    try view.key(26);
+    try t.expect(!w.dirty);
 }
