@@ -83,11 +83,19 @@ fn usage() u8 {
     return 1;
 }
 
+// The original options use atoi, which stops at the first non-digit.
+fn decimal(text: Str) i32 {
+    const s = std.mem.trimStart(u8, text, &std.ascii.whitespace);
+    var end: usize = if (s.len > 0 and (s[0] == '-' or s[0] == '+')) 1 else 0;
+    while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+    return std.fmt.parseInt(i32, s[0..end], 10) catch 0;
+}
+
 pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var args = argv;
     var o = Options{};
     if (tabstop) |s| {
-        const n = @import("filesystem.zig").number(s, 10);
+        const n = decimal(s);
         if (n > 0) o.tab = n;
     }
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -103,7 +111,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]co
                     args = args[1..];
                     break :blk val;
                 };
-                const n = std.fmt.parseInt(i32, text, 10) catch 0;
+                const n = decimal(text);
                 if (flag == 'i') o.extra = n else o.width = n;
                 break;
             },
@@ -117,7 +125,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]co
     var status: u8 = 0;
     for (0..@max(1, args.len)) |i| {
         const f = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch |err| {
-            std.debug.print("fmt: can't open {s}: {s}\n", .{ args[i], @errorName(err) });
+            std.debug.print("fmt: can't open {s}: {s}\n", .{ args[i], @import("metadata.zig").errorText(err) });
             status = 1;
             continue;
         };
