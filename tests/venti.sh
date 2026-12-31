@@ -105,7 +105,17 @@ cmp disk out
 # Mount the previously stored VAC archive as a Fossil image, then read
 # multi-block file data through its namespace service.
 dd if=/dev/zero of=fs bs=1048576 count=2 2>/dev/null
-"$nine" fossil/flfmt -v "$(cat archive.vac)" fs
+"$nine" fossil/flfmt fs
+"$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open' \
+    -c 'create /active/blob adm adm 644' -c 'wstat /active/blob - - - - 8200' \
+    -c 'snap -a -d /archive/first' -c 'wstat /active/blob - - - - 32' -c 'snap -a'
+last=$("$nine" fossil/last fs)
+"$nine" unvac -c "$last" archive/first/blob >out
+test "$(wc -c <out)" -eq 8200
+"$nine" fossil/flfmt -y -v "$last" fs
+"$nine" fossil/flchk fs >out
+grep -q 'lost=0(0.0%)' out
+"$nine" fossil/flfmt -y -v "$(cat archive.vac)" fs
 "$nine" fossil/flchk fs >out
 grep -q 'lost=0(0.0%)' out
 exported=$("$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open -r' -c 'fsys main vac /')

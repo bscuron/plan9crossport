@@ -351,7 +351,13 @@ under `/snapshot`. Cleanup respects the oldest retained snapshot, including
 those outside `/snapshot`, and releases closed blocks below the new low
 epoch. Omitting the age preserves all snapshots.
 
-Writes require local data without shared or archived blocks. Allow free
+With a Venti server configured, `snap -a` defaults to `/archive/YYYY/MMDD`,
+publishes a Fossil VAC root synchronously and updates `fossil/last` after
+the Venti sync. Earlier archive scores are linked from the new root.
+A failed upload leaves the local snapshot in place. Archive data remains
+local too and continues to use space on the image.
+
+Writes require local data without shared or remotely backed blocks. Allow free
 space for modified data, directories and pointer trees and keep file
 contents under 512 MiB total, including snapshots. The editor accepts standard files and directories,
 including append and exclusive flags. It reserves 2048 additional entries
