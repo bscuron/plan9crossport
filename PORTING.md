@@ -225,7 +225,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/readcons.c` | 1 | Pending |
 | `src/cmd/resample.c` | 1 | Pending |
 | `src/cmd/rio` | 29 | Pending |
-| `src/cmd/rm.c` | 1 | Pending |
+| `src/cmd/rm.c` | 1 | Partial |
 | `src/cmd/sam` | 26 | Pending |
 | `src/cmd/samterm` | 14 | Pending |
 | `src/cmd/scat` | 18 | Pending |

@@ -29,6 +29,7 @@ pub const Command = enum {
     xd,
     split,
     mkdir,
+    rm,
     touch,
     mtime,
     fsize,
