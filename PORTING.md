@@ -48,7 +48,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
 | `bin/9c` | 1 | Partial (host flags and diagnostic filtering compared with recording drivers, native legacy host builds pending) |
 | `bin/9fs` | 1 | Partial (existing service check, foreground bridge, preserves stale sockets) |
-| `bin/9l` | 1 | Partial (host flags, runtime library paths and diagnostic filtering, autolib ordering and X11 paths pending) |
+| `bin/9l` | 1 | Partial (host flags, runtime paths, diagnostics, autolib ordering, cycles, X11 and frameworks tested. Native legacy builds and exact failed-link cleanup pending) |
 | `bin/B` | 1 | Partial (sam pipe, local graphical sam socket and plumber) |
 | `bin/E` | 1 | Partial (wait for changes to first file using inode, size and mtime) |
 | `bin/Getdir` | 1 | Partial (literal directory tags, no shell evaluation) |

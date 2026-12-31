@@ -48,10 +48,35 @@ exit 7
                 print("Got", got)
                 raise AssertionError("driver behavior differs")
 
-    for system, cc in [("OpenBSD", "clang"), ("NetBSD", "gcc"), ("Linux", "gcc"),
+    for system, cc in [("OpenBSD", "clang"), ("NetBSD", "gcc"), ("OpenBSD", ""), ("Linux", "gcc"),
                        ("Linux", "clang"), ("Linux", "tcc"), ("Darwin", "clang"),
                        ("OSF1", "cc"), ("AIX", "xlc_r"), ("SunOS", "cc"), ("SunOS", "gcc"), ("HP-UX", "cc"), ("Other", "cc")]:
         compare("9c", system, cc, "-o", "source.o", "input file.c")
-    for system, cc in [("OpenBSD", "clang"), ("Linux", "gcc"), ("Darwin", "clang"),
+    for system, cc in [("OpenBSD", "clang"), ("Linux", "gcc"), ("Darwin", "clang"), ("Darwin", ""),
                        ("OSF1", "cc"), ("AIX", "xlc_r"), ("SunOS", "cc"), ("Other", "cc")]:
         compare("9l", system, cc, "-l", "-o", "prog", "-Llocal", "-lhello")
+
+    compare("9l", "Linux", "gcc", "-v", "-o", "prog", "-Llocal")
+
+    def markers(name, libraries, frameworks=(), archive=False):
+        source = [f"int __p9l_autolib_{lib};" for lib in libraries]
+        source.extend(f"int __p9l_autoframework_{fw};" for fw in frameworks)
+        (root / f"{name}.c").write_text("\n".join(source) + "\n")
+        sp.run(["cc", "-c", name + ".c"], cwd=root, check=True)
+        if archive:
+            sp.run(["ar", "rcs", f"lib/lib{name}.a", name + ".o"], cwd=root, check=True)
+
+    markers("hello", ["X11", "frame", "thread", "alpha"], ["Foo", "Bar"])
+    markers("frame", ["beta", "alpha", "thread"], ["Ignored"], archive=True)
+    markers("beta", ["base", "draw"], archive=True)
+    markers("more", ["frame", "gamma"], ["Foo"])
+    env["X11"] = str(root / "x11")
+    for subdir in ("lib", "lib64"):
+        (root / "x11" / subdir).mkdir(parents=True)
+    env["WSYSTYPE"] = "x11"
+    compare("9l", "Linux", "gcc", "-v", "-o", "prog", "hello.o", "more.o")
+    compare("9l", "Darwin", "clang", "-o", "prog", "hello.o")
+    env["WSYSTYPE"] = "nowsys"
+    compare("9l", "Linux", "gcc", "-o", "prog", "hello.o")
+    markers("base", ["beta"], archive=True)
+    compare("9l", "OpenBSD", "clang", "-v", "-o", "prog", "hello.o")
