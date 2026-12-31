@@ -288,3 +288,16 @@ count when -b is set, independently of the plumber. The private service
 test captures stdout and checks exactly one line for a new message,
 excluding the initial load and deletion. A stdio 9P server reserves
 stdout for protocol frames, so its biff output goes to stderr.
+
+The -l test supplies its own PLAN9 and pre-existing log/fs in the
+temporary namespace. It checks the initial read, new message sender and
+digest, deletion, and successful rewrite without message bodies. The
+port appends to that file when available and falls back to stderr.
+
+The installed tree has no upas/nedmail binary. The pinned nedmail.c
+parseaddr, parsesearch and parsecmd routines specify relative offsets,
+forward and backward summary searches and global matching. Raw searches
+skip the Unix envelope. tests/mail.sh checks offsets, both directions,
+raw matches, repeated patterns, inclusive ranges and recovery after a
+failed search with two local synthetic messages. Summary dates are still
+printed in full and nested part ranges are incomplete.
