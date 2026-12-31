@@ -1180,6 +1180,16 @@ test "Acme addr writes preserve spaces in regexes and reject trailing command te
 }
 
 pub fn resolveAddressWithin(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range) !Range {
+    return parseAddress(gpa, text, dot, expression, limit, true);
+}
+
+// Acme button 3 accepts the address prefix in a selected diagnostic.
+// The sam command and Acme addr write parsers still require complete input.
+pub fn resolveLookAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
+    return parseAddress(gpa, text, dot, expression, null, false);
+}
+
+fn parseAddress(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range, strict: bool) !Range {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var unused = Io.Writer.fixed(&.{});
@@ -1187,7 +1197,7 @@ pub fn resolveAddressWithin(gpa: Alloc, text: Str, dot: Range, expression: Str, 
     var p = Parser{ .s = std.mem.trim(u8, expression, " \t\r\n") };
     const result = try e.address(&p, dot) orelse return error.Address;
     p.skip();
-    if (p.s.len != 0) return error.Address;
+    if (strict and p.s.len != 0) return error.Address;
     return result;
 }
 
