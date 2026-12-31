@@ -110,6 +110,20 @@ cmp README.md "$tmp/got"
 rm "$tmp/created"
 "$ref/zip" README.md | "$nine" unzip -sc > "$tmp/got"
 cmp README.md "$tmp/got"
+rm -f "$tmp/ref" "$tmp/got"
+mkdir "$tmp/cdsrc"
+printf 'cd image test' > "$tmp/cdsrc/hello.txt"
+printf '+\n' > "$tmp/lines"
+"$ref/dump9660" -M9 -p "$tmp/lines" -s "$tmp/cdsrc" "$tmp/ref"
+"$nine" mk9660 -9 -s "$tmp/cdsrc" "$tmp/got"
+# Compare payload, file records and both path tables, excluding directory times.
+for which in ref got; do
+    dd if="$tmp/$which" bs=2048 skip=18 count=1 of="$tmp/$which.data" 2>/dev/null
+    dd if="$tmp/$which" bs=1 skip=38980 2>/dev/null >> "$tmp/$which.data"
+done
+cmp "$tmp/ref.data" "$tmp/got.data"
+rm "$tmp/ref.data" "$tmp/got.data" "$tmp/cdsrc/hello.txt"
+rmdir "$tmp/cdsrc"
 compare compress
 compare compress -cC -b12 src/main.zig
 "$ref/compress" -c src/main.zig > "$tmp/created.Z"
