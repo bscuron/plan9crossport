@@ -18,6 +18,7 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 const Options = struct {
+    ppi: ?i32 = null,
     views: i32 = 1,
     mag: f64 = 10.0 / 11.0,
     offset: XY = .{},
@@ -127,7 +128,7 @@ const Preview = struct {
         try d.commit();
         d.pos.y = 0;
         const divisor = @max(1, @round(real(d.resolution) / (100 * d.options.mag)));
-        const dpi: i32 = d.sheet_dpi orelse @intFromFloat(@max(1, @round(real(d.resolution) / divisor)));
+        const dpi: i32 = d.options.ppi orelse d.sheet_dpi orelse @intFromFloat(@max(1, @round(real(d.resolution) / divisor)));
         d.raster = try Raster.init(d.a, @divTrunc(dpi * 17, 2), dpi * 11, dpi);
     }
     pub fn endPage(d: *Preview) !void {
@@ -210,6 +211,12 @@ const Preview = struct {
         }
     }
 };
+pub fn render(a: Alloc, data: Str, ppi: i32, out: *Io.Writer) !void {
+    var preview = Preview.init(a, .{ .ppi = ppi }, out);
+    defer preview.deinit();
+    try ditroff.convert(&preview, data);
+}
+
 pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var options: Options = .{};
     const i = try options.parse(args);
