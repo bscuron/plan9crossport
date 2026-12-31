@@ -128,6 +128,12 @@ tarbin=$(cd "$(dirname "$nine")" && pwd)/tar
 (cd "$tmp" && "$tarbin" xzf created)
 cmp README.md "$tmp/README.md"
 rm "$tmp/README.md" "$tmp/created"
+compare compress
+compare compress -cC -b12 src/main.zig
+"$ref/compress" -c src/main.zig > "$tmp/created.Z"
+compare zcat "$tmp/created.Z"
+compare uncompress -c "$tmp/created.Z"
+rm "$tmp/created.Z"
 compare file
 compare file -m
 compare file src src/main.zig README.md tests/compare.sh "$tmp/input"
