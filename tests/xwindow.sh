@@ -165,6 +165,15 @@ with tempfile.TemporaryDirectory() as root:
             time.sleep(.02)
         assert body==b"a",body
         assert ctl()==[b"/mnt/font/Fixed/30a/font",b"90"]
+        # Hand a tag command back to Acme as a 9P client would.
+        tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
+        pos=tag.index("Font")
+        subprocess.run([sys.argv[1],"9p","write","acme/1/event"],
+                       input=f"Mx{pos} {pos+4}\n".encode(),check=True)
+        for _ in range(100):
+            if ctl()==[b"/mnt/font/Fixed/15/font",b"45"]: break
+            time.sleep(.02)
+        assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
     finally:
         p.terminate()
         p.wait()
