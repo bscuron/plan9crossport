@@ -51,6 +51,8 @@ pub const Command = enum {
     cb,
     tcs,
     htmlfmt,
+    spell,
+    sprog,
     grep,
     g,
     wc,

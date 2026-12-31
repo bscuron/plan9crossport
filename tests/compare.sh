@@ -543,3 +543,10 @@ compare htmlfmt
 compare htmlfmt -a
 compare htmlfmt -l 15
 compare htmlfmt -u https://host/dir/page
+printf 'words\nspelling\nmisspelled\nwrongg\n123rd\nking\nrunning\nhello\ncolour\ncolor\n' > "$tmp/input"
+compare sprog -v
+compare sprog -C
+compare sprog -b
+compare spell
+printf '1:2:cat\n1:3:zzxxxyyy\n' > "$tmp/input"
+compare sprog -a

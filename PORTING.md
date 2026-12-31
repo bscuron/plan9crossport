@@ -81,7 +81,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/sig` | 1 | Pending |
 | `bin/slay` | 1 | Pending |
 | `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
-| `bin/spell` | 1 | Pending |
+| `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
 | `bin/src` | 1 | Pending |
 | `bin/ssam` | 1 | Pending |
 | `bin/stack` | 1 | Pending |
@@ -237,7 +237,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/smugfs` | 16 | Pending |
 | `src/cmd/snarfer` | 5 | Pending |
 | `src/cmd/sort.c` | 1 | Partial (debug output, invalid option diagnostics and temporary merge grouping differ) |
-| `src/cmd/spell` | 4 | Pending |
+| `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial |
 | `src/cmd/srv.c` | 1 | Pending |
 | `src/cmd/strings.c` | 1 | Partial |

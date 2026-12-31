@@ -63,6 +63,7 @@ are separate processes and require an installation of their own.
 | `cb [-sj] [-l width] [files ...]` | Indent C source and optionally normalize spacing |
 | `tcs [-clsv] [-f from] [-t to] [files ...]` | Convert character sets with Plan 9 mapping tables |
 | `htmlfmt [-a] [-u url] [-c charset] [-l width] [files ...]` | Render HTML as wrapped text with optional URLs |
+| `spell [-abcvx] [-f dictionary] [files ...]` and `sprog [-abcCvx] [-f dictionary]` | Check roff text or one word per line with embedded American and British spelling tables. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
