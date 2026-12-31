@@ -2261,6 +2261,9 @@ const Command = struct {
     input: ?Str = null,
     replace: bool = false,
     is_filter: bool = false,
+    stream_selection: bool = false,
+    selection: ?Fid = null,
+    redirected: bool = false,
     collecting: bool = false,
     generation: u64 = 0,
     where: Range = zero,
@@ -2325,6 +2328,8 @@ const Command = struct {
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
         job.is_filter = job.replace and address != null;
+        // Edit filters have their own addressed editout transaction.
+        job.stream_selection = job.replace and !job.is_filter and !h.extensions and list == null;
         if (job.is_filter) try owner.?.beginFilter();
         errdefer if (job.is_filter) owner.?.endFilter(h.a);
         job.collecting = list != null;
@@ -2385,6 +2390,39 @@ const Command = struct {
         defer h.mutex.unlock(h.io);
         try h.outputIn(job.id, job.output_dir, bytes);
     }
+    fn streamSelection(ctx: *anyopaque, bytes: Str) anyerror!void {
+        const job: *Command = @ptrCast(@alignCast(ctx));
+        const h = job.host;
+        try h.mutex.lock(h.io);
+        defer h.mutex.unlock(h.io);
+        if (!job.redirected) {
+            if (h.get(job.id)) |w| {
+                if (job.selection == null and w.doc.generation == job.generation and std.meta.eql(w.dot, job.where)) {
+                    var f = Fid{ .node = .{ .id = job.id, .kind = .wrsel } };
+                    try f.openSelection(h, w);
+                    job.selection = f;
+                }
+                if (job.selection) |*f| {
+                    if (w.doc.generation == f.generation) {
+                        // Reuse 9P UTF-8 carry, backspace processing and the
+                        // single undo record across arbitrary pipe chunks.
+                        var session = Session{ .h = h };
+                        var rest = bytes;
+                        while (rest.len != 0) {
+                            const n = @min(rest.len, session.buf.len - f.partial.len);
+                            try session.writeText(f, rest[0..n]);
+                            rest = rest[n..];
+                        }
+                        return;
+                    }
+                }
+            }
+            job.redirected = true;
+            try h.outputIn(job.id, job.output_dir, "acme: buffer changed, filter output follows\n");
+            if (job.selection) |*f| if (f.pending != 0) try h.outputIn(job.id, job.output_dir, f.partial[0..f.pending]);
+        }
+        if (bytes.len != 0) try h.outputIn(job.id, job.output_dir, bytes);
+    }
     fn capture(job: *Command) !Result {
         if (job.ranges.len == 0) return job.captureOne();
         const h = job.host;
@@ -2423,7 +2461,12 @@ const Command = struct {
             .env = &job.env,
             .command = job.text,
             .input = job.input,
-            .stream = if (job.replace or job.collecting) null else .{ .context = job, .emit = emit },
+            .stream = if (job.stream_selection)
+                .{ .context = job, .emit = emit, .selection = streamSelection }
+            else if (job.replace or job.collecting)
+                null
+            else
+                .{ .context = job, .emit = emit },
             .shell = if (shell.len == 0) null else shell,
             .label = job.label,
             .acme_status = true,
@@ -2438,6 +2481,15 @@ const Command = struct {
     fn publishOutput(job: *Command, captured: Result) !void {
         const h = job.host;
         const w = h.get(job.id);
+        if (job.stream_selection) {
+            if (job.selection) |f| {
+                if (w != null and w.?.doc.generation == f.generation) {
+                    w.?.dot = f.output;
+                    h.changed = true;
+                }
+            }
+            return h.outputIn(job.id, job.output_dir, captured.diagnostics);
+        }
         if (job.collecting) {
             errdefer h.clearCollection();
             if (!captured.success or w == null) {
@@ -9231,6 +9283,37 @@ test "Acme 2-1 expands an empty body dot and passes tag selections without an ad
     try t.expectEqualStrings("", value.location);
     w.tag_dot = zero;
     try t.expectError(error.SelectionChanged, tag.resolve(&h));
+}
+
+test "Acme direct filters retain failed output, split UTF-8 and undo the whole replacement" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.doc.body.appendSlice(a, "initial");
+    w.dot = .{ .start = 0, .end = 4 };
+    try Command.start(&h, w, "|printf first; printf second; exit 4", null, null);
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("firstsecondial", w.doc.body.items);
+    try t.expectEqualStrings("firstsecond", w.doc.body.items[w.dot.start..w.dot.end]);
+    try w.history(&h, false);
+    try t.expectEqualStrings("initial", w.doc.body.items);
+    var job = Command{ .host = &h, .id = w.id, .where = w.dot, .generation = w.doc.generation };
+    try Command.streamSelection(&job, "");
+    try t.expectEqualStrings("ial", w.doc.body.items);
+    try Command.streamSelection(&job, "a\xce");
+    try t.expectEqualStrings("aial", w.doc.body.items);
+    try Command.streamSelection(&job, "\xb2");
+    try t.expectEqualStrings("aβial", w.doc.body.items);
+    try w.replace(&h, zero, "edited ");
+    try Command.streamSelection(&job, "late");
+    try t.expectEqualStrings("edited aβial", w.doc.body.items);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "late"));
 }
 
 test "Acme honors acmeshell, merges stderr with stdout, and reports command exit status" {

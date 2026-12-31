@@ -430,9 +430,11 @@ enables Rio's extra desktop keys, including Q to exit.
   in `+Errors`. Window commands get `winid` and `samfile`. An argument chord also sets `acmeaddr`.
   Prefix a command with `>` to send the selection, `<` to replace the
   selection with command output, or `|` for both. For example, `|sort`
-  sorts the selected lines. If the file changes during a filter or the
-  command fails, output goes to `+Errors` and the selection stays intact.
-  Each command can capture up to 4 MiB each of standard output and errors.
+  sorts the selected lines. Direct `|` and `<` filters cut the selection and
+  insert output as it arrives. A failed command can leave partial or empty
+  output. Use `Undo` to restore the original selection. Editing the file
+  during the filter redirects later output to `+Errors`. With
+  `PLAN9PORT_EXTENSIONS=1`, filters wait for success before replacing text.
 - **Sessions.** Middle-click `Dump` to replace `$HOME/acme.dump`, or
   execute `Dump session` to choose a path. POSIX hangup also saves the
   default dump. Reload with `acme -l session`. The editor reloads clean files

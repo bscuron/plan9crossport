@@ -75,6 +75,9 @@ pub const Control = struct {
 pub const Stream = struct {
     context: *anyopaque,
     emit: *const fn (*anyopaque, Str) anyerror!void,
+    // For a direct Acme filter, open wrsel after spawn, even if the
+    // command produces no output. Keep diagnostics on the console.
+    selection: ?*const fn (*anyopaque, Str) anyerror!void = null,
 };
 const Pipe = struct {
     reader: Io.File,
@@ -112,7 +115,7 @@ fn feed(io: Io, file: Io.File, data: Str) anyerror!void {
 pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
     // Windows spawn reopens .file relative to its handle. Anonymous
     // pipes cannot be reopened, so use its own .pipe pair there.
-    const merged: ?Pipe = if (job.stream != null and !Control.windows) try Pipe.open() else null;
+    const merged: ?Pipe = if (job.stream != null and job.stream.?.selection == null and !Control.windows) try Pipe.open() else null;
     defer if (merged) |pipe| pipe.reader.close(io);
     var writer_open = merged != null;
     defer if (merged) |pipe| {
@@ -137,6 +140,7 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
     defer child.kill(io);
     defer if (job.control) |control| control.detach(io);
     if (job.control) |control| try control.attach(io, &child);
+    if (job.stream) |sink| if (sink.selection) |write| try write(sink.context, "");
     if (job.input) |data| {
         feeder = try io.concurrent(feed, .{ io, child.stdin.?, data });
         child.stdin = null;
@@ -164,7 +168,10 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
                 const reader = streams.reader(i);
                 const bytes = reader.buffered();
                 if (bytes.len == 0) continue;
-                if (i != 0 or !job.discard_stdout) try sink.emit(sink.context, bytes);
+                if (i != 0 or !job.discard_stdout) {
+                    const write = if (i == 0) sink.selection orelse sink.emit else sink.emit;
+                    try write(sink.context, bytes);
+                }
                 reader.toss(bytes.len);
             }
         }
