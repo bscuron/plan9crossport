@@ -1,0 +1,166 @@
+// Local X11 viewer shared by native images, page renderers and bitmap filters.
+// Retain compressed pages and only keep the current page expanded.
+const std = @import("std");
+const Window = @import("xwindow.zig");
+const d = @import("draw.zig");
+const mem = @import("memdraw.zig");
+const Image = mem.Image;
+const Io = std.Io;
+const Str = []const u8;
+const Alloc = std.mem.Allocator;
+const Env = std.process.Environ.Map;
+const Args = []const [:0]const u8;
+pub fn enabled(env: *const Env) bool {
+    return @import("builtin").os.tag != .windows and std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
+}
+pub const Size = struct {
+    w: u16,
+    h: u16,
+    pub fn parse(s: Str) !Size {
+        var iter = std.mem.tokenizeAny(u8, s, "xX, ");
+        var values: [4]i32 = undefined;
+        var n: usize = 0;
+        while (iter.next()) |item| {
+            if (n == 4) return error.InvalidSize;
+            values[n] = try std.fmt.parseInt(i16, item, 10);
+            n += 1;
+        }
+        if (n != 2 and n != 4) return error.InvalidSize;
+        const w = if (n == 2) values[0] else values[2] - values[0];
+        const h = if (n == 2) values[1] else values[3] - values[1];
+        if (w < 1 or h < 1 or w > 8192 or h > 8192) return error.InvalidSize;
+        return .{ .w = @intCast(w), .h = @intCast(h) };
+    }
+};
+const View = struct {
+    factor: i32 = 8,
+    offset: d.Point = d.ZP,
+    last: ?d.Point = null,
+    fn draw(v: View, s: Image, im: Image) void {
+        const w = d.Dx(s.r);
+        const h = d.Dy(s.r);
+        const iw = d.Dx(im.r);
+        const ih = d.Dy(im.r);
+        for (0..@intCast(h)) |y| {
+            const iy = @divFloor((@as(i64, @intCast(y)) - @divTrunc(h, 2) - v.offset.y) * 8, v.factor) + @divTrunc(ih, 2);
+            for (0..@intCast(w)) |x| {
+                const ix = @divFloor((@as(i64, @intCast(x)) - @divTrunc(w, 2) - v.offset.x) * 8, v.factor) + @divTrunc(iw, 2);
+                const dst = d.Pt(@intCast(x), @intCast(y));
+                const rgba = if (ix < 0 or iy < 0 or ix >= iw or iy >= ih) 0xffffffff else im.rgba(d.addpt(im.r.min, d.Pt(@intCast(ix), @intCast(iy))));
+                const color = if (rgba & 255 == 255) rgba else mem.composite(rgba, 0xffffffff, 255, .SoverD);
+                s.put(dst, color >> 8);
+            }
+        }
+    }
+    fn fit(v: *View, s: Image, im: Image) void {
+        v.factor = @max(1, @min(8, @min(@divTrunc(d.Dx(s.r) * 8, d.Dx(im.r)), @divTrunc(d.Dy(s.r) * 8, d.Dy(im.r)))));
+        v.offset = d.ZP;
+    }
+};
+pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size) !bool {
+    if (@import("builtin").os.tag == .windows) return error.DisplayUnavailable;
+    if (data.len == 0) return false;
+    var src = Io.Reader.fixed(data);
+    var im = try mem.readmemimage(a, &src);
+    defer im.deinit();
+    const dims = size orelse Size{ .w = @intCast(std.math.clamp(d.Dx(im.r) +| 14, 96, 960)), .h = @intCast(std.math.clamp(d.Dy(im.r) +| 14, 96, 740)) };
+    var win: Window = undefined;
+    try win.open(io, a, env, title, dims.w, dims.h);
+    defer win.close();
+    var canvas = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
+    defer canvas.deinit();
+    var view = View{};
+    view.fit(canvas, im);
+    var offsets: std.ArrayList(usize) = .empty;
+    defer offsets.deinit(a);
+    try offsets.append(a, 0);
+    var index: usize = 0;
+    var dirty = true;
+    while (true) {
+        if (dirty) {
+            view.draw(canvas, im);
+            try win.present(canvas);
+            dirty = false;
+        }
+        var direction: i32 = 0;
+        switch (try win.event()) {
+            .ignored => continue,
+            .close => return true,
+            .expose => try win.present(canvas),
+            .key => |key| switch (key) {
+                'q', 127, 4 => return true,
+                ' ', 10, 'n', 0xf012, 0xf013, 0x80 => direction = 1,
+                'p', 8, 0xf011, 0xf00f, 0xf00e => direction = -1,
+                '+', '=' => {
+                    view.factor = @min(512, view.factor * 2);
+                    dirty = true;
+                },
+                '-' => {
+                    view.factor = @max(1, @divTrunc(view.factor, 2));
+                    dirty = true;
+                },
+                '1' => {
+                    view = .{};
+                    dirty = true;
+                },
+                'f', 27 => {
+                    view.fit(canvas, im);
+                    dirty = true;
+                },
+                else => {},
+            },
+            .mouse => |m| {
+                const p = d.Pt(m.x, m.y);
+                if (m.buttons & 7 != 0) {
+                    if (view.last) |prev| {
+                        view.offset = d.addpt(view.offset, d.subpt(p, prev));
+                        dirty = true;
+                    }
+                    view.last = p;
+                } else view.last = null;
+                if (m.buttons & 8 != 0) direction = -1;
+                if (m.buttons & 16 != 0) direction = 1;
+            },
+        }
+        if (direction == 0) continue;
+        if (direction < 0) {
+            if (index == 0) continue;
+            index -= 1;
+        } else {
+            if (src.bufferedLen() == 0) return false;
+            index += 1;
+            if (index == offsets.items.len) try offsets.append(a, src.seek);
+        }
+        src.seek = offsets.items[index];
+        const next = try mem.readmemimage(a, &src);
+        im.deinit();
+        im = next;
+        view.fit(canvas, im);
+        dirty = true;
+    }
+}
+pub fn rendered(io: Io, a: Alloc, env: *const Env, args: Args, out: *Io.Writer, title: Str, comptime render: anytype) !u8 {
+    if (!enabled(env)) return render(io, a, args, out);
+    var data = Io.Writer.Allocating.init(a);
+    defer data.deinit();
+    const status = try render(io, a, args, &data.writer);
+    if (status == 0) _ = try display(io, a, env, title, data.written(), null);
+    return status;
+}
+test "fit, center and pan account for image origin" {
+    const t = std.testing;
+    var image = try Image.init(t.allocator, d.Rect(-4, -6, -2, -5), d.RGB24);
+    defer image.deinit();
+    image.put(image.r.min, 0x00ff00);
+    var canvas = try Image.init(t.allocator, d.Rect(0, 0, 4, 3), d.XRGB32);
+    defer canvas.deinit();
+    var view = View{};
+    view.fit(canvas, image);
+    view.draw(canvas, image);
+    try t.expectEqual(0x00ff00, canvas.pixel(d.Pt(1, 1)));
+    view.offset = d.Pt(1, 0);
+    view.draw(canvas, image);
+    try t.expectEqual(0xffffff, canvas.pixel(d.Pt(1, 1)));
+    try t.expectEqual(0x00ff00, canvas.pixel(d.Pt(2, 1)));
+    try t.expectEqual(Size{ .w = 300, .h = 200 }, try Size.parse("-10,0,290,200"));
+}

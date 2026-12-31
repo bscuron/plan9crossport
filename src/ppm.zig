@@ -261,7 +261,7 @@ fn ppmUsage(format: Format) u8 {
     return 1;
 }
 pub const Format = enum { ppm, png, bmp, gif, yuv, jpg };
-pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opt = Options{ .indexed = format == .gif };
     var raw = false;
@@ -270,16 +270,34 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     var fields = false;
     var decode_only = false;
     var quiet = false;
+    const viewer = @import("imageview.zig");
+    var size: ?viewer.Size = null;
+    var selected = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const flags = args[0][1..];
         args = args[1..];
         if (std.mem.eql(u8, flags, "-")) break;
-        for (flags) |c| switch (c) {
+        for (flags, 0..) |c, k| switch (c) {
+            'W' => {
+                const val: Str = if (k + 1 < flags.len) flags[k + 1 ..] else blk: {
+                    if (args.len == 0) return ppmUsage(format);
+                    defer args = args[1..];
+                    break :blk args[0];
+                };
+                size = try viewer.Size.parse(val);
+                break;
+            },
             '9' => raw = true,
             'c' => compressed = true,
             'e' => opt.diffuse = false,
-            'k' => opt.chan = d.GREY8,
-            'v' => opt.chan = d.CMAP8,
+            'k' => {
+                opt.chan = d.GREY8;
+                selected = true;
+            },
+            'v' => {
+                opt.chan = d.CMAP8;
+                selected = true;
+            },
             'd' => quiet = true,
             '3', 't' => {
                 compressed = true;
@@ -297,7 +315,10 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
             else => return ppmUsage(format),
         };
     }
-    if (!raw and !compressed and !quiet and !decode_only) return error.DisplayUnavailable;
+    const display = !raw and !compressed and !quiet and !decode_only;
+    if (display and !selected) opt.chan = d.RGB24;
+    var pages = Io.Writer.Allocating.init(a);
+    defer pages.deinit();
     for (0..@max(1, args.len)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
         defer if (args.len != 0) file.close(io);
@@ -315,6 +336,10 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
         };
         defer im.deinit();
         if (decode_only) continue;
+        if (display) {
+            try mem.writememimage(im, &pages.writer);
+            continue;
+        }
         if (raw) {
             var desc: [8]u8 = undefined;
             try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif or format == .jpg) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
@@ -325,5 +350,6 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
             break;
         }
     }
+    if (display) _ = try viewer.display(io, a, env, @tagName(format), pages.written(), size);
     return 0;
 }

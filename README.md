@@ -156,6 +156,7 @@ are separate processes and require an installation of their own.
 | `lpdaemon` | Receive a single Plan 9 or BSD line-printer connection on standard input and output for a local generic queue |
 | `LOCK lockfile host pid` and `UNLOCK directory` | Reserve and release an lp queue with an exclusive owner record |
 | `lp [-d printer] [-p processor] [-Qqk] [files ...]` | Submit, inspect and cancel local print jobs, or print to a configured output file |
+| Image viewing | Set `PLAN9_DISPLAY=x11` for page, psv, proof, plot and ico. Use n/p for next/previous, +/- for zoom, drag to pan, f to fit and q to exit. Image decoders display by default when no conversion flags are supplied. |
 | `page [-r] [-p ppi] [files ...]` and `psv` | Render native, PNM, PNG, GIF, BMP, JPEG, ICO, troff, tr2post and simple unencrypted PDF inputs as an ordered stream of Plan 9 images |
 | `proof [-m mag] [-/ views] [-x offset] [-y offset] [file]` | Render troff pages with Times fonts and vector graphics to a stream of compressed Plan 9 images |
 | `postreverse [-r] [-o pages] [-n forms] [file]` | Select and reverse PostScript sheets while preserving logical form order |

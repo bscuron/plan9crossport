@@ -32,7 +32,7 @@ static void click(Display *d, Window w, int x, int y) {
     e.xbutton.type = ButtonRelease;
     XSendEvent(d,w,False,ButtonReleaseMask,&e);
 }
-int main(void){
+int main(int argc, char **argv){
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d), parent, *wins;
@@ -43,6 +43,20 @@ int main(void){
             Window w=wins[0];
             char *s=0;
             XFetchName(d,w,&s);
+            if(s && argc==2 && !strcmp(s,argv[1])){
+                XWindowAttributes a;
+                XGetWindowAttributes(d,w,&a);
+                XImage *im=XGetImage(d,w,a.width/2,a.height/2,1,1,AllPlanes,ZPixmap);
+                unsigned long pixel=XGetPixel(im,0,0);
+                XDestroyImage(im);
+                if(pixel==0x68372b){
+                    key(d,w,'n');
+                    key(d,w,'p');
+                    key(d,w,'q');
+                    XSync(d,False);
+                    return 0;
+                }
+            }
             if(s && !strcmp(s,"paint")){
                 key(d,w,'f');
                 click(d,w,350,250);
@@ -83,4 +97,16 @@ with tempfile.TemporaryDirectory() as tmp:
         if p.poll() is None: p.kill()
         p.wait()
     assert open(path,'rb').read()==pic('104 55 43')
+    ppm=tmp+'/test.ppm'
+    with open(ppm,'wb') as f:
+        f.write(b'P3\n1 1\n255\n104 55 43\n')
+    import os
+    for args in [["page",path,path],["ppm","-W","200x100",ppm,ppm]]:
+        p=subprocess.Popen([sys.argv[1]]+args,env=dict(os.environ,PLAN9_DISPLAY="x11"))
+        try:
+            subprocess.run([sys.argv[2],args[0]],check=True,timeout=5)
+            assert p.wait(timeout=10)==0
+        finally:
+            if p.poll() is None: p.kill()
+            p.wait()
 PY

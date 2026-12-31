@@ -149,6 +149,9 @@ fn write(icons: []const Icon, out: *Io.Writer) !void {
     }
     for (icons) |icon| try out.writeAll(icon.data);
 }
+pub fn extract(io: Io, a: Alloc, args: Args, out: *Io.Writer) !u8 {
+    return run(io, a, args, false, out);
+}
 pub fn run(io: Io, a: Alloc, args: Args, encode: bool, out: *Io.Writer) !u8 {
     var debug = false;
     var mask = false;
