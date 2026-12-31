@@ -46,6 +46,11 @@ pub const Window = union(enum) {
             inline else => |*window| try window.label(text),
         }
     }
+    pub fn warp(w: *Window, p: @import("draw.zig").Point) void {
+        switch (w.*) {
+            inline else => |*window| window.warp(p),
+        }
+    }
     pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
         switch (w.*) {
             inline else => |*window| try window.setCursor(shape),
