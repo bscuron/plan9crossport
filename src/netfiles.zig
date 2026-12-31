@@ -101,7 +101,7 @@ const App = struct {
         errdefer w.close(app.io);
         errdefer w.ctl("delete\n") catch {};
         try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{file.name}));
-        try w.write("tag", "Look ");
+        try w.write("tag", "Get ");
         if (file.body.len != 0) try w.write("body", file.body);
         try w.ctl("clean\n");
         try select(w, if (target.addr.len == 0) "#0" else target.addr);

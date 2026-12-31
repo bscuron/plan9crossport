@@ -55,11 +55,12 @@ if test -n "${2:-}"; then
     # Two equally sized windows. Click the second tag with button 2.
     tag=$("$bin/9p" read "acme/$id/tag")
     put=${tag%%Put*}
-    get=${tag%%Get*}
     "$2" acme "$((18+9*${#put}))" 326
     saved(){ test "$("$bin/9p" read local/message)" = "$(printf 'αβγ\nedited')"; }
     retry saved
     printf reloaded | "$bin/netfileput" local message
+    tag=$("$bin/9p" read "acme/$id/tag")
+    get=${tag%%Get*}
     "$2" acme "$((18+9*${#get}))" 326
     retry read_equals body reloaded
     # Replace the second window with a new, as yet unsaved document.
