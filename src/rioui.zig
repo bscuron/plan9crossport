@@ -232,6 +232,21 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         _ = SetCursor(LoadCursorW(null, @ptrFromInt(32515)));
         return 1;
     }
+    return sweepMessage(host, msg, p);
+}
+pub fn sweeping() bool {
+    return state.mode == .aim or state.mode == .drag;
+}
+// Wine may deliver a button transition to an overlapping client even
+// though rio still owns capture. Reuse the native sweep state machine.
+pub fn updateSweep(host: HWND, pressed: bool, x: i32, y: i32) void {
+    if (!sweeping()) return;
+    const p = Point{ .x = x, .y = y };
+    if (state.mode == .aim and !pressed) return;
+    if (state.mode == .drag and pressed and std.meta.eql(state.end, p)) return;
+    _ = sweepMessage(host, if (!pressed) 0x205 else if (state.mode == .aim) 0x204 else 0x200, p);
+}
+fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
     if (msg == 0x204 and state.mode == .aim) {
         state.start = p;
         state.end = p;

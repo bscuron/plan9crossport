@@ -267,6 +267,7 @@ const Manager = struct {
     select: ?usize = null,
     picked: ?HWND = null,
     hidden: std.ArrayList(HWND) = .empty,
+    wine: bool = false,
     busy: bool = false,
     host: ?HWND = null,
     dwm: ?DwmGet = null,
@@ -483,7 +484,7 @@ const Manager = struct {
             m.picked = null;
             captureForeground(host);
             _ = SetCapture(host);
-            _ = SetTimer(host, 2, 16, null);
+            if (m.wine) _ = SetTimer(host, 2, 16, null);
             cursor(32515);
             return;
         }
@@ -504,7 +505,7 @@ const Manager = struct {
                     m.select = id;
                     captureForeground(host);
                     _ = SetCapture(host);
-                    _ = SetTimer(host, 2, 16, null);
+                    if (m.wine) _ = SetTimer(host, 2, 16, null);
                     cursor(32515);
                 }
             },
@@ -542,15 +543,20 @@ const Manager = struct {
     // over a client to that client. Check only the target-selection button
     // while we own capture, stopping as soon as the selection ends.
     fn checkSelection(m: *Manager, host: HWND) void {
-        if (m.select == null or GetCapture() != host) {
+        if (!m.wine or GetCapture() != host or (m.select == null and !ui.sweeping())) {
             _ = KillTimer(host, 2);
             return;
         }
         const pressed = GetAsyncKeyState(2) < 0;
-        if (pressed == (m.picked != null)) return;
         var p: Point = .{};
         if (GetCursorPos(&p) == 0) return;
-        _ = m.motion(host, if (pressed) 0x204 else 0x205, p);
+        if (m.select != null) {
+            if (pressed == (m.picked != null)) return;
+            _ = m.motion(host, if (pressed) 0x204 else 0x205, p);
+        } else {
+            _ = MapWindowPoints(null, host, &p, 1);
+            ui.updateSweep(host, pressed, p.x, p.y);
+        }
     }
     fn track(m: *Manager, host: HWND, msg: u32, w: usize, l: isize) bool {
         if (m.select == null and m.drag == null) return false;
@@ -571,6 +577,7 @@ const Manager = struct {
                 return true;
             }
             if (m.picked) |f| {
+                if (msg == 0x204) return true; // forwarded after the Wine poll
                 m.cancel();
                 m.picked = null;
                 if (msg != 0x205) return true;
@@ -579,6 +586,7 @@ const Manager = struct {
                 if (id == 11) {
                     m.picked = f;
                     ui.sweep(host, 11);
+                    if (m.wine) _ = SetTimer(host, 2, 16, null);
                 } else if (c.window()) |h| {
                     if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else {
                         c.hidden = true;
@@ -688,7 +696,10 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             if (c.window()) |h| m.hidden.append(m.a, h) catch break;
         };
     }
-    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| return rc;
+    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
+        if (m.wine and msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
+        return rc;
+    }
     switch (msg) {
         0x10 => m.exit = true,
         0x113 => {
@@ -752,6 +763,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
         _ = FreeLibrary(dll);
     };
     var manager = Manager{ .instance = instance, .a = a, .term = term orelse default, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    if (GetModuleHandleW(wide("ntdll.dll"))) |ntdll| manager.wine = GetProcAddress(@ptrCast(ntdll), "wine_get_version") != null;
     defer manager.deinit();
     active = &manager;
     defer active = null;
