@@ -1,0 +1,168 @@
+// Private Win32 clients for rio. Only send commands to the process we started.
+const std = @import("std");
+const win = std.os.windows;
+const HWND = win.HWND;
+const Wide = [*:0]const u16;
+const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+extern "kernel32" fn TerminateProcess(win.HANDLE, u32) callconv(.winapi) i32;
+extern "kernel32" fn GetProcessId(win.HANDLE) callconv(.winapi) u32;
+extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+extern "user32" fn FindWindowExW(?HWND, ?HWND, Wide, ?Wide) callconv(.winapi) ?HWND;
+extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
+extern "user32" fn GetWindowRect(HWND, *Rect) callconv(.winapi) i32;
+extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
+extern "user32" fn IsWindow(HWND) callconv(.winapi) i32;
+extern "user32" fn GetForegroundWindow() callconv(.winapi) ?HWND;
+extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
+const client_class = wide("Plan9ZigFramebuffer");
+
+fn child(init: std.process.Init, title: []const u8) !void {
+    var window: @import("win32window.zig") = undefined;
+    try window.openResizable(init.io, init.gpa, init.environ_map, title, 180, 125);
+    defer window.close();
+    // Bound the lifetime even if a controller or manager stops responding.
+    const start = std.Io.Clock.awake.now(init.io);
+    while (start.durationTo(std.Io.Clock.awake.now(init.io)).toSeconds() < 45) {
+        if (try window.waitEvent(100)) if (try window.event() == .close) return;
+    }
+}
+fn manager(pid: u32) !HWND {
+    for (0..200) |_| {
+        var after: ?HWND = null;
+        while (FindWindowExW(null, after, wide("Plan9Rio"), null)) |w| {
+            var owner: u32 = 0;
+            _ = GetWindowThreadProcessId(w, &owner);
+            if (owner == pid) return w;
+            after = w;
+        }
+        Sleep(50);
+    }
+    return error.RioNotStarted;
+}
+fn send(w: HWND, id: usize) !void {
+    if (PostMessageW(w, 0x111, id, 0) == 0) return error.PostFailed;
+}
+fn newClient(w: HWND, title: Wide, previous: ?HWND) !HWND {
+    try send(w, 1);
+    return waitForClient(title, previous);
+}
+fn waitForClient(title: Wide, previous: ?HWND) !HWND {
+    for (0..160) |_| {
+        var after: ?HWND = null;
+        while (FindWindowExW(null, after, client_class, title)) |h| {
+            if (h != previous and IsWindowVisible(h) != 0) return h;
+            after = h;
+        }
+        Sleep(50);
+    }
+    return error.NoNewClient;
+}
+fn cleanup(title: Wide) void {
+    for (0..50) |_| {
+        const client = FindWindowExW(null, null, client_class, title) orelse return;
+        _ = PostMessageW(client, 0x10, 0, 0);
+        Sleep(40);
+    }
+}
+fn visible(a: HWND, b: HWND, count: usize) !void {
+    for (0..100) |_| {
+        const n: usize = @intFromBool(IsWindowVisible(a) != 0);
+        if (n + @as(usize, @intFromBool(IsWindowVisible(b) != 0)) == count) return;
+        Sleep(50);
+    }
+    return error.UnexpectedVisibleCount;
+}
+fn tile(w: HWND, a: HWND, b: HWND) !void {
+    try send(w, 2);
+    for (0..100) |_| {
+        var first: Rect = undefined;
+        var second: Rect = undefined;
+        if (GetWindowRect(a, &first) != 0 and GetWindowRect(b, &second) != 0 and
+            (first.right <= second.left or second.right <= first.left or first.bottom <= second.top or second.bottom <= first.top)) return;
+        Sleep(50);
+    }
+    return error.NotTiled;
+}
+fn focus(w: HWND, a: HWND, b: HWND) !void {
+    if (GetForegroundWindow() != a and GetForegroundWindow() != b) try send(w, 3);
+    for (0..100) |_| {
+        if (GetForegroundWindow()) |h| if (h == a or h == b) {
+            try send(w, 3);
+            const other = if (h == a) b else a;
+            for (0..100) |_| {
+                if (GetForegroundWindow() == other) return;
+                Sleep(50);
+            }
+            return error.FocusNotCycled;
+        };
+        Sleep(50);
+    }
+    return error.NoFocus;
+}
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--child")) return child(init, args[2]);
+    if (args.len != 2) return error.ExpectedRioExecutable;
+    const path = try std.process.executablePathAlloc(init.io, a);
+    const name = try std.fmt.allocPrint(a, "rio-smoke-{d}", .{GetCurrentProcessId()});
+    const title = try std.unicode.wtf8ToWtf16LeAllocZ(a, name);
+    if (FindWindowExW(null, null, client_class, title) != null) return error.TestAlreadyRunning;
+    const command = try std.fmt.allocPrint(a, "\"{s}\" --child {s}", .{ path, name });
+    const other_name = try std.fmt.allocPrint(a, "{s}-independent", .{name});
+    const other_title = try std.unicode.wtf8ToWtf16LeAllocZ(a, other_name);
+    var independent = try std.process.spawn(init.io, .{ .argv = &.{ path, "--child", other_name } });
+    defer {
+        cleanup(other_title);
+        _ = independent.wait(init.io) catch {};
+    }
+    const outsider = try waitForClient(other_title, null);
+    var before: Rect = undefined;
+    if (GetWindowRect(outsider, &before) == 0) return error.NoIndependentWindow;
+    var rio = try std.process.spawn(init.io, .{ .argv = &.{ args[1], "-virtuals", "2", "-term", command } });
+    defer if (rio.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = rio.wait(init.io) catch {};
+    };
+    const w = try manager(GetProcessId(rio.id.?));
+    defer cleanup(title);
+    std.debug.print("rio started\n", .{});
+    const first = try newClient(w, title, null);
+    const second = try newClient(w, title, first);
+    std.debug.print("two clients opened\n", .{});
+    Sleep(500);
+    try tile(w, first, second);
+    std.debug.print("tile passed\n", .{});
+    try focus(w, first, second);
+    std.debug.print("focus passed\n", .{});
+    try send(w, 5);
+    try visible(first, second, 1);
+    try send(w, 6);
+    try visible(first, second, 2);
+    std.debug.print("hide and restore passed\n", .{});
+    try send(w, 102);
+    try visible(first, second, 0);
+    var after: Rect = undefined;
+    if (IsWindowVisible(outsider) == 0 or GetWindowRect(outsider, &after) == 0 or !std.meta.eql(before, after)) return error.IsolationFailed;
+    try send(w, 101);
+    try visible(first, second, 2);
+    std.debug.print("desktop switch passed\n", .{});
+    try send(w, 4);
+    for (0..100) |_| {
+        if ((IsWindow(first) != 0) != (IsWindow(second) != 0)) break;
+        Sleep(50);
+    } else return error.DeleteFailed;
+    const remaining = if (IsWindow(first) != 0) first else second;
+    try send(w, 5);
+    try visible(first, second, 0);
+    try send(w, 7);
+    for (0..100) |_| {
+        if (IsWindow(w) == 0) break;
+        Sleep(50);
+    } else return error.ExitFailed;
+    if (!(try rio.wait(init.io)).success()) return error.RioFailed;
+    if (IsWindowVisible(remaining) == 0 or IsWindowVisible(outsider) == 0) return error.ExitRestoreFailed;
+    std.debug.print("isolation, delete and exit restore passed\n", .{});
+}

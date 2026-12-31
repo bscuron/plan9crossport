@@ -21,15 +21,18 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
 
     def run(executable, args, data=b"", status=0, output=b""):
         nonlocal checks
-        result = subprocess.run([*runner, str(executable), *args], cwd=cwd, env=env,
+        print(executable.name, *args, flush=True)
+        working = prefix / "bin" if executable.name in ("rio-test.exe", "rio-term.exe") else cwd
+        result = subprocess.run([*runner, str(executable), *args], cwd=working, env=env,
                                 input=data, capture_output=True, timeout=90)
         if result.returncode != status or (output is not None and result.stdout != output):
             raise RuntimeError(
                 f"{executable.name} {args!r}: expected exit {status}, got {result.returncode}, "
-                f"stdout {result.stdout[:200]!r}, stderr {result.stderr[-1000:]!r}")
+                f"stdout {result.stdout[:200]!r}, stderr {result.stderr[:2400]!r}")
         checks += 1
         return result
 
+    run(nine, ["rio", "-version"])
     raw = bytes(range(256)) * 257 + b"\x1a\x00\r\n"
     filename = "Plan 9 α 日本語.txt"
     (cwd / filename).write_bytes(raw)
@@ -38,10 +41,9 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["cat", filename], output=raw)
     run(nine, ["cleanname", "C:/foo/../bar"], output=b"C:/bar\n")
     run(nine, ["test", "1", "=", "2"], status=1)
-    run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
-    run(nine, ["cp", filename, "copied data"])
+    run(nine, ["tee", "copied data"], raw, output=raw)
     if (cwd / "copied data").read_bytes() != raw:
-        raise RuntimeError("cp changed binary data")
+        raise RuntimeError("tee changed binary data")
     run(prefix / "bin" / ("cat" + ext), ["copied data"], output=raw)
     run(nine, ["rm", "copied data"])
     if (cwd / "copied data").exists():
@@ -64,12 +66,18 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     expected = (packet(1, 15, b"") + packet(2, 19, b"") + packet(3, 17, counted(text))
                 + packet(4, 23, struct.pack(">I", len(commands))) + packet(5, 21, counted(pixels)))
     run(nine, ["devdraw"], request, output=expected)
+    run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
+    run(nine, ["rc", "-c", "cat | cat | cat"], raw, output=raw)
     print(f"{checks} command checks passed", flush=True)
     if desktop:
+        for name in ("rio-test.exe", "rio-term.exe"):
+            result = run(prefix / name, ["rio.exe"], output=None)
+            sys.stderr.buffer.write(result.stderr)
+        print("Rio desktop tests passed", flush=True)
         result = run(prefix / "window-test.exe", [], output=None)
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)
-        print("Desktop test executable passed")
+        print("Desktop test executable passed", flush=True)
 
 
 def main():
@@ -95,8 +103,11 @@ def main():
         cwd.mkdir()
         if wine:
             env.update(WINEPREFIX=str(cwd.parent / "prefix"), WINEDEBUG="-all",
-                       WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=")
+                       WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,winedbg.exe=")
         try:
+            if wine:
+                subprocess.run([binary, "wineboot", "-i"], env=env, timeout=90, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             exercise(args.prefix.resolve(), runner, env, cwd, not args.host, args.desktop)
         finally:
             server = shutil.which("wineserver") if wine else None

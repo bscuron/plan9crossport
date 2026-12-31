@@ -25,7 +25,7 @@ through GDI and uses the Win32 message queue for input. Client sizes are
 fixed except in `9term`, `paint` and image and document viewers.
 Graphical devdraw exchanges Unicode text with the
 X11, macOS and Windows clipboards.
-Windows builds have been cross-compiled only. Without `NAMESPACE`,
+Windows builds have passed selected Wine tests. Native Windows validation is pending. Without `NAMESPACE`,
 graphical Acme on Windows runs without its 9P service. Windows terminal
 snapshots use a Unix-domain socket in `NAMESPACE` or `%LOCALAPPDATA%\Temp`. `9term` uses
 a Unix PTY or Windows ConPTY. Resizing `9term` updates the PTY rows and columns.
@@ -694,7 +694,11 @@ and `tests/windows.py`, then run `py -3 tests/windows.py zig-out/windows --deskt
 Run `python3 tests/windows.py --host zig-out` for a native Unix control.
 The shared fixtures cover binary pipes, Unicode paths, arguments, file
 effects, exit status, rc subprocesses and offscreen devdraw. The desktop
-test adds GDI readback, input and window resizing. Keep Wine results
+test adds GDI readback, input and window resizing. It sends Win32 menu commands
+to a private rio process and verifies tiling, focus, hiding, restoration,
+desktop switching, client deletion and cleanup on exit. An independent
+window must remain visible in its original position. A second run opensnthe default 9term and types a conditional exit command into cmd.exe.nMouse-driven menu
+selection and interactive border drags still need testing. Keep Wine results
 separate from native Windows validation.
 
 On a Windows desktop, run `zig test src/win32_smoke.zig -luser32 -lgdi32`

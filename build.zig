@@ -30,6 +30,17 @@ pub fn build(b: *std.Build) void {
         const smoke = b.addTest(.{ .root_module = desktop });
         const windows_tests = b.step("windows-tests", "Install Windows binaries and the desktop test without running them");
         windows_tests.dependOn(b.getInstallStep());
+        inline for (.{ .{ "rio-test", "src/rio_smoke.zig" }, .{ "rio-term", "src/rio_term_smoke.zig" } }) |spec| {
+            const controller = b.createModule(.{
+                .root_source_file = b.path(spec[1]),
+                .target = target,
+                .optimize = optimize,
+            });
+            controller.linkSystemLibrary("user32", .{});
+            controller.linkSystemLibrary("gdi32", .{});
+            const test_exe = b.addExecutable(.{ .name = spec[0], .root_module = controller });
+            windows_tests.dependOn(&b.addInstallFile(test_exe.getEmittedBin(), spec[0] ++ ".exe").step);
+        }
         windows_tests.dependOn(&b.addInstallFile(smoke.getEmittedBin(), "window-test.exe").step);
     }
     if (target.result.os.tag == .macos) {
