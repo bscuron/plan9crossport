@@ -426,6 +426,14 @@ compare grap -l
     printf 'p1\ns10\nf1\nx X PI:720:0:4320:600:%s:1i,2i,0,0:ltoa90\n' "$tmp/lines" > "$tmp/input"
     compare tr2post
 )
+compare primes
+compare primes -1
+compare primes 3 1
+compare primes 0 16500
+compare primes 230
+compare primes 241.5 248
+compare primes 1e4 10100
+compare primes 0 1e17
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1

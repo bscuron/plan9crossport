@@ -209,6 +209,7 @@ are separate processes and require an installation of their own.
 | `pic [files ...]` and `svgpic [files ...]` | Render .PS diagrams for troff or SVG |
 | `scat [directory]` | Look up planets, query optional .scat catalogs, and display sky charts or write them as Plan 9 images |
 | `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
+| `primes starting [ending]` | Print the next prime or all primes in an inclusive interval |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
 | `unicode [-nt] arg ...` | Convert characters, hexadecimal rune values and ranges |

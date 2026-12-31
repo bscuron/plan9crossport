@@ -184,6 +184,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .route => return @import("map/route.zig").run(args, out),
         .dc => return @import("dc.zig").run(io, alloc, env, args, out),
         .cal => return @import("calendar.zig").cal(io, env.get("timezone"), args, out),
+        .primes => return @import("primes.zig").run(args, out),
         .seq => return @import("seq.zig").run(args, out),
         .ascii => return @import("ascii.zig").run(args, out),
         .unicode => return @import("text.zig").unicode(args, out),
