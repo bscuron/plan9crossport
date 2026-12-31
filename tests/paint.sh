@@ -88,6 +88,20 @@ static int liveplot(Display *d, Window w, int idle){
     XSync(d,False);
     return 0;
 }
+static int liveproof(Display *d,Window w,int second){
+    for(int i=0;i<100;i++){
+        XImage *im=XGetImage(d,w,0,0,20,30,AllPlanes,ZPixmap);
+        int ok=XGetPixel(im,5,second ? 20:10)==0 && XGetPixel(im,5,second ? 10:20)==0xffffff;
+        XDestroyImage(im);
+        if(ok){
+            key(d,w,second ? 'q':0xff0d);
+            XSync(d,False);
+            return 0;
+        }
+        usleep(25000);
+    }
+    return 1;
+}
 static int proofcheck(Display *d,Window w){
     key(d,w,'p');
     key(d,w,'7');
@@ -218,6 +232,7 @@ int main(int argc, char **argv){
             }
             if(s && argc==3 && !strcmp(s,"plot")) return liveplot(d,w,!strcmp(argv[2],"idle"));
             if(s && argc==2 && !strcmp(s,"plot")) return plotcheck(d,w);
+            if(s && argc==3 && !strcmp(s,"proof")) return liveproof(d,w,!strcmp(argv[2],"second"));
             if(s && argc==2 && !strcmp(s,"proof")) return proofcheck(d,w);
             if(s && argc==2 && !strcmp(s,"ico")){
                 menu(d,w,3,0);
@@ -365,6 +380,23 @@ with tempfile.TemporaryDirectory() as tmp:
         rest,_=p.communicate(program[split:],timeout=4)
         assert p.returncode==0 and first+rest==expected
     finally:
+        if p.poll() is None: p.kill()
+        p.wait()
+    # Request the next page before its header arrives, then quit from
+    # the second page with the writer still open on a partial command.
+    p=subprocess.Popen(command,env=dict(env,PLAN9_DISPLAY="x11"),stdin=subprocess.PIPE)
+    try:
+        first,second=program.split(b"p7\n")
+        p.stdin.write(first)
+        p.stdin.flush()
+        subprocess.run([sys.argv[2],"proof","first"],check=True,timeout=5)
+        time.sleep(.1)
+        p.stdin.write(b"p7\n"+second.split(b"p9")[0]+b"H")
+        p.stdin.flush()
+        subprocess.run([sys.argv[2],"proof","second"],check=True,timeout=5)
+        assert p.wait(timeout=4)==0
+    finally:
+        p.stdin.close()
         if p.poll() is None: p.kill()
         p.wait()
     # Keep input open during resize and quit. In double-buffered mode the
