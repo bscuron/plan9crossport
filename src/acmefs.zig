@@ -614,6 +614,8 @@ const View = struct {
     target: Image,
     focus: u32 = 1,
     anchor: ?usize = null,
+    last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
+    chord: bool = false,
     buttons: u32 = 0,
     clip: @import("clipboard.zig") = .{},
 
@@ -1190,6 +1192,7 @@ const View = struct {
         try w.replace(v.host, where, converted.items);
     }
     fn key(v: *View, k: u32) !void {
+        v.last_click = null;
         const w = try v.current();
         v.warning = "";
         if (v.prompt != .none) return v.editPath(w, k);
@@ -1297,12 +1300,58 @@ const View = struct {
         const end = v.slot(i, w).max.y + @as(i32, @intFromBool(s.active + 1 < s.len));
         adjust(&above.weight, &w.weight, end - start, m.y - start - drag.offset, 2 * v.top);
     }
-    fn mouse(v: *View, m: XWindow.Mouse) !void {
+    fn word(c: u8) bool {
+        return c >= 128 or std.ascii.isAlphanumeric(c) or c == '_';
+    }
+    fn doubleClick(text: Str, at: usize) Range {
+        var lo = at;
+        var hi = at;
+        const before = if (at > 0) text[at - 1] else '\n';
+        const after = if (at < text.len) text[at] else '\n';
+        for ("({[<\n'\"\x60", ")}]>\n'\"\x60") |open, close| {
+            var depth: usize = 1;
+            if (open == before) {
+                while (hi < text.len) : (hi += 1) {
+                    if (text[hi] == close) depth -= 1 else if (text[hi] == open) depth += 1;
+                    if (depth == 0) break;
+                }
+                if (close == '\n' and hi < text.len) hi += 1;
+                if (depth == 0 or close == '\n') return .{ .start = lo, .end = hi };
+                hi = at;
+            }
+            if (close == after or (close == '\n' and std.mem.startsWith(u8, text[at..], "\r\n"))) {
+                while (lo > 0) {
+                    lo -= 1;
+                    if (text[lo] == open) depth -= 1 else if (text[lo] == close) depth += 1;
+                    if (depth == 0) {
+                        lo += 1;
+                        break;
+                    }
+                }
+                if (close == '\n') hi = cursorRight(text, at);
+                if (depth == 0 or close == '\n') return .{ .start = lo, .end = hi };
+                lo = at;
+            }
+        }
+        while (lo > 0 and word(text[lo - 1])) lo -= 1;
+        while (hi < text.len and word(text[hi])) hi += 1;
+        return .{ .start = lo, .end = hi };
+    }
+    fn mouse(v: *View, event: XWindow.Mouse) !void {
+        var m = event;
+        if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
         if (pressed != 0) v.prompt = .none;
         if (m.buttons & 1 == 0) v.anchor = null;
         if (v.drag != null) return v.dragTag(m);
+        if (m.buttons == 0) v.chord = false;
+        if (m.buttons & 1 != 0 and pressed & 6 != 0 and v.anchor != null) {
+            v.chord = true;
+            return v.key(if (pressed & 2 != 0) @as(u32, 24) else 22);
+        }
+        if (v.chord) return;
+        if (pressed & ~@as(u32, 1) != 0) v.last_click = null;
         const i = v.hitColumn(m.x);
         if (pressed != 0 and m.y >= v.top) {
             if (v.paneWindow(i, m.y)) |pane_window| v.activate(pane_window.id) else {
@@ -1318,7 +1367,7 @@ const View = struct {
             const rect = v.area(i, band, w);
             if (band != .row and pressed & 1 != 0 and m.x < rect.min.x + 12) {
                 v.drag = .{ .band = band, .id = w.id, .offset = if (band == .column) m.x - rect.min.x else m.y - rect.min.y };
-            } else if (pressed & 2 != 0 or (pressed & 1 != 0 and m.primary == 2)) {
+            } else if (pressed & 2 != 0) {
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
             }
             return;
@@ -1363,6 +1412,16 @@ const View = struct {
                     v.warning = @errorName(err);
                 };
                 return;
+            }
+            if (pressed & 1 != 0) {
+                if (v.last_click) |click| if (click.id == w.id and click.pos == pos and m.time -% click.time < 500) {
+                    v.last_click = null;
+                    w.dot = doubleClick(text, pos);
+                    v.anchor = w.dot.start;
+                    v.chord = true;
+                    return;
+                };
+                v.last_click = .{ .id = w.id, .pos = pos, .time = m.time };
             }
             const anchor = @min(text.len, v.anchor orelse pos);
             v.anchor = anchor;
@@ -1793,4 +1852,31 @@ test "Acme mouse events expand Unicode commands and replay client replies only o
     try t.expectEqual("λμ Font ".len, w.dot.start);
     try t.expectEqual(0, w.events.items.len);
     try t.expectEqual(0, h.replies.items.len);
+}
+
+test "Acme double-click selection and button chords use the active buffer and detached clipboard" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    const text = "x λabc (x(y)z)\r\nsecond\n";
+    try w.replace(&h, zero, text);
+    const nested = View.doubleClick(text, "x λabc (".len);
+    try t.expectEqualStrings("x(y)z", text[nested.start..nested.end]);
+    const line = View.doubleClick(text, "x λabc (x(y)z)".len);
+    try t.expectEqualStrings("x λabc (x(y)z)\r\n", text[line.start..line.end]);
+    const x = View.gutter + try font.stringWidth("x λa") + 1;
+    const y = 3 * v.top + 1;
+    for ([_]u32{ 1, 0, 1, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(10 * i) });
+    try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.body.items);
+    try t.expectEqualStrings("λabc", try v.clip.read(a));
+    const insert = View.gutter + try font.stringWidth("x ") + 1;
+    for ([_]u32{ 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(100 + 10 * i) });
+    try t.expectEqualStrings(text, w.body.items);
 }
