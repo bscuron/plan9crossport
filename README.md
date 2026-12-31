@@ -254,7 +254,7 @@ are separate processes and require an installation of their own.
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
-| `acme [-f font] [-F alternate] [files ...]` | Edit files in stacked windows and resizable columns and serve window files over 9P when a namespace is available. Drag a tag square to resize a column or file pane, or move a file across columns. Middle-click Newcol to split, Put or Get to save or reload, or Font to switch typefaces. Ctrl-N creates a buffer, Ctrl-W cycles buffers, Ctrl-O opens and Ctrl-S saves. For a new buffer enter a path and press Enter, or Escape to cancel. Right-click a directory entry to open it, or a word in text to look it up. Use Ctrl-A/C/X/V to select all, copy, cut or paste and Ctrl-Z/Y to undo or redo. |
+| `acme [-a] [-f font] [-F alternate] [files ...]` | Edit files in stacked windows and resizable columns. Use -a for automatic indentation. New lines follow the first LF or CRLF in the file.and serve window files over 9P when a namespace is available. Drag a tag square to resize a column or file pane, or move a file across columns. Middle-click Newcol to split, Put or Get to save or reload, or Font to switch typefaces. Ctrl-N creates a buffer, Ctrl-W cycles buffers, Ctrl-O opens and Ctrl-S saves. For a new buffer enter a path and press Enter, or Escape to cancel. Right-click a directory entry to open it, or a word in text to look it up. Use Ctrl-A/C/X/V to select all, copy, cut or paste and Ctrl-Z/Y to undo or redo. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |
@@ -334,6 +334,7 @@ ask you to pick a window with the right button. Delete requests a normal
 application close. Restore a hidden window by choosing its title from the menu.
 The menu remembers your last selection. Drag a border with the right button
 to move the window, or with the left or middle button to resize it.
+A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel.
 
@@ -775,8 +776,27 @@ This uses its own authenticated Xvfb display and temporary Wine prefix.
 It captures the background, the right-button menu, two 9term windows
 created by sweeping rectangles, border moves and resizes, an independent
 Notepad window and the desktop after rio exits. The test types an rc list
-assignment and checks the redirected output from each terminal. Inspect
-the PNG files for visual regressions.
+assignment and checks the redirected output from each terminal.
+
+To compare the Windows build to an installed X11 plan9port, set `PLAN9`
+to its installation root. Use a fresh output directory for each run.
+
+```sh
+python3 tests/rio-reference.py zig-out/reference
+python3 tests/rio-visual.py zig-out/windows zig-out/windows-shots
+python3 tests/rio-compare.py zig-out/reference zig-out/windows-shots zig-out/rio.html
+```
+
+Open `zig-out/rio.html` for side-by-side and difference views of 15 stages.
+The report includes the RGB mismatch count and bounding box at each step.
+Pass `--exact` to fail on any difference. Fonts and X11 settings can affect
+the result. Both scripts use private 1280×800 Xvfb sessions and verify
+interactive rc output. The reference script runs the installed rio with
+`-term '9term -w rc -i'` and records xshove coordinates in `geometry.json`.
+It opens New from the background because X11 9term handles button three
+itself. The Windows test also opens New in terminal text. Hardware pointers
+are excluded from these images. The Win32 smoke test checks the cursor
+handle separately.
 
 For command tests alone run `python3 tests/windows.py zig-out/windows`.
 To exercise the same files on a Windows desktop, copy the installation
