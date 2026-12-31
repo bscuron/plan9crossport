@@ -386,6 +386,16 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (eq(arg, "-help") or eq(arg, "--help")) {
+            std.debug.print("usage: rio [-term command] [-virtuals count] [exit | restart]\n", .{});
+            if (@import("builtin").os.tag == .windows) std.debug.print(
+                "rio manages regular windows on this desktop, including already open applications.\n" ++
+                "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
+                "On a border, drag with left or middle to resize, right to move.\n" ++
+                "Run 'rio restart' to switch to the first desktop and tile windows.\n" ++
+                "Run 'rio exit' or press Q with the desktop focused to restore windows and quit.\n", .{});
+            return 0;
+        }
         if (eq(arg, "-version")) {
             std.debug.print("rio version 1.0, Copyright (c) 1994-1996 David Hogan, (c) 2004 Russ Cox\n", .{});
             return 0;
