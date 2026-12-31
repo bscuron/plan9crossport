@@ -33,10 +33,6 @@ class Image:
     def color(self, x, y):
         return self.row(x, y, 1).hex()
 
-    def ink(self, x, y, width, height):
-        # Count dark pixels inside a white 9term text area.
-        return sum(self.row(x, i, width).count(b"\0\0\0") for i in range(y, y + height))
-
 
 class Screen:
     def __init__(self, env, output):
@@ -60,12 +56,20 @@ class Screen:
         time.sleep(.2)
 
     def type(self, chars):
+        self.x.XKeycodeToKeysym.restype = C.c_ulong
+        shift = self.x.XKeysymToKeycode(self.display, C.c_ulong(0xffe1))
         for c in chars:
-            code = self.x.XKeysymToKeycode(self.display, C.c_ulong(0xff0d if c == "\n" else ord(c)))
+            symbol = 0xff0d if c == "\n" else ord(c)
+            code = self.x.XKeysymToKeycode(self.display, C.c_ulong(symbol))
             if not code:
                 raise RuntimeError("No keycode for " + repr(c))
+            shifted = self.x.XKeycodeToKeysym(self.display, code, 0) != symbol
+            if shifted:
+                self.xt.XTestFakeKeyEvent(self.display, shift, 1, C.c_ulong(5))
             for state in (1, 0):
                 self.xt.XTestFakeKeyEvent(self.display, code, state, C.c_ulong(10))
+            if shifted:
+                self.xt.XTestFakeKeyEvent(self.display, shift, 0, C.c_ulong(5))
         self.x.XSync(self.display, 0)
         time.sleep(.5)
 
@@ -118,11 +122,24 @@ def exercise(screen, rio, env, wine):
         screen.move(x + 200, y + 180)
         screen.button(1, True)
         screen.button(1, False)
-        screen.type("echo " + label + "\n")
+        # Echo the same rc list through file redirection and to the terminal.
+        screen.type(f"x=(rio {label}); echo $x>{label}.txt; echo $x\n")
+        output = cwd / (label + ".txt")
+        for _ in range(30):
+            expanded = output.is_file() and output.read_bytes() == f"rio {label}\n".encode()
+            if expanded:
+                break
+            time.sleep(.1)
         shot = screen.snapshot("04-pair" if i else "03-first")
         check(shot.color(x + 200, y + 180) == "ffffff", "Missing 9term text area")
-        check(shot.ink(x + 20, y + 56, 480, 45) > 20, "Missing shell reply after echo " + label)
+        check(expanded, "rc list expansion failed in " + label + " terminal")
         check(shot.color(x + 200, y + 1) != "4d4d4d", "Missing rio border")
+    screen.move(632, 340)
+    screen.button(3, True)
+    overlay = screen.snapshot("04-menu-over-terminals")
+    check(overlay.color(594, 340) == "448844", "Menu hidden behind 9term")
+    screen.move(640, 510)
+    screen.button(3, False)
     # Start a GUI app independently of rio, then verify that rio releases it.
     note = sp.Popen([wine, "notepad"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     time.sleep(1)
@@ -141,8 +158,8 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     rio = (args.prefix / "bin" / "rio.exe").resolve()
-    if not rio.is_file() or not (rio.parent / "9.exe").is_file():
-        parser.error("Expected installed bin/rio.exe and bin/9.exe")
+    if not all((rio.parent / name).is_file() for name in ("rio.exe", "9.exe", "echo.exe")):
+        parser.error("Expected installed rio.exe, 9.exe and echo.exe in bin")
     wine = shutil.which("wine") or shutil.which("wine64")
     if not wine or not shutil.which("wineserver"):
         parser.error("Wine is required")
