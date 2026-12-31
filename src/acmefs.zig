@@ -1916,7 +1916,8 @@ const View = struct {
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
-    last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
+    click_time: ?u32 = null,
+    last_click: ?struct { id: u32, pos: usize, time: u32, tag: bool, header: ?usize } = null,
     chord: bool = false,
     chord_op: u32 = 0,
     chord_change: ?struct { id: u32, generation: u64 } = null,
@@ -2348,6 +2349,7 @@ const View = struct {
                 v.header = index;
                 v.selection_header = index;
                 tagstate.dot = .{ .start = @min(v.cursor, v.tag_anchor), .end = @max(v.cursor, v.tag_anchor) };
+                v.tagDoubleClick(0, index, text, at, &tagstate.dot);
                 return;
             }
             if (v.buttons & 2 != 0) {
@@ -2486,6 +2488,7 @@ const View = struct {
                 v.selection_tag = true;
                 v.selection_header = null;
                 w.tag_dot = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
+                v.tagDoubleClick(w.id, null, commands, at, &w.tag_dot);
                 return;
             }
             if (v.sweep) |*sweep| {
@@ -4229,7 +4232,73 @@ const View = struct {
     fn word(c: u8) bool {
         return c >= 128 or std.ascii.isAlphanumeric(c) or c == '_';
     }
+    fn secondClick(v: *View, id: u32, is_tag: bool, header: ?usize, pos: usize) bool {
+        const time = v.click_time orelse return false;
+        if (v.last_click) |c| if (c.id == id and c.tag == is_tag and c.header == header and c.pos == pos and time -% c.time < 500) {
+            v.last_click = null;
+            return true;
+        };
+        v.last_click = .{ .id = id, .tag = is_tag, .header = header, .pos = pos, .time = time };
+        return false;
+    }
+    fn tagDoubleClick(v: *View, id: u32, header: ?usize, text: Str, at: usize, dot: *Range) void {
+        if (!v.secondClick(id, true, header, at)) return;
+        dot.* = doubleClick(text, at);
+        v.tag_anchor = dot.start;
+        v.cursor = dot.end;
+    }
+    // Acme counts opening and closing tags by depth, without comparing names.
+    fn htmlKind(markup: Str) i32 {
+        if (markup.len < 3) return 0;
+        if (markup[1] == '/') return -1;
+        return switch (markup[markup.len - 2]) {
+            '/', '!' => 0,
+            else => 1,
+        };
+    }
+    fn htmlSelection(text: Str, at: usize) ?Range {
+        var depth: i32 = 0;
+        if (at > 0 and text[at - 1] == '>') {
+            var i = std.mem.findScalarLast(u8, text[0..at], '<') orelse return null;
+            if (htmlKind(text[i..at]) == 1) {
+                depth = 1;
+                i = at;
+                while (std.mem.findScalarPos(u8, text, i, '<')) |open| {
+                    const end = (std.mem.findScalarPos(u8, text, open, '>') orelse break) + 1;
+                    depth += htmlKind(text[open..end]);
+                    if (depth == 0) return .{ .start = at, .end = open };
+                    i = end;
+                }
+            }
+        }
+        if (std.mem.startsWith(u8, text[at..], "</") and std.mem.findScalar(u8, text[at..], '>') != null) {
+            depth = 1;
+            var i = at;
+            while (std.mem.findScalarLast(u8, text[0..i], '>')) |close| {
+                i = std.mem.findScalarLast(u8, text[0..close], '<') orelse break;
+                depth -= htmlKind(text[i .. close + 1]);
+                if (depth == 0) return .{ .start = close + 1, .end = at };
+            }
+        }
+        return null;
+    }
+    fn guillemets(text: Str, at: usize, forward: bool) ?Range {
+        var depth: usize = 1;
+        var i = at;
+        while (if (forward) i < text.len else i > 0) {
+            const j = if (forward) cursorRight(text, i) else previous(text, i);
+            const c = text[@min(i, j)..@max(i, j)];
+            if (eq(c, if (forward) "«" else "»")) depth += 1;
+            if (eq(c, if (forward) "»" else "«")) depth -= 1;
+            if (depth == 0) return .{ .start = @min(i, at), .end = @max(i, at) };
+            i = j;
+        }
+        return null;
+    }
     fn doubleClick(text: Str, at: usize) Range {
+        if (htmlSelection(text, at)) |r| return r;
+        if (std.mem.endsWith(u8, text[0..at], "«")) if (guillemets(text, at, true)) |r| return r;
+        if (std.mem.startsWith(u8, text[at..], "»")) if (guillemets(text, at, false)) |r| return r;
         var lo = at;
         var hi = at;
         const before = if (at > 0) text[at - 1] else '\n';
@@ -4402,6 +4471,7 @@ const View = struct {
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
+        v.click_time = if (pressed == 1) m.time else null;
         if (pressed != 0) v.typed = null;
         v.buttons = m.buttons;
         v.shift = m.shift;
@@ -4503,14 +4573,12 @@ const View = struct {
                 v.selection_owner = w.id;
                 v.selection_tag = false;
                 v.selection_header = null;
-                if (v.last_click) |click| if (click.id == w.id and click.pos == pos and m.time -% click.time < 500) {
-                    v.last_click = null;
+                if (v.secondClick(w.id, false, null, pos)) {
                     w.dot = doubleClick(text, pos);
                     v.anchor = w.dot.start;
                     v.chord = true;
                     return;
-                };
-                v.last_click = .{ .id = w.id, .pos = pos, .time = m.time };
+                }
             }
             const anchor = @min(text.len, v.anchor orelse pos);
             v.anchor = anchor;
@@ -7480,4 +7548,14 @@ test "Acme delegated Send and argument chords reuse the completed local gesture"
     try w.write(&h, .event, "MX5 9\n");
     try v.replay();
     try t.expectEqualStrings("echo Sendecho\n", w.doc.body.items);
+}
+
+test "Acme selects nested markup and guillemets in either direction" {
+    for ([_]Str{ "<a>hey <b>yo</b><br/></a>", "«abc «xyz» def»" }, [_]Str{ "hey <b>yo</b><br/>", "abc «xyz» def" }) |text, content| {
+        const i = std.mem.find(u8, text, content).?;
+        for ([_]usize{ i, i + content.len }) |at| {
+            const r = View.doubleClick(text, at);
+            try std.testing.expectEqualStrings(content, text[r.start..r.end]);
+        }
+    }
 }
