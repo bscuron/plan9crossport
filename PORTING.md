@@ -41,7 +41,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 
 | Reference path or group | Files | Status |
 | --- | ---: | --- |
-| `.github` | 2 | Pending |
+| `.github` | 2 | Partial (native Zig CI for Linux, macOS and Windows with optional Windows desktop checks, weekly action updates. Hosted results pending) |
 | `acid` | 24 | Pending |
 | `bin/9` | 1 | Partial |
 | `bin/9.rc` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
