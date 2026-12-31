@@ -18,14 +18,16 @@ fn digit(c: u8) bool {
 const Lexer = struct {
     text: Str,
     a: Allocator,
+    digit_tail: ?Str = null,
+
     // Original bc recognizes a reserved word from its first two letters
     // and consumes the remaining lower-case suffix.
-    fn word(s: Str) Str {
+    fn word(s: Str) ?Str {
         if (s.len < 2) return s;
         for ([_]Str{ "print", "if", "while", "for", "sqrt", "return", "break", "define", "scale", "base", "ibase", "obase", "di", "auto", "length", "quit" }) |key| {
             if (eq(s[0..2], key[0..2])) return key;
         }
-        return s;
+        return null;
     }
     fn skip(l: *Lexer) !void {
         while (true) {
@@ -59,6 +61,7 @@ const Lexer = struct {
         }
     }
     fn next(l: *Lexer) !Str {
+        l.digit_tail = null;
         try l.skip();
         if (l.text.len == 0) return "";
         const text = l.text;
@@ -67,13 +70,20 @@ const Lexer = struct {
         if (c == '"') {
             i = (std.mem.findScalar(u8, text[1..], '"') orelse return error.Syntax) + 2;
         } else if (std.ascii.isLower(c)) {
+            if (i < text.len and std.ascii.isLower(text[i])) i += 1;
+            const name = word(text[0..i]) orelse {
+                // Unknown prefixes leave the second letter for the next parse.
+                l.text = text[1..];
+                return text[0..2];
+            };
             while (i < text.len and std.ascii.isLower(text[i])) i += 1;
             l.text = text[i..];
-            const name = word(text[0..i]);
             // quit terminates scanning even inside an unexecuted branch.
             if (eq(name, "quit")) return error.Quit;
             return name;
         } else if (digit(c) or c == '.' or c == '_') {
+            // An unexpected constant loses only its first DIGIT or DOT.
+            l.digit_tail = text[1..];
             return l.constant();
         } else if (text.len > 1 and ((text[1] == '=' and std.mem.findScalar(u8, "+-*/%^<>=!", c) != null) or (c == text[1] and (c == '+' or c == '-')))) i = 2;
         l.text = text[i..];
@@ -141,8 +151,14 @@ const Compiler = struct {
         return null;
     }
     fn primary(p: *Compiler) anyerror!Expr {
+        // Reject invalid primaries before fetching the next token, so
+        // syntax recovery resumes immediately after the offending token.
+        const t = p.token;
+        if (t.len == 0) return error.Syntax;
+        if (!digit(t[0]) and t[0] != '.' and t[0] != '_' and
+            !(t.len == 1 and (std.ascii.isLower(t[0]) or std.mem.findScalar(u8, "(-?~", t[0]) != null)) and
+            setting(t) == null and !eq(t, "sqrt") and !eq(t, "length")) return error.Syntax;
         const s = try p.take();
-        if (s.len == 0) return error.Syntax;
         if (eq(s, "(")) {
             const inner = try p.expr(1);
             try p.expect(")");
@@ -349,8 +365,9 @@ const Session = struct {
         if (s.compile_only) try s.machine.out.writeAll(code) else try s.machine.program(code);
         try s.machine.out.flush();
     }
-    fn compile(s: *Session, a: Allocator, text: Str) !void {
-        var p = Compiler{ .a = a, .lexer = .{ .text = text, .a = a }, .silent = s.silent, .next_reg = s.reserved };
+    fn compile(s: *Session, a: Allocator, text: *Str) !void {
+        var p = Compiler{ .a = a, .lexer = .{ .text = text.*, .a = a }, .silent = s.silent, .next_reg = s.reserved };
+        errdefer text.* = p.lexer.digit_tail orelse p.lexer.text;
         p.token = try p.lexer.next();
         while (p.token.len > 0) {
             if (try p.accept("define")) {
@@ -441,19 +458,27 @@ const Session = struct {
             if (s.state != .normal) continue;
             s.parens = 0;
             defer s.pending.clearRetainingCapacity();
-            defer _ = scratch.reset(.retain_capacity);
-            s.compile(a, s.pending.items) catch |err| switch (err) {
-                error.Quit => {
-                    s.quit = true;
-                    return;
-                },
-                error.Syntax => {
-                    try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ lineno, if (filename.len == 0) "<nil>" else filename }));
-                    continue;
-                },
-                else => return err,
-            };
-            if (c == '\n') lineno += 1;
+            // bc.y restarts yyparse after an error, retaining any suffix
+            // after the unexpected token, even on the same line.
+            var rest: Str = s.pending.items;
+            while (rest.len != 0) {
+                defer _ = scratch.reset(.retain_capacity);
+                const before = rest.len;
+                s.compile(a, &rest) catch |err| switch (err) {
+                    error.Quit => {
+                        s.quit = true;
+                        return;
+                    },
+                    error.Syntax => {
+                        try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ lineno, if (filename.len == 0) "<nil>" else filename }));
+                        if (rest.len >= before) break;
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (c == '\n') lineno += 1;
+                break;
+            }
         }
     }
     fn file(s: *Session, io: Io, path: Str) !void {
@@ -604,4 +629,37 @@ test "bc stacked assignments, quoted delimiters and lexical quit" {
     try s.source(&input, "");
     try t.expectEqualStrings("5\n3\n7\n{;/*quit*/\n}", out.written());
     try t.expect(s.quit);
+}
+
+test "bc syntax recovery retains same-line expressions and counts accepted newlines" {
+    const t = std.testing;
+    var input = Io.Reader.fixed("1<2\nabc\n3+\n1+*4\n1.2.3\n1 && 2\nx=+1\n1\r\n12\n");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine, .compile_only = true };
+    defer s.deinit();
+    try s.source(&input, "");
+    try t.expectEqualStrings(
+        \\c[syntax error:1, <nil>]pc
+        \\ 2 ps.
+        \\c[syntax error:2, <nil>]pc
+        \\c[syntax error:2, <nil>]pc
+        \\lcps.
+        \\c[syntax error:3, <nil>]pc
+        \\c[syntax error:3, <nil>]pc
+        \\ 4 ps.
+        \\c[syntax error:4, <nil>]pc
+        \\ 3 ps.
+        \\c[syntax error:5, <nil>]pc
+        \\c[syntax error:5, <nil>]pc
+        \\ 2 ps.
+        \\c[syntax error:6, <nil>]pc
+        \\ 1 ps.
+        \\c[syntax error:7, <nil>]pc
+        \\
+        \\ 12 ps.
+        \\
+    , out.written());
 }
