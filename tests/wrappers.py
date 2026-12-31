@@ -262,3 +262,69 @@ with tempfile.TemporaryDirectory() as home:
         ("l l", "a\tb\n.T&\nr r.\nc\td"),
     ]
     compare("tbl", data="".join(f".TS\n{spec}.\n{rows}\n.TE\n" for spec, rows in rules).encode())
+    compare("troff2html", data=b"""x T utf
+x res 720 1 1
+x font 1 R
+x font 2 I
+x font 3 CW
+x X html manhead SAMPLE 1
+H720
+f2
+cA
+x X html href page
+cB
+f1
+cC
+x X html /href
+cD
+n120 0
+H1044
+x X html <H4>
+f2
+cA
+x X html </H4>
+cB
+f1
+n120 0
+H720
+x X html manref start CP (1)
+f2
+cc
+cp
+f1
+c(
+c1
+c)
+c,
+x X html manref end CP (1)
+n120 0
+H720
+x X html href link
+f3
+cM
+x X html /href
+cN
+f1
+cO
+x X html manPP
+n120 0
+x X html <H4>
+x X html </H4>
+f2
+cA
+x X html <P>
+cB
+n120 0
+H720
+f1
+c`
+c`
+cA
+c'
+c'
+c,
+wc'
+f2
+c'
+n120 0
+""")

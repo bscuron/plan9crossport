@@ -208,82 +208,142 @@ fn escape(w: *Io.Writer, text: Str) !void {
     };
 }
 const Face = enum { normal, italic, mono };
+const Attribute = enum(u8) {
+    indent1 = 1,
+    indent2 = 2,
+    indent3 = 4,
+    heading = 8,
+    anchor = 16,
+    italic = 32,
+    mono = 64,
+};
 const Renderer = struct {
     a: Allocator,
     w: *Io.Writer,
     fonts: [11]Face = @splat(.normal),
     face: Face = .normal,
-    active: Face = .normal,
+    desired: u8 = 0,
+    active: u8 = 0,
+    target: Str = "",
+    stack: [7]Attribute = undefined,
+    depth: usize = 0,
     x: i64 = 0,
     start: bool = true,
     paragraph: bool = false,
     indent: u8 = 0,
     col: usize = 0,
-    pending_space: bool = false,
+    pending_space: ?u8 = null,
+    pending_quote: u21 = 0,
+
     page: Str = "",
     section: Str = "",
     debug: bool = false,
+    fn flushQuote(r: *Renderer) !void {
+        if (r.pending_quote == 0) return;
+        try r.w.print("&#{d};", .{r.pending_quote});
+        r.col += 1;
+        r.pending_quote = 0;
+    }
     fn newline(r: *Renderer) !void {
+        try r.flushQuote();
         try r.w.writeByte('\n');
         for (0..r.indent) |_| try r.w.writeAll("    ");
         r.col = 0;
     }
-    fn font(r: *Renderer, face: Face) !void {
-        if (r.active == face) return;
-        switch (r.active) {
-            .italic => try r.w.writeAll("</i>"),
-            .mono => try r.w.writeAll("</font></tt>"),
-            .normal => {},
-        }
-        switch (face) {
-            .italic => try r.w.writeAll("<i>"),
-            .mono => try r.w.writeAll("<tt><font size=+1>"),
-            .normal => {},
-        }
-        r.active = face;
+    fn style(r: *Renderer) u8 {
+        return r.desired | switch (r.face) {
+            .normal => @as(u8, 0),
+            .italic => @backingInt(Attribute.italic),
+            .mono => @backingInt(Attribute.mono),
+        };
     }
-    fn spaces(r: *Renderer) !void {
-        if (!r.pending_space) return;
+    fn toggle(r: *Renderer, tag: Attribute, opening: bool) !void {
+        switch (tag) {
+            .indent1, .indent2, .indent3 => {
+                if (!opening) r.indent -= 1;
+                try r.newline();
+                try r.w.writeAll(if (opening) "<table border=0 cellpadding=0 cellspacing=0><tr height=2><td><tr><td width=20><td>\n" else "</table>");
+                if (opening) r.indent += 1;
+                try r.newline();
+            },
+            .heading => try r.w.writeAll(if (opening) "<p><font size=+1><b>" else "</b></font>"),
+            .anchor => if (opening) {
+                try r.w.writeAll("<a href=\"");
+                try escape(r.w, r.target);
+                try r.w.writeAll("\">");
+            } else try r.w.writeAll("</a>"),
+            .italic => try r.w.writeAll(if (opening) "<i>" else "</i>"),
+            .mono => try r.w.writeAll(if (opening) "<tt><font size=+1>" else "</font></tt>"),
+        }
+    }
+
+    // An outer attribute can end while the inner one is still active.
+    // Close to the first change and reopen surviving tags in stack order.
+    fn apply(r: *Renderer, attrs: u8) !void {
+        if (attrs == r.active) return;
+        try r.flushQuote();
+        var first: usize = 0;
+        while (first < r.depth and attrs & @backingInt(r.stack[first]) != 0) first += 1;
+        const previous = r.depth;
+        while (r.depth > first) {
+            r.depth -= 1;
+            try r.toggle(r.stack[r.depth], false);
+        }
+        for (first..previous) |i| {
+            const tag = r.stack[i];
+            if (attrs & @backingInt(tag) == 0) continue;
+            try r.toggle(tag, true);
+            r.stack[r.depth] = tag;
+            r.depth += 1;
+        }
+        const added = attrs & ~r.active;
+        for (std.enums.values(Attribute)) |tag| {
+            if (added & @backingInt(tag) == 0) continue;
+            try r.toggle(tag, true);
+            r.stack[r.depth] = tag;
+            r.depth += 1;
+        }
+        r.active = attrs;
+    }
+    fn spaces(r: *Renderer, mask: u8) !void {
+        const pending = r.pending_space orelse return;
+        try r.flushQuote();
+        try r.apply(pending & mask);
         if (r.col > 60) try r.newline() else {
             try r.w.writeByte(' ');
             r.col += 1;
         }
-        r.pending_space = false;
-    }
-    fn indentation(r: *Renderer, n: u8) !void {
-        if (n == r.indent) return;
-        try r.font(.normal);
-        while (r.indent > n) {
-            r.indent -= 1;
-            try r.newline();
-            try r.w.writeAll("</table>");
-            try r.newline();
-        }
-        while (r.indent < n) {
-            try r.newline();
-            try r.w.writeAll("<table border=0 cellpadding=0 cellspacing=0><tr height=2><td><tr><td width=20><td>\n");
-            r.indent += 1;
-            try r.newline();
-        }
+        r.pending_space = null;
     }
     fn glyph(r: *Renderer, s: Str, special: bool) !void {
         r.paragraph = false;
         if (r.start) {
-            try r.indentation(@intCast(std.math.clamp(@divTrunc(r.x - 720 + 323, 324), 0, 3)));
+            const level: u3 = @intCast(std.math.clamp(@divTrunc(r.x - 720 + 323, 324), 0, 3));
+            r.desired = (r.desired & ~@as(u8, 7)) | ((@as(u8, 1) << level) - 1);
             r.start = false;
         }
         const entity = find(if (special) &specials else &entities, s);
-        if (entity == null and r.face != r.active) try r.font(.normal);
-        try r.spaces();
-        try r.font(r.face);
+        try r.spaces(if (entity != null or special) 255 else r.style());
+        try r.apply(r.style());
+        if (entity != null or special) try r.flushQuote();
         if (entity) |e| return r.w.writeAll(e);
         if (special) return escape(r.w, s);
         const c = utf.decode(s).?.value;
-        const translated: u21 = if (r.face == .mono) (if (c == '-') @as(u21, 0x2212) else c) else switch (c) {
+        if (c == ')') r.desired &= ~@backingInt(Attribute.anchor);
+        var translated: u21 = if (r.face == .mono) (if (c == '-') @as(u21, 0x2212) else c) else switch (c) {
             0x60 => 0x2018,
             0x27 => 0x2019,
             else => c,
         };
+        if (translated == 0x2018 or translated == 0x2019) {
+            if (r.pending_quote != translated) {
+                try r.flushQuote();
+                r.pending_quote = translated;
+                return;
+            }
+            translated += 4;
+            r.pending_quote = 0;
+        } else try r.flushQuote();
         if (translated >= 128) try r.w.print("&#{d};", .{translated}) else try r.w.writeByte(@intCast(translated));
         r.col += 1;
     }
@@ -307,37 +367,41 @@ const Renderer = struct {
                 r.section = words.next() orelse "";
                 return;
             }
-            try r.spaces();
-            try r.font(.normal);
+            const heading = @backingInt(Attribute.heading);
+            const anchor = @backingInt(Attribute.anchor);
             if (eq(op, "manPP")) {
+                try r.spaces(255);
                 r.paragraph = true;
                 try r.newline();
                 try r.w.writeAll("<table border=0 cellpadding=0 cellspacing=0><tr height=5><td></table>");
                 try r.newline();
-            }
-            if (eq(op, "<P>")) {
+            } else if (eq(op, "<P>")) {
                 r.paragraph = true;
-                try r.w.writeAll(" <P>");
-            }
-            if (eq(op, "<H4>")) try r.w.writeAll("<p><font size=+1><b>");
-            if (eq(op, "</H4>")) try r.w.writeAll("</b></font>");
-            if (eq(op, "href")) {
-                const target = words.next() orelse return;
-                try r.w.writeAll("<a href=\"");
-                try escape(r.w, target);
-                try r.w.writeAll("\">");
-            }
-            if (eq(op, "/href")) try r.w.writeAll("</a>");
-            if (eq(op, "manref")) {
+                try r.spaces(r.desired);
+                r.pending_space = r.desired;
+                try r.spaces(255);
+                try r.apply(r.style());
+                try r.flushQuote();
+                try r.w.writeAll("<P>");
+            } else if (eq(op, "<H4>")) {
+                r.desired |= heading;
+            } else if (eq(op, "</H4>")) {
+                r.desired &= ~heading;
+            } else if (eq(op, "href")) {
+                r.target = words.next() orelse return;
+                r.desired |= anchor;
+            } else if (eq(op, "/href")) {
+                r.desired &= ~anchor;
+            } else if (eq(op, "manref")) {
                 const kind = words.next() orelse return;
                 const page = words.next() orelse return;
                 const section = words.next() orelse return;
                 if (section.len < 3 or section[0] != '(' or !std.ascii.isDigit(section[1])) return;
+                if (section[2] != ')' and !(section.len >= 4 and std.ascii.isAlphabetic(section[2]) and section[3] == ')')) return;
                 if (eq(kind, "start")) {
-                    try r.w.print("<a href=\"../man{c}/", .{section[1]});
-                    try escape(r.w, try std.ascii.allocLowerString(r.a, page));
-                    try r.w.writeAll(".html\">");
-                } else if (eq(kind, "end")) try r.w.writeAll("</a>");
+                    r.target = try std.fmt.allocPrint(r.a, "../man{c}/{s}.html", .{ section[1], try std.ascii.allocLowerString(r.a, page) });
+                    r.desired |= anchor;
+                } else if (eq(kind, "end")) r.desired &= ~anchor;
             }
         }
     }
@@ -356,12 +420,14 @@ const Renderer = struct {
                     'D', '#' => break,
                     ' ' => {},
                     'w' => {
-                        try r.spaces();
-                        r.pending_space = true;
+                        try r.spaces(r.style());
+                        r.pending_space = r.style();
                     },
                     'n' => {
-                        try r.spaces();
+                        try r.spaces(255);
+                        try r.apply(r.style());
                         r.start = true;
+                        try r.flushQuote();
                         if (!r.paragraph and r.x < 19 * 720) try r.w.writeAll("<br>");
                         try r.newline();
                         break;
@@ -390,7 +456,9 @@ const Renderer = struct {
                             'h' => {
                                 if (!r.start and v > 144) {
                                     if (v > 20000) return error.InvalidMotion;
-                                    try r.spaces();
+                                    try r.spaces(255);
+                                    try r.apply(r.style());
+                                    try r.flushQuote();
                                     for (0..@as(usize, @intCast(@divTrunc(v + 71, 72)))) |_| try r.w.writeAll("&nbsp;");
                                 }
                                 r.x += v;
@@ -406,9 +474,9 @@ const Renderer = struct {
                 }
             }
         }
-        try r.spaces();
-        try r.font(.normal);
-        try r.indentation(0);
+        try r.spaces(255);
+        try r.apply(0);
+        r.desired = 0;
         try r.newline();
     }
     fn header(r: *Renderer, w: *Io.Writer, title: Str) !void {
@@ -488,4 +556,12 @@ test "compact motions, mounted fonts and HTML entities" {
     var r = Renderer{ .a = std.testing.allocator, .w = &w };
     try r.process("x font 2 I\nH720\ncA\n40<wf2\n60bc&n120 0\n");
     try std.testing.expectEqualStrings("A&lt; <i>b&amp;<br>\n</i>\n", w.buffered());
+}
+
+test "closing an outer font restores an inner link before further text" {
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var r = Renderer{ .a = std.testing.allocator, .w = &w };
+    try r.process("x font 1 R\nx font 2 I\nH720\nf2\ncA\nx X html href page\ncB\nf1\ncC\nx X html /href\ncD\n");
+    try std.testing.expectEqualStrings("<i>A<a href=\"page\">B</a></i><a href=\"page\">C</a>D\n", w.buffered());
 }
