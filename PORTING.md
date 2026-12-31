@@ -144,7 +144,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/basename.c` | 1 | Ported (directory and suffix handling, Plan 9 separators and usage compared on OpenBSD, [native Linux, macOS and Windows tests](https://github.com/bscuron/plan9crossport/actions/runs/53052115850) passed) |
 | `src/cmd/bc.y` | 1 | Partial (array arguments, local arrays, stacked assignments, lexical quit, abbreviated keywords, constants spanning comments and escapes, continuous input across files and stdin, same-line and nested error recovery, including control blocks cut off at EOF. Quoting and cross-file error locations may differ) |
 | `src/cmd/bzip2` | 36 | Implemented bzip2 and bunzip2, adaptive Huffman tables, legacy randomized blocks and checksum verification. Upstream accepts -D silently |
-| `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
+| `src/cmd/cal.c` | 1 | Partial (signed 32-bit decimal arguments, month aliases, the 1752 transition, year formatting and diagnostics compared on OpenBSD. Uses GMT without local timezone data) |
 | `src/cmd/calendar.c` | 1 | Partial (matches Brdline limits, embedded NUL handling, numeric prefixes and missing-file diagnostics. Timezone limitations as for date) |
 | `src/cmd/cat.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/cb` | 5 | Partial (strict and joined layout, nested control flow, array initializers, labels, comments, long operators and folding compared with plan9port. Deep initializers, typedefs and whitespace edge cases remain) |

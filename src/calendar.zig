@@ -41,12 +41,21 @@ pub const Zone = struct {
     }
 };
 
-fn monthNumber(s: Str) usize {
-    if (std.mem.eql(u8, s, "sept")) return 9;
+// cal.c uses a negative dictionary value for month names. It builds
+// numeric arguments one decimal digit at a time in a 32-bit int.
+fn calNumber(s: Str) i32 {
+    if (std.mem.eql(u8, s, "sept")) return -9;
     for (months, 1..) |name, n| {
-        if ((s.len == 3 or s.len == name.len) and std.ascii.isLower(s[0]) and std.ascii.eqlIgnoreCase(s, name[0..s.len]) and std.mem.eql(u8, s[1..], name[1..s.len])) return n;
+        if ((s.len == 3 or s.len == name.len) and
+            s[0] == std.ascii.toLower(name[0]) and std.mem.eql(u8, s[1..], name[1..s.len]))
+            return -@as(i32, @intCast(n));
     }
-    return numeric(s);
+    var value: i32 = 0;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return 0;
+        value = value *% 10 +% (c - '0');
+    }
+    return value;
 }
 
 fn numeric(s: Str) usize {
@@ -91,9 +100,12 @@ pub fn cal(io: Io, zone_path: ?Str, args: Args, out: *Io.Writer) !u8 {
         std.debug.print("usage: cal [month] [year]\n", .{});
         return 1;
     }
-    var month: usize = if (args.len == 0) 0 else monthNumber(args[0]);
+    const first = if (args.len == 0) 0 else calNumber(args[0]);
+    var month: usize = @abs(first);
     const whole = args.len == 1 and (month == 0 or month > 12);
-    const year: usize = if (args.len == 2 or whole) numeric(args[args.len - 1]) else blk: {
+    const year: usize = if (args.len == 2 or whole)
+        @intCast(@max(0, if (whole) first else calNumber(args[1])))
+    else blk: {
         const now = Io.Timestamp.now(io, .real).toSeconds();
         const civil = Civil.fromSeconds(now, Zone.local(io, zone_path, now));
         if (args.len == 0) month = civil.month;
@@ -116,6 +128,24 @@ pub fn cal(io: Io, zone_path: ?Str, args: Args, out: *Io.Writer) !u8 {
         try quarter(out, year, month - 1, 1);
     }
     return 0;
+}
+
+test "cal treats month names and decimal arguments as signed 32-bit values" {
+    const t = std.testing;
+    try t.expectEqual(-9, calNumber("sept"));
+    try t.expectEqual(0, calNumber("September"));
+    try t.expectEqual(10, calNumber("010"));
+    try t.expectEqual(0, calNumber("0x10"));
+    try t.expectEqual(-1, calNumber("4294967295"));
+    try t.expectEqual(2024, calNumber("4294969320"));
+    try t.expectEqual(1, calNumber("18446744073709551617"));
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try t.expectEqual(0, try cal(t.io, null, &.{ "4294967295", "4294969320" }, &out));
+    try t.expect(std.mem.startsWith(u8, out.buffered(), "   January 2024\n"));
+    out.end = 0;
+    try t.expectEqual(1, try cal(t.io, null, &.{ "jan", "4294967295" }, &out));
+    try t.expectEqualStrings("cal: bad argument\n", out.buffered());
 }
 
 test "calendar skips eleven days at the change to Gregorian dates" {
