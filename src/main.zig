@@ -466,8 +466,8 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
         } else Io.File.stdin();
         defer if (name != null) file.close(io);
         var count: Counter = .{};
-        var md5 = std.crypto.hash.Md5.init(.{});
-        var sha = std.crypto.hash.Sha1.init(.{});
+        var md5 = @import("libsec.zig").MD5state.init(.{});
+        var sha = @import("libsec.zig").SHA1state.init(.{});
         var buf: [8192]u8 = undefined;
         while (true) {
             const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {

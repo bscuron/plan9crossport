@@ -4,6 +4,46 @@ const std = @import("std");
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 
+// Use the standard library implementations for wire and file compatibility.
+// The typed states keep digest sizes checked at compile time.
+pub const MD5state = std.crypto.hash.Md5;
+pub const md5 = MD5state.hash;
+pub const SHA1state = std.crypto.hash.Sha1;
+pub const sha1 = SHA1state.hash;
+pub const SHA2_224state = std.crypto.hash.sha2.Sha224;
+pub const sha2_224 = SHA2_224state.hash;
+pub const SHA2_256state = std.crypto.hash.sha2.Sha256;
+pub const sha2_256 = SHA2_256state.hash;
+pub const SHA2_384state = std.crypto.hash.sha2.Sha384;
+pub const sha2_384 = SHA2_384state.hash;
+pub const SHA2_512state = std.crypto.hash.sha2.Sha512;
+pub const sha2_512 = SHA2_512state.hash;
+
+test "libsec one-shot and streaming file digests" {
+    // The first four also match plan9port 5eb5c9f on OpenBSD. Keep the
+    // standard SHA-384 and SHA-512 outputs, checked with hashlib, where
+    // that installed library disagrees for the input below.
+    var data: [193]u8 = undefined;
+    for (&data, 0..) |*c, i| c.* = @intCast(i);
+    inline for (.{ MD5state, SHA1state, SHA2_224state, SHA2_256state, SHA2_384state, SHA2_512state }, .{ md5, sha1, sha2_224, sha2_256, sha2_384, sha2_512 }, .{
+        "b4e66155a376e2cdb5e0892d3bee915d",
+        "c7b4dbb98c78008fd53159174b7baadf250fa5a9",
+        "6e010c13db7a0ea4b87845d8d03eb9e3af891f0890451809938b7d57",
+        "7daafa7aed7d63d06a98b7b6f785eab5427d084f30d5c9ee6dd0d2f3ada329e6",
+        "62be3aa3a9d08cb41f2ca3abccb96e2e91a248e569ff58f58c8becdda5b4b25ff46bb30eb37999e6131d944cf3253302",
+        "16645f9c0abbda602b7436de3b1c55aafd1e844057d51ef80a96cbc2faff6e3b2706b45069c90a52d779e101793eaf4c9ae85cad0a5a394164f0bf34c189a2a0",
+    }) |State, digest, expected| {
+        var state = State.init(.{});
+        state.update(data[0..63]);
+        state.update(data[63..]);
+        const bytes = state.finalResult();
+        try std.testing.expectEqualStrings(expected, &std.fmt.bytesToHex(bytes, .lower));
+        var direct: [State.digest_length]u8 = undefined;
+        digest(&data, &direct, .{});
+        try std.testing.expectEqualSlices(u8, &bytes, &direct);
+    }
+}
+
 pub const PEM = struct {
     pem: []u8,
     // Borrowed suffix at the same location as the C decoder's news pointer.
