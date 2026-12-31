@@ -679,8 +679,9 @@ const Grid = struct {
             t.top = if (target == 0) 0 else lo;
         }
     }
-    fn caret(g: *const Grid, im: mem.Image, x: i32, y: i32, hold: bool) void {
-        const ink: u32 = if (hold) 0x0000ff else 0;
+    fn caret(g: *const Grid, im: mem.Image, x: i32, y: i32) void {
+        // The frame's tick keeps its original black bitmap in hold mode.
+        const ink: u32 = 0;
         const bottom = y + g.lh;
         box(im, d.Rect(x, y, x + 1, bottom), ink);
         box(im, d.Rect(x - 1, y, x + 2, y + 3), ink);
@@ -705,11 +706,11 @@ const Grid = struct {
                 col += step;
                 const w = g.cw * @as(i32, @intCast(step));
                 if (i >= top and i < bottom) box(im, d.Rect(x, y, if (c == '\n') im.r.max.x - 1 else x + w, y + g.lh), 0xcccccc);
-                if (i == cursor and top == bottom) g.caret(im, x, y, t.hold);
-                if (c != '\n' and c != '\t') if (try font.glyph(c)) |glyph| glyph.render(im, d.Pt(x, y), im.r, if (t.hold) 0x0000ffff else 0x000000ff);
+                if (i == cursor and top == bottom) g.caret(im, x, y);
+                if (c != '\n' and c != '\t') if (try font.glyph(c)) |glyph| glyph.render(im, d.Pt(x, y), im.r, if (t.hold) 0x000099ff else 0x000000ff);
                 x += w;
             }
-            if (row + 1 == lines.len and end == cursor and top == bottom) g.caret(im, x, y, t.hold);
+            if (row + 1 == lines.len and end == cursor and top == bottom) g.caret(im, x, y);
         }
     }
 };
@@ -1442,6 +1443,18 @@ test "default terminal uses Lucida bitmap, white page, I-beam caret and rune scr
     try grid.render(&text, &font, im);
     try t.expectEqual(0, grid.first);
     try t.expectEqual(0xcccccc, im.pixel(d.Pt(left, 1)));
+    text.hold = true;
+    text.cursor = 1;
+    text.anchor = text.end;
+    try grid.render(&text, &font, im);
+    try t.expectEqual(0, im.pixel(d.Pt(left + cw, 1)));
+    var blue: usize = 0;
+    for (1..16) |y| {
+        for (left..left + 7) |x| {
+            if (im.pixel(d.Pt(@intCast(x), @intCast(y))) == 0x000099) blue += 1;
+        }
+    }
+    try t.expect(blue > 0);
 }
 
 test "9term only follows visible host output, leaving space after the last row" {

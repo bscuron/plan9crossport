@@ -12,10 +12,38 @@ private_display = fixture["private_display"]
 check = fixture["check"]
 
 
+# Let the shell exit normally so the reference 9term can remove its
+# text9term socket. Its listener can run under a different process ID.
+record_listener = 'echo "$text9term" >listener; '
+wait_for_done = "; while [ ! -f done ]; do /bin/sleep .1; done"
+
+
+def wait_for_exit(proc, cwd):
+    check(proc.wait(timeout=5) == 0, "9term exited unsuccessfully")
+    address = (cwd / "listener").read_text().strip()
+    check(address.startswith("unix!"), "No private 9term listener")
+    listener = Path(address[5:])
+    for _ in range(50):
+        if not listener.is_socket():
+            return
+        time.sleep(.1)
+    raise RuntimeError(f"9term left its listener behind at {listener}")
+
+
+def finish(proc, cwd):
+    (cwd / "done").touch()
+    try:
+        wait_for_exit(proc, cwd)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 def defaults(prefix):
     with private_display(prefix) as (screen, env, cwd):
         proc = sp.Popen([prefix / "bin/9term", "-c", "/bin/sh", "-c",
-                         "stty size >size; echo hello; read done"],
+                         record_listener + "stty size >size; echo hello" + wait_for_done],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
             size = cwd / "size"
@@ -31,8 +59,7 @@ def defaults(prefix):
             check(im.color(250, 170) == "ffffff" and im.color(12, 10) == "999999",
                   "Unexpected default paper or scrollbar")
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            finish(proc, cwd)
 
 
 def transcript(prefix):
@@ -41,7 +68,7 @@ def transcript(prefix):
         controls = b"HELLO\x1b[32mword\x1b[m\nabc\b!\nX\n\bY\n"
         (cwd / "lines").write_bytes(lines + controls + b"\x1b];work/-host\x07")
         proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
-                         "cat lines; sleep 1; wintext >seen && touch ready; read done"],
+                         record_listener + "cat lines; sleep 1; wintext >seen && touch ready" + wait_for_done],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
             for _ in range(80):
@@ -52,15 +79,24 @@ def transcript(prefix):
             check((cwd / "seen").read_bytes() == expected, "wintext changed scrollback or control bytes")
             listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
             window = C.c_ulong(int(listing.split()[0], 16))
-            title = C.c_char_p()
-            check(screen.x.XFetchName(screen.display, window, C.byref(title)), "Missing title")
+            check(listing.split()[2:4] == [b"9term", b"9term"], "WM_CLASS changed with the label")
+            for get_title in (screen.x.XFetchName, screen.x.XGetIconName):
+                title = C.c_char_p()
+                check(get_title(screen.display, window, C.byref(title)), "Missing title")
+                try:
+                    check(title.value == b"work/-host", f"Unexpected 9term title {title.value!r}")
+                finally:
+                    screen.x.XFree(title)
+            argv = C.POINTER(C.c_char_p)()
+            argc = C.c_int()
+            check(screen.x.XGetCommand(screen.display, window, C.byref(argv), C.byref(argc)),
+                  "Missing WM_COMMAND")
             try:
-                check(title.value == b"work/-host", f"Unexpected 9term title {title.value!r}")
+                check(argv[:argc.value] == [b"9term"], "WM_COMMAND changed with the label")
             finally:
-                screen.x.XFree(title)
+                screen.x.XFreeStringList(argv)
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            finish(proc, cwd)
 
 
 def plumbing(prefix):
@@ -92,7 +128,8 @@ def plumbing(prefix):
                 time.sleep(.1)
             check((cwd / "ns/plumb").is_socket(), "Private plumber did not start")
             reader = start("9p", "read", "plumb/messages")
-            start("9term", "-c", "-W", "740x440", "/bin/sh", "-c", "echo 'one éclair xyz'; read done")
+            term = start("9term", "-c", "-W", "740x440", "/bin/sh", "-c",
+                         record_listener + "echo 'one éclair xyz'" + wait_for_done)
             time.sleep(1)
             # A point reports a rune offset in the expanded word. A selection
             # sends its literal text without a click attribute.
@@ -103,6 +140,7 @@ def plumbing(prefix):
             screen.move(44, 7)
             screen.button(1, False)
             plumb(0, "rio\nmessages\n.\ntext\n\n3\none")
+            finish(term, cwd)
         finally:
             for child in reversed(children):
                 if child.poll() is None:
@@ -121,7 +159,7 @@ def control(screen, letter):
 def raw_input(prefix):
     with private_display(prefix) as (screen, env, cwd):
         proc = sp.Popen([prefix / "bin/9term", "-W", "740x440", "/bin/sh", "-c",
-                         "stty raw -echo && exec /bin/dd bs=1 of=typed 2>/dev/null"],
+                         record_listener + "stty raw -echo && exec /bin/dd bs=1 count=7 of=typed 2>/dev/null"],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         typed = cwd / "typed"
 
@@ -157,9 +195,12 @@ def raw_input(prefix):
             check(typed.read_bytes() == b"ab\n", "Raw input escaped hold")
             screen.escape()
             expect(b"ab\ncd\n")
+            screen.type("!")
+            wait_for_exit(proc, cwd)
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
 
 
 def thumb_top(im):
@@ -212,6 +253,10 @@ def drag_scroll(screen):
               "Selection endpoints should use the glyph under the pointer")
         screen.move(100, 466)
         time.sleep(.5)
+        # Return inside while the snapshot is encoded. Otherwise the
+        # frame may scroll down several more rows before we reverse.
+        screen.move(100, 420)
+        time.sleep(.2)
         below = thumb_top(screen.snapshot("below"))
         check(below > thumb_top(im), "Dragging below the frame did not scroll down")
         screen.move(100, 0)
@@ -354,7 +399,7 @@ def exercise(prefix, setting, expected):
         elif setting == "50%":
             script = 'echo "one watermelon xyz"; read a; printf "%s\\n" "$a" >typed; '
         script += "/bin/cat lines; read done"
-        proc = sp.Popen([prefix / "bin/9term", "-cs" if setting == "4" else "-cws", "-W", "740x440", "/bin/sh", "-c", script],
+        proc = sp.Popen([prefix / "bin/9term", "-cs" if setting == "4" else "-cws", "-W", "740x440", "/bin/sh", "-c", record_listener + script],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
             for _ in range(60):
@@ -405,7 +450,7 @@ def exercise(prefix, setting, expected):
                 check(thumb_top(wide) == thumb_top(narrow), "Scrollbar jumped while rewrapping")
                 check(sample(wide, 0, 15) == sample(narrow, 0, 15), "First visible line changed after resize")
             screen.type("done\n")
-            proc.wait(timeout=5)
+            wait_for_exit(proc, cwd)
             print(f"{prefix} wheel {setting or 'default'} passed")
         finally:
             if proc.poll() is None:
