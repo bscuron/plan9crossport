@@ -1,0 +1,106 @@
+// The acme.dump format from src/cmd/acme/rows.c uses 12-byte fields
+// followed by variable-length lines and unframed, rune-counted bodies.
+const std = @import("std");
+const Str = []const u8;
+const dump = @This();
+
+cwd: Str,
+fonts: [2]Str,
+columns: usize = 0,
+starts: [8]f64 = @splat(0),
+remaining: Str,
+
+pub const Record = struct {
+    column: usize,
+    id: usize,
+    start: usize,
+    end: usize,
+    percent: f64,
+    font: Str,
+    tag: Str,
+    body: ?Str,
+    clone: bool,
+};
+
+fn line(data: *Str) !Str {
+    const end = std.mem.findScalar(u8, data.*, '\n') orelse return error.TruncatedDump;
+    const s = data.*[0..end];
+    data.* = data.*[end + 1 ..];
+    return std.mem.trimEnd(u8, s, "\r");
+}
+fn position(s: Str) !f64 {
+    const f = std.fmt.parseFloat(f64, std.mem.trim(u8, s, " ")) catch return error.InvalidDump;
+    if (!std.math.isFinite(f) or f < 0 or f >= 100) return error.InvalidDump;
+    return f;
+}
+fn field(s: Str, n: usize) !usize {
+    return std.fmt.parseInt(usize, std.mem.trim(u8, s[n * 12 ..][0..12], " "), 10) catch error.InvalidDump;
+}
+pub fn parse(data: Str) !dump {
+    var rest = data;
+    const cwd = try line(&rest);
+    const main = try line(&rest);
+    const alternate = try line(&rest);
+    const columns = try line(&rest);
+    var state = dump{ .cwd = cwd, .fonts = .{ main, alternate }, .remaining = rest };
+    var fields = std.mem.tokenizeScalar(u8, columns, ' ');
+    while (fields.next()) |s| {
+        if (state.columns == state.starts.len) return error.TooManyColumns;
+        const f = try position(s);
+        if (state.columns != 0 and f <= state.starts[state.columns - 1]) return error.InvalidDump;
+        state.starts[state.columns] = f;
+        state.columns += 1;
+    }
+    if (state.columns == 0) return error.InvalidDump;
+    return state;
+}
+pub fn next(state: *dump) !?Record {
+    while (state.remaining.len != 0) {
+        const head = try line(&state.remaining);
+        if (head.len == 0) return error.InvalidDump;
+        switch (head[0]) {
+            'c', 'w' => continue,
+            'e' => {
+                // A dump is a document. Never relaunch stored commands.
+                _ = try line(&state.remaining);
+                _ = try line(&state.remaining);
+                _ = try line(&state.remaining);
+                continue;
+            },
+            'x', 'F', 'f' => {},
+            else => return error.InvalidDump,
+        }
+        const header = head[1..];
+        const saved = head[0] == 'F';
+        const width: usize = if (saved) 72 else 60;
+        if (header.len < width) return error.InvalidDump;
+        const column = try field(header, 0);
+        if (column >= state.columns) return error.InvalidDump;
+        const ctl = try line(&state.remaining);
+        if (ctl.len < 60) return error.InvalidDump;
+        var body: ?Str = null;
+        if (saved) {
+            const count = try field(header, 5);
+            var end: usize = 0;
+            for (0..count) |_| {
+                const rune = @import("utf.zig").decode(state.remaining[end..]) orelse return error.TruncatedDump;
+                end += rune.width;
+            }
+            body = state.remaining[0..end];
+            state.remaining = state.remaining[end..];
+        }
+        return .{ .column = column, .id = try field(header, 1), .start = try field(header, 2), .end = try field(header, 3), .percent = try position(header[48..60]), .font = header[width..], .tag = ctl[60..], .body = body, .clone = head[0] == 'x' };
+    }
+    return null;
+}
+
+test "Acme dump parser skips execution records and rejects truncated rune counts" {
+    const t = std.testing;
+    const header = "/tmp\nmain\nalternate\n  0.0000000  50.0000000\n";
+    var f = try parse(header ++ "w New\nc          0 Del\n" ++
+        "e          0           0           0           0   0.0000000 \nctl\ndir\ncommand\n" ++
+        "F          1           0           0           2   0.0000000           3 \n" ++
+        "          1           4           3           0           1  Del | \nαβ");
+    try t.expectError(error.TruncatedDump, f.next());
+    try t.expectError(error.InvalidDump, parse("/tmp\nf\ng\nnan\n"));
+}
