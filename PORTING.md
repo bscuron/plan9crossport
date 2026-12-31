@@ -69,7 +69,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/man` | 1 | Partial (indexed paths and raw source, formatters pending) |
 | `bin/mount` | 1 | Pending |
 | `bin/nobs` | 1 | Partial |
-| `bin/nroff` | 1 | Pending |
+| `bin/nroff` | 1 | Partial (shares troff terminal device) |
 | `bin/osxvers` | 1 | Pending |
 | `bin/ps` | 1 | Pending |
 | `bin/psfonts` | 1 | Pending |
@@ -254,7 +254,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/touch.c` | 1 | Partial |
 | `src/cmd/tpic` | 21 | Pending |
 | `src/cmd/tr.c` | 1 | Partial (malformed UTF-8 and diagnostics may differ) |
-| `src/cmd/troff` | 28 | Pending |
+| `src/cmd/troff` | 28 | Partial (UTF device output, terminal output, simple macros, strings and registers. Advanced layout, traps, diversions, hyphenation and requests pending) |
 | `src/cmd/troff2html` | 3 | Pending |
 | `src/cmd/unicode.c` | 1 | Partial |
 | `src/cmd/uniq.c` | 1 | Partial |
@@ -302,5 +302,5 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libthread` | 25 | Pending |
 | `src/libventi` | 34 | Pending |
 | `tmac` | 47 | Pending |
-| `troff` | 139 | Pending |
+| `troff` | 139 | Partial (default devutf font metrics and tab.utf embedded) |
 | `unix` | 53 | Pending |

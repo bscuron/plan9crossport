@@ -74,6 +74,7 @@ are separate processes and require an installation of their own.
 | `make.index [files ...]` | Format troff IX records, sort rotated entries and page ranges, and merge optional see.terms references in memory. |
 | `tbl [files ...]` | Translate troff tables with column widths, numeric alignment, fonts, centering, rules, boxes and custom separators. |
 | `eqn [-e] [-dxy] [files ...]` | Generate troff requests for display and inline equations with character spacing, definitions, fractions, radicals and scripts. |
+| `troff [-Na] [-Tutf] [-rname] [-mpackage] [files ...]` and `nroff` | Set paragraphs using UTF device metrics, ASCII or terminal output, simple macros, strings and numeric registers. |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |

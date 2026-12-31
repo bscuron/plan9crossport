@@ -701,3 +701,12 @@ printf 'P4\n8 2\n\377\200' > "$tmp/input"
 compare ppm -3
 printf 'P6\n2 1\n255\nabcxyz' > "$tmp/input"
 compare ppm -ce "$tmp/input"
+printf 'Hello world.\nMore text!\n.br\nTest\n' > "$tmp/input"
+compare troff
+compare troff -a
+compare nroff
+printf '.nf\nabc  abc\nHello \\fBbold\\fP and \\fIit\\fP!\n.sp\n.in 2n\n12345\n' > "$tmp/input"
+compare troff
+compare nroff
+printf '.pl 5\n.de XX\nHello \\\\$1.\n..\n.XX reader\n.nr X 4\nValue \\nX\n.sp\nEnd\n' > "$tmp/input"
+compare troff -N
