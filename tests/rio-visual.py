@@ -438,7 +438,15 @@ def exercise(screen, rio, env, wine, font):
         with steady_terminal(screen, i == 1):
             screen.button(3, True)
             if i == 0:
-                menu = screen.snapshot("02-menu")
+                # XSync acknowledges the injected press before Wine has
+                # necessarily painted the menu. Only retry an unchanged
+                # desktop. Any visible but incorrect menu must still fail.
+                deadline = time.monotonic() + 2
+                while True:
+                    menu = screen.snapshot("02-menu")
+                    if menu.data != desktop.data or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.05)
                 check(menu.color(590, 110) == "448844" and menu.color(590, 180) == "e9ffe9",
                       "Missing New selection or menu background")
             screen.button(3, False)
