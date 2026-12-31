@@ -97,6 +97,38 @@ test "$("$bin/9p" read mail/fields/1/subject)" = '=?UTF-8?Q?Caf=C3=A9?='
 "$bin/9p" read mail/fields/1/info | grep -q '^Café$'
 "$bin/9p" read mail/fields/1/header | grep -q '^Subject: Café$'
 rootctl 'close fields'
+cat >nested <<'MESSAGE'
+From test Mon Jan 02 01:02:03 UTC 2006
+From: sender@example.invalid
+Content-Type: multipart/mixed; boundary=parts
+
+--parts
+Content-Type: text/plain
+
+introduction
+--parts
+Content-Type: message/rfc822
+
+From: forwarded@example.invalid
+Subject: Attached
+
+letter
+--parts
+Content-Type: text/plain
+
+truncated
+MESSAGE
+rootctl "open nested"
+test -z "$("$bin/9p" read mail/nested/1/2/rawheader)"
+test -z "$("$bin/9p" read mail/nested/1/2/header)"
+test "$("$bin/9p" read mail/nested/1/2/mimeheader)" = 'Content-Type: message/rfc822'
+test "$("$bin/9p" read mail/nested/1/2/subject)" = Attached
+test "$("$bin/9p" read mail/nested/1/2/from)" = forwarded@example.invalid
+test -z "$("$bin/9p" read mail/nested/1/2/1/mimeheader)"
+"$bin/9p" read mail/nested/1/2/1/rawheader | grep -q '^Subject: Attached$'
+test "$("$bin/9p" read mail/nested/1/2/1/body)" = letter
+test "$("$bin/9p" read mail/nested/1/3/body)" = truncated
+rootctl 'close nested'
 echo 'Local upas/fs multiple mailbox open, alias, close and isolated delete passed'
 
 kill "$pid"

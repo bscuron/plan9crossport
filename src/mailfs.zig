@@ -69,9 +69,10 @@ const Tree = struct {
         _ = try t.add(dir, "rawunix", m.raw);
         _ = try t.add(dir, "raw", m.raw[m.unixheader.len..]);
         _ = try t.add(dir, "unixheader", m.unixheader);
-        _ = try t.add(dir, "rawheader", m.header);
-        _ = try t.add(dir, "mimeheader", if (parent == 1) "" else m.header);
-        _ = try t.add(dir, "header", try mailbox.words(a, m.header));
+        const header = if (m.mime_part) "" else m.header;
+        _ = try t.add(dir, "rawheader", header);
+        _ = try t.add(dir, "mimeheader", if (m.mime_part) m.header else "");
+        _ = try t.add(dir, "header", try mailbox.words(a, header));
         _ = try t.add(dir, "rawbody", m.rawbody);
         _ = try t.add(dir, "body", m.body);
         for (m.parts.items, 1..) |*part, i| try t.message(dir, i, part);

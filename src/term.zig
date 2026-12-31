@@ -463,6 +463,37 @@ const Selection = struct {
         s.start = null;
     }
 };
+// wscroll keeps the gesture until release, including while the
+// pointer is outside the track. Never sleep in the PTY event loop.
+const Scroll = struct {
+    button: u32,
+    y: ?i32 = null,
+    due: i64 = 0,
+
+    fn move(s: *Scroll, p: d.Point, height: i32, now: i64) bool {
+        if (p.x < 2 or p.x >= 12) {
+            s.y = null;
+            return false;
+        }
+        const y = std.math.clamp(p.y, 2, @max(2, height - 2));
+        const previous = s.y;
+        s.y = y;
+        if (previous == y) return false;
+        if (s.button == 2) return true;
+        if (previous == null) {
+            s.due = now + 300;
+        } else {
+            if (@abs(previous.? - y) <= 2 or s.due > now + 100) return false;
+            s.due = now + 100;
+        }
+        return true;
+    }
+    fn delay(s: Scroll, now: i64) i32 {
+        if (s.y == null or s.button == 2) return -1;
+        return @intCast(std.math.clamp(s.due - now, 0, 300));
+    }
+};
+
 const Grid = struct {
     a: Alloc,
     rows: usize,
@@ -892,6 +923,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var primary: u32 = 0;
     var chord = false;
     var selection: Selection = .{};
+    var scrolling: ?Scroll = null;
     var dirty = true;
     var hold_frame = false;
     defer if (@hasDecl(Window, "setHold") and hold_frame) win.setHold(false) catch {};
@@ -907,6 +939,17 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             try win.present(screen);
             dirty = false;
         }
+        const timeout = if (scrolling) |*hold| blk: {
+            const now = Io.Timestamp.now(io, .awake).toMilliseconds();
+            const delay = hold.delay(now);
+            if (delay == 0) {
+                grid.scrollAt(&text, hold.y.?, size.h, hold.button);
+                hold.due = now + 100;
+                dirty = true;
+                break :blk 0;
+            }
+            break :blk delay;
+        } else -1;
         var keyboard = false;
         var output = false;
         var capture = false;
@@ -929,7 +972,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 .{ .fd = if (service) |s| s.listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 },
             };
             const buffered = win.input.interface.bufferedLen() > 0;
-            _ = try std.posix.poll(&fds, if (buffered) 0 else -1);
+            _ = try std.posix.poll(&fds, if (buffered) 0 else timeout);
             keyboard = buffered or fds[0].revents != 0;
             output = fds[1].revents != 0;
             capture = fds[2].revents != 0;
@@ -1013,6 +1056,25 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 const pressed = mapped & ~buttons;
                 buttons = mapped;
                 const pos = d.Pt(m.x, m.y);
+                if (grid.rio and m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
+                    scrolling = .{ .button = pressed };
+                }
+                if (scrolling) |*hold| {
+                    if (buttons & hold.button == 0) {
+                        scrolling = null;
+                        chord = buttons != 0;
+                    } else {
+                        if (hold.move(pos, size.h, Io.Timestamp.now(io, .awake).toMilliseconds())) {
+                            if (dirty) try grid.layout(&text);
+                            grid.scrollAt(&text, hold.y.?, size.h, hold.button);
+                            dirty = true;
+                        }
+                        if (hold.y) |y| {
+                            if (m.x != 7 or m.y != y) win.warp(d.Pt(7, y));
+                        }
+                    }
+                    continue;
+                }
                 if (menu) |*popup| {
                     popup.select(pos);
                     if (buttons != 2) {
@@ -1040,9 +1102,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 if (pressed & 24 != 0) {
                     const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
                     if (pressed & 8 != 0) text.scroll +|= step else text.scroll -|= step;
-                } else if (m.x < left and grid.rio) {
-                    grid.scrollAt(&text, m.y, size.h, buttons);
-                } else if (m.x < left) {
+                } else if (m.x < left and !grid.rio) {
                     const y: usize = @intCast(std.math.clamp(m.y, 0, size.h));
                     const n = rows * y / size.h;
                     if (buttons & 1 != 0) text.scroll +|= n else if (buttons & 4 != 0) text.scroll -|= n else if (buttons & 2 != 0) text.scroll = grid.lines.items.len * (size.h - y) / size.h;
@@ -1235,6 +1295,26 @@ test "rio terminal uses Lucida bitmap, white page, I-beam caret and rune scroll 
     try grid.render(&text, &font, im);
     try t.expectEqual(0, grid.first);
     try t.expectEqual(0xcccccc, im.pixel(d.Pt(left, 1)));
+}
+
+test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
+    const t = std.testing;
+    var s = Scroll{ .button = 1 };
+    try t.expect(s.move(d.Pt(3, 150), 440, 0));
+    try t.expect(!s.move(d.Pt(7, 150), 440, 5));
+    try t.expectEqual(100, s.delay(200));
+    try t.expect(!s.move(d.Pt(7, 151), 440, 210));
+    try t.expectEqual(0, s.delay(300));
+    try t.expect(s.move(d.Pt(7, 200), 440, 310));
+    try t.expectEqual(100, s.delay(310));
+    try t.expect(!s.move(d.Pt(40, 200), 440, 330));
+    try t.expectEqual(-1, s.delay(600));
+    s = .{ .button = 2 };
+    try t.expect(s.move(d.Pt(5, 1), 440, 650));
+    try t.expectEqual(2, s.y.?);
+    try t.expect(s.move(d.Pt(8, 441), 440, 660));
+    try t.expectEqual(438, s.y.?);
+    try t.expectEqual(-1, s.delay(1000));
 }
 
 test "9term menu remembers an action and scrolls in a short window" {

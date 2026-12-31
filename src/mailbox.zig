@@ -175,6 +175,7 @@ pub const Message = struct {
     raw_subject: Str = "",
     unixheader: Str = "",
     header: Str = "",
+    mime_part: bool = false,
     body: Str = "",
     mime: Str = "text/plain",
     filename: Str = "",
@@ -184,10 +185,13 @@ pub const Message = struct {
         return m.fields.get(name) orelse "";
     }
     pub fn parse(a: Alloc, input: Str, depth: usize) anyerror!Message {
+        return parsePart(a, input, depth, false);
+    }
+    fn parsePart(a: Alloc, input: Str, depth: usize, mime_part: bool) anyerror!Message {
         if (depth > 32) return error.MimeNesting;
-        var m = Message{ .raw = input };
+        var m = Message{ .raw = input, .mime_part = mime_part };
         var rest = input;
-        if (std.mem.startsWith(u8, rest, "From ")) {
+        if (depth == 0 and std.mem.startsWith(u8, rest, "From ")) {
             const n = std.mem.findScalar(u8, rest, '\n') orelse return error.InvalidMailbox;
             m.unixheader = rest[0 .. n + 1];
             rest = rest[n + 1 ..];
@@ -210,7 +214,7 @@ pub const Message = struct {
                 val = try std.mem.concat(a, u8, &.{ val, " ", trim(rest[0..e]) });
                 rest = rest[@min(e + 1, rest.len)..];
             }
-            if (!m.fields.contains(key)) {
+            if ((!mime_part or std.mem.startsWith(u8, key, "content-") or eq(key, "mime-version")) and !m.fields.contains(key)) {
                 if (eq(key, "subject")) m.raw_subject = val;
                 try m.fields.put(a, key, try words(a, val));
             }
@@ -223,7 +227,18 @@ pub const Message = struct {
         m.rawbody = rest;
         m.body = try decode(a, rest, m.field("content-transfer-encoding"), false);
         if (std.mem.startsWith(u8, m.mime, "text/")) m.body = try charset(a, m.body, parameter(content, "charset"));
-        if (eq(m.mime, "message/rfc822") and m.body.len != 0) try m.parts.append(a, try parse(a, m.body, depth + 1));
+        if (eq(m.mime, "message/rfc822") and m.body.len != 0) {
+            const inner = try parsePart(a, m.body, depth + 1, false);
+            try m.parts.append(a, inner);
+            // An attached letter has complete RFC headers of its own.
+            // Match upas/fs by exposing its metadata on a bare wrapper.
+            if (!m.fields.contains("reply-to") and !m.fields.contains("from") and !m.fields.contains("sender")) {
+                for ([_]Str{ "from", "to", "date", "sender", "reply-to", "subject" }) |key| {
+                    if (inner.fields.get(key)) |value| try m.fields.put(a, key, value);
+                }
+                if (inner.fields.contains("subject")) m.raw_subject = inner.raw_subject;
+            }
+        }
         const boundary = parameter(content, "boundary");
         if (std.mem.startsWith(u8, m.mime, "multipart/") and boundary.len != 0) {
             const marker = try std.mem.concat(a, u8, &.{ "--", boundary });
@@ -239,14 +254,22 @@ pub const Message = struct {
                             var bytes = m.body[from..pos];
                             if (std.mem.endsWith(u8, bytes, "\n")) bytes = bytes[0 .. bytes.len - 1];
                             if (std.mem.endsWith(u8, bytes, "\r")) bytes = bytes[0 .. bytes.len - 1];
-                            try m.parts.append(a, try parse(a, bytes, depth + 1));
+                            try m.parts.append(a, try parsePart(a, bytes, depth + 1, true));
                         }
-                        if (suffix.len != 0) break;
-                        first = end + 1;
+                        if (suffix.len != 0) {
+                            first = null;
+                            break;
+                        }
+                        first = @min(end + 1, m.body.len);
                     }
                 }
                 pos = end + 1;
             }
+            // Preserve the last part of an interrupted delivery when the
+            // closing boundary is missing.
+            if (first) |from| if (from < m.body.len) {
+                try m.parts.append(a, try parsePart(a, m.body[from..], depth + 1, true));
+            };
         }
         return m;
     }
