@@ -197,16 +197,40 @@ const Box = struct {
         b.base = r.height - 0.3;
         b.height += r.height + 0.3;
     }
-    fn shift(b: *Box, r: Box, sup: bool, w: *Io.Writer) !void {
+    fn paired(b: *Box, lower: Box, upper: Box, p: *Parser, scale: f64, small: f64) !void {
+        const tmp = try p.reserve();
+        defer p.used[tmp] = false;
+        const w = p.ctx.out;
         const top = b.height - b.base;
-        const shift_by = rounded(if (sup) -0.4 * top - r.base else b.base + 0.2);
+        var subshift = 0.2 * scale;
+        if (b.base > lower.base + subshift) subshift += b.base;
+        const supshift = if (upper.height < 0.6 * top) -top + upper.height - upper.base - 0.2 * small else -0.4 * top - upper.base;
+        b.base = subshift + lower.base - b.base;
+        b.height += b.base + @max(0, upper.height - 0.6 * top);
+        try w.print(".ds {d} \\^\\*({d}\n", .{ lower.id, lower.id });
+        try measured(w, lower.id, small);
+        try w.print(".ds {d} {s}\\*({d}\n", .{ upper.id, pad(if (b.right == 8) 4 else 1), upper.id });
+        try measured(w, upper.id, small);
+        try w.print(".nr {d} \\n({d}\n.if \\n({d}>\\n({d} .nr {d} \\n({d}\n", .{ tmp, upper.id, lower.id, tmp, tmp, lower.id });
+        const delta: usize = @intFromFloat(@round((scale - small) * 10));
+        const y1 = rounded(subshift / small);
+        const y2 = rounded(supshift / small);
+        try w.print(".as {d} \\s-{d}\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u'\\\n", .{ b.id, delta, y1, lower.id, -y1, lower.id });
+        try w.print("\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u+\\n({d}u'\\s+{d}\\^\n", .{ y2, upper.id, -y2, upper.id, tmp, delta });
+        b.right = upper.right;
+    }
+    fn shift(b: *Box, r: Box, sup: bool, w: *Io.Writer, scale: f64, small: f64) !void {
+        const top = b.height - b.base;
+        const dy = if (!sup) b.base + 0.2 * scale else if (r.height < 0.6 * top) -top + r.height - r.base - 0.2 * small else -0.4 * top - r.base;
+        const shift_by = rounded(dy / scale);
+        const delta: usize = @intFromFloat(@round((scale - small) * 10));
         const gap = if (sup and b.right == 8) @as(u8, 4) else if (sup and b.right != 2 and b.right != 9) @max(1, spacing[b.right][r.left]) else @max(2, spacing[b.right][r.left]);
-        try w.print(".as {d} \\v'{d}m'\\s-3{s}\\*({d}\\s+3\\^\\v'{d}m'\n", .{ b.id, shift_by, pad(gap), r.id, -shift_by });
+        try w.print(".as {d} \\v'{d}m'\\s-{d}{s}\\*({d}\\s+{d}\\^\\v'{d}m'\n", .{ b.id, shift_by, delta, pad(gap), r.id, delta, -shift_by });
         if (sup) {
             b.height += @max(0, r.height - 0.6 * top);
             b.right = r.right;
         } else {
-            b.base = shift_by + r.base;
+            b.base = dy + r.base;
             b.height = @max(top + b.base, r.height);
             b.right = 0;
         }
@@ -478,7 +502,7 @@ const Parser = struct {
             if (!eq(try p.take(), "}")) return error.MissingBrace;
         } else if (eq(word, "up") or eq(word, "down") or eq(word, "back") or eq(word, "fwd")) {
             const n = std.fmt.parseInt(i32, try p.take(), 10) catch 0;
-            b = try p.unit(id, level + 1, font, 3, scale);
+            b = try p.unit(id, level + 1, font, 4, scale);
             const distance = rounded(@as(f64, @floatFromInt(n)) * scale / 100);
             if (eq(word, "back") or eq(word, "fwd")) {
                 try w.print(".ds {d} \\h'{s}{d}m'\\*({d}\n", .{ b.id, if (eq(word, "back")) @as(Str, "-") else "", distance, b.id });
@@ -498,9 +522,9 @@ const Parser = struct {
         } else if (eq(word, "font")) {
             const face = try p.take();
             const code: Str = if (eq(face, "R")) "1" else if (eq(face, "I")) "2" else if (eq(face, "B")) "3" else if (face.len == 1) face else try std.mem.concat(p.ctx.a, u8, &.{ "(", face });
-            b = try p.unit(id, level + 1, code, 3, scale);
+            b = try p.unit(id, level + 1, code, 4, scale);
         } else if (eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
-            b = try p.unit(id, level + 1, if (word[0] == 'b') "3" else if (word[0] == 'r') "1" else "2", 3, scale);
+            b = try p.unit(id, level + 1, if (word[0] == 'b') "3" else if (word[0] == 'r') "1" else "2", 4, scale);
         } else try text(w, &b, word, font);
         while (p.tokens.len > 0) {
             const op = p.peek();
@@ -522,10 +546,17 @@ const Parser = struct {
                 try b.over(right, w, tmp);
                 p.used[tmp] = false;
                 p.release(right);
-            } else if ((eq(op, "sub") or eq(op, "sup")) and prec < 3) {
+            } else if ((eq(op, "sub") and prec <= 3) or (eq(op, "sup") and prec < 3)) {
                 _ = try p.take();
-                const right = try p.unit(try p.reserve(), level + 1, font, 3, @max(0.4, scale - 0.3));
-                try b.shift(right, eq(op, "sup"), w);
+                const small = @max(0.4, rounded(scale - 0.3));
+                const sup = eq(op, "sup");
+                const right = try p.unit(try p.reserve(), level + 1, font, if (sup) 2 else 3, small);
+                if (!sup and eq(p.peek(), "sup")) {
+                    _ = try p.take();
+                    const upper = try p.unit(try p.reserve(), level + 1, font, 2, small);
+                    try b.paired(right, upper, p, scale, small);
+                    p.release(upper);
+                } else try b.shift(right, sup, w, scale, small);
                 p.release(right);
             } else break;
         }
