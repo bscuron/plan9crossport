@@ -163,13 +163,13 @@ pub fn readmemimage(a: Alloc, in: *Io.Reader) !Image {
         try in.readSliceAll(data);
         const offset = @as(usize, @intCast(y - r.min.y)) * im.stride;
         const len = @as(usize, @intCast(end - y)) * im.stride;
-        try unpack(im.data[offset..][0..len], im.stride, data, legacy);
+        _ = try unpack(im.data[offset..][0..len], im.stride, data, legacy);
         y = end;
     }
     return im;
 }
 
-fn unpack(dest: []u8, stride: usize, src: []const u8, legacy: bool) !void {
+pub fn unpack(dest: []u8, stride: usize, src: []const u8, legacy: bool) !usize {
     var pos: usize = 0;
     var i: usize = 0;
     while (pos < dest.len) {
@@ -195,6 +195,7 @@ fn unpack(dest: []u8, stride: usize, src: []const u8, legacy: bool) !void {
             }
         }
     }
+    return i;
 }
 
 test "sub-byte rows use absolute x alignment and preserve neighbors" {
@@ -206,7 +207,7 @@ test "sub-byte rows use absolute x alignment and preserve neighbors" {
 }
 test "compressed blocks allow overlapping references but stay inside a row" {
     var data: [8]u8 = undefined;
-    try unpack(&data, 4, &.{ 128, 'a', 0, 0, 4, 0 }, false);
+    _ = try unpack(&data, 4, &.{ 128, 'a', 0, 0, 4, 0 }, false);
     try std.testing.expectEqualStrings("aaaaaaaa", &data);
     try std.testing.expectError(error.ScanlineOverrun, unpack(&data, 4, &.{ 8, 0 }, false));
 }
