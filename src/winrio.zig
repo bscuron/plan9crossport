@@ -341,6 +341,7 @@ const Manager = struct {
     live_resize: bool,
     select: ?usize = null,
     picked: ?HWND = null,
+    adopt_pid: ?u32 = null,
     last_focus: [12]?HWND = @splat(null),
     history: @import("riohidden.zig").History(HWND) = .{},
     hidden: std.ArrayList(HWND) = .empty,
@@ -450,6 +451,9 @@ const Manager = struct {
                 return 1;
             }
         }
+        // Desktop tests must never tile or hide unrelated applications.
+        // Clients started by rio itself have already been matched above.
+        if (m.adopt_pid) |allowed| if (allowed != pid) return 1;
         if (!caption) return 1; // Only accept borderless clients launched by this manager.
         const process = OpenProcess(0x100000, 0, pid) orelse return 1;
         var c = Client{ .process = process, .pid = pid, .thread = thread, .hwnd = h, .desktop = m.desktop };
@@ -983,6 +987,8 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer a.free(default);
     var vars = try env.clone(a);
     defer vars.deinit();
+    const adopt_pid = if (vars.get("PLAN9_RIO_TEST_CLIENT_PID")) |pid| try std.fmt.parseInt(u32, pid, 10) else null;
+    _ = vars.swapRemove("PLAN9_RIO_TEST_CLIENT_PID");
     try vars.put("PLAN9_RIO", "1");
     // Windows PROMPT contains cmd.exe escapes such as $P$G.
     if (term == null) try vars.put("prompt", "% ");
@@ -992,7 +998,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .instance = instance, .live_resize = live_resize, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    var manager = Manager{ .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     defer manager.deinit();
     active = &manager;
     defer active = null;

@@ -113,6 +113,18 @@ extern "kernel32" fn GetProcessId(win.HANDLE) callconv(.winapi) u32;
 extern "kernel32" fn WaitForSingleObject(win.HANDLE, u32) callconv(.winapi) u32;
 extern "kernel32" fn TerminateProcess(win.HANDLE, u32) callconv(.winapi) i32;
 
+// Each Acme file tag starts with a 12-pixel layout box immediately
+// below a two-pixel divider. Its height depends on the previous file.
+fn acmeFileTags(dc: win.HDC, x: i32) usize {
+    var count: usize = 0;
+    var y: i32 = 34;
+    while (y < 600) : (y += 1) {
+        if (GetPixel(dc, x, y) == 0xcc8888 and GetPixel(dc, x, y - 1) == 0 and GetPixel(dc, x, y - 2) == 0)
+            count += 1;
+    }
+    return count;
+}
+
 test "installed acme opens a visible window without a namespace or explicit display" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
@@ -132,14 +144,13 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 479, 120) == 0 and GetPixel(dc, 477, 120) == 0xffffff and GetPixel(dc, 494, 120) == 0xeaffff) break;
     } else return error.AcmeMissingDivider;
-    // New in the right-hand column adds a second file tag halfway
-    // between the bottom of the column tag and the bottom of the client.
+    // New in the right-hand column splits the directory window.
     try t.expect(PostMessageW(h, 0x102, 14, 0) != 0);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 790, 315) == 0 and GetPixel(dc, 790, 316) == 0 and GetPixel(dc, 790, 317) == 0xffffea and GetPixel(dc, 390, 316) == 0xffffff) break;
+        if (acmeFileTags(dc, 481) == 2 and GetPixel(dc, 390, 316) == 0xffffff) break;
     } else return error.AcmeMissingFileTag;
     // Move the right column's square 40 pixels across the client.
     try t.expect(PostMessageW(h, 0x201, 1, (21 << 16) | 485) != 0);
@@ -166,7 +177,7 @@ test "installed acme opens a visible window without a namespace or explicit disp
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
         defer _ = ReleaseDC(h, dc);
-        if (GetPixel(dc, 790, 410) == 0 and GetPixel(dc, 790, 411) == 0xffffea) break;
+        if (acmeFileTags(dc, 528) == 3) break;
     } else return error.AcmeMissingCommandOutput;
     try t.expect(SetWindowPos(h, null, 0, 0, 580, 400, 6) != 0);
     // Allow late namespace errors to surface before closing.
@@ -274,11 +285,13 @@ fn acmeBodyY(h: win.HWND, id: win.HANDLE, pane: enum { top, lower }) !isize {
         // and tag *after* sampling the body, or the click could land many
         // blank lines below the first directory entry. The text-free gap
         // at x=14 has stable background colors even with wrapped names.
-        var y: i32 = if (pane == .top) 32 else 316;
-        const end: i32 = if (pane == .top) 300 else 600;
-        while (y < end) : (y += 1) {
-            if (GetPixel(dc, 14, y) == 0xeaffff and GetPixel(dc, 14, y - 1) == 0 and GetPixel(dc, 14, y - 2) == 0xffffea)
-                return @as(isize, y + 2) << 16;
+        var y: i32 = 34;
+        var seen: usize = 0;
+        while (y < 600) : (y += 1) {
+            if (GetPixel(dc, 14, y) == 0xeaffff and GetPixel(dc, 14, y - 1) == 0xcc8888 and GetPixel(dc, 14, y - 2) == 0xffffea) {
+                if (pane == .top or seen != 0) return @as(isize, y + 2) << 16;
+                seen += 1;
+            }
         }
     }
     return if (pane == .top) error.MissingAcmeBody else error.DirectoryEntryDidNotOpen;

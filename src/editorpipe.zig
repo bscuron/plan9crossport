@@ -11,6 +11,86 @@ pub const Request = struct {
     input: ?Str = null,
     cap: usize = std.math.maxInt(usize),
     label: Str,
+    // Acme displays a single merged stream for terminal output, while
+    // selection filters and sam need separate stdout and diagnostics.
+    stream: ?Stream = null,
+    shell: ?Str = null,
+    acme_status: bool = false,
+    control: ?*Control = null,
+};
+// A Kill request is scoped to one live child group. It can arrive
+// before spawn completes. Never retain a pid after the child is reaped.
+pub const Control = struct {
+    const windows = @import("builtin").os.tag == .windows;
+    const Handle = std.os.windows.HANDLE;
+    const Win = struct {
+        extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?Handle;
+        extern "kernel32" fn AssignProcessToJobObject(Handle, Handle) callconv(.winapi) i32;
+        extern "kernel32" fn TerminateJobObject(Handle, u32) callconv(.winapi) i32;
+        extern "kernel32" fn TerminateProcess(Handle, u32) callconv(.winapi) i32;
+        extern "kernel32" fn ResumeThread(Handle) callconv(.winapi) u32;
+        extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
+    };
+    mutex: Io.Mutex = .init,
+    id: ?std.process.Child.Id = null,
+    group: ?Handle = null,
+    stopped: bool = false,
+    pub fn stop(c: *Control, io: Io) void {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        c.stopped = true;
+        c.terminate();
+    }
+    fn terminate(c: *Control) void {
+        const id = c.id orelse return;
+        if (windows) {
+            if (c.group) |group| {
+                _ = Win.TerminateJobObject(group, 1);
+            } else _ = Win.TerminateProcess(id, 1);
+        } else if (id > 1) std.posix.kill(-id, .KILL) catch {};
+    }
+    fn attach(c: *Control, io: Io, child: *std.process.Child) !void {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        c.id = child.id;
+        if (windows) {
+            if (Win.CreateJobObjectW(null, null)) |group| {
+                if (Win.AssignProcessToJobObject(group, child.id.?) != 0) c.group = group else _ = Win.CloseHandle(group);
+            }
+            if (Win.ResumeThread(child.thread_handle) == 0xffffffff) return error.ResumeThread;
+        }
+        if (c.stopped) c.terminate();
+    }
+    fn detach(c: *Control, io: Io) void {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        if (windows) if (c.group) |group| {
+            _ = Win.CloseHandle(group);
+            c.group = null;
+        };
+        c.id = null;
+    }
+};
+pub const Stream = struct {
+    context: *anyopaque,
+    emit: *const fn (*anyopaque, Str) anyerror!void,
+};
+const Pipe = struct {
+    reader: Io.File,
+    writer: Io.File,
+    const Win = struct {
+        extern "kernel32" fn CreatePipe(*Io.File.Handle, *Io.File.Handle, ?*anyopaque, u32) callconv(.winapi) i32;
+    };
+    fn open() !Pipe {
+        var ends: [2]Io.File.Handle = undefined;
+        if (@import("builtin").os.tag == .windows) {
+            if (Win.CreatePipe(&ends[0], &ends[1], null, 0) == 0) return error.CreatePipe;
+        } else ends = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        return .{
+            .reader = .{ .handle = ends[0], .flags = .{ .nonblocking = false } },
+            .writer = .{ .handle = ends[1], .flags = .{ .nonblocking = false } },
+        };
+    }
 };
 pub const Result = struct { out: Str = "", diagnostics: Str = "", success: bool = false };
 fn feed(io: Io, file: Io.File, data: Str) anyerror!void {
@@ -18,23 +98,45 @@ fn feed(io: Io, file: Io.File, data: Str) anyerror!void {
     file.writeStreamingAll(io, data) catch |err| if (err != error.BrokenPipe) return err;
 }
 pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
+    const merged = if (job.stream != null) try Pipe.open() else null;
+    defer if (merged) |pipe| pipe.reader.close(io);
+    var writer_open = merged != null;
+    defer if (writer_open) merged.?.writer.close(io);
+    const output: std.process.SpawnOptions.StdIo = if (merged) |pipe| .{ .file = pipe.writer } else .pipe;
     var child = try std.process.spawn(io, .{
-        .argv = &.{ job.runner, "rc", "-c", job.command },
+        .argv = if (job.shell) |shell| &.{ shell, "-c", job.command } else &.{ job.runner, "rc", "-c", job.command },
         .cwd = .{ .path = job.dir },
         .environ_map = job.env,
         .stdin = if (job.input == null) .ignore else .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = output,
+        .stderr = output,
         .create_no_window = true,
+        .pgid = if (job.control != null and !Control.windows) 0 else null,
+        .start_suspended = job.control != null and Control.windows,
     });
     // Drain both child streams while feeding stdin. Writing the
     // entire selection first would deadlock on large filters.
     var feeder: ?Io.Future(anyerror!void) = null;
     defer if (feeder) |*f| f.cancel(io) catch {};
     defer child.kill(io);
+    defer if (job.control) |control| control.detach(io);
+    if (job.control) |control| try control.attach(io, &child);
     if (job.input) |data| {
         feeder = try io.concurrent(feed, .{ io, child.stdin.?, data });
         child.stdin = null;
+    }
+    if (merged) |pipe| {
+        pipe.writer.close(io);
+        writer_open = false;
+        var buf: [16384]u8 = undefined;
+        const sink = job.stream.?;
+        while (pipe.reader.readStreaming(io, &.{&buf})) |n| {
+            try sink.emit(sink.context, buf[0..n]);
+        } else |err| if (err != error.EndOfStream) return err;
+        if (job.control) |control| control.detach(io);
+        const term = try child.wait(io);
+        if (feeder) |*f| try f.await(io);
+        return .{ .diagnostics = try statusText(a, job, term), .success = term.success() };
     }
     var storage: Io.File.MultiReader.Buffer(2) = undefined;
     var streams: Io.File.MultiReader = undefined;
@@ -44,8 +146,18 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
         if (streams.reader(0).bufferedLen() > job.cap or streams.reader(1).bufferedLen() > job.cap) return error.StreamTooLong;
     } else |err| if (err != error.EndOfStream) return err;
     try streams.checkAnyError();
+    if (job.control) |control| control.detach(io);
     const term = try child.wait(io);
     if (feeder) |*f| try f.await(io);
-    const status: Str = if (term.success()) "" else try std.fmt.allocPrint(a, "{s}: {f}\n", .{ job.label, term });
+    const status = try statusText(a, job, term);
     return .{ .out = try streams.toOwnedSlice(0), .diagnostics = try std.mem.concat(a, u8, &.{ streams.reader(1).buffered(), status }), .success = term.success() };
+}
+
+fn statusText(a: std.mem.Allocator, job: Request, term: std.process.Child.Term) !Str {
+    if (term.success()) return "";
+    if (job.acme_status) switch (term) {
+        .exited => |code| return std.fmt.allocPrint(a, "{s}: exit {d}\n", .{ job.label, code }),
+        else => return std.fmt.allocPrint(a, "{s}: exit {f}\n", .{ job.label, term }),
+    };
+    return std.fmt.allocPrint(a, "{s}: {f}\n", .{ job.label, term });
 }
