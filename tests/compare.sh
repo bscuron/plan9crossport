@@ -737,3 +737,7 @@ compare png -t
 compare png -ce
 "$nine" png -t < "$tmp/input" > "$tmp/got"
 cmp "$tmp/lines" "$tmp/got"
+printf 'Hello world.\nMore text!\n.br\nTest\n' | "$ref/troff" > "$tmp/input"
+compare troff2html
+printf '.nf\nHello \\fIit\\fP and \\fBbold\\fP\n.nf\na \\(em b \\(bu\n' | "$ref/troff" > "$tmp/input"
+compare troff2html -t Examples
