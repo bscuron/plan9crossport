@@ -770,7 +770,9 @@ For screenshots, install xwd and the X11 and Xtst libraries and run
 This uses its own authenticated Xvfb display and temporary Wine prefix.
 It captures the background, the right-button menu, two 9term windows
 created by sweeping rectangles, an independent Notepad window and the
-desktop after rio exits. Inspect the PNG files for visual regressions.
+desktop after rio exits. The test types an rc list assignment and checks
+the redirected output from each terminal. Inspect the PNG files for visual
+regressions.
 
 For command tests alone run `python3 tests/windows.py zig-out/windows`.
 To exercise the same files on a Windows desktop, copy the installation
