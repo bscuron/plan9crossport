@@ -503,6 +503,13 @@ quux
 99
 BC
 compare bc -c
+printf '1/' > "$tmp/lines"
+printf '*;\n{***/' > "$tmp/created"
+printf '2\\\n3;4+;5\n6+7' > "$tmp/input"
+compare bc -c "$tmp/lines" "$tmp/created"
+printf '1+2;3+4' > "$tmp/input"
+compare bc
+compare bc -c
 printf '0 0\n10 20\n30 10 "point\n30 40\n50 70\n' > "$tmp/input"
 compare mapd
 compare mapd unknown

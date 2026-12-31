@@ -319,6 +319,14 @@ const Session = struct {
     reserved: usize = 128,
     quit: bool = false,
 
+    // getch in bc.y consumes files and then stdin as one byte stream.
+    // Keep the unfinished statement, including partial delimiters, between
+    // files. At the final EOF only terminated statements have been emitted.
+    pending: std.ArrayList(u8) = .empty,
+    state: enum { normal, slash, escaped, quoted, comment, star } = .normal,
+    braces: usize = 0,
+    parens: usize = 0,
+
     fn output(s: *Session, code: Str) !void {
         if (s.compile_only) try s.machine.out.writeAll(code) else try s.machine.program(code);
         try s.machine.out.flush();
@@ -348,42 +356,86 @@ const Session = struct {
         }
     }
 
+    fn deinit(s: *Session) void {
+        s.pending.deinit(s.machine.gpa);
+    }
+
     fn source(s: *Session, input: *Io.Reader, filename: Str) !void {
         var lineno: usize = 1;
+        var scratch = std.heap.ArenaAllocator.init(s.machine.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
         while (!s.quit) {
-            var scratch = std.heap.ArenaAllocator.init(s.machine.gpa);
-            defer scratch.deinit();
-            const a = scratch.allocator();
-            var code: std.ArrayList(u8) = .empty;
-            var braces: usize = 0;
-            var quoted = false;
-            var comment = false;
-            const first = lineno;
-            while (try input.takeDelimiter('\n')) |line| {
-                lineno += 1;
-                try code.appendSlice(a, line);
-                try code.append(a, '\n');
-                var i: usize = 0;
-                while (i < line.len) : (i += 1) {
-                    if (comment) {
-                        if (std.mem.startsWith(u8, line[i..], "*/")) {
-                            comment = false;
-                            i += 1;
-                        }
-                    } else if (line[i] == '"') quoted = !quoted else if (!quoted) {
-                        if (std.mem.startsWith(u8, line[i..], "/*")) {
-                            comment = true;
-                            i += 1;
-                        } else if (line[i] == '{') braces += 1 else if (line[i] == '}') braces -|= 1;
-                    }
-                }
-                if (braces == 0 and !quoted and !comment and !std.mem.endsWith(u8, line, "\\")) break;
-            }
-            if (code.items.len == 0) return;
-            s.compile(a, code.items) catch |err| switch (err) {
-                error.Syntax => try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ first, filename })),
+            const c = input.takeByte() catch |err| switch (err) {
+                error.EndOfStream => return,
                 else => return err,
             };
+            try s.pending.append(s.machine.gpa, c);
+            switch (s.state) {
+                .normal => {},
+                .slash => {
+                    s.state = .normal;
+                    if (c == '*') {
+                        s.state = .comment;
+                        continue;
+                    }
+                },
+                .escaped => {
+                    s.state = .normal;
+                    continue;
+                },
+                .quoted => {
+                    if (c == '"') s.state = .normal;
+                    continue;
+                },
+                .comment, .star => {
+                    s.state = if (c == '*') .star else if (s.state == .star and c == '/') .normal else .comment;
+                    continue;
+                },
+            }
+            switch (c) {
+                '/' => s.state = .slash,
+                '\\' => s.state = .escaped,
+                '"' => s.state = .quoted,
+                '(' => {
+                    s.parens += 1;
+                    continue;
+                },
+                ')' => {
+                    s.parens -|= 1;
+                    continue;
+                },
+                '{' => {
+                    s.braces += 1;
+                    continue;
+                },
+                '}' => {
+                    s.braces -|= 1;
+                    if (s.braces != 0) continue;
+                    // Definitions reduce at '}', while compound statements
+                    // require a trailing semicolon or newline.
+                    var lexer = Lexer{ .text = s.pending.items, .a = a };
+                    try lexer.skip();
+                    if (!std.mem.startsWith(u8, lexer.text, "de")) continue;
+                },
+                '\n', ';' => if (s.braces != 0 or (c == ';' and s.parens != 0)) {
+                    if (c == '\n') lineno += 1;
+                    continue;
+                },
+                else => continue,
+            }
+            if (s.state != .normal) continue;
+            s.parens = 0;
+            defer s.pending.clearRetainingCapacity();
+            defer _ = scratch.reset(.retain_capacity);
+            s.compile(a, s.pending.items) catch |err| switch (err) {
+                error.Syntax => {
+                    try s.output(try std.fmt.allocPrint(a, "c[syntax error:{d}, {s}]pc\n", .{ lineno, if (filename.len == 0) "<nil>" else filename }));
+                    continue;
+                },
+                else => return err,
+            };
+            if (c == '\n') lineno += 1;
         }
     }
     fn file(s: *Session, io: Io, path: Str) !void {
@@ -404,6 +456,7 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
     var machine = Machine{ .io = io, .gpa = gpa, .env = env, .stdin = &stdin.interface, .out = out };
     defer machine.deinit();
     var s = Session{ .machine = &machine };
+    defer s.deinit();
     var mathlib = false;
     var args = argv;
     while (args.len != 0 and args[0].len >= 2 and args[0][0] == '-') {
@@ -434,7 +487,7 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
         if (s.quit) break;
         try s.file(io, path);
     }
-    if (!s.quit) try s.source(&stdin.interface, "");
+    if (!s.quit) try s.source(&stdin.interface, if (args.len > 0) args[args.len - 1] else "");
     if (s.compile_only) try out.writeByte('q');
     return 0;
 }
@@ -447,15 +500,16 @@ test "bc emits dc code and evaluates recursive functions and the math library" {
     var machine = Machine{ .io = std.testing.io, .gpa = gpa, .env = &std.process.Environ.Map.init(gpa), .stdin = &input, .out = &out.writer };
     defer machine.deinit();
     var s = Session{ .machine = &machine, .compile_only = true };
+    defer s.deinit();
     var example = Io.Reader.fixed("x=2; x^3\n");
     try s.source(&example, "");
     try std.testing.expectEqualStrings(" 2 dsxs.\nlx 3 ^ps.\n", out.written());
     s.compile_only = false;
     var lib = Io.Reader.fixed(@embedFile("data/bclib"));
     try s.source(&lib, "");
-    var math = Io.Reader.fixed("scale=10; s(1); j(2,1)\nscale=0\ndefine f(x) {\nif(x<=1) return 1\nreturn x*f(x-1)\n}\nf(10)\n");
+    var math = Io.Reader.fixed("scale=10; s(1); j(2,1)\nscale=0\nfor(i=1;i<3;i++) print i\ndefine f(x) {\nif(x<=1) return 1\nreturn x*f(x-1)\n}\nf(10)\n");
     try s.source(&math, "");
-    try std.testing.expectEqualStrings(" 2 dsxs.\nlx 3 ^ps.\n.8414709848\n.1149034849\n3628800\n", out.written());
+    try std.testing.expectEqualStrings(" 2 dsxs.\nlx 3 ^ps.\n.8414709848\n.1149034849\n1\n2\n3628800\n", out.written());
 }
 
 test "bc copies array arguments and restores recursive automatic arrays" {
@@ -484,6 +538,7 @@ test "bc copies array arguments and restores recursive automatic arrays" {
     var machine = Machine{ .io = std.testing.io, .gpa = gpa, .env = &std.process.Environ.Map.init(gpa), .stdin = &input, .out = &out.writer };
     defer machine.deinit();
     var s = Session{ .machine = &machine };
+    defer s.deinit();
     try s.source(&input, "");
     try std.testing.expectEqualStrings("30\n3\n7\n99\n20\n0\n", out.written());
 }
@@ -496,7 +551,25 @@ test "bc tokenizes reserved prefixes and constants over comments and escapes" {
     var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
     defer machine.deinit();
     var s = Session{ .machine = &machine, .compile_only = true };
+    defer s.deinit();
     try s.source(&input, "");
     try t.expectEqualStrings(" 1 ps.\n 3 k\n 9 vps.\n 99 Zps.\nIps.\nIps.\nOps.\n 1234 ps.\n 12 ps.\n 12 ps.\n .3 ps.\nfY\n", out.written());
     try t.expect(s.quit);
+}
+
+test "bc joins partial input files and emits only terminated statements" {
+    const t = std.testing;
+    var input = Io.Reader.fixed("2\\\n3;4+;5\n6+7");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var machine = Machine{ .io = t.io, .gpa = t.allocator, .env = &std.process.Environ.Map.init(t.allocator), .stdin = &input, .out = &out.writer };
+    defer machine.deinit();
+    var s = Session{ .machine = &machine, .compile_only = true };
+    defer s.deinit();
+    var first = Io.Reader.fixed("1/");
+    var second = Io.Reader.fixed("*;\n{***/");
+    try s.source(&first, "first");
+    try s.source(&second, "second");
+    try s.source(&input, "second");
+    try t.expectEqualStrings(" 123 ps.\nc[syntax error:1, second]pc\n 5 ps.\n", out.written());
 }
