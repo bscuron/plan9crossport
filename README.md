@@ -79,6 +79,7 @@ are separate processes and require an installation of their own.
 | `compress [-cfnvC] [-b bits] [file ...]` | Encode Unix .Z streams using adaptive LZW |
 | `uncompress [-cfnv] [file ...]` | Decode Unix .Z streams |
 | `zcat [file ...]` | Decode Unix .Z streams to standard output |
+| `bunzip2 [-cvD] [file ...]` | Decompress bzip2 blocks and verify checksums |
 | `tail [-n N] [-c N] [-f] [-r] [file]` | Select bytes or lines, reverse lines or follow a growing file |
 | `tee [-ai] [file ...]` | Copy stdin to stdout and files, optionally appending or ignoring interrupts |
 | `mkdir [-p] [-m mode] dir ...` | Create directories, optionally including parents |

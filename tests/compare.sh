@@ -128,6 +128,9 @@ tarbin=$(cd "$(dirname "$nine")" && pwd)/tar
 (cd "$tmp" && "$tarbin" xzf created)
 cmp README.md "$tmp/README.md"
 rm "$tmp/README.md" "$tmp/created"
+"$ref/bzip2" -c src/main.zig > "$tmp/created"
+compare bunzip2 -c "$tmp/created"
+rm "$tmp/created"
 compare compress
 compare compress -cC -b12 src/main.zig
 "$ref/compress" -c src/main.zig > "$tmp/created.Z"
