@@ -936,19 +936,27 @@ encryption and mounting are unsupported and fail before connecting.
 Use `-s` to select a local name. The default is the system address
 with `!` replaced by `:`. The service runs in the foreground.
 
-The client supports `read`, `write [-l]`, `rdwr`, `create`, `rm`, `stat`, and
-`ls [-dnt]`. For an existing local service, for example, run
+The `9p` client supports `read`, `write [-l]`, `rdwr`, `con [-r]`, `create`,
+`rm`, `stat` and `ls [-dlnt]`. The `-l` option selects long listings for
+`ls` and line-oriented input for `write`. Use `con` to read and write the
+same open file concurrently. It strips carriage returns from output unless
+you pass `-r`. Ctrl-R at the start of an input block ends the session.
 
 ```sh
-zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls /
+zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls -l /
 zig-out/bin/9p -n -a 'unix!/path/to/socket' read file
 ```
 
 Without `-a`, pass `service/path`. Set `NAMESPACE` explicitly on Windows. On
-Unix, an unset `NAMESPACE` defaults to a private directory based on `DISPLAY`.nThe client currently uses unauthenticated
-attach only. Use it with trusted services. Authenticated mounts, descriptor
-passing, `con`, and long listings remain pending. The codec supports the
-base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
+Unix, an unset `NAMESPACE` defaults to a private directory based on `DISPLAY`.
+The client uses unauthenticated attach. Use it with trusted services.
+Authenticated mounts and 9P2000.u remain pending.
+
+On Unix, `readfd` and `writefd` use the plan9port openfd extension over a
+local Unix socket. The server must support descriptor passing. For example,
+`zig-out/bin/9p readfd acme/1/body` reads the body of Acme window 1.
+Run `python3 tests/9p-console.py` to check console input, line-oriented
+operations and descriptor transfers on a temporary Unix socket.
 
 ## Zig libraries
 

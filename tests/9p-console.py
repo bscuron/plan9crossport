@@ -1,4 +1,5 @@
 """Exercise 9p con, rdwr and write -l against a private Unix socket."""
+import array
 import os
 from pathlib import Path
 import socket
@@ -66,6 +67,29 @@ def exercise(args, end=None):
                 tag, walk = request(110)
                 assert walk.endswith(b"console")
                 reply(111, tag, pack("<H", 1) + bytes(13))
+                if args[0] in ("readfd", "writefd"):
+                    tag, opened = request(98)
+                    reading = args[0] == "readfd"
+                    assert unpack("<IB", opened)[1] == (0 if reading else 17)
+                    reply(99, tag, bytes(13) + pack("<II", 4096, 0))
+                    payload = bytes(range(256)) * 23
+                    peer, endpoint = socket.socketpair()
+                    with peer, endpoint:
+                        peer.settimeout(4)
+                        fds = array.array("i", [endpoint.fileno()])
+                        conn.sendmsg([b"\x00"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+                        endpoint.close()
+                        if reading:
+                            peer.sendall(payload)
+                            peer.shutdown(socket.SHUT_WR)
+                            stdout, stderr = child.communicate(timeout=4)
+                            assert stdout == payload
+                        else:
+                            stdout, stderr = child.communicate(input=payload, timeout=4)
+                            with peer.makefile("rb") as body:
+                                assert body.read() == payload
+                    assert child.returncode == 0 and not stderr, stderr
+                    return
                 tag, opened = request(112)
                 fid, mode = unpack("<IB", opened)
                 assert mode == (17 if args[0] == 'write' else 2)
@@ -109,4 +133,6 @@ for preserve_cr in (False, True):
         exercise(["con", "-r"] if preserve_cr else ["con"], stop)
 exercise(["rdwr"])
 exercise(["write", "-l"])
-print("9p con duplex input, CR filtering, EOF, Ctrl-R and line commands passed")
+exercise(["readfd"])
+exercise(["writefd"])
+print("9p con, rdwr, write -l, readfd and writefd passed")
