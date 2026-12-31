@@ -5,7 +5,7 @@ bin=$(cd "$(dirname "${NINE:-zig-out/bin/9}")" && pwd)
 NAMESPACE=$(mktemp -d)
 export NAMESPACE
 cd "$NAMESPACE"
-printf 'From a Mon Jan 02 01:02:03 UTC 2006\nSubject: first\n\none\n' >one
+printf 'From a Mon Jan 02 01:02:03 UTC 2006\nMessage-ID: <one@example.invalid>\nSubject: first\n\none\n' >one
 printf 'From b Tue Jan 03 01:02:03 UTC 2006\nSubject: second\n\ntwo\n' >two
 cat one two >inbox
 "$bin/upas/fs" -S mail -f inbox &
@@ -18,6 +18,12 @@ until test -S "$NAMESPACE/mail"; do
     sleep .05
 done
 control() { printf "%s" "$1" | "$bin/9p" write mail/mbox/ctl; }
+# Format only. -o always points inside the private directory.
+printf 'To: test@example.invalid\nSubject: Re: first\n\nreply\n' |
+    "$bin/upas/marshal" -o draft -8 -R Mail/mbox/1/ -A Mail/mbox/1/raw
+grep -q '^In-Reply-To: <one@example.invalid>$' draft
+grep -q '^Content-Type: message/rfc822$' draft
+grep -q '^Subject: first$' draft
 control 'save stored 2/'
 cmp stored two
 control 'save stored 1/'

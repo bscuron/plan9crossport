@@ -125,18 +125,13 @@ hidden-window restoration passed on both managers.
   rio. The updated controller checks exit 1, a surviving independent
   client and a surviving manager. The forced path verifies membership
   in rio's Windows job. Adopted applications still get WM_CLOSE.
-  The extra unmodified desktop keys have been removed.
+  The extra desktop keys now require `PLAN9PORT_EXTENSIONS=1`.
 * RIO-W5. Kept the optional Windows live resize mode and Escape cancel.
   Default behavior uses a red outline and commits on release.
 * RIO-W6. Windows now follows the X11 row threshold and button chord
   rules described under RIO-10, 26 and 27. Hidden entries use up to
   255 UTF-16 units, stop at a colon and fall back to class then no label.
   Native icon labels and X11 WM_ICON_NAME are not interchangeable.
-* RIO-31. A reference launch with -nostalgia -debug -virtuals -1
-  logged events and defaulted to four desktops. Its arrow had a
-  (1,1) hotspot and 149 visible pixels and its first window's origin
-  was (3,3). Zig rejected the flags. The hints test now checks both
-  managers. Debug traces use Zig's own X11 event diagnostics.
 * RIO-W7. Like the App fixture on X11, a nonterminal Windows test
   client launched with a shell redirection should appear immediately
   after choosing New. The old controller timed out waiting for it.
@@ -146,3 +141,8 @@ hidden-window restoration passed on both managers.
   on that child. Windows uses the command name to identify terminal
   programs because its shared window class does not expose WM_CLASS.
   Wrappers with arbitrary names may not trigger the terminal sweep.
+* RIO-31. A reference launch with -nostalgia -debug -virtuals -1
+  logged events and defaulted to four desktops. Its arrow had a
+  (1,1) hotspot and 149 visible pixels and its first window's origin
+  was (3,3). Zig rejected the flags. The hints test now checks both
+  managers. Debug traces use Zig's own X11 event diagnostics.
