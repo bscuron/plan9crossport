@@ -81,6 +81,7 @@ pub const Command = enum {
     troff2html,
     htmlroff,
     tpic,
+    lex,
     grep,
     g,
     wc,
