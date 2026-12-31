@@ -142,6 +142,8 @@ pub const Command = enum {
     nedmail,
     mail,
     msgtok,
+    addhash,
+    bayes,
     auxpm,
     troff2png,
     grep,
@@ -209,6 +211,8 @@ pub const Command = enum {
 };
 
 pub const aliases = [_][]const u8{
+    "upas/bayes",
+    "upas/addhash",
     "upas/msgtok",
     "upas/nedmail",
     "upas/msgcat",
