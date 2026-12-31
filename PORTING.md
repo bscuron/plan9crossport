@@ -284,7 +284,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views and read-only NFSv3 integration) |
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap, PCF and TrueType fonts, virtual font paths, DPI pairs, scaled glyph rendering, server protocol subset and local X11, AppKit and Win32. Synchronous devdraw client. Concurrent input handling pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
-| `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
+| `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Drag selection, chord termination and timed scroll callbacks. Native gesture parity pending) |
 | `src/libgeometry` | 7 | Partial (geometry, quaternions, space stacks and constrained qball tracking. Native pointer parity pending) |
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Partial (request and response streams, escapes, queries, content matching, redirects and dates. Legacy Hio, header negotiation and diagnostics pending) |
