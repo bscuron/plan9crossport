@@ -55,7 +55,16 @@ const Node = struct {
 };
 
 const Fid = struct { id: u32, user: Str, index: usize, mode: ?u8 = null };
+pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64 };
+const Image = struct {
+    file: Io.File,
+    io: Io,
+    entries: []const ImageEntry,
+    fold: bool,
+};
+
 const Server = struct {
+    image: ?Image = null,
     a: Alloc,
     nodes: []?Node,
     fids: std.ArrayList(Fid) = .empty,
@@ -89,7 +98,10 @@ const Server = struct {
     }
     fn child(s: *Server, parent: usize, name: Str) ?usize {
         for (s.nodes, 0..) |node, i| if (node) |n| {
-            if (n.parent == parent and eq(n.stat.name, name)) return i;
+            if (n.parent != parent) continue;
+            if (s.image != null and s.image.?.fold) {
+                if (std.ascii.eqlIgnoreCase(n.stat.name, name)) return i;
+            } else if (eq(n.stat.name, name)) return i;
         };
         return null;
     }
@@ -101,7 +113,7 @@ const Server = struct {
         if (f.mode != null) n.opens -= 1;
         if (!remove and (f.mode orelse 0) & 64 == 0) return null;
         const parent = &s.nodes[n.parent].?;
-        if (f.index == 0 or !parent.permits(f.user, 2)) return denied;
+        if (s.image != null or f.index == 0 or !parent.permits(f.user, 2)) return denied;
         if (n.isDir()) for (s.nodes) |node| if (node) |other| {
             if (other.parent == f.index) return "directory not empty";
         };
@@ -121,12 +133,13 @@ const Server = struct {
         for (t.names[0..t.nwalk]) |name| {
             const node = &s.nodes[index].?;
             if (!node.isDir()) return "not a directory";
-            node.stat.atime = now;
+            if (s.image == null) node.stat.atime = now;
             if (!eq(name, ".")) {
-                if (!s.nodes[node.parent].?.permits(f.user, 1)) return denied;
+                if (s.image == null and !s.nodes[node.parent].?.permits(f.user, 1)) return denied;
                 index = if (eq(name, "..")) node.parent else s.child(index, name) orelse break;
             }
             r.qids[r.nwalk] = s.nodes[index].?.stat.qid;
+            if (s.image != null) r.qids[r.nwalk].version = 0;
             r.nwalk += 1;
         }
         if (r.nwalk != t.nwalk) return if (r.nwalk == 0) missing else null;
@@ -156,6 +169,15 @@ const Server = struct {
     }
     fn open(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node) !?Str {
         if (f.mode != null) return opened;
+        if (s.image != null) {
+            const mode = t.mode & ~@as(u8, 32);
+            if (mode != 0 and mode != 3) return denied;
+            r.qid = n.stat.qid;
+            r.qid.version = 0;
+            f.mode = t.mode;
+            n.opens += 1;
+            return null;
+        }
         if (n.stat.mode & exclusive != 0 and n.opens > 0) return "exclusive use file already open";
         if (n.isDir()) {
             if (t.mode != 0) return denied;
@@ -257,11 +279,31 @@ const Server = struct {
             },
             else => {},
         }
-        const index = s.lookup(t.fid) orelse return badfid;
+        const index = s.lookup(t.fid) orelse return if (s.image != null) "unassigned fid" else badfid;
         if (t.kind == .Tclunk or t.kind == .Tremove) return s.close(index, t.kind == .Tremove, now);
         const f = &s.fids.items[index];
         if (f.index >= s.nodes.len) return missing;
         const n = &s.nodes[f.index].?;
+        if (s.image) |image| switch (t.kind) {
+            .Tcreate, .Twrite, .Twstat => return denied,
+            .Tread => if (!n.isDir()) {
+                const count = @min(t.count, s.limit - 11, n.stat.length -| t.offset);
+                if (count == 0) return null;
+                const buf = s.scratch[0..count];
+                const off = image.entries[f.index].offset + t.offset;
+                if ((image.file.readPositionalAll(image.io, buf, off) catch return "I/O error") != count) return "I/O error";
+                r.data = buf;
+                return null;
+            },
+            .Tstat => {
+                var stat = n.stat;
+                stat.qid.version = 0;
+                if (f.index == 0) stat.qid.path = 0;
+                r.stat = stat.encode(&s.scratch) catch return "stat too large";
+                return null;
+            },
+            else => {},
+        };
         switch (t.kind) {
             .Twalk => return s.walk(t, r, f, now),
             .Tcreate => return s.create(t, r, f, n, now),
@@ -320,6 +362,23 @@ pub fn run(io: Io, a: Alloc, user: Str, args: []const [:0]const u8, out: *Io.Wri
 pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
     var s = try Server.init(a, user, seconds(io));
     defer s.deinit();
+    try serveLoop(io, &s, in, out, debug);
+}
+
+pub fn serveImage(io: Io, a: Alloc, file: Io.File, entries: []const ImageEntry, fold: bool, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
+    if (entries.len == 0) return error.InvalidImage;
+    const nodes = try a.alloc(?Node, entries.len);
+    @memset(nodes, null);
+    var s = Server{ .a = a, .nodes = nodes, .image = .{ .io = io, .file = file, .entries = entries, .fold = fold } };
+    defer s.deinit();
+    for (nodes, entries) |*node, e| {
+        if (e.parent >= nodes.len or e.offset +| e.stat.length == std.math.maxInt(u64)) return error.InvalidImage;
+        node.* = try Node.init(a, e.parent, e.stat);
+    }
+    try serveLoop(io, &s, in, out, debug);
+}
+
+fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
     var input: [max_frame]u8 = undefined;
     var output: [max_frame]u8 = undefined;
     while (true) {
@@ -330,7 +389,7 @@ pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug
         try in.readSliceAll(input[4..size]);
         const t = Msg.decode(input[0..size]) catch continue;
         var r = try s.respond(&t, seconds(io));
-        if (debug) std.debug.print("ramfs {d}: {s} -> {s}\n", .{ t.tag, @tagName(t.kind), @tagName(r.kind) });
+        if (debug) std.debug.print("{s} {d}: {s} -> {s}\n", .{ if (s.image != null) "9660srv" else "ramfs", t.tag, @tagName(t.kind), @tagName(r.kind) });
         const frame = r.encode(output[0..s.limit]) catch {
             r = .{ .kind = .Rerror, .tag = t.tag, .ename = "too large" };
             try out.writeAll(try r.encode(&output));

@@ -119,7 +119,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `sky` | 4 | Pending |
 | `src build files` | 12 | Pending |
 | `src/cmd/9660` | 20 | Partial (mk9660 and dump9660 -M, uses actual sector count, incremental dumps, Rock Ridge, boot and conformant renaming pending) |
-| `src/cmd/9660srv` | 9 | Pending |
+| `src/cmd/9660srv` | 9 | Partial (stdio -s -f, ISO, Joliet, Plan 9 and Rock Ridge names and modes, no service posting, attach paths, High Sierra or interleaving) |
 | `src/cmd/9import.c` | 1 | Pending |
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Pending |
