@@ -44,7 +44,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `.github` | 2 | Pending |
 | `acid` | 24 | Pending |
 | `bin/9` | 1 | Partial |
-| `bin/9.rc` | 1 | Partial (executable, sourcing pending) |
+| `bin/9.rc` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
 | `bin/9ar` | 1 | Partial (system archiver, zig ar on Windows) |
 | `bin/9c` | 1 | Partial (GNU and Clang drivers, diagnostic filtering and legacy hosts pending) |
 | `bin/9fs` | 1 | Partial (existing service check, foreground bridge, preserves stale sockets) |
@@ -89,8 +89,8 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/stop` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/tref` | 1 | Partial (inputfile assignments and reference substitution) |
 | `bin/troff2png` | 1 | Partial (first page with Times subfonts, PostScript graphics, glyph coverage and exact rasterization pending) |
-| `bin/u` | 1 | Partial (executable, sourcing pending) |
-| `bin/u.rc` | 1 | Partial (executable, sourcing pending) |
+| `bin/u` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
+| `bin/u.rc` | 1 | Partial (executable and rc sourcing. Custom path search order pending) |
 | `bin/unmount` | 1 | Partial (host umount and Linux fusermount dispatch, no live unmounts tested) |
 | `bin/upas` | 6 | Partial (msgcat reads rawunix files, local messages and stdin. Profile scripts read local or 9P messages. Updates replace each file separately, concurrent writers and live mailbox changes pending) |
 | `bin/venti` | 1 | Partial (nested command installation) |
