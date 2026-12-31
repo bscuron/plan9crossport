@@ -17,6 +17,7 @@ fn real(n: anytype) f64 {
 const Range = struct { first: u16, last: u16, value: f64 };
 const Ttf = @import("../ttf.zig");
 
+encoding: @import("encoding.zig") = .{},
 composite: bool = false,
 cid_map: ?Str = null,
 default_width: f64 = 1,
@@ -33,6 +34,16 @@ pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font 
     const raw = get(font, "/BaseFont");
     const base = if (std.mem.findScalar(u8, raw, '+')) |i| raw[i + 1 ..] else std.mem.trimStart(u8, raw, "/");
     var f: Font = .{ .composite = composite };
+    if (!composite) try f.encoding.simple(a, doc, doc.resolve(get(font, "/Encoding")));
+    if (pdf.ref(get(parent, "/ToUnicode"))) |id| {
+        if (doc.objects.get(id)) |obj| {
+            const stream = try obj.contents(a);
+            f.encoding.unicode(a, stream) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {}, // Ignore unsupported entries in optional character maps.
+            };
+        }
+    }
     const bold = std.mem.find(u8, base, "Bold") != null or std.mem.find(u8, base, "Demi") != null;
     const italic = std.mem.find(u8, base, "Italic") != null or std.mem.find(u8, base, "Oblique") != null;
     f.face = if (bold) if (italic) "BI" else "B" else if (italic) "I" else "R";
@@ -50,7 +61,7 @@ pub fn load(a: Alloc, doc: *const pdf.Document, resources: Str, key: Str) !Font 
                     parsed.* = ttf;
                     f.embedded = parsed;
                     for (&f.widths, 0..) |*width, i| {
-                        if (ttf.mapping.get(@intCast(i))) |glyph| width.* = try ttf.glyphAdvance(glyph);
+                        if (ttf.mapping.get(f.encoding.rune(@intCast(i)))) |glyph| width.* = try ttf.glyphAdvance(glyph);
                     }
                 } else |err| switch (err) {
                     error.OutOfMemory => return err,
@@ -115,7 +126,7 @@ pub fn advance(f: *const Font, c: u16) f64 {
 }
 pub fn glyphId(f: *const Font, c: u16) ?u16 {
     const font = f.embedded orelse return null;
-    if (!f.composite) return font.mapping.get(c);
+    if (!f.composite) return font.mapping.get(f.encoding.rune(c)) orelse font.mapping.get(c);
     const id = if (f.cid_map) |map| idx: {
         const offset = @as(usize, c) * 2;
         if (offset + 2 > map.len) return null;
@@ -123,6 +134,10 @@ pub fn glyphId(f: *const Font, c: u16) ?u16 {
     } else c;
     return if (id < font.n) id else null;
 }
-pub fn fallback(_: *const Font, c: u16) u8 {
-    return if (c == 173) '-' else if (c >= 127) '?' else @intCast(c);
+pub fn fallback(f: *const Font, c: u16) u21 {
+    return switch (f.encoding.rune(c)) {
+        0xa0 => ' ',
+        0xad, 0x2212 => '-',
+        else => |r| r,
+    };
 }
