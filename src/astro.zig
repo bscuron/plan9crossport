@@ -19,6 +19,10 @@ fn numeric(s: Str) f64 {
     const n = @import("atof.zig").atof(s);
     return if (@abs(n) <= 1e9) n else 0;
 }
+fn periodCount(text: Str) usize {
+    // nperiods is an int, even though astro parses it using atol.
+    return @intCast(@max(1, @import("strtol.zig").atoi(text)));
+}
 fn fields(comptime count: usize, s: Str) [count]f64 {
     var tokens = std.mem.tokenizeAny(u8, std.mem.sliceTo(s, '\n'), " \t");
     var result: [count]f64 = undefined;
@@ -93,10 +97,7 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
                         value = args[0];
                         args = args[1..];
                     }
-                    if (flag == 'c') {
-                        const count = @import("calendar.zig").integerPrefix(value);
-                        periods = std.math.cast(usize, @max(1, count)) orelse 1;
-                    }
+                    if (flag == 'c') periods = periodCount(value);
                     if (flag == 'C' and value.len != 0) period = numeric(value);
                     if (flag == 'e') {
                         first = object(value);
@@ -210,6 +211,8 @@ test "astro accepts numeric prefixes for calendar fields, locations and interval
     try t.expectEqual([5]f64{ 2024, 4, 8, 18, 0 }, fields(5, "2024 4 8 18h 00m"));
     try t.expectEqual([3]f64{ 40, 74, 15 }, fields(3, "40N 74W 15m"));
     try t.expectEqual(0.25, numeric(".25d"));
+    try t.expectEqual(2, periodCount("4294967298"));
+    try t.expectEqual(1, periodCount("9223372036854775809"));
     try t.expectEqual(0, numeric("NaN"));
 }
 
