@@ -11,6 +11,7 @@ const max_buffer = 16 * 1024 * 1024;
 const Fid = struct {
     id: usize = 0,
     opened: bool = false,
+    mode: u8 = 0,
     buf: std.ArrayList(u8) = .empty,
 };
 const Hub = struct {
@@ -18,10 +19,48 @@ const Hub = struct {
     io: Io,
     user: Str,
     rules: Rules,
-    text: Str,
+    text: Str = "",
+    rule_arena: *std.heap.ArenaAllocator,
+    home: Str = "",
+    root: Str = "",
+    writing: bool = false,
+    rules_lock: Io.Mutex = .init,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     readers: std.ArrayList(*Fid) = .empty,
+    // Publish a complete arena at once. Replaying the old declarations
+    // first preserves port numbers for existing fids, even on truncation.
+    fn reload(h: *Hub, extra: Str, clear: bool) !void {
+        var next = std.heap.ArenaAllocator.init(h.a);
+        defer next.deinit();
+        const a = next.allocator();
+        var rules = Rules{ .a = a, .io = h.io, .dir = h.rules.dir };
+        try rules.vars.put(a, "home", h.home);
+        try rules.vars.put(a, "plan9", h.root);
+        var prior = Io.Writer.Allocating.init(a);
+        try h.rules.describe(&prior.writer, clear);
+        try rules.parse(prior.written(), 0);
+        try rules.parse(try a.dupe(u8, extra), 0);
+        var text = Io.Writer.Allocating.init(a);
+        try text.writer.print("plan9={s}\n\n", .{h.root});
+        try rules.describe(&text.writer, false);
+        if (text.written().len > max_buffer) return error.TooLarge;
+        std.mem.swap(std.heap.ArenaAllocator, h.rule_arena, &next);
+        rules.a = h.rule_arena.allocator();
+        h.rules = rules;
+        h.text = text.written();
+    }
+
+    fn update(h: *Hub, f: *Fid, data: Str) !void {
+        if (f.buf.items.len + data.len > max_buffer) return error.TooLarge;
+        errdefer f.buf.clearRetainingCapacity();
+        try f.buf.appendSlice(h.a, data);
+        const n = if (data.len == 0) f.buf.items.len else (std.mem.findLast(u8, f.buf.items, "\n\n") orelse return) + 2;
+        if (n == 0) return;
+        try h.reload(f.buf.items[0..n], false);
+        std.mem.copyForwards(u8, f.buf.items[0 .. f.buf.items.len - n], f.buf.items[n..]);
+        f.buf.items.len -= n;
+    }
     fn name(h: *Hub, id: usize) Str {
         return switch (id) {
             0 => ".",
@@ -33,7 +72,7 @@ const Hub = struct {
     fn stat(h: *Hub, id: usize) p.Stat {
         return .{ .qid = .{ .kind = if (id == 0) 128 else 0, .path = id }, .mode = switch (id) {
             0 => 0x8000016d,
-            1 => 0o440,
+            1 => 0o600,
             2 => 0o220,
             else => 0o440,
         }, .uid = h.user, .gid = h.user, .muid = h.user, .name = h.name(id) };
@@ -43,6 +82,10 @@ const Hub = struct {
         return null;
     }
     fn close(h: *Hub, f: *Fid) void {
+        if (f.id == 1 and f.opened and f.mode != 0) {
+            h.update(f, "") catch {};
+            h.writing = false;
+        }
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
         for (h.readers.items, 0..) |sub, i| if (sub == f) {
@@ -196,6 +239,8 @@ const Client = struct {
     }
     fn handle(c: *Client, t: *const Msg, r: *Msg) !void {
         const h = c.h;
+        try h.rules_lock.lock(h.io);
+        defer h.rules_lock.unlock(h.io);
         switch (t.kind) {
             .Tversion => {
                 if (t.msize < 256) return error.BadVersion;
@@ -233,7 +278,14 @@ const Client = struct {
             .Tstat => r.stat = try h.stat(f.id).encode(&c.scratch),
             .Topen => {
                 if (f.opened) return error.Busy;
-                if ((t.mode & 3) != @as(u8, @intFromBool(f.id == 2))) return error.AccessDenied;
+                const mode = t.mode & 3;
+                if (f.id == 1) {
+                    if (mode == 3 or t.mode & ~@as(u8, 0x33) != 0) return error.AccessDenied;
+                    if (h.writing and (mode != 0 or t.mode & 16 != 0)) return error.WriterBusy;
+                    if (t.mode & 16 != 0) try h.reload("", true);
+                    if (mode != 0) h.writing = true;
+                } else if (mode != @as(u8, @intFromBool(f.id == 2))) return error.AccessDenied;
+                f.mode = mode;
                 if (f.id >= 3) {
                     try h.mutex.lock(h.io);
                     defer h.mutex.unlock(h.io);
@@ -244,12 +296,12 @@ const Client = struct {
                 r.iounit = @intCast(c.limit - 24);
             },
             .Twrite => {
-                if (!f.opened or f.id != 2) return error.AccessDenied;
-                try h.send(f, t.data);
+                if (!f.opened or f.mode == 0) return error.AccessDenied;
+                if (f.id == 1) try h.update(f, t.data) else try h.send(f, t.data);
                 r.count = @intCast(t.data.len);
             },
             .Tread => {
-                if (!f.opened or f.id == 2) return error.AccessDenied;
+                if (!f.opened or f.mode == 1) return error.AccessDenied;
                 const n = @min(t.count, c.limit - 24);
                 if (f.id == 0) {
                     var off: usize = 0;
@@ -265,7 +317,9 @@ const Client = struct {
                     r.data = c.scratch[0..used];
                 } else if (f.id == 1) {
                     const start = @min(t.offset, h.text.len);
-                    r.data = h.text[start..][0..@min(n, h.text.len - start)];
+                    const bytes = h.text[start..][0..@min(n, h.text.len - start)];
+                    @memcpy(c.scratch[0..bytes.len], bytes);
+                    r.data = c.scratch[0..bytes.len];
                 } else r.data = try h.receive(f, c.scratch[0..n]);
             },
             else => return error.AccessDenied,
@@ -275,6 +329,8 @@ const Client = struct {
 fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
     var c = Client{ .h = h };
     defer {
+        h.rules_lock.lockUncancelable(h.io);
+        defer h.rules_lock.unlock(h.io);
         c.clear();
         c.fids.deinit(h.a);
         c.pending.deinit(h.a);
@@ -302,6 +358,7 @@ fn session(h: *Hub, in: *Io.Reader, out: *Io.Writer) !void {
                 error.Canceled => return err,
                 error.FileNotFound => "plumb file does not exist",
                 error.NoMatch => "no matching plumb rule",
+                error.WriterBusy => "file already open",
                 error.NoReader => "no client for plumb port",
                 error.AccessDenied => "permission denied",
                 else => @errorName(err),
@@ -337,11 +394,11 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, a
     }
     const file = path orelse try std.fs.path.join(a, &.{ dir, "initial.plumbing" });
     const text = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 * 1024 * 1024));
-    var h = Hub{ .a = gpa, .io = io, .user = user, .text = text, .rules = .{ .a = a, .io = io, .dir = dir } };
+    var rule_arena = std.heap.ArenaAllocator.init(gpa);
+    defer rule_arena.deinit();
+    var h = Hub{ .a = gpa, .io = io, .user = user, .rule_arena = &rule_arena, .root = root, .home = home, .rules = .{ .a = a, .io = io, .dir = dir } };
     defer h.readers.deinit(gpa);
-    try h.rules.vars.put(a, "home", home);
-    try h.rules.vars.put(a, "plan9", root);
-    try h.rules.parse(text, 0);
+    try h.reload(text, true);
     try @import("post9p.zig").serve(io, gpa, user, env, "plumb", &h, session);
     return 0;
 }
@@ -350,7 +407,7 @@ test "fragmented messages reach every subscribed fid" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var hub = Hub{ .io = std.testing.io, .a = a, .user = "test", .text = "", .rules = .{ .a = arena.allocator(), .io = std.testing.io, .dir = "" } };
+    var hub = Hub{ .io = std.testing.io, .a = a, .user = "test", .rule_arena = &arena, .rules = .{ .a = arena.allocator(), .io = std.testing.io, .dir = "" } };
     defer hub.readers.deinit(a);
     try hub.rules.parse("type is text\nplumb to edit\n", 0);
     var client = Client{ .h = &hub };
@@ -371,4 +428,23 @@ test "fragmented messages reach every subscribed fid" {
         var buf: [64]u8 = undefined;
         try std.testing.expectEqualStrings("a\nedit\n/\ntext\n\n4\na\x00bc", try hub.receive(reader, &buf));
     }
+}
+
+test "invalid live rule writes preserve the published table" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var hub = Hub{ .io = t.io, .a = t.allocator, .user = "test", .rule_arena = &arena, .root = "/plan9", .rules = .{ .a = arena.allocator(), .io = t.io, .dir = "plumb" } };
+    try hub.reload("type is text\nplumb to edit\n", true);
+    var writer = Fid{ .id = 1, .opened = true, .mode = 1 };
+    defer writer.buf.deinit(t.allocator);
+    try hub.reload(hub.text, true);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, hub.text, "plan9="));
+    const original = hub.text;
+    try t.expectError(error.BadRule, hub.update(&writer, "unsupported is text\nplumb to test\n\n"));
+    try t.expectEqualStrings(original, hub.text);
+    try t.expectEqual(@as(?usize, null), hub.find("test"));
+    try hub.update(&writer, "type is png\nplumb to image\n\n");
+    try t.expectEqual(@as(?usize, 3), hub.find("edit"));
+    try t.expectEqual(@as(?usize, 4), hub.find("image"));
 }

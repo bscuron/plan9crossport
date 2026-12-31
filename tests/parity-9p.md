@@ -156,3 +156,10 @@ checks that a short read leaves the rest of a message for the next read.
 I repeated the PNG check above with the installed Mail client using the
 Zig plumber. Its shared connection now delivers the identical viewer
 request while the other mail ports have outstanding reads.
+
+The same test now edits the temporary plumber's rules file. Both plumbers
+permit one writer, publish complete rule groups at blank lines, commit a
+final unterminated group on close, and retain variables and ports across
+truncation. A pending image read survives replacement and receives data
+routed by a new rule. `zig test src/plumber.zig -j1` additionally checks
+that a malformed update leaves the previous rules usable.

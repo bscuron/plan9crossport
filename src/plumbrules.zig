@@ -11,7 +11,7 @@ fn trim(v: Str) Str {
 }
 const Vars = std.StringHashMapUnmanaged(Str);
 const Test = struct { field: Str, op: Str, value: Str };
-const Rule = struct { tests: std.ArrayList(Test) = .empty, port: Str = "" };
+const Rule = struct { actions: std.ArrayList(Test) = .empty, tests: std.ArrayList(Test) = .empty, port: Str = "" };
 const Context = struct {
     msg: Message,
     file: Str = "",
@@ -34,6 +34,7 @@ pub const Rules = struct {
     io: Io,
     dir: Str,
     vars: Vars = .empty,
+    defs: std.ArrayList(Definition) = .empty,
     ports: std.ArrayList(Str) = .empty,
     sets: std.ArrayList(Rule) = .empty,
     fn expand(r: *const Rules, a: Alloc, value: Str, ctx: ?*const Context) !Str {
@@ -63,8 +64,45 @@ pub const Rules = struct {
         }
         return out.written();
     }
+    const Definition = struct { key: Str, raw: Str };
+    fn define(r: *Rules, key: Str, raw: Str) !void {
+        // The plumber supplies plan9 on every ruleset. Reading the live
+        // rules and writing them back must not add a second declaration.
+        if (eq(key, "plan9") and r.vars.contains("plan9")) return;
+        try r.vars.put(r.a, key, try r.expand(r.a, raw, null));
+        for (r.defs.items) |*item| if (eq(item.key, key)) {
+            item.raw = raw;
+            return;
+        };
+        try r.defs.append(r.a, .{ .key = key, .raw = raw });
+    }
+
+    pub fn describe(r: *const Rules, out: *Io.Writer, clear: bool) !void {
+        for (r.defs.items) |var_| try out.print("{s}={s}\n\n", .{ var_.key, var_.raw });
+        for (r.ports.items) |name| try out.print("plumb to {s}\n", .{name});
+        try out.writeByte('\n');
+        if (clear) return;
+        for (r.sets.items) |rule| {
+            for (rule.tests.items) |t| try out.print("{s}\t{s}\t{s}\n", .{ t.field, t.op, t.value });
+            for (rule.actions.items) |t| try out.print("plumb\t{s}\t{s}\n", .{ t.op, t.value });
+            try out.writeByte('\n');
+        }
+    }
+
+    fn finish(r: *Rules, rule: *Rule) !void {
+        if (rule.tests.items.len != 0) {
+            if (rule.actions.items.len == 0) return error.BadRule;
+            try r.sets.append(r.a, rule.*);
+        } else {
+            for (rule.actions.items) |t| {
+                if (!eq(t.op, "to")) return error.BadRule;
+                try r.port(try r.expand(r.a, t.value, null));
+            }
+        }
+        rule.* = .{};
+    }
     fn port(r: *Rules, name: Str) !void {
-        if (name.len == 0 or std.mem.findAny(u8, name, "/ \t") != null) return error.BadPort;
+        if (eq(name, ".") or eq(name, "..") or eq(name, "send") or name.len == 0 or std.mem.findAny(u8, name, "/ \t") != null) return error.BadPort;
         for (r.ports.items) |known| if (eq(known, name)) return;
         try r.ports.append(r.a, name);
     }
@@ -75,20 +113,20 @@ pub const Rules = struct {
         while (lines.next()) |raw| {
             const line = trim(raw);
             if (line.len == 0) {
-                if (rule.tests.items.len != 0 and rule.port.len != 0) try r.sets.append(r.a, rule);
-                rule = .{};
+                try r.finish(&rule);
                 continue;
             }
             if (line[0] == '#') continue;
             if (std.mem.cutScalar(u8, line, '=')) |parts| {
                 const key = trim(parts[0]);
                 if (key.len != 0 and std.mem.findAny(u8, key, " \t") == null) {
-                    try r.vars.put(r.a, key, try r.expand(r.a, trim(parts[1]), null));
+                    try r.define(key, trim(parts[1]));
                     continue;
                 }
             }
             var it = std.mem.tokenizeAny(u8, line, " \t");
-            const field = it.next().?;
+            const word = it.next().?;
+            const field: Str = if (eq(word, "kind")) "type" else word;
             const op = it.next() orelse return error.BadRule;
             if (eq(field, "include")) {
                 const path = if (std.fs.path.isAbsolute(op)) op else try std.fs.path.join(r.a, &.{ r.dir, op });
@@ -96,16 +134,36 @@ pub const Rules = struct {
                 continue;
             }
             const arg = trim(it.rest());
+            if (arg.len == 0) return error.BadRule;
+            const t = Test{ .op = op, .field = field, .value = arg };
             if (eq(field, "plumb")) {
                 if (eq(op, "to")) {
+                    if (rule.tests.items.len > 0 and rule.port.len != 0) return error.BadRule;
                     rule.port = try r.expand(r.a, arg, null);
-                    try r.port(rule.port);
-                }
+                } else if (eq(op, "start") or eq(op, "client")) {
+                    for (rule.actions.items) |prev| if (!eq(prev.op, "to")) return error.BadRule;
+                } else return error.BadRule;
+                try rule.actions.append(r.a, t);
                 continue;
             }
-            try rule.tests.append(r.a, .{ .op = op, .field = field, .value = arg });
+            for ([_]Str{ "arg", "attr", "data", "dst", "src", "type", "wdir" }) |known| {
+                if (eq(field, known)) break;
+            } else return error.BadRule;
+            if (eq(op, "add") or eq(op, "delete")) {
+                if (!eq(field, "attr")) return error.BadRule;
+            } else if (eq(op, "matches")) {
+                var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer scratch.deinit();
+                const a = scratch.allocator();
+                var regex = try @import("regexp.zig").compile(a, try r.expand(a, arg, null), .{});
+                regex.deinit();
+            } else if (!eq(op, "is") and !eq(op, "isdir") and !eq(op, "isfile") and !eq(op, "set")) return error.BadRule;
+            try rule.tests.append(r.a, t);
         }
-        if (rule.tests.items.len != 0 and rule.port.len != 0) try r.sets.append(r.a, rule);
+        try r.finish(&rule);
+        if (depth == 0) for (r.sets.items) |set| {
+            if (set.port.len != 0) try r.port(set.port);
+        };
     }
     fn apply(r: *const Rules, a: Alloc, c: *Context, t: Test) !bool {
         const arg = try r.expand(a, t.value, c);
