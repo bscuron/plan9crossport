@@ -44,6 +44,8 @@ pub const Command = enum {
     calendar,
     units,
     plot,
+    lpsend,
+    lpdsend,
     lp,
     tr2post,
     psdownload,
