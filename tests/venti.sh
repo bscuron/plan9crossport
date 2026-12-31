@@ -17,7 +17,8 @@ cleanup() {
     done
     rm -f "$tmp"/src "$tmp"/dst "$tmp"/src.conf "$tmp"/dst.conf \
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac \
-        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena
+        "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena \
+        "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -107,6 +108,15 @@ dd if=/dev/zero of=mirror bs=1048576 count=3 2>/dev/null
 "$nine" venti/fmtarenas -a 1M dst mirror
 "$nine" venti/mirrorarenas dst mirror 0-
 cmp dst mirror
+dd if=/dev/zero of=index bs=1048576 count=2 2>/dev/null
+dd if=/dev/zero of=bloom bs=1048576 count=1 2>/dev/null
+"$nine" venti/fmtbloom -N 8 bloom
+"$nine" venti/fmtisect -b 8192 sec index
+printf 'index ix\narenas mirror\nisect index\nbloom bloom\n' >index.conf
+"$nine" venti/fmtindex index.conf
+cp index original
+"$nine" venti/fmtindex -a index.conf
+cmp original index
 "$nine" venti/rdarena -q mirror dst0 >arena
 "$nine" venti/wrarena -v arena >out
 grep -qx "$(cut -d: -f2 archive.vac)" out
