@@ -19,6 +19,8 @@ const Options = struct {
     len: usize = 0,
 
     fn add(opts: *Options, arg: []const u8) !void {
+        // Standalone flags are checked before allocating a format slot.
+        if (arg.len > 0 and std.mem.findScalar(u8, "rsSu", arg[0]) != null and arg.len != 1) return error.Usage;
         if (arg.len == 1) switch (arg[0]) {
             'r' => {
                 opts.repeats = true;
@@ -38,7 +40,8 @@ const Options = struct {
             },
             else => {},
         };
-        if (arg.len == 2 and arg[0] == 'a') {
+        if (arg.len > 0 and arg[0] == 'a') {
+            if (arg.len != 2) return error.Usage;
             opts.address = try base(arg[1]);
             return;
         }
@@ -130,8 +133,21 @@ fn dump(in: *Io.Reader, opts: *const Options, out: *Io.Writer) !void {
     var carry: usize = 0;
     var left: usize = 0;
     var star = false;
+    var ended = false;
     while (true) {
-        const read = left + try in.readSliceShort(data[left..]);
+        // Bread keeps all bytes already copied when read fails. Its
+        // subsequent calls on the same input return zero.
+        var read = left;
+        while (read < data.len and !ended) {
+            const bytes = in.peekGreedy(1) catch {
+                ended = true;
+                break;
+            };
+            const take = @min(bytes.len, data.len - read);
+            @memcpy(data[read..][0..take], bytes[0..take]);
+            in.toss(take);
+            read += take;
+        }
         left = 0;
         const n = @min(16, read);
         @memset(data[n..16], 0);
@@ -172,6 +188,15 @@ fn dump(in: *Io.Reader, opts: *const Options, out: *Io.Writer) !void {
 }
 
 pub fn run(io: Io, _: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
+    return execute(io, argv, out) catch |err| {
+        if (err != error.WriteFailed) return err;
+        out.end = 0;
+        std.debug.print("xd: i/o error\n", .{});
+        return 1;
+    };
+}
+
+fn execute(io: Io, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opts: Options = .{};
     while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -185,16 +210,25 @@ pub fn run(io: Io, _: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     var status: u8 = 0;
     for (0..@max(args.len, 1)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch {
-            std.debug.print("xd: can't open {s}\n", .{args[i]});
+            var error_buf: [512]u8 = undefined;
+            var stderr = Io.File.stderr().writerStreaming(io, &error_buf);
+            try stderr.interface.writeAll("xd: can't open ");
+            try utf.writeFmtString(&stderr.interface, args[i]);
+            try stderr.interface.writeByte('\n');
+            try stderr.interface.flush();
             status = 1;
             continue;
         };
         defer if (args.len != 0) file.close(io);
-        if (args.len > 1) try out.print("{s}\n", .{args[i]});
+        if (args.len > 1) {
+            try utf.writeFmtString(out, args[i]);
+            try out.writeByte('\n');
+        }
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &buf);
         try dump(&reader.interface, &opts, out);
     }
+    try out.flush();
     return status;
 }
 
@@ -203,5 +237,25 @@ test "xd pads only the last word and prints the final byte offset" {
     var buf: [64]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     try dump(&in, &.{ .len = 1 }, &out);
+    try std.testing.expectEqualStrings("0000000  61626300\n0000003 \n", out.buffered());
+}
+
+test "xd checks malformed standalone flags before format capacity" {
+    var opts: Options = .{};
+    for (0..9) |_| try opts.add("8d");
+    for ([_][]const u8{ "sS", "rS", "uu", "a", "ade" }) |arg|
+        try std.testing.expectError(error.Usage, opts.add(arg));
+    try opts.add("ao");
+    try std.testing.expectError(error.TooMany, opts.add("R"));
+}
+
+test "xd preserves the bytes buffered before a read failure" {
+    var input = Io.Reader.failing;
+    var bytes = "abc".*;
+    input.buffer = &bytes;
+    input.end = bytes.len;
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try dump(&input, &.{ .len = 1 }, &out);
     try std.testing.expectEqualStrings("0000000  61626300\n0000003 \n", out.buffered());
 }
