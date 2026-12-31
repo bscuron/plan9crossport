@@ -112,7 +112,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Pending |
 | `news` | 1 | Partial (sample bulletin installed) |
-| `plumb` | 3 | Partial (rules installed, execution pending) |
+| `plumb` | 3 | Partial (rule matching, capture expansion and file checks, client startup pending) |
 | `postscript` | 503 | Pending |
 | `proto` | 1 | Pending |
 | `root files` | 11 | Pending |
@@ -214,7 +214,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/pbd.c` | 1 | Pending |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru, complex arc geometry and advanced syntax pending) |
 | `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout. Windows, pause, server mode, non-ASCII glyphs and pixel parity pending) |
-| `src/cmd/plumb` | 7 | Partial (plumb sender, plumber service pending) |
+| `src/cmd/plumb` | 7 | Partial (sender and foreground plumber, dynamic rules, process launch and flush pending) |
 | `src/cmd/postscript` | 86 | Pending |
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Pending |

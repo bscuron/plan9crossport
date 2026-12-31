@@ -141,6 +141,7 @@ are separate processes and require an installation of their own.
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
 | `namespace` | Print the service directory, creating a private display namespace when needed |
 | `plumb` | Send framed messages to the plumber over 9P |
+| `plumber -f` | Route messages over 9P to open ports using the installed rules or a file selected by `-p` |
 | `news` | Read or list bulletins and track the last visit in `$HOME/lib/newstime` |
 | `tref` | Resolve troff reference labels and report missing definitions |
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
