@@ -180,7 +180,29 @@ pub fn unvac(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8
 
 const metadata = @import("metadata.zig");
 const Rules = @import("vacglob.zig").Rules;
+const Prior = struct {
+    data: vt.Entry,
+    mtime: u32,
+    children: ?vac.Pair,
+};
+const Previous = std.StringHashMapUnmanaged(Prior);
+
+fn previous(a: Alloc, client: *vt.Client, dir: ?vac.Pair) !Previous {
+    var map: Previous = .empty;
+    var it = try vac.Iterator.init(a, client, dir orelse return map);
+    defer it.deinit();
+    while (try it.next()) |item| {
+        if (item.dir.mode & vac.special != 0) continue;
+        const name = try a.dupe(u8, item.dir.name);
+        try map.put(a, name, .{ .data = item.data, .mtime = item.dir.mtime, .children = item.children });
+    }
+    return map;
+}
+
 const Create = struct {
+    quick: bool = false,
+    skipfiles: u64 = 0,
+    skipdata: u64 = 0,
     rules: *Rules,
     a: Alloc,
     io: Io,
@@ -193,7 +215,7 @@ const Create = struct {
     ndir: u64 = 0,
     bytes: u64 = 0,
 
-    fn children(x: *Create, b: *vac.Builder, path: Str, depth: u16) anyerror!void {
+    fn children(x: *Create, b: *vac.Builder, path: Str, depth: u16, prior: Previous) anyerror!void {
         if (depth >= 256) return error.DirectoryTooDeep;
         const dir = try Io.Dir.cwd().openDir(x.io, path, .{ .iterate = true, .follow_symlinks = false });
         defer dir.close(x.io);
@@ -201,11 +223,38 @@ const Create = struct {
         while (try it.next(x.io)) |child| {
             const full = try std.fs.path.join(x.a, &.{ path, child.name });
             defer x.a.free(full);
-            try x.add(b, full, depth + 1);
+            try x.add(b, full, depth + 1, prior);
         }
     }
 
-    fn file(x: *Create, b: *vac.Builder, path: Str, kind: Io.File.Kind) !vt.Entry {
+    fn diff(x: *Create, b: *vac.Builder, in: *Io.Reader, entry: vt.Entry) !vt.Entry {
+        var old = try vt.File.open(x.a, b.client, entry, vac.max_block);
+        defer old.close(x.a);
+        var builder = try vt.FileBuilder.init(x.a, b.client, vt.data_type, entry.psize, entry.dsize);
+        defer builder.deinit(x.a);
+        const buf = try x.a.alloc(u8, entry.dsize);
+        defer x.a.free(buf);
+        while (true) {
+            const n = try in.readSliceShort(buf);
+            if (n == 0) break;
+            const data = vt.truncate(vt.data_type, buf[0..n]);
+            const off = builder.entry.size;
+            const score = vt.score(data);
+            if (off < entry.size and std.mem.eql(u8, &score, &try old.blockScore(off / entry.dsize))) {
+                x.skipdata +|= n;
+                try builder.append(score, n);
+            } else {
+                x.bytes +|= n;
+                try builder.append(try b.client.write(vt.data_type, data), n);
+            }
+            if (n != buf.len) break;
+        }
+        var e = try builder.finish();
+        e.flags &= ~@as(u8, vt.Entry.local);
+        return e;
+    }
+
+    fn file(x: *Create, b: *vac.Builder, path: Str, kind: Io.File.Kind, old: ?vt.Entry) !vt.Entry {
         const cwd = Io.Dir.cwd();
         if (kind == .sym_link) {
             var target: [std.fs.max_path_bytes]u8 = undefined;
@@ -220,14 +269,15 @@ const Create = struct {
         const f = try cwd.openFile(x.io, path, .{ .follow_symlinks = false });
         defer f.close(x.io);
         var reader = f.readerStreaming(x.io, &.{});
+        if (old) |entry| return x.diff(b, &reader.interface, entry);
         return b.store(0, &reader.interface);
     }
 
-    fn add(x: *Create, b: *vac.Builder, path: Str, depth: u16) !void {
+    fn add(x: *Create, b: *vac.Builder, path: Str, depth: u16, prior: Previous) !void {
         const info = try metadata.stat(x.io, .cwd(), path);
         const directory = info.kind == .directory;
         const base = std.fs.path.basename(path);
-        if (directory and (base.len == 0 or eq(base, ".") or eq(base, ".."))) return x.children(b, path, depth);
+        if (directory and (base.len == 0 or eq(base, ".") or eq(base, ".."))) return x.children(b, path, depth, prior);
         if (!try x.rules.accept(path)) {
             std.debug.print("vac: excluding {s}{s}\n", .{ path, if (directory) "/" else "" });
             return;
@@ -244,12 +294,14 @@ const Create = struct {
             d.uid = try @import("ls.zig").account(scratch.allocator(), x.passwd, owner.uid);
             d.gid = try @import("ls.zig").account(scratch.allocator(), x.groups, owner.gid);
         }
+        const prev = prior.get(base);
         if (directory) {
             d.mode |= vac.directory;
             x.ndir += 1;
             var child = vac.Builder{ .a = x.a, .client = b.client, .blocksize = b.blocksize };
             defer child.deinit();
-            try x.children(&child, path, depth);
+            const prior_children = try previous(scratch.allocator(), b.client, if (prev) |item| item.children else null);
+            try x.children(&child, path, depth, prior_children);
             const pair = try child.finish();
             try b.add(d, pair.data, pair.meta);
         } else {
@@ -259,10 +311,20 @@ const Create = struct {
                 .named_pipe, .unix_domain_socket => d.mode |= 1 << 22,
                 else => d.mode |= 1 << 21,
             }
-            const e = try x.file(b, path, info.kind);
+            var old: ?vt.Entry = null;
+            if (info.kind == .file) if (prev) |item| {
+                if (item.children == null) {
+                    if (x.quick and item.mtime == stamp and info.size == item.data.size) {
+                        x.skipfiles += 1;
+                        return b.add(d, item.data, null);
+                    }
+                    old = item.data;
+                }
+            };
+            const e = try x.file(b, path, info.kind, old);
             try b.add(d, e, null);
             x.nfile += 1;
-            x.bytes +|= e.size;
+            if (old == null) x.bytes +|= e.size;
         }
     }
 };
@@ -278,6 +340,8 @@ fn blockSize(raw: Str) !u32 {
 pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var host = env.get("venti");
+    var diff: ?Str = null;
+    var quick = false;
     var rules = Rules{ .a = a };
     defer rules.deinit();
     var scorefile: ?Str = null;
@@ -294,12 +358,14 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
             'v' => verbose = true,
             'V' => debug = true,
             's' => stats = true,
-            'h', 'i', 'f', 'b', 'x', 'e' => {
+            'q' => quick = true,
+            'h', 'i', 'f', 'b', 'x', 'e', 'd' => {
                 const v = try value(arg[end..], &args);
                 switch (flag) {
                     'h' => host = v,
                     'i' => input = v,
                     'f' => scorefile = v,
+                    'd' => diff = v,
                     'e' => try rules.add(v, false),
                     'x' => {
                         const text = try Io.Dir.cwd().readFileAlloc(io, v, a, .limited(16 * 1024 * 1024));
@@ -323,7 +389,9 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var x = Create{ .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
+    const prev: vt.Score = if (diff) |path| try archiveScore(io, path) else @splat(0);
+    const prior = try previous(scratch, root.client, if (diff != null) try vac.Pair.open(root.client, prev) else null);
+    var x = Create{ .quick = quick, .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
     if (input) |name| {
         if (!vac.validName(name)) return error.BadName;
         var reader = Io.File.stdin().readerStreaming(io, &.{});
@@ -334,8 +402,8 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
         x.nfile += 1;
         x.bytes += e.size;
     }
-    for (args) |path| try x.add(&root, path, 0);
-    const link = try root.publish(x.qid + 1, @splat(0));
+    for (args) |path| try x.add(&root, path, 0, prior);
+    const link = try root.publish(x.qid + 1, prev);
     var buf: [45]u8 = undefined;
     const line = try std.fmt.bufPrint(&buf, "vac:{x}\n", .{&link});
     if (scorefile) |path| {
@@ -344,6 +412,6 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
         try dest.file.writeStreamingAll(io, line);
         try dest.replace(io);
     } else try out.writeAll(line);
-    if (stats) std.debug.print("{d} files, 0 files skipped, {d} directories\n{d} data bytes written, 0 data bytes skipped\n", .{ x.nfile, x.ndir, x.bytes });
+    if (stats) std.debug.print("{d} files, {d} files skipped, {d} directories\n{d} data bytes written, {d} data bytes skipped\n", .{ x.nfile, x.skipfiles, x.ndir, x.bytes, x.skipdata });
     return 0;
 }

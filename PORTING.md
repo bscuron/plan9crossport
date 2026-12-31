@@ -262,7 +262,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
-| `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation and ordered path filters, unvac including incremental restore, vacfs over stdio or namespace, advanced archive options and native mounts pending) |
+| `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, ordered path filters and incremental writes, unvac including incremental restore, vacfs over stdio or namespace, advanced archive options and native mounts pending) |
 | `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and sparse restoration. disknfs and vnfs over loopback UDP with static snapshot namespaces. Parallel writes, mount discovery, live updates and vmount0 pending) |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile, dump, readlist, copy, devnull, ro, fmtarenas, fmtisect, fmtindex and fmtbloom, offline buildindex, checkindex and syncindex for regular files, printarena with Whack decoding, read-only checkarenas, findscore, clumpstats, printarenapart, rdarena, wrarena, mirrorarenas on regular files, verifyarena, venti with in-memory lookup, arena appends, sealing and optional persistent index and Bloom updates) |
 | `src/cmd/wc.c` | 1 | Partial |
