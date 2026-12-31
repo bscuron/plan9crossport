@@ -671,7 +671,7 @@ the 9P2000 codec,
 a synchronous client and the stream-based RAM filesystem server.
 Use `plan9.ar.Header` for fixed-width archive members and `plan9.keyboard`
 for special key runes. `plan9.cursor.scalecursor` doubles the masks and
-offset of a 16-pixel cursor. `plan9.mach.source` finds a named function
+offset of a 16-pixel cursor. On Windows, `Display.setCursor` installsnthe supplied 32-pixel shape or doubles the 16-pixel one. Pass two nullsnto restore the standard arrow. `plan9.mach.source` finds a named function
 in an ELF image with embedded DWARF.
 Keep registered AVL walks at a stable address until `end()`. Release an
 owned filename completion with `deinit()`.

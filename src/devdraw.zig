@@ -436,7 +436,8 @@ pub const Device = struct {
                 try d.write(try r.take(len));
                 try out.writeInt(u32, len, .big);
             },
-            4, 6, 8, 12, 24, 28, 30 => {},
+            6, 28 => if (body.len != @as(usize, if (kind == 6) 73 else 337)) return error.InvalidCursor,
+            4, 8, 12, 24, 30 => {},
             else => return error.UnsupportedRequest,
         }
     }
@@ -544,6 +545,12 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 try window.open(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
                 device.snarf.attach(display.?.io, display.?.env, &window);
                 active = true;
+            }
+            if (@hasDecl(Window, "setCursor") and active and (kind == 6 or kind == 28)) {
+                window.setCursor(try @import("cursor.zig").decode(body)) catch |err| {
+                    code = 1;
+                    try putString(&reply.writer, @errorName(err));
+                };
             }
             if (active and kind == 12) {
                 var fields = Io.Reader.fixed(body);
