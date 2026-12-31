@@ -9,7 +9,7 @@ on:
       desktop:
         description: Run graphical Windows tests on the runner desktop
         type: boolean
-        default: false
+        default: true
 
 env:
   PYTHONUTF8: "1"
@@ -67,9 +67,11 @@ jobs:
           python3 tests/windows.py --host zig-out
       - if: runner.os == 'Windows'
         run: python tests/ci.py python tests/windows.py zig-out
-      - if: runner.os == 'Windows' && inputs.desktop
+      - name: Windows desktop, Acme and rio
+        if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.desktop)
         run: python tests/ci.py python tests/windows.py zig-out --desktop
       - name: Unit tests
+        if: success() || failure()
         shell: python
         run: |
           import subprocess, sys
