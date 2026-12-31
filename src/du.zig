@@ -43,7 +43,7 @@ const Walk = struct {
     }
 
     fn value(w: *Walk, info: Io.File.Stat, total: u64) u64 {
-        if (w.qid) return info.inode;
+        if (w.qid) return @as(@Int(.unsigned, @bitSizeOf(Io.File.INode)), @bitCast(info.inode));
         if (w.time) return meta.seconds(info, w.access);
         return total;
     }
