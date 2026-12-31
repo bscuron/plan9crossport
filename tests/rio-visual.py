@@ -65,6 +65,11 @@ class Screen:
         self.x.XSync(self.display, 0)
         time.sleep(.2)
 
+    def click(self, button, x, y):
+        self.move(x, y)
+        self.button(button, True)
+        self.button(button, False)
+
     def drag(self, button, x, y, dx, dy):
         self.move(x, y)
         self.button(button, True)
@@ -149,9 +154,7 @@ def exercise(screen, rio, env, wine):
         screen.button(3, False)
         screen.drag(3, x, y, 570, 410)
         time.sleep(1)
-        screen.move(x + 200, y + 180)
-        screen.button(1, True)
-        screen.button(1, False)
+        screen.click(1, x + 200, y + 180)
         # Echo the same rc list through file redirection and to the terminal.
         screen.type(f"x=(rio {label}); echo $x>{label}.txt; echo $x\n")
         output = cwd / (label + ".txt")
@@ -180,15 +183,22 @@ def exercise(screen, rio, env, wine):
     resized = screen.snapshot("06-resized")
     check_frame(resized, 60, 200, 570, 410, False)
     check_frame(resized, 655, 215, 505, 410, True)
+    # The previous selection opens under the pointer. Each menu row
+    # is 18 pixels high. Drag from New to Reshape, then pick the first terminal.
+    screen.drag(3, 950, 100, 0, 18)
+    screen.click(3, 320, 310)
+    screen.drag(3, 115, 145, 430, 515)
+    shaped = screen.snapshot("07-reshaped")
+    check_frame(shaped, 115, 145, 430, 515, True)
     # Start a GUI app independently of rio, then verify that rio releases it.
     note = sp.Popen([wine, "notepad"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     time.sleep(1)
-    managed = screen.snapshot("07-notepad")
-    check(note.poll() is None and managed.data != resized.data, "Notepad failed to appear")
+    managed = screen.snapshot("08-notepad")
+    check(note.poll() is None and managed.data != shaped.data, "Notepad failed to appear")
     sp.run([wine, str(rio), "exit"], cwd=cwd, env=env, timeout=10, check=True)
     check(proc.wait(timeout=10) == 0, "rio exit failed")
     time.sleep(.5)
-    restored = screen.snapshot("08-restored")
+    restored = screen.snapshot("09-restored")
     check(note.poll() is None and restored.data != managed.data, "External window lost on exit")
 
 
