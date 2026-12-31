@@ -432,6 +432,8 @@ choose its title from the right-button menu.
 The menu remembers your last selection. Drag a border with the right button
 to move the window, or with the left or middle button to resize it.
 A [red four-pixel outline](docs/rio-moving.png) previews the new bounds until release.
+On Windows, start `rio -live` to resize the application as you drag a border.
+Press Escape during the drag to restore the original bounds.
 With multiple desktops, hold the middle button on the background to select
 one, or use the scroll wheel. Scrolling stops at the first and last desktop.
 When you return, rio restores focus to the last active window if it is still
