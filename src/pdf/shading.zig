@@ -16,6 +16,7 @@ const Gradient = struct {
     space: @import("colorspace.zig"),
     functions: [4]*Function = undefined,
     separate: bool = false,
+    direct: bool = false,
     radial: bool,
     x: f64,
     y: f64,
@@ -54,7 +55,7 @@ const Gradient = struct {
     }
     fn shade(g: *const Gradient, px: f64, py: f64) !?u32 {
         if (g.bounds) |b| if (px < b[0] or py < b[1] or px > b[2] or py > b[3]) return null;
-        var args: [2]f64 = undefined;
+        var args: [2]f64 = .{ 0, 0 };
         if (g.inverse) |m| {
             args[0] = m[0] * px + m[2] * py + m[4];
             args[1] = m[1] * px + m[3] * py + m[5];
@@ -65,7 +66,11 @@ const Gradient = struct {
             const t = g.parameter(px, py) orelse return null;
             args[0] = g.domain[0] + t * (g.domain[1] - g.domain[0]);
         }
-        const input = args[0..g.functions[0].inputs];
+        return try g.sample(.{ args[0], args[1], 0, 0 });
+    }
+    pub fn sample(g: *const Gradient, components: Color) !u32 {
+        if (g.direct) return g.space.convert(components);
+        const input = components[0..g.functions[0].inputs];
         var c: Color = @splat(0);
         if (g.separate) {
             for (0..g.space.samples) |i| c[i] = (try g.functions[i].evalMulti(input))[0];
@@ -88,16 +93,18 @@ const Gradient = struct {
 pub fn paint(p: anytype, key: Str) !void {
     const doc = p.doc;
     const table = doc.resolve(get(p.resources, "/Shading"));
-    const dict = doc.resolve(get(table, key));
+    const reference = get(table, key);
+    const dict = doc.resolve(reference);
     const kind = get(dict, "/ShadingType");
     const radial = eq(kind, "3");
+    const mesh = eq(kind, "4") or eq(kind, "5");
     const inputs: usize = if (eq(kind, "1")) 2 else 1;
-    if (inputs == 1 and !radial and !eq(kind, "2")) return error.UnsupportedShading;
+    if (!mesh and inputs == 1 and !radial and !eq(kind, "2")) return error.UnsupportedShading;
     const space = try @import("colorspace.zig").resolve(p, get(dict, "/ColorSpace"));
     if (space.palette != null) return error.UnsupportedColorSpace;
     const n = space.samples;
     var coords: [6]f64 = @splat(0);
-    if (inputs == 1) try numbers(doc.resolve(get(dict, "/Coords")), coords[0..if (radial) @as(usize, 6) else 4]);
+    if (!mesh and inputs == 1) try numbers(doc.resolve(get(dict, "/Coords")), coords[0..if (radial) @as(usize, 6) else 4]);
     var g = Gradient{
         .radial = radial,
         .space = space,
@@ -140,12 +147,15 @@ pub fn paint(p: anytype, key: Str) !void {
     }
     const source = get(dict, "/Function");
     const function = doc.resolve(source);
-    if (pdf.starts(function, "[")) {
+    if (mesh and source.len == 0) {
+        g.direct = true;
+    } else if (pdf.starts(function, "[")) {
         g.separate = true;
         var l = pdf.Lexer.array(function);
         for (g.functions[0..n]) |*f| f.* = try Function.parseMulti(p, l.value() orelse return error.InvalidShading, inputs, 1, 0);
         if (l.next() != null) return error.InvalidShading;
     } else g.functions[0] = try Function.parseMulti(p, source, inputs, n, 0);
+    if (mesh) return @import("mesh.zig").paint(p, &g, reference, eq(kind, "5"));
     const m = p.state.ctm;
     const det = m.a * m.d - m.b * m.c;
     if (!std.math.isFinite(det)) return error.InvalidMatrix;
