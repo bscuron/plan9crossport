@@ -78,6 +78,7 @@ const Editor = struct {
     origin: Point = Pt(width / 2, height / 2),
     last: Point = Pt(width / 2, height / 2),
     drag: u32 = 0,
+    segment: ?d.Rectangle = null,
     waiting_release: bool = false,
     size: Point = Pt(width, height),
     fn panelY(e: *const Editor) i32 {
@@ -149,9 +150,26 @@ const Editor = struct {
         if (@as(i64, d.Dx(area)) * d.Dy(area) > 64 * 1024 * 1024) return error.CanvasTooLarge;
         var fresh = try Image.init(e.a, area, if (e.canvas) |im| im.chan else d.XRGB32);
         errdefer fresh.deinit();
-        fresh.fill((colors[e.back] << 8) | 255);
+        // A drag along the edge grows the canvas on every mouse sample.
+        // Copy native screen pixels by scanline instead of compositing the
+        // entire previous drawing through RGBA for each new column.
+        if (fresh.chan == d.XRGB32) {
+            const row = fresh.data[0..fresh.stride];
+            var x: usize = 0;
+            while (x < row.len) : (x += 4) std.mem.writeInt(u32, row[x..][0..4], colors[e.back], .little);
+            var offset = fresh.stride;
+            while (offset < fresh.data.len) : (offset += fresh.stride) @memcpy(fresh.data[offset..][0..fresh.stride], row);
+        } else fresh.fill((colors[e.back] << 8) | 255);
         if (e.canvas) |*im| {
-            try mem.memimagedraw(fresh, im.r, im.*, im.r.min, null, Pt(0, 0), .S);
+            if (fresh.chan == d.XRGB32) {
+                const delta = d.subpt(im.r.min, area.min);
+                var dest = @as(usize, @intCast(delta.y)) * fresh.stride + @as(usize, @intCast(delta.x)) * 4;
+                var src: usize = 0;
+                while (src < im.data.len) : (src += im.stride) {
+                    @memcpy(fresh.data[dest..][0..im.stride], im.data[src..][0..im.stride]);
+                    dest += fresh.stride;
+                }
+            } else try mem.memimagedraw(fresh, im.r, im.*, im.r.min, null, Pt(0, 0), .S);
             im.deinit();
         }
         e.canvas = fresh;
@@ -173,6 +191,7 @@ const Editor = struct {
         e.origin = d.subpt(e.last, d.mulpt(p, e.zoom));
     }
     fn mouse(e: *Editor, p: Point, buttons: u32) !bool {
+        e.segment = null;
         const down = buttons & 7;
         defer e.last = p;
         // paint.c reads the rest of a stroke or pan before testing the
@@ -218,12 +237,32 @@ const Editor = struct {
             if (!start and d.eqpt(target, from)) return false;
             var r = d.insetrect(d.canonrect(d.Rpt(from, target)), -e.brush);
             r.max = d.addpt(r.max, Pt(1, 1));
+            const previous = if (e.canvas) |im| im.r else d.ZR;
             try e.expand(r);
             try e.save(r, start);
             const im = e.canvas.?;
             try stroke(im, from, target, e.brush, colors[color]);
+            // With a limited palette, newly allocated background can
+            // quantize to a different color outside the stroke rectangle.
+            if (im.chan == d.XRGB32 or d.eqrect(previous, im.r)) e.segment = r;
         }
         return true;
+    }
+    // paint.c calls update(&r) during a drag. Keep mouse input responsive
+    // by limiting pixel conversion to the part of the stroke above the bar.
+    fn presentSegment(e: *const Editor, screen: Image, r: d.Rectangle) ?d.Rectangle {
+        var area = d.Rpt(d.addpt(e.origin, d.mulpt(r.min, e.zoom)), d.addpt(e.origin, d.mulpt(r.max, e.zoom)));
+        if (!d.rectclip(&area, d.Rect(0, 0, e.size.x, e.panelY()))) return null;
+        const im = e.canvas.?;
+        var y = area.min.y;
+        while (y < area.max.y) : (y += 1) {
+            var x = area.min.x;
+            while (x < area.max.x) : (x += 1) {
+                const p = Pt(x, y);
+                screen.put(p, im.rgba(e.point(p)) >> 8);
+            }
+        }
+        return area;
     }
     fn present(e: *Editor, screen: Image) !void {
         const split: usize = @intCast(e.brushStart());
@@ -534,6 +573,13 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
             .expose => try win.present(screen),
             .mouse => |m| {
                 dirty = try editor.mouse(Pt(m.x, m.y), m.buttons);
+                if (editor.segment) |r| {
+                    dirty = false;
+                    const area = editor.presentSegment(screen, r) orelse continue;
+                    if (@import("builtin").os.tag == .windows) {
+                        try win.presentRows(screen, @intCast(area.min.y), @intCast(d.Dy(area)));
+                    } else try win.present(screen);
+                }
             },
             .key => |key| {
                 if (editor.drag != 0 or editor.waiting_release) {
@@ -686,4 +732,29 @@ test "Paint drags keep drawing and panning beneath the palette until release" {
     _ = try e.mouse(Pt(700, q.y), 1);
     _ = try e.mouse(q, 0);
     try t.expectEqual(10, e.brush);
+}
+
+test "incremental drag frames match a full redraw across zoom, edges and palette" {
+    const t = std.testing;
+    const bounds = d.Rect(0, 0, 121, 91);
+    var actual = try Image.init(t.allocator, bounds, d.XRGB32);
+    defer actual.deinit();
+    var expected = try Image.init(t.allocator, bounds, d.XRGB32);
+    defer expected.deinit();
+    for ([_]i32{ 1, 2, 8 }) |zoom| {
+        var e = Editor{ .a = t.allocator, .origin = Pt(55, 47), .zoom = zoom, .ink = 3, .back = 4 };
+        defer e.deinit();
+        e.resize(bounds.max);
+        try e.present(actual);
+        for ([_]Point{ Pt(54, 29), Pt(71, 43), Pt(67, 58), Pt(41, 68), Pt(-8, 87), Pt(-35, 99), Pt(130, -9) }) |p| {
+            try t.expect(try e.mouse(p, 1));
+            if (e.presentSegment(actual, e.segment.?)) |r| {
+                try t.expect(r.min.y >= 0 and r.max.y <= e.panelY());
+            }
+            try e.present(expected);
+            try t.expectEqualSlices(u8, expected.data, actual.data);
+        }
+        _ = try e.mouse(e.last, 0);
+        try t.expect(e.segment == null);
+    }
 }

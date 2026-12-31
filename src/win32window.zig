@@ -196,11 +196,19 @@ pub fn label(self: *W, text: []const u8) !void {
     if (api.SetWindowTextW(self.hwnd, title) == 0) return error.InvalidLabel;
 }
 pub fn present(self: *W, im: Image) !void {
+    return self.presentRows(im, 0, self.height);
+}
+
+// Describe the changed rows as a complete top-down DIB. Keeping the full
+// stride avoids a second buffer for narrow rectangles.
+pub fn presentRows(self: *W, im: Image, first_row: u16, rows: u16) !void {
+    if (first_row >= self.height or rows == 0 or rows > self.height - first_row) return error.WrongFrame;
     if (im.chan != @import("draw.zig").XRGB32 or im.stride != @as(usize, self.width) * 4 or im.data.len != im.stride * self.height) return error.WrongFrame;
     const dc = api.GetDC(self.hwnd) orelse return error.NoDeviceContext;
     defer _ = api.ReleaseDC(self.hwnd, dc);
-    const bitmap = Bitmap{ .width = self.width, .height = -@as(i32, self.height) };
-    if (api.SetDIBitsToDevice(dc, 0, 0, self.width, self.height, 0, 0, 0, self.height, im.data.ptr, &bitmap, 0) == 0) return error.PresentFailed;
+    const bitmap = Bitmap{ .width = self.width, .height = -@as(i32, rows) };
+    const pixels = im.data[@as(usize, first_row) * im.stride ..];
+    if (api.SetDIBitsToDevice(dc, 0, first_row, self.width, rows, 0, 0, 0, rows, pixels.ptr, &bitmap, 0) == 0) return error.PresentFailed;
 }
 fn push(self: *W, e: Event) void {
     if (self.count == self.pending.len) return;
