@@ -69,11 +69,11 @@ const Options = struct {
                     '+' => o.first = number(&arg, 1),
                     'd' => o.spacing = 2,
                     'e' => {
-                        o.expand_char = character(&arg, '\t');
+                        o.expand_char = character(&arg, o.expand_char);
                         o.expand = number(&arg, 8);
                     },
                     'i' => {
-                        o.compress_char = character(&arg, '\t');
+                        o.compress_char = character(&arg, o.compress_char);
                         o.compress = number(&arg, 8);
                     },
                     'h' => {
@@ -95,7 +95,7 @@ const Options = struct {
                         if (arg.len > 0) arg = arg[1..];
                     },
                     'n' => {
-                        o.num_sep = character(&arg, '\t');
+                        o.num_sep = character(&arg, o.num_sep);
                         o.num = number(&arg, 5);
                         o.balance = true;
                     },
@@ -133,10 +133,11 @@ const Input = struct {
         in.buffer_left -= 1;
     }
 
-    fn hasData(in: *Input) !bool {
+    // Bgetrune treats a failed read as the end of this stream. For
+    // example, an open directory is empty, and other files still print.
+    fn hasData(in: *Input) bool {
         if (in.eof) return false;
-        _ = in.reader.interface.peekByte() catch |err| {
-            if (err != error.EndOfStream) return err;
+        _ = in.reader.interface.peekByte() catch {
             in.eof = true;
             return false;
         };
@@ -148,7 +149,7 @@ const Input = struct {
         const down = o.mode == .down and o.columns > 1;
         var pos: usize = 0;
         while (!in.eof) {
-            const c = (try utf.read(&in.reader.interface)) orelse {
+            const c = (utf.read(&in.reader.interface) catch null) orelse {
                 in.eof = true;
                 break;
             };
@@ -294,8 +295,8 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
     // decode sees a lone continuation byte, or EOF if it was the last byte.
     if (down) {
         const reader = &inputs[0].reader.interface;
-        const lead = reader.peekByte() catch |err| if (err == error.EndOfStream) return false else return err;
-        const bytes = reader.peek(utf.required(lead)) catch |err| if (err == error.EndOfStream) return false else return err;
+        const lead = reader.peekByte() catch return false;
+        const bytes = reader.peek(utf.required(lead)) catch return false;
         reader.toss(utf.decode(bytes).?.width - 1);
         if (max_rows == 0) return true;
     }
@@ -338,7 +339,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
             }
             if (last < records.items.len) {
                 for (inputs) |*in| {
-                    if (try in.hasData()) break;
+                    if (in.hasData()) break;
                 } else records.items.len = last;
             }
         } else {
