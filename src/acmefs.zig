@@ -2244,7 +2244,8 @@ const Command = struct {
         }
         if (!job.local and (mode == '|' or mode == '>')) job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
         job.replace = !job.local and owner != null and (mode == '|' or mode == '<');
-        const label = if (ranges.len != 0) command else script;n        const first = label[0 .. std.mem.findAny(u8, label, " \t\r\n") orelse label.len];
+        const label = if (ranges.len != 0) command else script;
+        const first = label[0 .. std.mem.findAny(u8, label, " \t\r\n") orelse label.len];
         job.label = try a.dupe(u8, std.fs.path.basename(first));
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
