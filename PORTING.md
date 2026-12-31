@@ -302,6 +302,5 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libthread` | 25 | Pending |
 | `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation and cached random reads) |
 | `tmac` | 47 | Partial (packages installed from pinned source. Common man and ms macros built into the formatter) |
-| `src/libventi` | 34 | Partial (scores, block types, zero extension and truncation, root and entry records, 02 and 04 client and server RPC, streaming file creation and cached random reads) |
 | `troff` | 139 | Installed verbatim (devutf font metrics, charlib and terminal tables. Default devices also embedded) |
 | `unix` | 53 | Pending |
