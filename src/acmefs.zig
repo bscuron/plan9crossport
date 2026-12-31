@@ -2159,6 +2159,66 @@ const View = struct {
         try writer.interface.flush();
         try dest.link(io);
     }
+    fn loadDump(v: *View, path: Str) !void {
+        const h = v.host;
+        const data = try Io.Dir.cwd().readFileAlloc(h.io, path, h.a, .unlimited);
+        defer h.a.free(data);
+        // Stage all records first, including linked Zerox views. An invalid
+        // file cannot leave a half-restored row or reuse live 9P identifiers.
+        var staged = Host{ .io = h.io, .a = h.a, .user = h.user, .root = h.root, .fonts = h.fonts };
+        defer staged.deinit();
+        try staged.load(data);
+        var layout = View{ .host = &staged, .target = v.target, .font = v.font, .alternate = v.alternate, .top = v.top };
+        layout.initialLayout(false);
+        const count = staged.windows.items.len;
+        try h.windows.ensureUnusedCapacity(h.a, count);
+        try h.order.ensureUnusedCapacity(h.a, count);
+        for (staged.windows.items, 0..) |w, i| {
+            const id = std.math.cast(u32, h.windows.items.len + i + 1) orelse return error.TooManyWindows;
+            const number = try std.fmt.allocPrint(h.a, "{d}", .{id});
+            h.a.free(w.number);
+            w.id = id;
+            w.number = number;
+        }
+        if (layout.ncol >= v.ncol) {
+            v.ncol = layout.ncol;
+            v.widths = layout.widths;
+            h.visible_columns = v.ncol;
+        }
+        for (&staged.headers, 0..) |*header_entry, i| if (header_entry.text != null) {
+            if (h.headers[i].text) |*old| old.deinit(h.a);
+            h.headers[i] = header_entry.*;
+            header_entry.text = null;
+        };
+        for (staged.windows.items) |w| {
+            h.windows.appendAssumeCapacity(w);
+            h.order.appendAssumeCapacity(w);
+            h.logWindow(w, "new");
+            v.columns[w.column] = w.id;
+        }
+        staged.windows.clearRetainingCapacity();
+        if (count != 0) v.activate(h.windows.items[h.windows.items.len - count].id);
+        h.changed = true;
+    }
+
+    fn dumpCommand(v: *View, saving: bool, file: Str) !void {
+        const h = v.host;
+        const home = if (h.command_env) |env| env.get("HOME") orelse env.get("home") orelse env.get("USERPROFILE") else null;
+        if (file.len == 0 and (home == null or home.?.len == 0)) return h.output(0, "can't find $HOME\n");
+        // The argument can point into a tag replaced during Load.
+        const path = if (file.len != 0) try h.a.dupe(u8, file) else try std.fs.path.join(h.a, &.{ home.?, "acme.dump" });
+        defer h.a.free(path);
+        (if (saving) v.saveDump(path) else v.loadDump(path)) catch |err| {
+            const reason: Str = switch (err) {
+                error.PathAlreadyExists => "file already exists",
+                error.FileNotFound => "No such file or directory",
+                error.InvalidDump, error.TruncatedDump => "bad dump file",
+                else => @errorName(err),
+            };
+            try h.warn("can't {s} {s}: {s}\n", .{ if (saving) @as(Str, "create dump file") else "open load file", path, reason });
+        };
+    }
+
     fn initialLayout(v: *View, start_directory: bool) void {
         defer v.host.visible_columns = v.ncol;
         const windows = v.host.windows.items;
@@ -2562,7 +2622,7 @@ const View = struct {
         };
     }
     fn builtin(text: Str) bool {
-        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo", ' ');
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo Load", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
         return false;
     }
@@ -2571,6 +2631,7 @@ const View = struct {
         const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
+        if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), arg);
         if (eq(cmd, "Kill")) return Command.kill(v.host, arg);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "New")) {
@@ -2687,7 +2748,7 @@ const View = struct {
             v.warning = @errorName(err);
         };
         if (eq(cmd, "Open")) return v.key(15);
-        if (eq(cmd, "Dump")) return v.requestEntry(.dump, "");
+        if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), "");
         if (eq(cmd, "Run")) return v.key(18);
         if (eq(cmd, "Edit")) return v.requestEntry(.edit, "");
         if (eq(cmd, "Look")) {
@@ -3114,7 +3175,7 @@ const View = struct {
             if (external) {
                 // A 9P client may replay a built-in, but may not launch
                 // jobs, inject arguments or synthesize an Edit submission.
-                if (!builtin(needle) or eq(needle, "Run") or eq(needle, "Send")) return;
+                if (!builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
             const selected = std.mem.trim(u8, needle, " \t\r\n");
@@ -7625,4 +7686,43 @@ test "Acme modifier taps chord during a held selection and never start Execute" 
     try t.expect(v.sweep == null);
     try v.mouse(.{ .buttons = 0, .x = 100, .y = y, .time = 2002 });
     try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme Dump and Load use HOME or an explicit name and append complete sessions without replacing live clients" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(home);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "saved λ");
+    try v.selectedCommand(null, "Dump");
+    _ = try tmp.dir.statFile(t.io, "acme.dump", .{});
+    try w.replace(&h, zero, "new ");
+    try v.selectedCommand(null, "Load");
+    try t.expectEqualStrings("new saved λ", h.get(1).?.doc.body.items);
+    try t.expectEqualStrings("saved λ", h.get(2).?.doc.body.items);
+    try t.expectEqualStrings("2", h.get(2).?.number);
+    const file = try std.fs.path.join(a, &.{ home, "more" });
+    defer a.free(file);
+    const command = try std.mem.concat(a, u8, &.{ "Dump ", file });
+    defer a.free(command);
+    try v.selectedCommand(w, command);
+    try v.loadDump(file);
+    try t.expectEqual(4, h.windows.items.len);
+    const data = try tmp.dir.readFileAlloc(t.io, "more", a, .unlimited);
+    defer a.free(data);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "more", .data = data[0 .. data.len - 2] });
+    try t.expectError(error.TruncatedDump, v.loadDump(file));
+    try t.expectEqual(4, h.windows.items.len);
 }

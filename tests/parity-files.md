@@ -23,6 +23,13 @@ All writes and deletes used temporary files.
 | CMD-06 | Start sleep 2 in the private editor, then issue Kill sleep. The reference reported sleep: exit signal: kill in folder/+Errors. Kill no_such_command reported Kill: no process no_such_command in bare +Errors. Row insertion follows acme.c waitthread. The Zig test checks the row before and after killing only its own spawned command. |
 | CMD-03 | Select echo replay, open the event reader and press B2 on the selection. The reference returned MX2 2 followed by the expansion MX0 11. Writing MX2 2 back ran echo replay and appended replay to folder/+Errors. Replaying Send with init selected appended init and a newline. |
 | CMD-12 | Append two lines, echo first and echo second, to a scratch body. Replay one MX range covering both lines. Both outputs appeared in order in folder/+Errors. The port regression test sweeps the same two lines locally. |
+| CMD-14, CMD-16, CMD-24 | Set HOME and home to the private directory. Dump created acme.dump there. Dump foo.dump used the editor process directory. Load appended a second dirty copy of the saved sibling window without replacing the live one. The reference overwrote a scratch acme.dump. The port still warns on an existing dump and does not save on hangup, pending approval of automatic writes. |
+
+Runtime Load restores the saved windows, layout and tags. It resolves paths
+against the saved directory while retaining the running process directory
+and default fonts. Stored executable records are skipped, as at startup.
+CMD-25 was not exercised because restoring these records would run commands
+from a saved document.
 
 The port permits external commands, Send and command arguments on a
 reply to a complete local B2 gesture read from that window. It accepts
