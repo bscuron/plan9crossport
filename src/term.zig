@@ -463,6 +463,38 @@ const Selection = struct {
     start: ?d.Point = null,
     expanded: bool = false,
     clicked: usize = 0,
+    outside: ?d.Point = null,
+    due: i64 = 0,
+
+    fn track(s: *Selection, g: *const Grid, pos: d.Point) void {
+        const bottom = 1 + @as(i32, @intCast(g.rows)) * g.lh;
+        if (s.start == null or (pos.y >= 1 and pos.y <= bottom)) {
+            s.outside = null;
+            return;
+        }
+        if (s.outside == null) s.due = 0;
+        s.outside = pos;
+    }
+    // frselect scrolls one more row for each font height past the frame,
+    // then waits 100 ms. Keep processing PTY output between scrolls.
+    fn scroll(s: *Selection, t: *Text, g: *Grid, now: i64) i32 {
+        const pos = s.outside orelse return -1;
+        if (s.due > now) return @intCast(s.due - now);
+        const bottom = 1 + @as(i32, @intCast(g.rows)) * g.lh;
+        if (pos.y < 1) {
+            t.top -|= @intCast(1 + @divTrunc(1 - pos.y, g.lh));
+        } else if (pos.y > bottom and !g.visible(t.len())) {
+            t.top += @intCast(1 + @divTrunc(pos.y - bottom, g.lh));
+        }
+        if (t.top == g.first) {
+            s.outside = null;
+            return -1;
+        }
+        g.first = @min(t.top, g.lines.items.len - 1);
+        s.update(t, g.hit(t, pos), pos, 0, false);
+        s.due = now + 100;
+        return 0;
+    }
 
     fn update(s: *Selection, t: *Text, at: usize, pos: d.Point, time: u32, press: bool) void {
         if (press) {
@@ -488,6 +520,7 @@ const Selection = struct {
         s.last = if (!s.expanded and t.anchor == t.end) t.anchor else null;
         s.released = time;
         s.start = null;
+        s.outside = null;
     }
 };
 // wscroll keeps the gesture until release, including while the
@@ -567,6 +600,7 @@ const Grid = struct {
     }
     fn hit(g: *Grid, t: *Text, p: d.Point) usize {
         const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - 1), g.lh)));
+        if (y >= g.first + g.rows) return if (g.first + g.rows < g.lines.items.len) g.lines.items[g.first + g.rows] else t.len();
         if (y >= g.lines.items.len) return t.len();
         var i = g.lines.items[y];
         const end = if (y + 1 < g.lines.items.len) g.lines.items[y + 1] else t.len();
@@ -578,7 +612,7 @@ const Grid = struct {
             const step = if (c == '\t') g.tab - col % g.tab else 1;
             col += step;
             const w = g.cw * @as(i32, @intCast(step));
-            if (p.x < x + @divTrunc(w, 2)) break;
+            if (p.x < x + w) break;
             x += w;
         }
         return i;
@@ -1018,6 +1052,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 break :blk 0;
             }
             break :blk delay;
+        } else if (selection.outside != null) blk: {
+            const delay = selection.scroll(&text, &grid, Io.Timestamp.now(io, .awake).toMilliseconds());
+            if (delay == 0) dirty = true;
+            break :blk delay;
         } else -1;
         var keyboard = false;
         var output = false;
@@ -1169,7 +1207,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
                     if (pressed & 8 != 0) text.top -|= step else text.top +|= step;
                 } else if (buttons & 1 != 0) {
+                    if (dirty) try grid.layout(&text);
                     selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
+                    selection.track(&grid, pos);
                 } else if (pressed & 2 != 0) {
                     menu = try Menu.open(screen, &font, pos, last, editor.cook, editor.scroll);
                     win.warp(menu.?.center());
@@ -1432,6 +1472,34 @@ test "9term keeps the first visible rune while wrapping and trimming history" {
     try grid.layout(&text);
     try t.expectEqual(5, grid.lines.items[grid.first]);
     try t.expectEqual('n', text.rune(grid.lines.items[grid.first]));
+}
+
+test "9term selection tracks whole glyphs and repeats across frame edges" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    for (0..40) |_| try text.receive("abc\n");
+    var grid = Grid{ .a = t.allocator, .rows = 4, .cols = 20, .tab = 8, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try grid.layout(&text);
+    var selection: Selection = .{};
+    const p = d.Pt(left + 8, 16);
+    selection.update(&text, grid.hit(&text, p), p, 0, true);
+    try t.expectEqual(4, text.anchor);
+    selection.track(&grid, d.Pt(50, 77));
+    try t.expectEqual(0, selection.scroll(&text, &grid, 100));
+    try t.expectEqual(2, text.top);
+    try t.expectEqual(24, text.end);
+    try t.expectEqual(50, selection.scroll(&text, &grid, 150));
+    try t.expectEqual(0, selection.scroll(&text, &grid, 200));
+    try t.expectEqual(4, text.top);
+    selection.track(&grid, d.Pt(left, 0));
+    try t.expectEqual(0, selection.scroll(&text, &grid, 300));
+    try t.expectEqual(3, text.top);
+    try t.expectEqual(12, text.end);
+    try t.expectEqual(4, text.anchor);
+    selection.release(&text, 0);
+    try t.expectEqual(-1, selection.scroll(&text, &grid, 400));
 }
 
 test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
