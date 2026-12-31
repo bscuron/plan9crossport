@@ -26,6 +26,12 @@ pub fn errorText(err: anyerror) []const u8 {
         error.FileNotFound => "No such file or directory",
         error.AccessDenied, error.PermissionDenied => "Permission denied",
         error.NotDir => "Not a directory",
+        error.IsDir => "Is a directory",
+        error.InputOutput => "Input/output error",
+        error.DiskQuota => "Disk quota exceeded",
+        error.FileTooBig => "File too large",
+        error.NoSpaceLeft => "No space left on device",
+        error.BrokenPipe => "Broken pipe",
         else => @errorName(err),
     };
 }

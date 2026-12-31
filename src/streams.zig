@@ -16,10 +16,7 @@ const Options = struct {
     ignore: bool = false,
 };
 
-fn reason(err: anyerror) []const u8 {
-    if (err == error.IsDir) return "Is a directory";
-    return @import("metadata.zig").errorText(err);
-}
+const reason = @import("metadata.zig").errorText;
 
 pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
