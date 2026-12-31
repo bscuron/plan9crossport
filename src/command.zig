@@ -51,6 +51,7 @@ pub const Command = enum {
     @"9p",
     @"9fs",
     @"venti/printarena",
+    @"venti/venti",
     @"venti/fmtarenas",
     @"venti/printarenapart",
     @"venti/rdarena",
