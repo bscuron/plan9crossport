@@ -396,7 +396,7 @@ const Parser = struct {
 
     fn release(p: *Parser, box: Box) void {
         p.used[box.id] = false;
-        p.ctx.classes[box.id] = .{ .left = box.left, .right = box.right };
+        p.ctx.registers[box.id] = box;
     }
 
     const Column = struct {
@@ -468,7 +468,7 @@ const Parser = struct {
         return false;
     }
     fn resultBox(p: *Parser, id: usize, height: f64, base: f64) Box {
-        const classes = p.ctx.classes[id];
+        const classes = p.ctx.registers[id];
         return .{ .id = id, .height = height, .base = base, .left = classes.left, .right = classes.right };
     }
     fn matrix(p: *Parser, level: u8, font: Str, scale: f64) anyerror!Box {
@@ -550,6 +550,60 @@ const Parser = struct {
         p.tokens = p.tokens[1..];
         return word;
     }
+    fn bracket(p: *Parser, delim: u8, left: bool, count: usize, middle: usize) !void {
+        const w = p.ctx.out;
+        if (p.ctx.min_points == 4) try w.writeAll("\\v'0.13m'");
+        const edge: Str = if (left) "\\(l" else "\\(r";
+        if (delim == 'n' and left) {
+            // "left nothing" still applies the vertical device adjustment.
+        } else if ((delim == 'c' or delim == 'f') and count == 1) {
+            try w.print("{s}{c}", .{ edge, delim });
+        } else {
+            try w.writeAll("\\b'");
+            if ((delim == '{' and left) or (delim == '}' and !left)) {
+                try w.print("{s}t", .{edge});
+                for (0..middle / 2) |_| try w.writeAll("\\(bv");
+                try w.print("{s}k", .{edge});
+                for (0..middle / 2) |_| try w.writeAll("\\(bv");
+                try w.print("{s}b", .{edge});
+            } else if (delim == 'c' or delim == 'f' or has(if (left) "([" else ")]", delim)) {
+                const round = delim == '(' or delim == ')';
+                if (delim == 'f') try w.writeAll("\\(bv") else try w.print("{s}{c}", .{ edge, if (round) @as(u8, 't') else 'c' });
+                for (0..middle) |_| try w.writeAll("\\(bv");
+                if (delim == 'c') try w.writeAll("\\(bv") else try w.print("{s}{c}", .{ edge, if (round) @as(u8, 'b') else 'f' });
+            } else {
+                try w.splatByteAll(delim, middle + 2);
+            }
+            try w.writeByte('\'');
+        }
+        if (p.ctx.min_points == 4) try w.writeAll("\\v'-0.13m'");
+    }
+    fn enclosed(p: *Parser, id: usize, level: u8, font: Str, scale: f64) !Box {
+        const left = (try p.take())[0];
+        var b = try p.sequence(id, level + 1, font, scale);
+        const right = if (eq(p.peek(), "right")) blk: {
+            _ = try p.take();
+            break :blk (try p.take())[0];
+        } else @as(u8, 0);
+        const braces = left == '{' or right == '}';
+        const n = @floor(b.height / scale + 0.99);
+        if (!(n >= 0 and n <= 100000)) return error.ExpressionTooDeep;
+        var count: usize = @intFromFloat(@max(n, 1));
+        if (braces) count = @max(3, count | 1);
+        const middle = count -| if (braces) @as(usize, 3) else 2;
+        const shift = if (@abs(b.height / 2 - b.base) >= 0.5 * scale) rounded(0.4 + (b.base - b.height / 2) / scale) else 0;
+        b.height = (@as(f64, @floatFromInt(count)) + 0.3) * scale;
+        b.base = b.height / 2 - 0.4 * scale;
+        const w = p.ctx.out;
+        try w.print(".ds {d} \\^", .{b.id});
+        try p.bracket(left, true, count, middle);
+        if (shift != 0) try w.print("\\v'{d}m'", .{-shift});
+        try w.print("\\*({d}", .{b.id});
+        if (shift != 0) try w.print("\\v'{d}m'", .{shift});
+        if (right != 0) try p.bracket(right, false, count, middle);
+        try w.writeByte('\n');
+        return b;
+    }
     fn unit(p: *Parser, id: usize, level: u8, font: Str, prec: u8, scale: f64) anyerror!Box {
         if (level >= 64) return error.ExpressionTooDeep;
         const word = try p.take();
@@ -564,6 +618,17 @@ const Parser = struct {
         } else if (eq(word, "{")) {
             b = try p.sequence(id, level + 1, font, scale);
             if (!eq(try p.take(), "}")) return error.MissingBrace;
+        } else if (eq(word, "mark")) {
+            b = try p.unit(id, level + 1, font, 4, scale);
+            p.ctx.markline = 1;
+            try w.print(".ds {d} \\k(09\\*({d}\n", .{ b.id, b.id });
+        } else if (eq(word, "lineup")) {
+            p.ctx.markline = 2;
+            b = p.ctx.registers[id];
+            b.id = id;
+            try w.print(".ds {d} \\h'|\\n(09u'\n", .{id});
+        } else if (eq(word, "left")) {
+            b = try p.enclosed(id, level, font, scale);
         } else if (eq(word, "size")) {
             b = try p.sized(id, level, font, scale);
         } else if (eq(word, "fat")) {
@@ -643,17 +708,24 @@ const Parser = struct {
     }
     fn sequence(p: *Parser, id: usize, level: u8, font: Str, scale: f64) anyerror!Box {
         var b = try p.unit(id, level, font, 0, scale);
-        while (p.tokens.len > 0 and !eq(p.peek(), "}") and !eq(p.peek(), "above")) {
+        while (p.tokens.len > 0 and !eq(p.peek(), "}") and !eq(p.peek(), "above") and !eq(p.peek(), "right")) {
+            const lineup = eq(p.peek(), "lineup");
+            if (lineup) _ = try p.take();
             const right = try p.unit(try p.reserve(), level, font, 0, scale);
+            if (lineup) {
+                p.ctx.markline = 2;
+                try p.ctx.out.print(".nr {d} \\w'\\*({d}{s}'\n.ds {d} \\h'|\\n(09u-\\n({d}u'\\*({d}\n", .{ b.id, b.id, pad(spacing[b.right][right.left]), b.id, b.id, b.id });
+            }
             try b.combine(right, p.ctx.out);
             p.release(right);
         }
         return b;
     }
 };
-const Classes = struct { left: u8 = 0, right: u8 = 0 };
 const Context = struct {
-    classes: [100]Classes = @splat(.{}),
+    registers: [100]Box = @splat(.{ .id = 0, .height = 0 }),
+    markline: u8 = 0,
+    space: ?Str = null,
     a: Allocator,
     out: *Io.Writer,
     base_points: i32 = 10,
@@ -692,13 +764,15 @@ const Context = struct {
             const end = std.mem.findAny(u8, s, "{}~^\t \n\r\"") orelse s.len;
             const token = s[0..end];
             s = s[end..];
-            if (eq(token, "gsize") or eq(token, "gfont")) {
+            if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
                 s = std.mem.trimStart(u8, s, " \t\n");
                 const n = std.mem.findAny(u8, s, " \t\n") orelse s.len;
                 if (n == 0) return error.BadDefinition;
                 const arg = s[0..n];
                 s = s[n..];
-                if (eq(token, "gfont")) {
+                if (eq(token, "space")) {
+                    ctx.space = arg;
+                } else if (eq(token, "gfont")) {
                     ctx.global_font = try fontCode(ctx.a, arg);
                 } else {
                     const size = try pointSize(arg, ctx.base_points);
@@ -733,6 +807,10 @@ const Context = struct {
     }
     fn emit(ctx: *Context, input: Str, id: usize) !?usize {
         var tokens: std.ArrayList(Str) = .empty;
+        if (id == 11 and ctx.markline != 0) {
+            ctx.markline = 0;
+            try ctx.out.writeAll(".nr MK 0\n");
+        }
         if (ctx.absolute) try ctx.out.writeAll(".nr 99 \\n(.s\n");
         try ctx.lex(input, 0, &tokens);
         if (tokens.items.len == 0) return null;
@@ -743,15 +821,17 @@ const Context = struct {
         const up = rounded(b.height - b.base - 1.2);
         const down = rounded(b.base - 0.2);
         const w = ctx.out;
-        if (up > 0.01 or down > 0.01) {
+        if (ctx.space != null or up > 0.01 or down > 0.01) {
             try w.print(".ds {d} ", .{b.id});
-            if (up > 0.01) try w.print("\\x'0-{d}m'", .{up});
+            if (ctx.space) |amount| try w.print("\\x'0-{s}'", .{amount}) else if (up > 0.01) try w.print("\\x'0-{d}m'", .{up});
             try w.print("\\*({d}", .{b.id});
-            if (down > 0.01) try w.print("\\x'{d}m'", .{down});
+            if (ctx.space == null and down > 0.01) try w.print("\\x'{d}m'", .{down});
             try w.writeByte('\n');
         }
         if (ctx.absolute) try w.print(".ds {d} {s}\\*({d}\\s\\n(99\n", .{ b.id, try parser.dps(1, 1), b.id });
+        ctx.space = null;
         if (id == 11) {
+            if (ctx.markline != 0) try w.print(".nr MK {d}\n", .{ctx.markline});
             try w.print(".if {d}m>\\n(.v .ne {d}m\n.rn {d} 10\n", .{ rounded(b.height), rounded(b.height), b.id });
             if (!ctx.suppress) try w.writeAll("\\&\\*(10\n");
         }

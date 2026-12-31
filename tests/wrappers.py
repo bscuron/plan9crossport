@@ -194,3 +194,11 @@ with tempfile.TemporaryDirectory() as home:
     for flags in [(), ("-p2",), ("-s12",), ("-s15", "-p4"), ("-Tutf", "-m8"), ("-Tcat",), ("-Taps",)]:
         compare("eqn", *flags, data=data)
     compare("eqn", data=b".EQ\ngsize 12\ndelim $$\n.EN\n$x$ plus $y$.\n")
+    displays = ["left ( x right )", "left [ x over y right ]", "left { x right }", "left none x right |",
+                "left floor x right floor", "left ( x", "left ( x right none",
+                "left ( left | a right | + b right )", "left { pile {a above b above c above d} right }",
+                "x mark = y", "lineup = 2", "x lineup = z", "x", "lineup", "lineup x",
+                "space 3m mark {x over y}", "lineup = 2"]
+    data = "".join(f".EQ\n{x}\n.EN\n" for x in displays).encode()
+    compare("eqn", data=data)
+    compare("eqn", "-Tutf", "-s12", data=data)
