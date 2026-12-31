@@ -25,8 +25,10 @@ through GDI and uses the Win32 message queue for input. Client sizes are
 fixed except in `9term`, `paint` and image and document viewers.
 Graphical devdraw exchanges Unicode text with the
 X11, macOS and Windows clipboards.
-Windows builds have passed selected Wine tests. Native Windows validation is pending. Without `NAMESPACE`,
-graphical Acme on Windows runs without its 9P service. Windows terminal
+On Windows, run `zig-out\bin\acme.exe` after a normal build. Acme opens a
+window by default. If the 9P namespace or a local socket is unavailable,
+Acme still edits local files. Use `PLAN9_DISPLAY=offscreen` to start
+only the 9P service with a configured namespace. Windows terminal
 snapshots use a Unix-domain socket in `NAMESPACE` or `%LOCALAPPDATA%\Temp`. `9term` uses
 a Unix PTY or Windows ConPTY. Resizing `9term` updates the PTY rows and columns.
 On Wine and Windows versions without ConPTY, `9term` and `win` use redirected
@@ -224,7 +226,7 @@ are separate processes and require an installation of their own.
 | `tref` | Resolve troff reference labels and report missing definitions |
 | `ppm`, `toppm` | Convert between Plan 9 images and portable bitmaps, greymaps and pixmaps |
 | `png`, `topng` | Read non-interlaced PNG files and encode PNG images with alpha, optional gamma and comments |
-| `rio [-s] [-grey] [-font name] [-term program] [-virtuals n] [exit or restart]` | Use mouse menus to manage a local X11 display or a private Win32 session and switch virtual desktops, based on David Hogan’s 9wm and Russ Cox’s rio (see LICENSE.rio) |
+| `rio [-s] [-grey] [-font name] [-term program] [-virtuals n] [exit or restart]` | Use mouse menus to manage a local X11 display or the Windows desktop and switch virtual desktops, based on David Hogan’s 9wm and Russ Cox’s rio (see LICENSE.rio) |
 | `winwatch [-ns] [-e regexp] [-f font] [-W geometry]` | List live X11 windows by instance or title and right-click to raise a client |
 | `xshove [-s screen] [window rectangle]` | List local X11 clients and adjust matching windows by ID, class or instance |
 | `snarfer [-v]` | Keep local X11 clipboard text available after the selection owner exits, copy XQuartz selections to the macOS pasteboard, or request delayed Unicode clipboard text on Windows. The -v flag prints each new value |
@@ -314,18 +316,28 @@ are separate processes and require an installation of their own.
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
 
-On Windows, `rio -virtuals 2 -term "notepad.exe"` opens a private session.
-New runs the supplied native command line, defaulting to the sibling
-`9.exe 9term`. Rio manages one top-level window on the primary thread of
-each directly launched program. Programs that open their windows in a
-separate process or thread are outside this session. Tile fits windows
-inside the rio area. Next cycles focus. Move and Reshape invoke the native
-window controls. Delete requests a normal close.
-Hide and Restore affect the current desktop. Right-click the rio background
-for commands and a list of hidden windows to restore by title. Middle-click
-for desktops or use F1 through F12.
-Exit shows hidden windows and leaves applications running. Restart returns
-to the first desktop and tiles it. X-specific appearance flags have no effect.
+### Windows rio
+
+Run `zig-out\bin\rio.exe -virtuals 2` to manage windows on the current
+desktop. Rio places a gray background behind applications and gives ordinary
+top-level windows a colored border. It finds windows that were open before
+startup and windows started by other programs. Explorer and the taskbar stay
+running. Minimized, maximized, owned, utility, shell and elevated windows may
+be skipped. The background covers the primary work area.
+
+Hold the right mouse button on the background and release over a menu item.
+Choose **New**, then drag with the right button from one corner of the desired
+window to the other. The default program is `9term`. The `-term` option sets a
+different command line. **Move**, **Reshape**, **Hide** and **Delete** first
+ask you to pick a window with the right button. Delete requests a normal
+application close. Restore a hidden window by choosing its title from the menu.
+With multiple desktops, hold the middle button on the background to select
+one, or use the scroll wheel.
+
+Run `zig-out\bin\rio.exe exit` in a second shell for a clean exit. Rio restores
+the original decorations and geometry and shows windows it hid. Forcibly
+ending the process can leave those changes in place. The X11 font and
+stipple options have no effect on Windows.
 
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret
@@ -759,12 +771,12 @@ and `tests/windows.py`, then run `py -3 tests/windows.py zig-out/windows --deskt
 Run `python3 tests/windows.py --host zig-out` for a native Unix control.
 The shared fixtures cover binary pipes, Unicode paths, arguments, file
 effects, exit status, rc subprocesses and offscreen devdraw. The desktop
-test adds GDI readback, input and window resizing. It sends Win32 menu commands
-to a private rio process and verifies tiling, focus, hiding, restoration,
-desktop switching, client deletion and cleanup on exit. An independent
-window must remain visible in its original position. A second run opensnthe default 9term and types a conditional exit command into cmd.exe.nMouse-driven menu
-selection and interactive border drags still need testing. Keep Wine results
-separate from native Windows validation.
+tests exercise GDI readback, input, cursors, window resizing and Acme startup
+without a namespace. Only the disposable Wine session and hosted CI desktop
+also run the rio tests. They start an independent client before rio, then test
+tiling, focus, hiding, restoration, desktop switching, client deletion and
+cleanup on exit. A second run opens the default 9term and sends a conditional
+exit command to cmd.exe. Wine results are separate from native Windows checks.
 
 On a Windows desktop, run `zig test src/win32_smoke.zig -luser32 -lgdi32`
 to check color order, scanline orientation, Unicode input, mouse events and

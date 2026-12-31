@@ -54,6 +54,7 @@ const Item = struct { label: [64:0]u16 = @splat(0), id: usize };
 const State = struct {
     mode: enum { idle, menu, aim, drag } = .idle,
     popup: ?HWND = null,
+    command: usize = 1,
     button: u32 = 0,
     items: [128]Item = undefined,
     n: usize = 0,
@@ -168,6 +169,12 @@ fn pack(rect: Rect) isize {
     inline for (.{ rect.bottom, rect.right, rect.top, rect.left }) |v| bits = (bits << 16) | @as(u16, @intCast(v));
     return @bitCast(bits);
 }
+pub fn sweep(host: HWND, command: usize) void {
+    state.mode = .aim;
+    state.command = command;
+    _ = SetCapture(host);
+    _ = SetCursor(LoadCursorW(null, @ptrFromInt(32515)));
+}
 pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
     const bits: usize = @bitCast(l);
     const p = Point{ .x = coord(bits), .y = coord(bits >> 16) };
@@ -184,6 +191,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
     }
     if (state.mode == .idle) {
         if (msg != 0x204 and msg != 0x207) return null;
+        if (msg == 0x207 and ui.count < 2) return 0;
         open(host, msg, p, ui);
         return 0;
     }
@@ -205,9 +213,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         const id = if (sel) |index| state.items[index].id else 0;
         cancel(host);
         if (id == 1) {
-            state.mode = .aim;
-            _ = SetCapture(host);
-            _ = SetCursor(LoadCursorW(null, @ptrFromInt(32515)));
+            sweep(host, id);
         } else if (id != 0) _ = SendMessageW(host, 0x111, id, -1);
         return 0;
     }
@@ -231,7 +237,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
             const rect = state.rectangle();
             state.mode = .idle;
             cancel(host);
-            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= 48 and rect.bottom - rect.top >= 32) _ = SendMessageW(host, 0x111, 1, pack(rect));
+            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= 48 and rect.bottom - rect.top >= 32) _ = SendMessageW(host, 0x111, state.command, pack(rect));
         } else outline(host);
         return 0;
     }
