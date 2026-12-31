@@ -37,7 +37,7 @@ fn repeat(w: *Io.Writer, c: u8, n: i64) !void {
     for (0..@as(usize, @intCast(std.math.clamp(n, 0, 100000)))) |_| try w.writeByte(c);
 }
 const Style = struct { face: usize = 1, size: i64 = 10 };
-const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, space_count: u8 = 1, optional: bool = false, control: bool = false, end_word: bool = false };
+const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, space_count: u8 = 1, markers: u8 = 0, optional: bool = false, control: bool = false, end_word: bool = false };
 const Font = struct {
     name: Str = "",
     widths: std.StringHashMapUnmanaged(i64) = .empty,
@@ -202,7 +202,9 @@ const Device = struct {
                 continue;
             }
             x += motion;
-            if (g.word) try w.splatByteAll('w', g.space_count);
+            // Tabs emit word markers without introducing a breakable gap.
+            const spaces = if (g.word) g.space_count else 0;
+            try w.splatByteAll('w', @max(g.markers, spaces));
             if (g.control) {
                 try w.print("\nH{d}\ns{d}\nf{d}\nV{d}\nx X {s}\n", .{ x, g.style.size, g.style.face, d.y, g.code });
                 d.current = g.style;
@@ -290,6 +292,7 @@ const Formatter = struct {
     trap_depth: u8 = 0,
     pending: i64 = 0,
     input_x: i64 = 0,
+    input_markers: u8 = 0,
     continued: bool = false,
     position: i64 = 0,
     line: std.ArrayList(Glyph) = .empty,
@@ -777,6 +780,8 @@ const Formatter = struct {
         var style = f.style;
         if (f.underline > 0 and (!f.terminal() or (!special and (code.len > 1 or (code.len == 1 and std.ascii.isAlphanumeric(code[0])))))) style.face = f.underline_face;
         try f.word.append(f.d.a, .{ .style = style, .code = code, .special = special, .width = try f.d.width(style, code, special), .gap = f.inner_gap });
+        f.word.items[f.word.items.len - 1].markers = f.input_markers;
+        f.input_markers = 0;
         f.input_x += f.word.items[f.word.items.len - 1].width;
         f.inner_gap = 0;
     }
@@ -795,7 +800,10 @@ const Formatter = struct {
         if (f.fill and !f.continued and s[0] == ' ') try f.flush(false);
         // Tabs measure positions on the input line, independent of the
         // text from preceding lines that fill mode has yet to flush.
-        if (!f.continued) f.input_x = 0;
+        if (!f.continued) {
+            f.input_x = 0;
+            f.input_markers = 0;
+        }
         f.continued = false;
         while (s.len != 0) {
             if (s[0] == ' ' or s[0] == '\t') {
@@ -805,11 +813,13 @@ const Formatter = struct {
                 if (!inside) try f.appendWord();
                 if (s[0] == ' ') {
                     const space = try f.d.width(f.style, " ", false);
+                    if (!f.fill and (s.len == 1 or s[1] != ' ')) f.input_markers +|= 1;
                     f.pending += space;
                     f.input_x += space;
                 } else {
                     const here = f.input_x;
                     for (f.tabs) |t| if (t > here) {
+                        if (here != 0) f.input_markers +|= 1;
                         if (inside) {
                             f.no_break = true;
                             f.inner_gap += t - here;
@@ -920,6 +930,7 @@ const Formatter = struct {
         const tail_gap = f.inner_gap;
         f.inner_gap = 0;
         if (!f.fill or f.center > 0) {
+            if (f.pending > 0 and f.line.items.len != 0) f.line.items[f.line.items.len - 1].end_word = true;
             try f.flush(false);
             if (f.center > 0) f.center -= 1;
         } else {
