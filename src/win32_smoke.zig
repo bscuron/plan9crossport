@@ -170,7 +170,9 @@ test "installed acme opens a visible window without a namespace or explicit disp
         defer _ = ReleaseDC(h, dc);
         if (GetPixel(dc, 479, 120) == 0 and GetPixel(dc, 477, 120) == 0xffffff and GetPixel(dc, 494, 120) == 0xeaffff) break;
     } else return error.AcmeMissingDivider;
-    // New in the right-hand column splits the directory window.
+    // Place the pointer over the directory before Ctrl-N. Otherwise a
+    // desktop pointer in the left column changes the command target.
+    try t.expect(PostMessageW(h, 0x200, 0, (120 << 16) | 650) != 0);
     try t.expect(PostMessageW(h, 0x102, 14, 0) != 0);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
