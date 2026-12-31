@@ -49,7 +49,7 @@ pub fn geometry(original: Str, old: X.Rect) !X.Rect {
     return result;
 }
 pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *std.Io.Writer) !u8 {
-    if (@import("builtin").os.tag == .windows) return error.NoDisplay;
+    const native = @import("builtin").os.tag == .windows;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var screen: u8 = 0;
@@ -63,10 +63,11 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
         argv = argv[1..];
     }
     if (argv.len != 0 and argv.len != 2) return error.Usage;
-    var w: Window = undefined;
-    try w.openScreen(io, a, env, screen);
-    defer w.close();
-    const q = X.Query{ .w = &w, .a = arena.allocator() };
+    if (native and screen != 0) return error.NoScreen;
+    var w: if (native) void else Window = undefined;
+    if (!native) try w.openScreen(io, a, env, screen);
+    defer if (!native) w.close();
+    const q = if (native) @import("winclients.zig").Query{ .a = arena.allocator() } else X.Query{ .w = &w, .a = arena.allocator() };
     if (argv.len == 2) _ = try geometry(argv[1], std.mem.zeroes(X.Rect));
     for (try q.list(0)) |client| {
         const r = client.rect;
@@ -78,13 +79,14 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
             const id = try std.fmt.bufPrint(&buf, "{x:0>8}", .{client.id});
             for ([_]?Str{ client.instance, client.class, id }) |field| {
                 if (std.mem.indexOf(u8, field orelse continue, argv[0]) != null) {
-                    try (try geometry(argv[1], r)).configure(&w, client.id);
+                    const target = try geometry(argv[1], r);
+                    if (native) try client.configure(target) else try target.configure(&w, client.id);
                     break;
                 }
             }
         }
     }
-    if (argv.len == 2) try q.sync();
+    if (!native and argv.len == 2) try q.sync();
     return 0;
 }
 test "absolute and relative sizes, positions and corners" {
