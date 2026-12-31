@@ -65,6 +65,8 @@ const Manager = struct {
     grey: bool,
     menu: Menu,
     term: ?Str,
+    env: *const std.process.Environ.Map,
+    screen: u8,
     pending: ?Action = null,
     target: u32 = 0,
     drag: ?Drag = null,
@@ -87,12 +89,18 @@ const Manager = struct {
     fn terminal(m: *Manager, r: X.Rect) !void {
         const io = m.w.io;
         const a = m.q.a;
+        var vars = try m.env.clone(a);
+        defer vars.deinit();
+        if (m.w.screen_count > 1) {
+            const base = std.mem.sliceTo(m.env.get("DISPLAY").?, '.');
+            try vars.put("DISPLAY", try std.fmt.allocPrint(a, "{s}.{d}", .{ base, m.screen }));
+        }
         if (m.term) |command| {
-            _ = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", command } });
+            _ = try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "/bin/sh", "-c", command } });
         } else {
             const path = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "9term" });
             const size = try std.fmt.allocPrint(a, "{d}x{d}", .{ r.width, r.height });
-            _ = std.process.spawn(io, .{ .argv = &.{ path, "-w", "-W", size } }) catch try std.process.spawn(io, .{ .argv = &.{ "xterm", "-ut" } });
+            _ = std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ path, "-w", "-W", size } }) catch try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "xterm", "-ut" } });
         }
         m.new_rect = r;
     }
@@ -394,13 +402,13 @@ const Manager = struct {
         }
         return null;
     }
-    fn loop(m: *Manager, arena: *std.heap.ArenaAllocator) !Result {
+    fn start(m: *Manager) !void {
         const w = m.w;
-        defer m.clients.deinit(m.a);
+        errdefer m.clients.deinit(m.a);
         // Only one client can select SubstructureRedirect on a root.
         try w.request(2, 0, &.{ w.root, 1 << 11, 0x18200c }, "");
         (X.Query{ .w = w, .a = m.a }).sync() catch return error.ManagerAlreadyRunning;
-        defer m.cleanup() catch {};
+        errdefer m.cleanup() catch {};
         if (m.grey) {
             // Tile the root with one staggered black dot per four pixels.
             const tile = w.id + 6;
@@ -416,29 +424,66 @@ const Manager = struct {
         } else try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
         try w.request(61, 0, &.{ w.root, 0, 0 }, "");
         try Drag.init(w);
-        try w.request(22, 0, &.{ w.id, m.atoms.running, 0 }, "");
+        if (m.screen == 0) try w.request(22, 0, &.{ w.id, m.atoms.running, 0 }, "");
         try m.property(m.atoms.number, 6, m.count);
         try m.property(m.atoms.current, 6, 0);
         var ids = try m.q.children(w.root);
         while (ids.len >= 4) : (ids = ids[4..]) m.manage(X.word(ids, 0), true) catch |err| if (err != error.WindowGone) return err;
+    }
+};
+
+// Each root has an event connection and a query connection. A synchronous
+// query must never drain events queued for a different screen.
+const Screen = struct {
+    events: Window,
+    queries: Window,
+    manager: Manager,
+    fn close(screen: *Screen) void {
+        screen.manager.cleanup() catch {};
+        screen.manager.clients.deinit(screen.manager.a);
+        screen.events.close();
+        screen.queries.close();
+    }
+};
+fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
+    var fds: [255]std.posix.pollfd = undefined;
+    while (true) {
+        _ = arena.reset(.retain_capacity);
+        var status: i32 = 0;
         while (true) {
-            _ = arena.reset(.retain_capacity);
+            const child = std.posix.system.waitpid(-1, &status, std.posix.W.NOHANG);
+            if (std.posix.errno(child) != .SUCCESS or child == 0) break;
+        }
+        var buffered = false;
+        for (screens, 0..) |*screen, i| {
+            const w = &screen.events;
             try w.output.interface.flush();
-            var status: i32 = 0;
-            while (true) {
-                const child = std.posix.system.waitpid(-1, &status, std.posix.W.NOHANG);
-                if (std.posix.errno(child) != .SUCCESS or child == 0) break;
-            }
-            if (!try w.waitEvent(1000)) continue;
+            buffered = buffered or w.input.interface.bufferedLen() != 0;
+            fds[i] = .{ .fd = w.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
+        }
+        _ = try std.posix.poll(fds[0..screens.len], if (buffered) 0 else 1000);
+        for (screens, 0..) |*screen, i| {
+            const w = &screen.events;
+            if (fds[i].revents == 0 and w.input.interface.bufferedLen() == 0) continue;
             var msg: X.Message = undefined;
             try w.input.interface.readSliceAll(&msg);
-            if (m.event(&msg) catch |err| switch (err) {
+            const desktop = screen.manager.desktop;
+            if (screen.manager.event(&msg) catch |err| switch (err) {
                 error.WindowGone => continue,
                 else => return err,
             }) |result| return result;
+            // Plan 9 rio has one virtual desktop index for all X roots.
+            if (screen.manager.desktop != desktop) {
+                for (screens) |*peer| {
+                    if (peer == screen) continue;
+                    try peer.manager.changeDesktop(screen.manager.desktop);
+                    try peer.events.output.interface.flush();
+                }
+            }
         }
     }
-};
+}
+
 pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     var count: u8 = 1;
     var grey = false;
@@ -488,12 +533,22 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         try q.sync();
         return 0;
     }
+    const screens = try a.alloc(Screen, conn.screen_count);
+    defer a.free(screens);
     while (true) {
-        var w: Window = undefined;
-        try w.openHidden(io, a, env);
-        defer w.close();
-        var manager = Manager{ .a = a, .w = &w, .q = q, .atoms = atoms, .count = count, .grey = grey, .term = term, .menu = try Menu.init(&w, arena.allocator(), font) };
-        if (try manager.loop(&arena) == .exit) return 0;
+        var started: usize = 0;
+        defer for (screens[0..started]) |*screen| screen.close();
+        for (screens, 0..) |*screen, index| {
+            const n: u8 = @intCast(index);
+            try screen.events.openScreen(io, a, env, n);
+            errdefer screen.events.close();
+            try screen.queries.openScreen(io, a, env, n);
+            errdefer screen.queries.close();
+            screen.manager = .{ .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), font) };
+            try screen.manager.start();
+            started += 1;
+        }
+        if (try dispatch(screens, &arena) == .exit) return 0;
     }
 }
 
