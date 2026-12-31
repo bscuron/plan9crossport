@@ -158,10 +158,10 @@ const Page = struct {
         const size = @abs(s.size) * @sqrt(m.c * m.c + m.d * m.d);
         if (s.mode >= 4 and p.text_clip == null) p.text_clip = .empty;
         if (s.mode != 3 and @abs(pt.x) < 1e7 and @abs(pt.y) < 1e7 and size > 0 and size < 10000) {
-            const code = if (c == 173) "-" else if (c >= 128) "?" else &[_]u8{c};
-            p.raster.clip = s.clip;
+            const code = if (c == 173) '-' else if (c >= 127) '?' else c;
             p.raster.ink = if (s.mode == 1 or s.mode == 5) s.stroke else s.fill;
-            try p.raster.glyphInto(p, code, s.font.face, @intFromFloat(@round(size)), @intFromFloat(@round(pt.x * 10)), @intFromFloat(@round(pt.y * 10)));
+            const glyph = m.concat(.{ .a = s.size * s.stretch, .d = s.size, .f = s.rise });
+            try @import("text.zig").bitmap(p, code, glyph);
         }
         const step = s.size * s.font.widths[c] + s.spacing + (if (c == ' ') s.word_spacing else 0);
         p.tm.translate(s.stretch * step, 0);
@@ -589,4 +589,28 @@ test "PDF dashes carry across segments, restart for subpaths and honor odd array
         .{ 8, 23, 0 }, .{ 11, 23, 255 }, .{ 2, 28, 0 },  .{ 3, 28, 255 }, .{ 6, 28, 0 },   .{ 7, 28, 0 }, .{ 8, 28, 255 },
     });
     try std.testing.expectError(error.InvalidDash, expectPathPixels("[0 0] 1 d", &.{}));
+}
+
+test "PDF text matrices rotate and reflect the glyph masks and their advances" {
+    const t = std.testing;
+    const input = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/MediaBox[0 0 144 48]>>endobj\n3 0 obj<</Type/Page/Contents 4 0 R>>endobj\n4 0 obj<<>>stream\n" ++
+        "BT /F 23 Tf 2 Ts 1 0 0 1 7 13 Tm (FR) Tj 0 1 -1 0 83 7 Tm (FR) Tj -100 Tz 1 0 0 1 137 13 Tm (FR) Tj ET\nendstream\nendobj\n";
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try render(t.allocator, input, 72, false, false, &out.writer);
+    var r = Io.Reader.fixed(out.written());
+    var im = try mem.readmemimage(t.allocator, &r);
+    defer im.deinit();
+    var ink: usize = 0;
+    for (0..48) |j| {
+        const y: i32 = @intCast(j);
+        for (0..48) |i| {
+            const x: i32 = @intCast(i);
+            const value = im.pixel(draw.Pt(x, y));
+            if (value < 255) ink += 1;
+            try t.expectEqual(value, im.pixel(draw.Pt(48 + y, 47 - x)));
+            try t.expectEqual(value, im.pixel(draw.Pt(143 - x, y)));
+        }
+    }
+    try t.expect(ink > 100);
 }
