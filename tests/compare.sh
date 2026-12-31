@@ -52,6 +52,15 @@ compare rc -c 'exit 2'
 compare rc -c 'x=`{echo a b}; echo $#x $x; echo `{echo hello | cat}'
 compare rc -c 'cd /; pwd'
 compare rc -c 'shift; echo $*' a b c
+(
+    export PLAN9="$(cd "$ref/.." && pwd)"
+    export PATH="$PLAN9/bin:$PATH"
+    printf "aa\nbb\nc\nd\ne\n" > "$tmp/lines"
+    compare mc -6 "$tmp/lines"
+    compare lc README.md build.zig
+    printf "xx\bZ\n" > "$tmp/lines"
+    compare nobs "$tmp/lines"
+)
 compare zerotrunc
 compare read
 compare read -m
