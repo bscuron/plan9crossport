@@ -89,7 +89,7 @@ fn preview(io: Io, a: Allocator, env: *const Env, root: Str, path: Str, view: Vi
     }
     const input = try cwd.readFileAlloc(io, path, a, .unlimited);
     var device = Io.Writer.Allocating.init(a);
-    try @import("troff.zig").formatManual(io, a, root, input, &device.writer, .device, false);
+    try @import("troff.zig").formatManual(io, a, root, try @import("eqn.zig").manual(a, input), &device.writer, .device, false);
     switch (view) {
         .proof => return @import("proof.zig").show(io, a, env, device.written(), out),
         .page => {
@@ -245,7 +245,8 @@ pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, 
             }
             const mode: @import("troff.zig").Mode = if (view == .terminal) .terminal else .device;
             const source = try Io.Dir.cwd().readFileAlloc(io, page, pa, .unlimited);
-            const prepared = if (mode == .terminal) try @import("tbl.zig").terminalManual(pa, source) else source;
+            const equations = try @import("eqn.zig").manual(pa, source);
+            const prepared = if (mode == .terminal) try @import("tbl.zig").terminalManual(pa, equations) else equations;
             try @import("troff.zig").formatManual(io, pa, root, prepared, out, mode, true);
         }
     }

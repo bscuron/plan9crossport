@@ -135,6 +135,8 @@ with tempfile.TemporaryDirectory() as home:
     root = Path(home)
     (root / "rcmain").symlink_to(ref.parent / "rcmain")
     (root / "bin").symlink_to(ref, target_is_directory=True)
+    for path in ["tmac", "troff"]:
+        (root / path).symlink_to(ref.parent / path, target_is_directory=True)
     man = root / "man"
     man.mkdir()
     (man / "fonts").symlink_to(ref.parent / "man" / "fonts")
@@ -158,3 +160,9 @@ with tempfile.TemporaryDirectory() as home:
     compare("lookman", "alpha", "be")
     compare("lookman", "beta")
     compare("lookman", "test")
+    (man / "man1" / "demo.1").write_text(
+        ".TH DEMO 1\n.EQ\ndelim $$\n.EN\n.SH NAME\ndemo \\- some math\n.PP\n"
+        "Inline $x + y$ gives $z$.\n")
+    compare("man", "demo")
+    compare("eqn", data=b'.EQ\ndelim $$\n.EN\n$font L "$$" )$.\n')
+    compare("eqn", data=b".EQ\nfont CW text + font B x\n.EN\n")

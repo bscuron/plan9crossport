@@ -66,7 +66,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/lc` | 1 | Partial (ls -p and mc pipeline with terminal and 9term sizing tested, shares ls and font limits) |
 | `bin/lookman` | 1 | Partial (case folding, prefix intersection and index path formatting tested with installed and synthetic indexes, native Windows checks pending) |
 | `bin/macedit` | 1 | Partial (paths with spaces read directly as data) |
-| `bin/man` | 1 | Partial (installed and custom sections, index lookup, unindexed page fallback, terminal pages, troff output, HTML, proof and page preview. Full typesetter layout and equation preprocessing pending) |
+| `bin/man` | 1 | Partial (installed and custom sections, index lookup, unindexed page fallback, terminal pages, troff output, HTML, proof and page preview. Equation preprocessing enabled, full typesetter layout and complex equations pending) |
 | `bin/mount` | 1 | Partial (Linux kernel 9P routing and FUSE fallback, no live mounts tested) |
 | `bin/nobs` | 1 | Partial (sed overstrike removal tested on ASCII, Unicode and incomplete lines. Shares sed limits) |
 | `bin/nroff` | 1 | Partial (shares troff terminal device) |
@@ -163,7 +163,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/du.c` | 1 | Directory traversal uses device and inode on Linux and BSD hosts and volume serial and file index on Windows. Falls back to inode when the volume lookup fails |
 | `src/cmd/echo.c` | 1 | Partial |
 | `src/cmd/ed.c` | 1 | Partial (in-memory buffer, signal recovery pending, line limits, some error cases and interactive shell behavior differ) |
-| `src/cmd/eqn` | 26 | Partial (inline and display expressions, fractions, scripts, radicals. Matrices, accents, limits, sizing and device tuning pending) |
+| `src/cmd/eqn` | 26 | Partial (inline and display expressions, named fonts, quoted delimiters, fractions, scripts, radicals. Matrices, accents, limits, sizing and device tuning pending) |
 | `src/cmd/faces` | 7 | Partial (dblook, 48-pixel face loading, offscreen contact sheets, X11, AppKit and Win32 browsing, history and showmail. Live seemail events and resizing pending) |
 | `src/cmd/factor.c` | 1 | Pending |
 | `src/cmd/file.c` | 1 | Partial (regular-file and MIME classification, Plan 9 subfont validation and 106 header fixtures compared with upstream. Special device validation pending) |
