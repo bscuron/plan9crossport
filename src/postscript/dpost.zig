@@ -115,6 +115,87 @@ fn graphic(d: *proof.Preview, line: Str) !void {
         else => return error.UnsupportedPostScript,
     }
 }
+// forms.ps arranges logical pages in a centered grid. It can rotate
+// the grid another quarter turn to fit more of the physical sheet.
+const Forms = struct {
+    count: usize = 1,
+    index: usize = 0,
+    sheet: ?mem.Image = null,
+    columns: usize = 1,
+    rows: usize = 1,
+    scale: f64 = 1,
+    rotate: bool = false,
+    width: i32 = 0,
+    height: i32 = 0,
+
+    fn deinit(f: *Forms) void {
+        if (f.sheet) |*sheet| sheet.deinit();
+    }
+    fn real(n: anytype) f64 {
+        return @floatFromInt(n);
+    }
+    fn prepare(f: *Forms, dpi: i32, landscape: bool) !void {
+        if (f.width != 0) return;
+        f.width = @divTrunc(dpi * 17, 2);
+        f.height = dpi * 11;
+        f.rotate = landscape;
+        if (f.count == 1) return;
+        f.columns = @intFromFloat(@ceil(@sqrt(real(f.count))));
+        f.rows = (f.count + f.columns - 1) / f.columns;
+        if (landscape) std.mem.swap(usize, &f.columns, &f.rows);
+        const inset = real(dpi) * 5 / 72;
+        const w = real(if (landscape) f.height else f.width);
+        const h = real(if (landscape) f.width else f.height);
+        const grid_width = w * real(f.columns);
+        const grid_height = h * real(f.rows);
+        const normal = @min((w - 2 * inset) / grid_width, (h - 2 * inset) / grid_height);
+        const turned = @min((h - 2 * inset) / grid_width, (w - 2 * inset) / grid_height);
+        f.scale = @max(normal, turned);
+        if (turned > normal) f.rotate = !landscape;
+        if (@min(w, h) * f.scale < 1) return error.InvalidForms;
+    }
+
+    fn cell(f: Forms, landscape: bool) draw.Rectangle {
+        if (f.count == 1) return draw.Rect(0, 0, f.width, f.height);
+        const col = f.index % f.columns;
+        const row = f.index / f.columns;
+        const w = real(if (landscape) f.height else f.width) * f.scale;
+        const h = real(if (landscape) f.width else f.height) * f.scale;
+        const x = real(f.width) / 2 + if (f.rotate)
+            (real(row) - real(f.rows) / 2) * h
+        else
+            (real(col) - real(f.columns) / 2) * w;
+        const y = real(f.height) / 2 + if (f.rotate)
+            (real(f.columns - 1 - col) - real(f.columns) / 2) * w
+        else
+            (real(row) - real(f.rows) / 2) * h;
+        return draw.Rect(@intFromFloat(x), @intFromFloat(y), @intFromFloat(x + if (f.rotate) h else w), @intFromFloat(y + if (f.rotate) w else h));
+    }
+
+    fn advance(f: *Forms, landscape: bool, out: *Io.Writer) !void {
+        const sheet = f.sheet.?;
+        if (f.count > 1) {
+            const r = f.cell(landscape);
+            var y = r.min.y;
+            while (y <= r.max.y) : (y += 1) {
+                sheet.put(draw.Pt(r.min.x, y), 0);
+                sheet.put(draw.Pt(r.max.x, y), 0);
+            }
+            var x = r.min.x;
+            while (x <= r.max.x) : (x += 1) {
+                sheet.put(draw.Pt(x, r.min.y), 0);
+                sheet.put(draw.Pt(x, r.max.y), 0);
+            }
+        }
+        f.index += 1;
+        if (f.index == f.count) {
+            try mem.writememimage(sheet, out);
+            @memset(sheet.data, 255);
+            f.index = 0;
+        }
+    }
+};
+
 // Recognize the numeric definitions emitted by tr2post and text2post.
 // Both prologues translate in inches before scaling, and rotate logical
 // landscape pages 90 degrees counterclockwise on the physical sheet.
@@ -124,6 +205,7 @@ const Layout = struct {
     margin: f64 = 0,
     aspect: f64 = 1,
     mag: f64 = 1,
+    forms: Forms = .{},
     landscape: bool = false,
     scale_x: f64 = 1,
     scale_y: f64 = 1,
@@ -133,6 +215,11 @@ const Layout = struct {
         const key = word(&s);
         const field = word(&s);
         if (!eq(word(&s), "def")) return;
+        if (eq(key, "/formsperpage")) {
+            l.forms.count = try std.fmt.parseInt(usize, field, 10);
+            if (l.forms.count == 0 or l.forms.count > 4096) return error.InvalidForms;
+            return;
+        }
         if (eq(key, "/landscape")) {
             l.landscape = eq(field, "true");
             return;
@@ -144,9 +231,11 @@ const Layout = struct {
     }
     fn begin(l: *Layout, d: *proof.Preview, dpi: i32, text_page: bool) !void {
         if (l.mag <= 0 or l.aspect <= 0 or dpi < 1 or dpi > 1200) return error.InvalidResolution;
-        const units: f64 = @floatFromInt(dpi);
-        const width = if (l.landscape) dpi * 11 else @divTrunc(dpi * 17, 2);
-        const height = if (l.landscape) @divTrunc(dpi * 17, 2) else dpi * 11;
+        try l.forms.prepare(dpi, l.landscape);
+        const units = Forms.real(dpi) * l.forms.scale;
+        const cell = l.forms.cell(l.landscape);
+        const width = if (l.forms.rotate) draw.Dy(cell) else draw.Dx(cell);
+        const height = if (l.forms.rotate) draw.Dx(cell) else draw.Dy(cell);
         // postprint.ps also fits the short side when in landscape.
         const sx = units * l.mag * (if (text_page and l.landscape) @as(f64, 8.5 / 11.0) else 1);
         const sy = sx * l.aspect;
@@ -166,24 +255,30 @@ const Layout = struct {
         d.raster = try Raster.init(d.a, w, h, @intFromFloat(resolution));
     }
 
-    fn finish(l: Layout, d: *proof.Preview, dpi: i32) !void {
+    fn finish(l: *Layout, d: *proof.Preview) !void {
         if (d.raster == null) return;
-        if (!l.landscape and l.scale_x == 1 and l.scale_y == 1) return d.endPage();
+        const f = &l.forms;
+        if (f.count == 1 and !f.rotate and l.scale_x == 1 and l.scale_y == 1) return d.endPage();
+        if (f.sheet == null) {
+            f.sheet = try mem.Image.init(d.a, draw.Rect(0, 0, f.width, f.height), draw.GREY8);
+            @memset(f.sheet.?.data, 255);
+        }
+        const sheet = f.sheet.?;
         const src = d.raster.?.image;
-        const width: usize = @intCast(@divTrunc(dpi * 17, 2));
-        const height: usize = @intCast(dpi * 11);
-        var sheet = try mem.Image.init(d.a, draw.Rect(0, 0, @intCast(width), @intCast(height)), draw.GREY8);
-        defer sheet.deinit();
+        const cell = f.cell(l.landscape);
+        const width: usize = @intCast(draw.Dx(cell));
+        const height: usize = @intCast(draw.Dy(cell));
+        const start = @as(usize, @intCast(cell.min.y)) * sheet.stride + @as(usize, @intCast(cell.min.x));
         for (0..height) |y| {
             for (0..width) |x| {
-                const u = if (l.landscape) height - 1 - y else x;
-                const v = if (l.landscape) x else y;
-                const i: usize = @intFromFloat(@as(f64, @floatFromInt(u)) / l.scale_x);
-                const j: usize = @intFromFloat(@as(f64, @floatFromInt(v)) / l.scale_y);
-                sheet.data[y * sheet.stride + x] = src.data[j * src.stride + i];
+                const u = if (f.rotate) height - 1 - y else x;
+                const v = if (f.rotate) x else y;
+                const i: usize = @intFromFloat(Forms.real(u) / l.scale_x);
+                const j: usize = @intFromFloat(Forms.real(v) / l.scale_y);
+                sheet.data[start + y * sheet.stride + x] = src.data[j * src.stride + i];
             }
         }
-        try mem.writememimage(sheet, d.out);
+        try f.advance(l.landscape, d.out);
         d.raster.?.deinit();
         d.raster = null;
     }
@@ -271,11 +366,13 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
     const index = troff orelse std.mem.find(u8, input, "% Version 3.3.2 prologue for text files.") orelse return error.UnsupportedPostScript;
     var page = TextPage{};
     var layout = Layout{};
+    defer layout.forms.deinit();
     var d = proof.Preview.init(a, .{ .ppi = dpi }, out);
     defer d.deinit();
     var lines = std.mem.tokenizeScalar(u8, input[index..], '\n');
     var pages: usize = 0;
     var active = false;
+    var setup = true;
     var embedded = false;
     var metrics: Metrics = .{};
     while (lines.next()) |raw| {
@@ -283,9 +380,10 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
         if (eq(line, "%ps_include: begin")) embedded = true;
         if (eq(line, "%ps_include: end")) embedded = false;
         if (embedded or line.len == 0) continue;
-        if (pages == 0 and line[0] == '/') try layout.setup(line);
+        if (eq(line, "setup")) setup = false;
+        if (setup and pages == 0 and line[0] == '/') try layout.setup(line);
         if (starts(line, "%%Page: ")) {
-            try layout.finish(&d, dpi);
+            try layout.finish(&d);
             pages += 1;
             try layout.begin(&d, dpi, troff == null);
             if (troff == null) try d.motion('V', d.size * 11);
@@ -315,5 +413,26 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
         }
     }
     if (pages == 0) return error.NoPages;
-    try layout.finish(&d, dpi);
+    try layout.finish(&d);
+    while (layout.forms.index != 0) try layout.forms.advance(layout.landscape, out);
+}
+
+test "forms layouts align rotated and landscape cells with the physical page" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |landscape| {
+        for ([_]usize{ 2, 3, 4, 6, 8, 9, 12, 16, 27, 256 }) |n| {
+            var f = Forms{ .count = n };
+            try f.prepare(72, landscape);
+            for (0..n) |i| {
+                f.index = i;
+                const r = f.cell(landscape);
+                try t.expect(draw.Dx(r) > 0 and draw.Dy(r) > 0);
+                try t.expect(r.min.x >= 4 and r.min.y >= 4);
+                try t.expect(r.max.x < 609 and r.max.y < 789);
+                if (n == 2 and i == 0) {
+                    try t.expectEqual(if (landscape) draw.Rect(53, 5, 559, 396) else draw.Rect(53, 396, 559, 787), r);
+                }
+            }
+        }
+    }
 }
