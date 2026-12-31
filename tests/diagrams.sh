@@ -66,6 +66,11 @@ box sprintf("Load %.1f%%", 12.5) above
 A: box; sprintf("height=%g", A.height) at A.n
 box sprintf("%+04.1f %.3e",1.2,3.4)
 A: circle; B: box; line from A to B sprintf("width=%g", B.wid) above
+if !(1>2) && (2+2==4) then {box} else {circle}
+if sprintf("%g",1) == "1" then {box} else {ellipse}
+foo = bar = 1; box wid foo ht bar
+box sprintf("%g %g %g",2^3^2,-2^2,7.7%2.1)
+for i=1 to 3 do {if i%2 == 0 then {box} else {circle}}
 PICTURES
 
 printf '1,2 "hello, world"\n3 4 "cool"\n' >"$tmp/points"
@@ -117,6 +122,9 @@ label top "hi" above "there" ljust size + 2 "test" down 0.4
 label left "a" width 1
 plot sprintf("x=%.1f, y=%g",1.2,3) at 5,10
 ticks top left 0.4 up 0.1 from 0 to 2
+if 1<2 && 2<=2 then {1 2} else {2 4}
+if "a" == "b" then {1 2} else {3 4}
+for i=1 to 3 do {if i%2 == 0 then {next at i, i} else {next at i,2*i}}
 GRAPH
 printf '1 2 3 4 5\n2 3 4 5 6\n' >"$tmp/input"
 compare_diagram graph -o 4 -p rbrg
