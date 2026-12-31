@@ -36,13 +36,58 @@ const Value = union(enum) {
             },
         };
     }
-    fn num(v: Value) !Number {
+    fn num(v: Value, a: Allocator) !Number {
         return switch (v) {
             .number => |n| n,
-            .text, .array => error.ExpectedNumber,
+            // dc stores strings and numbers in the same byte blocks.
+            // A block containing only base-100 digits also denotes a
+            // number, with the last byte holding the decimal scale.
+            .text => |text| blk: {
+                if (!numericBlock(text)) return error.ExpectedNumber;
+                var n = try Number.integer(a, 0);
+                if (text.len == 0) break :blk n;
+                n.scale = text[text.len - 1];
+                const radix = try Number.integer(a, 100);
+                var i = text.len - 1;
+                while (i != 0) {
+                    i -= 1;
+                    try n.mantissa.mul(&n.mantissa, &radix.mantissa);
+                    try n.mantissa.addScalar(&n.mantissa, text[i]);
+                }
+                break :blk n;
+            },
+            .array => error.ExpectedNumber,
         };
     }
 };
+
+fn numericBlock(text: Str) bool {
+    for (text) |b| if (b > 99) return false;
+    return true;
+}
+
+// P emits the raw little-endian base-100 digits up to the first NUL.
+// Negative numbers use a radix complement and a non-printable sign byte.
+fn writeBlock(a: Allocator, out: *Io.Writer, n: Number) !void {
+    if (!n.mantissa.eqlZero()) {
+        const digits = try n.mantissa.toConst().abs().toStringAlloc(a, 10, .lower);
+        var i = digits.len;
+        while (i != 0) {
+            const end = i;
+            i -|= 2;
+            var d: u8 = digits[end - 1] - '0';
+            if (end - i == 2) d += (digits[i] - '0') * 10;
+            if (!n.mantissa.isPositive()) {
+                d = @as(u8, if (end == digits.len) 100 else 99) - d;
+                if (d == 100 or (d == 99 and i == 0)) return;
+            }
+            if (d == 0) return;
+            try out.writeByte(d);
+        }
+        if (!n.mantissa.isPositive()) return;
+    }
+    if (n.scale != 0) try out.writeByte(@intCast(n.scale));
+}
 
 const Stack = std.ArrayList(Value);
 pub const Machine = struct {
@@ -89,19 +134,19 @@ pub const Machine = struct {
         return v.clone(a);
     }
     fn popInt(m: *Machine, a: Allocator) !i64 {
-        const n = try (try m.pop(a)).num();
+        const n = try (try m.pop(a)).num(a);
         return n.int(a);
     }
     fn pair(m: *Machine, a: Allocator) ![2]Number {
         if (m.stack.items.len < 2) return error.Empty;
-        const b = try (try m.pop(a)).num();
-        const left = try (try m.pop(a)).num();
+        const b = try (try m.pop(a)).num(a);
+        const left = try (try m.pop(a)).num(a);
         return .{ left, b };
     }
 
     fn print(m: *Machine, a: Allocator, v: Value) !void {
         switch (v) {
-            .text => |s| try m.out.print("{s}\n", .{s}),
+            .text => |s| if (numericBlock(s)) try (try v.num(a)).print(a, m.out, m.output_base, m.scale) else try m.out.print("{s}\n", .{s}),
             .array => return error.ExpectedNumber,
             .number => |n| try n.print(a, m.out, m.output_base, m.scale),
         }
@@ -237,14 +282,20 @@ pub const Machine = struct {
                 try m.push(.{ .number = result });
             },
             'v' => {
-                const n = try (try m.pop(a)).num();
+                const n = try (try m.pop(a)).num(a);
                 try m.push(.{ .number = try n.sqrt(a, m.scale) });
             },
             'z' => try m.integer(a, m.stack.items.len),
             'X', 'Z' => {
                 const v = try m.pop(a);
                 if (v == .array) return error.ExpectedNumber;
-                if (v == .text) try m.integer(a, v.text.len) else try m.integer(a, if (cmd == 'X') v.number.scale else try v.number.length(a));
+                if (v == .number) return m.integer(a, if (cmd == 'X') v.number.scale else try v.number.length(a));
+                const text = v.text;
+                if (text.len == 0) return m.integer(a, if (cmd == 'X') @as(i32, -1) else -2);
+                if (cmd == 'Z') return m.integer(a, (text.len - 1) * 2 - @as(usize, @intFromBool(text.len >= 2 and text[text.len - 2] < 10)));
+                const scale = text[text.len - 1];
+                if (scale > 99) return m.push(.{ .text = &.{ scale, 0 } });
+                try m.integer(a, scale);
             },
             'k', 'o', 'i' => {
                 const n = try m.popInt(a);
@@ -272,10 +323,7 @@ pub const Machine = struct {
             },
             'P' => {
                 const v = try m.pop(a);
-                if (v == .text) try m.out.writeAll(v.text) else {
-                    var x = @abs(try (try v.num()).int(a));
-                    while (x % 100 != 0) : (x /= 100) try m.out.writeByte(@intCast(x % 100));
-                }
+                if (v == .text) try m.out.writeAll(std.mem.sliceTo(v.text, 0)) else try writeBlock(a, m.out, try v.num(a));
             },
             's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, try registerKey(in)),
             '[' => try m.string(a, in),
@@ -388,4 +436,15 @@ test "dc signed radices, zero-padded digits and fractional separators" {
     defer m.deinit();
     try m.execute(&in, 0);
     try std.testing.expectEqualStrings(" -1 00\n 01 00 01\n- -1 00 -1 00 -1 01\n 01.-1 -1 \n.-01 -01 \n 01.07 11 \ndddd\n-2\n-1\n-2.5\n-1.75\n", out.written());
+}
+
+test "dc raw byte blocks use base-100 digits and a scale byte" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("[AB]Xp[AB]Zp[AB]p[12]1+p[]Xp[]Zp[echo]Zp[echo]Xp[abcd]p _65P12.345P_1234567P0.01P123456789123456789123P\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, 0);
+    try std.testing.expectEqualStrings("66\n2\n.000000000000000000000000000000000000000000000000000000000000000065\n1.00000000000000000000000000000000000000000000000049\n-1\n-2\n6\no\x00\nabcd\n#-\x17\x01\x03!6Lb\x01\x02\x17[N8\"\x0cYC-\x17\x01", out.written());
 }
