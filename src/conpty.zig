@@ -61,6 +61,10 @@ fn commandLine(a: Alloc, cmd: []const [:0]const u8, env: *const Env, wine: bool)
     }
     return std.unicode.wtf8ToWtf16LeAllocZ(a, bytes.written());
 }
+pub fn interactiveRc(command: []const [:0]const u8) bool {
+    return command.len == 3 and std.mem.eql(u8, std.fs.path.basename(command[0]), "9.exe") and
+        std.mem.eql(u8, command[1], "rc") and std.mem.eql(u8, command[2], "-i");
+}
 pub const Session = struct {
     input: Handle,
     output: Handle,
@@ -78,7 +82,9 @@ pub const Session = struct {
         // the host's stdout. Use ordinary pipes there and on older hosts.
         const ntdll = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("ntdll.dll"));
         const wine = if (ntdll) |dll| api.GetProcAddress(dll, "wine_get_version") != null else false;
-        const pipes = wine or create == null or resize_fn == null or close == null;
+        // 9term owns rc's line editing. Give rc explicit streams so it
+        // cannot inherit the console handles of the shell that ran rio.
+        const pipes = interactiveRc(command) or wine or create == null or resize_fn == null or close == null;
         var input: Handle = undefined;
         var reader: Handle = undefined;
         if (api.CreatePipe(&reader, &input, null, 0) == 0) return error.InputPipe;
