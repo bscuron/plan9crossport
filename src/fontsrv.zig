@@ -40,21 +40,25 @@ const Face = struct {
         for (blocks) |*b| b.* = @intCast(iter.next().? * 32);
         return .{ .name = name, .source = source, .blocks = blocks };
     }
+    fn lineHeight(f: *Face, size: i32) i32 {
+        if (f.source.outline) |t| return t.metricsAt(size).height;
+        return size;
+    }
     fn ascent(f: *Face, size: i32) i32 {
-        if (f.source.outline) |t| return t.ascent(size);
+        if (f.source.outline) |t| return t.metricsAt(size).ascent;
         return scale(f.source.ascent, size, f.source.height);
     }
     fn descriptor(f: *Face, w: *Io.Writer, size: i32) !void {
-        try w.print("{d:>11} {d:>11}\n", .{ unsigned(size), unsigned(f.ascent(size)) });
+        try w.print("{d:>11} {d:>11}\n", .{ unsigned(f.lineHeight(size)), unsigned(f.ascent(size)) });
         for (f.blocks) |lo| try w.print("0x{x:0>6} 0x{x:0>6} x{x:0>6}.bit\n", .{ lo, lo + 31, lo });
     }
     fn subfont(f: *Face, a: Alloc, w: *Io.Writer, size: i32, aa: bool, lo: u21) !void {
         if (f.source.outline) |t| {
-            const sf = try t.block(a, lo, size, aa);
+            const sf = try t.pointBlock(a, lo, size, aa);
             defer a.free(sf.table);
             var image = sf.bits;
             defer image.deinit();
-            return pack(w, image, size, sf.ascent, sf.table);
+            return pack(w, image, image.r.max.y, sf.ascent, sf.table);
         }
         const height = f.source.height;
         var glyphs: [32]?font.Glyph = undefined;
@@ -440,6 +444,9 @@ pub const Generator = struct {
         const g = try a.create(Generator);
         g.* = .{ .face = &faces[dest.face], .size = dest.size, .aa = dest.aa };
         return g;
+    }
+    pub fn height(g: Generator) i32 {
+        return g.face.lineHeight(g.size);
     }
     pub fn ascent(g: Generator) i32 {
         return g.face.ascent(g.size);

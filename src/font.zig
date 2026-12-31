@@ -88,7 +88,7 @@ pub const Font = struct {
             const generator = try @import("fontsrv.zig").Generator.open(io, a, root, path[10..]);
             const ranges = try a.alloc(Range, generator.face.blocks.len);
             for (ranges, generator.face.blocks) |*r, lo| r.* = .{ .low = lo, .high = lo + 31, .offset = 0, .path = "" };
-            return .{ .arena = arena, .io = io, .height = generator.size, .ascent = generator.ascent(), .ranges = ranges, .generated = generator };
+            return .{ .arena = arena, .io = io, .height = generator.height(), .ascent = generator.ascent(), .ranges = ranges, .generated = generator };
         }
         const rel = if (std.mem.eql(u8, path, "*default*")) "fixed/unicode.9x15.font" else if (std.mem.startsWith(u8, path, "#9/font/")) path[8..] else if (std.mem.startsWith(u8, path, "/lib/font/bit/")) path[14..] else return openLocal(io, gpa, path);
         const file = try std.fs.path.join(gpa, &.{ root, "font", rel });

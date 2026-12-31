@@ -16,6 +16,7 @@ hmtx: Str,
 long_offsets: bool,
 n: u16,
 metrics: u16,
+units: u16,
 up: i32,
 down: i32,
 mapping: Map = .empty,
@@ -59,10 +60,11 @@ fn parse(a: Alloc, file: Str, index: usize) !Ttf {
         .long_offsets = try read(i16, head, 50) == 1,
         .n = try read(u16, try table(file, base, "maxp"), 4),
         .metrics = try read(u16, hhea, 34),
+        .units = try read(u16, head, 18),
         .up = try read(i16, hhea, 4),
         .down = try read(i16, hhea, 6),
     };
-    if (t.n == 0 or t.metrics == 0 or t.metrics > t.n or t.up <= 0 or t.down > 0) return error.BadTrueType;
+    if (t.units < 16 or t.units > 16384 or t.n == 0 or t.metrics == 0 or t.metrics > t.n or t.up <= 0 or t.down > 0) return error.BadTrueType;
     const cmap = try table(file, base, "cmap");
     const n = try read(u16, cmap, 2);
     var bmp: ?Str = null;
@@ -337,10 +339,25 @@ const Path = struct {
         }
     }
 };
+// The reference X11 driver rounds the nominal font metrics using a 1.35
+// factor but renders glyph masks at 96 DPI. The two baselines can differ.
+pub fn metricsAt(t: *const Ttf, points: i32) struct { height: i32, ascent: i32 } {
+    const scale = number(points) / number(t.units);
+    const h: i32 = @intFromFloat(@ceil(@floor(number(t.up - t.down) * 1.35) * scale));
+    const desc: i32 = @intFromFloat(@ceil(number(-t.down) * 1.35 * scale));
+    return .{ .height = h, .ascent = h - desc };
+}
+pub fn pointBlock(t: *const Ttf, a: Alloc, lo: u21, points: i32, aa: bool) !font.Subfont {
+    const scale = number(points) * 96 / (72 * number(t.units));
+    const height: i32 = @intFromFloat(@ceil(number(t.up - t.down) * scale));
+    const desc: i32 = @intFromFloat(@ceil(number(-t.down) * scale));
+    return t.render(a, lo, height, aa, scale, height - desc);
+}
 pub fn block(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool) !font.Subfont {
+    return t.render(a, lo, size, aa, number(size) / number(t.up - t.down), t.ascent(size));
+}
+fn render(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool, scale: f64, base: i32) !font.Subfont {
     if (size <= 0 or size > 255) return error.BadFontSize;
-    const scale = number(size) / number(t.up - t.down);
-    const base = t.ascent(size);
     const table_bytes = try a.alloc(u8, 33 * 6);
     errdefer a.free(table_bytes);
     @memset(table_bytes, 0);
@@ -353,6 +370,7 @@ pub fn block(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool) !font.Subfon
         const code = lo + @as(u21, @intCast(i));
         const id = t.mapping.get(code) orelse if (code == 0) @as(u16, 0) else continue;
         const advance = try read(u16, t.hmtx, @as(usize, @min(id, t.metrics - 1)) * 4);
+        if (advance == 0) continue;
         ch[5] = std.math.lossyCast(u8, @max(1, rounded(scale * number(advance))));
         const g = try t.glyph(id);
         if (g.len == 0) continue;
@@ -369,7 +387,9 @@ pub fn block(t: *const Ttf, a: Alloc, lo: u21, size: i32, aa: bool) !font.Subfon
         width += x1 - x0;
     }
     std.mem.writeInt(u16, table_bytes[192..194], @intCast(width), .little);
-    var im = try mem.Image.init(a, draw.Rect(0, 0, @max(1, width), size), if (aa) draw.GREY8 else draw.GREY1);
+    const step: i32 = if (aa) 4 else 32;
+    const padded = (@max(1, width) + step - 1) & -step;
+    var im = try mem.Image.init(a, draw.Rect(0, 0, padded, size), if (aa) draw.GREY8 else draw.GREY1);
     errdefer im.deinit();
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
