@@ -16,6 +16,60 @@ pub const Request = struct {
     stream: ?Stream = null,
     shell: ?Str = null,
     acme_status: bool = false,
+    control: ?*Control = null,
+};
+// A Kill request is scoped to one live child group. It can arrive
+// before spawn completes. Never retain a pid after the child is reaped.
+pub const Control = struct {
+    const windows = @import("builtin").os.tag == .windows;
+    const Handle = std.os.windows.HANDLE;
+    const Win = struct {
+        extern "kernel32" fn CreateJobObjectW(?*anyopaque, ?[*:0]const u16) callconv(.winapi) ?Handle;
+        extern "kernel32" fn AssignProcessToJobObject(Handle, Handle) callconv(.winapi) i32;
+        extern "kernel32" fn TerminateJobObject(Handle, u32) callconv(.winapi) i32;
+        extern "kernel32" fn TerminateProcess(Handle, u32) callconv(.winapi) i32;
+        extern "kernel32" fn ResumeThread(Handle) callconv(.winapi) u32;
+        extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
+    };
+    mutex: Io.Mutex = .init,
+    id: ?std.process.Child.Id = null,
+    group: ?Handle = null,
+    stopped: bool = false,
+    pub fn stop(c: *Control, io: Io) void {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        c.stopped = true;
+        c.terminate();
+    }
+    fn terminate(c: *Control) void {
+        const id = c.id orelse return;
+        if (windows) {
+            if (c.group) |group| {
+                _ = Win.TerminateJobObject(group, 1);
+            } else _ = Win.TerminateProcess(id, 1);
+        } else if (id > 1) std.posix.kill(-id, .KILL) catch {};
+    }
+    fn attach(c: *Control, io: Io, child: *std.process.Child) !void {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        c.id = child.id;
+        if (windows) {
+            if (Win.CreateJobObjectW(null, null)) |group| {
+                if (Win.AssignProcessToJobObject(group, child.id.?) != 0) c.group = group else _ = Win.CloseHandle(group);
+            }
+            if (Win.ResumeThread(child.thread_handle) == 0xffffffff) return error.ResumeThread;
+        }
+        if (c.stopped) c.terminate();
+    }
+    fn detach(c: *Control, io: Io) void {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        if (windows) if (c.group) |group| {
+            _ = Win.CloseHandle(group);
+            c.group = null;
+        };
+        c.id = null;
+    }
 };
 pub const Stream = struct {
     context: *anyopaque,
@@ -57,12 +111,16 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
         .stdout = output,
         .stderr = output,
         .create_no_window = true,
+        .pgid = if (job.control != null and !Control.windows) 0 else null,
+        .start_suspended = job.control != null and Control.windows,
     });
     // Drain both child streams while feeding stdin. Writing the
     // entire selection first would deadlock on large filters.
     var feeder: ?Io.Future(anyerror!void) = null;
     defer if (feeder) |*f| f.cancel(io) catch {};
     defer child.kill(io);
+    defer if (job.control) |control| control.detach(io);
+    if (job.control) |control| try control.attach(io, &child);
     if (job.input) |data| {
         feeder = try io.concurrent(feed, .{ io, child.stdin.?, data });
         child.stdin = null;
@@ -75,6 +133,7 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
         while (pipe.reader.readStreaming(io, &.{&buf})) |n| {
             try sink.emit(sink.context, buf[0..n]);
         } else |err| if (err != error.EndOfStream) return err;
+        if (job.control) |control| control.detach(io);
         const term = try child.wait(io);
         if (feeder) |*f| try f.await(io);
         return .{ .diagnostics = try statusText(a, job, term), .success = term.success() };
@@ -87,6 +146,7 @@ pub fn capture(io: Io, a: std.mem.Allocator, job: Request) !Result {
         if (streams.reader(0).bufferedLen() > job.cap or streams.reader(1).bufferedLen() > job.cap) return error.StreamTooLong;
     } else |err| if (err != error.EndOfStream) return err;
     try streams.checkAnyError();
+    if (job.control) |control| control.detach(io);
     const term = try child.wait(io);
     if (feeder) |*f| try f.await(io);
     const status = try statusText(a, job, term);

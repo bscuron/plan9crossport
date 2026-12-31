@@ -871,6 +871,7 @@ const Host = struct {
     show_window: ?u32 = null,
     commands: Io.Group = .init,
     active_commands: usize = 0,
+    running: ?*Command = null,
     command_env: ?*const std.process.Environ.Map = null,
     command_bin: Str = "",
     error_window: ?u32 = null,
@@ -936,6 +937,10 @@ const Host = struct {
         h.ready.broadcast(h.io);
     }
     fn deinit(h: *Host) void {
+        h.mutex.lockUncancelable(h.io);
+        var next = h.running;
+        while (next) |job| : (next = job.next) job.control.stop(h.io);
+        h.mutex.unlock(h.io);
         h.commands.cancel(h.io);
         h.clearCollection();
         h.clearLog();
@@ -1500,6 +1505,9 @@ const Command = struct {
     dir: Str = "",
     output_dir: Str = "",
     label: Str = "",
+    tag_name: Str = "",
+    next: ?*Command = null,
+    control: @import("editorpipe.zig").Control = .{},
     text: Str = "",
     input: ?Str = null,
     replace: bool = false,
@@ -1556,9 +1564,52 @@ const Command = struct {
         job.collecting = list != null;
         if (list) |op| try h.beginCollection(owner.?, op);
         errdefer if (job.collecting) h.clearCollection();
+        job.tag_name = try std.mem.concat(a, u8, &.{ job.label, " " });
+        const row = &h.headers[0];
+        if (row.text == null) try row.init(h.a, row.contents(0));
+        try row.text.?.insertSlice(h.a, 0, job.tag_name);
+        row.dot = zero;
+        row.origin = 0;
+        job.next = h.running;
+        h.running = job;
         h.active_commands += 1;
-        errdefer h.active_commands -= 1;
+        h.changed = true;
+        errdefer job.unlink();
         try h.commands.concurrent(h.io, worker, .{job});
+    }
+    fn unlink(job: *Command) void {
+        const h = job.host;
+        var link = &h.running;
+        while (link.*) |current| {
+            if (current == job) {
+                link.* = current.next;
+                break;
+            }
+            link = &current.next;
+        }
+        h.active_commands -= 1;
+        const row = &h.headers[0];
+        if (row.text) |*tag| {
+            if (std.mem.find(u8, tag.items, job.tag_name)) |at| {
+                tag.replaceRange(h.a, at, job.tag_name.len, "") catch unreachable;
+                row.dot = zero;
+                row.origin = 0;
+            }
+        }
+        h.changed = true;
+    }
+    fn kill(h: *Host, arguments: Str) !void {
+        var names = std.mem.tokenizeAny(u8, arguments, " \t\n");
+        while (names.next()) |name| {
+            var found = false;
+            var item = h.running;
+            while (item) |job| : (item = job.next) {
+                if (!eq(job.label, name)) continue;
+                job.control.stop(h.io);
+                found = true;
+            }
+            if (!found) try h.warn("Kill: no process {s}\n", .{name});
+        }
     }
     const Result = @import("editorpipe.zig").Result;
     fn emit(ctx: *anyopaque, bytes: Str) anyerror!void {
@@ -1580,6 +1631,7 @@ const Command = struct {
             .shell = if (shell.len == 0) null else shell,
             .label = job.label,
             .acme_status = true,
+            .control = &job.control,
         });
     }
     fn publish(job: *Command, captured: Result) !void {
@@ -1615,12 +1667,13 @@ const Command = struct {
         defer job.free();
         const h = job.host;
         var buf: [256]u8 = undefined;
-        const result = job.capture() catch |err| if (err == error.Canceled) return error.Canceled else Result{ .diagnostics = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n" };
-        try h.mutex.lock(h.io);
+        const outcome = job.capture();
+        h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
-        h.active_commands -= 1;
-        h.changed = true;
-        job.publish(result) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
+        defer job.unlink();
+        const result = outcome catch |err| if (err == error.Canceled) return error.Canceled else Result{ .diagnostics = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n" };
+        const final = if (job.control.stopped) Result{ .diagnostics = std.fmt.bufPrint(&buf, "{s}: exit signal: kill\n", .{job.label}) catch "exit signal: kill\n" } else result;
+        job.publish(final) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
     }
 };
 
@@ -2238,7 +2291,6 @@ const View = struct {
                 return;
             }
         }
-        if (index == 0 and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
         if (index == 0 and v.warning.len != 0 and !eq(v.warning, "Dirty")) {
             try f.insert(f.count(), "   | ");
             try f.insert(f.count(), v.warning);
@@ -2421,6 +2473,7 @@ const View = struct {
         const end = std.mem.findAny(u8, text, " \t") orelse text.len;
         const cmd = text[0..end];
         const arg = std.mem.trimStart(u8, text[end..], " \t");
+        if (eq(cmd, "Kill")) return Command.kill(v.host, arg);
         if (eq(cmd, "Newcol")) return v.addColumn();
         if (eq(cmd, "New")) {
             if (arg.len == 0) {
@@ -7152,4 +7205,29 @@ test "Acme file and header tags accept tabs, line breaks and multiline paste" {
     try v.key('λ');
     try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "\n\tλ"));
     try t.expectEqualStrings("", w.doc.body.items);
+}
+
+
+test "Acme Kill targets its own live commands by basename and removes their row labels" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("acmeshell", "/bin/sh");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    {
+        try h.mutex.lock(t.io);
+        defer h.mutex.unlock(t.io);
+        try Command.start(&h, null, "/bin/sleep 2", null, null);
+        try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "sleep Newcol"));
+        try v.selectedCommand(null, "Kill sleep missing");
+    }
+    try h.commands.await(t.io);
+    try t.expectEqualStrings(View.row_text, h.headers[0].contents(0));
+    try t.expect(h.running == null and h.active_commands == 0);
+    const errors = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("Kill: no process missing\nsleep: exit signal: kill\n", errors.doc.body.items);
 }
