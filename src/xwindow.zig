@@ -17,6 +17,7 @@ input: Io.net.Stream.Reader,
 output: Io.net.Stream.Writer,
 id: u32,
 root: u32,
+bitmap_msb: bool,
 root_width: u16,
 root_height: u16,
 limit: usize,
@@ -124,6 +125,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
         if (len + 40 > root.len) return error.InvalidDisplay;
         root = root[len..];
     }
+    w.bitmap_msb = setup[23] == 1;
     w.root = u32le(root);
     w.root_width = u16le(root[20..]);
     w.root_height = u16le(root[22..]);
@@ -179,6 +181,36 @@ pub fn request(w: *Window, op: u8, aux: u8, words: []const u32, data: Str) !void
     for (words) |word| try out.writeInt(u32, word, .little);
     try out.writeAll(data);
     try out.splatByteAll(0, pad(data.len));
+}
+pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
+    const source = w.id + 2;
+    const mask = w.id + 3;
+    const gc = w.id + 4;
+    const cursor_id = w.id + 5;
+    if (shape) |c| {
+        // Depth-one ZPixmap rows occupy exactly four bytes at this width.
+        try w.request(53, 1, &.{ source, w.id, 0x200020 }, "");
+        try w.request(53, 1, &.{ mask, w.id, 0x200020 }, "");
+        try w.request(55, 0, &.{ gc, source, 0 }, "");
+        var bits: [128]u8 = undefined;
+        var coverage: [128]u8 = undefined;
+        for (c.set, c.clr, 0..) |set, clear, i| {
+            bits[i] = if (w.bitmap_msb) set else @bitReverse(set);
+            coverage[i] = if (w.bitmap_msb) set | clear else @bitReverse(set | clear);
+        }
+        try w.request(72, 2, &.{ source, gc, 0x200020, 0, 1 << 8 }, &bits);
+        try w.request(72, 2, &.{ mask, gc, 0x200020, 0, 1 << 8 }, &coverage);
+        const x: u32 = @intCast(std.math.clamp(0 -| c.offset.x, 0, 31));
+        const y: u32 = @intCast(std.math.clamp(0 -| c.offset.y, 0, 31));
+        try w.request(93, 0, &.{ cursor_id, source, mask, 0, 0xffff0000, 0xffffffff, x | (y << 16) }, "");
+        try w.request(60, 0, &.{gc}, "");
+        try w.request(54, 0, &.{source}, "");
+        try w.request(54, 0, &.{mask}, "");
+    }
+    try w.request(2, 0, &.{ w.id, 1 << 14, if (shape != null) cursor_id else 0 }, "");
+    // The window holds its own reference until the next cursor change.
+    if (shape != null) try w.request(95, 0, &.{cursor_id}, "");
+    try w.output.interface.flush();
 }
 pub fn label(w: *Window, title: Str) !void {
     const text = title[0..@min(title.len, 1024)];
