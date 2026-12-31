@@ -36,11 +36,20 @@ def exercise(screen, editor, cwd):
     def thumb(shot):
         return next(y for y in range(body, end) if shot.color(bar, y) == "ffffea")
 
+    def wait_thumb(name, changed):
+        # XSync flushes XTest events, but the editor can still be painting.
+        for _ in range(20):
+            y = thumb(screen.snapshot(name))
+            if changed(y):
+                return y
+            time.sleep(.05)
+        return y
+
     screen.move(bar, body + 60)
     screen.button(3, True)
-    early = thumb(screen.snapshot("scroll-first"))
+    early = wait_thumb("scroll-first", lambda y: y > body)
     time.sleep(.55)
-    late = thumb(screen.snapshot("scroll-repeat"))
+    late = wait_thumb("scroll-repeat", lambda y: y > early)
     screen.button(3, False)
     check(body < early < late, f"No B3 repeat {body}, {early}, {late}")
     released = thumb(screen.snapshot("released"))
@@ -61,7 +70,11 @@ def exercise(screen, editor, cwd):
     # Search twice without moving the mouse. The second click must wrap.
     screen.click(3, x+32, body+20)
     for target in (body+41, body+26):
-        point = screen.pointer_state()[:2]
+        for _ in range(40):
+            point = screen.pointer_state()[:2]
+            if point == (x+20, target):
+                break
+            time.sleep(.05)
         check(point == (x+20, target), f"Search pointer {point}, expected {(x+20, target)}")
         if target == body+41:
             screen.button(3, True)
