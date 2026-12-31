@@ -159,6 +159,7 @@ const Text = struct {
                 try t.insert(r.value);
                 bytes = bytes[r.width..];
             }
+            t.show = t.cursor;
         } else {
             var candidates = Io.Writer.Allocating.init(t.a);
             defer candidates.deinit();
@@ -742,6 +743,13 @@ const Editor = struct {
         defer t.a.free(bytes);
         try e.clip.write(t.a, bytes);
     }
+    fn complete(e: *Editor, t: *Text, base: Io.Dir) !void {
+        // wkeyctl snarfs and cuts the selection before namecomplete
+        // examines the word immediately to the left of q0.
+        e.capture(t) catch {};
+        t.cut();
+        try t.complete(e.io, base);
+    }
     fn plumb(e: *Editor, t: *Text) !void {
         var i = @min(t.anchor, t.end);
         var j = @max(t.anchor, t.end);
@@ -1076,7 +1084,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     continue;
                 }
                 if (editing and (k == 6 or k == 0xf014)) {
-                    text.complete(io, .cwd()) catch {};
+                    editor.complete(&text, .cwd()) catch {};
                 } else {
                     if (editing and text.anchor != text.end and (k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
                         editor.capture(&text) catch {};
@@ -1248,8 +1256,16 @@ test "9term OSC directories and hold, completion and nested double clicks" {
     try t.expectEqualStrings("cd {ef} gh", inside);
     text.doubleClick(17);
     try t.expectEqual(3, text.end - text.anchor);
-    try text.insert('h');
-    try text.complete(t.io, tmp.dir);
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    var editor = Editor{ .io = t.io, .env = &env };
+    defer editor.clip.deinit(t.allocator);
+    for ("hbad") |c| try text.insert(c);
+    text.anchor = text.len();
+    text.end = text.len() - 3;
+    try editor.complete(&text, tmp.dir);
+    try t.expectEqualStrings("bad", try editor.clip.read(t.allocator));
+    try t.expectEqual(text.len(), text.show.?);
     const input = try text.encode(text.output.items.len, text.len());
     defer t.allocator.free(input);
     try t.expectEqualStrings("hello ", input);
