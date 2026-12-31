@@ -172,6 +172,33 @@ def scrollbar(screen):
         check(thumb("after-release") == stop, "Scrollbar kept repeating after release")
 
 
+def drag_scroll(screen):
+    screen.click(2, 7, 180)
+    screen.move(24, 178)
+    screen.button(1, True)
+    try:
+        # Both endpoints are in the right half of a glyph.
+        screen.move(50, 178)
+        im = screen.snapshot("glyphs")
+        check([x for x in range(17, 70) if im.color(x, 166) == "cccccc"] == list(range(17, 44)),
+              "Selection endpoints should use the glyph under the pointer")
+        screen.move(100, 466)
+        time.sleep(.5)
+        below = thumb_top(screen.snapshot("below"))
+        check(below > thumb_top(im), "Dragging below the frame did not scroll down")
+        screen.move(100, 0)
+        time.sleep(.7)
+        check(thumb_top(screen.snapshot("above")) < below, "Dragging above the frame did not scroll up")
+    finally:
+        screen.button(1, False)
+    time.sleep(.2)
+    stop = thumb_top(screen.snapshot("drag-stop"))
+    time.sleep(.3)
+    check(thumb_top(screen.snapshot("drag-release")) == stop, "Scrolling continued after selection")
+    screen.click(2, 7, 436)
+    screen.click(1, 90, 400)
+
+
 def menu(screen):
     # Remember Snarf, then reopen at the bottom right. The item under
     # the pointer should remain Snarf as the whole menu moves inward.
@@ -338,6 +365,7 @@ def exercise(prefix, setting, expected):
                 menu(screen)
             if setting == "4":
                 scrollbar(screen)
+                drag_scroll(screen)
                 # Narrow to 41 columns. Rewrapping the earlier lines must
                 # leave the same numbered line at the top of the window.
                 screen.click(2, 7, 180)
