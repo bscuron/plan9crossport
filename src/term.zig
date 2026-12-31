@@ -756,9 +756,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     defer session.deinit();
     // An rc connected to ordinary pipes has no console driver to echo
     // completed lines. Keep the typed command in the scrollback ourselves.
-    if (windows and session.cooked() and args.len - i == 3 and
-        std.mem.eql(u8, args[i + 1], "rc") and std.mem.eql(u8, args[i + 2], "-i"))
-        text.local_echo = true;
+    if (windows) text.local_echo = @import("conpty.zig").interactiveRc(args[i..]);
     var buttons: u32 = 0;
     var primary: u32 = 0;
     var chord = false;

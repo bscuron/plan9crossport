@@ -76,14 +76,17 @@ pub fn main(init: std.process.Init) !void {
     // Exercise both keyboard input and shell environment expansion. A shell
     // which never sees this line stays open and fails the timeout below.
     var desktop: Rect = undefined;
-    var box: Rect = undefined;
+    var box = std.mem.zeroes(Rect);
     if (GetWindowRect(manager, &desktop) == 0) return error.NoWorkArea;
     for (0..100) |_| {
         if (GetWindowRect(term, &box) != 0 and
             box.left == desktop.left + 44 and box.top == desktop.top + 64 and
             box.right == desktop.left + 536 and box.bottom == desktop.top + 376) break;
         Sleep(50);
-    } else return error.SweepGeometry;
+    } else {
+        std.debug.print("desktop {any} terminal {any} still owned {}\n", .{ desktop, box, owner(term) == client });
+        return error.SweepGeometry;
+    }
     Sleep(700);
     for ("if (~ $TERM_PROGRAM 9term) exit\r") |c| {
         if (owner(term) != client or PostMessageW(term, 0x102, c, 0) == 0) return error.KeyFailed;
