@@ -32,6 +32,9 @@ def scrollbar(screen):
         check(thumb("outside") == 149, "Scrolling continued outside the track")
         screen.move(8, 230)
         check(thumb("resume") == 231, "Scrollbar did not resume on reentry")
+        screen.move(7, 436)
+        check(thumb("bottom") == 437, "Last page could not scroll beyond a full frame")
+        screen.move(7, 230)
     finally:
         screen.button(2, False)
 
