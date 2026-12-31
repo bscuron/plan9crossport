@@ -174,7 +174,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
 | `src/cmd/getflags.c` | 1 | Partial |
-| `src/cmd/grap` | 15 | Partial (numeric series, frames, labels, linear and logarithmic axes, ticks, grids, drawing and pic output. Loops, branches and copy thru supported. Named coordinate systems and independent series. Advanced formatting pending) |
+| `src/cmd/grap` | 15 | Partial (numeric series, frames, labels, linear and logarithmic axes, ticks, grids, drawing and pic output. Loops, branches and copy thru supported. Named coordinate systems, independent series, arithmetic and geometric tick iterators, numeric format strings and grid labels. Multi-string styles and label shifts pending) |
 | `src/cmd/graph` | 5 | Partial (streamed grid marks, linked color palettes and overlays. Empty input uses deterministic zero bounds. Malformed values may differ) |
 | `src/cmd/grep` | 6 | Partial (grep-specific character classes and 16 KiB read boundaries. Pipe chunk sizes, malformed input and diagnostics may differ) |
 | `src/cmd/gzip` | 7 | Partial (gzip and gunzip, zip and unzip implemented, debug tracing and ZIP64 writing pending) |
