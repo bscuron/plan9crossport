@@ -215,3 +215,128 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) !u
     try a.finish();
     return 0;
 }
+
+fn want(name: Str, filters: Args) bool {
+    if (filters.len == 0) return true;
+    for (filters) |filter| if (std.mem.startsWith(u8, name, filter) and (filter.len == name.len or name[filter.len] == '/')) return true;
+    return false;
+}
+
+fn list(io: Io, opts: Options, out: *Io.Writer, name: Str, size: u64, time: DosTime) !void {
+    if (opts.verbose == 0) return out.print("{s}\n", .{name});
+    try out.print("{s:<32} {d:>10} ", .{ name, size });
+    var buf: [32]u8 = undefined;
+    const seconds = try std.fmt.bufPrintSentinel(&buf, "{d}", .{time.seconds(io, opts.zone)}, 0);
+    _ = try @import("calendar.zig").date(io, opts.zone, &.{seconds}, out);
+}
+
+fn stored(in: *Io.Reader, out: ?*Io.Writer, len: u64) !flate.Stats {
+    var buf: [8192]u8 = undefined;
+    var crc: std.hash.Crc32 = .init();
+    var left = len;
+    while (left != 0) {
+        const bytes = buf[0..@min(left, buf.len)];
+        try in.readSliceAll(bytes);
+        crc.update(bytes);
+        if (out) |w| try w.writeAll(bytes);
+        left -= bytes.len;
+    }
+    return .{ .size = len, .crc = crc.final() };
+}
+
+fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: Options, central: ?std.zip.Iterator.Entry) !bool {
+    const signature = try in.peek(4);
+    if (std.mem.eql(u8, signature, &std.zip.central_file_header_sig) or std.mem.eql(u8, signature, &std.zip.end_record_sig)) return false;
+    if (!std.mem.eql(u8, signature, &std.zip.local_file_header_sig)) return error.BadHeader;
+    const h = try in.takeStruct(std.zip.LocalFileHeader, .little);
+    if (h.flags.encrypted) return error.UnsupportedZip;
+    const name = try alloc.alloc(u8, h.filename_len);
+    defer alloc.free(name);
+    try in.readSliceAll(name);
+    if (opts.lower) _ = std.ascii.lowerString(name, name);
+    try in.discardAll(h.extra_len);
+    const wanted = want(name, opts.files);
+    const is_dir = std.mem.endsWith(u8, name, "/");
+    const time: DosTime = .{ .time = h.last_modification_time, .date = h.last_modification_date };
+    if (!opts.table and opts.verbose != 0 and wanted) std.debug.print("extracting {s}\n", .{name});
+    var dest: ?@import("archive.zig").Destination = null;
+    defer if (dest) |*d| d.close(io);
+    var writer: Io.File.Writer = undefined;
+    var buf: [8192]u8 = undefined;
+    var target: ?*Io.Writer = null;
+    if (wanted and !opts.table) {
+        if (opts.stdout) {
+            if (!is_dir) target = out;
+        } else {
+            const mode: Io.File.Permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(if (is_dir) 0o775 else 0o664);
+            dest = try .open(io, name, is_dir, mode, false);
+            if (dest.?.file) |f| {
+                writer = f.file.writerStreaming(io, &buf);
+                target = &writer.interface;
+            }
+        }
+    }
+    const size = if (central) |c| c.uncompressed_size else h.uncompressed_size;
+    const stats = switch (h.compression_method) {
+        .store => try stored(in, target, size),
+        .deflate => try flate.inflate(alloc, in, target),
+        else => return error.UnsupportedCompression,
+    };
+    var crc = if (central) |c| c.crc32 else h.crc32;
+    var expected = size;
+    if (@as(u16, @bitCast(h.flags)) & 8 != 0) {
+        crc = try in.takeInt(u32, .little);
+        if (crc == 0x08074b50) crc = try in.takeInt(u32, .little);
+        _ = try in.takeInt(u32, .little);
+        expected = try in.takeInt(u32, .little);
+    }
+    if (stats.size != expected or stats.crc != crc) return error.BadChecksum;
+    if (central) |c| if (stats.size != c.uncompressed_size or stats.crc != c.crc32) return error.BadChecksum;
+    if (dest) |*d| {
+        if (target) |w| try w.flush();
+        try d.finish(io, if (opts.times) time.seconds(io, opts.zone) else null, false);
+    }
+    if (wanted and opts.table) try list(io, opts, out, name, stats.size, time);
+    return true;
+}
+
+pub fn unzip(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) !u8 {
+    var opts = parse(argv, true) catch {
+        std.debug.print("usage: unzip [-tsv] [-f zipfile] [file ...]\n", .{});
+        return 1;
+    };
+    opts.zone = zone;
+    const file = if (opts.archive) |path| try Io.Dir.cwd().openFile(io, path, .{}) else Io.File.stdin();
+    defer if (opts.archive != null) file.close(io);
+    var buf: [8192]u8 = undefined;
+    if (opts.stream) {
+        var source = file.readerStreaming(io, &buf);
+        while (try readMember(io, alloc, &source.interface, out, opts, null)) {}
+    } else {
+        var source = file.reader(io, &buf);
+        var entries = std.zip.Iterator.init(&source) catch {
+            std.debug.print("unzip: can't seek to contents of {s}; try adding -s\n", .{opts.archive orelse "<stdin>"});
+            return 1;
+        };
+        while (try entries.next()) |entry| {
+            const name = try alloc.alloc(u8, entry.filename_len);
+            defer alloc.free(name);
+            try source.seekTo(entry.header_zip_offset + @sizeOf(std.zip.CentralDirectoryFileHeader));
+            try source.interface.readSliceAll(name);
+            if (opts.lower) _ = std.ascii.lowerString(name, name);
+            if (!want(name, opts.files)) continue;
+            if (opts.table) {
+                try list(io, opts, out, name, entry.uncompressed_size, .{ .time = entry.last_modification_time, .date = entry.last_modification_date });
+            } else {
+                try source.seekTo(entry.file_offset);
+                if (!try readMember(io, alloc, &source.interface, out, opts, entry)) return error.BadHeader;
+            }
+        }
+    }
+    return 0;
+}
+
+test "zip member selection requires a full path component" {
+    try std.testing.expect(want("src/abc", &.{"src"}));
+    try std.testing.expect(!want("src2/abc", &.{"src"}));
+}

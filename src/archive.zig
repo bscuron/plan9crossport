@@ -1,0 +1,57 @@
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+
+pub fn validPath(path: Str) bool {
+    if (std.mem.findAny(u8, path, "\\:\x00") != null) return false;
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+        if (@import("builtin").os.tag == .windows and !std.mem.eql(u8, part, ".") and std.mem.endsWith(u8, part, ".")) return false;
+    }
+    return true;
+}
+
+// Walk each component relative to a directory handle and reject links.
+// Publish only after all archive checks for the member have passed.
+pub const Destination = struct {
+    dir: Io.Dir,
+    owned: bool = false,
+    file: ?Io.File.Atomic = null,
+
+    pub fn open(io: Io, path: Str, directory: bool, perms: Io.File.Permissions, keep: bool) !Destination {
+        if (!validPath(path)) return error.UnsafeArchivePath;
+        var dest: Destination = .{ .dir = .cwd() };
+        errdefer dest.close(io);
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, ".")) continue;
+            const last = parts.peek() == null;
+            if (last and !directory) {
+                if (keep) {
+                    if (dest.dir.statFile(io, part, .{ .follow_symlinks = false })) |_| return dest else |err| if (err != error.FileNotFound) return err;
+                }
+                dest.file = try dest.dir.createFileAtomic(io, part, .{ .permissions = perms, .replace = !keep });
+            } else {
+                dest.dir.createDir(io, part, if (last) perms else .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+                const next = try dest.dir.openDir(io, part, .{ .follow_symlinks = false });
+                if (dest.owned) dest.dir.close(io);
+                dest.dir = next;
+                dest.owned = true;
+            }
+        }
+        return dest;
+    }
+
+    pub fn finish(self: *Destination, io: Io, mtime: ?i64, keep: bool) !void {
+        if (self.file) |*f| {
+            if (mtime) |stamp| try f.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, stamp) * std.time.ns_per_s } } });
+            if (keep) try f.link(io) else try f.replace(io);
+        }
+    }
+
+    pub fn close(self: *Destination, io: Io) void {
+        if (self.file) |*f| f.deinit(io);
+        if (self.owned) self.dir.close(io);
+    }
+};
