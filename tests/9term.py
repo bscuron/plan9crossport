@@ -11,6 +11,29 @@ private_display = fixture["private_display"]
 check = fixture["check"]
 
 
+def defaults(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        proc = sp.Popen([prefix / "bin/9term", "-c", "/bin/sh", "-c",
+                         "stty size >size; echo hello; read done"],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            size = cwd / "size"
+            for _ in range(60):
+                if size.exists() and size.read_bytes():
+                    break
+                time.sleep(.1)
+            check(size.read_text().split() == ["40", "98"], "Unexpected initial PTY dimensions")
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            check(listing.split()[1] == b"0,0,900,600", "Unexpected default window dimensions")
+            time.sleep(.3)
+            im = screen.snapshot("default")
+            check(im.color(250, 170) == "ffffff" and im.color(12, 10) == "999999",
+                  "Unexpected default paper or scrollbar")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 def control(screen, letter):
     for symbol, down in ((0xffe3, 1), (ord(letter), 1), (ord(letter), 0), (0xffe3, 0)):
         key = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
@@ -162,7 +185,7 @@ def exercise(prefix, setting, expected):
         elif setting == "50%":
             script = 'echo "one watermelon xyz"; read a; printf "%s\\n" "$a" >typed; '
         script += "/bin/cat lines; read done"
-        proc = sp.Popen([prefix / "bin/9term", "-cws", "-W", "740x440", "/bin/sh", "-c", script],
+        proc = sp.Popen([prefix / "bin/9term", "-cs" if setting == "4" else "-cws", "-W", "740x440", "/bin/sh", "-c", script],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
         try:
             for _ in range(60):
@@ -181,7 +204,7 @@ def exercise(prefix, setting, expected):
             elif setting == "50%":
                 chords(screen, cwd)
                 time.sleep(.4)
-            # The 15-pixel rio font fits 29 rows. Track two numbered rows
+            # The 15-pixel default font fits 29 rows. Track two numbered rows
             # through a wheel step, then verify the opposite step undoes it.
             screen.move(160, 170)
             before = screen.snapshot("before")
@@ -215,5 +238,6 @@ if __name__ == "__main__":
     if os.environ.get("PLAN9"):
         prefixes.append(Path(os.environ["PLAN9"]).resolve())
     for root in prefixes:
+        defaults(root)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
             exercise(root, size, step)

@@ -74,6 +74,26 @@ Subject: Another
 
 Second message.
 MESSAGE
+# Relative and regexp addresses, global selection, repeated expressions,
+# and unsuccessful searches should not terminate the reader.
+"$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/search" <<'COMMANDS'
+/Hello/=
+//=
+%Second message%=
+g/Hello|Another/=
+g%One=20message%=
+1+=
+$-=
+1,2=
+/missing/=
+2,1=
+0,1=
+q
+COMMANDS
+printf '2 messages\n: 1\n: 1\n: 2\n: 1\n2\n: 1\n: 2\n: 1\n: 1\n2\n: !search\n: !null address range\n: 1\n: ' >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/search"
+printf '2p\n?Hello?=\nq\n' | "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/reverse"
+grep -q '^2: 1$' "$tmp/reverse"
 printf '1p\n2.2w %s\n2H\nq\n' "$tmp/body" | "$nine" mail -f "$tmp/mbox" >"$tmp/display"
 grep -q '^2 messages$' "$tmp/display"
 grep -q '^Second message\.$' "$tmp/display"
