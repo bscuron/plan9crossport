@@ -387,6 +387,8 @@ printf "10k 3vp 1 3/p 1.5 2^p 2 _3^p 2 3%%p\\n" > "$tmp/input"
 compare dc
 printf "[la1+dsa*pla10>y]sy\\n0sa1\\nlyx\\n" > "$tmp/input"
 compare dc
+printf '_2o 2p 5p _43p 2k 1.25p _16o .0625p 17o 1.45p _1o 4p 10o _2i 10p 11p 10.1p 10.01p\n' > "$tmp/input"
+compare dc
 printf "x=2; x^3\\nfor(i=1;i<5;i++) print i\\n" > "$tmp/input"
 compare bc
 compare bc -c
