@@ -20,6 +20,7 @@ pub const Command = enum {
     comm,
     look,
     join,
+    fmt,
     grep,
     g,
     wc,

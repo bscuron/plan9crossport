@@ -107,6 +107,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
         .look => return @import("look.zig").run(io, args, out),
         .join => return @import("join.zig").run(io, args, out),
+        .fmt => return @import("fmt.zig").run(io, alloc, env.get("tabstop"), args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .sleep => {
             if (args.len == 0) return 0;
