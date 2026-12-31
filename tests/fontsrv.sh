@@ -48,3 +48,10 @@ if test -n "${PLAN9:-}" && test -x "$PLAN9/bin/fontsrv" && test -f /usr/X11R6/li
         cmp "$tmp/file" "$tmp/reference"
     done
 fi
+if test -f /usr/X11R6/lib/X11/fonts/OTF/GohaTibebZemen.otf; then
+    file=GohaTibebZemen/18a/x001200.bit
+    "$nine" fontsrv -p "$file" > "$tmp/file"
+    "$nine" 9p read "testfont/$file" > "$tmp/remote"
+    test -s "$tmp/file"
+    cmp "$tmp/file" "$tmp/remote"
+fi

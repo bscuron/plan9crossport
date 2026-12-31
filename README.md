@@ -126,7 +126,7 @@ are separate processes and require an installation of their own.
 | `auxpm [-mpercent] [files ...]` | Single-column troff page composition with margins, spacing and page titles. |
 | `troff2png [troff options] [files ...]` | Render a cropped manuscript page with embedded Times bitmap fonts at 144 dpi. |
 | `hget [-dhv] [-o file] [-p body] url` | HTTP downloads, form posts, redirects, proxy and file resumption |
-| `fontsrv [-s name] [-p path]` | Serve scaled bitmap and antialiased Plan 9, X11 PCF and TrueType fonts over 9P or print a file or directory |
+| `fontsrv [-s name] [-p path]` | Serve scaled bitmap and antialiased Plan 9, X11 PCF, TrueType and OpenType CFF fonts over 9P or print a file or directory |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
