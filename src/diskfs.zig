@@ -141,3 +141,117 @@ test "cached disk partitions span blocks, bound reads and invalidate on sync" {
     try sub.read(0, &buf);
     try t.expectEqualStrings("defgh", &buf);
 }
+
+/// Portable storage for the four-byte Unix and five-byte HFS handles.
+pub const FileId = struct {
+    bytes: [5]u8 = @splat(0),
+    length: u8,
+
+    pub fn fromBytes(raw: []const u8) !FileId {
+        if (raw.len != 4 and raw.len != 5) return error.BadHandle;
+        var h = FileId{ .length = @intCast(raw.len) };
+        @memcpy(h.bytes[0..raw.len], raw);
+        return h;
+    }
+    fn cast(h: FileId, comptime T: type) ![if (T == Hfs) 5 else 4]u8 {
+        const n = if (T == Hfs) 5 else 4;
+        if (h.length != n) return error.BadHandle;
+        return h.bytes[0..n].*;
+    }
+};
+
+pub const DirectoryEntry = struct {
+    id: FileId,
+    length: usize,
+    bytes: [1024]u8 = undefined,
+    pub fn name(e: *const DirectoryEntry) []const u8 {
+        return e.bytes[0..e.length];
+    }
+};
+pub const Attributes = @import("unixfs.zig").Inode;
+
+/// A filesystem borrows its disk and any underlying cache.
+pub const FileSystem = union(enum) {
+    ffs: Ffs,
+    hfs: Hfs,
+    ext2: Ext2,
+
+    pub fn open(a: Allocator, disk: Disk) !FileSystem {
+        if (Ffs.open(disk)) |fs| return .{ .ffs = fs } else |err| if (err != error.UnknownFormat) return err;
+        if (disk.size < 1536) return error.UnknownFormat;
+        if (Hfs.open(a, disk)) |fs| return .{ .hfs = fs } else |err| if (err != error.UnknownFormat) return err;
+        if (disk.size < 2048) return error.UnknownFormat;
+        return .{ .ext2 = try Ext2.open(disk) };
+    }
+    pub fn deinit(fs: *FileSystem) void {
+        if (fs.* == .hfs) fs.hfs.deinit();
+    }
+    pub fn sync(fs: *FileSystem) !void {
+        switch (fs.*) {
+            inline else => |*driver| try driver.sync(),
+        }
+    }
+    pub fn blockSize(fs: *const FileSystem) u32 {
+        return switch (fs.*) {
+            .hfs => |*d| d.block_size,
+            inline else => |*d| d.driver.block_size,
+        };
+    }
+    pub fn blockCount(fs: *const FileSystem) u64 {
+        return switch (fs.*) {
+            .hfs => |*d| d.blocks,
+            .ext2 => |*d| d.driver.blocks,
+            .ffs => |*d| std.math.divCeil(u64, d.driver.fragments, d.driver.block_size / d.driver.fragment_size) catch unreachable,
+        };
+    }
+    pub fn readBlock(fs: *const FileSystem, index: u64, buf: []u8) !void {
+        if (index >= fs.blockCount()) return error.BadBlock;
+        switch (fs.*) {
+            inline else => |*d| try d.readBlock(@intCast(index), buf),
+        }
+    }
+    pub fn root(fs: *const FileSystem) FileId {
+        switch (fs.*) {
+            inline else => |*d| return FileId.fromBytes(&d.root()) catch unreachable,
+        }
+    }
+    pub fn getattr(fs: *const FileSystem, id: FileId) !Attributes {
+        switch (fs.*) {
+            inline else => |*d| return d.getattr(try id.cast(@TypeOf(d.*))),
+        }
+    }
+    pub fn lookup(fs: *const FileSystem, user: User, id: FileId, name: []const u8) !FileId {
+        switch (fs.*) {
+            inline else => |*d| return FileId.fromBytes(&try d.lookup(user, try id.cast(@TypeOf(d.*)), name)),
+        }
+    }
+    pub fn readDir(fs: *const FileSystem, user: User, id: FileId, cookie: *u64) !?DirectoryEntry {
+        switch (fs.*) {
+            inline else => |*d| {
+                const entry = try d.readDir(user, try id.cast(@TypeOf(d.*)), cookie) orelse return null;
+                const name = if (@TypeOf(d.*) == Hfs) entry.name else entry.name();
+                if (name.len > 1024) return error.NameTooLong;
+                var result = DirectoryEntry{ .id = try FileId.fromBytes(&entry.id), .length = name.len };
+                @memcpy(result.bytes[0..name.len], name);
+                return result;
+            },
+        }
+    }
+    pub fn readFile(fs: *const FileSystem, user: User, id: FileId, off: u64, buf: []u8) !usize {
+        switch (fs.*) {
+            inline else => |*d| return d.readFile(user, try id.cast(@TypeOf(d.*)), off, buf),
+        }
+    }
+    pub fn readLink(fs: *const FileSystem, user: User, id: FileId, buf: []u8) ![]const u8 {
+        switch (fs.*) {
+            inline else => |*d| return d.readLink(user, try id.cast(@TypeOf(d.*)), buf),
+        }
+    }
+};
+
+test "filesystem probing rejects unknown or short media" {
+    const t = std.testing;
+    const data: [16384]u8 = @splat(0);
+    for ([_]usize{ 0, 512, 1536, data.len }) |n| try t.expectError(error.UnknownFormat, FileSystem.open(t.allocator, Disk.memory(t.io, data[0..n])));
+    try t.expectError(error.BadHandle, FileId.fromBytes("bad"));
+}
