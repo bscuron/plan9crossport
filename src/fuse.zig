@@ -22,7 +22,7 @@ fn name(data: Str) !Str {
     if (n == 0 or n > 255 or std.mem.findScalar(u8, data[0..n], '/') != null) return error.Invalid;
     return data[0..n];
 }
-const Node = struct { refs: u64 = 1, qid: u64 };
+const Node = struct { refs: u64 = 1, qid: u64, directory: bool };
 const Handle = struct { unit: u32, dir: ?std.ArrayList(u8) = null };
 // lib9 nulldir: Twstat leaves all-ones numeric fields and empty strings
 // unchanged. Sending just this stat requests a sync.
@@ -137,6 +137,7 @@ const Bridge = struct {
     fn rename(b: *Bridge, id: u32, data: Str) !void {
         if (try get(u64, data, 0) != id) return error.CrossDevice;
         if (!b.nodes.contains(id)) return error.Stale;
+        if (std.mem.findScalar(u8, data[8..], '/') != null) return error.Missing;
         const before = try name(data[8..]);
         const after = try name(data[9 + before.len ..]);
         for ([_]Str{ before, after }) |part| {
@@ -165,7 +166,7 @@ const Bridge = struct {
             entry.value_ptr.refs +|= 1;
             break;
         };
-        if (id == fid) try b.nodes.put(b.a, id, .{ .qid = info.qid.path });
+        if (id == fid) try b.nodes.put(b.a, id, .{ .qid = info.qid.path, .directory = info.qid.kind & 0x80 != 0 });
         for ([_]u64{ id, 1, 1, b.seconds }) |v| try put(out, u64, v);
         try put(out, u32, 0);
         try put(out, u32, b.nanos);
@@ -245,11 +246,23 @@ const Bridge = struct {
             },
             4 => try b.setattr(out, id, data),
             12 => try b.rename(id, data),
+            34 => { // ACCESS checks the server's permissions on a disposable fid.
+                const mask = try get(u32, data, 0);
+                const modes = [_]u8{ 0, 3, 1, 2, 0, 3, 2, 2 };
+                if (mask >= modes.len) return error.Invalid;
+                const node = b.nodes.get(id) orelse return error.Stale;
+                const fid = try b.walk(id, null);
+                defer b.clunk(fid);
+                _ = try b.call(.{ .kind = .Topen, .fid = fid, .mode = if (node.directory) 0 else modes[mask] });
+            },
             14, 27 => {
                 const flags = try get(u32, data, 0);
+                const mode: u8 = @intCast((flags & 3) | if (flags & 0x200 != 0) @as(u32, 16) else 0);
+                const node = b.nodes.get(id) orelse return error.Stale;
+                if (op == 27 and !node.directory) return error.NotDirectory;
+                if (mode != 0 and node.directory) return error.IsDirectory;
                 const fid = try b.walk(id, null);
                 errdefer b.clunk(fid);
-                const mode: u8 = @intCast((flags & 3) | if (flags & 0x200 != 0) @as(u32, 16) else 0);
                 try b.remember(fid, try b.call(.{ .kind = .Topen, .fid = fid, .mode = mode }), out);
             },
             15, 16, 28 => {
@@ -298,11 +311,7 @@ const Bridge = struct {
                 const fid = try b.walk(id, try name(data));
                 _ = try b.call(.{ .kind = .Tremove, .fid = fid });
             },
-            17 => {
-                try out.splatByteAll(0, 40);
-                for ([_]u32{ 4096, 255, 4096 }) |v| try put(out, u32, v);
-                try out.splatByteAll(0, 28);
-            },
+            17 => try out.splatByteAll(0, 80), // STATFS has no 9P equivalent.
             20, 30 => {
                 if (data.len < 16) return error.Invalid;
                 const fid = b.handle(data) catch return error.Stale;
@@ -324,6 +333,8 @@ const Bridge = struct {
                 error.NotPermitted => -1,
                 error.Missing => -2,
                 error.CrossDevice => -18,
+                error.NotDirectory => -20,
+                error.IsDirectory => -21,
                 error.Stale => -116,
                 error.Denied => -13,
                 error.Exists => -17,
@@ -394,7 +405,7 @@ pub fn run(io: Io, a: Alloc, user: Str, argv: []const [:0]const u8, out: *Io.Wri
     var b = Bridge{ .io = io, .a = a, .c = &s.client, .seconds = @intFromFloat(timeout), .nanos = @intFromFloat((timeout - @floor(timeout)) * 1e9) };
     defer b.deinit();
     const root = try b.stat(1);
-    try b.nodes.put(a, 1, .{ .qid = root.qid.path });
+    try b.nodes.put(a, 1, .{ .qid = root.qid.path, .directory = root.qid.kind & 0x80 != 0 });
     const input = try a.alloc(u8, max + 4096);
     defer a.free(input);
     const output = try a.alloc(u8, max + 4096);
