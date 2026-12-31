@@ -42,7 +42,8 @@ def exercise(screen, env, cwd):
                 check_frame(shot, *frame, i == len(frames) - 1)
         return shot
 
-    proc = sp.Popen([rio, "-term", "9term -w rc -i"], cwd=cwd, env=env, stdin=sp.DEVNULL)
+    options = ["-grey"] if os.environ.get("RIO_TEST_GREY") == "1" else []
+    proc = sp.Popen([rio, *options, "-term", "9term -w rc -i"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     try:
         time.sleep(1)
         check(proc.poll() is None, "Original rio failed to start")

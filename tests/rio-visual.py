@@ -211,6 +211,9 @@ def exercise(screen, rio, env, wine, font):
     # A predictable, private working directory keeps host paths off screen.
     cwd = Path(env["WINEPREFIX"]) / "drive_c"
     command = [wine, str(rio)]
+    grey = os.environ.get("RIO_TEST_GREY") == "1"
+    if grey:
+        command.append("-grey")
     if font:
         target = cwd / font.name
         shutil.copyfile(font, target)
@@ -219,7 +222,13 @@ def exercise(screen, rio, env, wine, font):
     time.sleep(2)
     check(proc.poll() is None, "rio exited on startup")
     desktop = screen.snapshot("01-desktop")
-    check(desktop.color(500, 500) == "4d4d4d", "Missing rio desktop")
+    if grey:
+        for x in range(8):
+            for y in range(8):
+                expected = "000000" if x % 4 == 2 * (y % 2) else "ffffff"
+                check(desktop.color(x, y) == expected, "Wrong rio -grey pattern")
+    else:
+        check(desktop.color(500, 500) == "4d4d4d", "Missing rio desktop")
     for i, (x, y, label) in enumerate(((40, 90, "first"), (655, 215, "second"))):
         screen.move(620 if i == 0 else 260, 110)
         screen.button(3, True)

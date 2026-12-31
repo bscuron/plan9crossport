@@ -57,6 +57,7 @@ sleep 1
 listing 0 '100,60,300,170'
 cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <string.h>
 #include <unistd.h>
@@ -88,6 +89,14 @@ int main(int argc,char **argv) {
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d),parent,*wins,watch=0,target=0;
+    if(argc>1 && !strcmp(argv[1],"-grey")){
+        XImage *tile=XGetImage(d,root,0,0,8,8,AllPlanes,ZPixmap);
+        if(!tile) return 2;
+        for(int y=0;y<8;y++) for(int x=0;x<8;x++)
+            if(XGetPixel(tile,x,y)!=((x%4==2*(y%2))?0:0xffffff)) return 3;
+        XDestroyImage(tile);
+        return 0;
+    }
     unsigned n;
     XQueryTree(d,root,&root,&parent,&wins,&n);
     for(int i=0;i<n;i++){
@@ -201,3 +210,12 @@ listing 0 '100,60,300,170'
 wait "$manager"
 manager=
 listing 0 '100,60,300,170'
+
+"$nine" rio -grey &
+manager=$!
+sleep 1
+kill -0 "$manager"
+"$tmp/probe" -grey
+"$nine" rio exit
+wait "$manager"
+manager=

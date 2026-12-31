@@ -314,6 +314,7 @@ const Manager = struct {
     host: ?HWND = null,
     dwm: ?DwmGet = null,
     job: Handle,
+    grey: bool,
     count: u8,
     desktop: u8 = 0,
     clients: std.ArrayList(Client) = .empty,
@@ -728,7 +729,7 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             if (c.window()) |h| m.hidden.append(m.a, h) catch break;
         };
     }
-    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
+    if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items })) |rc| {
         if (m.wine and msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
         return rc;
     }
@@ -766,7 +767,7 @@ fn placeDesktop(hwnd: HWND) void {
     const r = workarea();
     _ = SetWindowPos(hwnd, bottom, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x50);
 }
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, count: u8, action: ?usize) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, count: u8, action: ?usize) !u8 {
     if (action) |id| {
         const hwnd = FindWindowW(class_name, title) orelse return error.NoRio;
         if (PostMessageW(hwnd, 0x111, id, 0) == 0) return error.SendCommand;
@@ -796,7 +797,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .instance = instance, .a = a, .term = term orelse default, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    var manager = Manager{ .instance = instance, .a = a, .term = term orelse default, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     if (GetModuleHandleW(wide("ntdll.dll"))) |ntdll| manager.wine = GetProcAddress(@ptrCast(ntdll), "wine_get_version") != null;
     defer manager.deinit();
     active = &manager;
