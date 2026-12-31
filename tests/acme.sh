@@ -17,7 +17,17 @@ while ! test -S "$NAMESPACE/acme"; do
     sleep .05
 done
 for client in "$PLAN9/bin/9p" "$bin/9p"; do
-    "$client" ls acme | grep -qx new
+    "$client" ls acme >"$NAMESPACE/root-list"
+    for leaf in acme cons consctl draw editout index label log new; do
+        grep -qx "$leaf" "$NAMESPACE/root-list"
+    done
+    "$client" ls acme/1 | grep -qx editout
+    test -z "$("$client" ls acme/acme)"
+    test "$("$client" read acme/acme/1/body)" = λabc
+    if "$client" read acme/consctl 2>/dev/null; then exit 1; fi
+    for leaf in editout 1/editout; do
+        if printf ignored | "$client" write acme/"$leaf" 2>/dev/null; then exit 1; fi
+    done
     printf '#1,#3' | "$client" write acme/1/addr
     printf 'dot=addr' | "$client" write acme/1/ctl
     test "$("$client" read acme/1/rdsel)" = ab
