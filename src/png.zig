@@ -113,6 +113,26 @@ const Pixels = struct {
     depth: u8,
     palette: Str,
     indexed: bool,
+    fn component(p: Pixels, x: usize, y: usize, c: usize) u16 {
+        const n = p.depth;
+        const row = p.rows[1 + y * p.stride ..];
+        if (n < 8) {
+            const shift: u3 = @intCast(8 - n - x * n % 8);
+            return (row[x * n / 8] >> shift) & ((@as(u8, 1) << @intCast(n)) - 1);
+        }
+        const start = (x * p.channels + c) * (n / 8);
+        return if (n == 8) row[start] else std.mem.readInt(u16, row[start..][0..2], .big);
+    }
+    fn visible(p: Pixels, x: usize, y: usize, transparency: Str) bool {
+        if (p.channels == 2 or p.channels == 4) return p.component(x, y, p.channels - 1) != 0;
+        if (p.indexed) {
+            const index = p.component(x, y, 0);
+            return index >= transparency.len or transparency[index] != 0;
+        }
+        if (transparency.len != 2 * p.channels) return true;
+        for (0..p.channels) |i| if (p.component(x, y, i) != std.mem.readInt(u16, transparency[2 * i ..][0..2], .big)) return true;
+        return false;
+    }
     pub fn pixel(p: Pixels, x: usize, y: usize) ![3]i32 {
         const row = p.rows[1 + y * p.stride ..];
         const n = p.depth;
@@ -140,10 +160,18 @@ fn paeth(left: u8, up: u8, corner: u8) u8 {
     return corner;
 }
 pub fn read(a: Alloc, bytes: Str, opt: ppm.Options) !mem.Image {
+    return decode(a, bytes, opt, .normal);
+}
+const Mode = enum { normal, icon, mask };
+pub fn readIcon(a: Alloc, bytes: Str, mask: bool) !mem.Image {
+    return decode(a, bytes, .{ .chan = d.RGB24 }, if (mask) .mask else .icon);
+}
+fn decode(a: Alloc, bytes: Str, opt: ppm.Options, mode: Mode) !mem.Image {
     if (!std.mem.startsWith(u8, bytes, magic)) return error.BadSignature;
     var data = bytes[magic.len..];
     var header: Str = "";
     var palette: Str = "";
+    var transparency: Str = "";
     var z: std.ArrayList(u8) = .empty;
     defer z.deinit(a);
     while (true) {
@@ -154,12 +182,13 @@ pub fn read(a: Alloc, bytes: Str, opt: ppm.Options) !mem.Image {
         const id = data[4..8];
         const payload = data[8 .. 8 + n];
         data = data[12 + n ..];
-        if (std.mem.eql(u8, id, "IHDR")) header = payload else if (std.mem.eql(u8, id, "PLTE")) palette = payload else if (std.mem.eql(u8, id, "IDAT")) try z.appendSlice(a, payload) else if (std.mem.eql(u8, id, "IEND")) break;
+        if (std.mem.eql(u8, id, "IHDR")) header = payload else if (std.mem.eql(u8, id, "PLTE")) palette = payload else if (std.mem.eql(u8, id, "tRNS")) transparency = payload else if (std.mem.eql(u8, id, "IDAT")) try z.appendSlice(a, payload) else if (std.mem.eql(u8, id, "IEND")) break;
     }
     if (header.len != 13 or !std.mem.allEqual(u8, header[10..], 0)) return error.UnsupportedFormat;
     const width = std.mem.readInt(u32, header[0..4], .big);
     const height = std.mem.readInt(u32, header[4..8], .big);
     if (width == 0 or height == 0 or width > 0x7fffffff or height > 0x7fffffff) return error.BadDimensions;
+    if (mode != .normal and (width > 256 or height > 256)) return error.BadDimensions;
     const channels: usize = switch (header[9]) {
         0, 3 => 1,
         2 => 3,
@@ -195,6 +224,15 @@ pub fn read(a: Alloc, bytes: Str, opt: ppm.Options) !mem.Image {
         }
     }
     const pix = Pixels{ .rows = rows, .stride = stride, .channels = channels, .depth = depth, .indexed = header[9] == 3, .palette = palette };
+    if (mode != .normal) {
+        const im = if (mode == .mask) try mem.Image.init(a, d.Rect(0, 0, @intCast(width), @intCast(height)), d.GREY1) else try ppm.convert(a, width, height, false, opt, pix);
+        for (0..height) |y| for (0..width) |x| {
+            const point = d.Pt(@intCast(x), @intCast(y));
+            const visible = pix.visible(x, y, transparency);
+            if (mode == .mask) im.put(point, @intFromBool(visible)) else if (!visible) im.put(point, 0xffffff);
+        };
+        return im;
+    }
     return ppm.convert(a, width, height, false, opt, pix);
 }
 test "PNG alpha conversion and chunk checksum" {
@@ -210,4 +248,22 @@ test "PNG alpha conversion and chunk checksum" {
     try std.testing.expectEqual(0x7f3f1f, result.pixel(d.Pt(0, 0)));
     buf.written()[16] ^= 1;
     try std.testing.expectError(error.BadChecksum, read(a, buf.written(), .{}));
+}
+
+test "icon mask retains nonzero alpha and indexed PNG transparency" {
+    const t = std.testing;
+    var im = try mem.Image.init(t.allocator, d.Rect(0, 0, 2, 1), d.RGBA32);
+    defer im.deinit();
+    im.put(d.Pt(0, 0), 0);
+    im.put(d.Pt(1, 0), 0x10203040);
+    var bytes = Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    try write(t.allocator, &bytes.writer, im, .{}, 0);
+    var mask = try readIcon(t.allocator, bytes.written(), true);
+    defer mask.deinit();
+    try t.expectEqual(0, mask.pixel(d.Pt(0, 0)));
+    try t.expectEqual(1, mask.pixel(d.Pt(1, 0)));
+    const indexed = Pixels{ .rows = "\x00\x1b", .stride = 2, .channels = 1, .depth = 2, .palette = "", .indexed = true };
+    try t.expect(!indexed.visible(1, 0, "\xff\x00"));
+    try t.expect(indexed.visible(3, 0, "\xff\x00"));
 }

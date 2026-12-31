@@ -23,8 +23,7 @@ fn frame(a: Alloc, data: Str, entry: Str, mask: bool, debug: bool) !mem.Image {
     if (off > data.len or len > data.len - off or len < 40) return error.BadIcon;
     const img = data[off..][0..len];
     if (std.mem.startsWith(u8, img, "\x89PNG\r\n\x1a\n")) {
-        if (mask) return error.UnsupportedMask;
-        return @import("png.zig").read(a, img, .{ .chan = d.RGB24 });
+        return @import("png.zig").readIcon(a, img, mask);
     }
     if (get(u32, img, 0) != 40 or get(u16, img, 12) != 1 or get(u32, img, 16) != 0) return error.BadIcon;
     const w: usize = get(u32, img, 4);
