@@ -14,6 +14,7 @@ pub fn build(b: *std.Build) void {
     });
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     b.installArtifact(exe);
+    b.installDirectory(.{ .source_dir = b.path("postscript"), .install_dir = .prefix, .install_subdir = "postscript" });
     b.installDirectory(.{ .source_dir = b.path("src/sky"), .install_dir = .prefix, .install_subdir = "sky" });
     b.installDirectory(.{ .source_dir = b.path("src/data"), .install_dir = .prefix, .install_subdir = "lib" });
     b.installDirectory(.{ .source_dir = b.path("man"), .install_dir = .prefix, .install_subdir = "man", .exclude_extensions = &.{ "mkfile", "mkindex", "secindex" } });

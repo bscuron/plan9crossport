@@ -393,6 +393,15 @@ printf '.G1\nticks off\nfor i=1 to 3 do {next at i,i*i}\n.G2\n' > "$tmp/input"
 compare grap -l
 printf '.G1\nticks off\ncopy thru {next at $1,$2}\n1 2\n2 3\n.G2\n' > "$tmp/input"
 compare grap -l
+(
+    export PLAN9="$(cd "$ref/.." && pwd)"
+    export PATH="$PLAN9/bin:$PATH"
+    printf '%s\n' '%!PS' '%%DocumentFonts: (atend)' 'showpage' '%%DocumentFonts: LuxiMono00' '%%+ LuxiMono01 LuxiMono00' > "$tmp/input"
+    compare psdownload -mfontmap
+    compare psfonts
+    printf '%s\n' 'LuxiMono00 % skip' > "$tmp/lines"
+    compare psdownload -mfontmap -r "$tmp/lines" "$tmp/input" "$tmp/input"
+)
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1

@@ -113,7 +113,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `ndb` | 2 | Pending |
 | `news` | 1 | Partial (sample bulletin installed) |
 | `plumb` | 3 | Partial (rule matching, capture expansion and file checks, client startup pending) |
-| `postscript` | 503 | Pending |
+| `postscript` | 503 | Installed verbatim (fonts, prologues and troff tables) |
 | `proto` | 1 | Pending |
 | `root files` | 11 | Pending |
 | `sky` | 4 | All four pinned files installed. Optional external scat database is separate |
@@ -215,7 +215,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
 | `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits a final memdraw image on stdout. Windows, pause, server mode, non-ASCII glyphs and pixel parity pending) |
 | `src/cmd/plumb` | 7 | Partial (sender and foreground plumber, dynamic rules, process launch and flush pending) |
-| `src/cmd/postscript` | 86 | Pending |
+| `src/cmd/postscript` | 86 | Partial (psdownload and psfonts support document comments, resident lists and map files. Trailer scans buffer in memory. tr2post pending) |
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Pending |
