@@ -36,9 +36,10 @@ for name in src dst; do
     "$nine" venti/fmtarenas -a 1M "$name" "$name"
     printf 'arenas %s\naddr unix!%s/%s.sock\n' "$name" "$tmp" "$name" >"$name.conf"
 done
+printf 'mem 64k\nbcmem 32k\n' >>src.conf
 "$nine" venti/venti -s -c src.conf &
 src_pid=$!
-"$nine" venti/venti -s -c dst.conf &
+"$nine" venti/venti -s -B 64k -C 32k -c dst.conf &
 dst_pid=$!
 wait_socket src.sock
 wait_socket dst.sock

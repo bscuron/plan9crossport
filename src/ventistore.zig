@@ -9,9 +9,15 @@ const va = @import("ventiarena.zig");
 const Disk = @import("diskfs.zig").Disk;
 const Score = vt.Score;
 
-const Location = struct { arena: *va.Arena, offset: u64 };
+const Location = struct { arena: *va.Arena, offset: u64, cached: ?*Lump = null };
+const Lump = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    key: Key,
+    bytes: []u8,
+};
+const Cache = @import("diskfs.zig").Cache;
 const Key = struct { score: Score, kind: u8 };
-const Volume = struct { file: Io.File, part: va.Partition };
+const Volume = struct { file: Io.File, part: va.Partition, cache: ?Cache = null };
 const Compression = struct {
     encoder: @import("whack.zig").Encoder,
     buffer: [56 * 1024]u8,
@@ -27,12 +33,51 @@ const Store = struct {
     volumes: std.ArrayList(Volume) = .empty,
     index: std.AutoHashMapUnmanaged(Key, Location) = .empty,
     lock: Io.Mutex = .init,
+    lumps: std.DoublyLinkedList = .{},
+    used: u64 = 0,
+    limit: u64 = 0,
+
+    fn evict(s: *Store) void {
+        const lump: *Lump = @fieldParentPtr("node", s.lumps.popLast().?);
+        s.index.getPtr(lump.key).?.cached = null;
+        s.used -= @sizeOf(Lump) + lump.bytes.len;
+        s.a.free(lump.bytes);
+        s.a.destroy(lump);
+    }
+    fn remember(s: *Store, key: Key, loc: *Location, data: Str) void {
+        const need = data.len + @sizeOf(Lump);
+        if (need > s.limit) return;
+        while (s.used > s.limit - need) s.evict();
+        // Cache misses must still succeed under memory pressure.
+        const l = s.a.create(Lump) catch return;
+        const bytes = s.a.dupe(u8, data) catch {
+            s.a.destroy(l);
+            return;
+        };
+        l.* = .{ .bytes = bytes, .key = key };
+        s.lumps.prepend(&l.node);
+        s.used += need;
+        loc.cached = l;
+    }
+
+    fn initBlocks(s: *Store, bytes: u64) !void {
+        const share = bytes / s.volumes.items.len;
+        for (s.volumes.items) |*vol| {
+            const bs = vol.part.blocksize;
+            const count = std.math.cast(usize, share / bs) orelse return error.BadSize;
+            if (count == 0) continue;
+            const disk = Disk{ .io = s.io, .source = .{ .file = vol.file }, .size = (try vol.file.stat(s.io)).size };
+            vol.cache = try Cache.init(s.a, disk, bs, count);
+        }
+    }
 
     fn deinit(s: *Store) void {
         if (s.compression) |c| s.a.destroy(c);
         if (s.online) |*on| on.deinit();
+        while (s.lumps.last != null) s.evict();
         s.index.deinit(s.a);
-        for (s.volumes.items) |vol| {
+        for (s.volumes.items) |*vol| {
+            if (vol.cache) |*cache| cache.deinit();
             vol.part.deinit(s.a);
             vol.file.close(s.io);
         }
@@ -64,10 +109,29 @@ const Store = struct {
         if (std.mem.eql(u8, &link, &vt.empty)) return buf[0..0];
         try s.lock.lock(s.io);
         defer s.lock.unlock(s.io);
-        const loc = s.index.get(.{ .kind = vt.toDisk(kind), .score = link }) orelse return error.NotFound;
-        const c = try va.Clump.at(loc.arena, loc.offset) orelse return error.MissingBlock;
-        if (vt.toDisk(c.kind) != vt.toDisk(kind) or !std.mem.eql(u8, &link, &c.score)) return error.WrongBlock;
-        return c.read(s.a, loc.arena, loc.offset, buf);
+        const key = Key{ .kind = vt.toDisk(kind), .score = link };
+        const loc = s.index.getPtr(key) orelse return error.NotFound;
+        if (loc.cached) |lump| {
+            if (buf.len < lump.bytes.len) return error.BlockTooLarge;
+            s.lumps.remove(&lump.node);
+            s.lumps.prepend(&lump.node);
+            const result = buf[0..lump.bytes.len];
+            @memcpy(result, lump.bytes);
+            return result;
+        }
+        // Keep the authoritative arena on the original file. Only reads of
+        // published clumps use cached disk blocks.
+        var arena = loc.arena.*;
+        for (s.volumes.items) |*vol| {
+            if (vol.file.handle != arena.disk.source.file.handle) continue;
+            if (vol.cache) |*cache| arena.disk = try cache.disk().part(arena.disk.offset, arena.disk.size);
+            break;
+        }
+        const c = try va.Clump.at(&arena, loc.offset) orelse return error.MissingBlock;
+        if (vt.toDisk(c.kind) != key.kind or !std.mem.eql(u8, &link, &c.score)) return error.WrongBlock;
+        const bytes = try c.read(s.a, &arena, loc.offset, buf);
+        s.remember(key, loc, bytes);
+        return bytes;
     }
 
     /// The store lock serializes writers. Hash the complete arena with
@@ -185,13 +249,16 @@ const Store = struct {
         if (s.compression == null) s.compression = try s.a.create(Compression);
         const c = s.compression.?;
         const stored = c.encoder.encode(data, &c.buffer) orelse data;
-        for (s.volumes.items) |vol| {
+        for (s.volumes.items) |*vol| {
             for (vol.part.arenas) |*arena| {
                 if (try s.append(arena, key, stored, @intCast(data.len))) |loc| {
                     if (s.online) |*on| on.commit(arena, loc.offset, key.score, kind, @intCast(data.len), @intCast(stored.len)) catch |err| {
                         s.failed = true;
                         return err;
                     };
+                    // The previous last clump may share a cached disk
+                    // block with the newly appended record.
+                    if (vol.cache) |*cache| cache.sync();
                     s.index.putAssumeCapacity(key, loc);
                     return key.score;
                 }
@@ -220,6 +287,8 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     var config: Str = "venti.conf";
     var address: ?Str = null;
     var readonly = false;
+    var lump_bytes: ?u64 = null;
+    var block_bytes: ?u64 = null;
     var store = Store{ .io = io, .a = a };
     defer store.deinit();
     while (args.len > 0) {
@@ -230,9 +299,14 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
             's' => {},
             'd' => store.verbose = true,
             'r' => readonly = true,
-            'c', 'a' => {
+            'c', 'a', 'B', 'C' => {
                 const v = try @import("services.zig").value(arg[end..], &args);
-                if (flag == 'c') config = v else address = v;
+                switch (flag) {
+                    'c' => config = v,
+                    'a' => address = v,
+                    'B' => block_bytes = try va.units(v),
+                    else => lump_bytes = try va.units(v),
+                }
                 break;
             },
             else => return error.Usage,
@@ -252,9 +326,15 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         if (!readonly and (eq(key, "isect") or eq(key, "bloom"))) indexed = true;
         if (eq(key, "arenas")) try store.load(.cwd(), v) else if (eq(key, "addr")) {
             if (address == null) address = v;
-        } else if (!eq(key, "isect") and !eq(key, "index") and !eq(key, "bloom") and !eq(key, "mem") and !eq(key, "bcmem") and !eq(key, "icmem") and !eq(key, "httpaddr") and !eq(key, "webroot")) return error.BadConfig;
+        } else if (eq(key, "mem")) {
+            if (lump_bytes == null) lump_bytes = try va.units(v);
+        } else if (eq(key, "bcmem")) {
+            if (block_bytes == null) block_bytes = try va.units(v);
+        } else if (!eq(key, "isect") and !eq(key, "index") and !eq(key, "bloom") and !eq(key, "icmem") and !eq(key, "httpaddr") and !eq(key, "webroot")) return error.BadConfig;
     }
     if (store.volumes.items.len == 0) return error.MissingArenas;
+    store.limit = lump_bytes orelse 0;
+    if (block_bytes) |n| try store.initBlocks(n);
     if (indexed) store.online = try @import("ventiindexcmd.zig").Online.open(io, a, bytes, store.volumes.items);
     var listener = try @import("post9p.zig").Listener.init(io, a, address orelse "tcp!*!venti");
     defer listener.deinit(io);
@@ -279,17 +359,29 @@ test "Venti append deduplicates by type, reads after reopen and keeps readonly s
         var s = Store{ .io = t.io, .a = t.allocator, .readonly = false };
         defer s.deinit();
         try s.load(tmp.dir, "part");
+        try s.initBlocks(4096);
+        var scratch: [128]u8 = undefined;
         for (0..2) |_| try t.expectEqual(key, try s.write(0, payload));
+        try t.expectEqualStrings(payload, try s.read(key, 0, &scratch));
         try t.expectEqual(key, try s.write(8, payload));
+        try t.expectEqualStrings(payload, try s.read(key, 8, &scratch));
         try t.expectEqual(2, s.index.count());
         try s.sync();
     }
     var r = Store{ .io = t.io, .a = t.allocator };
     defer r.deinit();
     try r.load(tmp.dir, "part");
+    r.limit = payload.len + @sizeOf(Lump);
     var buf: [128]u8 = undefined;
     try t.expectEqualStrings(payload, try r.read(key, 0, &buf));
+    try t.expectEqual(r.limit, r.used);
+    try t.expectError(error.BlockTooLarge, r.read(key, 0, buf[0..2]));
+    @memset(&buf, 0);
+    try t.expectEqualStrings(payload, try r.read(key, 0, &buf));
     try t.expectEqualStrings(payload, try r.read(key, 8, &buf));
+    try t.expectEqual(r.limit, r.used);
+    try t.expect(r.index.get(.{ .score = key, .kind = vt.toDisk(0) }).?.cached == null);
+    try t.expect(r.index.get(.{ .score = key, .kind = vt.toDisk(8) }).?.cached != null);
     try t.expectError(error.ReadOnly, r.write(0, "blocked"));
     const ar = &r.volumes.items[0].part.arenas[0];
     try t.expectEqual(2, ar.tail.disk.clumps);
