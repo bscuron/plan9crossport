@@ -480,11 +480,13 @@ desktop. Rio places a gray background behind applications and gives ordinary
 top-level windows a colored border. It finds windows that were open before
 startup and windows started by other programs. Explorer and the taskbar stay
 running. Rio recognizes resizable windows and taskbar applications even when
-they draw their own title bars. A maximized application gets a Rio border
-inside its monitor's work area. Exiting Rio normally restores its original
+they draw their own title bars. When Windows provides visible frame bounds,
+Rio places its border against those edges, excluding invisible resize margins.
+For a maximized application, the border fits inside the monitor's work area. Exiting Rio normally restores its original
 maximized state and its earlier Restore Down size. Minimized windows are
 picked up when restored. Shell surfaces, tool windows, ordinary owned
-popups and windows at higher privilege levels may be skipped.nThe background covers each monitor’s work area, leaving taskbars
+popups and windows at higher privilege levels may be skipped.
+The background covers each monitor’s work area, leaving taskbars
 and gaps between displays clear. Menus stay on the monitor where you
 clicked. Tiling arranges windows independently on each monitor. Use `-grey`
 for the original staggered black and white dot pattern.

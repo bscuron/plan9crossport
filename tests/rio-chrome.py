@@ -136,6 +136,8 @@ def check_frame(browser, manager, stage, work, expected=None):
             stable = 0
         previous = visible
         time.sleep(.12)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error::Chrome frame failed to settle. {detail}", flush=True)
     raise RuntimeError(f"Chrome frame failed to settle. {detail}")
 
 

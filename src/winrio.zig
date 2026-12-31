@@ -130,7 +130,45 @@ extern "user32" fn SetActiveWindow(HWND) callconv(.winapi) ?HWND;
 extern "kernel32" fn LoadLibraryW(Wide) callconv(.winapi) ?win.HMODULE;
 extern "kernel32" fn FreeLibrary(win.HMODULE) callconv(.winapi) i32;
 extern "kernel32" fn GetProcAddress(win.HMODULE, [*:0]const u8) callconv(.winapi) ?*anyopaque;
-const DwmGet = *const fn (HWND, u32, *u32, u32) callconv(.winapi) i32;
+const DwmGet = *const fn (HWND, u32, *anyopaque, u32) callconv(.winapi) i32;
+// DWM reports physical pixels. Use that same coordinate space for our
+// monitor survey, client rectangles, frame HWNDs and pointer coordinates.
+const SetThreadDpi = *const fn (isize) callconv(.winapi) isize;
+fn threadDpi() ?SetThreadDpi {
+    const user32 = GetModuleHandleW(wide("user32.dll")) orelse return null;
+    return @ptrCast(GetProcAddress(@ptrCast(user32), "SetThreadDpiAwarenessContext") orelse return null);
+}
+
+const FrameInsets = struct {
+    left: i32 = 0,
+    top: i32 = 0,
+    right: i32 = 0,
+    bottom: i32 = 0,
+
+    fn measure(window: Rect, visible: Rect) FrameInsets {
+        // Skip stale rectangles during minimize/restore and asynchronous
+        // moves. A visible frame must be contained in the native one.
+        if (visible.left < window.left or visible.top < window.top or
+            visible.right > window.right or visible.bottom > window.bottom or
+            visible.left >= visible.right or visible.top >= visible.bottom) return .{};
+        return .{ .left = visible.left - window.left, .top = visible.top - window.top, .right = window.right - visible.right, .bottom = window.bottom - visible.bottom };
+    }
+    fn read(h: HWND, window: Rect) FrameInsets {
+        const m = active orelse return .{};
+        if (!m.physical) return .{};
+        const query = m.dwm orelse return .{};
+        var visible: Rect = undefined;
+        // DWMWA_EXTENDED_FRAME_BOUNDS excludes invisible resize margins.
+        if (query(h, 9, &visible, @sizeOf(Rect)) != 0) return .{};
+        return measure(window, visible);
+    }
+    fn inner(d: FrameInsets, window: Rect) Rect {
+        return .{ .left = window.left + d.left, .top = window.top + d.top, .right = window.right - d.right, .bottom = window.bottom - d.bottom };
+    }
+    fn outer(d: FrameInsets, frame: Rect, edge: i32) Rect {
+        return .{ .left = frame.left + edge - d.left, .top = frame.top + edge - d.top, .right = frame.right - edge + d.right, .bottom = frame.bottom - edge + d.bottom };
+    }
+};
 const bottom: HWND = @ptrFromInt(1);
 fn workarea() Rect {
     var r: Rect = undefined;
@@ -298,6 +336,8 @@ const Client = struct {
     saved: Saved = undefined,
     box: Box = undefined,
     requested: ?Box = null,
+    // After a DPI change DWM can publish new margins one refresh later.
+    placement: ?struct { frame: Rect, native: Rect } = null,
     fn destroyFrames(c: *Client) void {
         for (&c.frames) |*f| if (f.*) |handle| {
             f.* = null;
@@ -321,13 +361,23 @@ const Client = struct {
             c.hideFrames();
         } else c.syncFrame();
     }
+    fn position(c: *Client, h: HWND, frame: Rect, margins: FrameInsets) void {
+        const native = margins.outer(frame, border);
+        c.placement = null;
+        if (SetWindowPos(h, null, native.left, native.top, @max(1, native.right - native.left), @max(1, native.bottom - native.top), 0x34) != 0)
+            c.placement = .{ .frame = frame, .native = native };
+    }
+    fn fitFrame(c: *Client, h: HWND, frame: Rect) void {
+        var raw: Rect = undefined;
+        if (GetWindowRect(h, &raw) != 0) c.position(h, frame, FrameInsets.read(h, raw));
+    }
     // A native maximized rectangle extends outside the work area. Give
     // the app that monitor's work area with all four rio edges reachable.
-    fn fitMaximized(h: HWND, r: Rect) void {
+    fn fitMaximized(c: *Client, h: HWND, r: Rect) void {
         const areas = active.?.areas.items;
         const a = if (areas.len != 0) areas[monitors.nearest(areas, r)] else workarea();
         if (IsZoomed(h) != 0) _ = ShowWindow(h, 9);
-        _ = SetWindowPos(h, null, a.left + border, a.top + border, a.right - a.left - 2 * border, a.bottom - a.top - 2 * border, 0x34);
+        c.fitFrame(h, a);
     }
     fn syncFrame(c: *Client) void {
         if (c.frames[0] == null) return;
@@ -339,9 +389,21 @@ const Client = struct {
         var r: Rect = undefined;
         if (GetWindowRect(h, &r) == 0) return;
         if (IsZoomed(h) != 0) {
-            fitMaximized(h, r);
+            c.fitMaximized(h, r);
             if (GetWindowRect(h, &r) == 0) return;
         }
+        var margins = FrameInsets.read(h, r);
+        if (c.placement) |last| {
+            // If the app moved or constrained its own size, follow it.
+            if (!std.meta.eql(last.native, r)) {
+                c.placement = null;
+            } else if (!std.meta.eql(margins.outer(last.frame, border), r)) {
+                c.position(h, last.frame, margins);
+                if (GetWindowRect(h, &r) == 0) return;
+                margins = FrameInsets.read(h, r);
+            }
+        }
+        r = margins.inner(r);
         const b = Box{ .x = r.left - border, .y = r.top - border, .w = r.right - r.left + 2 * border, .h = r.bottom - r.top + 2 * border };
         // Four narrow popups keep input and painting out of the client's
         // interior even when the host misplaces a shaped window region.
@@ -356,8 +418,14 @@ const Client = struct {
         var above = h;
         for (c.frames, strips) |maybe, edge| {
             const f = maybe orelse return;
-            if (moved or GetWindow(above, 2) != f or IsWindowVisible(f) == 0)
-                _ = SetWindowPos(f, above, edge.x, edge.y, edge.w, edge.h, 0x50);
+            // The native resize margins can receive mouse input even
+            // though they are transparent. Stack strips just above the
+            // client so all four edges remain visible and draggable.
+            const previous = GetWindow(above, 3);
+            if (moved or previous != f or IsWindowVisible(f) == 0) {
+                const after = if (previous) |prev| if (GetWindowLongW(prev, -20) & topmost != 0) null else prev else null;
+                _ = SetWindowPos(f, after, edge.x, edge.y, edge.w, edge.h, if (previous == f) 0x54 else 0x50);
+            }
             above = f;
         }
     }
@@ -367,7 +435,7 @@ const Client = struct {
     fn place(c: *Client, b: Box) void {
         const h = c.window() orelse return;
         if (IsZoomed(h) != 0 or IsIconic(h) != 0) _ = ShowWindow(h, 9);
-        _ = SetWindowPos(h, null, b.x + border, b.y + border, b.w - border * 2, b.h - border * 2, 0x34);
+        c.fitFrame(h, b.rect());
         c.syncFrame();
     }
     fn attach(c: *Client, m: *Manager, host: HWND, order: usize, launched: bool, custom: bool) bool {
@@ -413,10 +481,10 @@ const Client = struct {
             _ = SetWindowLongW(h, -20, c.saved.ex & ~@as(u32, 0x20301));
         }
         if (launched) c.layout(host, b) else if (c.saved.maximized) {
-            fitMaximized(h, r);
+            c.fitMaximized(h, r);
             c.syncFrame();
         } else {
-            _ = SetWindowPos(h, null, b.x + border, b.y + border, @max(1, b.w - border * 2), @max(1, b.h - border * 2), 0x34);
+            c.fitFrame(h, b.rect());
             c.syncFrame();
         }
         if (!c.visible(m.desktop)) c.show(false);
@@ -474,6 +542,7 @@ const Manager = struct {
     busy: bool = false,
     host: ?HWND = null,
     dwm: ?DwmGet = null,
+    physical: bool = false,
     job: Handle,
     grey: bool,
     count: u8,
@@ -1205,6 +1274,14 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
         return 0;
     }
     if (FindWindowW(class_name, title) != null) return error.ManagerAlreadyRunning;
+    const set_dpi = threadDpi();
+    const old_dpi = if (set_dpi) |set| blk: {
+        const previous = set(-4); // PER_MONITOR_AWARE_V2
+        break :blk if (previous != 0) previous else set(-3);
+    } else 0;
+    defer if (old_dpi != 0) {
+        _ = set_dpi.?(old_dpi);
+    };
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
     ui.loadMenuFont(io, a, font) catch |err| {
         if (font == null or err == error.OutOfMemory) return err;
@@ -1240,7 +1317,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer if (dwm) |dll| {
         _ = FreeLibrary(dll);
     };
-    var manager = Manager{ .debug = debug, .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = command, .sweep_new = if (term) |arg| terminalCommand(arg) else true, .shell_command = shell, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
+    var manager = Manager{ .physical = old_dpi != 0, .debug = debug, .adopt_pid = adopt_pid, .instance = instance, .live_resize = live_resize, .a = a, .term = command, .sweep_new = if (term) |arg| terminalCommand(arg) else true, .shell_command = shell, .grey = grey, .count = count, .job = CreateJobObjectW(null, null) orelse return error.CreateJob, .env = block, .dwm = if (dwm) |dll| @ptrCast(GetProcAddress(dll, "DwmGetWindowAttribute")) else null };
     defer manager.deinit();
     active = &manager;
     defer active = null;
@@ -1317,4 +1394,16 @@ test "rio tiles Win32 clients in separate work areas" {
         if (GetWindowRect(c.hwnd.?, &rect) == 0) return error.LostClient;
         try std.testing.expectEqual(want, rect);
     }
+}
+
+test "Rio frames touch visible edges with asymmetric DWM margins on a secondary monitor" {
+    const raw = Rect{ .left = -1808, .top = 40, .right = -192, .bottom = 1049 };
+    const visible = Rect{ .left = -1800, .top = 40, .right = -200, .bottom = 1040 };
+    const margins = FrameInsets.measure(raw, visible);
+    try std.testing.expectEqual(visible, margins.inner(raw));
+    const work = Rect{ .left = -1920, .top = -64, .right = 0, .bottom = 976 };
+    const placed = margins.outer(work, 4);
+    try std.testing.expectEqual(Rect{ .left = -1916, .top = -60, .right = -4, .bottom = 972 }, margins.inner(placed));
+    try std.testing.expectEqual(FrameInsets{}, FrameInsets.measure(raw, work));
+    try std.testing.expectEqual(FrameInsets{}, FrameInsets.measure(visible, visible));
 }
