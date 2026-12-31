@@ -206,6 +206,8 @@ pub const Command = enum {
     toppm,
     ppm,
     png,
+    ico,
+    toico,
     yuv,
     bmp,
     gif,
