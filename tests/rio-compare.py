@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 import zlib
 
-STAGES = """01-desktop 02-menu 02-sweep-first 03-first 02-sweep-second
+STAGES = """01-desktop 02-menu 02-sweep-first 03-first 03-desktops 03-two 03-end 03-back 03-start 02-sweep-second
 04-pair 04-menu-over-terminals 05-moving 05-moved 06-resizing 06-resized
 07-reshaping 07-reshaped 08-nested-sweep 08-nested
 09-hidden 09-restore-menu 09-visible""".split()

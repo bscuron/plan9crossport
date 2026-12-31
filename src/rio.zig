@@ -173,7 +173,8 @@ const Manager = struct {
             }
         } else if (target == m.w.root) {
             if (button == 4 or button == 5) {
-                try m.changeDesktop((m.desktop + if (button == 4) m.count - 1 else @as(u8, 1)) % m.count);
+                if (button == 4 and m.desktop > 0) try m.changeDesktop(m.desktop - 1);
+                if (button == 5 and m.desktop + 1 < m.count) try m.changeDesktop(m.desktop + 1);
             } else if (button == 3 or (button == 2 and m.count > 1)) {
                 try m.popup(button, p);
             }

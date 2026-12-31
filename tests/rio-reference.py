@@ -43,11 +43,11 @@ def exercise(screen, env, cwd):
         return shot
 
     options = ["-grey"] if os.environ.get("RIO_TEST_GREY") == "1" else []
-    proc = sp.Popen([rio, *options, "-term", "9term -w rc -i"], cwd=cwd, env=env, stdin=sp.DEVNULL)
+    proc = sp.Popen([rio, *options, "-virtuals", "2", "-term", "9term -w rc -i"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     try:
         time.sleep(1)
         check(proc.poll() is None, "Original rio failed to start")
-        capture("01-desktop")
+        background = capture("01-desktop")
         first = (40, 90, 570, 410)
         second = (655, 215, 570, 410)
         for i, (x, y, label) in enumerate(((40, 90, "first"), (655, 215, "second"))):
@@ -73,7 +73,7 @@ def exercise(screen, env, cwd):
             if i:
                 capture("04-pair", first, second)
             else:
-                capture("03-first", first)
+                visual["desktops"](screen, capture("03-first", first), background)
             check(expanded, "Original rc list expansion failed in " + label + " terminal")
         screen.move(632, 340)
         screen.button(3, True)
