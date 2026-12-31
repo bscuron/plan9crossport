@@ -208,6 +208,11 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["uniq", "+0x1"], b"ab\ncb\nzz\n", output=b"ab\nzz\n")
     run(nine, ["read", "-n", "0x2"], b"one\ntwo\nthree\n", output=b"one\ntwo\n")
     run(nine, ["pr", "-ta2", "-w5", "-s:"], b"abc\nxyz\n123\n", output=b"abxy\n12\n")
+    run(nine, ["unicode", "-t", "100000041", "", "42"], output=b"A\x00B")
+    run(nine, ["strings"], b"abcdef\0" + b"123456\n", output=b"       1: abcdef\n       7: 123456\n")
+    (cwd / "records").write_bytes(b"ab\nbc\n")
+    run(nine, ["comm", "-", "records"], b"ab\ncd\n", output=b"\t\tab\n\tbc\ncd\n")
+    run(nine, ["cmp", "records", "records", "0x1", "01"])
     sed_file = cwd / "saved lines"
     sed_file.write_bytes(b"original\n")
     run(nine, ["sed", "-n", "-e", "w saved lines", "-e", "s/a/b/w saved lines"], b"a\n")
