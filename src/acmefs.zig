@@ -137,6 +137,9 @@ const Window = struct {
     tag: Buffer = .empty,
     tag_dot: Range = zero,
     tag_height: i32 = 0,
+    edit_serial: u64 = 0,
+    edit_output: ?Buffer = null,
+    edit_busy: bool = false,
     events: Buffer = .empty,
     addr: Range = zero,
     search_limit: ?Range = null,
@@ -310,6 +313,7 @@ const Window = struct {
     }
     fn deinit(w: *Window, a: Alloc) void {
         for (w.includes.items) |dir| a.free(dir);
+        w.endFilter(a);
         w.includes.deinit(a);
         w.clearDump(a);
         w.clearFont(a);
@@ -319,6 +323,18 @@ const Window = struct {
         a.free(w.number);
         a.destroy(w);
     }
+    fn beginFilter(w: *Window) !void {
+        if (w.edit_output != null) return error.FilterInProgress;
+        w.edit_serial +%= 1;
+        w.edit_output = .empty;
+        w.edit_busy = false;
+    }
+    fn endFilter(w: *Window, a: Alloc) void {
+        if (w.edit_output) |*buf| buf.deinit(a);
+        w.edit_output = null;
+        w.edit_busy = false;
+    }
+
     fn rename(w: *Window, a: Alloc, name: Str) !void {
         if (std.mem.indexOfAny(u8, name, "\x00\r\n") != null) return error.BadName;
         const changed = !eq(w.tag.items[0..w.name_len], name);
@@ -446,6 +462,7 @@ const Window = struct {
                     w.resetHistory(h.a);
                     w.doc.body.clearAndFree(h.a);
                 }
+                w.endFilter(h.a);
                 w.tag.clearAndFree(h.a);
                 w.events.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
@@ -863,7 +880,13 @@ const Session = struct {
         }
     }
     fn drop(s: *Session, f: Fid) void {
-        if (f.node.kind == .editout and f.node.id == 0 and f.mode != null) s.h.editout_busy = false;
+        if (f.node.kind == .editout and f.mode != null) {
+            if (f.node.id == 0) {
+                s.h.editout_busy = false;
+            } else if (s.h.get(f.node.id)) |w| {
+                if (f.generation == w.edit_serial) w.edit_busy = false;
+            }
+        }
         if (f.node.kind == .addr and f.mode != null) s.h.windows.items[f.node.id - 1].addr_open -= 1;
         if (f.locked) s.release(s.h.windows.items[f.node.id - 1]);
         if (f.node.kind == .log and f.mode != null) {
@@ -1017,7 +1040,11 @@ const Session = struct {
             try h.output(n.id, text);
         } else {
             const w = h.get(n.id) orelse return error.Deleted;
-            if (n.kind == .wrsel) try f.writeSelection(h, w, text) else if (text.len != 0 or bytes.len == 0) try w.write(h, n.kind, text);
+            if (n.kind == .editout) {
+                const buffer = &w.edit_output.?;
+                if (text.len > 4 * 1024 * 1024 - buffer.items.len) return error.TooLarge;
+                try buffer.appendSlice(h.a, text);
+            } else if (n.kind == .wrsel) try f.writeSelection(h, w, text) else if (text.len != 0 or bytes.len == 0) try w.write(h, n.kind, text);
         }
         f.pending = bytes.len - end;
         @memcpy(f.partial[0..f.pending], bytes[end..]);
@@ -1061,11 +1088,16 @@ const Session = struct {
                 };
                 if (f.mode != null or n.mode() & access != access) return failure("permission denied");
                 if (n.kind == .editout) {
-                    // The in-memory Edit evaluator never opens an external
-                    // insertion session. Preserve the idle service semantics.
-                    if (n.id != 0) return failure("permission denied");
-                    if (h.editout_busy) return failure("file in use");
-                    h.editout_busy = true;
+                    if (n.id == 0) {
+                        if (h.editout_busy) return failure("file in use");
+                        h.editout_busy = true;
+                    } else {
+                        const w = h.get(n.id).?;
+                        if (w.edit_output == null) return failure("permission denied");
+                        if (w.edit_busy) return failure("file in use");
+                        w.edit_busy = true;
+                        f.generation = w.edit_serial;
+                    }
                 }
                 if (n.kind == .log) {
                     f.log_at = h.log_end;
@@ -1089,7 +1121,11 @@ const Session = struct {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
                 switch (n.kind) {
                     .label => {},
-                    .editout => return failure("permission denied"),
+                    .editout => {
+                        const w = h.get(n.id) orelse return failure("permission denied");
+                        if (w.edit_output == null or w.edit_serial != f.generation) return failure("permission denied");
+                        s.writeText(f, t.data) catch |err| return failure(@errorName(err));
+                    },
                     .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
                     else => {
                         const w = h.get(n.id) orelse return failure("window deleted");
@@ -1114,13 +1150,15 @@ const Command = struct {
     text: Str = "",
     input: ?Str = null,
     replace: bool = false,
+    is_filter: bool = false,
     generation: u64 = 0,
     where: Range = zero,
     fn free(job: *Command) void {
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
     }
-    fn start(h: *Host, w: *Window, script: Str) !void {
+    fn start(h: *Host, w: *Window, script: Str, address: ?Range) !void {
+        const where = address orelse w.dot;
         if (h.active_commands >= 16) return error.TooManyCommands;
         if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
         const parent = h.command_env orelse return error.NoCommandEnvironment;
@@ -1133,7 +1171,7 @@ const Command = struct {
         try job.env.put("winid", w.number);
         try job.env.put("samfile", name);
         try job.env.put("%", name);
-        try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..w.dot.start]), runes(w.doc.body.items[0..w.dot.end]) }));
+        try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.doc.body.items[0..where.start]), runes(w.doc.body.items[0..where.end]) }));
         const cwd = try std.process.currentPathAlloc(h.io, a);
         job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
         const mode = script[0];
@@ -1141,11 +1179,14 @@ const Command = struct {
         const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
         if (command.len == 0) return error.InvalidCommand;
         job.generation = w.doc.generation;
-        job.where = w.dot;
-        if (mode == '|' or mode == '>') job.input = try a.dupe(u8, w.doc.body.items[w.dot.start..w.dot.end]);
+        job.where = where;
+        if (mode == '|' or mode == '>') job.input = try a.dupe(u8, w.doc.body.items[where.start..where.end]);
         job.replace = mode == '|' or mode == '<';
         job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
+        job.is_filter = job.replace and address != null;
+        if (job.is_filter) try w.beginFilter();
+        errdefer if (job.is_filter) w.endFilter(h.a);
         h.active_commands += 1;
         errdefer h.active_commands -= 1;
         try h.commands.concurrent(h.io, worker, .{job});
@@ -1162,9 +1203,15 @@ const Command = struct {
             .label = "acme",
         });
     }
-    fn publish(job: *Command, result: Result) !void {
+    fn publish(job: *Command, captured: Result) !void {
         const h = job.host;
         const w = h.get(job.id);
+        var result = captured;
+        if (job.is_filter and w != null) {
+            defer w.?.endFilter(h.a);
+            const insertion = w.?.edit_output.?.items;
+            if (insertion.len != 0) result.out = try std.mem.concat(job.arena.allocator(), u8, &.{ insertion, captured.out });
+        }
         if (job.replace and result.success and w != null and w.?.doc.generation == job.generation) {
             const selected = std.meta.eql(w.?.dot, job.where);
             try w.?.replace(h, job.where, result.out);
@@ -2374,9 +2421,18 @@ const View = struct {
     fn submitEntry(v: *View, w: *Window) !void {
         const h = v.host;
         if (v.prompt == .dump) return v.saveDump(v.entry.items);
-        if (v.prompt == .run) return Command.start(h, w, v.entry.items);
+        if (v.prompt == .run) return Command.start(h, w, v.entry.items, null);
         if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
-        if (v.prompt == .edit) return v.editCommand(w, v.entry.items);
+        if (v.prompt == .edit) {
+            // Only explicit confirmation in this GUI prompt can launch a
+            // filter. Event replies and the in-memory evaluator cannot.
+            var arena = std.heap.ArenaAllocator.init(h.a);
+            defer arena.deinit();
+            if (try @import("sam.zig").addressedFilter(arena.allocator(), h.a, w.doc.body.items, w.dot, v.entry.items)) |filter| {
+                return Command.start(h, w, filter.command, filter.where);
+            }
+            return v.editCommand(w, v.entry.items);
+        }
         if (v.entry.items.len == 0) return error.BadName;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
@@ -4459,4 +4515,42 @@ test "Acme file tags wrap commands and selections above an independently editabl
     try t.expectEqualStrings(View.file_text, w.tag.items);
     try t.expectEqual(3 * v.top, v.bodyArea(0, w).min.y);
     try t.expect(!w.doc.dirty);
+}
+
+test "addressed Acme filters scope editout to one window and one command" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "one\nλ\ntail");
+    var arena = std.heap.ArenaAllocator.init(h.a);
+    defer arena.deinit();
+    const parse = @import("sam.zig").addressedFilter;
+    const filter = (try parse(arena.allocator(), h.a, w.doc.body.items, zero, "2 |cat")).?;
+    try t.expectEqualStrings("λ\n", w.doc.body.items[filter.where.start..filter.where.end]);
+    try t.expectEqualStrings("|cat", filter.command);
+    try t.expectEqual(null, try parse(arena.allocator(), h.a, w.doc.body.items, zero, ",s/o/|/"));
+    try t.expectEqual(null, try parse(arena.allocator(), h.a, w.doc.body.items, zero, ",x/o/|cat"));
+    try w.beginFilter();
+    try t.expectError(error.FilterInProgress, w.beginFilter());
+    const other = try h.create("");
+    for (1..4) |fid| try s.fids.put(h.a, @intCast(fid), .{ .node = .{ .kind = .editout, .id = if (fid == 3) other.id else w.id } });
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io)).kind);
+    for ([_]u32{ 2, 3 }) |fid| try t.expectEqual(.Rerror, (try s.dispatch(&.{ .kind = .Topen, .fid = fid, .mode = 1 }, h.io)).kind);
+    for ([_]Str{ "\xce", "\xb4" }) |part| try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = part }, h.io)).kind);
+    try t.expectEqualStrings("one\nλ\ntail", w.doc.body.items);
+    var job = Command{ .host = &h, .id = w.id, .where = filter.where, .generation = w.doc.generation, .replace = true, .is_filter = true };
+    defer job.arena.deinit();
+    try job.publish(.{ .out = "!\n", .success = true });
+    try t.expectEqualStrings("one\nδ!\ntail", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("one\nλ\ntail", w.doc.body.items);
+    try w.beginFilter();
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io)).kind);
+    try t.expectEqual(.Rerror, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "late" }, h.io)).kind);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expect(w.edit_busy);
+    try t.expectEqual(0, w.edit_output.?.items.len);
 }

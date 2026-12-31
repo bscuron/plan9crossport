@@ -99,15 +99,16 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XSync(d,False);
                 return 0;
             }
-            if(argc>1 && (!strcmp(argv[1],"run") || !strcmp(argv[1],"filter")) && s && !strcmp(s,"acme")){
+            if(argc>1 && (!strcmp(argv[1],"run") || !strcmp(argv[1],"filter") || !strcmp(argv[1],"addressed")) && s && !strcmp(s,"acme")){
                 XEvent e={0};
                 e.xkey.type=KeyPress;
                 e.xkey.window=w;
                 e.xkey.state=ControlMask;
-                e.xkey.keycode=XKeysymToKeycode(d,'r');
+                int edit=!strcmp(argv[1],"addressed");
+                e.xkey.keycode=XKeysymToKeycode(d,edit?'e':'r');
                 XSendEvent(d,w,False,KeyPressMask,&e);
                 e.xkey.state=0;
-                const char *script=!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
+                const char *script=edit?"1|wc -c\n":!strcmp(argv[1],"filter")?"|wc -c\n":"echo ready\n";
                 for(const char *p=script;*p;p++){
                     e.xkey.state=(*p=='|')?ShiftMask:0;
                     e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p);
@@ -307,6 +308,15 @@ with tempfile.TemporaryDirectory() as root:
             if output.strip()==b"200000": break
             time.sleep(.03)
         assert output.strip()==b"200000",output[:40]
+        # Confirm a top-level Edit filter and replace only the first line.
+        for leaf,part in (("addr",b","),("data","λ\ntail".encode()),("addr",b"$"),("ctl",b"dot=addr\nshow\n")):
+            subprocess.run([sys.argv[1],"9p","write",path+leaf],input=part,check=True)
+        subprocess.run([sys.argv[2],"addressed"],check=True)
+        for _ in range(150):
+            output=subprocess.check_output([sys.argv[1],"9p","read",path+"body"])
+            if output.strip()==b"3\ntail": break
+            time.sleep(.03)
+        assert output.strip()==b"3\ntail",output[:40]
         # A middle-button Zerox creates a separate 9P window over the
         # same text. Closing one dirty view must leave the other intact.
         def windows():

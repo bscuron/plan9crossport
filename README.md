@@ -375,8 +375,12 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   right-click lookups of angle-bracket names such as `<stdio.h>`.
 - **Look and Edit.** Ctrl-F searches forward for literal text and wraps.
   Middle-click `Look` to find the next occurrence of the current selection.
-  Ctrl-E or `Edit` accepts a single in-memory sam command, such as
+  Ctrl-E or `Edit` accepts one sam command, such as
   `,s/old/new/g`. Enter applies it as one undoable change. Escape cancels.
+  You can also confirm an addressed filter such as `1,3|sort` to
+  replace just the first three lines. During an Edit filter that replaces
+  text, the window’s `editout` file accepts up to 4 MiB of additional
+  text. A successful filter inserts it before the command’s output.
 - **Run.** Ctrl-R opens the command entry field. You can also select a
   command and its arguments in the body and middle-click the selection.
   Press Enter to run it with rc in the file’s directory. Output appears
