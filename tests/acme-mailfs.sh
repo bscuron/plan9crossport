@@ -8,7 +8,9 @@ cd "$NAMESPACE"
 printf 'From a Mon Jan 02 01:02:03 UTC 2006\nMessage-ID: <one@example.invalid>\nSubject: first\n\none\n' >one
 printf 'From b Tue Jan 03 01:02:03 UTC 2006\nSubject: second\n\ntwo\n' >two
 cat one two >inbox
-"$bin/upas/fs" -b -S mail -f inbox >biff &
+mkdir log
+printf 'prior\n' >log/fs
+PLAN9="$NAMESPACE" sysname=fixture "$bin/upas/fs" -bl -S mail -f inbox >biff &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || :;wait "$pid" 2>/dev/null || :;cd /;rm -rf "$NAMESPACE"' EXIT
 n=0
@@ -139,6 +141,13 @@ test "$("$bin/9p" read mail/nested/1/3/body)" = truncated
 rootctl 'close nested'
 echo 'Local upas/fs multiple mailbox open, alias, close and isolated delete passed'
 
+# Logging appends to an existing private #9/log/fs, never the host's.
+test "$(head -1 log/fs)" = prior
+grep -q '^fixture .*: reading .*inbox' log/fs
+grep -q '^fixture .*: new msg from joe@example.invalid digest ' log/fs
+grep -q '^fixture .*: deleting msg from ' log/fs
+grep -q '^fixture .*: wrote new mbox' log/fs
+if grep -q 'Subject:' log/fs; then exit 1; fi
 # Deletion and opening existing mboxes do not report arrivals.
 printf '[ a / first / %s ]\n' "$1" | cmp - biff
 kill "$pid"
