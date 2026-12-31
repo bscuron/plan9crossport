@@ -27,6 +27,12 @@ int main(int argc, char **argv) {
         XSetWMHints(d, w, &wm);
     }
     if (argc > 4) XSetTransientForHint(d, w, strtoul(argv[4], NULL, 0));
+    if (!strcmp(argv[1],"limited")) {
+        sz.flags |= PMinSize | PMaxSize | PResizeInc;
+        sz.min_width=100; sz.min_height=60;
+        sz.max_width=330; sz.max_height=240;
+        sz.width_inc=20; sz.height_inc=15;
+    }
     XSetWMNormalHints(d, w, &sz);
     XSelectInput(d, w, StructureNotifyMask);
     XMapWindow(d, w);
@@ -90,6 +96,14 @@ def exercise(manager):
             probe("icon", 600, 350, active=second)
             probe("transient1", 300, 420, first, active=second)
             probe("transient2", 400, 450, second)
+            limited = probe("limited", 800, 100)
+            for dx, dy, width, height in [(50, 55, 280, 195), (132, 70, 330, 240),
+                                          (-310, -205, 100, 60)]:
+                (x, y, w, h), _ = dimensions(limited)
+                s.drag(1, x+w+2, y+h+2, dx, dy)
+                time.sleep(.4)
+                actual, _ = dimensions(limited)
+                assert actual == [800, 100, width, height], actual
         finally:
             for proc in reversed(procs):
                 if proc.poll() is None:

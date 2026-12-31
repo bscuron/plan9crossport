@@ -18,6 +18,7 @@ const Client = struct {
     id: u32,
     desktop: u8,
     border: u16,
+    hints: Drag.Hints = .{},
     outer: ?X.Rect = null,
     hidden: bool = false,
     hold: bool = false,
@@ -180,7 +181,7 @@ const Manager = struct {
         const border: i32 = if (action == .new) 4 else X.half(&try m.q.dimensions(id), 20);
         r.width -= 2 * border;
         r.height -= 2 * border;
-        if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return;
+        if (r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535) return;
         if (action == .new) {
             if (r.width < 32 or r.height < 24) return;
             m.terminal(r) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)});
@@ -195,6 +196,11 @@ const Manager = struct {
             if (action == .new or (action == .reshape and m.target != 0)) {
                 try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                 m.drag = .{ .from = p, .button = button };
+                if (action == .reshape) {
+                    const i = m.find(m.target) orelse return m.cancel();
+                    m.drag.?.hints = m.clients.items[i].hints;
+                    m.drag.?.border = if (m.clients.items[i].outer == null) 0 else Frame.thickness;
+                }
                 return;
             }
             const i = m.find(if (target == m.w.root) child else target) orelse return m.cancel();
@@ -219,6 +225,7 @@ const Manager = struct {
             if (drag.onBorder(X.half(&g, 20))) {
                 if (button > 3) return m.w.request(35, 0, &.{0}, "");
                 m.drag = drag;
+                m.drag.?.hints = m.clients.items[i].hints;
                 m.target = target;
                 m.pending = if (button == 3) .move else .reshape;
                 // Replace the synchronous passive client grab with an
@@ -384,7 +391,7 @@ const Manager = struct {
         // Enter and pointer motion reveal a crossing onto the native border.
         try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | 0x50 }, "");
         for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
-        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
+        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hints = Drag.Hints.parse(normal), .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];
             hidden.hidden = true;
@@ -492,7 +499,10 @@ const Manager = struct {
                 m.clients.items[i].outer = if (b == Frame.thickness) .{ .x = X.signed(msg, 16), .y = X.signed(msg, 18), .width = X.half(msg, 20) + 2 * b, .height = X.half(msg, 22) + 2 * b } else null;
             },
             23 => try m.configure(msg),
-            28 => if (id == m.atoms.hold) {
+            28 => if (id == 40) {
+                const window = X.word(msg, 4);
+                if (m.find(window)) |i| m.clients.items[i].hints = Drag.Hints.parse(try m.q.property(window, 40));
+            } else if (id == m.atoms.hold) {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
                     m.clients.items[i].hold = try m.holdMode(window);
