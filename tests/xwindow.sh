@@ -59,8 +59,8 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     for(int j=0;j<100&&!matched;j++){
                         XFixesCursorImage *c=XFixesGetCursorImage(d);
                         if(c){
-                            int box=c->width==32 && c->height==32 && c->xhot==15 && c->yhot==15 &&
-                                (unsigned)c->pixels[0]==0xffffffff && (unsigned)c->pixels[99]==0xff000000 && !c->pixels[495];
+                            int box=c->width==32 && c->height==32 && c->xhot==7 && c->yhot==7 &&
+                                (unsigned)c->pixels[0]==0xffffffff && (unsigned)c->pixels[99]==0xff000000 && !c->pixels[7*32+7] && !c->pixels[16];
                             matched=box==held;
                             XFree(c);
                         }
@@ -178,7 +178,7 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xbutton.y=argc>=4?atoi(argv[3]):acme?39:7;
                     int tag=argc>1 && !strcmp(argv[1],"tag");
                     int reverse=argc>1 && !strcmp(argv[1],"reverse");
-                    e.xbutton.button=reverse?3:(acme && !tag && strcmp(argv[1],"focus"))?2:1;
+                    e.xbutton.button=reverse || (acme && !strcmp(argv[1],"plumb"))?3:(acme && !tag && strcmp(argv[1],"focus"))?2:1;
                     if(reverse) e.xbutton.state=ShiftMask;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
                     if(acme && !strcmp(argv[1],"sweep")){
@@ -533,5 +533,46 @@ with tempfile.TemporaryDirectory() as root:
     finally:
         if p.poll() is None: p.kill()
         p.wait()
+with tempfile.TemporaryDirectory() as root:
+    # Only route clicks to Acme itself. No command or external resource
+    # is involved, even when the workstation has its own plumbing rules.
+    os.environ["NAMESPACE"]=root
+    with open(root+"/sample","w") as f: f.write("αb!c, xx\nsecond\n")
+    with open(root+"/bee","w") as f: f.write("bee\n")
+    rules=root+"/rules"
+    with open(rules,"w") as f:
+        f.write("src is acme\nattr add action=showdata filename=clicked\nplumb to edit\n\ntype is text\nplumb to edit\n")
+    def waitfor(condition):
+        for _ in range(200):
+            if condition(): return
+            time.sleep(.025)
+        raise AssertionError("Acme plumbing timed out")
+    nine=sys.argv[1]
+    plumber=subprocess.Popen([nine,"plumber","-f","-p",rules])
+    p=None
+    try:
+        waitfor(lambda: os.path.exists(root+"/plumb"))
+        p=subprocess.Popen([nine,"acme","-c1","-W","800x600","-f","/mnt/font/Fixed/15/font",root+"/sample"])
+        waitfor(lambda: os.path.exists(root+"/acme"))
+        def addressed():
+            return subprocess.run([nine,"plumb","-d","edit","-a","addr=2",root+"/sample"],stderr=subprocess.PIPE,timeout=4).returncode==0
+        waitfor(addressed)
+        waitfor(lambda: read_acme("1/rdsel")==b"second\n")
+        subprocess.run([sys.argv[2],"plumb","30","54"],check=True)
+        waitfor(lambda: (root+"/clicked ").encode() in read_acme("index"))
+        assert read_acme("2/body")=="αb!c,".encode()
+        subprocess.run([nine,"B",root+"/bee"],check=True,timeout=4)
+        waitfor(lambda: (root+"/bee ").encode() in read_acme("index"))
+        assert read_acme("3/body")==b"bee\n"
+        subprocess.run([nine,"plumb","-d","edit","-w",root,"-i"],input=b"large"*2000,check=True,timeout=4)
+        waitfor(lambda: (root+"/Untitled-1 ").encode() in read_acme("index"))
+        assert read_acme("4/body")==b"large"*2000
+        subprocess.run([sys.argv[2],"acme","241","7"],check=True)
+        assert p.wait(timeout=5)==0
+    finally:
+        for child in (p,plumber):
+            if child is None: continue
+            if child.poll() is None: child.kill()
+            child.wait()
 PY
 sh "$(dirname "$0")/netfiles-acme.sh" "$(dirname "${NINE:-zig-out/bin/9}")" "$tmp/probe"
