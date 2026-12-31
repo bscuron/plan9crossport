@@ -45,6 +45,7 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
         const page = macroArg(&rest);
         const sec = macroArg(&rest);
         const suffix = macroArg(&rest);
+        if (!terminal) return try std.fmt.allocPrint(a, "\\f2\\X\x07html manref start {s} ({s})\x07{s}\\f1({s})\\X\x07html manref end {s} ({s})\x07{s}", .{ page, sec, page, sec, page, sec, suffix });
         return try std.fmt.allocPrint(a, "{s}({s}){s}", .{ page, sec, suffix });
     }
     if (eq(cmd, "HR")) {
@@ -52,6 +53,10 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
         const label = macroArg(&rest);
         const suffix = macroArg(&rest);
         const prefix = macroArg(&rest);
+        if (!terminal) {
+            const display = if (label.len != 0) label else try std.fmt.allocPrint(a, "\\f5{s}\\fP", .{url});
+            return try std.fmt.allocPrint(a, "{s}\\X\x07html href {s}\x07{s}\\X\x07html /href\x07{s}", .{ prefix, url, display, suffix });
+        }
         return try std.mem.concat(a, u8, &.{ prefix, if (label.len == 0) url else label, suffix });
     }
     if (eq(cmd, "RL") and terminal) {
@@ -73,7 +78,21 @@ fn inlineText(a: Allocator, cmd: Str, input: Str, terminal: bool) !?Str {
         const first = if (cmd.len == 1) all else macroArg(&rest);
         return try std.mem.concat(a, u8, &.{ "\x60", first, "'", if (cmd.len > 1) macroArg(&rest) else "" });
     }
-    if (!terminal and cmd.len == 1) return try std.fmt.allocPrint(a, "\\f{c}{s}\\fP", .{ if (cmd[0] == 'L') @as(u8, '5') else cmd[0], all });
+    if (!terminal and cmd.len == 1) return try std.fmt.allocPrint(a, "\\f{c}{s}\\fP", .{ if (cmd[0] == 'I') @as(u8, '2') else '5', all });
+    if (!terminal) {
+        var output = Io.Writer.Allocating.init(a);
+        for (0..6) |index| {
+            if (rest.len == 0) break;
+            const face: u8 = switch (cmd[index % 2]) {
+                'I' => '2',
+                'R' => '1',
+                else => '5',
+            };
+            try output.writer.print("\\f{c}{s}", .{ face, macroArg(&rest) });
+        }
+        try output.writer.writeAll("\\f1");
+        return output.written();
+    }
     return all;
 }
 pub fn terminalWidth(input: Str) usize {
@@ -122,7 +141,7 @@ pub const Page = struct {
         var page = Page{};
         var output = Io.Writer.Allocating.init(a);
         const w = &output.writer;
-        try w.writeAll(".na\n.in 5n\n.nr PD 1\n");
+        try w.writeAll(if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".ps 9\n.vs 11p\n.in 3.6m\n.nr PD 1\n");
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;
@@ -169,7 +188,13 @@ pub const Page = struct {
                 const manual = arg(&rest);
                 if (manual.len != 0) page.manual = manual;
                 if (terminal) try w.writeAll(".in 9n\n");
-                if (!terminal) try w.print(".ce\n{s}\n", .{page.title});
+                if (!terminal) {
+                    const head = try std.fmt.allocPrint(a, "{s}\\^(\\^{s}\\^)", .{ title, number });
+                    try w.print(".in 0\n.sp 3v\n.tl \x07{s}\x07{s}\x07{s}\x07\n.sp 3v\n.in 3.6m\n", .{ head, page.subtitle, head });
+                    try w.writeAll(".de }F\n.ft 1\n.ps 9\n.vs 11p\n.tl ||%||\n..\n.wh -3v }F\n");
+                    try w.print("\\X\x07html <B>\x07 \\X\x07html [<A HREF=\"/sys/man/index.html\">manual index</A>]\x07 \\X\x07html [<A HREF=\"/sys/man/{s}/INDEX.html\">section index</A>]\x07 \\X\x07html </B>\x07\n.br\n", .{number});
+                    try w.writeAll(".ta 3.6m 7.2m 10.8m 14.4m 18m 21.6m 25.2m 28.8m 32.4m 36m 39.6m 43.2m 46.8m\n");
+                }
                 continue;
             }
             if (eq(cmd, "SH") or eq(cmd, "SS")) {
@@ -179,19 +204,29 @@ pub const Page = struct {
                 paragraph_space = true;
                 try w.writeAll(".nr PD 1\n");
                 level = 0;
-                if (!heading) try w.writeAll(".fi\n.in 5n\n.sp\n") else try w.writeAll(".fi\n.in 5n\n");
-                try w.print(".ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
+                if (terminal) {
+                    if (!heading) try w.writeAll(".fi\n.in 5n\n.sp\n") else try w.writeAll(".fi\n.in 5n\n");
+                    try w.print(".ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
+                } else {
+                    try w.writeAll(".fi\n.in 3.6m\n.sp 0.4v\n");
+                    try w.print(".ti {d}n\n.ft 3\n\\&\\X\x07html <H4>\x07", .{if (eq(cmd, "SS")) @as(usize, 3) else 0});
+                    for (0..6) |i| {
+                        if (i != 0) try w.writeAll(" \\|");
+                        try w.writeAll(macroArg(&rest));
+                    }
+                    try w.writeAll("\\X\x07html </H4>\x07\n.br\n.ft 1\n");
+                }
                 heading = true;
                 try w.writeAll(".ns\n");
                 continue;
             }
             if (starts(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP")) {
                 width = 5;
-                try w.print(".in {d}n\n", .{indent});
+                if (!terminal and indent == 5) try w.writeAll(".in 3.6m\n") else try w.print(".in {d}n\n", .{indent});
                 if (definition_heading != null) {
                     // A custom macro reads the paragraph distance at invocation.
                     try w.writeAll(".sp \\\\n(PD\n");
-                } else if (!heading and paragraph_space) try w.writeAll(".sp\n");
+                } else if (!heading and paragraph_space) try w.writeAll(if (terminal) ".sp\n" else ".sp 0.4v\n");
                 heading = true;
                 continue;
             }
@@ -208,7 +243,7 @@ pub const Page = struct {
                     indent = before[level];
                     width = widths[level];
                 }
-                try w.print(".in {d}n\n", .{indent});
+                if (!terminal and indent == 5) try w.writeAll(".in 3.6m\n") else try w.print(".in {d}n\n", .{indent});
                 continue;
             }
             if (terminal and eq(cmd, "ft")) continue;
@@ -287,8 +322,8 @@ pub const Page = struct {
                         }
                     }
                 }
-                if (insert_space) try w.writeAll(".sp\n");
-                try w.print(".in {d}n\n", .{indent + width});
+                if (insert_space) try w.writeAll(if (terminal) ".sp\n" else ".sp 0.4v\n");
+                if (!terminal and indent == 5 and width == 5) try w.writeAll(".in 7.2m\n") else try w.print(".in {d}n\n", .{indent + width});
                 if (label.len > 0 or eq(cmd, "HP")) try w.print(".ti {d}n\n", .{indent});
                 if (label.len > 0) {
                     try w.print("\\&{s}", .{label});
@@ -302,7 +337,9 @@ pub const Page = struct {
                 continue;
             }
             if (eq(cmd, "EX") or eq(cmd, "EE")) {
-                try w.writeAll(if (eq(cmd, "EX")) ".nf\n" else ".fi\n");
+                if (terminal) {
+                    try w.writeAll(if (eq(cmd, "EX")) ".nf\n" else ".fi\n");
+                } else try w.writeAll(if (eq(cmd, "EX")) ".ft 5\n.nf\n" else ".ft 1\n.fi\n");
                 continue;
             }
             if (eq(cmd, "SM")) {

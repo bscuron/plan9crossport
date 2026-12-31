@@ -37,7 +37,7 @@ fn repeat(w: *Io.Writer, c: u8, n: i64) !void {
     for (0..@as(usize, @intCast(std.math.clamp(n, 0, 100000)))) |_| try w.writeByte(c);
 }
 const Style = struct { face: usize = 1, size: i64 = 10 };
-const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, optional: bool = false, control: bool = false, end_word: bool = false };
+const Glyph = struct { style: Style, code: Str, width: i64, gap: i64 = 0, special: bool = false, word: bool = false, space_count: u8 = 1, optional: bool = false, control: bool = false, end_word: bool = false };
 const Font = struct {
     name: Str = "",
     widths: std.StringHashMapUnmanaged(i64) = .empty,
@@ -202,7 +202,7 @@ const Device = struct {
                 continue;
             }
             x += motion;
-            if (g.word) try w.writeByte('w');
+            if (g.word) try w.splatByteAll('w', g.space_count);
             if (g.control) {
                 try w.print("\nH{d}\ns{d}\nf{d}\nV{d}\nx X {s}\n", .{ x, g.style.size, g.style.face, d.y, g.code });
                 d.current = g.style;
@@ -676,7 +676,13 @@ const Formatter = struct {
     }
 
     fn putWord(f: *Formatter, word: []Glyph) !void {
-        word[0].word = f.position > 0 and f.pending != 0;
+        word[0].word = (f.position > 0 or (word[0].control and f.line.items.len != 0)) and f.pending != 0;
+        // Preserve word boundaries preceding a device control, even for
+        // successive zero-width words separated by narrow spaces.
+        if (word[0].control and f.pending > 0) {
+            const space = try f.d.width(word[0].style, " ", false);
+            if (space > 0) word[0].space_count = @intCast(std.math.clamp(@divTrunc(f.pending, space), 1, 255));
+        }
         word[0].gap += f.pending;
         try f.line.appendSlice(f.d.a, word);
         for (word) |g| f.position += g.width + g.gap;
@@ -1238,6 +1244,12 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = if (terminal) &body.writer else out, .mode = mode } };
     try f.init();
     try f.strings.put(a, "9", root);
+    if (mode == .device) {
+        const fonts = try std.fs.path.join(a, &.{ root, "troff", "font", "devutf", "LuxiSans" });
+        if (Io.Dir.cwd().access(io, fonts, .{})) {
+            for ([_]Str{ "LuxiSans", "LuxiSans-Oblique", "LuxiSans-Bold", "LuxiSans-BoldOblique", "LuxiMono" }, [_]Str{ "R", "I", "B", "BI", "L" }, 1..) |font_name, label, pos| try f.mount(pos, label, font_name);
+        } else |_| {}
+    }
     if (terminal) {
         f.manual_pages = !compact;
         if (page.preamble) f.manual_left = 52;
