@@ -182,3 +182,10 @@ click marker disappears. An additional installed-client probe with
 `ééé,right` and `click=5` found no match for ASCII words. The unit tests
 preserve the reference's offset rounding at UTF-8 boundaries and check
 that chained expressions must cover the same span.
+
+`python3 tests/plumber-background.py "$PLAN9"` verified that the installed
+plumber returns to its caller with a listening service. The same test
+passes for the Zig command and, with an extra argument `nine`, for
+`9 plumber`. A recorder in the disposable directory confirms the child
+processed a local request after the launcher returned. Cleanup is limited
+to the test's own processes. This POSIX fixture requires Python 3.11+.

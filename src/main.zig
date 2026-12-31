@@ -88,7 +88,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             std.debug.print("9p failed\n", .{});
             return 1;
         },
-        .plumber => return @import("plumber.zig").run(io, alloc, user, env, args),
+        .plumber => return @import("plumber.zig").run(io, alloc, user, env, self, direct != null, args),
         .acmeevent => return @import("acme.zig").run(io, out),
         .idiff => return @import("diff.zig").interactive(io, alloc, env, args, out),
         .dial => return @import("dial.zig").run(io, alloc, args, out),
