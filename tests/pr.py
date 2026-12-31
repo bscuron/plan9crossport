@@ -65,3 +65,19 @@ with tempfile.TemporaryDirectory() as directory:
     check(b"stdin\n", "-t", [*files, "-"])
     check(b"", "-tm", [Path(directory) / "absent", *files, Path(directory) / "absent2"])
 check(b"no title\n", "-t -h")
+
+# put() clips separators at the end of a column, including the
+# separator after a line number in the next across-mode cell.
+for options in ("-ta2 -w5 -s:", "-ta2 -w7 -s:", "-ta2 -w10 -n:2 -s:",
+                "-ta2 -w7 -n:1 -i", "-t2 -w10 -n:1 -s:"):
+    check(b"abc\nxyz\n123\n", options)
+
+# A merge file ending without a newline supplies one while any other
+# file is still active. The following tab starts at position zero.
+with tempfile.TemporaryDirectory() as directory:
+    files = [Path(directory) / str(i) for i in range(3)]
+    for path, text in zip(files, (b"abc", b"\td\ne", b" z\n")):
+        path.write_bytes(text)
+    for options in ("-tm -s:", "-tm -s: -l1", "-tm -w7 -s:", "-tm -n:2 -w13 -s:",
+                    "-tm -o2 -i -s:", "-tm -l1 -f", "-tm -w16 -i -e"):
+        check(b"", options, files)
