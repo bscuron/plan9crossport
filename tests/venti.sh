@@ -88,6 +88,9 @@ dd if=/dev/zero of=fs bs=1048576 count=2 2>/dev/null
 "$nine" fossil/flfmt -v "$(cat archive.vac)" fs
 "$nine" fossil/flchk fs >out
 grep -q 'lost=0(0.0%)' out
+exported=$("$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open -r' -c 'fsys main vac /')
+"$nine" unvac -c "$exported" payload >out
+cmp payload out
 export NAMESPACE="$tmp"
 "$nine" fossil/fossil -c 'fsys main config fs' -c 'fsys main open -r' -c 'srv fossil.sock' &
 fs_pid=$!

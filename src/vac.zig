@@ -324,7 +324,11 @@ pub const Builder = struct {
 
     pub fn store(b: *Builder, base: u8, in: *Io.Reader) !vt.Entry {
         const psize = @min(b.blocksize / 20 * 20, 60000);
-        return vt.writeFile(b.a, b.client, in, base, psize, b.blocksize);
+        var stored = try vt.writeFile(b.a, b.client, in, base, psize, b.blocksize);
+        // Fossil interprets the local flag as an on-disk block address.
+        // VAC entries always refer to Venti scores.
+        stored.flags &= ~@as(u8, vt.Entry.local);
+        return stored;
     }
 
     pub fn finish(b: *Builder) !Pair {

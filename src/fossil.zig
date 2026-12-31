@@ -505,3 +505,74 @@ pub const Iterator = struct {
         return .{ .dir = d, .data = e, .children = pair };
     }
 };
+
+// Build a standalone VAC archive from a directory without modifying
+// Fossil's epoch, current root or labels. Reuse Venti data scores where
+// possible and stream local data into a bounded pointer tree.
+const Export = struct {
+    r: *const Reader,
+    scratch: []u8,
+
+    fn copyFile(x: Export, b: *vac.Builder, e: Entry) !vt.Entry {
+        if (local(e.file.link) == null) return e.file;
+        var tree = try vt.FileBuilder.init(b.a, b.client, vt.data_type, e.file.psize, e.file.dsize);
+        defer tree.deinit(b.a);
+        var remaining = e.file.size;
+        var i: u64 = 0;
+        while (remaining != 0) : (i += 1) {
+            const block = try x.r.leaf(e, i, x.scratch);
+            const n = @min(remaining, block.len);
+            try tree.append(try b.client.write(vt.data_type, vt.truncate(vt.data_type, block[0..n])), n);
+            remaining -= @intCast(n);
+        }
+        var result = try tree.finish();
+        result.gen = e.file.gen;
+        result.flags &= ~@as(u8, vt.Entry.local);
+        return result;
+    }
+    fn add(x: Export, b: *vac.Builder, item: Iterator.Item, depth: u16) anyerror!void {
+        if (item.data.file.flags & vt.Entry.noarchive != 0 or (item.data.snap != 0 and item.data.archive == 0)) return;
+        if (item.children) |children| {
+            var child = vac.Builder{ .a = b.a, .client = b.client, .blocksize = b.blocksize };
+            defer child.deinit();
+            try x.dir(&child, children, depth + 1);
+            const pair = try child.finish();
+            try b.add(item.dir, pair.data, pair.meta);
+        } else try b.add(item.dir, try x.copyFile(b, item.data), null);
+    }
+    fn dir(x: Export, b: *vac.Builder, pair: Pair, depth: u16) !void {
+        if (depth > 256) return error.DirectoryTooDeep;
+        var it = try Iterator.init(b.a, x.r, pair);
+        defer it.deinit();
+        while (try it.next()) |item| try x.add(b, item, depth);
+    }
+};
+
+pub fn exportVac(a: Alloc, r: *const Reader, path: Str) !vt.Score {
+    const bs = r.image.header.block_size;
+    const scratch = try a.alloc(u8, bs);
+    defer a.free(scratch);
+    const x = Export{ .r = r, .scratch = scratch };
+    var b = vac.Builder{ .a = a, .client = r.client orelse return error.NoVentiAddress, .blocksize = bs };
+    defer b.deinit();
+    var pair = try r.root(scratch);
+    var parts = mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (mem.eql(u8, part, ".")) continue;
+        if (!vac.validName(part)) return error.BadName;
+        var it = try Iterator.init(a, r, pair);
+        defer it.deinit();
+        while (try it.next()) |item| {
+            if (!mem.eql(u8, item.dir.name, part)) continue;
+            if (item.children) |children| {
+                pair = children;
+                break;
+            }
+            if (parts.next() != null) return error.NotDirectory;
+            try x.add(&b, item, 0);
+            return b.publish(r.image.super.qid, r.image.super.last);
+        } else return error.FileNotFound;
+    }
+    try x.dir(&b, pair, 0);
+    return b.publish(r.image.super.qid, r.image.super.last);
+}
