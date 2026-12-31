@@ -58,6 +58,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .usage, .getflags => return @import("flags.zig").run(io, alloc, env, cmd, args, out),
         .man, .lookman => return @import("manual.zig").run(io, alloc, env.get("PLAN9"), cmd == .lookman, args, out),
         .news => return @import("news.zig").run(io, alloc, env, args, out),
+        .mk => return @import("mk.zig").run(io, alloc, env, args, out),
         .soelim, .doctype => return @import("roff.zig").run(io, alloc, args, cmd == .doctype, out),
         .tref => return @import("roff.zig").tref(io, alloc, args, out),
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),

@@ -642,3 +642,14 @@ printf '.TS\nallbox;\nl l.\na\tb\nxx\t12.3\n.TE\n' > "$tmp/input"
 compare tbl
 printf '.TS\ncenter,expand,tab(:);\nlB rI.\na:b\n_\nxx:12.3\n.TE\n' > "$tmp/input"
 compare tbl
+cat > "$tmp/created" <<'MK'
+O = one.o two.o
+all:V: ${O:%.o=%.p9obj}
+	echo build $target $prereq $newprereq
+%.p9obj:Q:
+	echo making $stem $target
+MK
+compare mk -n -f "$tmp/created"
+compare mk -f "$tmp/created" O=three.o all
+compare mk -f "$tmp/created" README.md
+compare mk -f "$tmp/created" absent-target
