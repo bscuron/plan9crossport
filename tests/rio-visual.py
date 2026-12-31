@@ -1,0 +1,187 @@
+"""Capture real Win32 rio/9term interactions on an isolated Xvfb and Wine."""
+import argparse
+import ctypes as C
+from ctypes.util import find_library
+import os
+from pathlib import Path
+import secrets
+import shutil
+import struct
+import subprocess as sp
+import tempfile
+import time
+import zlib
+
+
+def png_chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+
+def check(ok, detail):
+    if not ok:
+        raise RuntimeError(detail)
+
+
+class Image:
+    def __init__(self, width, height, data):
+        self.width, self.height, self.data = width, height, data
+
+    def row(self, x, y, width):
+        offset = (self.width * 3 + 1) * y + 1 + x * 3
+        return self.data[offset:offset + 3 * width]
+
+    def color(self, x, y):
+        return self.row(x, y, 1).hex()
+
+    def ink(self, x, y, width, height):
+        # Count dark pixels inside a white 9term text area.
+        return sum(self.row(x, i, width).count(b"\0\0\0") for i in range(y, y + height))
+
+
+class Screen:
+    def __init__(self, env, output):
+        self.env = env
+        self.output = output
+        self.x = C.CDLL(find_library("X11"))
+        self.xt = C.CDLL(find_library("Xtst"))
+        self.x.XOpenDisplay.restype = C.c_void_p
+        self.display = C.c_void_p(self.x.XOpenDisplay(env["DISPLAY"].encode()))
+        if not self.display.value:
+            raise RuntimeError("Cannot open private display")
+
+    def move(self, x, y):
+        self.xt.XTestFakeMotionEvent(self.display, 0, x, y, C.c_ulong(0))
+        self.x.XSync(self.display, 0)
+        time.sleep(.08)
+
+    def button(self, button, pressed):
+        self.xt.XTestFakeButtonEvent(self.display, button, int(pressed), C.c_ulong(0))
+        self.x.XSync(self.display, 0)
+        time.sleep(.2)
+
+    def type(self, chars):
+        for c in chars:
+            code = self.x.XKeysymToKeycode(self.display, C.c_ulong(0xff0d if c == "\n" else ord(c)))
+            if not code:
+                raise RuntimeError("No keycode for " + repr(c))
+            for state in (1, 0):
+                self.xt.XTestFakeKeyEvent(self.display, code, state, C.c_ulong(10))
+        self.x.XSync(self.display, 0)
+        time.sleep(.5)
+
+    def snapshot(self, name):
+        # Xvfb depth 24, TrueColor, packed ZPixmap. Keep screenshots lossless.
+        raw = sp.check_output(["xwd", "-root", "-silent"], env=self.env, timeout=5)
+        h = struct.unpack_from(">25I", raw)
+        width, height, stride = h[4], h[5], h[12]
+        if h[1:4] != (7, 2, 24) or h[11] not in (24, 32) or h[14:17] != (0xff0000, 0xff00, 0xff):
+            raise RuntimeError("Unexpected Xvfb image format " + repr(h))
+        pixels = raw[h[0] + 12 * h[19]:]
+        step = h[11] // 8
+        image = bytearray()
+        for y in range(height):
+            row = pixels[y * stride:y * stride + step * width]
+            rgb = bytearray(width * 3)
+            for i, src in enumerate((2, 1, 0) if h[7] == 0 else range(step - 3, step)):
+                rgb[i::3] = row[src::step]
+            image.append(0)
+            image.extend(rgb)
+        png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0))
+        png += png_chunk(b"IDAT", zlib.compress(image)) + png_chunk(b"IEND", b"")
+        path = self.output / (name + ".png")
+        path.write_bytes(png)
+        print(path, flush=True)
+        return Image(width, height, image)
+
+
+def exercise(screen, rio, env, wine):
+    # A predictable, private working directory keeps host paths off screen.
+    cwd = Path(env["WINEPREFIX"]) / "drive_c"
+    proc = sp.Popen([wine, str(rio)], cwd=cwd, env=env, stdin=sp.DEVNULL)
+    time.sleep(2)
+    check(proc.poll() is None, "rio exited on startup")
+    desktop = screen.snapshot("01-desktop")
+    check(desktop.color(500, 500) == "4d4d4d", "Missing rio desktop")
+    for i, (x, y, label) in enumerate(((40, 90, "first"), (655, 215, "second"))):
+        screen.move(620, 110)
+        screen.button(3, True)
+        if i == 0:
+            menu = screen.snapshot("02-menu")
+            check(menu.color(590, 110) == "448844" and menu.color(590, 180) == "e9ffe9",
+                  "Missing New selection or menu background")
+        screen.button(3, False)
+        screen.move(x, y)
+        screen.button(3, True)
+        screen.move(x + 570, y + 410)
+        screen.button(3, False)
+        time.sleep(1)
+        screen.move(x + 200, y + 180)
+        screen.button(1, True)
+        screen.button(1, False)
+        screen.type("echo " + label + "\n")
+        shot = screen.snapshot("04-pair" if i else "03-first")
+        check(shot.color(x + 200, y + 180) == "ffffff", "Missing 9term text area")
+        check(shot.ink(x + 20, y + 56, 480, 45) > 20, "Missing shell reply after echo " + label)
+        check(shot.color(x + 200, y + 1) != "4d4d4d", "Missing rio border")
+    # Start a GUI app independently of rio, then verify that rio releases it.
+    note = sp.Popen([wine, "notepad"], cwd=cwd, env=env, stdin=sp.DEVNULL)
+    time.sleep(1)
+    managed = screen.snapshot("05-notepad")
+    check(note.poll() is None and managed.data != shot.data, "Notepad failed to appear")
+    sp.run([wine, str(rio), "exit"], cwd=cwd, env=env, timeout=10, check=True)
+    check(proc.wait(timeout=10) == 0, "rio exit failed")
+    time.sleep(.5)
+    restored = screen.snapshot("06-restored")
+    check(note.poll() is None and restored.data != managed.data, "External window lost on exit")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    rio = (args.prefix / "bin" / "rio.exe").resolve()
+    if not rio.is_file() or not (rio.parent / "9.exe").is_file():
+        parser.error("Expected installed bin/rio.exe and bin/9.exe")
+    wine = shutil.which("wine") or shutil.which("wine64")
+    if not wine or not shutil.which("wineserver"):
+        parser.error("Wine is required")
+    args.output.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(prefix="p9-rio-") as root:
+        env = os.environ
+        for var in ("PLAN9_DISPLAY", "PLAN9", "DEVDRAW", "WAYLAND_DISPLAY", "font", "PLAN9_RIO"):
+            env.pop(var, None)
+        env.update(DISPLAY=f":{5000 + secrets.randbelow(4000)}", XAUTHORITY=root + "/auth",
+                   WINEPREFIX=root + "/wine", WINEDEBUG="-all",
+                   WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,winedbg.exe=")
+        Path(env["XAUTHORITY"]).touch()
+        sp.run(["xauth", "add", env["DISPLAY"], ".", secrets.token_hex(16)], env=env, check=True)
+        server = sp.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1280x800x24",
+                           "-nolisten", "tcp", "-auth", env["XAUTHORITY"]], env=env)
+        try:
+            lock = Path("/tmp/.X" + env["DISPLAY"][1:] + "-lock")
+            for _ in range(50):
+                if server.poll() is not None:
+                    raise RuntimeError("Private Xvfb failed to start")
+                if lock.is_file() and lock.read_text().strip() == str(server.pid) and not sp.run(
+                        ["xdpyinfo"], env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode:
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("Display not ready")
+            screen = Screen(env, args.output)
+            try:
+                sp.run([wine, "wineboot", "-i"], env=env, timeout=90, check=True,
+                       stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                exercise(screen, rio, env, wine)
+            finally:
+                screen.x.XCloseDisplay(screen.display)
+                sp.run(["wineserver", "-k"], env=env, timeout=15)
+                sp.run(["wineserver", "-w"], env=env, timeout=30)
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()
