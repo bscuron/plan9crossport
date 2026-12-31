@@ -246,7 +246,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
 | `src/cmd/split.c` | 1 | Partial (line counts, folded patterns, captured filenames, empty expressions, parser and path diagnostics compared) |
 | `src/cmd/srv.c` | 1 | Partial (foreground service, -D and -n, local Unix openfd translation tested with ramfs. Preauthentication pending) |
-| `src/cmd/strings.c` | 1 | Partial |
+| `src/cmd/strings.c` | 1 | Partial (byte offsets, 69-rune spans, malformed UTF-8, buffered multi-file output, open errors and directory reads compared on OpenBSD) |
 | `src/cmd/sum.c` | 1 | Partial (CRC, Research and System V checksums and named diagnostics compared) |
 | `src/cmd/svgpic` | 18 | Partial (shared layout, numeric and string comparisons, Boolean expressions, numbered places, mixed coordinates, paths, text, block-local names and variables, numeric sprintf labels, shapes, definitions, loops, conditionals and file copy. Clockwise and counterclockwise arcs, radius growth, bounds and arrowheads. Copy thru handles quotes, escapes, named templates and first-field sentinels. Advanced syntax and nested source diagnostics pending) |
 | `src/cmd/tail.c` | 1 | Partial (bounded-memory regular-file reversal, block boundaries, option parsing, follow and truncation tested on OpenBSD) |

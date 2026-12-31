@@ -78,3 +78,15 @@ with tempfile.TemporaryDirectory() as directory:
                    "18446744073709551616"):
         check("cmp", "-L", "numbers", "rows", offset)
         check("cmp", "-L", "numbers", "rows", "1", offset)
+
+    Path(directory, "spans").write_bytes(b"abcdef\0abcde\0" + b"x" * 69 + b"tailxx\n")
+    for path in (".", "missing", "rows/subfile", "-", "empty"):
+        check("strings", path)
+        check("strings", "spans", path, "spans")
+    for rune in (b"A", "€".encode(), "🌍".encode(), b"\xff", b"\x80"):
+        check("strings", data=rune * 70 + b"\0abcdef\xe2\x82")
+        # A rune or a formatted span can straddle the Bio buffer boundary.
+        Path(directory, "long").write_bytes(rune * 8192)
+        check("strings", "long", "spans")
+    if os.name == "posix":
+        check("strings", os.fsdecode(b"missing\xff"), "spans")
