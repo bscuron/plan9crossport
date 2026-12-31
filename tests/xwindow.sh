@@ -128,15 +128,20 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xbutton.x=acme?atoi(argv[2]):4;
                     e.xbutton.y=argc>=4?atoi(argv[3]):acme?39:7;
                     int tag=argc>1 && !strcmp(argv[1],"tag");
-                    e.xbutton.button=(acme && !tag)?2:1;
+                    int reverse=argc>1 && !strcmp(argv[1],"reverse");
+                    e.xbutton.button=reverse?3:(acme && !tag)?2:1;
+                    if(reverse) e.xbutton.state=ShiftMask;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
                     if(acme){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
-                    if(tag){
+                    if(tag || reverse){
                         e.xkey.type=KeyPress;
+                        e.xkey.state=0;
                         e.xkey.keycode=XKeysymToKeycode(d,'z');
                         XSendEvent(d,w,False,KeyPressMask,&e);
-                        e.xkey.keycode=XKeysymToKeycode(d,0xff0d);
-                        XSendEvent(d,w,False,KeyPressMask,&e);
+                        if(tag){
+                            e.xkey.keycode=XKeysymToKeycode(d,0xff0d);
+                            XSendEvent(d,w,False,KeyPressMask,&e);
+                        }
                     }
                     XSync(d,False);
                     return 0;
@@ -254,6 +259,15 @@ with tempfile.TemporaryDirectory() as root:
             if ctl()==[b"/mnt/font/Fixed/15/font",b"45"]: break
             time.sleep(.02)
         assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
+        # Shift-button 3 on the first word wraps to the last occurrence.
+        subprocess.run([sys.argv[1],"9p","write","acme/1/body"],
+                       input=b"bc abc abc",check=True)
+        subprocess.run([sys.argv[2],"reverse","18","50"],check=True)
+        for _ in range(100):
+            body=subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])
+            if body==b"abc abc z": break
+            time.sleep(.02)
+        assert body==b"abc abc z",body
         subprocess.run([sys.argv[1],"9p","write","acme/1/ctl"],
                        input=b"font /mnt/font/Fixed/24/font\n",check=True)
         custom,tab=ctl()

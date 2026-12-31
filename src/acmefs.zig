@@ -487,7 +487,7 @@ const Window = struct {
         const saved = h.replies.items.len;
         errdefer h.replies.shrinkRetainingCapacity(saved);
         while (lines.next()) |line| {
-            if (line.len < 3 or line[0] != 'M' or std.mem.findScalar(u8, "xXlL", line[1]) == null) return error.BadEvent;
+            if (line.len < 3 or line[0] != 'M' or std.mem.findScalar(u8, "xXlLrR", line[1]) == null) return error.BadEvent;
             var args = std.mem.tokenizeScalar(u8, line[2..], ' ');
             const q0 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
             const q1 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
@@ -1284,6 +1284,7 @@ const View = struct {
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
     buttons: u32 = 0,
+    shift: bool = false,
     clip: @import("clipboard.zig") = .{},
 
     // Remember the active file in each column, even when a resize hides it.
@@ -1327,6 +1328,7 @@ const View = struct {
         id: u32,
         in_tag: bool,
         lookup: bool,
+        reverse: bool,
         anchor: usize,
         point: usize,
         stamp: u64,
@@ -1335,14 +1337,14 @@ const View = struct {
         fn version(w: *Window, in_tag: bool) u64 {
             return if (in_tag) std.hash.Wyhash.hash(0, w.tag.items) else w.doc.generation;
         }
-        fn start(w: *Window, in_tag: bool, pos: usize, buttons: u32) Sweep {
-            return .{ .id = w.id, .in_tag = in_tag, .lookup = buttons & 4 != 0, .anchor = pos, .point = pos, .stamp = version(w, in_tag) };
+        fn start(w: *Window, in_tag: bool, pos: usize, buttons: u32, shift: bool) Sweep {
+            return .{ .id = w.id, .in_tag = in_tag, .lookup = buttons & 4 != 0, .reverse = shift, .anchor = pos, .point = pos, .stamp = version(w, in_tag) };
         }
         fn range(s: Sweep) Range {
             return .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) };
         }
         fn op(s: Sweep) u8 {
-            const code: u8 = if (s.lookup) 'L' else 'X';
+            const code: u8 = if (!s.lookup) 'X' else if (s.reverse) 'R' else 'L';
             return if (s.in_tag) std.ascii.toLower(code) else code;
         }
         fn highlight(s: Sweep, w: *Window, in_tag: bool, f: *Frame, first: usize) ?u32 {
@@ -1756,7 +1758,7 @@ const View = struct {
             }
             if (offset < begin or offset >= f.count() or offset >= begin + commands.len) return;
             const at = w.name_len + advance(commands, 0, offset - begin);
-            v.sweep = Sweep.start(w, true, at, v.buttons);
+            v.sweep = Sweep.start(w, true, at, v.buttons, v.shift);
             return;
         }
         const caret = v.header == null and v.tagging and w.id == v.focus;
@@ -2153,7 +2155,8 @@ const View = struct {
     }
     fn actionWithArg(v: *View, w: *Window, op: u8, where: Range, external: bool, argument: ?Argument) !void {
         const in_tag = std.ascii.isLower(op);
-        const lookup = op == 'l' or op == 'L';
+        const reverse = op == 'r' or op == 'R';
+        const lookup = reverse or op == 'l' or op == 'L';
         const text = if (in_tag) w.tag.items else w.doc.body.items;
         const base = if (in_tag) w.bar() else 0;
         const selection = if (in_tag) Range{ .start = base + w.tag_dot.start, .end = base + w.tag_dot.end } else w.dot;
@@ -2164,7 +2167,7 @@ const View = struct {
                 lo = selection.start;
                 hi = selection.end;
             } else {
-                const delim: Str = if (w.isdir and op == 'L') "\n" else " \n\t\r'\"<>()[]";
+                const delim: Str = if (w.isdir and lookup and !in_tag) "\n" else " \n\t\r'\"<>()[]";
                 while (lo > 0 and std.mem.findScalar(u8, delim, text[lo - 1]) == null) lo -= 1;
                 while (hi < text.len and std.mem.findScalar(u8, delim, text[hi]) == null) hi += 1;
             }
@@ -2231,7 +2234,13 @@ const View = struct {
         defer h.a.free(dir);
         v.openReference(needle, dir, w.isdir and !in_tag) catch |err| {
             if ((w.isdir and !in_tag) or err != error.FileNotFound) return err;
-            try search(w, needle, if (in_tag) w.dot.end else hi);
+            if (reverse) {
+                const body = w.doc.body.items;
+                const stop = if (in_tag) w.dot.start else lo;
+                const pos = std.mem.findLast(u8, body[0..stop], needle) orelse std.mem.findLast(u8, body, needle) orelse return error.NotFound;
+                w.dot = .{ .start = pos, .end = pos + needle.len };
+                w.origin = backLines(body, pos, 1);
+            } else try search(w, needle, if (in_tag) w.dot.end else hi);
         };
     }
     fn search(w: *Window, needle: Str, start: usize) !void {
@@ -2683,6 +2692,7 @@ const View = struct {
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
+        v.shift = m.shift;
         if (v.sweep != null) return v.sweepMouse(m);
         if (pressed != 0) {
             v.prompt = .none;
@@ -2763,7 +2773,7 @@ const View = struct {
             const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
             if (pressed & 6 != 0) {
                 v.warning = "";
-                v.sweep = Sweep.start(w, false, pos, pressed);
+                v.sweep = Sweep.start(w, false, pos, pressed, m.shift);
                 return;
             }
             if (pressed & 1 != 0) {
@@ -4199,5 +4209,45 @@ test "Acme right button sweeps a phrase, cancels on a chord and sends direct ML 
         try t.expectEqual(phrase.len + 1, w.dot.start);
         try t.expectEqualStrings(phrase, w.doc.body.items[w.dot.start..w.dot.end]);
         try t.expectEqualStrings(if (i == 2) "ML0 7 0 7 " ++ phrase ++ "\n" else "", w.events.items);
+    }
+}
+
+test "Shift plus right button finds previous Unicode text and replays MR and Mr events" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    const term = "λψ";
+    const text = term ++ " one " ++ term ++ " two " ++ term;
+    try w.write(&h, .body, text);
+    try w.write(&h, .tag, term);
+    const x = View.gutter + 1;
+    const y = 3 * v.top + 2;
+    try v.mouse(.{ .buttons = 4, .shift = true, .x = x, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 2 });
+    try t.expectEqual(text.len - term.len, w.dot.start);
+    w.readers = 1;
+    for ([_]u8{ 'r', 'R' }, 0..) |op, i| {
+        const tx = x + try font.stringWidth(if (i == 0) View.file_text else term ++ " one ");
+        const ty = if (i == 0) y - v.top else y;
+        try v.mouse(.{ .buttons = 4, .shift = true, .x = tx, .y = ty, .time = 3 });
+        try v.mouse(.{ .buttons = 0, .x = tx, .y = ty, .time = 4 });
+        var input = Io.Reader.fixed(w.events.items);
+        const event = (try @import("acme.zig").Event.read(&input)).?;
+        try t.expectEqual(op, event.original.op);
+        try t.expectEqualStrings(term, event.target().text.bytes());
+        var buf: [64]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try event.reply(&out);
+        try w.reply(&h, out.buffered());
+        w.events.clearRetainingCapacity();
+        try v.replay();
+        try t.expectEqual(if (i == 0) @as(usize, (term ++ " one ").len) else 0, w.dot.start);
+        try t.expectEqual(0, w.events.items.len);
     }
 }
