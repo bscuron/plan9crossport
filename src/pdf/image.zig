@@ -17,20 +17,8 @@ fn read(data: Str, index: usize, bits: u8) u32 {
     return @as(u32, data[pos / 8] >> shift) & max;
 }
 
-fn grey(v: []const u8) u32 {
-    if (v.len == 1) return v[0];
-    var rgb: [3]u32 = .{ v[0], v[1], v[2] };
-    if (v.len == 4) for (&rgb) |*c| {
-        c.* = 255 -| c.* -| v[3];
-    };
-    return (299 * rgb[0] + 587 * rgb[1] + 114 * rgb[2] + 500) / 1000;
-}
-fn channels(name: Str) !usize {
-    if (eq(name, "/DeviceGray")) return 1;
-    if (eq(name, "/DeviceRGB")) return 3;
-    if (eq(name, "/DeviceCMYK")) return 4;
-    return error.UnsupportedColorSpace;
-}
+const space = @import("colorspace.zig");
+const grey = space.grey;
 const Color = struct {
     samples: usize = 1,
     bits: u8,
@@ -41,38 +29,12 @@ const Color = struct {
     fn load(p: anytype, meta: Str, mask: bool, bits: u8) !Color {
         const doc = p.doc;
         var result = Color{ .bits = bits };
-        const spaces = doc.resolve(get(p.resources, "/ColorSpace"));
-        var space = doc.resolve(get(meta, "/ColorSpace"));
-        if (get(spaces, space).len != 0) space = doc.resolve(get(spaces, space));
-        const max = (@as(u32, 1) << @as(u5, @intCast(bits))) - 1;
-        if (!mask and pdf.starts(space, "[")) {
-            var it = pdf.Lexer.array(space);
-            const kind = it.next() orelse return error.UnsupportedColorSpace;
-            if (!eq(kind, "/Indexed") and !eq(kind, "/I")) return error.UnsupportedColorSpace;
-            const n = try channels(expand(doc.resolve(it.value() orelse return error.InvalidPalette)));
-            const high = try std.fmt.parseInt(u8, doc.resolve(it.value() orelse return error.InvalidPalette), 10);
-            const lookup = it.value() orelse return error.InvalidPalette;
-            const palette = try p.a.alloc(u8, @as(usize, high) + 1);
-            if (pdf.ref(lookup)) |id| {
-                const obj = doc.objects.get(id) orelse return error.InvalidPalette;
-                if (obj.stream != null) {
-                    const data = try obj.contents(p.a);
-                    if (data.len < palette.len * n) return error.InvalidPalette;
-                    for (palette, 0..) |*c, i| c.* = @intCast(grey(data[i * n ..][0..n]));
-                    result.palette = palette;
-                }
-            }
-            if (result.palette == null) {
-                var bytes = try pdf.ByteString.init(doc.resolve(lookup));
-                for (palette) |*c| {
-                    var v: [4]u8 = undefined;
-                    for (v[0..n]) |*x| x.* = (try bytes.next()) orelse return error.InvalidPalette;
-                    c.* = @intCast(grey(v[0..n]));
-                }
-                result.palette = palette;
-            }
-            result.decode[1] = real(max);
-        } else if (!mask) result.samples = try channels(space);
+        if (!mask) {
+            const cs = try space.resolve(p, get(meta, "/ColorSpace"));
+            result.samples = cs.samples;
+            result.palette = cs.palette;
+            if (cs.palette != null) result.decode[1] = real((@as(u32, 1) << @as(u5, @intCast(bits))) - 1);
+        }
         const decode = doc.resolve(get(meta, "/Decode"));
         if (decode.len != 0) {
             var it = pdf.Lexer.array(decode);

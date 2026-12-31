@@ -10,20 +10,7 @@ const num = pdf.num;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
 
-fn gray(r: f64, g: f64, b: f64) u32 {
-    return @intFromFloat(@round(std.math.clamp(0.299 * r + 0.587 * g + 0.114 * b, 0, 1) * 255));
-}
-fn color(parts: []const Str) !u32 {
-    return switch (parts.len) {
-        1 => @intFromFloat(@round(std.math.clamp(try num(parts[0]), 0, 1) * 255)),
-        3 => gray(try num(parts[0]), try num(parts[1]), try num(parts[2])),
-        4 => blk: {
-            const white = 1 - try num(parts[3]);
-            break :blk gray(white - try num(parts[0]), white - try num(parts[1]), white - try num(parts[2]));
-        },
-        else => error.InvalidColor,
-    };
-}
+const Space = @import("colorspace.zig");
 const Crossing = struct {
     x: f64,
     delta: i32,
@@ -133,12 +120,30 @@ pub const Path = struct {
         const s = &p.state;
         const m = s.ctm;
         if (try s.pen.op(a, key, args)) return;
-        if (eq(key, "g") or eq(key, "rg") or eq(key, "k")) {
-            s.fill = try color(args);
+        if (eq(key, "cs") or eq(key, "CS")) {
+            if (args.len != 1) return error.InvalidColor;
+            const cs = Space.resolve(p, args[0]) catch |err| switch (err) {
+                error.UnsupportedColorSpace => null,
+                else => return err,
+            };
+            const initial: u32 = if (cs) |space| if (space.palette) |pal| pal[0] else 0 else 0;
+            if (key[0] == 'c') {
+                s.fill_space = cs;
+                s.fill = initial;
+            } else {
+                s.stroke_space = cs;
+                s.stroke = initial;
+            }
             return;
         }
-        if (eq(key, "G") or eq(key, "RG") or eq(key, "K")) {
-            s.stroke = try color(args);
+        if (eq(key, "g") or eq(key, "rg") or eq(key, "k") or eq(key, "sc") or eq(key, "scn")) {
+            if (key[0] != 's') s.fill_space = .{ .samples = if (key[0] == 'g') 1 else if (key[0] == 'r') 3 else 4 };
+            if (s.fill_space) |space| s.fill = try space.shade(args);
+            return;
+        }
+        if (eq(key, "G") or eq(key, "RG") or eq(key, "K") or eq(key, "SC") or eq(key, "SCN")) {
+            if (key[0] != 'S') s.stroke_space = .{ .samples = if (key[0] == 'G') 1 else if (key[0] == 'R') 3 else 4 };
+            if (s.stroke_space) |space| s.stroke = try space.shade(args);
             return;
         }
         if (eq(key, "W") or eq(key, "W*")) {
