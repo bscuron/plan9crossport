@@ -121,7 +121,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9660` | 20 | Partial (mk9660 and incremental dump9660 with upstream dump records, shared file extents, -m and -n. Uses actual sector count. Rock Ridge extensions support chained continuation sectors and split symlink components. Boot testing pending) |
 | `src/cmd/9660srv` | 9 | Partial (stdio and foreground namespace service, fixed -f images or per-attach regular image files when -f is omitted, High Sierra, ISO, Joliet, Plan 9 and Rock Ridge names and modes, interleaved ISO data. Native mounting pending) |
 | `src/cmd/9import.c` | 1 | Partial (explicit -A clear exportfs handshake, namespace posting, no auth, filters, encryption or mounts) |
-| `src/cmd/9p.c` | 1 | Partial |
+| `src/cmd/9p.c` | 1 | Partial (all ten subcommands, including long listings, duplex con, line-oriented write and rdwr, and Unix readfd and writefd. OpenBSD comparisons with original 9p passed. Authenticated mounts and native verification on other hosts pending) |
 | `src/cmd/9pfuse` | 7 | Partial (foreground Linux FUSE 7.23, stdio replay, lookup, read, write, directories, create, remove. Kernel mounts, setattr and rename unverified) |
 | `src/cmd/9pserve.c` | 1 | Partial (Unix or TCP listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
 | `src/cmd/9term` | 22 | Partial (X11, AppKit and Win32 9term, POSIX PTY and Windows ConPTY shell and command sessions, login shell flags, redirected pipes for interactive bundled rc, Wine and older Windows, UTF-8 text, local cooked transcript edits separate from queued child input, hold, cooked Ctrl-A/E line motion and Ctrl-U/W erasure across held lines, configurable mouse-wheel scrolling, double-click selection with nested Unicode delimiters and mouse jitter tolerance, filename completion, directory and hold sequences, live resizing, middle-button editing menu, mouse chords, native clipboard and wintext snapshots. Acme win handles keyboard edits and command execution with two 9P sessions. Tested on OpenBSD. Complete Acme event handling, other terminal escapes and native Windows and macOS runtime verification pending) |
@@ -271,7 +271,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/zerotrunc.c` | 1 | Partial |
 | `src/lib9` | 180 | Partial (fmtcharstod, high-precision decimal formatting, UTF rune I/O, classification, case mapping, bounded UTF copies, lengths, searches and rune string operations. tests/runetype.sh compares every code point and multibyte truncation with the pinned lib9) |
 | `src/lib9p` | 15 | Partial (framed request dispatch, directory read offsets and concurrent namespace socket posting, native mounts and full server API pending) |
-| `src/lib9pclient` | 20 | Partial |
+| `src/lib9pclient` | 20 | Partial (9P2000 connection, walk, open, read, write, stat and Unix openfd receipt. Console reads and writes share a fid with separate tags. General multiplexing and authenticated mounts pending) |
 | `src/libString` | 19 | Partial |
 | `src/libacme` | 2 | Partial (window control, file reads and writes, fragmented 256-rune event streams and replies) |
 | `src/libauth` | 22 | Pending |
