@@ -319,11 +319,11 @@ const Session = struct {
             if (self.list.items.len > 0 and viewer.enabled(env)) {
                 var bytes = Writer.Allocating.init(a);
                 defer bytes.deinit();
-                try chart.render(a, &bytes.writer, self.list.items, options, self.sidereal, self.latitude);
+                try chart.render(self.io, a, &bytes.writer, self.list.items, options, self.sidereal, self.latitude);
                 _ = try viewer.display(self.io, a, env, "scat", bytes.written(), null);
                 return;
             }
-            return chart.render(a, self.out, self.list.items, options, self.sidereal, self.latitude);
+            return chart.render(self.io, a, self.out, self.list.items, options, self.sidereal, self.latitude);
         }
         if (tail(s, "astro")) |flags| return self.astronomy(env, input, flags, false);
         if (tail(s, "gamma")) |rest| {
@@ -477,7 +477,7 @@ test "sky chart wraps across midnight, renders a zenith-up image" {
     const alloc = std.testing.allocator;
     var out = Writer.Allocating.init(alloc);
     defer out.deinit();
-    try chart.render(alloc, &out.writer, &items, "dx 180 dy 160 zenithup", 172, 40);
+    try chart.render(std.testing.io, alloc, &out.writer, &items, "dx 180 dy 160 zenithup", 172, 40);
     var reader = Io.Reader.fixed(out.written());
     var image = try @import("memdraw.zig").readmemimage(alloc, &reader);
     defer image.deinit();

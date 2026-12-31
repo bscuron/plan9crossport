@@ -183,7 +183,7 @@ are separate processes and require an installation of their own.
 | `date [-un] [seconds]` | Print a local time, GMT time, or Unix timestamp |
 | `calendar [-yd] [-p days] [file ...]` | Select reminders for today, tomorrow, and the next working day over weekends |
 | `units [-v] [file]` | Convert dimensional expressions with the embedded units database or a custom file |
-| `plot [options] [files ...]` | Render plot(7) instructions as a compressed Plan 9 image on stdout |
+| `plot [options] [files ...]` | Render plot(7) with Unicode labels. Enter resumes a paused graphical plot. Headless output includes a compressed image at each pause and at EOF. Use -s to read one local plot stream from the namespace socket named plot |
 | `graph [options]` | Generate plot instructions from data, including overlays and logarithmic scales |
 | `hoc [file ...] [-e expression]` | Evaluate floating point expressions, functions and control flow |
 | `dc [file]` | Run a reverse Polish desk calculator with decimal scales, registers and macros |

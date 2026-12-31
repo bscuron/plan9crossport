@@ -6,6 +6,71 @@ const canvas = @import("plot/canvas.zig");
 const Canvas = canvas.Canvas;
 const XY = canvas.XY;
 const mem = @import("memdraw.zig");
+const viewer = @import("imageview.zig");
+const Font = @import("font.zig").Font;
+const Window = @import("window.zig").Window;
+const Env = std.process.Environ.Map;
+const Display = struct {
+    win: Window,
+    screen: mem.Image,
+    view: viewer.View = .{},
+    fn open(display: *Display, io: Io, a: std.mem.Allocator, env: *const Env, c: *Canvas) !void {
+        const r = c.image.r;
+        try display.win.openResizable(io, a, env, "plot", @intCast(r.max.x), @intCast(r.max.y));
+        errdefer display.win.close();
+        display.screen = try mem.Image.init(a, r, @import("draw.zig").XRGB32);
+        display.view = .{};
+    }
+    fn close(display: *Display) void {
+        display.win.close();
+        display.screen.deinit();
+    }
+    fn show(display: *Display, c: *Canvas, wait: bool) !void {
+        const d = @import("draw.zig");
+        var dirty = true;
+        const win = &display.win;
+        const v = &display.view;
+        while (true) {
+            if (dirty) {
+                v.draw(display.screen, c.image);
+                try win.present(display.screen);
+                dirty = false;
+            }
+            if (!wait and !try win.waitEvent(0)) return;
+            switch (try win.event()) {
+                .close => return error.ClosedPlot,
+                .expose => try win.present(display.screen),
+                .ignored => if (win.takeResize()) |size| {
+                    const next = try mem.Image.init(c.image.a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
+                    display.screen.deinit();
+                    display.screen = next;
+                    v.fit(display.screen, c.image);
+                    dirty = true;
+                },
+                .key => |k| {
+                    switch (k) {
+                        'q', 127, 4 => return error.ClosedPlot,
+                        10, ' ', 'n' => return,
+                        '+', '=' => v.factor = @min(512, v.factor * 2),
+                        '-' => v.factor = @max(1, @divTrunc(v.factor, 2)),
+                        '1' => v.* = .{},
+                        'f', 27 => v.fit(display.screen, c.image),
+                        else => continue,
+                    }
+                    dirty = true;
+                },
+                .mouse => |m| {
+                    const p = d.Pt(m.x, m.y);
+                    if (m.buttons & 7 != 0) {
+                        if (v.last) |last| v.offset = d.addpt(v.offset, d.subpt(p, last));
+                        v.last = p;
+                        dirty = true;
+                    } else v.last = null;
+                },
+            }
+        }
+    }
+};
 const Command = enum {
     a,
     bo,
@@ -186,9 +251,28 @@ const Interpreter = struct {
     io: Io,
     arena: std.mem.Allocator,
     c: *Canvas,
+    display: ?*Display = null,
+    out: ?*Io.Writer = null,
+    buffered: bool = false,
+    wait_stdin: bool = false,
     defs: std.StringHashMapUnmanaged(Str) = .empty,
     stack: [8]canvas.State = undefined,
     sp: usize = 0,
+    fn erase(self: *Interpreter, pause: bool) !void {
+        if (self.display) |display| {
+            if (pause or self.buffered) try display.show(self.c, pause);
+        } else if (pause) {
+            if (self.out) |out| {
+                try mem.writememimage(self.c.image, out);
+                try out.flush();
+            }
+            if (self.wait_stdin and try Io.File.stdin().isTty(self.io)) {
+                var buf: [1]u8 = undefined;
+                while ((Io.File.stdin().readStreaming(self.io, &.{&buf}) catch 0) > 0 and buf[0] != '\n') {}
+            }
+        }
+        self.c.image.fill(self.c.state.bg);
+    }
     fn numeric(self: *Interpreter, op: Command, x: [7]f64) void {
         const c = self.c;
         const state = &c.state;
@@ -269,9 +353,9 @@ const Interpreter = struct {
                         .in => try self.process(try Io.Dir.cwd().readFileAlloc(self.io, arg, self.arena, .unlimited), scale, depth + 1),
                         .cf => c.state.bg = color(arg),
                         .co => c.state.fg = color(arg),
-                        .t => c.text(arg),
+                        .t => try c.text(arg),
                         .o => c.state = c.base,
-                        .e => c.image.fill(c.state.bg),
+                        .e => try self.erase(false),
                         .sa => {
                             if (self.sp >= self.stack.len) return error.SaveOverflow;
                             self.stack[self.sp] = c.state;
@@ -282,7 +366,8 @@ const Interpreter = struct {
                             self.sp -= 1;
                             c.state = self.stack[self.sp];
                         },
-                        .pe, .id, .pau, .cl => {},
+                        .pau => try self.erase(true),
+                        .pe, .id, .cl => {},
                         else => unreachable,
                     }
                 },
@@ -299,29 +384,51 @@ fn dimensions(s: Str) ![2]i32 {
     }
     return .{ x[2] - x[0], x[3] - x[1] };
 }
-pub fn run(io: Io, gpa: std.mem.Allocator, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+    return interpret(io, gpa, user, env, args, out) catch |err| if (err == error.ClosedPlot) 0 else return err;
+}
+fn interpret(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var size = [2]i32{ 512, 512 };
-    for (args) |arg| if (std.mem.startsWith(u8, arg, "-W")) {
-        size = try dimensions(arg[2..]);
-    };
+    var server = false;
+    var buffered = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len < 2 or arg[0] != '-') continue;
+        const value = try option(args, &i);
+        switch (arg[1]) {
+            'W' => size = try dimensions(value),
+            's' => server = true,
+            'd' => buffered = true,
+            else => {},
+        }
+    }
     var c = try Canvas.init(gpa, size[0], size[1]);
     defer c.deinit();
-    var interpreter = Interpreter{ .io = io, .c = &c, .arena = arena.allocator() };
+    try c.loadUnicode(io);
+    var display: Display = undefined;
+    var interpreter = Interpreter{ .io = io, .arena = arena.allocator(), .c = &c, .out = out, .buffered = buffered, .wait_stdin = true };
+    if (viewer.enabled(env)) {
+        try display.open(io, gpa, env, &c);
+        interpreter.display = &display;
+    }
+    defer if (interpreter.display) |v| v.close();
     var files = false;
-    for (args) |arg| {
+    i = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (arg.len >= 2 and arg[0] == '-') {
+            const value = try option(args, &i);
             switch (arg[1]) {
-                'c' => c.state.fg = color(arg[2..]),
-                'f' => c.state.bg = color(arg[2..]),
-                'e' => c.image.fill(c.state.bg),
-                'g' => c.state.grade = @max(0.01, try std.fmt.parseFloat(f64, arg[2..])),
-                'T', 'D', 'd', 'o', 'C', 'w', 'p', 'W' => {},
-                else => {
-                    std.debug.print("{s} not allowed as argument\n", .{arg[1..]});
-                    return 1;
-                },
+                'c' => c.state.fg = color(value),
+                'f' => c.state.bg = color(value),
+                'e' => try interpreter.erase(false),
+                'w' => try interpreter.erase(true),
+                'g' => c.state.grade = @max(0.01, try std.fmt.parseFloat(f64, value)),
+                'T', 'D', 'd', 'o', 'C', 'p', 'W', 's' => {},
+                else => return error.Usage,
             }
         } else {
             try interpreter.process(try Io.Dir.cwd().readFileAlloc(io, arg, arena.allocator(), .unlimited), 1, 0);
@@ -330,13 +437,28 @@ pub fn run(io: Io, gpa: std.mem.Allocator, args: []const [:0]const u8, out: *Io.
     }
     if (!files) {
         var buf: [4096]u8 = undefined;
-        var in = Io.File.stdin().readerStreaming(io, &buf);
-        try interpreter.process(try in.interface.allocRemaining(arena.allocator(), .unlimited), 1, 0);
+        if (server) {
+            var srv = try @import("post9p.zig").listen(io, gpa, user, env, "plot");
+            defer srv.deinit(io);
+            const stream = try srv.listener.accept(io);
+            defer stream.close(io);
+            var input = stream.reader(io, &buf);
+            try interpreter.process(try input.interface.allocRemaining(arena.allocator(), .unlimited), 1, 0);
+        } else {
+            var input = Io.File.stdin().readerStreaming(io, &buf);
+            try interpreter.process(try input.interface.allocRemaining(arena.allocator(), .unlimited), 1, 0);
+        }
     }
-    try mem.writememimage(c.image, out);
+    if (interpreter.display) |v| try v.show(&c, true) else try mem.writememimage(c.image, out);
     return 0;
 }
-
+fn option(args: []const [:0]const u8, i: *usize) !Str {
+    const arg = args[i.*];
+    if (arg.len > 2 or std.mem.findScalar(u8, "cfgpW", arg[1]) == null) return arg[2..];
+    i.* += 1;
+    if (i.* == args.len) return error.Usage;
+    return args[i.*];
+}
 test "plot frame, color stack, repeated vec, macros, text and fill holes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -367,4 +489,23 @@ test "plot shapes survive native image compression" {
     try std.testing.expectEqual(0xff0000ff, result.rgba(pt(104, 54)));
     try std.testing.expectEqual(0x00ff00ff, result.rgba(pt(134, 54)));
     try std.testing.expectEqual(0x0000ffff, result.rgba(pt(4, 101)));
+}
+
+test "pause emits a frame, erases and uses Unicode glyphs for plot labels" {
+    const t = std.testing;
+    var c = try Canvas.init(t.allocator, 80, 80);
+    defer c.deinit();
+    c.unicode = try Font.open(t.io, t.allocator, "src/font/fixed/unicode.6x10.font");
+    var frames = Io.Writer.Allocating.init(t.allocator);
+    defer frames.deinit();
+    var plot = Interpreter{ .io = t.io, .arena = t.allocator, .c = &c, .out = &frames.writer };
+    try plot.process("move .5 .5\ntext \\Cλ\n", 1, 0);
+    const glyph = try t.allocator.dupe(u8, c.image.data);
+    defer t.allocator.free(glyph);
+    c.image.fill(c.state.bg);
+    try plot.process("text \\C?\n", 1, 0);
+    try t.expect(!std.mem.eql(u8, glyph, c.image.data));
+    try plot.process("pause\n", 1, 0);
+    try t.expect(std.mem.allEqual(u8, c.image.data, 255));
+    try t.expect(std.mem.startsWith(u8, frames.written(), "compressed\n"));
 }

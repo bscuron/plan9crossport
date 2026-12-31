@@ -55,6 +55,7 @@ pub const State = struct {
 pub const Canvas = struct {
     image: mem.Image,
     font: ?mem.Image = null,
+    unicode: ?@import("../font.zig").Font = null,
     margin: i32 = 4,
     base: State,
     state: State,
@@ -74,7 +75,11 @@ pub const Canvas = struct {
         var r = std.Io.Reader.fixed(@embedFile("ascii.6x10"));
         return .{ .image = image, .font = try mem.readmemimage(gpa, &r), .base = base, .state = base };
     }
+    pub fn loadUnicode(c: *Canvas, io: std.Io) !void {
+        if (c.unicode == null) c.unicode = @import("../font.zig").Font.open(io, c.image.a, "#9/font/fixed/unicode.6x10.font") catch |err| if (err == error.FileNotFound) null else return err;
+    }
     pub fn deinit(c: *Canvas) void {
+        if (c.unicode) |*font| font.deinit();
         if (c.font) |*font| font.deinit();
         c.image.deinit();
     }
@@ -184,7 +189,7 @@ pub const Canvas = struct {
         }
         c.vec(b);
     }
-    pub fn text(c: *Canvas, str: Str) void {
+    pub fn text(c: *Canvas, str: Str) !void {
         if (c.font == null) return;
         var lines = std.mem.splitSequence(u8, str, "\\n");
         var p = c.state.screen(c.state.pos);
@@ -194,13 +199,22 @@ pub const Canvas = struct {
             if (line_text.len >= 2 and line_text[0] == '\\') {
                 const anchor = line_text[1];
                 line_text = line_text[if (anchor == 'R' or anchor == 'C' or anchor == 'L') @as(usize, 2) else 1..];
-                const width: i32 = @intCast(@min(1000000, line_text.len) * 6);
+                const count = std.unicode.utf8CountCodepoints(line_text) catch line_text.len;
+                const width: i32 = @intCast(@min(1000000, count) * 6);
                 if (anchor == 'R') x -= width;
                 if (anchor == 'C') x -= @divTrunc(width, 2);
             }
-            for (line_text) |ch| {
+            while (@import("../utf.zig").decode(line_text)) |rune| {
+                line_text = line_text[rune.width..];
+                const ch = rune.value;
                 if (x >= c.image.r.max.x) break;
-                if (ch & 0xc0 == 0x80) continue;
+                if (ch >= 128) if (c.unicode) |*font| {
+                    if (try font.glyphExact(ch)) |glyph| {
+                        glyph.render(c.image, draw.Pt(x, p.y - 5), draw.insetrect(c.image.r, c.margin), c.state.fg);
+                        x += glyph.advance;
+                        continue;
+                    }
+                };
                 const col: i32 = @as(i32, if (ch < 128) ch else '?') * 6;
                 for (0..10) |j| for (0..6) |i| {
                     const dx: i32 = @intCast(i);

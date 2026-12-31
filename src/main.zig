@@ -157,7 +157,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .date => return @import("calendar.zig").date(io, env.get("timezone"), args, out),
         .calendar => return @import("calendar.zig").calendar(io, env, args, out),
         .units => return @import("units.zig").run(io, alloc, env.get("PLAN9"), args, out),
-        .plot => return @import("imageview.zig").rendered(io, alloc, env, args, out, @tagName(cmd), @import("plot.zig").run),
+        .plot => return @import("plot.zig").run(io, alloc, user, env, args, out),
         .lpsend, .lpdsend => return @import("lpwire.zig").run(io, alloc, args, cmd == .lpdsend, out),
         .lpdaemon => return @import("lpdaemon.zig").run(io, alloc, env, out),
         .LOCK, .UNLOCK => return @import("lp.zig").lock(io, args, cmd == .UNLOCK),
