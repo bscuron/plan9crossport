@@ -36,6 +36,7 @@ extern "user32" fn ValidateRect(HWND, ?*const Rect) callconv(.winapi) i32;
 extern "user32" fn FillRect(HDC, *const Rect, Handle) callconv(.winapi) i32;
 extern "user32" fn DrawFocusRect(HDC, *const Rect) callconv(.winapi) i32;
 extern "user32" fn DrawTextW(HDC, Wide, i32, *Rect, u32) callconv(.winapi) i32;
+extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
 extern "user32" fn SendMessageW(HWND, u32, usize, isize) callconv(.winapi) isize;
@@ -82,6 +83,7 @@ const State = struct {
         return .{ .left = @min(s.start.x, s.end.x), .top = @min(s.start.y, s.end.y), .right = @max(s.start.x, s.end.x), .bottom = @max(s.start.y, s.end.y) };
     }
 };
+threadlocal var last_action: usize = 0;
 threadlocal var state: State = .{};
 fn fill(dc: HDC, r: Rect, color: u32) void {
     _ = SetDCBrushColor(dc, color);
@@ -133,10 +135,15 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
     if (state.n == 0) return;
     state.height = @intCast(state.n * row + 4);
     state.x = std.math.clamp(p.x - @divTrunc(state.width, 2), 0, @max(0, area.right - state.width));
-    state.y = std.math.clamp(p.y - 2 - row / 2, 0, @max(0, area.bottom - state.height));
-    state.sel = state.hit(p);
+    // Like rio/grab.c, place the last selection under the mouse, even
+    // when the screen edge forces the popup away from its usual origin.
+    const index = @min(if (button == 0x207) @as(usize, ui.desktop) else last_action, state.n - 1);
+    const offset = 2 + row / 2 + @as(i32, @intCast(index)) * row;
+    state.y = std.math.clamp(p.y - offset, 0, @max(0, area.bottom - state.height));
+    state.sel = index;
     var pos = Point{ .x = state.x, .y = state.y };
     _ = ClientToScreen(host, &pos);
+    if (state.hit(p) != index) _ = SetCursorPos(pos.x + @divTrunc(state.width, 2), pos.y + offset);
     _ = SetCapture(host);
     state.mode = .menu;
     state.popup = CreateWindowExW(0x08000088, menu_class, wide(""), 0x90000000, pos.x, pos.y, state.width, state.height, host, null, instance, null) orelse {
@@ -195,7 +202,10 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         open(host, msg, p, ui);
         return 0;
     }
-    if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27) or msg == 0x201) {
+    if (msg == 0x215 or msg == 0x1f or (msg == 0x100 and w == 27) or msg == 0x201 or
+        (msg == 0x207 and (state.mode != .menu or state.button != msg)) or
+        (msg == 0x204 and state.mode == .menu and state.button != msg))
+    {
         cancel(host);
         return 0;
     }
@@ -210,6 +220,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         }
         if (msg != state.button + 1) return null;
         const sel = state.hit(p);
+        if (sel != null and state.button == 0x204) last_action = sel.?;
         const id = if (sel) |index| state.items[index].id else 0;
         cancel(host);
         if (id == 1) {
