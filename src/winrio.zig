@@ -3,7 +3,7 @@
 const ui = @import("rioui.zig");
 const border_cursors = @import("riocursors.zig");
 const frame_class = wide("Plan9RioFrame");
-const border = 4;
+threadlocal var border: i32 = 4;
 const std = @import("std");
 const win = std.os.windows;
 const HWND = win.HWND;
@@ -43,7 +43,6 @@ extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
 extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
 extern "user32" fn FindWindowW(Wide, Wide) callconv(.winapi) ?HWND;
 extern "user32" fn RegisterClassW(*const Class) callconv(.winapi) u16;
-extern "user32" fn LoadCursorW(?win.HINSTANCE, *const anyopaque) callconv(.winapi) ?Handle;
 extern "user32" fn CreateWindowExW(u32, Wide, Wide, u32, i32, i32, i32, i32, ?HWND, ?Handle, win.HINSTANCE, ?*anyopaque) callconv(.winapi) ?HWND;
 extern "user32" fn DestroyWindow(HWND) callconv(.winapi) i32;
 extern "user32" fn DefWindowProcW(HWND, u32, usize, isize) callconv(.winapi) isize;
@@ -68,7 +67,6 @@ extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
 extern "user32" fn GetAsyncKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
-extern "user32" fn SetCursor(?Handle) callconv(.winapi) ?Handle;
 extern "user32" fn GetPropW(HWND, Wide) callconv(.winapi) ?Handle;
 extern "user32" fn InvalidateRect(HWND, ?*const Rect, i32) callconv(.winapi) i32;
 const Paint = extern struct { dc: Handle, erase: i32, rect: Rect, restore: i32, update: i32, reserved: [32]u8 };
@@ -844,7 +842,7 @@ const Manager = struct {
         m.drag = null;
         ui.clearOutline();
         if (GetCapture() == m.host) _ = ReleaseCapture();
-        cursor(32512);
+        ui.pointer(.arrow);
     }
 };
 // Capture across process boundaries requires a foreground input queue.
@@ -856,9 +854,6 @@ fn lowerDesktop(host: HWND) void {
 fn captureForeground(host: HWND) void {
     if (input_window) |h| _ = SetForegroundWindow(h);
     lowerDesktop(host);
-}
-fn cursor(id: usize) void {
-    _ = SetCursor(LoadCursorW(null, @ptrFromInt(id)));
 }
 threadlocal var active: ?*Manager = null;
 fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
@@ -1009,7 +1004,7 @@ fn terminalCommand(command: Str) bool {
     }
     return false;
 }
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, live_resize: bool, count: u8, action: ?usize) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str, font: ?Str, grey: bool, scrolling: bool, live_resize: bool, nostalgia: bool, debug: bool, count: u8, action: ?usize) !u8 {
     if (action) |id| {
         const hwnd = FindWindowW(class_name, title) orelse return error.NoRio;
         if (PostMessageW(hwnd, 0x111, id, 0) == 0) return error.SendCommand;
@@ -1021,7 +1016,8 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer ui.releaseMenuFont();
     defer border_cursors.releaseBorders();
     defer ui.releasePointers();
-    var cls = Class{ .instance = instance, .cursor = LoadCursorW(null, @ptrFromInt(32512)) };
+    border = if (nostalgia) 3 else 4;
+    var cls = Class{ .instance = instance, .cursor = ui.desktopPointer(nostalgia) };
     if (RegisterClassW(&cls) == 0) return error.RegisterClass;
     cls.name = frame_class;
     cls.proc = frameProc;
@@ -1064,6 +1060,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     while (!manager.exit) {
         var msg: Message = undefined;
         if (GetMessageW(&msg, null, 0, 0) <= 0) break;
+        if (debug and msg.id != 0x113) std.debug.print("rio: hwnd {?*} message 0x{x}\n", .{ msg.hwnd, msg.id });
         if (msg.hwnd == input_window and msg.id == 0x100) msg.hwnd = host;
         _ = TranslateMessage(&msg);
         _ = DispatchMessageW(&msg);
