@@ -252,3 +252,8 @@ Mail window and pressing button 3 opened Mail/stored/2/ and Mail/stored/1/.
 The multi mode in tests/acme-mail.py verifies both windows from one look,
 using multibyte subjects long enough to require reading the event's rune
 range from the body.
+
+With only "sample" selected in a synthetic message, the installed Mail
+put "> sample" in a new QReply1 window. A second Q appended the same
+line to QReply1 and left it dirty. The quote mode of tests/acme-mail.py
+checks the exact draft body after each Q, without posting anything.

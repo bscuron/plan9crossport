@@ -201,6 +201,7 @@ const App = struct {
         removed: bool = false,
         opened: bool = false,
         window_id: ?u32 = null,
+        reply_id: ?u32 = null,
     };
     const deleted = "(deleted)-";
     const Row = struct { start: usize, first_end: usize, end: usize, id: ?usize };
@@ -305,7 +306,7 @@ const App = struct {
         if (port == .sendmail) {
             // Plumb requests only create an editable draft. Post remains
             // a separate user action, including for a configured marshal.
-            return app.draft(a, null, "Mail", event.data, event.attrs.items);
+            return app.draft(a, null, "Mail", event.data, event.attrs.items, "");
         }
         const prefix = if (std.mem.startsWith(u8, event.data, app.name)) app.name else try std.fmt.allocPrint(a, "/mail/fs/{s}/", .{app.mailbox_name});
         if (!std.mem.startsWith(u8, event.data, prefix)) return;
@@ -419,6 +420,7 @@ const App = struct {
                     st.marked = old.marked;
                     st.opened = old.opened;
                     st.window_id = old.window_id;
+                    st.reply_id = old.reply_id;
                     pending = pending or old.marked;
                     continue;
                 }
@@ -660,7 +662,41 @@ const App = struct {
         defer app.unregister(w.id);
         try app.serve(&w, m, null);
     }
-    fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str, attrs: []const plumb.Attribute) !void {
+    fn quoted(a: Alloc, msg: *const Message, selection: Str) !Str {
+        var content = Io.Writer.Allocating.init(a);
+        var body = selection;
+        if (body.len == 0) {
+            var part = msg;
+            while (part.parts.items.len > 0) part = &part.parts.items[0];
+            if (!std.mem.startsWith(u8, part.mime, "text/")) return "";
+            try part.text(&content.writer);
+            body = content.written();
+        }
+        body = std.mem.trim(u8, body, "\n");
+        if (body.len == 0) return "";
+        var result = Io.Writer.Allocating.init(a);
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |line| {
+            try result.writer.writeAll(if (line.len > 0 and line[0] == '>') ">" else "> ");
+            try result.writer.writeAll(line);
+            try result.writer.writeByte('\n');
+        }
+        return result.written();
+    }
+
+    fn draft(app: *App, a: Alloc, m: ?*const Message, cmd: Str, recipient: Str, attrs: []const plumb.Attribute, selection: Str) !void {
+        const state = if (m) |msg| stateById(app.states, msg.remote_id.?) else null;
+        const excerpt = if (cmd[0] == 'Q') try quoted(a, m.?, selection) else null;
+        if (excerpt) |bytes| {
+            if (state) |item| if (item.reply_id) |id| {
+                if (app.children.contains(id)) {
+                    var existing: acme.Window = undefined;
+                    try existing.connect(app.io, app.address, app.user, id);
+                    defer existing.close(app.io);
+                    return existing.write("body", bytes);
+                }
+            };
+        }
         const number = app.next.fetchAdd(1, .monotonic);
         const name = try std.fmt.allocPrint(a, "{s}{s}{d}", .{ app.name, cmd, number });
         var content = Io.Writer.Allocating.init(a);
@@ -681,12 +717,9 @@ const App = struct {
             }
             const subject = try mailbox.words(a, msg.field("subject"));
             if (subject.len > 0) try out.print("Subject: {s}{s}\n", .{ if (std.ascii.startsWithIgnoreCase(subject, "re:")) @as(Str, "") else "Re: ", subject });
-            if (cmd[0] == 'Q') {
+            if (excerpt) |bytes| {
                 try out.writeByte('\n');
-                var body = Io.Writer.Allocating.init(a);
-                try msg.text(&body.writer);
-                var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, body.written(), "\n"), '\n');
-                while (lines.next()) |line| try out.print("> {s}\n", .{line});
+                try out.writeAll(bytes);
             } else try out.print("Include: {s}{d}/raw\n\n", .{ app.name, msg.remote_id.? });
         } else {
             if (recipient.len > 0) try out.print("{s}\n", .{recipient});
@@ -707,6 +740,7 @@ const App = struct {
         try app.children.put(app.allocator, w.id, {});
         errdefer _ = app.children.remove(w.id);
         try app.group.concurrent(app.io, handleDraft, .{ app, w, info });
+        if (state) |item| item.reply_id = w.id;
     }
     const Draft = struct { name: Str, reply: ?usize };
     fn handleDraft(app: *App, w: *acme.Window, info: Draft) Io.Cancelable!void {
@@ -859,12 +893,16 @@ const App = struct {
                 defer scratch.deinit();
                 const arg = std.mem.trim(u8, e.arg.bytes(), " \t\r\n");
                 if (eq(text, "Mail")) {
-                    try app.draft(scratch.allocator(), null, "Mail", arg, &.{});
+                    try app.draft(scratch.allocator(), null, "Mail", arg, &.{}, "");
                     continue;
                 }
-                if (m != null and (eq(text, "Reply") or eq(text, "Reply all") or eq(text, "Replyall") or eq(text, "Q"))) {
-                    const cmd: Str = if (eq(text, "Q")) "QReply" else if (!eq(text, "Reply") or eq(arg, "all")) "Replyall" else "Reply";
-                    try app.draft(scratch.allocator(), m, cmd, "", &.{});
+                const q = eq(text, "Q") or eq(text, "Q Reply") or eq(text, "Q Reply all");
+                if (m != null and (eq(text, "Reply") or eq(text, "Reply all") or eq(text, "Replyall") or q)) {
+                    const all = std.mem.endsWith(u8, text, "all") or eq(arg, "all") or eq(arg, "Reply all");
+                    const cmd: Str = if (q) (if (all) "QReplyall" else "QReply") else if (all) "Replyall" else "Reply";
+                    var selection = Io.Writer.Allocating.init(scratch.allocator());
+                    if (q) try w.read("rdsel", &selection.writer);
+                    try app.draft(scratch.allocator(), m, cmd, "", &.{}, selection.written());
                     continue;
                 }
                 const state = if (m) |msg| stateById(app.states, msg.remote_id.?) else null;
