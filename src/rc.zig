@@ -106,6 +106,7 @@ const Shell = struct {
     env: Env,
     out: *Io.Writer,
     vars: std.StringHashMapUnmanaged(Words) = .empty,
+    jobs: std.ArrayList(Job) = .empty,
     functions: std.StringHashMapUnmanaged(Words) = .empty,
     status: u8 = 0,
     pipe_status: ?Str = null,
@@ -156,7 +157,12 @@ const Shell = struct {
             }
         } else |_| {}
         if (sh.vars.get(name)) |v| return v;
-        if (Env.validateKeyForFetch(name)) if (sh.env.get(name)) |v| return sh.one(try sh.a.dupe(u8, v));
+        if (Env.validateKeyForFetch(name)) if (sh.env.get(name)) |v| {
+            var list: std.ArrayList(Str) = .empty;
+            var parts = std.mem.splitScalar(u8, try sh.a.dupe(u8, v), 1);
+            while (parts.next()) |part| try list.append(sh.a, part);
+            return list.items;
+        };
         return &.{};
     }
 
@@ -208,6 +214,8 @@ const Shell = struct {
         var child = sh.*;
         child.out = &result.writer;
         child.capture = true;
+        child.jobs = .empty;
+        defer for (child.jobs.items) |job| job.detach();
         child.vars = try sh.vars.clone(sh.a);
         child.functions = try sh.functions.clone(sh.a);
         child.env = Env.init(sh.a);
@@ -257,8 +265,11 @@ const Shell = struct {
         defer sh.depth -= 1;
         var rest = words;
         while (rest.len != 0 and !sh.exiting) {
-            const end = try separator(rest, &.{";"});
-            if (end != 0) try sh.chain(rest[0..end]);
+            const end = try separator(rest, &.{ ";", "&" });
+            if (end < rest.len and eq(rest[end], "&")) {
+                if (end == 0) return error.Syntax;
+                try sh.background(rest[0..end]);
+            } else if (end != 0) try sh.chain(rest[0..end]);
             rest = rest[@min(end + 1, rest.len)..];
         }
     }
@@ -348,7 +359,7 @@ const Shell = struct {
                 try sh.out.writeAll("}\n");
                 continue;
             }
-            if (is(name, &.{ "cd", "whatis", "eval", "exec", "exit", "shift", ".", "flag" })) {
+            if (is(name, &.{ "cd", "whatis", "wait", "eval", "exec", "exit", "shift", ".", "flag" })) {
                 try sh.out.print("builtin {s}\n", .{name});
                 continue;
             }
@@ -550,6 +561,8 @@ const Shell = struct {
             const n = if (args.len > 1) try std.fmt.parseInt(usize, args[1], 10) else 1;
             try sh.vars.put(sh.a, "*", old[@min(old.len, n)..]);
             sh.status = 0;
+        } else if (eq(args[0], "wait")) {
+            try sh.waitJobs(args[1..]);
         } else if (eq(args[0], "whatis")) {
             try sh.whatis(args[1..]);
         } else if (eq(args[0], "cd")) {
@@ -670,8 +683,63 @@ const Shell = struct {
         return if (denied) error.AccessDenied else error.FileNotFound;
     }
 
-    fn pipeline(sh: *Shell, words: Words, expanded: ?Words) anyerror!void {
-        try sh.out.flush();
+    const windows = @import("builtin").os.tag == .windows;
+    const Job = struct {
+        child: std.process.Child,
+        pid: u32,
+        status: ?u8 = null,
+
+        extern "kernel32" fn GetProcessId(std.os.windows.HANDLE) callconv(.winapi) u32;
+        extern "kernel32" fn WaitForSingleObject(std.os.windows.HANDLE, u32) callconv(.winapi) u32;
+        extern "kernel32" fn CloseHandle(std.os.windows.HANDLE) callconv(.winapi) i32;
+
+        fn detach(job: Job) void {
+            if (windows and job.status == null) {
+                _ = CloseHandle(job.child.thread_handle);
+                _ = CloseHandle(job.child.id.?);
+            }
+        }
+        fn wait(job: *Job, io: Io) !u8 {
+            if (job.status) |status| return status;
+            return switch (try job.child.wait(io)) {
+                .exited => |n| n,
+                else => 1,
+            };
+        }
+    };
+
+    // Reap finished processes without losing the result of a later wait $apid.
+    fn reap(sh: *Shell) void {
+        for (sh.jobs.items) |*job| {
+            if (job.status != null) continue;
+            if (windows) {
+                if (Job.WaitForSingleObject(job.child.id.?, 0) == 0)
+                    job.status = job.wait(sh.io) catch 1;
+            } else {
+                var status: i32 = 0;
+                if (std.posix.system.waitpid(job.child.id.?, &status, std.posix.W.NOHANG) == job.child.id.?) {
+                    const bits: u32 = @bitCast(status);
+                    job.status = if (std.posix.W.IFEXITED(bits)) std.posix.W.EXITSTATUS(bits) else 1;
+                }
+            }
+        }
+    }
+    fn waitJobs(sh: *Shell, args: Words) !void {
+        if (args.len > 1) return error.Usage;
+        const pid = if (args.len == 1) try std.fmt.parseInt(u32, args[0], 10) else null;
+        var i: usize = 0;
+        while (i < sh.jobs.items.len) {
+            const job = &sh.jobs.items[i];
+            if (pid != null and pid.? != job.pid) {
+                i += 1;
+                continue;
+            }
+            sh.status = try job.wait(sh.io);
+            _ = sh.jobs.orderedRemove(i);
+            if (pid != null) break;
+        }
+    }
+    fn environment(sh: *Shell) !Env {
         var child_env = Env.init(sh.a);
         try child_env.putAll(&sh.env);
         var it = sh.vars.iterator();
@@ -679,6 +747,42 @@ const Shell = struct {
             if (Env.validateKeyForPut(entry.key_ptr.*)) try child_env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
         }
         if (sh.vars.get("PATH")) |paths| try child_env.put("PATH", paths[0]);
+        return child_env;
+    }
+
+    // Like rc's non-fork Xasync, run the entire chain in a separate rc
+    // with null input. Leave stdout and stderr connected to the terminal.
+    fn background(sh: *Shell, words: Words) !void {
+        try sh.out.flush();
+        sh.reap();
+        const bin = sh.bin orelse return error.FileNotFound;
+        const rc = try std.fs.path.join(sh.a, &.{ bin, if (windows) "rc.exe" else "rc" });
+        var source = Io.Writer.Allocating.init(sh.a);
+        if (sh.custom_path) try source.writer.writeAll("PATH=$PATH;");
+        var funcs = sh.functions.iterator();
+        while (funcs.next()) |f| {
+            try source.writer.print("fn {s} {{ {s} }};", .{ f.key_ptr.*, try std.mem.join(sh.a, " ", f.value_ptr.*) });
+        }
+        try source.writer.writeAll(try std.mem.join(sh.a, " ", words));
+        var args: std.ArrayList(Str) = .empty;
+        try args.appendSlice(sh.a, &.{ rc, "-c", source.written() });
+        try args.appendSlice(sh.a, try sh.get("*"));
+        const env = try sh.environment();
+        try sh.jobs.ensureUnusedCapacity(sh.a, 1);
+        const child = try std.process.spawn(sh.io, .{ .argv = args.items, .cwd = .{ .path = sh.cwd }, .environ_map = &env, .stdin = .ignore });
+        const pid: u32 = if (windows) Job.GetProcessId(child.id.?) else @intCast(child.id.?);
+        // After pid reuse only the new job can be addressed by that id.
+        for (sh.jobs.items, 0..) |old, index| if (old.pid == pid) {
+            sh.jobs.orderedRemove(index).detach();
+            break;
+        };
+        sh.jobs.appendAssumeCapacity(.{ .pid = pid, .child = child });
+        try sh.vars.put(sh.a, "apid", try sh.one(try std.fmt.allocPrint(sh.a, "{d}", .{pid})));
+    }
+
+    fn pipeline(sh: *Shell, words: Words, expanded: ?Words) anyerror!void {
+        try sh.out.flush();
+        const child_env = try sh.environment();
         var relays: Io.Group = .init;
         defer relays.cancel(sh.io);
         var children: std.ArrayList(std.process.Child) = .empty;
@@ -818,6 +922,7 @@ fn interactive(sh: *Shell) !void {
             std.debug.print("rc: {s}\n", .{@errorName(err)});
             sh.status = 1;
         };
+        sh.reap();
         // Function bodies and variable names borrow their source text.
         source = Io.Writer.Allocating.init(sh.a);
         if (eof) break;
@@ -830,6 +935,7 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
     defer arena.deinit();
     const a = arena.allocator();
     var sh = Shell{ .cwd = try std.process.currentPathAlloc(io, a), .bin = std.process.executableDirPathAlloc(io, a) catch null, .a = a, .io = io, .env = Env.init(a), .out = out };
+    defer for (sh.jobs.items) |job| job.detach();
     try sh.env.putAll(env);
     var args = argv;
     var code: ?Str = null;
