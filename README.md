@@ -298,7 +298,7 @@ are separate processes and require an installation of their own.
 | `fossil/fossil [-Dit] [-c command] [-f image]` | Edit local Fossil images and serve trees over 9P |
 | `fossil/flchk [-fv] [-c cacheblocks] [-h host] image` | Check epochs, labels, references and directories, reporting unreachable blocks |
 | `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
-| `fossil/flfmt [-y] [-b blocksize] [-l label] [-h host] [-v score] image` | Format a pre-sized regular file as a new Fossil filesystem |
+| `fossil/flfmt [-y] [-b blocksize] [-l label] [-h host] [-v score | -i iso offset] image` | Format a pre-sized regular file as a new Fossil filesystem |
 | `fossil/last image` | Print the last archived VAC score |
 | `fossil/view [-a] image-or-vac-score` | Browse Fossil and VAC blocks, labels and metadata |
 | `vnfs [-LLRTVr] [-a address] [-b blocksize] [-c blocks] config` | Serve a snapshot namespace of Venti backups and local images over loopback NFSv3 |
@@ -428,6 +428,16 @@ a recognized Fossil filesystem. Use a disposable image when testing.
 With `-v`, the formatter loads a VAC root from Venti before writing
 the disk. Choose a block size at least as large as the archive block size.
 The restored image continues to use Venti for its file contents.
+For a hybrid installation image, use `fossil/flfmt -i iso offset image`.
+The offset is the byte position of the target partition in a Plan 9
+ISO 9660 image. The target must already contain the corresponding ISO
+file data. Choose a Fossil block size matching the file alignment, such
+as `-b 2048`. Leave room before the files for Fossil metadata and enough
+free space for an active copy. The formatter preserves the original
+extents in the first snapshot and keeps them reserved after cleanup.
+It stages a full replacement alongside the target. Imported files must
+total less than 256 MiB and have distinct, block-aligned extents.
+
 `fossil/conf -w` reads from stdin or a named file. It replaces the 1 KiB
 configuration sector in place without creating a backup.
 `fossil/flchk` runs read-only. Pass `-v` to print directory names and
@@ -993,6 +1003,7 @@ in bytes. The command keeps existing directory records and reuses file
 data across snapshots, including renamed files. Updates stage an entire
 replacement file alongside the original, so allow space for both images.
 
+Run `sh tests/fossil-iso.sh` to test a temporary hybrid installation image.
 Run `sh tests/fossil.sh` to check configuration and formatting on a temporary image.
 Run `sh tests/venti.sh` on Unix to exercise local arena creation, serving,
 copying a VAC archive between stores and reopening read-only. It uses

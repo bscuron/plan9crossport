@@ -19,6 +19,8 @@ fn format(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args) !vo
     var args = argv;
     var host = env.get("venti");
     var score: ?vt.Score = null;
+    var iso: ?Str = null;
+    var offset: u64 = 0;
     var force = false;
     var name: Str = "vfs";
     var size: u16 = 8192;
@@ -28,6 +30,11 @@ fn format(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args) !vo
         if (std.mem.eql(u8, arg, "--")) break;
         for (arg[1..], 2..) |flag, end| switch (flag) {
             'y' => force = true,
+            'i' => {
+                iso = try value(arg[end..], &args);
+                offset = try std.fmt.parseInt(u64, try value("", &args), 0);
+                break;
+            },
             'l', 'b', 'h', 'v' => {
                 const v = try value(arg[end..], &args);
                 switch (flag) {
@@ -41,7 +48,8 @@ fn format(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args) !vo
             else => return error.Usage,
         };
     }
-    if (args.len != 1) return error.Usage;
+    if (args.len != 1 or (iso != null and score != null)) return error.Usage;
+    if (iso) |path| return @import("fossiliso.zig").format(io, a, args[0], path, offset, size, name, force, env.get("timezone"));
     const f = try Io.Dir.cwd().openFile(io, args[0], .{ .mode = .read_write, .follow_symlinks = false });
     defer f.close(io);
     var archive: ?fs.Archive = null;
