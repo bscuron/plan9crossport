@@ -55,6 +55,8 @@ def exercise(screen, env, cwd, manager, clients):
     try:
         time.sleep(1)
         check(proc.poll() is None, "X11 rio failed to start")
+        screen.move(630, 110)
+        screen.pointer("desktop")
         background = capture("01-desktop")
         first = (40, 90, 570, 410)
         second = (655, 215, 570, 410)
@@ -70,6 +72,8 @@ def exercise(screen, env, cwd, manager, clients):
             time.sleep(.6)
             check_outline(screen.drag(3, x, y, 570, 410, "02-sweep-" + label), x, y, 570, 410)
             time.sleep(.8)
+            screen.move(x + 200, y + 180)
+            screen.pointer(label)
             screen.click(1, x + 200, y + 180)
             screen.type(f"x=(rio {label}); echo $x>{label}.txt; echo $x\n")
             output = cwd / (label + ".txt")
@@ -82,8 +86,16 @@ def exercise(screen, env, cwd, manager, clients):
                 capture("04-pair", first, second)
             else:
                 visual["desktops"](screen, capture("03-first", first), background)
+                screen.escape()
+                screen.move(x + 210, y + 180)
+                screen.pointer("held")
+                screen.escape()
+                screen.move(x + 200, y + 180)
+                screen.pointer("released")
                 visual["border_cursors"](screen, *first)
             check(expanded, "rc list expansion failed in " + label + " terminal")
+        screen.move(245, 280)
+        screen.pointer("inactive")
         screen.move(632, 340)
         screen.button(3, True)
         screen.snapshot("04-menu-over-terminals")
@@ -182,7 +194,7 @@ def main():
 
 
 @contextmanager
-def private_display(plan9, output=None):
+def private_display(plan9, output=None, second=False):
     """Provide a private screen, minimal environment and temporary home."""
     with tempfile.TemporaryDirectory(prefix="rio-ref-") as root:
         cwd = Path(root)
@@ -195,6 +207,7 @@ def private_display(plan9, output=None):
                    HOME=root, home=root, SHELL="/bin/sh", USER="rio", user="rio")
         sp.run(["xauth", "add", env["DISPLAY"], ".", secrets.token_hex(16)], env=env, check=True)
         server = sp.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1280x800x24",
+                           *(["-screen", "1", "800x600x24"] if second else []),
                            "-nolisten", "tcp", "-auth", auth], env=env)
         try:
             lock = Path("/tmp/.X" + env["DISPLAY"][1:] + "-lock")

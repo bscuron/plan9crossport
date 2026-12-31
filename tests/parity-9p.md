@@ -142,3 +142,43 @@ working directory and no attributes. The plumb integration test checks
 the exact frame for its own synthetic part, repeats the lookup with button
 3 on the selected extraction path, and closes Mail with active readers.
 It does not run an image viewer.
+
+## Plumber port multiplexing
+
+Run `python3 tests/plumber-mux.py "$PLAN9"` against the installed plumber
+and `python3 tests/plumber-mux.py zig-out` against the port. The test
+creates two ports in a private namespace and uses one connection for both
+pending reads, a flush, and writes to send. The installed plumber canceled
+just the named read and delivered to both ports. The previous Zig plumber
+stalled on the first read before it could answer the flush. The test also
+checks that a short read leaves the rest of a message for the next read.
+
+I repeated the PNG check above with the installed Mail client using the
+Zig plumber. Its shared connection now delivers the identical viewer
+request while the other mail ports have outstanding reads.
+
+The same test now edits the temporary plumber's rules file. Both plumbers
+permit one writer, publish complete rule groups at blank lines, commit a
+final unterminated group on close, and retain variables and ports across
+truncation. A pending image read survives replacement and receives data
+routed by a new rule. `zig test src/plumber.zig -j1` additionally checks
+that a malformed update leaves the previous rules usable.
+
+On OpenBSD the installed plumber and Zig port both returned local file
+descriptors for rules, image and send. The test reads the published rules,
+reuses the transferred fid number and closes the 9P socket before sending
+the synthetic data to the private reader. These descriptor checks require
+Unix socket descriptor passing. Ordinary 9P still works without it.
+
+For launch actions, the test uses an explicit private rules file and a
+temporary recorder. Both the installed and Zig plumbers pass quoted text,
+message data and regexp captures as separate arguments. A `plumb client`
+action queues the synthetic request for the first subscriber to its port.
+No external viewer or mail transport runs in this test.
+
+Both plumbers rewrite `left,right` with `click=8` to `right`. The
+capture becomes a word attribute, the old attribute is preserved and the
+click marker disappears. An additional installed-client probe with
+`ééé,right` and `click=5` found no match for ASCII words. The unit tests
+preserve the reference's offset rounding at UTF-8 boundaries and check
+that chained expressions must cover the same span.

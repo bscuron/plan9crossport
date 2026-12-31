@@ -112,7 +112,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `man` | 337 | Partial (source pages and indexes installed, build scripts retained for reference) |
 | `ndb` | 2 | Installed verbatim (local and root-servers) |
 | `news` | 1 | Partial (sample bulletin installed) |
-| `plumb` | 3 | Partial (rule matching, capture expansion and file checks, client startup pending) |
+| `plumb` | 3 | Partial (rule matching, captures, file checks, start and client launch, click expansion and attribute rewriting. More rule combinations need differential coverage) |
 | `postscript` | 503 | Installed verbatim (fonts, prologues and troff tables) |
 | `proto` | 1 | Installed (allproto verbatim) |
 | `root files` | 11 | Partial (Zig build, license and installation instructions. Basic rcmain defaults and profiles. Legacy configure and full startup behavior incomplete) |
@@ -214,7 +214,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/pbd.c` | 1 | Partial. Current directory basename. |
 | `src/cmd/pic` | 20 | Partial (shared layout, numeric and string comparisons, Boolean expressions, numbered places, mixed coordinates, paths, text, block-local names and variables, numeric sprintf labels, shapes, definitions, loops, conditionals and file copy. Clockwise and counterclockwise arcs, radius growth, bounds and arrowheads. Copy thru handles quotes, escapes, named templates and first-field sentinels. Advanced syntax and nested source diagnostics pending) |
 | `src/cmd/plot` | 38 | Partial (plot language, macros, includes, splines, polygons and bitmap text. Emits compressed frames on stdout or in an X11, AppKit or Win32 window. Pause, double buffer, one-shot namespace service and Unicode labels. Reads incrementally and flushes pause frames before EOF. Responsive during idle streams and namespace accept. Pixel parity pending) |
-| `src/cmd/plumb` | 7 | Partial (sender and foreground plumber, dynamic rules, process launch and flush pending) |
+| `src/cmd/plumb` | 7 | Partial (sender, foreground plumber, concurrent port reads, flush, live rules updates, POSIX openfd and rule-based client launch. Background service startup pending) |
 | `src/cmd/postscript` | 86 | Partial (psdownload and psfonts support document comments, resident lists and map files. Trailer scans buffer in memory. tr2post supports fonts, charlib, drawings, picture inclusion, page lists and setup options. Legacy postreverse, hardcopy, printfont, psencoding, text2post, laserbar, ibmfont and macfont available. Miscellaneous converters and diagnostics pending) |
 | `src/cmd/pr.c` | 1 | Partial (mixed control sequences and unterminated column input need more coverage) |
 | `src/cmd/primes.c` | 1 | Partial (next prime and inclusive ranges, OpenBSD differential tests. Native target validation pending) |
@@ -260,7 +260,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/uniq.c` | 1 | Partial |
 | `src/cmd/units.y` | 1 | Partial (rune limits, lib9 number parsing, dimension diagnostics, definition and prompt recovery. Very large powers and prefix overflow may differ) |
 | `src/cmd/unutf.c` | 1 | Partial |
-| `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Offline drafts via marshal -o. Mailbox editing, live updates, transport and advanced filters pending) |
+| `src/cmd/upas` | 133 | Partial (filter, aliasmail, unesc, addhash, bayes, msgtok with pinned classifier, mbox and MIME parsing. Local upas/fs snapshots, refresh, save and checked deletion of mbox messages. Nedmail browsing and offline drafts via marshal -o. Automatic change notifications, transport and advanced filters pending) |
 | `src/cmd/usage.c` | 1 | Partial |
 | `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, dated snapshots, merges, ordered path filters and incremental writes, unvac including incremental restore, vacfs over stdio or namespace, native mounts pending) |
 | `src/cmd/vbackup` | 28 | Partial (vbackup and vcat for disk images including incremental and parallel writes, block deduplication probes and sparse restoration. disknfs and vnfs over loopback UDP with snapshot namespaces, nested mounts, live reconfiguration and disk refresh. vmount0 native read-only NFSv3 adapters for Linux, OpenBSD, FreeBSD and NetBSD. Linux, BSD and macOS mount-path discovery for vbackup. Kernel mount verification pending) |

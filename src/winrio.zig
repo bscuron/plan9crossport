@@ -593,15 +593,17 @@ const Manager = struct {
         m.next();
     }
     fn tile(m: *Manager, host: HWND) void {
-        const areas = m.areas.items;
+        tileClients(host, m.clients.items, m.desktop, m.areas.items);
+    }
+    fn tileClients(host: HWND, clients: []Client, desktop: u8, areas: []const Rect) void {
         for (areas, 0..) |area, index| {
             var n: i32 = 0;
-            for (m.clients.items) |c| {
-                if (c.visible(m.desktop) and c.frames[0] != null and monitors.nearest(areas, c.box.rect()) == index) n += 1;
+            for (clients) |c| {
+                if (c.visible(desktop) and c.frames[0] != null and monitors.nearest(areas, c.box.rect()) == index) n += 1;
             }
             var i: i32 = 0;
-            for (m.clients.items) |*c| {
-                if (!c.visible(m.desktop) or c.frames[0] == null or monitors.nearest(areas, c.box.rect()) != index) continue;
+            for (clients) |*c| {
+                if (!c.visible(desktop) or c.frames[0] == null or monitors.nearest(areas, c.box.rect()) != index) continue;
                 const r = area.tile(n, i) orelse break;
                 c.layout(host, .{ .x = r.left, .y = r.top, .w = r.right - r.left, .h = r.bottom - r.top });
                 i += 1;
@@ -1100,4 +1102,43 @@ test "respect original rio edge offset only until the pointer leaves the border"
     try std.testing.expectEqual(b, drag.rect(drag.anchor));
     try std.testing.expectEqual(503, drag.rect(.{ .x = 1158, .y = 434 }).w);
     try std.testing.expectEqual(568, drag.rect(drag.anchor).w);
+}
+
+test "rio tiles Win32 clients in separate work areas" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    // Supply work areas independently from the display driver. The
+    // second starts lower and ends above the first, leaving two gaps.
+    const areas = [_]Rect{
+        .{ .left = 0, .top = 0, .right = 320, .bottom = 360 },
+        .{ .left = 320, .top = 40, .right = 720, .bottom = 320 },
+    };
+    const instance = GetModuleHandleW(null) orelse return error.NoModule;
+    const host = CreateWindowExW(0x08000080, wide("STATIC"), wide(""), 0x80000000, 0, 0, 720, 360, null, null, instance, null) orelse return error.CreateWindow;
+    defer _ = DestroyWindow(host);
+    try std.testing.expect(shapeDesktop(host, &areas, monitors.bounds(&areas)));
+    const pid = GetCurrentProcessId();
+    const process = OpenProcess(0x100000, 0, pid) orelse return error.OpenTestProcess;
+    defer _ = CloseHandle(process);
+    var clients: [3]Client = @splat(.{ .pid = pid, .thread = GetCurrentThreadId(), .desktop = 0, .process = process });
+    defer for (&clients) |*c| {
+        c.destroyFrames();
+        if (c.hwnd) |h| _ = DestroyWindow(h);
+    };
+    for (&clients, [_]i32{ 30, 360, 540 }) |*c, x| {
+        c.hwnd = CreateWindowExW(0x08000080, wide("STATIC"), wide(""), 0x80000000, x, 60, 120, 90, null, null, instance, null) orelse return error.CreateWindow;
+        for (&c.frames) |*f| f.* = CreateWindowExW(0x08000080, wide("STATIC"), wide(""), 0x80000000, x, 60, 4, 4, null, null, instance, null) orelse return error.CreateWindow;
+        c.box = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        c.show(true);
+    }
+    Manager.tileClients(host, &clients, 0, &areas);
+    const expected = [_]Rect{
+        .{ .left = 5, .top = 5, .right = 315, .bottom = 355 },
+        .{ .left = 325, .top = 45, .right = 515, .bottom = 315 },
+        .{ .left = 525, .top = 45, .right = 715, .bottom = 315 },
+    };
+    for (clients, expected) |c, want| {
+        var rect: Rect = undefined;
+        if (GetWindowRect(c.hwnd.?, &rect) == 0) return error.LostClient;
+        try std.testing.expectEqual(want, rect);
+    }
 }

@@ -196,7 +196,8 @@ class Screen:
                     data.append(alpha)
             # Win32 pads 16px cursors to the system cursor size. Compare
             # visible pixels relative to the hotspot, ignoring empty margins.
-            if name in DRAG_CURSORS or name in ("aim", "box", "target", "menu-target", "menu-press", "nested-aim") or name.startswith("border-"):
+            visible = None
+            if name in DRAG_CURSORS or name in ("desktop", "first", "second", "inactive", "held", "released", "aim", "box", "target", "menu-target", "menu-press", "nested-aim") or name.startswith("border-"):
                 visible = [f"{x-cur.xhot} {y-cur.yhot} {cur.pixels[y*w+x]:08x}\n"
                            for y in range(h) for x in range(w) if cur.pixels[y*w+x] >> 24]
                 check(visible, f"Empty {name} cursor")
@@ -205,6 +206,8 @@ class Screen:
             png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header)
             png += png_chunk(b"IDAT", zlib.compress(data)) + png_chunk(b"IEND", b"")
             (self.output / ("cursor-" + name + ".png")).write_bytes(png)
+            if name in ("desktop", "first", "second", "inactive"):
+                return visible
             return cur.xhot, cur.yhot, png
         finally:
             self.x.XFree(raw)
@@ -416,7 +419,12 @@ def exercise(screen, rio, env, wine, font):
     time.sleep(2)
     check(proc.poll() is None, "rio exited on startup")
     screen.move(630, 110)
-    arrow = screen.pointer("desktop")
+    # devdraw bigarrow and rio bigarrow share pixels. The terminal's
+    # hotspot is (1,1), while the root arrow is anchored at (0,0).
+    arrow = []
+    for line in screen.pointer("desktop"):
+        x, y, pixel = line.split()
+        arrow.append(f"{int(x)-1} {int(y)-1} {pixel}\n")
     desktop = screen.snapshot("01-desktop")
     if grey:
         for x in range(8):
@@ -454,9 +462,13 @@ def exercise(screen, rio, env, wine, font):
         check_frame(shot, x, y, 570, 410, True)
         if i == 0:
             screen.escape()
+            screen.move(x + 210, y + 180)
+            screen.pointer("held")
             held = screen.snapshot("hold-on")
             check(held.color(x+2, y+120) == "000099", "Missing 9term hold border")
             screen.escape()
+            screen.move(x + 200, y + 180)
+            screen.pointer("released")
             check_frame(screen.snapshot("hold-off"), x, y, 570, 410, True)
             desktops(screen, shot, desktop)
             border_cursors(screen, x, y, 570, 410)

@@ -43,6 +43,10 @@ pub const Message = struct {
     }
     pub fn pack(m: Message, w: *Io.Writer) !void {
         try w.print("{s}\n{s}\n{s}\n{s}\n", .{ m.src, m.dst, m.wdir, m.kind });
+        try m.packAttrs(w);
+        try w.print("\n{d}\n{s}", .{ m.data.len, m.data });
+    }
+    pub fn packAttrs(m: Message, w: *Io.Writer) !void {
         for (m.attrs.items, 0..) |attr, i| {
             if (i > 0) try w.writeByte(' ');
             try w.print("{s}=", .{attr.name});
@@ -57,7 +61,6 @@ pub const Message = struct {
             }
             try w.writeByte('\'');
         }
-        try w.print("\n{d}\n{s}", .{ m.data.len, m.data });
     }
     pub fn unpack(a: Allocator, input: *Str) !Message {
         var fields: [6]Str = undefined;

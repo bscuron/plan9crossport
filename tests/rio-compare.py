@@ -58,7 +58,10 @@ def main():
     blocks = []
     pointer_differences = []
     gestures = []
-    pointers = [("aim", "New"), ("box", "Drawing"), ("target", "Select window")]
+    pointers = [("desktop", "Desktop"), ("first", "First terminal"),
+                ("second", "Second terminal"), ("inactive", "Inactive terminal"),
+                ("held", "Hold"), ("released", "Resume"),
+                ("aim", "New"), ("box", "Drawing"), ("target", "Select window")]
     pointers.extend([("menu-target", "Move over client"), ("menu-press", "Move press"),
                      ("nested-aim", "New over client"), ("08-nested-sweep", "Sweep over client"),
                      ("05-moving", "Border Move"), ("06-resizing", "Edge resize"),

@@ -430,9 +430,11 @@ enables Rio's extra desktop keys, including Q to exit.
   in `+Errors`. Window commands get `winid` and `samfile`. An argument chord also sets `acmeaddr`.
   Prefix a command with `>` to send the selection, `<` to replace the
   selection with command output, or `|` for both. For example, `|sort`
-  sorts the selected lines. If the file changes during a filter or the
-  command fails, output goes to `+Errors` and the selection stays intact.
-  Each command can capture up to 4 MiB each of standard output and errors.
+  sorts the selected lines. Direct `|` and `<` filters cut the selection and
+  insert output as it arrives. A failed command can leave partial or empty
+  output. Use `Undo` to restore the original selection. Editing the file
+  during the filter redirects later output to `+Errors`. With
+  `PLAN9PORT_EXTENSIONS=1`, filters wait for success before replacing text.
 - **Sessions.** Middle-click `Dump` to replace `$HOME/acme.dump`, or
   execute `Dump session` to choose a path. POSIX hangup also saves the
   default dump. Reload with `acme -l session`. The editor reloads clean files
@@ -1064,7 +1066,8 @@ terminal. Set `RIO_TEST_LIVE=1` to check client reflow during resize.
 The test verifies active frame colors,
 hides the third terminal, compares every exposed pixel and restores it.
 XFixes records the cursor separately. The test checks that hovering over
-active and inactive terminals keeps the desktop arrow and hotspot.
+active and inactive terminals uses devdraw’s arrow. The hotspot is one
+pixel inside both edges. On the desktop it sits at the corner.
 The last screenshots show an independent Notepad window before and
 after rio exits.
 
@@ -1109,7 +1112,7 @@ background and draw the new window entirely over the terminal. Before comparing
 Hide and restore, the reference test sets the third terminal’s X11 icon
 label to `9term` to match Windows and keep the temporary path and hostname
 out of the menu. Both tests capture the actual menu pixels. XFixes captures the
-New, drawing, selection, drag and eight directional border cursors separately. The comparison
+desktop, terminal, New, drawing, selection, drag and eight directional border cursors separately. The comparison
 checks visible pixels relative to each hotspot, ignoring transparent
 padding around the Win32 cursor. The Win32 smoke test checks the cursor
 handle separately.
