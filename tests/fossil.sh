@@ -94,6 +94,12 @@ wait "$pid" 2>/dev/null || :
 pid=
 "$nine" fossil/flchk -f -v image >out
 grep -q 'lost=0(0.0%)' out
+edit -c 'snap -d /snapshot/one' -c 'snap -s /active/work -d /snapshot/two' \
+    -c 'wstat /active/work/file - - - - 20' -c 'snap'
+if edit -c 'remove /snapshot/one/work/file' 2>/dev/null; then exit 1; fi
+"$nine" fossil/flchk -f -v image >out
+grep -qx 'checking epoch 4...' out
+grep -q 'lost=0(0.0%)' out
 "$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -rV' -c 'srv fsreopen' &
 pid=$!
 i=0
@@ -103,6 +109,10 @@ while ! test -S fsreopen; do
     sleep .05
 done
 "$nine" 9p read fsreopen/work/file >out
+test "$(wc -c <out)" -eq 20
+"$nine" 9p -A main read fsreopen/snapshot/one/work/file >out
+cmp payload out
+"$nine" 9p -A main read fsreopen/snapshot/two/file >out
 cmp payload out
 "$nine" 9p ls fsreopen/work/ >out
 test "$(cat out)" = file
