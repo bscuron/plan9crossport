@@ -107,6 +107,8 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
             raise RuntimeError(f"Unexpected STABS definitions {result.stdout!r}")
     (cwd / "box.exe").write_bytes(dwarf_fixture("<", pe=True))
     run(nine, ["acidtypes", "box.exe"], output=definitions.stdout.replace(b"box.o", b"box.exe"))
+    if windows:
+        run(nine, ["src", "-n", "box"], output=b"(executable)\n")
     (cwd / "anon.o").write_bytes(dwarf_fixture("<", b""))
     result = run(nine, ["acidtypes", "-p", "test", "anon.o"], output=None)
     if b"sizeoftest_2_ = 4;" not in result.stdout:

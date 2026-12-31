@@ -17,17 +17,26 @@ fn regular(io: Io, path: Str) bool {
     return st.kind == .file;
 }
 
+fn candidate(io: Io, a: Alloc, path: [:0]const u8) !?[:0]const u8 {
+    if (regular(io, path)) return path;
+    if (@import("builtin").os.tag == .windows and !std.ascii.endsWithIgnoreCase(path, ".exe")) {
+        const exe = try std.fmt.allocPrintSentinel(a, "{s}.exe", .{path}, 0);
+        if (regular(io, exe)) return exe;
+    }
+    return null;
+}
+
 fn find(io: Io, a: Alloc, env: *const Env, name: [:0]const u8) !?[:0]const u8 {
-    if (regular(io, name)) return name;
+    if (try candidate(io, a, name)) |path| return path;
     if (std.fs.path.dirname(name) != null) return null;
     if (env.get("PLAN9")) |root| {
         const path = try std.fs.path.joinZ(a, &.{ root, "bin", name });
-        if (regular(io, path)) return path;
+        if (try candidate(io, a, path)) |match| return match;
     }
     var dirs = std.mem.splitScalar(u8, env.get("PATH") orelse "", std.fs.path.delimiter);
     while (dirs.next()) |dir| {
         const path = try std.fs.path.joinZ(a, &.{ dir, name });
-        if (regular(io, path)) return path;
+        if (try candidate(io, a, path)) |match| return match;
     }
     return null;
 }
