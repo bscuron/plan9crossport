@@ -2275,7 +2275,7 @@ const View = struct {
         if (eq(cmd, "Newcol")) return v.addColumn();
         if (eq(cmd, "New")) {
             if (arg.len == 0) {
-                _ = try v.newWindow();
+                try v.addBuffer();
                 return;
             }
             const h = v.host;
@@ -2414,11 +2414,11 @@ const View = struct {
                 v.warning = @errorName(err);
                 return;
             };
-            v.activate(copy.id);
+            v.placeFile(copy, copy.column, null);
             return;
         }
         if (eq(cmd, "New")) {
-            _ = try v.newWindow();
+            try v.addBuffer();
             return;
         }
         if (eq(cmd, "Cut")) return v.key(24);
@@ -2622,8 +2622,7 @@ const View = struct {
             opened.indent = owner.indent;
             opened.tabstop = owner.tabstop;
         }
-        opened.column = column;
-        v.activate(opened.id);
+        v.placeFile(opened, column, source);
     }
     fn addressSeparator(raw: Str) ?usize {
         // Do not interpret the drive prefix of C:\file or C:/file as
@@ -2912,7 +2911,7 @@ const View = struct {
         var item = names.next();
         if (item == null and op == 'B') {
             v.selected = w.column;
-            _ = try v.newWindow();
+            try v.addBuffer();
             return;
         }
         while (true) {
@@ -3385,7 +3384,7 @@ const View = struct {
         v.header_sweep = null;
         if (v.tagging and v.header != null) return v.editEntry(null, k);
         const w = v.activeWindow() orelse {
-            if (k == 14) _ = try v.newWindow();
+            if (k == 14) try v.addBuffer();
             return;
         };
         v.warning = "";
@@ -3469,7 +3468,7 @@ const View = struct {
                 return;
             },
             14 => {
-                _ = try v.newWindow();
+                try v.addBuffer();
                 return;
             },
             16 => {
@@ -3652,21 +3651,75 @@ const View = struct {
             neighbour.weight += w.weight + 10 * v.headerHeight(0);
             v.columns[w.column] = neighbour.id;
         } else v.columns[w.column] = 0;
+        v.insertFile(w, to, y, null);
+        v.warpFile(to, w);
+    }
+    fn addBuffer(v: *View) !void {
+        const w = try v.host.create("");
+        v.placeFile(w, v.selected, null);
+    }
+    fn placeFile(v: *View, w: *Window, column: usize, source: ?*Window) void {
+        v.ncol = @max(v.ncol, column + 1);
+        v.insertFile(w, column, null, source);
+    }
+    fn usedLines(v: *View, member: *Window, body: draw.Rectangle) i32 {
+        var f = v.bodyFrame(member, body) catch return @divTrunc(draw.Dy(body), v.bodyFont(member).height);
+        defer f.deinit();
+        return @intCast(f.nlines);
+    }
+    fn insertFile(v: *View, w: *Window, to: usize, drop: ?i32, source: ?*Window) void {
         w.column = v.ncol; // omit it from the destination stack until the divider
         const dest = v.columnAt(to);
         if (v.host.get(v.columns[dest])) |old| old.zoom = .normal;
         const members = v.stack(to);
         if (members.len > 0) {
             var landing = members.windows[members.len - 1];
-            if (y >= v.bodyTop(to)) for (members.windows[0..members.len]) |member| {
-                if (y < v.slot(to, member).max.y) {
-                    landing = member;
-                    break;
+            var y = drop orelse -1;
+            // makenewwindow prefers a large blank area. Otherwise split
+            // the source window if it is close in size to the largest.
+            if (source) |src| {
+                var largest = landing;
+                var blank = landing;
+                var capacity: i32 = 0;
+                var spare: i32 = 0;
+                for (members.windows[0..members.len]) |member| {
+                    const rect = v.bodyArea(to, member);
+                    const rows = @divTrunc(draw.Dy(rect), v.bodyFont(member).height);
+                    const free = rows - v.usedLines(member, rect);
+                    if (rows >= capacity) {
+                        largest = member;
+                        capacity = rows;
+                    }
+                    if (free >= spare) {
+                        blank = member;
+                        spare = free;
+                    }
                 }
-            };
+                if (spare > 15 or (spare > 3 and spare > @divTrunc(capacity - 1, 2))) {
+                    landing = blank;
+                    y = v.bodyArea(to, blank).max.y;
+                } else {
+                    if (src.column == dest and draw.Dy(v.slot(to, src)) > @divTrunc(2 * draw.Dy(v.slot(to, largest)), 3)) largest = src;
+                    landing = largest;
+                    const rect = v.slot(to, landing);
+                    y = rect.min.y + @divTrunc(draw.Dy(rect), 2);
+                }
+            } else if (y >= v.bodyTop(to)) {
+                for (members.windows[0..members.len]) |member| {
+                    if (y < v.slot(to, member).max.y) {
+                        landing = member;
+                        break;
+                    }
+                }
+            }
             const r = v.slot(to, landing);
             const body = v.bodyArea(to, landing);
-            const divider = if (y < v.bodyTop(to)) body.min.y + @divTrunc(draw.Dy(body), 2) else y;
+            var divider = if (y < v.bodyTop(to)) body.min.y + @divTrunc(draw.Dy(body), 2) else y;
+            if (drop == null) {
+                // coladd gives the new window unused lines below the text.
+                const lines = v.usedLines(landing, body);
+                divider = @min(divider, if (lines == 0) r.min.y + v.font.height else body.min.y + lines * v.bodyFont(landing).height);
+            }
             v.measureStack(to, members);
             v.divideFiles(landing, w, r.min.y, r.max.y + dividerBefore(landing != members.windows[members.len - 1]), divider);
             // Only presentation order changes. File IDs, 9P references
@@ -3684,7 +3737,7 @@ const View = struct {
         } else w.weight = 1000;
         w.column = dest;
         v.activate(w.id);
-        v.warpFile(to, w);
+        if (draw.Dy(v.bodyArea(to, w)) < v.bodyFont(w).height) v.growFile(to, w, 1);
     }
     fn growFile(v: *View, i: usize, w: *Window, button: u32) void {
         w.zoom = .normal;
@@ -5362,6 +5415,37 @@ test "Acme square clicks grow, pack to tags and fill one column" {
     }
 }
 
+test "Acme New, Zerox and opening a file split just one pane" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const original = try v.newWindow();
+    for (0..50) |_| try original.doc.body.appendSlice(a, "a\n");
+    try v.paint();
+    try v.execute(original, "Zerox");
+    const first = try v.current();
+    try t.expectEqual(322, v.slot(0, first).min.y);
+    try v.execute(original, "Zerox");
+    const second = try v.current();
+    try t.expectEqual(460, v.slot(0, second).min.y);
+    try v.openPathFrom("src/acmefs.zig", original, 0, false);
+    try t.expectEqual(172, v.slot(0, try v.current()).min.y);
+    try t.expectEqual(322, v.slot(0, first).min.y);
+    try t.expectEqual(460, v.slot(0, second).min.y);
+    try v.addBuffer();
+    const empty = try v.current();
+    const start = v.slot(0, empty).min.y;
+    try v.addBuffer();
+    try t.expectEqual(start + font.height + 2, v.slot(0, try v.current()).min.y);
+    try t.expectEqual(0, draw.Dy(v.bodyArea(0, empty)));
+    try t.expectEqual(322, v.slot(0, first).min.y);
+}
+
 test "Acme crowded columns can grow a tag by taking the final line from a neighbour" {
     const t = std.testing;
     const a = t.allocator;
@@ -5861,7 +5945,10 @@ test "Acme root editout collects UTF-8 names until command and 9P writer finish"
     const name = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
     defer a.free(name);
     const w = try h.create(name);
-    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
     try h.beginCollection(w, 'B');
     try t.expectError(error.FilterInProgress, h.beginCollection(w, 'D'));
     try s.fids.put(a, 1, .{ .node = .{ .kind = .editout } });
@@ -6439,7 +6526,7 @@ test "Acme keyboard follows the pointer across text objects unless -b is set" {
     try t.expectEqualStrings("bc", second.doc.body.items);
     try v.mouse(.{ .buttons = 0, .x = 200, .y = 5, .time = 5 });
     try v.typeKey('r');
-    try t.expect(std.mem.startsWith(u8, h.headers[0].contents(0), "r"));
+    try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "r"));
 }
 
 test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
@@ -6477,7 +6564,6 @@ test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
     for (0..1025) |_| try w.history(&h, false);
     try t.expectEqualStrings("", w.doc.body.items);
 }
-
 
 test "Put confirms only the last observed disk version, accepts touches and recreates a removed file" {
     const t = std.testing;
