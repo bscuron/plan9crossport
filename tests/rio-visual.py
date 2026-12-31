@@ -202,6 +202,13 @@ class Screen:
         if preview:
             return shot
 
+    def escape(self):
+        code = self.x.XKeysymToKeycode(self.display, C.c_ulong(0xff1b))
+        for down in (1, 0):
+            self.xt.XTestFakeKeyEvent(self.display, code, down, C.c_ulong(10))
+        self.x.XSync(self.display, 0)
+        time.sleep(.45)
+
     def type(self, chars):
         self.x.XKeycodeToKeysym.restype = C.c_ulong
         shift = self.x.XKeysymToKeycode(self.display, C.c_ulong(0xffe1))
@@ -341,6 +348,11 @@ def exercise(screen, rio, env, wine, font):
         check(expanded, "rc list expansion failed in " + label + " terminal")
         check_frame(shot, x, y, 570, 410, True)
         if i == 0:
+            screen.escape()
+            held = screen.snapshot("hold-on")
+            check(held.color(x+2, y+120) == "000099", "Missing 9term hold border")
+            screen.escape()
+            check_frame(screen.snapshot("hold-off"), x, y, 570, 410, True)
             desktops(screen, shot, desktop)
     check_frame(shot, 40, 90, 570, 410, False)
     screen.move(245, 280)

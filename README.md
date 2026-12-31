@@ -381,6 +381,8 @@ Hold the right mouse button on the background or in the text area of a
 terminal opened by rio. Release over a menu item.
 Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
+Press Escape in 9term to hold typed input. The active frame turns dark
+blue. Press Escape again to send complete lines and resume normal input.
 The `-term` option sets a different command line. **Move**, **Reshape**, **Hide** and **Delete** first
 ask you to pick a window with the right button. Delete requests a normal
 application close. Restore a hidden window by choosing its title from the menu.
@@ -923,6 +925,11 @@ label to `9term` to match Windows and keep the temporary path and hostname
 out of the menu. Both tests capture the actual menu pixels. Hardware pointers
 are excluded from these images. The Win32 smoke test checks the cursor
 handle separately.
+
+Run `RIO_DRAG_CYCLES=20 sh tests/rio.sh` for 80 extra X11 frame drags.
+The test samples each side of the preview edge while the button is held,
+then verifies the final size and position. It also switches the X11
+`_9WM_HOLD_MODE` property and checks the resulting frame colors.
 
 For command tests alone run `python3 tests/windows.py zig-out/windows`.
 To exercise the same files on a Windows desktop, copy the installation
