@@ -282,6 +282,7 @@ const Manager = struct {
         defer m.a.free(cmd);
         var startup = std.mem.zeroes(win.STARTUPINFOW);
         startup.cb = @sizeOf(win.STARTUPINFOW);
+        startup.dwFlags = win.STARTF_FORCEOFFFEEDBACK;
         var p: win.PROCESS.INFORMATION = undefined;
         if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return error.CreateProcess;
         defer _ = CloseHandle(p.hThread);

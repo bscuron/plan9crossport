@@ -100,12 +100,13 @@ pub const Session = struct {
         defer api.DeleteProcThreadAttributeList(attributes.ptr);
         var startup = Startup{ .base = std.mem.zeroes(win.STARTUPINFOW), .attributes = attributes.ptr };
         startup.base.cb = @sizeOf(Startup);
+        startup.base.dwFlags = win.STARTF_FORCEOFFFEEDBACK;
         var handles = [_]Handle{ reader, writer };
         if (pipes) {
             for (handles) |h| if (api.SetHandleInformation(h, 1, 1) == 0) return error.PipeInheritance;
             const handle_list = 0x00020002;
             if (api.UpdateProcThreadAttribute(attributes.ptr, 0, handle_list, &handles, @sizeOf(@TypeOf(handles)), null, null) == 0) return error.AttachPipes;
-            startup.base.dwFlags = win.STARTF_USESTDHANDLES;
+            startup.base.dwFlags |= win.STARTF_USESTDHANDLES;
             startup.base.hStdInput = reader;
             startup.base.hStdOutput = writer;
             startup.base.hStdError = writer;
