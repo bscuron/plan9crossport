@@ -42,6 +42,10 @@ const Parser = struct {
     fn skip(p: *Parser) void {
         p.s = std.mem.trimStart(u8, p.s, " \t");
     }
+    fn finish(p: *Parser) !void {
+        p.skip();
+        if (p.s.len != 0) return error.Newline;
+    }
     fn num(p: *Parser, default: usize) !usize {
         if (!std.ascii.isDigit(p.peek())) return default;
         var n: usize = 0;
@@ -219,9 +223,11 @@ const Editor = struct {
                 e.saved_name = e.name;
             }
         } else {
-            if (cmd == 'e' and e.dirty()) return error.Changed;
             const stamp = Stamp.get(io, full);
-            const bytes = try cwd.readFileAlloc(io, full, e.a, .unlimited);
+            const bytes = cwd.readFileAlloc(io, full, e.a, .unlimited) catch |err| {
+                e.message("?can't open \"{s}\": {s}\n", .{ path, @import("metadata.zig").errorText(err) });
+                return;
+            };
             if (cmd == 'r') {
                 if (!e.quiet) e.message("#{d}\n", .{runeCount(bytes)});
                 try e.change(d, bytes);
@@ -239,6 +245,8 @@ const Editor = struct {
         }
     }
     fn regex(e: *Editor, p: *Parser, delim: u8) !re.Regex {
+        if (delim == 0) return error.PatternExpected;
+        if (e.owner) |m| return m.regex(p, delim);
         const pat = try p.field(e.a, delim, .pattern);
         if (pat.len != 0) e.last = pat;
         if (e.last.len == 0) return error.NoPattern;
@@ -398,10 +406,13 @@ const Editor = struct {
         const addr = try e.address(&p, initial);
         p.skip();
         const cmd = p.take();
+        const blank = std.ascii.isWhitespace(p.peek());
         p.skip();
         const d = addr orelse initial;
         const s = e.text[d.start..d.end];
-        if (addr != null and cmd == '!') return error.NoAddress;
+        if (addr != null and (std.mem.findScalar(u8, "!bBDefnquXY", cmd) != null or (cmd == 'c' and p.peek() == 'd'))) return error.NoAddress;
+        if (std.mem.findScalar(u8, "efrw", cmd) != null and p.s.len > 0 and !blank) return error.Blank;
+        if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
         switch (cmd) {
             0, 'p' => try e.out.writeAll(s),
@@ -421,7 +432,10 @@ const Editor = struct {
             'k' => e.mark = d,
             'd' => try e.change(d, ""),
             'a', 'i', 'c' => {
-                const value = try p.field(e.a, p.take(), .text);
+                const delim = p.take();
+                if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
+                const value = try p.field(e.a, delim, .text);
+                try p.finish();
                 try e.change(if (cmd == 'a') span(d.end, d.end) else if (cmd == 'i') span(d.start, d.start) else d, value);
             },
             'm', 't' => {
@@ -432,6 +446,7 @@ const Editor = struct {
                     break :blk try (e.owner orelse return error.Command).fileAddress(&p);
                 } else e;
                 const dest = (try target.address(&p, target.dot)) orelse if (quoted) target.dot else return error.MissingAddress;
+                try p.finish();
                 const to = dest.end;
                 const moving = cmd == 'm';
                 if (moving and target == e and to > d.start and to < d.end) return error.Overlap;
@@ -456,7 +471,10 @@ const Editor = struct {
             },
             '=' => {
                 if (e.quiet) return;
-                if (p.peek() != '#') {
+                const chars = p.peek() == '#';
+                if (chars) _ = p.take();
+                try p.finish();
+                if (!chars) {
                     const first = std.mem.countScalar(u8, e.text[0..d.start], '\n') + 1;
                     const last = first + std.mem.countScalar(u8, s, '\n') - @as(usize, @intFromBool(std.mem.endsWith(u8, s, "\n")));
                     e.message("{d}", .{first});
@@ -473,10 +491,12 @@ const Editor = struct {
                 const forward = p.peek() == '-';
                 if (forward) _ = p.take();
                 p.skip();
-                try e.undo(forward, try p.num(1));
+                const count = try p.num(1);
+                try p.finish();
+                try e.undo(forward, count);
             },
             'g', 'v', 'x', 'y', 's' => {
-                if (cmd == 'x' and (p.peek() == 0 or script[script.len - p.s.len - 1] == ' ' or script[script.len - p.s.len - 1] == '\t')) {
+                if (cmd == 'x' and (p.peek() == 0 or blank)) {
                     var pos = d.start;
                     while (pos < d.end) {
                         const stop = @min(d.end, endLine(e.text, pos));
@@ -487,6 +507,7 @@ const Editor = struct {
                 }
                 const nth = if (cmd == 's') try p.num(1) else 1;
                 const delim = p.take();
+                if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
                 var r = try e.regex(&p, delim);
                 defer r.deinit();
                 if (cmd == 'g' or cmd == 'v') {
@@ -494,6 +515,11 @@ const Editor = struct {
                     return;
                 }
                 const replacement = if (cmd == 's') try p.field(e.a, delim, .replace) else "";
+                const global = p.peek() == 'g';
+                if (cmd == 's') {
+                    if (global) _ = p.take();
+                    try p.finish();
+                }
                 var pos: usize = 0;
                 var prev: usize = 0;
                 var n: usize = 0;
@@ -510,7 +536,7 @@ const Editor = struct {
                             var value = Io.Writer.Allocating.init(e.a);
                             try m.substitute(s, replacement, &value.writer);
                             try e.change(hit, value.written());
-                            if (p.peek() != 'g') break;
+                            if (!global) break;
                         }
                     } else try e.execute(p.s, if (cmd == 'x') hit else span(d.start + prev, hit.start), depth + 1);
                     prev = h.end;
@@ -519,11 +545,19 @@ const Editor = struct {
                 if (cmd == 's' and n >= nth) e.substitution = d;
                 if (cmd == 's' and n < nth and depth == 0) return error.Substitution;
             },
-            else => return error.Command,
+            else => {
+                if (e.owner == null) return error.Command;
+                e.message("?unknown command `{c}'\n", .{cmd});
+            },
         }
+    }
+    fn badDelimiter(e: *Editor, delim: u8) !void {
+        if (e.owner == null) return error.Delimiter;
+        e.message("?bad delimiter `{c}'\n", .{delim});
     }
     fn command(e: *Editor, script: Str) !void {
         const old = e.dot;
+        errdefer e.dot = old;
         e.changes.clearRetainingCapacity();
         e.substitution = null;
         e.transfer_dot = null;
@@ -550,7 +584,7 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
         switch (address.take()) {
             ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
             '/', '?' => |delim| _ = try address.field(a, delim, .pattern),
-            '!', '|', '<', '>' => return line,
+            '!', '|', '<', '>', 'e', 'f', 'r', 'w', 'b', 'B', 'D' => return line,
             else => break,
         }
     }
@@ -590,6 +624,14 @@ const Menu = struct {
     scratch: Alloc,
     files: std.ArrayList(*Editor) = .empty,
     current: ?*Editor = null,
+    last_pattern: Str = "",
+    fn regex(m: *Menu, p: *Parser, delim: u8) !re.Regex {
+        if (delim == 0) return error.PatternExpected;
+        const pattern = try p.field(m.a, delim, .pattern);
+        if (pattern.len != 0) m.last_pattern = pattern;
+        if (m.last_pattern.len == 0) return error.NoPattern;
+        return re.compile(m.scratch, m.last_pattern, .{});
+    }
     fn fullPath(m: *Menu, name: Str) !Str {
         if (m.shell.dir) |dir| return std.fs.path.resolve(m.a, &.{ dir, name });
         return name;
@@ -740,8 +782,7 @@ const Menu = struct {
         if (target.loaded) m.display(target) else m.load(target);
     }
     fn fileAddress(m: *Menu, p: *Parser) !*Editor {
-        const pat = try p.field(m.a, '"', .pattern);
-        var filter = try re.compile(m.scratch, pat, .{});
+        var filter = try m.regex(p, '"');
         defer filter.deinit();
         var found: ?*Editor = null;
         for (m.files.items) |e| if (try m.matches(e, &filter)) {
@@ -761,7 +802,10 @@ const Menu = struct {
         const op = line[0];
         const arg = std.mem.trim(u8, line[1..], " \t");
         switch (op) {
-            'n' => for (m.files.items) |e| m.display(e),
+            'n' => {
+                if (arg.len != 0) return error.Newline;
+                for (m.files.items) |e| m.display(e);
+            },
             '"' => {
                 var p = Parser{ .s = line[1..] };
                 const target = try m.fileAddress(&p);
@@ -774,7 +818,7 @@ const Menu = struct {
             },
             'X', 'Y' => {
                 var p = Parser{ .s = arg };
-                var filter = if (line.len > 1 and !std.ascii.isWhitespace(line[1])) try re.compile(m.scratch, try p.field(m.a, p.take(), .pattern), .{}) else null;
+                var filter = if (op == 'Y' or (line.len > 1 and !std.ascii.isWhitespace(line[1]))) try m.regex(&p, p.take()) else null;
                 defer if (filter) |*r| r.deinit();
                 p.skip();
                 for (m.files.items) |e| {
@@ -787,6 +831,27 @@ const Menu = struct {
         }
     }
 };
+fn commandError(err: anyerror) Str {
+    return switch (err) {
+        error.Substitution => "substitution",
+        error.NoPattern => "pattern",
+        error.PatternExpected => "pattern expected",
+        error.Newline => "newline expected",
+        error.Address => "address range",
+        error.NoAddress => "command takes no address",
+        error.Order => "addresses out of order",
+        error.Overlap => "addresses overlap",
+        error.MissingAddress => "address",
+        error.Search => "search",
+        error.NoFile => "no current file",
+        error.Blank => "blank expected",
+        error.ManyFiles => "non-unique match for \"\"",
+        error.FileSearch => "file search",
+        error.NoName => "no file name",
+        error.Command => "command",
+        else => @errorName(err),
+    };
+}
 fn usage() u8 {
     std.debug.print("usage: ssam [-n] [-e script] [-f sfile] [ file ... ]\n", .{});
     return 1;
@@ -857,22 +922,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
             continue;
         }
         (if (stream) e.command(line) else menu.command(line)) catch |err| {
-            if (!stream) std.debug.print("?{s}\n", .{@as(Str, switch (err) {
-                error.Substitution => "substitution",
-                error.Address => "address range",
-                error.NoAddress => "command takes no address",
-                error.Order => "addresses out of order",
-                error.Overlap => "addresses overlap",
-                error.MissingAddress => "address",
-                error.Search => "search",
-                error.NoFile => "no current file",
-                error.Blank => "blank expected",
-                error.ManyFiles => "non-unique match for \"\"",
-                error.FileSearch => "file search",
-                error.Changed => "changes to file",
-                error.NoName => "no file name",
-                else => "command",
-            })});
+            if (!stream) std.debug.print("?{s}\n", .{commandError(err)});
             continue;
         };
         try out.flush();
@@ -1026,7 +1076,7 @@ const Terminal = struct {
         t.warned = false;
         const old = t.menu.current;
         t.menu.command(if (script.len == 0) "+p" else script) catch |err| {
-            try t.log.writer.print("?{s}\n", .{@errorName(err)});
+            try t.log.writer.print("?{s}\n", .{commandError(err)});
         };
         if (old != t.menu.current) t.origin = 0;
         if (t.menu.current) |e| try t.reveal(e);
@@ -1152,7 +1202,7 @@ const Terminal = struct {
             },
             26, kb.Kcmd + 'z', 25, kb.Kcmd + 'y', 19, kb.Kcmd + 's' => {
                 t.typing = null;
-                t.menu.command(if (k == 26 or k == kb.Kcmd + 'z') "u" else if (k == 25 or k == kb.Kcmd + 'y') "u-1" else "w") catch |err| try t.log.writer.print("?{s}\n", .{@errorName(err)});
+                t.menu.command(if (k == 26 or k == kb.Kcmd + 'z') "u" else if (k == 25 or k == kb.Kcmd + 'y') "u-1" else "w") catch |err| try t.log.writer.print("?{s}\n", .{commandError(err)});
             },
             kb.Kpgup, kb.Kpgdown => {
                 t.typing = null;
@@ -1663,4 +1713,19 @@ test "sam quoted transfers preserve Unicode and grouped undo across both files" 
     try t.expectEqualStrings("αβ\nγ\n", first.text);
     try t.expectError(error.Overlap, menu.command("1m#1"));
     try t.expectError(error.FileSearch, menu.command("1t\"no-file\"$"));
+}
+
+test "sam rejects trailing text before changing the addressed range" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    var e = Editor{ .text = "first\nsecond\n", .dot = span(6, 13), .a = arena.allocator(), .scratch = t.allocator, .out = &out.writer };
+    for ([_]Str{ "1d extra", "1pfoo", "1c/edit/other", "1s/i/x/other", "1kfoo", "1t$x" }) |invalid| {
+        try t.expectError(error.Newline, e.command(invalid));
+        try t.expectEqualStrings("first\nsecond\n", e.text);
+        try t.expectEqual(span(6, 13), e.dot);
+    }
+    try t.expectEqual(0, e.history.items.len);
+    try t.expectEqualStrings("", out.written());
 }
