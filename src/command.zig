@@ -240,6 +240,7 @@ pub const Command = enum {
     ppm,
     png,
     snarfer,
+    xshove,
     win,
     @"9term",
     paint,
