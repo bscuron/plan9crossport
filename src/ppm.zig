@@ -99,6 +99,7 @@ const Parser = struct {
     }
 };
 pub const Options = struct {
+    ycbcr: bool = false,
     indexed: bool = false,
     chan: u32 = d.CMAP8,
     force_rgb: bool = false,
@@ -162,6 +163,38 @@ const Samples = struct {
         return rgb;
     }
 };
+// Plan 9 jpg does error diffusion in YCbCr by default. Match rgbycc.c
+// by comparing the lower corner of each quantized cell in RGB space.
+fn floatColor(index: u8) [3]f64 {
+    const rgb = d.cmap2rgb(index);
+    return .{ @floatFromInt(rgb >> 16), @floatFromInt((rgb >> 8) & 255), @floatFromInt(rgb & 255) };
+}
+fn ycc(index: u8) u32 {
+    const rgb = floatColor(index);
+    const y = 0.587 * rgb[1] + 0.114 * rgb[2] + 0.299 * rgb[0];
+    const cb = (rgb[2] - y) / 1.772 + 128;
+    const cr = (rgb[0] - y) / 1.402 + 128;
+    return (@as(u32, @intFromFloat(y)) << 16) | (@as(u32, @intFromFloat(cb)) << 8) | @as(u32, @intFromFloat(cr));
+}
+fn nearestYcc(scaled: [3]u8) u8 {
+    const y: f32 = @floatFromInt(scaled[0] - 8);
+    const cb = @as(f32, @floatFromInt(scaled[1])) - 136;
+    const cr = @as(f32, @floatFromInt(scaled[2])) - 136;
+    const rgb = [3]f64{ y + 1.402 * cr, y - 0.34414 * cb - 0.71414 * cr, y + 1.772 * cb };
+    var best: f64 = std.math.inf(f64);
+    var choice: u8 = 0;
+    for (0..256) |i| {
+        const c = floatColor(@intCast(i));
+        if (y == 240 and 0.587 * c[1] + 0.114 * c[2] + 0.299 * c[0] < 240) continue;
+        var delta: f64 = 0;
+        for (rgb, c) |x, v| delta += (x - v) * (x - v);
+        if (delta < best) {
+            best = delta;
+            choice = @intCast(i);
+        }
+    }
+    return choice;
+}
 pub fn convert(a: Alloc, width: u32, height: u32, grey: bool, opt: Options, source: anytype) !mem.Image {
     const chan = if (grey and !opt.force_rgb and opt.chan == d.RGB24) d.GREY8 else opt.chan;
     var im = try mem.Image.init(a, d.Rect(0, 0, @intCast(width), @intCast(height)), chan);
@@ -186,10 +219,10 @@ pub fn convert(a: Alloc, width: u32, height: u32, grey: bool, opt: Options, sour
                         scaled[i] = @intCast((clamped & 240) + 8);
                     }
                     const key = (@as(usize, scaled[0] >> 4) << 8) | (scaled[1] & 240) | (scaled[2] >> 4);
-                    const idx = palette[key] orelse d.rgb2cmap(scaled[0], scaled[1], scaled[2]);
+                    const idx = palette[key] orelse if (opt.ycbcr) nearestYcc(scaled) else d.rgb2cmap(scaled[0], scaled[1], scaled[2]);
                     palette[key] = idx;
                     if (errors.len != 0) {
-                        const color = d.cmap2rgb(idx);
+                        const color = if (opt.ycbcr) ycc(idx) else d.cmap2rgb(idx);
                         for (0..3) |i| {
                             const delta = rgb[i] - @as(i32, @intCast((color >> @intCast(16 - 8 * i)) & 255));
                             const t = (3 * delta) >> 4;
@@ -208,6 +241,10 @@ pub fn convert(a: Alloc, width: u32, height: u32, grey: bool, opt: Options, sour
     return im;
 }
 fn ppmUsage(format: Format) u8 {
+    if (format == .jpg) {
+        std.debug.print("usage: jpg -39cdefFkJrtv -W winsize [file.jpg ...]\n", .{});
+        return 1;
+    }
     if (format == .gif) {
         std.debug.print("usage: gif -39cdektv -W winsize [file.gif ...]\n", .{});
         return 1;
@@ -223,12 +260,15 @@ fn ppmUsage(format: Format) u8 {
     std.debug.print("usage: ppm -39cdektv -W winsize [file.ppm ...]\n", .{});
     return 1;
 }
-pub const Format = enum { ppm, png, bmp, gif, yuv };
+pub const Format = enum { ppm, png, bmp, gif, yuv, jpg };
 pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opt = Options{ .indexed = format == .gif };
     var raw = false;
     var compressed = false;
+    var direct = false;
+    var fields = false;
+    var decode_only = false;
     var quiet = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const flags = args[0][1..];
@@ -246,11 +286,18 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
                 opt.chan = d.RGB24;
                 if (c == '3') opt.force_rgb = true;
             },
-            'r', 'D' => if (format != .png) return ppmUsage(format),
+            'D' => if (format != .png) return ppmUsage(format),
+            'r', 'y' => {
+                if (format == .jpg) direct = c == 'r' else if (format != .png or c != 'r') return ppmUsage(format);
+            },
+            'f', 'J' => {
+                if (format != .jpg) return ppmUsage(format);
+                if (c == 'f') fields = true else decode_only = true;
+            },
             else => return ppmUsage(format),
         };
     }
-    if (!raw and !compressed and !quiet) return error.DisplayUnavailable;
+    if (!raw and !compressed and !quiet and !decode_only) return error.DisplayUnavailable;
     for (0..@max(1, args.len)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
         defer if (args.len != 0) file.close(io);
@@ -261,14 +308,16 @@ pub fn run(format: Format, io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
         var im = switch (format) {
             .ppm => try read(a, data, opt),
             .png => try @import("png.zig").read(a, data, opt),
+            .jpg => try @import("jpeg.zig").read(a, data, opt, .{ .direct = direct, .fields = fields, .legacy = true }),
             .yuv => try @import("yuv.zig").read(a, data, opt),
             .bmp => try @import("bmp.zig").read(a, data, opt),
             .gif => try @import("gif.zig").read(a, data, opt, if (args.len == 0) "<stdin>" else args[i]),
         };
         defer im.deinit();
+        if (decode_only) continue;
         if (raw) {
             var desc: [8]u8 = undefined;
-            try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
+            try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif or format == .jpg) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
             try out.writeAll(im.data);
         } else if (compressed) try mem.writememimage(im, out);
         if (raw or compressed) {

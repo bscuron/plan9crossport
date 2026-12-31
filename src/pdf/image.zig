@@ -35,7 +35,23 @@ pub fn paint(p: anytype, obj: pdf.Object) !void {
     const space = p.doc.resolve(get(meta, "/ColorSpace"));
     const samples: usize = if (mask or eq(space, "/DeviceGray")) 1 else if (eq(space, "/DeviceRGB")) 3 else if (eq(space, "/DeviceCMYK")) 4 else return error.UnsupportedColorSpace;
     const stride = (width * samples * bits + 7) / 8;
-    const data = try obj.contents(p.a);
+    var filter = get(meta, "/Filter");
+    if (pdf.starts(filter, "[")) {
+        var filters = pdf.Lexer.array(filter);
+        filter = filters.next() orelse "";
+        if (filters.next() != null) return error.UnsupportedFilter;
+    }
+    var image: ?@import("../memdraw.zig").Image = null;
+    defer if (image) |*im| im.deinit();
+    const data = if (eq(filter, "/DCTDecode") or eq(filter, "/DCT")) blk: {
+        if (bits != 8 or samples == 4) return error.UnsupportedColorSpace;
+        image = try @import("../jpeg.zig").read(p.a, obj.stream orelse return error.MissingStream, .{ .chan = if (samples == 1) draw.GREY8 else draw.RGB24, .force_rgb = true }, .{});
+        if (draw.Dx(image.?.r) != width or draw.Dy(image.?.r) != height) return error.InvalidImageSize;
+        // Native RGB24 stores blue first. PDF's color sample order is RGB.
+        const pixels = image.?.data;
+        if (samples == 3) for (0..pixels.len / 3) |i| std.mem.swap(u8, &pixels[i * 3], &pixels[i * 3 + 2]);
+        break :blk pixels;
+    } else try obj.contents(p.a);
     if (data.len / stride < height) return error.TruncatedImage;
     const raster = p.raster;
     const scale = real(raster.dpi) / 72;
