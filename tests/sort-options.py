@@ -1,5 +1,6 @@
 """Compare sort option diagnostics, combinations and field boundaries."""
 import os
+import random
 from pathlib import Path
 import subprocess
 import tempfile
@@ -42,3 +43,14 @@ for options in (
     ["-ng"], ["-k1,"], ["-l100"], ["-t:", "-k2,2"],
 ):
     check("-v", *options, data="Åæ 2\nZy 3\n-0.04 apple\n2e3 may\nmar 5\n".encode())
+
+# Run counts just before and after the ten-way merge boundary, including
+# more than one pass. Duplicate-selected keys expose cursor ordering.
+with tempfile.TemporaryDirectory() as tmp:
+    for size in (2, 10, 11, 20, 21, 48, 101, 210):
+        rng = random.Random(125)
+        source = "".join(f"{rng.randrange(7)} item{i:04d}\n" for i in range(size)).encode()
+        for options in (["-l1"], ["-l2", "-u", "-k1,1"], ["-l1", "-u", "-k1,1"],
+                        ["-l3", "-r"], ["-v", "-l2", "-k1,1", "-u"]):
+            check("-T", tmp, *options, data=source)
+            assert not list(Path(tmp).iterdir())

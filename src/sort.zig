@@ -439,12 +439,17 @@ const Line = struct {
     }
 };
 
+const Extent = struct { start: u64, end: u64 };
+const merge_width = 10;
 const Run = struct {
-    start: u64,
     end: u64,
     reader: Io.File.Reader = undefined,
     arena: std.heap.ArenaAllocator = undefined,
     head: ?Line = null,
+
+    fn less(_: void, l: *Run, r: *Run) bool {
+        return Line.less({}, l.head.?, r.head.?);
+    }
 
     fn advance(r: *Run, o: *const Options) !void {
         _ = r.arena.reset(.retain_capacity);
@@ -460,7 +465,7 @@ const Sorter = struct {
     o: *const Options,
     arena: std.heap.ArenaAllocator,
     lines: std.ArrayList(Line) = .empty,
-    runs: std.ArrayList(Run) = .empty,
+    runs: std.ArrayList(Extent) = .empty,
     temp: ?Io.File = null,
     path: Str = undefined,
 
@@ -497,28 +502,50 @@ const Sorter = struct {
         _ = s.arena.reset(.retain_capacity);
     }
 
+    // As in sort.c, merge the earliest ten runs and enqueue their
+    // result at the end until all remaining runs fit in one pass. The
+    // queue holds only file extents, keeping cursor memory bounded.
     fn merge(s: *Sorter, out: *Io.Writer) !void {
-        const runs = s.runs.items;
-        const buffers = try s.alloc.alloc([4096]u8, runs.len);
-        defer s.alloc.free(buffers);
+        var first: usize = 0;
+        while (s.runs.items.len - first > merge_width) : (first += merge_width) {
+            const start = s.runs.getLast().end;
+            var buf: [16384]u8 = undefined;
+            var writer = s.temp.?.writer(s.io, &buf);
+            try writer.seekTo(start);
+            try s.mergeBatch(s.runs.items[first..][0..merge_width], &writer.interface);
+            try writer.interface.flush();
+            try s.runs.append(s.alloc, .{ .start = start, .end = writer.logicalPos() });
+        }
+        try s.mergeBatch(s.runs.items[first..], out);
+    }
+
+    fn mergeBatch(s: *Sorter, ranges: []const Extent, out: *Io.Writer) !void {
+        var buffers: [merge_width][4096]u8 = undefined;
+        var runs: [merge_width]Run = undefined;
+        var order: [merge_width]*Run = undefined;
         var ready: usize = 0;
+        var count: usize = 0;
         defer for (runs[0..ready]) |*r| r.arena.deinit();
-        for (runs, buffers) |*r, *buf| {
-            r.reader = s.temp.?.reader(s.io, buf);
-            r.arena = std.heap.ArenaAllocator.init(s.alloc);
+        for (ranges, 0..) |range, i| {
+            const r = &runs[i];
+            r.* = .{
+                .end = range.end,
+                .reader = s.temp.?.reader(s.io, &buffers[i]),
+                .arena = std.heap.ArenaAllocator.init(s.alloc),
+            };
             ready += 1;
-            try r.reader.seekTo(r.start);
+            try r.reader.seekTo(range.start);
             try r.advance(s.o);
+            if (r.head != null) {
+                order[count] = r;
+                count += 1;
+            }
         }
         var last: List = .empty;
         defer last.deinit(s.alloc);
-        while (true) {
-            var best: ?*Run = null;
-            for (runs) |*r| {
-                const line = r.head orelse continue;
-                if (best == null or Line.less({}, line, best.?.head.?)) best = r;
-            }
-            const r = best orelse break;
+        while (count != 0) {
+            std.mem.sort(*Run, order[0..count], {}, Run.less);
+            const r = order[0];
             const line = r.head.?;
             if (!s.o.unique or !std.mem.eql(u8, line.key, last.items)) {
                 try line.write(out);
@@ -528,6 +555,12 @@ const Sorter = struct {
                 }
             }
             try r.advance(s.o);
+            if (r.head == null) {
+                // The reference replaces the exhausted head with the last
+                // cursor. This order matters when -u suppresses equal keys.
+                count -= 1;
+                order[0] = order[count];
+            }
         }
     }
 
@@ -535,7 +568,10 @@ const Sorter = struct {
         var prev: List = .empty;
         defer prev.deinit(s.alloc);
         while (true) {
-            if (!s.o.check and s.lines.items.len >= s.o.limit) try s.spill();
+            if (!s.o.check and s.lines.items.len >= s.o.limit) {
+                _ = r.peekByte() catch |err| if (err == error.EndOfStream) break else return err;
+                try s.spill();
+            }
             const line = try Line.read(r, s.arena.allocator(), s.o) orelse break;
             if (!s.o.check) {
                 try s.lines.append(s.alloc, line);
@@ -631,5 +667,5 @@ test "sort external merge suppresses duplicate selected keys across runs" {
     var buf: [256]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     try s.output(&w);
-    try std.testing.expectEqualStrings("a:-1\ny:2\nx:21\n", w.buffered());
+    try std.testing.expectEqualStrings("a:-1\nz:2\nx:21\n", w.buffered());
 }
