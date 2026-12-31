@@ -183,3 +183,99 @@ test "smugfs control file indentation and first matching name" {
     try t.expectEqualStrings("{\n    \"Album\" : {\n        \"Title\" : \"sun\",\n    },\n}\n", out.buffered());
     try t.expectError(error.SyntaxError, parse(t.allocator, "{} extra"));
 }
+
+/// Owns parsed replies keyed by the complete request. Returned values are
+/// borrowed until the corresponding entry is evicted, flushed or replaced.
+pub const ReplyCache = struct {
+    const Entry = struct {
+        node: std.DoublyLinkedList.Node = .{},
+        request: Str,
+        reply: std.json.Parsed(Value),
+    };
+
+    allocator: Alloc,
+    limit: usize = 1000,
+    entries: std.StringHashMapUnmanaged(*Entry) = .empty,
+    recent: std.DoublyLinkedList = .{},
+
+    pub fn deinit(self: *ReplyCache) void {
+        self.flush(null);
+        self.entries.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn touch(self: *ReplyCache, entry: *Entry) void {
+        self.recent.remove(&entry.node);
+        self.recent.prepend(&entry.node);
+    }
+
+    pub fn get(self: *ReplyCache, request: Str) ?Value {
+        const entry = self.entries.get(request) orelse return null;
+        self.touch(entry);
+        return entry.reply.value;
+    }
+
+    pub fn put(self: *ReplyCache, request: Str, bytes: Str) !void {
+        if (self.limit == 0) return;
+        const a = self.allocator;
+        const reply = try parse(a, bytes);
+        errdefer reply.deinit();
+        if (self.entries.get(request)) |entry| {
+            self.touch(entry);
+            entry.reply.deinit();
+            entry.reply = reply;
+            return;
+        }
+        const key = try a.dupe(u8, request);
+        errdefer a.free(key);
+        const entry = try a.create(Entry);
+        errdefer a.destroy(entry);
+        entry.* = .{ .request = key, .reply = reply };
+        try self.entries.put(a, key, entry);
+        self.recent.prepend(&entry.node);
+        while (self.entries.count() > self.limit) self.discard(@fieldParentPtr("node", self.recent.last.?));
+    }
+
+    fn discard(self: *ReplyCache, entry: *Entry) void {
+        self.recent.remove(&entry.node);
+        _ = self.entries.remove(entry.request);
+        entry.reply.deinit();
+        self.allocator.free(entry.request);
+        self.allocator.destroy(entry);
+    }
+
+    pub fn flush(self: *ReplyCache, substring: ?Str) void {
+        var node = self.recent.first;
+        while (node) |n| {
+            node = n.next;
+            const entry: *Entry = @fieldParentPtr("node", n);
+            if (substring == null or std.mem.indexOf(u8, entry.request, substring.?) != null) self.discard(entry);
+        }
+    }
+};
+
+test "smugfs reply cache owns input, promotes hits and invalidates matching requests" {
+    const t = std.testing;
+    var cache: ReplyCache = .{ .allocator = t.allocator, .limit = 3 };
+    defer cache.deinit();
+    var key = "albums.get&Id=1".*;
+    var bytes = "{\"name\":\"sun\"}".*;
+    try cache.put(&key, &bytes);
+    @memset(&key, 'x');
+    @memset(&bytes, 'x');
+    try cache.put("images.get&Id=2", "[]");
+    try cache.put("albums.get&Id=3", "[]");
+    try t.expectEqualStrings("sun", string(cache.get("albums.get&Id=1").?, "name").?);
+    try cache.put("images.get&Id=4", "[]");
+    try t.expect(cache.get("images.get&Id=2") == null);
+    try cache.put("images.get&Id=4", "42");
+    try t.expectError(error.UnexpectedEndOfInput, cache.put("images.get&Id=4", "["));
+    cache.flush("get&Id=1");
+    try t.expect(cache.get("albums.get&Id=1") == null);
+    try t.expect(cache.get("albums.get&Id=3") != null);
+    cache.flush("albums.get&");
+    try t.expectEqual(1, cache.entries.count());
+    try t.expectEqual(42, cache.get("images.get&Id=4").?.integer);
+    cache.flush(null);
+    try t.expectEqual(0, cache.entries.count());
+}
