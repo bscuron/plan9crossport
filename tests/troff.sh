@@ -117,3 +117,21 @@ for name in lex fmt paint label; do
     "$(dirname "$nine")/troff" -N -man "$page" >"$tmp/have"
     cmp "$tmp/want" "$tmp/have"
 done
+cat >"$tmp/in" <<'ROFF'
+.ha 0
+.hy 1
+.ll 16m
+.na
+short wonderful flower alphabet example backspaces
+apply education discussion partition mapping
+.br
+.ht 10
+short wonderful flower alphabet example backspaces
+apply education discussion partition mapping
+.br
+.ht 9999
+short wonderful flower alphabet example backspaces
+apply education discussion partition mapping
+ROFF
+compare nroff
+compare troff
