@@ -8,6 +8,7 @@ pub const Text = struct { value: Str, just: enum { left, center, right } = .cent
 pub const Object = struct {
     kind: Kind,
     center: P = .{},
+    exit: P = .{},
     size: P = .{},
     path: []P = &.{},
     labels: []const Text = &.{},
@@ -287,8 +288,6 @@ pub const Layout = struct {
         var delta = P{};
         var has = false;
         var cw = false;
-        var chop: [2]f64 = @splat(0);
-        var chopped = false;
         while (!ends(l.peek())) {
             const w = l.take();
             if (quoted(w)) {
@@ -318,12 +317,10 @@ pub const Layout = struct {
                 }
             } else if (eq(w, "dotted") or eq(w, "dashed") or eq(w, "dot") or eq(w, "dash")) {
                 o.dot = w[1] == 'o';
-                o.dash = try self.optional(l, self.get("dashwid"));
+                o.dash = @as(f32, @floatCast(try self.optional(l, self.get("dashwid"))));
             } else if (eq(w, "fill")) o.fill = try self.optional(l, self.get("fillval")) else if (eq(w, "invis") or eq(w, "invisible")) o.invis = true else if (eq(w, "->")) o.heads |= 2 else if (eq(w, "<-")) o.heads |= 1 else if (eq(w, "<->")) o.heads = 3 else if (eq(w, "cw")) cw = true else if (eq(w, "ccw")) cw = false else if (eq(w, "chop")) {
-                const n = try self.optional(l, self.get("circlerad"));
-                if (!chopped) chop[0] = n;
-                chop[1] = n;
-                chopped = true;
+                // The pinned linegen reads chop amounts but leaves its chop counter zero.
+                _ = try self.optional(l, self.get("circlerad"));
             } else if (eq(w, "then") or eq(w, "by") or eq(w, "to")) {
                 if (has) {
                     try steps.append(self.a, delta);
@@ -357,13 +354,6 @@ pub const Layout = struct {
             o.path[0] = start;
             for (steps.items, 0..) |step, i| o.path[i + 1] = o.path[i].add(step);
             const last = o.path.len - 1;
-            if (chopped) {
-                for ([_]usize{ 0, last }, [_]usize{ 1, last - 1 }, chop) |i, j, n| {
-                    const d = o.path[j].sub(o.path[i]);
-                    const len = dist(d);
-                    if (len > 0) o.path[i] = o.path[i].add(d.mul(n / len));
-                }
-            }
             self.pos = o.path[last];
             o.center = o.path[0].midpoint(self.pos);
             o.size = self.pos.sub(o.path[0]);
@@ -399,6 +389,7 @@ pub const Layout = struct {
                 }
             }
         }
+        o.exit = self.pos;
         try self.finish(o, name);
     }
     pub fn parse(self: *Layout, l: *Lexer, level: usize) anyerror!void {
@@ -476,7 +467,7 @@ test "named corners, relative positions, directed segments and chop" {
     defer arena.deinit();
     var vars = Variables{};
     var layout = Layout{ .a = arena.allocator(), .vars = &vars };
-    var l = Lexer{ .rest = "A: box; B: box at A+(1,1); arrow from A.e to B.s; line right 1 then down 1" };
+    var l = Lexer{ .rest = "A: box; B: box at A+(1,1); arrow from A.e to B.s; line right 1 then down 1 chop .2" };
     try layout.parse(&l, 0);
     try std.testing.expectEqual(P{ .x = 0.75 }, layout.objects.items[2].path[0]);
     try std.testing.expectEqual(P{ .x = 1.375, .y = 0.75 }, layout.objects.items[2].path[1]);
