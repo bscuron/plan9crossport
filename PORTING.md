@@ -100,7 +100,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/wintext` | 1 | Pending |
 | `bin/wmail` | 1 | Pending |
 | `bin/yesterday` | 1 | Pending |
-| `dict` | 1 | Pending |
+| `dict` | 1 | Partial (user-supplied Webster and Roget data via dictpath) |
 | `dist` | 54 | Pending |
 | `face` | 5 | Pending |
 | `font` | 3651 | Pending |
@@ -156,7 +156,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/deroff.c` | 1 | Partial (nested macros, displays and cross-file requests need further coverage) |
 | `src/cmd/devdraw` | 29 | Pending |
 | `src/cmd/dial.c` | 1 | Pending |
-| `src/cmd/dict` | 28 | Pending |
+| `src/cmd/dict` | 28 | Partial (dict and mkindex, five record formats. Remaining decoders and formatting pending) |
 | `src/cmd/diff` | 6 | Partial |
 | `src/cmd/disk` | 3 | Pending |
 | `src/cmd/draw` | 13 | Partial (mc fixed-width text and crop, sub-byte alignment may differ, terminal sizing and other draw commands pending) |

@@ -583,3 +583,23 @@ compare sprog -b
 compare spell
 printf '1:2:cat\n1:3:zzxxxyyy\n' > "$tmp/input"
 compare sprog -a
+(
+    export dictpath="$tmp"
+    trap 'rm -f "$tmp/re" "$tmp/reindex" "$tmp/pgw" "$tmp/pgwindex" "$tmp/roget" "$tmp/rogetindex"' EXIT
+    printf 'cat\tcat definition\ndog\tdog definition\n' > "$tmp/re"
+    printf 'cat\t0\ncat\t0\ndog\t19\n' > "$tmp/reindex"
+    printf '<p><hw>Cat</hw> animal <sn>1</sn> <def>A cat.</def></p>\n<p><hw>Dog</hw> another </p>\n' > "$tmp/pgw"
+    printf 'cat\t0\ndog\t56\n' > "$tmp/pgwindex"
+    printf '1. Existence. -- N. existence; being.\n2. Truth. -- N. truth; fact.\n' > "$tmp/roget"
+    printf 'existence\t0\ntruth\t38\n' > "$tmp/rogetindex"
+    compare dict -d pgw -k
+    compare dict -d roget -k
+    for d in re roget pgw; do
+        compare dict -d "$d" -c '/.*/H'
+        compare dict -d "$d" -c '/.*/A'
+        compare dict -d "$d" '.*'
+    done
+    printf '/cat/\n\n.+p\n' > "$tmp/input"
+    compare dict -d re
+    test "$("$nine" mkindex -d re)" = "$(printf '0\tcat\n19\tdog\n')"
+)

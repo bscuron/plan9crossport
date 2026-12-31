@@ -1,0 +1,448 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+const utf = @import("utf.zig");
+const data = @import("dictdata.zig");
+const Matcher = @import("regexp.zig").Matcher;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn starts(a: Str, b: Str) bool {
+    return std.mem.startsWith(u8, a, b);
+}
+fn folded(buf: []u8, s: Str) !Str {
+    const latin = "aaaaaaaceeeeiiiidnooooo\x00ouuuuy\x00\x00" ++ "aaaaaaaceeeeiiiidnooooo\x00ouuuuy\x00y";
+    var w = Io.Writer.fixed(buf);
+    var text = s;
+    while (utf.decode(text)) |r| {
+        var c = r.value;
+        if (c >= 0xc0 and c <= 0xff and latin[c - 0xc0] != 0) c = latin[c - 0xc0];
+        if ((c >= 'A' and c <= 'Z') or (c >= 0x410 and c <= 0x42f) or (c >= 0x391 and c <= 0x3ab)) c += 32;
+        try utf.write(&w, c);
+        text = text[r.width..];
+    }
+    return w.buffered();
+}
+fn nextEntry(format: data.Format, book: Str, start: usize) usize {
+    if (start >= book.len) return book.len;
+    if (format == .pgw) {
+        var rest = book[start + 1 ..];
+        while (std.mem.find(u8, rest, "<p>")) |pos| {
+            rest = rest[pos + 3 ..];
+            if (starts(rest, "<hw>") or starts(rest, "{")) return book.len - rest.len - 3;
+        }
+        return book.len;
+    }
+    var pos = start;
+    while (std.mem.findScalar(u8, book[pos..], '\n')) |e| {
+        pos += e + 1;
+        if (pos >= book.len) break;
+        const line = book[pos..][0 .. std.mem.findScalar(u8, book[pos..], '\n') orelse (book.len - pos)];
+        if (switch (format) {
+            .simple => true,
+            .slang => starts(line, "me "),
+            .movie => starts(line, "$$"),
+            .roget => line.len > 0 and std.ascii.isDigit(line[0]) and std.mem.find(u8, line, " -- ") != null,
+            else => false,
+        }) return pos;
+    }
+    return book.len;
+}
+
+const Printer = struct {
+    out: *Io.Writer,
+    col: usize = 0,
+    limit: usize = 60,
+    fn put(p: *Printer, s: Str) !void {
+        for (s) |c| {
+            if (c & 0xc0 != 0x80) p.col += 1;
+            if (c == ' ' and p.col > p.limit) {
+                try p.out.writeByte('\n');
+                p.col = 0;
+            } else try p.out.writeByte(c);
+        }
+    }
+    fn nl(p: *Printer, indent: u2) !void {
+        if (indent == 0) {
+            if (p.col != 0) try p.out.writeByte('\n');
+            p.col = 0;
+            return;
+        }
+        if (indent == 2) {
+            if (p.col > 2) try p.out.writeByte('\n');
+            try p.out.writeAll("\n  ");
+        } else if (p.col <= 2) try p.out.writeAll("  "[p.col..]) else try p.out.writeAll("\n  ");
+        p.col = 2;
+    }
+    fn pgw(p: *Printer, entry: Str, cmd: u8) !void {
+        if (cmd == 'r') return p.put(entry);
+        var active = cmd != 'h';
+        var text = entry;
+        while (text.len > 0) {
+            const c = text[0];
+            text = text[1..];
+            if (c == '<') {
+                const end = std.mem.findScalar(u8, text, '>') orelse break;
+                const t = text[0..end];
+                text = text[end + 1 ..];
+                if (cmd == 'h') {
+                    if (eq(t, "hw")) active = true;
+                    if (eq(t, "/hw")) {
+                        try p.put(" ");
+                        active = false;
+                    }
+                }
+                if (!active) continue;
+                if (eq(t, "sn")) try p.nl(2) else if (eq(t, "p") or eq(t, "br") or eq(t, "col") or eq(t, "blockquote")) try p.nl(1) else if (eq(t, "/p")) try p.nl(0) else if (eq(t, "u") or eq(t, "/u")) try p.put("/");
+            } else if (c == '&') {
+                const end = std.mem.findScalar(u8, text, ';') orelse break;
+                const spec = text[0..end];
+                text = text[end + 1 ..];
+                if (!active) continue;
+                const code = for (data.entities) |item| {
+                    if (eq(item.name, spec)) break item.value;
+                } else @as(u21, 0xfffd);
+                try utf.write(p.out, code);
+                p.col += 1;
+            } else if (active and c >= 32) try p.put(&.{c}) else if (active and c == '\n' and text.len != 0) try p.put(" ");
+        }
+        if (cmd == 'h') try p.nl(0);
+    }
+    fn roget(p: *Printer, entry: Str, cmd: u8) !void {
+        const first = std.mem.findScalar(u8, entry, ' ') orelse return;
+        var text = std.mem.trimStart(u8, entry[first..], " \t");
+        if (cmd == 'h') {
+            const end = std.mem.find(u8, text, " -- ") orelse text.len;
+            var tokens = std.mem.tokenizeAny(u8, text[0..end], " \t\n");
+            var close: u8 = 0;
+            while (tokens.next()) |item| {
+                if (item[0] == '[' or item[0] == '{') close = if (item[0] == '[') ']' else '}';
+                if (close != 0) {
+                    if (item[item.len - 1] == close) close = 0;
+                    continue;
+                }
+                if (std.ascii.isAlphabetic(item[0])) try p.put(item);
+            }
+            return;
+        }
+        var space = false;
+        while (text.len > 0) {
+            if (starts(text, " -- ")) {
+                try p.nl(2);
+                text = text[4..];
+                space = false;
+                continue;
+            }
+            if (starts(text, "&c (")) {
+                if (std.mem.findScalar(u8, text, ')')) |end| {
+                    if (space) try p.put(" ");
+                    try p.put("/");
+                    try p.put(text[4..end]);
+                    try p.put("/");
+                    text = std.mem.trimStart(u8, text[end + 1 ..], " 0123456789");
+                    continue;
+                }
+            }
+            if (starts(text, "&c ")) {
+                while (text.len > 0 and !std.ascii.isDigit(text[0])) text = text[1..];
+                text = std.mem.trimStart(u8, text, "0123456789");
+                continue;
+            }
+            const c = text[0];
+            text = text[1..];
+            if (c == '\n' and text.len > 0 and !std.ascii.isWhitespace(text[0])) {
+                try p.nl(2);
+                space = false;
+                continue;
+            }
+            if (std.ascii.isWhitespace(c)) {
+                space = true;
+                continue;
+            }
+            if (space and c != ';' and c != ',' and c != '.') try p.put(" ");
+            space = false;
+            try p.put(&.{c});
+        }
+        try p.nl(0);
+    }
+    fn tagged(p: *Printer, entry: Str, cmd: u8, movie: bool) !void {
+        if (movie and cmd == 'r') return p.out.writeAll(entry);
+        var lines = std.mem.splitScalar(u8, entry, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 3) continue;
+            const tag = line[0..2];
+            const value = std.mem.trimStart(u8, line[2..], " \t");
+            if (eq(tag, if (movie) "TI" else "me")) {
+                try p.put(value);
+                try p.nl(0);
+                if (cmd == 'h') return;
+                continue;
+            }
+            if (cmd == 'h') continue;
+            if (movie) {
+                const labels = [_]Str{ "RD", "DR", "PR", "VD", "AU", "RT", "TX" };
+                for (labels, [_]Str{ "Released: ", "Director: ", "Producer: ", "Video: ", "By: ", "Running time: ", "" }) |key, label| {
+                    if (eq(key, tag)) {
+                        try p.nl(1);
+                        try p.put(label);
+                        try p.put(value);
+                    }
+                }
+                continue;
+            }
+            if (eq(tag, "nu")) try p.nl(2);
+            if (eq(tag, "ps")) try p.nl(1);
+            const tags = [_]Str{ "df", "dx", "et", "ex", "la", "nu", "pr", "ps", "xr", "xx" };
+            for (tags, [_]Str{ "", "", "[", "E.g., ", "(", "", "[", "", "See ", "See " }, [_]Str{ ".  ", ".  ", "] ", ".  ", ") ", ".  ", "] ", ". ", ".  ", ".  " }) |key, before, after| {
+                if (eq(key, tag)) {
+                    try p.put(before);
+                    for (value) |c| if (c != '@') {
+                        try p.put(&.{c});
+                    };
+                    try p.put(after);
+                    break;
+                }
+            }
+        }
+        try p.nl(0);
+    }
+    fn print(p: *Printer, format: data.Format, entry: Str, cmd: u8) !void {
+        switch (format) {
+            .simple => {
+                for (entry) |c| {
+                    if (c == '\n' or (cmd == 'h' and c == '\t')) break;
+                    if (c == '\t') try p.put(" ") else try p.put(&.{c});
+                }
+                try p.nl(0);
+            },
+            .pgw => try p.pgw(entry, cmd),
+            .roget => try p.roget(entry, cmd),
+            .slang, .movie => try p.tagged(entry, cmd, format == .movie),
+            .other => return error.UnsupportedDictionary,
+        }
+    }
+};
+const Session = struct {
+    a: Allocator,
+    format: data.Format,
+    book: Str,
+    index: Str,
+    out: *Io.Writer,
+    debug: bool = false,
+    offsets: std.ArrayList(usize) = .empty,
+    current: usize = 0,
+    last: u8 = 0,
+    fn reset(s: *Session, pos: usize) !void {
+        s.offsets.clearRetainingCapacity();
+        s.current = 0;
+        try s.offsets.append(s.a, pos);
+    }
+    fn search(s: *Session, pattern: Str, fold: bool) !void {
+        if (pattern.len > 296) return error.PatternTooLong;
+        var pbuf: [1024]u8 = undefined;
+        var rebuf: [1026]u8 = undefined;
+        const re = try std.fmt.bufPrint(&rebuf, "^{s}$", .{if (fold) try folded(&pbuf, pattern) else pattern});
+        var matcher = try Matcher.init(s.a, re, .{});
+        defer matcher.deinit();
+        var hits: std.ArrayList(usize) = .empty;
+        defer hits.deinit(s.a);
+        var lines = std.mem.splitScalar(u8, s.index, '\n');
+        while (lines.next()) |line| {
+            const split = std.mem.findScalar(u8, line, '\t') orelse continue;
+            if (split > 1000) continue;
+            var buf: [3000]u8 = undefined;
+            const key = if (fold) try folded(&buf, line[0..split]) else line[0..split];
+            if (!try matcher.matches(key)) continue;
+            const pos = std.fmt.parseInt(usize, line[split + 1 ..], 10) catch continue;
+            if (pos < s.book.len) try hits.append(s.a, pos);
+        }
+        if (hits.items.len == 0) {
+            std.debug.print("dict: pattern not found\n", .{});
+            return error.NoMatch;
+        }
+        std.mem.sort(usize, hits.items, {}, std.sort.asc(usize));
+        s.current = 0;
+        s.offsets.clearRetainingCapacity();
+        for (hits.items, 0..) |pos, i| {
+            if (i == 0 or hits.items[i - 1] != pos) try s.offsets.append(s.a, pos);
+        }
+    }
+    fn command(s: *Session, input: Str) !void {
+        var text = input;
+        if (text.len > 0) {
+            const c = text[0];
+            if (c == '/' or c == '!') {
+                const end = (std.mem.findScalar(u8, text[1..], c) orelse text.len - 1) + 1;
+                s.search(text[1..end], c == '/') catch |err| if (err == error.NoMatch) return else return err;
+                text = text[@min(end + 1, text.len)..];
+            } else if (c == '#' or std.ascii.isDigit(c)) {
+                if (c == '#') text = text[1..];
+                var n: usize = 0;
+                while (n < text.len and std.ascii.isDigit(text[n])) n += 1;
+                const pos = std.fmt.parseInt(usize, text[0..n], 10) catch return;
+                if (c == '#') try s.reset(pos) else if (pos > 0 and pos <= s.offsets.items.len) {
+                    s.current = pos - 1;
+                } else std.debug.print("dict: .{d} not in range [1,{d}], ignored\n", .{ pos, s.offsets.items.len });
+                text = text[n..];
+            } else if (c == '.') text = text[1..];
+        }
+        while (text.len > 0 and (text[0] == '+' or text[0] == '-')) : (text = text[1..]) {
+            if (s.current >= s.offsets.items.len) return;
+            const pos = s.offsets.items[s.current];
+            if (text[0] == '+') {
+                try s.reset(nextEntry(s.format, s.book, pos));
+            } else {
+                var prev: usize = 0;
+                while (prev < pos) {
+                    const after = nextEntry(s.format, s.book, prev);
+                    if (after >= pos or after <= prev) break;
+                    prev = after;
+                }
+                try s.reset(prev);
+            }
+        }
+        const command_char = if (text.len > 0) text[0] else switch (s.last) {
+            0 => @as(u8, 'H'),
+            'H' => 'p',
+            else => s.last,
+        };
+        const cmd = std.ascii.toLower(command_char);
+        if (std.mem.findScalar(u8, "ahpr", cmd) == null) {
+            std.debug.print("dict: unknown command {c}\n", .{cmd});
+            return;
+        }
+        s.last = command_char;
+        const all = cmd != command_char;
+        if (all) s.current = 0;
+        if (s.debug and all and cmd == 'a') try s.out.print("{d} entries, cur=1\n", .{s.offsets.items.len});
+        while (s.current < s.offsets.items.len) {
+            const pos = s.offsets.items[s.current];
+            s.current += 1;
+            if (all) try s.out.print("{d}\t", .{s.current});
+            if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else if (pos < s.book.len) {
+                var p = Printer{ .out = s.out, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
+                try p.print(s.format, s.book[pos..nextEntry(s.format, s.book, pos)], cmd);
+                if (all and cmd != 'h') try s.out.writeByte('\n');
+            }
+            if (!all) break;
+        }
+        if (s.current >= s.offsets.items.len) s.current = 0;
+    }
+};
+fn exists(io: Io, path: Str) bool {
+    Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, mkindex: bool) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = env.get("dictpath") orelse try std.fs.path.join(a, &.{ env.get("PLAN9") orelse ".", "dict" });
+    var key = false;
+    var debug = false;
+    var name: ?Str = null;
+    var line: ?Str = null;
+    var args = argv;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..], 2..) |flag, n| switch (flag) {
+            'k' => key = true,
+            'D' => debug = true,
+            'c', 'd' => {
+                const value: Str = if (n < arg.len) arg[n..] else if (args.len > 0) blk: {
+                    const v = args[0];
+                    args = args[1..];
+                    break :blk v;
+                } else return error.Usage;
+                if (flag == 'c') line = value else name = value;
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    if (args.len > 1 or (args.len == 1 and line != null)) return error.Usage;
+    if (args.len == 1) line = try std.fmt.allocPrint(a, "/{s}/P", .{args[0]});
+    var selected: ?data.Book = null;
+    for (data.books) |book| {
+        if (name) |id| {
+            if (!eq(id, book.name)) continue;
+        } else if (!exists(io, try std.fs.path.join(a, &.{ root, book.path })) or !exists(io, try std.fs.path.join(a, &.{ root, book.index }))) continue;
+        selected = book;
+        break;
+    }
+    const info = selected orelse {
+        if (name == null) {
+            std.debug.print("dict: no dictionaries present on this system\n", .{});
+            return 1;
+        }
+        try out.writeAll("Usage: dict [-d dict] [-k] [-c cmd] [word]\ndictionaries (brackets mark dictionaries not present on this system):\n");
+        for (data.books) |book| {
+            const present = exists(io, try std.fs.path.join(a, &.{ root, book.path })) and exists(io, try std.fs.path.join(a, &.{ root, book.index }));
+            try out.print("   {s}{s}\t{s}{s}\n", .{ if (present) @as(Str, "") else "[", book.name, book.desc, if (present) @as(Str, "") else "]" });
+        }
+        return 1;
+    };
+    if (key) {
+        try out.writeAll(switch (info.format) {
+            .pgw => @embedFile("pgw-key.txt"),
+            .slang, .movie => "No key\n",
+            .other => return error.UnsupportedDictionary,
+            else => "No pronunciation key.\n",
+        });
+        return 0;
+    }
+    const path = try std.fs.path.join(a, &.{ root, info.path });
+    const book = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch {
+        std.debug.print("dict: can't open dictionary {s}\n", .{path});
+        return 1;
+    };
+    if (mkindex) {
+        var pos: usize = 0;
+        while (pos < book.len) {
+            const end = nextEntry(info.format, book, pos);
+            try out.print("{d}\t", .{pos});
+            var p = Printer{ .out = out, .col = 4, .limit = 2000 };
+            try p.print(info.format, book[pos..end], 'h');
+            try p.nl(0);
+            pos = end;
+        }
+        return 0;
+    }
+    const indexpath = try std.fs.path.join(a, &.{ root, info.index });
+    const index = Io.Dir.cwd().readFileAlloc(io, indexpath, a, .unlimited) catch {
+        std.debug.print("dict: can't open index {s}\n", .{indexpath});
+        return 1;
+    };
+    var session = Session{ .a = alloc, .book = book, .index = index, .debug = debug, .out = out, .format = info.format };
+    defer session.offsets.deinit(alloc);
+    if (line) |l| {
+        try session.command(l);
+        return 0;
+    }
+    var buf: [8192]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(io, &buf);
+    while (true) {
+        try out.writeByte('*');
+        try out.flush();
+        var input = Io.Writer.Allocating.init(alloc);
+        defer input.deinit();
+        const n = try reader.interface.streamDelimiterEnding(&input.writer, '\n');
+        if (reader.interface.bufferedLen() > 0) reader.interface.toss(1) else if (n == 0) break;
+        try session.command(input.written());
+    }
+    return 0;
+}
+test "dictionary address deduplication, folded lookup, relative motion" {
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var s = Session{ .a = std.testing.allocator, .book = "Cat\tfeline\nDog\tcanine\n", .index = "Cat\t0\ncat\t0\nDog\t11\n", .out = &out, .format = .simple };
+    defer s.offsets.deinit(s.a);
+    try s.command("/cát/H");
+    try s.command(".+p");
+    try s.command("!Dog!A");
+    try std.testing.expectEqualStrings("1\tCat\nDog canine\n1\t#11\n", out.buffered());
+}
