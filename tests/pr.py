@@ -2,14 +2,14 @@
 from pathlib import Path
 import os
 import subprocess
-
+import tempfile
 reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin/pr"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 
-def check(data, options):
+def check(data, options, files=()):
     def run(*command):
-        result = subprocess.run([*command, *options.split()], input=data, capture_output=True, timeout=20)
+        result = subprocess.run([*command, *options.split(), *files], input=data, capture_output=True, timeout=20)
         return result.returncode, result.stdout, result.stderr
 
     expected = run(reference)
@@ -42,3 +42,26 @@ for data in (
 check(b"a\fb\nc\nd\fe\nf\f", "-t2b -s:")
 check(b"left\f\tmore\nright", "-t2b -s:")
 check(b"\x1b1  xhello\b\t  x\t\b\f\n", "-t -i -e")
+
+
+with tempfile.TemporaryDirectory() as directory:
+    for contents in (
+        (b"a\nb\n", b"x"),
+        (b"a\n", b""),
+        (b"", b"a\nb\n"),
+        (b"", b""),
+        (b"a\nb\nc\n", b"", b"1\n2\n"),
+        (b"a\nb\nc", b"x\n", b"1\n2\n"),
+        (b"a\nb\nc\n", b"x", b"1\n2\n3\n"),
+    ):
+        files = []
+        for index, data in enumerate(contents):
+            path = Path(directory) / f"input {index}"
+            path.write_bytes(data)
+            files.append(path)
+        for options in ("-tm -s:", "-tm -n:2 -s:", "-tm -l2 -s:", "-tm -w15 -i", "-tm -s -o3"):
+            check(b"", options, files)
+    check(b"stdin\n", "-tm -s:", ["-", *files])
+    check(b"stdin\n", "-t", [*files, "-"])
+    check(b"", "-tm", [Path(directory) / "absent", *files, Path(directory) / "absent2"])
+check(b"no title\n", "-t -h")

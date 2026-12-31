@@ -491,6 +491,10 @@ printf '1.23456789012345678\nread(x)\n1.2E-2-3\nx\nread(x)\n123' > "$tmp/input"
 compare hoc
 printf '[AB]Xp[AB]Zp[AB]p[12]1+p[]Xp[]Zp[echo]Zp[echo]Xp[abcd]p _65P12.345P_1234567P0.01P123456789123456789123P\n' > "$tmp/input"
 compare dc
+printf '3-fcs3pcS4pc_1;5pc2048:6pc\n100Q2p _1Q3p _2Q4p [2Q2p]x3p [[3Q2p]x4p]x5p\n' > "$tmp/input"
+compare dc
+printf '[12]x3p [[1]x2]x3p [[1]x]x3p [1.]x34p [4s]xa la p 3sa[[l]x]xap 3sa[[l]xa]xp 3sa[l<9]x7>p\n?12\n34p\n' > "$tmp/input"
+compare dc
 printf '?p 1' > "$tmp/lines"
 printf '12\\\n34\n23p?45\\\n67p\n?89p' > "$tmp/input"
 compare dc -d "$tmp/lines"
@@ -579,6 +583,13 @@ compare mapd guyou -m -g -b -t -
 compare mapd square -m -g -b -t -
 compare mapd hex -m -g 30 -b
 compare mapd tetra -m -g 30 -b
+compare mapd tetra -m -b 90 0 -90 0 -g 30
+compare mapd orthographic -m -b -10 -10 40 40 -g 30 -t -
+compare mapd perspective 2 -m -p 0 0 30 -g 30
+compare mapd mercator -m -b -l -20 20 140 -140 -g 10
+printf '0 165\n0 175\n0 -180\n0 -175\n0 -165\n0 0\n' > "$tmp/input"
+compare mapd mercator -m -b -l -20 20 140 220 -g 10 -t -
+compare mapd rectangular 0 -m -b -l -20 20 -220 -140 -g 10 -t -
 printf '2024 4 8 0 0\n40 74 0\n' > "$tmp/input"
 compare astro -dl
 compare astro -djpl
