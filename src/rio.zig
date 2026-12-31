@@ -3,6 +3,7 @@
 // borders so they survive a lost manager connection without reparenting.
 const std = @import("std");
 const Drag = @import("riodrag.zig");
+const Frame = @import("rioborder.zig");
 const Menu = @import("riomenu.zig").Menu;
 const Action = @import("riomenu.zig").Action;
 const Point = @import("draw.zig").Point;
@@ -17,6 +18,7 @@ const Client = struct {
     id: u32,
     desktop: u8,
     border: u16,
+    outer: ?X.Rect = null,
     hidden: bool = false,
     hold: bool = false,
     unmaps: usize = 0,
@@ -74,6 +76,7 @@ const Manager = struct {
     pending: ?Action = null,
     target: u32 = 0,
     drag: ?Drag = null,
+    frame: Frame = .{},
     new_rect: ?X.Rect = null,
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
@@ -276,6 +279,7 @@ const Manager = struct {
     fn show(m: *Manager, c: *Client, visible: bool) !void {
         const state = m.atoms.state;
         try m.w.request(18, 0, &.{ c.id, state, state, 32, 2, if (visible) @as(u32, 1) else 3, 0 }, "");
+        if (!visible and m.frame.client == c.id) try m.frame.hide(m.w);
         if (!visible) c.unmaps += 1;
         try m.w.request(if (visible) 8 else 10, 0, &.{c.id}, "");
     }
@@ -310,17 +314,20 @@ const Manager = struct {
         if (attr[27] != 0 or X.half(&attr, 12) != 1 or (already and attr[26] != 2)) return;
         const g = try m.q.dimensions(id);
         const border = X.half(&g, 20);
-        const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else 4;
+        const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else Frame.thickness;
         const dx = @as(i32, border) - @as(i32, @intCast(thickness));
         try m.w.request(12, 0, &.{ id, 19, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), thickness }, "");
+        var outer = X.Rect{ .x = X.signed(&g, 12) + dx, .y = X.signed(&g, 14) + dx, .width = @as(i32, X.half(&g, 16)) + 8, .height = @as(i32, X.half(&g, 18)) + 8 };
         if (!already) if (m.new_rect) |rect| {
+            outer = .{ .x = rect.x, .y = rect.y, .width = rect.width + 8, .height = rect.height + 8 };
             try rect.configure(m.w, id);
             m.new_rect = null;
         };
         // PropertyChangeMask tracks 9term entering or leaving hold mode.
-        try m.w.request(2, 0, &.{ id, 1 << 11, 1 << 22 }, "");
+        // Enter and pointer motion reveal a crossing onto the native border.
+        try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | 0x50 }, "");
         for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
-        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hold = try m.holdMode(id) });
+        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
         try m.focus(id, !already);
     }
@@ -330,6 +337,7 @@ const Manager = struct {
             m.clients.items[i].unmaps -= 1;
             return;
         }
+        if (m.frame.client == id) try m.frame.hide(m.w);
         if (m.target == id) try m.cancel();
         const c = m.clients.orderedRemove(i);
         m.history.remove(c.id);
@@ -388,16 +396,33 @@ const Manager = struct {
         const id = X.word(msg, 8);
         switch (msg[0] & 127) {
             1 => if (msg[1] != 0) try m.cancel(),
-            4, 5, 6 => {
+            4, 5, 6, 7 => {
                 const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
                 switch (msg[0] & 127) {
-                    4 => try m.press(msg[1], X.word(msg, 12), X.word(msg, 16), p),
+                    4 => try m.press(msg[1], m.frame.owner(m.w, X.word(msg, 12)), m.frame.owner(m.w, X.word(msg, 16)), p),
                     5 => try m.release(msg[1], p),
-                    else => if (m.menu.n != 0) try m.menu.motion(p.x, p.y) else if (m.drag) |*drag| try drag.motion(m.w, p),
+                    else => {
+                        const target = X.word(msg, 12);
+                        if (m.menu.n != 0) {
+                            try m.menu.motion(p.x, p.y);
+                        } else if (m.drag) |*drag| {
+                            try drag.motion(m.w, p);
+                        } else if (m.pending == null) {
+                            if (m.find(m.frame.owner(m.w, target))) |i| {
+                                if (m.clients.items[i].outer) |r| try m.frame.motion(m.w, target, r, p);
+                            }
+                        }
+                    },
                 }
             },
+            8 => try m.frame.leave(m.w, X.word(msg, 12)),
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
             20 => try m.manage(id, false),
+            22 => if (m.find(id)) |i| {
+                const b: i32 = X.half(msg, 24);
+                if (m.frame.client == id) try m.frame.hide(m.w);
+                m.clients.items[i].outer = if (b == Frame.thickness) .{ .x = X.signed(msg, 16), .y = X.signed(msg, 18), .width = X.half(msg, 20) + 2 * b, .height = X.half(msg, 22) + 2 * b } else null;
+            },
             23 => try m.configure(msg),
             28 => if (id == m.atoms.hold) {
                 const window = X.word(msg, 4);
@@ -443,6 +468,7 @@ const Manager = struct {
         } else try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
         try w.request(61, 0, &.{ w.root, 0, 0 }, "");
         try Drag.init(w);
+        try Frame.init(w);
         if (m.screen == 0) try w.request(22, 0, &.{ w.id, m.atoms.running, 0 }, "");
         try m.property(m.atoms.number, 6, m.count);
         try m.property(m.atoms.current, 6, 0);
