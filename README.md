@@ -41,7 +41,9 @@ $env:PLAN9_DISPLAY = "win32"
 .\zig-out\bin\9.exe sam README.md
 ```
 
-The build installs a copy of the same executable under each command name.
+The build installs command names as hard links to one executable. It falls
+back to copies on filesystems without hard links. Use `zig build -Dcopies=true`
+for independent executables when packaging. These can take several GB.
 Run `zig-out/bin/wc` directly or use `zig-out/bin/9 wc`. Windows builds
 use the `.exe` suffix.
 

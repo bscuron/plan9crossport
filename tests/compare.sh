@@ -446,6 +446,7 @@ compare strings src/main.zig
 # Place a multibyte rune at byte 8191 in the formatted output buffer.
 awk 'BEGIN { for (i = 0; i < 97; i++) printf "%069d", 0; printf "%033déabcdef\n", 0 }' >"$tmp/runes"
 compare strings "$tmp/runes" "$tmp/input"
+rm -f "$tmp/runes"
 
 printf 'a\na\nc\nd\n' > "$tmp/input"
 printf 'a\nb\nc\nd\n' > "$tmp/created"

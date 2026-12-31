@@ -114,10 +114,10 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `news` | 1 | Partial (sample bulletin installed) |
 | `plumb` | 3 | Partial (rule matching, capture expansion and file checks, client startup pending) |
 | `postscript` | 503 | Installed verbatim (fonts, prologues and troff tables) |
-| `proto` | 1 | Pending |
-| `root files` | 11 | Pending |
+| `proto` | 1 | Installed (allproto verbatim) |
+| `root files` | 11 | Partial (Zig build, license and installation instructions. Legacy configure and rcmain behavior incomplete) |
 | `sky` | 4 | All four pinned files installed. Optional external scat database is separate |
-| `src build files` | 12 | Pending |
+| `src build files` | 12 | Partial (Zig build and installation. Legacy mk rules and conversions pending) |
 | `src/cmd/9660` | 20 | Partial (mk9660 and dump9660 -M, uses actual sector count, Rock Ridge extensions limited to one continuation sector, incremental dumps and boot testing pending) |
 | `src/cmd/9660srv` | 9 | Partial (stdio -s -f, ISO, Joliet, Plan 9 and Rock Ridge names and modes, foreground namespace service, no mount, attach paths, High Sierra or interleaving) |
 | `src/cmd/9import.c` | 1 | Partial (explicit -A clear exportfs handshake, namespace posting, no auth, filters, encryption or mounts) |
@@ -198,7 +198,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/md5sum.c` | 1 | Partial |
 | `src/cmd/mk` | 33 | Partial (serial file and pattern rules, parallel jobs, archives, regex rules and some flags pending) |
 | `src/cmd/mkdir.c` | 1 | Partial |
-| `src/cmd/mkfile` | 1 | Pending |
+| `src/cmd/mkfile` | 1 | Partial (Zig command registry and multicall install. Legacy generator rules pending) |
 | `src/cmd/mnihongo` | 4 | Partial (ditroff Jp glyph masks using the packaged bitmap font. Buffers stdin, successful output exits 0 vs rebuilt disabled C filter exiting 1) |
 | `src/cmd/mntgen.c` | 1 | Partial (foreground namespace service, no native mount) |
 | `src/cmd/mpm` | 12 | Partial (auxpm single-column composition, floating blocks, column balancing and debugging pending) |

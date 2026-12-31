@@ -1,0 +1,13 @@
+#!/bin/sh
+# Test a normal installation on a filesystem that supports hard links.
+set -eu
+prefix=${1:-zig-out}
+ext=${2:-}
+cmp proto/allproto "$prefix/proto/allproto"
+for name in wc disk/mkfs upas/marshal 9term sam; do
+    test "$prefix/bin/$name$ext" -ef "$prefix/bin/9$ext"
+done
+if [ -z "$ext" ]; then
+    test "$("$prefix/bin/echo" hello)" = hello
+    test "$("$prefix/bin/9" echo hello)" = hello
+fi
