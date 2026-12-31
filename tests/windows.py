@@ -103,6 +103,21 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     if not error.stderr.startswith(b"usage: ") or (ascii_cmd.name.encode() + b" [-8]") not in error.stderr:
         raise RuntimeError(f"Unexpected ascii usage {error.stderr!r}")
     if windows:
+        nested = cwd / "nested"
+        nested.mkdir()
+        (nested / "tool.ExE").write_bytes(b"filename fixture")
+        text = nested / "sample.txt"
+        text.write_bytes(b"fixture")
+        text.chmod(0o444)
+        try:
+            run(nine, ["ls", "-pF", "nested\\"], output=b"sample.txt\ntool.ExE*\n")
+            run(nine, ["ls", "-pF", r"nested\tool.ExE"], output=b"tool.ExE*\n")
+            details = run(nine, ["ls", "-lp", r"nested\sample.txt"], output=None).stdout
+            if (not details.startswith(b"--r--r--r-- M 0 ") or
+                    not details.endswith(b" sample.txt\n") or b" M 0 none none " in details):
+                raise RuntimeError(f"Missing read-only attribute or file owner in {details!r}")
+        finally:
+            text.chmod(0o666)
         timed = run(nine, ["time", r".\9.exe", "awk", "BEGIN {for(i=0;i<60000;i++) n+=i}"])
         match = re.search(rb"(\d+\.\d{3})u (\d+\.\d{3})s (\d+\.\d{3})r", timed.stderr)
         if not match or float(match[1]) + float(match[2]) == 0:
