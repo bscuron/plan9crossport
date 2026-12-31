@@ -104,9 +104,17 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     e.xbutton.type=ButtonPress;
                     e.xbutton.x=acme?atoi(argv[2]):4;
                     e.xbutton.y=argc>=4?atoi(argv[3]):acme?39:7;
-                    e.xbutton.button=acme?2:1;
+                    int tag=argc>1 && !strcmp(argv[1],"tag");
+                    e.xbutton.button=(acme && !tag)?2:1;
                     XSendEvent(d,w,False,ButtonPressMask,&e);
                     if(argc>=4){ e.xbutton.type=ButtonRelease; XSendEvent(d,w,False,ButtonReleaseMask,&e); }
+                    if(tag){
+                        e.xkey.type=KeyPress;
+                        e.xkey.keycode=XKeysymToKeycode(d,'z');
+                        XSendEvent(d,w,False,KeyPressMask,&e);
+                        e.xkey.keycode=XKeysymToKeycode(d,0xff0d);
+                        XSendEvent(d,w,False,KeyPressMask,&e);
+                    }
                     XSync(d,False);
                     return 0;
                 }
@@ -180,6 +188,13 @@ with tempfile.TemporaryDirectory() as root:
             return subprocess.check_output([sys.argv[1],"9p","read","acme/1/ctl"]).split()[6:8]
         assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
         tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
+        subprocess.run([sys.argv[2],"tag","760","39"],check=True)
+        for _ in range(100):
+            edited=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
+            if edited==tag+"z": break
+            time.sleep(.02)
+        assert edited==tag+"z",edited
+        assert subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])==b""
         subprocess.run([sys.argv[2],"acme",str(16+9*tag.index("Font")+2)],check=True)
         for _ in range(100):
             body=subprocess.check_output([sys.argv[1],"9p","read","acme/1/body"])
