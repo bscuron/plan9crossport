@@ -207,3 +207,27 @@ test "channel descriptors and Plan 9 palette round trips" {
         try std.testing.expectEqual(i, rgb2cmap(@truncate(rgb >> 16), @truncate(rgb >> 8), @truncate(rgb)));
     }
 }
+
+/// Plan 9 wheel increment. Pass env.get("mousescrollsize") and the current
+/// number of visible lines. As in 9term, a click always scrolls at least one.
+pub fn mousescrollsize(setting: ?[]const u8, maxlines: usize) usize {
+    const value = std.mem.trim(u8, setting orelse return 1, " \t\r\n");
+    if (!std.mem.endsWith(u8, value, "%")) return @max(1, std.fmt.parseInt(usize, value, 10) catch 1);
+    // libdraw converts the percentage to an integer before scaling the page.
+    const percent = std.fmt.parseFloat(f64, value[0 .. value.len - 1]) catch return 1;
+    if (!std.math.isFinite(percent) or percent < 1) return 1;
+    const n: usize = @intFromFloat(@min(100, percent));
+    return @max(1, maxlines / 100 * n + maxlines % 100 * n / 100);
+}
+
+test "mousescrollsize accepts lines and percentages of current height" {
+    const t = std.testing;
+    try t.expectEqual(1, mousescrollsize(null, 24));
+    try t.expectEqual(5, mousescrollsize(" 5 ", 2));
+    try t.expectEqual(12, mousescrollsize("50%", 25));
+    try t.expectEqual(24, mousescrollsize("50%", 48));
+    try t.expectEqual(50, mousescrollsize("25.9%", 200));
+    try t.expectEqual(6, mousescrollsize("150%", 6));
+    try t.expectEqual(std.math.maxInt(usize), mousescrollsize("100%", std.math.maxInt(usize)));
+    for ([_][]const u8{ "", "-20", "nan%", "inf%", "-10%", "0", "0%", "1%", "%" }) |setting| try t.expectEqual(1, mousescrollsize(setting, 4));
+}
