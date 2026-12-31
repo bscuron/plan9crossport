@@ -438,7 +438,7 @@ const Editor = struct {
         switch (cmd) {
             0 => if (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical) try e.out.writeAll(s),
             'p' => try e.out.writeAll(s),
-            'X', 'Y' => return if (group.file_loop) error.NestedFileLoop else error.Command,
+            'X', 'Y' => try (e.owner orelse return error.Command).fileLoop(group, cmd, &p, !blank and p.s.len != 0),
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
                 if (depth > 0 and cmd != 'r') return error.Command;
@@ -591,14 +591,18 @@ const Editor = struct {
 const ChangeGroup = struct {
     a: Alloc,
     file_loop: bool = false,
-    entries: std.ArrayList(struct { editor: *Editor, old: Range, output: ?Str = null }) = .empty,
+    entries: std.ArrayList(struct { editor: *Editor, old: Range, original: Str, output: ?Str = null }) = .empty,
     fn deinit(g: *ChangeGroup) void {
-        for (g.entries.items) |entry| entry.editor.dot = entry.old;
+        for (g.entries.items) |entry| {
+            // A direct reload or undo may have replaced the buffer.
+            const text = entry.editor.text;
+            if (text.ptr == entry.original.ptr and text.len == entry.original.len) entry.editor.dot = entry.old;
+        }
         g.entries.deinit(g.a);
     }
     fn stage(g: *ChangeGroup, e: *Editor) !void {
         for (g.entries.items) |entry| if (entry.editor == e) return;
-        try g.entries.append(g.a, .{ .editor = e, .old = e.dot });
+        try g.entries.append(g.a, .{ .editor = e, .old = e.dot, .original = e.text });
         e.beginChanges();
     }
     fn run(g: *ChangeGroup, e: *Editor, script: Str) !void {
@@ -853,6 +857,19 @@ const Menu = struct {
         m.load(target);
         return target;
     }
+    fn fileLoop(m: *Menu, group: *ChangeGroup, op: u8, p: *Parser, has_pattern: bool) !void {
+        if (group.file_loop) return error.NestedFileLoop;
+        group.file_loop = true;
+        defer group.file_loop = false;
+        var filter = if (op == 'Y' or has_pattern) try m.regex(p, p.take()) else null;
+        defer if (filter) |*r| r.deinit();
+        p.skip();
+        for (m.files.items) |e| {
+            if (filter) |*r| if ((try m.matches(e, r)) != (op == 'X')) continue;
+            m.load(e);
+            try group.run(e, if (p.s.len == 0) "f" else p.s);
+        }
+    }
     fn command(m: *Menu, raw: Str) !void {
         m.serial += 1;
         const line = std.mem.trimStart(u8, raw, " \t");
@@ -890,16 +907,9 @@ const Menu = struct {
             },
             'X', 'Y' => {
                 var p = Parser{ .s = arg };
-                var filter = if (op == 'Y' or (line.len > 1 and !std.ascii.isWhitespace(line[1]))) try m.regex(&p, p.take()) else null;
-                defer if (filter) |*r| r.deinit();
-                p.skip();
-                var group = ChangeGroup{ .a = m.scratch, .file_loop = true };
+                var group = ChangeGroup{ .a = m.scratch };
                 defer group.deinit();
-                for (m.files.items) |e| {
-                    if (filter) |*r| if ((try m.matches(e, r)) != (op == 'X')) continue;
-                    m.load(e);
-                    try group.run(e, if (p.s.len == 0) "f" else p.s);
-                }
+                try m.fileLoop(&group, op, &p, line.len > 1 and !std.ascii.isWhitespace(line[1]));
                 try group.commit();
             },
             else => try (m.current orelse return error.NoFile).command(line),
@@ -2004,4 +2014,13 @@ test "sam Y loops use one destination snapshot across all source files" {
     try t.expectEqualStrings("γ\nδ\n", second.text);
     try t.expectEqualStrings("tail", dst.text);
     try t.expectError(error.NestedFileLoop, menu.command("X Y/other/ ,p"));
+    try menu.command(",g/tail/X/first|second/ ,c/changed/");
+    try t.expectEqualStrings("changed", first.text);
+    try t.expectEqualStrings("changed", second.text);
+    try t.expectEqualStrings("tail", dst.text);
+    try t.expectEqual(dst, menu.current.?);
+    menu.current = first;
+    try menu.command("u");
+    try t.expectEqualStrings("α\nβ\n", first.text);
+    try t.expectEqualStrings("γ\nδ\n", second.text);
 }

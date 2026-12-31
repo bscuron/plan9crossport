@@ -991,6 +991,8 @@ printf '1d extra\n1pfoo\n1kq\n1t$x\n1s/a/Z/z\n1u\n1e\n1n\n1f\n1q\nz\nffoo\ns\ng\
 compare sam -d "$tmp/lines"
 printf '1t$\n.=\nu\n2m0\n.=\nu\n1m#1\n1t\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines"
+printf '1g/other/X/lines$/ 1p\n1x/t/X/created$/ p\n{\nX ,p\nY/lines$/ 1p\n}\n1g/other/X/lines$/ ,c/replaced/\nX ,p\nb %s\nu\nX ,p\nq\n' "$tmp/lines" > "$tmp/input"
+compare sam -d "$tmp/created" "$tmp/lines"
 printf 'δ\n' > "$tmp/link"
 printf 'Y/created$/ ,x t"created$"0\nX ,p\nu\nX ,p\nu-1\nX ,p\nu\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines" "$tmp/created" "$tmp/link"
