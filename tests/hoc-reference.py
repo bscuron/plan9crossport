@@ -35,6 +35,9 @@ cases = [
     "func f(n) {\nwhile(n>0) {\nif(n==7)return n\nn--\n}\nreturn n\n}\nf(10)\nf(1)",
     "proc p(n) if(n) p(n-1) else print 99\np(98)",
     "func f(n) {\nif(n) return f(n-1)\nreturn 1/0\n}\nf(98)",
+    "w=1\nw/=0\nabs(w)\nsin(w)\ncos(w)\ntan(w)",
+    "w=0\nw/=0\natan(w)\ntanh(w)\nabs(w)",
+    "w=-0\nw\nsin(w)\nsqrt(w)\n0*(-1)", "sqrt(-1)", "log(0)",
     "print 42,unknown()", "print 42,1/0",
 ]
 
