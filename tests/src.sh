@@ -2,7 +2,7 @@
 set -eu
 bin=$(cd "${1:-zig-out/bin}" && pwd)
 d=$(mktemp -d)
-trap 'rm -f "$d/hello" "$d/sample.c" "$d/sample"; rmdir "$d"' EXIT
+trap 'rm -f "$d/hello" "$d/sample.c" "$d/sample" "$d/pe.c" "$d/pe.exe" "$d/pe.pdb"; rmdir "$d"' EXIT
 printf '#!/bin/sh\necho hello\n' >"$d/hello"
 chmod +x "$d/hello"
 test "$("$bin/src" -n "$d/hello")" = "$d/hello"
@@ -20,3 +20,13 @@ Linux|OpenBSD|NetBSD|FreeBSD)
     test "$("$bin/src" -n -s missing "$d/sample")" = "$d/sample.c:2"
     ;;
 esac
+# A PE executable with embedded DWARF needs no Windows runtime to inspect.
+cat >"$d/pe.c" <<'C'
+typedef struct Node { struct Node *next; int value; } Node;
+Node root;
+void __main(void) {}
+int main(void) { return root.value; }
+C
+zig cc -target x86_64-windows-gnu -gdwarf-4 -fno-sanitize=all -O0 -nostdlib -Wl,--entry=main -o "$d/pe.exe" "$d/pe.c"
+test "$("$bin/src" -n "$d/pe.exe")" = "$d/pe.c:4"
+"$bin/acidtypes" "$d/pe.exe" | grep -q '^sizeofNode = 16;$'

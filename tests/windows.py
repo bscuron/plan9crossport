@@ -12,7 +12,7 @@ import tarfile
 import zipfile
 
 
-def dwarf_fixture(order, name=b"Box"):
+def dwarf_fixture(order, name=b"Box", pe=False):
     # Small ELF32 with a struct Box containing a signed 4-byte member x.
     abbrev = bytes.fromhex(
         "01 11 01 00 00 "  # compilation unit
@@ -21,6 +21,22 @@ def dwarf_fixture(order, name=b"Box"):
         "04 0d 00 03 08 49 11 38 0b 00 00 00")  # member
     entries = b"\x01\x02\x04\x05\x03" + name + b"\0\x04\x04x\0\x0c\0\0\0"
     info = struct.pack(order + "IHIB", 7 + len(entries), 4, 0, 4) + entries
+    if pe:
+        # Minimal PE32+ section table. Names reference the COFF string table.
+        image = bytearray(1536)
+        image[:2] = b"MZ"
+        struct.pack_into("<I", image, 60, 64)
+        struct.pack_into("<4sHHIIIHHH", image, 64, b"PE\0\0", 0x8664, 2, 0,
+                         len(image), 0, 240, 2, 0x20b)
+        strings = bytearray(4)
+        for i, (key, payload) in enumerate([(b".debug_info", info), (b".debug_abbrev", abbrev)]):
+            offset = (i + 1) * 512
+            struct.pack_into("<8sIIII", image, 328 + 40 * i, f"/{len(strings)}".encode(),
+                             len(payload), 4096 * (i + 1), 512, offset)
+            strings += key + b"\0"
+            image[offset:offset + len(payload)] = payload
+        struct.pack_into("<I", strings, 0, len(strings))
+        return image + strings
     return elf_fixture(order, b".debug_info", info, b".debug_abbrev", abbrev)
 
 
@@ -89,6 +105,8 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         result = run(nine, ["acidtypes", "stabs.o"], output=None)
         if b"'D' 32 y;" not in result.stdout or not result.stdout.endswith(b"complex Pt pt;\n"):
             raise RuntimeError(f"Unexpected STABS definitions {result.stdout!r}")
+    (cwd / "box.exe").write_bytes(dwarf_fixture("<", pe=True))
+    run(nine, ["acidtypes", "box.exe"], output=definitions.stdout.replace(b"box.o", b"box.exe"))
     (cwd / "anon.o").write_bytes(dwarf_fixture("<", b""))
     result = run(nine, ["acidtypes", "-p", "test", "anon.o"], output=None)
     if b"sizeoftest_2_ = 4;" not in result.stdout:
