@@ -708,7 +708,8 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
     }
 }
 
-pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
+pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, argv: []const [:0]const u8, direct: bool) !u8 {
+    const args = if (direct) argv else argv[1..];
     var count: u8 = 1;
     var grey = false;
     var scrolling = false;
@@ -762,7 +763,8 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     defer arena.deinit();
     var conn: Window = undefined;
     try conn.openHidden(io, a, env);
-    defer conn.close();
+    var connected = true;
+    defer if (connected) conn.close();
     const q = X.Query{ .w = &conn, .a = arena.allocator() };
     const atoms = try Atoms.init(q);
     if (action) |cmd| {
@@ -781,7 +783,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         std.posix.sigaction(sig, &.{ .handler = .{ .handler = requestStop }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
     }
     defer for (signals, &old) |sig, *saved| std.posix.sigaction(sig, saved, null);
-    while (true) {
+    {
         var history: History = .{};
         var started: usize = 0;
         defer for (screens[0..started]) |*screen| screen.close();
@@ -800,6 +802,16 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         if (try dispatch(screens, &arena) == .exit) return 0;
         for (screens) |*screen| screen.manager.restarting = true;
     }
+    // Release every selection and root event mask before the new
+    // instance claims them. Preserve both "rio" and "9 rio" invocation.
+    conn.close();
+    connected = false;
+    const restart = try a.alloc(Str, argv.len + 1);
+    defer a.free(restart);
+    restart[0] = self;
+    for (argv, 1..) |arg, index| restart[index] = arg;
+    std.debug.print("*** rio restarting ***\n", .{});
+    return std.process.replace(io, .{ .argv = restart, .environ_map = env });
 }
 
 test {
