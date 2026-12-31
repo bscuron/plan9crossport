@@ -5,7 +5,7 @@ const quote = @import("flags.zig").quote;
 fn number(r: *Io.Reader) !u32 {
     var n: u32 = 0;
     while (true) {
-        const b = r.takeByte() catch return error.Number;
+        const b = r.takeByte() catch return error.PartialNumber;
         if (b == ' ') return n;
         if (!std.ascii.isDigit(b)) return error.Number;
         n = n *% 10 +% (b - '0');
@@ -26,10 +26,10 @@ const Record = struct {
     flag: u32,
     nr: u32,
     text: Text = .{},
-    fn read(r: *Io.Reader) !?Record {
+    fn read(r: *Io.Reader, comptime limit: u32) !?Record {
         const origin = r.takeByte() catch |err| if (err == error.EndOfStream) return null else return err;
-        var e = Record{ .origin = origin, .op = r.takeByte() catch return error.Number, .q0 = try number(r), .q1 = try number(r), .flag = try number(r), .nr = try number(r) };
-        if (e.nr >= 256) return error.TooLong;
+        var e = Record{ .origin = origin, .op = r.takeByte() catch return error.PartialNumber, .q0 = try number(r), .q1 = try number(r), .flag = try number(r), .nr = try number(r) };
+        if (e.nr > limit) return error.TooLong;
         for (0..e.nr) |_| {
             const ch = try r.takeByte();
             const n = @import("utf.zig").required(ch);
@@ -38,7 +38,7 @@ const Record = struct {
             try r.readSliceAll(dest[1..]);
             e.text.len += n;
         }
-        if ((r.takeByte() catch return error.Newline) != '\n') return error.Newline;
+        if ((r.takeByte() catch return error.PartialNewline) != '\n') return error.Newline;
         return e;
     }
 };
@@ -49,12 +49,17 @@ pub const Event = struct {
     arg: Text = .{},
     loc: Text = .{},
     pub fn read(r: *Io.Reader) !?Event {
-        const raw = try Record.read(r) orelse return null;
+        return readLimit(r, 256);
+    }
+    // The acmeevent command rejects exactly EVENTSIZE runes. libacme and
+    // the editor both accept that length, including 256 four-byte runes.
+    fn readLimit(r: *Io.Reader, comptime limit: u32) !?Event {
+        const raw = try Record.read(r, limit) orelse return null;
         var e = Event{ .original = raw, .expanded = raw };
-        if (raw.flag & 2 != 0) e.expanded = try Record.read(r) orelse return null;
+        if (raw.flag & 2 != 0) e.expanded = try Record.read(r, limit) orelse return null;
         if (raw.flag & 8 != 0) {
-            e.arg = (try Record.read(r) orelse return null).text;
-            e.loc = (try Record.read(r) orelse return null).text;
+            e.arg = (try Record.read(r, limit) orelse return null).text;
+            e.loc = (try Record.read(r, limit) orelse return null).text;
         }
         return e;
     }
@@ -78,11 +83,11 @@ pub fn run(io: Io, w: *Io.Writer) !u8 {
     var buf: [4096]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
     while (true) {
-        const e = Event.read(&input.interface) catch |err| {
+        const e = Event.readLimit(&input.interface, 255) catch |err| {
             const reason: []const u8 = switch (err) {
-                error.Number => "bad number syntax",
+                error.Number, error.PartialNumber => "bad number syntax",
                 error.TooLong => "event string too long",
-                error.Newline => "expected newline",
+                error.Newline, error.PartialNewline => "expected newline",
                 else => "eof",
             };
             std.debug.print("<prog>: {s}\n", .{reason});
@@ -230,20 +235,22 @@ pub const Events = struct {
         defer c.fid = 3;
         ev.window.clunk();
     }
+    fn pop(ev: *Events) !?Event {
+        var input = Io.Reader.fixed(ev.data[0..ev.len]);
+        const event = (Event.read(&input) catch |err| switch (err) {
+            error.PartialNumber, error.PartialNewline, error.EndOfStream => return null,
+            else => return err,
+        }) orelse return null;
+        ev.len = input.bufferedLen();
+        std.mem.copyForwards(u8, ev.data[0..ev.len], input.buffered());
+        return event;
+    }
     pub fn next(ev: *Events) !?Event {
         const c = &ev.window.session.client;
         c.fid = 4;
         defer c.fid = 3;
         while (true) {
-            var input = Io.Reader.fixed(ev.data[0..ev.len]);
-            if (Event.read(&input) catch |err| switch (err) {
-                error.TooLong => return err,
-                else => if (input.bufferedLen() == 0) null else return err,
-            }) |event| {
-                ev.len = input.bufferedLen();
-                std.mem.copyForwards(u8, ev.data[0..ev.len], input.buffered());
-                return event;
-            }
+            if (try ev.pop()) |event| return event;
             const part = try c.read(ev.offset);
             if (part.len == 0) return if (ev.len == 0) null else error.TruncatedEvent;
             if (part.len > ev.data.len - ev.len) return error.TooLong;
@@ -259,3 +266,34 @@ pub const Events = struct {
         try c.write(0, bytes);
     }
 };
+
+test "libacme reassembles split event headers, 256-rune expansions and chorded arguments" {
+    const runes = comptime blk: {
+        var bytes: [1024]u8 = undefined;
+        for (0..256) |i| @memcpy(bytes[i * 4 ..][0..4], "𐐀");
+        break :blk bytes;
+    };
+    const input = "MX1 1 10 0 \nMX0 256 0 256 " ++ runes ++ "\nMA0 2 0 2 λδ\nML0 4 0 4 x:#0\n";
+    const trailing = "KI0 1 0 1 x\n";
+    var ev = Events{ .window = undefined };
+    for (input[0 .. input.len - 1]) |byte| {
+        ev.data[ev.len] = byte;
+        ev.len += 1;
+        try std.testing.expect(try ev.pop() == null);
+    }
+    @memcpy(ev.data[ev.len..][0 .. 1 + trailing.len], "\n" ++ trailing);
+    ev.len += 1 + trailing.len;
+    const first = (try ev.pop()).?;
+    try std.testing.expectEqualStrings(&runes, first.expanded.text.bytes());
+    try std.testing.expectEqualStrings("λδ", first.arg.bytes());
+    try std.testing.expectEqualStrings("x:#0", first.loc.bytes());
+    try std.testing.expectEqualStrings("x", (try ev.pop()).?.original.text.bytes());
+    try std.testing.expectEqual(0, ev.len);
+
+    // Syntax errors at a fragment boundary must not block on another read.
+    @memcpy(ev.data[0..3], "MX!");
+    ev.len = 3;
+    try std.testing.expectError(error.Number, ev.pop());
+    var cli = Io.Reader.fixed(input);
+    try std.testing.expectError(error.TooLong, Event.readLimit(&cli, 255));
+}
