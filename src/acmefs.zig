@@ -134,7 +134,7 @@ const Window = struct {
         w.name_len = name.len;
         w.tag.clearRetainingCapacity();
         try w.tag.appendSlice(a, name);
-        try w.tag.appendSlice(a, " Del Snarf | Look Edit ");
+        try w.tag.appendSlice(a, View.file_text);
         w.isdir = std.mem.endsWith(u8, name, "/");
     }
     fn path(w: *Window) !Str {
@@ -248,10 +248,13 @@ const Window = struct {
         }
     }
     fn notify(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, data: Str) !void {
+        try w.record(h, source, op, start, end, 0, data);
+    }
+    fn record(w: *Window, h: *Host, source: u8, op: u8, start: usize, end: usize, flags: u8, data: Str) !void {
         if (w.readers == 0) return;
         const text = if (runes(data) >= 256) "" else data;
         var head: [96]u8 = undefined;
-        try w.events.appendSlice(h.a, try std.fmt.bufPrint(&head, "{c}{c}{d} {d} 0 {d} ", .{ source, op, start, end, runes(text) }));
+        try w.events.appendSlice(h.a, try std.fmt.bufPrint(&head, "{c}{c}{d} {d} {d} {d} ", .{ source, op, start, end, flags, runes(text) }));
         try w.events.appendSlice(h.a, text);
         try w.events.append(h.a, '\n');
         h.ready.broadcast(h.io);
@@ -271,6 +274,23 @@ const Window = struct {
         if (w.origin > where.start) w.origin = where.start;
         w.dirty = true;
     }
+    fn reply(w: *Window, h: *Host, bytes: Str) !void {
+        // The service thread only parses replies. Run commands and update
+        // the active window on the UI thread, without emitting a second event.
+        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+        const saved = h.replies.items.len;
+        errdefer h.replies.shrinkRetainingCapacity(saved);
+        while (lines.next()) |line| {
+            if (line.len < 3 or line[0] != 'M' or std.mem.findScalar(u8, "xXL", line[1]) == null) return error.BadEvent;
+            var args = std.mem.tokenizeScalar(u8, line[2..], ' ');
+            const q0 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
+            const q1 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
+            const text = if (line[1] == 'x') w.tag.items else w.body.items;
+            if (q0 > q1 or q1 > runes(text) or args.next() != null) return error.BadEvent;
+            if (h.replies.items.len >= 256) return error.TooManyEvents;
+            try h.replies.append(h.a, .{ .id = w.id, .op = line[1], .q0 = q0, .q1 = q1 });
+        }
+    }
     fn write(w: *Window, h: *Host, kind: Kind, bytes: Str) !void {
         h.changed = true;
         switch (kind) {
@@ -280,7 +300,7 @@ const Window = struct {
             .body => try w.edit(h, .{ .start = w.body.items.len, .end = w.body.items.len }, bytes),
             .wrsel => try w.edit(h, w.dot, bytes),
             .data, .xdata => try w.edit(h, w.addr, bytes),
-            .event => if (std.mem.startsWith(u8, bytes, "Mx") or std.mem.startsWith(u8, bytes, "MX")) {} else return error.BadEvent,
+            .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
         }
     }
@@ -295,11 +315,13 @@ const Host = struct {
     changed: bool = false,
     autoindent: bool = false,
     windows: std.ArrayList(*Window) = .empty,
+    replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     fn deinit(h: *Host) void {
         for (h.windows.items) |w| w.deinit(h.a);
         h.windows.deinit(h.a);
+        h.replies.deinit(h.a);
     }
     fn get(h: *Host, id: u32) ?*Window {
         if (id == 0 or id > h.windows.items.len) return null;
@@ -610,7 +632,7 @@ const View = struct {
     const Prompt = enum { none, open, put, name };
     const row_text = "Newcol Putall Next Exit Open";
     const col_text = "New Cut Paste Snarf Undo Redo Delcol";
-    const file_text = " Del Put Get Font | Snarf Name";
+    const file_text = " Del Put Get Font | Snarf Name ";
     const gutter = 16;
     const Band = enum { row, column, file };
 
@@ -810,13 +832,17 @@ const View = struct {
         const commands = switch (band) {
             .row => row_text,
             .column => col_text,
-            .file => file_text,
+            .file => w.tag.items[w.name_len..],
         };
         try f.insert(begin, commands);
         if (hit) |point| {
             if (!draw.ptinrect(point, rect)) return;
             const offset = f.charOfPoint(point);
             if (offset < begin or offset >= f.count() or offset >= begin + commands.len) return;
+            if (band == .file) {
+                const at = w.name_len + advance(commands, 0, offset - begin);
+                return v.action(w, 'x', .{ .start = at, .end = at }, false);
+            }
             var lo = offset - begin;
             var hi = lo;
             while (lo > 0 and commands[lo - 1] != ' ') lo -= 1;
@@ -860,7 +886,7 @@ const View = struct {
         if (eq(cmd, "Undo")) return v.key(26);
         if (eq(cmd, "Redo")) return v.key(25);
         if (eq(cmd, "Put")) return v.key(19);
-        if (eq(cmd, "Get")) w.getFile(v.host) catch |err| {
+        if (eq(cmd, "Get")) return w.getFile(v.host) catch |err| {
             v.warning = @errorName(err);
         };
         if (eq(cmd, "Font")) w.fixed = !w.fixed;
@@ -871,6 +897,7 @@ const View = struct {
             };
             for (v.host.windows.items) |other| if (!other.deleted and other.column == v.selected) return v.activate(other.id);
             _ = try v.newWindow();
+            return;
         }
         if (eq(cmd, "Delcol") and v.ncol > 1) {
             for (v.host.windows.items) |other| {
@@ -993,18 +1020,58 @@ const View = struct {
         opened.column = v.selected;
         v.activate(opened.id);
     }
+    fn replay(v: *View) !void {
+        const replies = &v.host.replies;
+        defer replies.clearRetainingCapacity();
+        for (replies.items) |event| {
+            const w = v.host.get(event.id) orelse continue;
+            const text = if (event.op == 'x') w.tag.items else w.body.items;
+            if (event.q1 > runes(text)) continue;
+            v.activate(w.id);
+            try v.action(w, event.op, .{ .start = advance(text, 0, event.q0), .end = advance(text, 0, event.q1) }, true);
+        }
+    }
     fn look(v: *View, w: *Window, pos: usize) !void {
-        const text = w.body.items;
-        const inside = pos >= w.dot.start and pos < w.dot.end;
-        var lo = if (inside) w.dot.start else pos;
-        var hi = if (inside) w.dot.end else pos;
-        if (!inside) {
-            const delim: Str = if (w.isdir) "\n" else " \n\t\r'\"<>()[]";
-            while (lo > 0 and std.mem.findScalar(u8, delim, text[lo - 1]) == null) lo -= 1;
-            while (hi < text.len and std.mem.findScalar(u8, delim, text[hi]) == null) hi += 1;
+        try v.action(w, 'L', .{ .start = pos, .end = pos }, false);
+    }
+    fn action(v: *View, w: *Window, op: u8, where: Range, external: bool) !void {
+        const text = if (op == 'x') w.tag.items else w.body.items;
+        var lo = where.start;
+        var hi = where.end;
+        if (lo == hi) {
+            if (op != 'x' and w.dot.start <= lo and lo < w.dot.end) {
+                lo = w.dot.start;
+                hi = w.dot.end;
+            } else {
+                const delim: Str = if (w.isdir and op == 'L') "\n" else " \n\t\r'\"<>()[]";
+                while (lo > 0 and std.mem.findScalar(u8, delim, text[lo - 1]) == null) lo -= 1;
+                while (hi < text.len and std.mem.findScalar(u8, delim, text[hi]) == null) hi += 1;
+            }
         }
         if (hi == lo) return;
         const needle = text[lo..hi];
+        if (!external and w.readers != 0) {
+            var flags: u8 = 0;
+            if (op == 'L') {
+                if (w.isdir) flags |= 4;
+            } else {
+                var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text, ' ');
+                while (commands.next()) |cmd| if (eq(cmd, needle) and !eq(cmd, "|")) {
+                    flags |= 1;
+                    break;
+                };
+            }
+            const expanded = lo != where.start or hi != where.end;
+            const start = runes(text[0..where.start]);
+            const input = text[where.start..where.end];
+            try w.record(v.host, 'M', op, start, start + runes(input), flags | if (expanded) @as(u8, 2) else 0, input);
+            if (expanded) {
+                const q0 = runes(text[0..lo]);
+                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (op == 'L') flags else 0, needle);
+            }
+            return;
+        }
+        if (op != 'L') return v.execute(w, needle);
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
@@ -1285,10 +1352,11 @@ const View = struct {
                 }
             }
         }
-        if (m.buttons & 1 != 0 or pressed & 4 != 0) {
+        if (m.buttons & 1 != 0 or pressed & 6 != 0) {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
             const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
+            if (pressed & 2 != 0) return v.action(w, 'X', .{ .start = pos, .end = pos }, false);
             if (pressed & 4 != 0) {
                 v.warning = "";
                 v.look(w, pos) catch |err| {
@@ -1371,6 +1439,9 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                     repaint = true;
                 },
             }
+            if (h.replies.items.len != 0) view.replay() catch |err| {
+                view.warning = @errorName(err);
+            };
             if (view.closing) return;
             if (h.changed) repaint = true;
             h.changed = false;
@@ -1676,4 +1747,50 @@ test "CRLF keeps raw event positions while cursor movement, paste and indentatio
     try t.expectEqualStrings("a  β", w.body.items);
     try v.paste(w, w.dot, "\n1\r\n2\n");
     try t.expectEqualStrings("a\r\n1\r\n2\r\n  β", w.body.items);
+}
+
+test "Acme mouse events expand Unicode commands and replay client replies only once" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.write(&h, .body, "λμ Font λμ");
+    try w.write(&h, .tag, "Send ");
+    w.readers = 1;
+    try v.mouse(.{ .buttons = 4, .x = 17, .y = v.top * 3 + 2, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 17, .y = v.top * 3 + 2, .time = 2 });
+    try t.expectEqualStrings("ML0 0 2 0 \nML0 2 0 2 λμ\n", w.events.items);
+    const font_x = View.gutter + try font.stringWidth("λμ ") + 1;
+    try v.mouse(.{ .buttons = 2, .x = font_x, .y = v.top * 3 + 2, .time = 3 });
+    try v.mouse(.{ .buttons = 0, .x = font_x, .y = v.top * 3 + 2, .time = 4 });
+    const tag_x = View.gutter + try font.stringWidth(View.file_text) + 1;
+    try v.mouse(.{ .buttons = 2, .x = tag_x, .y = v.top * 2 + 2, .time = 5 });
+    try t.expect(!w.fixed);
+    const Event = @import("acme.zig").Event;
+    var r = Io.Reader.fixed(w.events.items);
+    const lookup = (try Event.read(&r)).?;
+    const command = (try Event.read(&r)).?;
+    const custom = (try Event.read(&r)).?;
+    try t.expectEqual(3, command.original.flag);
+    try t.expectEqualStrings("Font", command.expanded.text.bytes());
+    try t.expectEqualStrings("Send", custom.expanded.text.bytes());
+    try t.expectEqual('x', custom.original.op);
+    w.events.clearRetainingCapacity();
+    var buf: [96]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try lookup.reply(&out);
+    try command.reply(&out);
+    try w.write(&h, .event, out.buffered());
+    try t.expectError(error.BadEvent, w.write(&h, .event, "MX3 7\nMX0 500\n"));
+    try v.replay();
+    try t.expect(w.fixed);
+    try t.expectEqualStrings("λμ", w.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqual("λμ Font ".len, w.dot.start);
+    try t.expectEqual(0, w.events.items.len);
+    try t.expectEqual(0, h.replies.items.len);
 }
