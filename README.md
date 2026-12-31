@@ -732,7 +732,7 @@ incremental scoring. `dup` and `split` share the backing storage. Fill
 any reserved header or trailer before sharing a packet. Keep its allocator
 alive until all shared ranges are released with `deinit`. For external
 storage, `foreign` calls the supplied release function once the last
-reference is dropped.
+reference is dropped. `Client.readPacket` allocates only the returnednbytes. `Client.writePacket` sends each segment directly and leavesnownership with the caller.
 
 `plan9.venti.writeFile` streams blocks from a reader. `plan9.venti.File`
 supports random access and sequential copies, caching a single block per

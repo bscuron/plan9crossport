@@ -297,32 +297,66 @@ pub const Client = struct {
     pub fn sync(c: *Client) !void {
         try c.simple(16);
     }
-    pub fn read(c: *Client, link: Score, kind: u8, buf: []u8) !Str {
+    fn readLength(c: *Client, link: Score, kind: u8, capacity: usize) !usize {
         if (kind > root_type) return error.InvalidType;
-        if (mem.eql(u8, &empty, &link)) return buf[0..0];
-        const count = std.math.cast(u32, buf.len) orelse return error.PacketTooLarge;
+        if (mem.eql(u8, &empty, &link)) return 0;
+        const count = std.math.cast(u32, capacity) orelse return error.PacketTooLarge;
         if (c.version == .v02 and count > 65535) return error.PacketTooLarge;
         try c.start(12, if (count >= 65536) 26 else 24);
         try c.out.writeAll(&link);
         try c.out.writeAll(&.{ toDisk(kind), 0 });
         if (count >= 65536) try c.out.writeInt(u32, count, .big) else try c.out.writeInt(u16, @intCast(count), .big);
         const n = try c.reply(12);
-        if (n > buf.len) return error.InvalidReply;
-        try c.in.readSliceAll(buf[0..n]);
-        if (!mem.eql(u8, &score(buf[0..n]), &link)) return error.ScoreMismatch;
+        if (n > capacity) return error.InvalidReply;
+        return n;
+    }
+    fn readData(c: *Client, link: Score, buf: []u8) !void {
+        try c.in.readSliceAll(buf);
+        if (!mem.eql(u8, &score(buf), &link)) return error.ScoreMismatch;
+    }
+    pub fn read(c: *Client, link: Score, kind: u8, buf: []u8) !Str {
+        const n = try c.readLength(link, kind, buf.len);
+        try c.readData(link, buf[0..n]);
         return buf[0..n];
     }
-    pub fn write(c: *Client, kind: u8, buf: Str) !Score {
+    /// Allocate just the returned bytes, up to the caller's limit.
+    pub fn readPacket(c: *Client, a: Alloc, link: Score, kind: u8, limit: usize) !Packet {
+        const n = try c.readLength(link, kind, limit);
+        var packet = Packet.init(a);
+        errdefer packet.deinit();
+        const data = packet.trailer(n) catch |err| {
+            try c.in.discardAll(n);
+            return err;
+        };
+        try c.readData(link, data);
+        return packet;
+    }
+    fn beginWrite(c: *Client, kind: u8, len: usize) !void {
         if (kind > root_type) return error.InvalidType;
-        if (buf.len == 0) return empty;
-        try c.start(14, 4 + buf.len);
+        if (len == 0) return;
+        if (len > std.math.maxInt(u32) - 6) return error.PacketTooLarge;
+        try c.start(14, 4 + len);
         try c.out.writeAll(&.{ toDisk(kind), 0, 0, 0 });
-        try c.out.writeAll(buf);
+    }
+    fn writeReply(c: *Client, want: Score) !Score {
         if (try c.reply(14) != 20) return error.InvalidReply;
         var link: Score = undefined;
         try c.in.readSliceAll(&link);
-        if (!mem.eql(u8, &score(buf), &link)) return error.ScoreMismatch;
+        if (!mem.eql(u8, &want, &link)) return error.ScoreMismatch;
         return link;
+    }
+    pub fn write(c: *Client, kind: u8, buf: Str) !Score {
+        try c.beginWrite(kind, buf.len);
+        if (buf.len == 0) return empty;
+        try c.out.writeAll(buf);
+        return c.writeReply(score(buf));
+    }
+    /// Send all segments directly. The caller retains ownership.
+    pub fn writePacket(c: *Client, kind: u8, packet: *const Packet) !Score {
+        try c.beginWrite(kind, packet.len);
+        if (packet.len == 0) return empty;
+        try packet.writeTo(c.out);
+        return c.writeReply(packet.score());
     }
 };
 
@@ -764,4 +798,56 @@ test "libventi sparse resize and writes cross pointer levels without payloads" {
     try t.expectEqual(f.entry, try g.resize(t.allocator, 0));
     try t.expectError(error.FileTooBig, f.resize(t.allocator, std.math.maxInt(u48)));
     try t.expectError(error.FileTooBig, f.writeAt(t.allocator, std.math.maxInt(u48), &bytes));
+}
+
+test "segmented packet I/O matches contiguous client frames in 02 and 04" {
+    const t = std.testing;
+    const link = score("payload");
+    var packet = Packet.init(t.allocator);
+    defer packet.deinit();
+    try packet.append("pay");
+    try packet.append("load");
+    var buffer: [65536]u8 = undefined;
+    for ([_]Version{ .v02, .v04 }) |version| {
+        const limit: usize = if (version == .v02) 65535 else 65536;
+        var replies: [64]u8 = undefined;
+        var response = Io.Writer.fixed(&replies);
+        try putLength(&response, version, 22);
+        try response.writeAll("\x0f\x00");
+        try response.writeAll(&link);
+        try putLength(&response, version, 9);
+        try response.writeAll("\x0d\x01payload");
+        var raw = Io.Reader.fixed(response.buffered());
+        var segmented = Io.Reader.fixed(response.buffered());
+        var dst1: [64]u8 = undefined;
+        var dst2: [64]u8 = undefined;
+        var out1 = Io.Writer.fixed(&dst1);
+        var out2 = Io.Writer.fixed(&dst2);
+        var a = Client{ .in = &raw, .out = &out1, .version = version };
+        var b = Client{ .in = &segmented, .out = &out2, .version = version };
+        var zero = try b.readPacket(t.allocator, empty, data_type, limit);
+        defer zero.deinit();
+        try t.expectEqual(empty, try b.writePacket(data_type, &zero));
+        try t.expectEqual(0, out2.buffered().len);
+        try t.expectEqual(try a.write(data_type, "payload"), try b.writePacket(data_type, &packet));
+        const expected = try a.read(link, data_type, buffer[0..limit]);
+        var got = try b.readPacket(t.allocator, link, data_type, limit);
+        defer got.deinit();
+        try t.expectEqual(expected.len, got.allocated());
+        try t.expectEqual(.eq, packet.compare(&got));
+        try t.expectEqualSlices(u8, out1.buffered(), out2.buffered());
+    }
+}
+
+test "packet read allocation and score failures preserve the next frame" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("\x00\x05\x0d\x00abc\x00\x05\x0d\x01xyz\x00\x02\x03\x02");
+    var bytes: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var c = Client{ .in = &in, .out = &out, .version = .v02 };
+    const link = score("abc");
+    try t.expectError(error.PacketTooLarge, c.readPacket(t.allocator, link, 0, 65536));
+    try t.expectError(error.OutOfMemory, c.readPacket(std.testing.failing_allocator, link, 0, 3));
+    try t.expectError(error.ScoreMismatch, c.readPacket(t.allocator, link, 0, 3));
+    try c.ping();
 }
