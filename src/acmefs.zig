@@ -2390,11 +2390,17 @@ const Command = struct {
             for (ranges, copies, 0..) |item, *copy, i| {
                 if (item.command.len == 0 or std.mem.findScalar(u8, item.command, 0) != null) return error.InvalidCommand;
                 const text = if (i != 0 and eq(copies[i - 1].command, item.command)) copies[i - 1].command else try a.dupe(u8, item.command);
-                copy.* = .{ .where = item.where, .command = text };
+                copy.* = .{ .op = item.op, .where = item.where, .command = text };
             }
             job.ranges = copies;
             job.original = try a.dupe(u8, owner.?.doc.body.items);
-            job.where = .{ .start = ranges[0].where.start, .end = ranges[ranges.len - 1].where.end };
+            var first = true;
+            for (ranges) |item| {
+                if (item.op == '>') continue;
+                if (first) job.where.start = item.where.start;
+                job.where.end = item.where.end;
+                first = false;
+            }
         }
         if (!job.local and (mode == '|' or mode == '>')) job.input = if (owner) |w| try a.dupe(u8, w.doc.body.items[where.start..where.end]) else "";
         job.replace = !job.local and owner != null and (mode == '|' or mode == '<');
@@ -2499,20 +2505,20 @@ const Command = struct {
         if (bytes.len != 0) try h.outputIn(job.id, job.output_dir, bytes);
     }
     fn capture(job: *Command) !Result {
-        if (job.ranges.len == 0) return job.captureOne();
+        if (job.ranges.len == 0) return job.captureOne(job.replace);
         const h = job.host;
         const a = job.arena.allocator();
-        const has_input = job.input != null;
         var out = Io.Writer.Allocating.init(a);
         var diagnostics = Io.Writer.Allocating.init(a);
         var pos = job.where.start;
         for (job.ranges) |item| {
             const r = item.where;
             job.text = item.command;
-            if (has_input) job.input = job.original[r.start..r.end];
-            const result = try job.captureOne();
+            job.input = if (item.op == '<') null else job.original[r.start..r.end];
+            const result = try job.captureOne(item.op != '>');
             try diagnostics.writer.writeAll(result.diagnostics);
             if (!result.success) return .{ .diagnostics = diagnostics.written(), .status = result.status };
+            if (item.op == '>') continue;
             if (job.replace) {
                 try out.writer.writeAll(job.original[pos..r.start]);
                 // A child may write to editout as well as stdout.
@@ -2530,7 +2536,7 @@ const Command = struct {
         }
         return .{ .out = out.written(), .diagnostics = diagnostics.written(), .success = true };
     }
-    fn captureOne(job: *Command) !Result {
+    fn captureOne(job: *Command, replace: bool) !Result {
         const shell = job.env.get("acmeshell") orelse "";
         return @import("editorpipe.zig").capture(job.host.io, job.arena.allocator(), .{
             .runner = job.bin,
@@ -2540,7 +2546,7 @@ const Command = struct {
             .input = job.input,
             .stream = if (job.stream_selection)
                 .{ .context = job, .emit = emit, .selection = streamSelection }
-            else if (job.replace or job.collecting)
+            else if (replace or job.collecting)
                 null
             else
                 .{ .context = job, .emit = emit },
@@ -4626,7 +4632,8 @@ const View = struct {
             if (first) |prev| {
                 const old = buffers[prev].nested;
                 const both_files = old.files.items.len != 0 and f.nested.files.items.len != 0;
-                if (!both_files and (old.op != f.nested.op or (old.op == 'e' and !eq(old.arg, f.nested.arg)))) return error.MixedCommands;
+                const both_shell = old.files.items.len == 0 and f.nested.files.items.len == 0 and old.op != 'e' and f.nested.op != 'e';
+                if (!both_files and !both_shell and old.op != f.nested.op) return error.MixedCommands;
             } else first = i;
             count += 1;
         }
@@ -9545,6 +9552,12 @@ test "Acme X filters run in sequence and undo across all matching files" {
     try v.editCommand(x, ",{\n1|tr a-z A-Z\n2|tr e E\n}");
     try h.commands.await(t.io);
     try t.expectEqualStrings("ONE\nEnd", x.doc.body.items);
+    try x.history(&h, false);
+    try t.expectEqualStrings("one\nend", x.doc.body.items);
+    try v.editCommand(x, ",{\n1>cat\n1|tr a-z A-Z\n1>cat\n2<echo other\n}");
+    try h.commands.await(t.io);
+    try t.expectEqualStrings("ONE\nother\n", x.doc.body.items);
+    try t.expectEqualStrings("one\none\n", h.get(h.error_window.?).?.doc.body.items);
     try x.history(&h, false);
     try t.expectEqualStrings("one\nend", x.doc.body.items);
     try v.editCommand(x, "X/first|second/ 1|printf '%s' $winid");

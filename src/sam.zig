@@ -550,18 +550,25 @@ const Editor = struct {
                 if (cmd == 'r' or cmd == 'w') {
                     if (plan.op != 0 and plan.op != 'r' and plan.op != 'w') return error.MixedCommands;
                     if (cmd == 'r') {
-                        if (plan.read_end > where.start) return error.Sequence;
-                        plan.read_end = where.end;
+                        if (plan.replacement_end > where.start) return error.Sequence;
+                        plan.replacement_end = where.end;
                     }
                     try plan.files.append(e.a, .{ .kind = cmd, .range = where, .path = p.s });
                     plan.op = cmd;
                     return;
                 }
-                if (plan.op != 0 and (plan.op != cmd or (cmd == 'e' and !std.mem.eql(u8, plan.arg, p.s)))) return error.MixedCommands;
-                if (plan.ranges.getLastOrNull()) |last| if (last.where.end > where.start) return error.Sequence;
-                plan.op = cmd;
-                if (plan.ranges.items.len == 0) plan.arg = p.s;
-                try plan.ranges.append(e.a, .{ .where = where, .command = p.s });
+                if (plan.files.items.len != 0 or (plan.op != 0 and (cmd == 'e' or plan.op == 'e'))) return error.MixedCommands;
+                // Sending a selection to a process does not edit it. Its
+                // address can overlap or precede earlier replacements.
+                if (cmd != '>') {
+                    if (plan.replacement_end > where.start) return error.Sequence;
+                    plan.replacement_end = where.end;
+                }
+                if (plan.op == 0 or (plan.op == '>' and cmd != '>')) {
+                    plan.op = cmd;
+                    plan.arg = p.s;
+                }
+                try plan.ranges.append(e.a, .{ .op = cmd, .where = where, .command = p.s });
                 return;
             }
         }
@@ -1199,10 +1206,10 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
 // The local Acme command dispatcher executes these ranges only after the
 // entire expression succeeds. Each offset refers to the original buffer.
 pub const AcmeNested = struct {
-    pub const Filter = struct { where: Range, command: Str };
+    pub const Filter = struct { where: Range, command: Str, op: u8 };
     const FileOp = struct { kind: u8, range: Range, path: Str };
     files: std.ArrayList(FileOp) = .empty,
-    read_end: usize = 0,
+    replacement_end: usize = 0,
     op: u8 = 0,
     arg: Str = "",
     ranges: std.ArrayList(Filter) = .empty,
