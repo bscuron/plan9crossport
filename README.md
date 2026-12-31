@@ -724,6 +724,11 @@ captures in UTF-8 replacements.
 ## Verification
 
 Build the x86-64 Windows executables and the desktop test together.
+The Native Zig builds workflow tests Linux, macOS and Windows on pushes
+and pull requests to master. Its manual run form adds an optional Windows
+desktop check for GDI, rio and 9term. The default job checks commands,
+offscreen drawing and the unit suite.
+
 On Unix with Wine, Python 3, Xvfb, xauth, OpenSSL and xdpyinfo, run
 
 ```sh
