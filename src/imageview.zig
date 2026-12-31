@@ -60,9 +60,18 @@ pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?
     return play(io, a, env, title, data, size, &.{}, 1);
 }
 pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size, delays: []const i32, loops: u16) !bool {
-    if (data.len == 0) return false;
+    return playInput(io, a, env, title, data, size, delays, loops, null);
+}
+/// Live sources return a newly owned image or null on clean EOF. Queue at
+/// most one decoded frame while handling expose, resize and pause events.
+pub fn follow(io: Io, a: Alloc, env: *const Env, title: Str, size: ?Size, source: anytype) !bool {
+    return playInput(io, a, env, title, "", size, &.{}, 1, source);
+}
+fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size, delays: []const i32, loops: u16, source: anytype) !bool {
+    const live = @TypeOf(source) != @TypeOf(null);
+    if (!live and data.len == 0) return false;
     var src = Io.Reader.fixed(data);
-    var im = try mem.readmemimage(a, &src);
+    var im = if (live) try source.frame() orelse return false else try mem.readmemimage(a, &src);
     defer im.deinit();
     const dims = size orelse Size{ .w = @intCast(std.math.clamp(d.Dx(im.r) +| 14, 96, 960)), .h = @intCast(std.math.clamp(d.Dy(im.r) +| 14, 96, 740)) };
     var win: Window = undefined;
@@ -77,7 +86,22 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Siz
     try offsets.append(a, 0);
     var index: usize = 0;
     var repeats: u16 = loops;
-    var playing = delays.len > 1;
+    var playing = live or delays.len > 1;
+    var stepping = false;
+    var done: Io.Event = .unset;
+    var task: ?Io.Future(anyerror!?Image) = null;
+    defer if (task) |*pending| {
+        if (pending.cancel(io) catch null) |result| {
+            var unused = result;
+            unused.deinit();
+        }
+    };
+    const Worker = struct {
+        fn read(input: @TypeOf(source), context: Io, event: *Io.Event) anyerror!?Image {
+            defer event.set(context);
+            return input.frame();
+        }
+    };
     var started = Io.Timestamp.now(io, .awake).toMilliseconds();
     var dirty = true;
     while (true) {
@@ -87,9 +111,33 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Siz
             dirty = false;
         }
         var direction: i32 = 0;
+        if (live and (playing or stepping)) {
+            if (task == null) {
+                done.reset();
+                task = try io.concurrent(Worker.read, .{ source, io, &done });
+            }
+            if (!try win.waitEvent(0)) {
+                if (!done.isSet()) {
+                    done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(12) } }) catch |err| switch (err) {
+                        error.Timeout => {},
+                        else => return err,
+                    };
+                    continue;
+                }
+                const frame = task.?.await(io);
+                task = null;
+                const next = try frame orelse return false;
+                if (d.Dx(next.r) != d.Dx(im.r) or d.Dy(next.r) != d.Dy(im.r)) view.fit(canvas, next);
+                im.deinit();
+                im = next;
+                dirty = true;
+                stepping = false;
+                continue;
+            }
+        }
         const elapsed = Io.Timestamp.now(io, .awake).toMilliseconds() - started;
-        const wait: i32 = if (playing) @intCast(std.math.clamp(delays[index] - elapsed, 0, std.math.maxInt(i32))) else -1;
-        if (playing and !try win.waitEvent(wait)) {
+        const wait: i32 = if (!live and playing) @intCast(std.math.clamp(delays[index] - elapsed, 0, std.math.maxInt(i32))) else -1;
+        if (!live and playing and !try win.waitEvent(wait)) {
             if (index + 1 == delays.len) {
                 if (repeats == 1) {
                     playing = false;
@@ -122,11 +170,11 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Siz
             .key => |key| switch (key) {
                 'q', 127, 4 => return true,
                 10 => {
-                    if (delays.len > 0) return false;
+                    if (live or delays.len > 0) return false;
                     direction = 1;
                 },
                 ' ' => {
-                    if (delays.len > 1) {
+                    if (live or delays.len > 1) {
                         playing = !playing;
                         started = Io.Timestamp.now(io, .awake).toMilliseconds();
                     } else direction = 1;
@@ -165,6 +213,10 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Siz
             },
         }
         if (direction == 0) continue;
+        if (live) {
+            if (direction > 0) stepping = true;
+            continue;
+        }
         playing = false;
         if (direction < 0) {
             if (index == 0) continue;
