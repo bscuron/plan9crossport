@@ -528,3 +528,10 @@ for charset in unicode-be unicode-le utf1 big5 ujis jis-kanji ms-kanji gb2312 eu
 done
 printf '&eacute; &amp; &#x65e5; &#26412;\n' > "$tmp/input"
 compare tcs -f html
+
+printf 'data\000with\nbytes' > "$tmp/input"
+: > "$tmp/created"
+compare plumb -p "$tmp/created" -i
+test ! -s "$tmp/created"
+compare plumb -p "$tmp/absent" text
+compare plumb -i file

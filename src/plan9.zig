@@ -14,6 +14,7 @@ pub const utf = @import("utf.zig");
 pub const ninep = @import("ninep.zig");
 pub const getns = @import("namespace.zig").getns;
 pub const Client = @import("client.zig").Client;
+pub const Session = @import("client.zig").Session;
 pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {

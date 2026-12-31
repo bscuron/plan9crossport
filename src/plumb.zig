@@ -91,3 +91,87 @@ test "binary message framing, quoted attributes, duplicate keys and short reads"
     try m.pack(&w.writer);
     try std.testing.expectEqualStrings(raw, w.written());
 }
+
+fn usage() u8 {
+    std.debug.print("usage: plumb [-p plumbfile] [-a 'attr=value ...'] [-s src] [-d dst] [-t type] [-w wdir] -i | data1\n", .{});
+    return 1;
+}
+pub fn run(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ.Map, argv: []const [:0]const u8) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = Message{ .src = "plumb", .wdir = try std.process.currentPathAlloc(io, a) };
+    var input = false;
+    var debug = false;
+    var path: ?Str = null;
+    var args = argv;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const flags = args[0][1..];
+        args = args[1..];
+        if (std.mem.eql(u8, flags, "-")) break;
+        for (flags, 0..) |flag, i| {
+            if (flag == '9') {
+                debug = true;
+                continue;
+            }
+            if (flag == 'i') {
+                input = true;
+                continue;
+            }
+            const value: Str = if (i + 1 < flags.len) flags[i + 1 ..] else blk: {
+                if (args.len == 0) return usage();
+                const arg = args[0];
+                args = args[1..];
+                break :blk arg;
+            };
+            switch (flag) {
+                'a' => try m.addAttrs(a, value),
+                'd' => m.dst = value,
+                's' => m.src = value,
+                'p' => path = value,
+                'k', 't' => m.kind = value,
+                'w' => m.wdir = value,
+                else => return usage(),
+            }
+            break;
+        }
+    }
+    if (input != (args.len == 0)) return usage();
+    var session: @import("client.zig").Session = undefined;
+    const file: ?Io.File = if (path) |p| Io.Dir.cwd().openFile(io, p, .{ .mode = .write_only }) catch |err| {
+        std.debug.print("plumb: can't open plumb file: {s}\n", .{if (err == error.FileNotFound) "No such file or directory" else @errorName(err)});
+        return 1;
+    } else null;
+    if (file == null) {
+        const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+        try session.connect(io, try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns}), user, "", debug);
+    }
+    defer if (file) |f| f.close(io) else session.close(io);
+    if (file == null) {
+        try session.client.walk("send");
+        try session.client.open(1);
+    }
+    if (input) {
+        var buf: [8192]u8 = undefined;
+        var r = Io.File.stdin().readerStreaming(io, &buf);
+        m.data = try r.interface.allocRemaining(a, .unlimited);
+        if (m.lookup("action") == null) try m.addAttrs(a, "action=showdata");
+    }
+    // libplumb accepts only the descriptor obtained from plumbopen.
+    if (file != null) {
+        std.debug.print("plumb: can't send message: fd is not the plumber\n", .{});
+        return 1;
+    }
+    var offset: u64 = 0;
+    for (0..@max(1, args.len)) |i| {
+        if (!input) m.data = args[i];
+        var w = Io.Writer.Allocating.init(gpa);
+        defer w.deinit();
+        try m.pack(&w.writer);
+        const bytes = w.written();
+        try session.client.write(offset, bytes);
+        offset += bytes.len;
+    }
+    _ = try session.client.call(.{ .kind = .Tclunk, .fid = 2 });
+    return 0;
+}

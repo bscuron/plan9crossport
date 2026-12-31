@@ -10,6 +10,7 @@ pub const Command = enum {
     getflags,
     ramfs,
     namespace,
+    plumb,
     rc,
     p,
     @"9p",
