@@ -230,6 +230,69 @@ def raw_input(prefix, custom_interrupt=False):
                 proc.wait(timeout=5)
 
 
+def held_input(prefix, raw_send=False):
+    with private_display(prefix) as (screen, env, cwd):
+        controls = b"\x02\x0c\x16\x1a\x18\x12\x14\x10"
+        script = f"stty raw -echo; /bin/dd bs=1 count={len(controls)+5} of=typed 2>/dev/null; wintext >seen"
+        if raw_send:
+            script = "stty raw -echo; echo run; /bin/dd bs=1 count=8 of=typed 2>/dev/null; wintext >seen"
+        proc = sp.Popen([prefix / "bin/9term", "-s" if raw_send else "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         record_listener + script + wait_for_done],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        try:
+            typed = cwd / "typed"
+            for _ in range(60):
+                if typed.exists():
+                    break
+                time.sleep(.1)
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+            screen.escape()
+            if raw_send:
+                screen.type("ab\nc")
+                screen.move(17, 7)
+                screen.button(1, True)
+                screen.move(44, 7)
+                screen.button(1, False)
+                screen.move(300, 130)
+                screen.button(2, True)
+                screen.move(300, 215)  # Send
+                screen.button(2, False)
+            else:
+                # These Ctrl combinations have no 9term editing function.
+                for key in "blvzxrtp":
+                    control(screen, key)
+                screen.type("ab")
+                control(screen, "d")
+                screen.type("c")
+            time.sleep(.3)
+            check(typed.read_bytes() == b"", "Input bypassed hold")
+            screen.escape()
+            if not raw_send:
+                time.sleep(.3)
+                check(typed.read_bytes() == controls + b"ab\x04", "Release should send only through Ctrl-D")
+                screen.type("\n")
+            for _ in range(50):
+                if (cwd / "seen").exists() and (cwd / "seen").read_bytes():
+                    break
+                time.sleep(.1)
+            if raw_send:
+                check(typed.read_bytes() == b"ab\ncrun\n", "Raw Send preceded editable input")
+                check((cwd / "seen").read_bytes() == b"run\nab\nc", "Raw Send was echoed")
+            else:
+                check(typed.read_bytes() == controls + b"ab\x04c\n", "Wrong input after Ctrl-D")
+                check((cwd / "seen").read_bytes() == typed.read_bytes(), "Ctrl-D lost from wintext")
+        finally:
+            if not (cwd / "seen").exists() and proc.poll() is None:
+                # Finish dd even on a failed check so the listener can close.
+                screen.type("1234567890123\n")
+                screen.escape()
+                screen.type("1234567890123\n")
+            finish(proc, cwd)
+
+
 def cooked_input(prefix):
     with private_display(prefix) as (screen, env, cwd):
         lines = b"".join(b"line %03d\n" % i for i in range(80))
@@ -536,6 +599,8 @@ if __name__ == "__main__":
     for root in prefixes:
         defaults(root)
         transcript(root)
+        held_input(root)
+        held_input(root, raw_send=True)
         cooked_input(root)
         plumbing(root)
         raw_input(root)

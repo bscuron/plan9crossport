@@ -60,7 +60,7 @@ pub fn run(argv: Args, out: *Writer) !u8 {
                     args = args[1..];
                     break :blk arg;
                 };
-                format = Format.parse(s) catch return usage();
+                format = Format.parsePlan9(s) catch return usage();
                 break;
             },
             else => return usage(),
@@ -84,6 +84,8 @@ test "seq ranges and formats" {
         .{ &.{ "1_2", "  2e+tail" }, "1\n2\n" },
         .{ &.{ "-w", "-f", "  % 5g", "-1", "1" }, "00000-1\n0000000\n0000001\n" },
         .{ &.{ "-w", "-f", "  hi %5g", "1" }, "00hi     1\n" },
+        .{ &.{ "-f", "%8.2+,f", "1234", "1234" }, "+1234.00\n" },
+        .{ &.{ "-f", "%'08hu.2f", "1234", "1234" }, "01234.00\n" },
         .{ &.{ "-f", "%+ g", "-0", "1" }, "+0\n+1\n" },
         .{ &.{ "-f", "%.17g", "4.9e-324", "4.9e-324" }, "0.0000000000000014e-308\n" },
         .{ &.{ "-f", "%.6G", "1e-312", "1e-312" }, "0.0001E-308\n" },

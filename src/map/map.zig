@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
+const numeric = @import("../atof.zig");
 const coord = @import("coordinates.zig");
 const Place = coord.Place;
 const Orientation = coord.Orientation;
@@ -30,18 +31,41 @@ fn number(s: Str) !f64 {
 fn values(args: *Args, dest: []f64) !usize {
     var n: usize = 0;
     while (n < dest.len and args.len > 0 and !option(args.*[0])) : (n += 1) {
-        dest[n] = try number(args.*[0]);
+        dest[n] = numeric.atof(args.*[0]);
+        if (!std.math.isFinite(dest[n])) return error.Argument;
         args.* = args.*[1..];
     }
     return n;
 }
-fn within(bounds: [4]f64, g: Place) bool {
-    const lat = g.lat.angle;
-    if (lat < bounds[0] * rad - 2 * fuzz or lat > bounds[1] * rad + 2 * fuzz) return false;
-    const lon = g.lon.angle;
-    for ([_]f64{ lon, lon + 2 * pi, lon - 2 * pi }) |x| if (x >= bounds[2] * rad - 2 * fuzz and x <= bounds[3] * rad + 2 * fuzz) return true;
-    return false;
-}
+
+// Keep the clipping bounds separate from the survey range. In map.c
+// radbds runs before windlim and before longitude ranges are unwrapped.
+const Bounds = struct {
+    south: f64,
+    north: f64,
+    west: f64,
+    east: f64,
+    wrap: enum { none, west, east },
+
+    fn init(degrees: [4]f64, kind: enum { limits, window }) Bounds {
+        return .{
+            .south = degrees[0] * rad - fuzz,
+            .north = degrees[1] * rad + fuzz,
+            .west = degrees[2] * rad - fuzz,
+            .east = degrees[3] * rad + fuzz,
+            .wrap = if (kind == .window) .none else if (degrees[2] < -180) .west else if (degrees[3] > 180) .east else .none,
+        };
+    }
+
+    fn contains(b: Bounds, g: Place) bool {
+        if (g.lat.angle < b.south - fuzz or g.lat.angle > b.north + fuzz) return false;
+        const lon = g.lon.angle;
+        if (b.wrap == .west) return lon >= b.west + 2 * pi - fuzz or lon <= b.east + fuzz;
+        if (b.wrap == .east) return lon >= b.west or lon <= b.east - 2 * pi + fuzz;
+        return lon >= b.west - fuzz and lon <= b.east + fuzz;
+    }
+};
+
 fn reduce(lon: f64) f64 {
     return if (lon > pi) lon - 2 * pi else if (lon < -pi) lon + 2 * pi else lon;
 }
@@ -95,6 +119,8 @@ const Map = struct {
     projection: Projection,
     orientation: Orientation = undefined,
     limits: [4]f64 = earth,
+    rlimits: Bounds = undefined,
+    rwindow: Bounds = undefined,
     window: [4]f64 = earth,
     survey: [4]f64 = earth,
     custom_survey: bool = false,
@@ -125,6 +151,7 @@ const Map = struct {
     ox: i64 = 32767,
     oy: i64 = 32767,
     vertices: [20]Point = undefined,
+    clip_edges: [20]struct { a: f64, b: f64, c: f64 } = undefined,
     vertex_count: usize = 0,
 
     fn options(m: *Map, env: *const std.process.Environ.Map, argv: Args) !void {
@@ -156,20 +183,23 @@ const Map = struct {
                     m.border = false;
                     m.vertex_count = 0;
                     var pair: [2]f64 = undefined;
-                    while (try values(&args, &pair) == 2) {
+                    while (args.len >= 2 and try values(&args, &pair) == 2) {
                         if (m.vertex_count >= 19) return error.TooManyVertices;
                         m.vertices[m.vertex_count] = .{ .x = pair[0], .y = pair[1] };
                         m.vertex_count += 1;
                     }
                 },
-                's' => if (eq(flag, "-s1")) {
-                    m.save_end = true;
-                } else {
-                    m.save_start = true;
+                's' => switch (if (flag.len > 2) flag[2] else 0) {
+                    '1' => m.save_end = true,
+                    0, '2' => m.save_start = true,
+                    else => {},
                 },
                 'd' => {
                     if (args.len > 0 and !option(args[0])) {
-                        m.delta = std.fmt.parseInt(usize, args[0], 10) catch return error.Argument;
+                        const arg = std.mem.trimStart(u8, args[0], &std.ascii.whitespace);
+                        var end: usize = @intFromBool(arg.len > 0 and (arg[0] == '-' or arg[0] == '+'));
+                        while (end < arg.len and std.ascii.isDigit(arg[end])) end += 1;
+                        m.delta = @abs(std.fmt.parseInt(i32, arg[0..end], 10) catch return error.Argument);
                         if (m.delta == 0) return error.Argument;
                         args = args[1..];
                     }
@@ -215,6 +245,8 @@ const Map = struct {
         for ([_]*[4]f64{ &m.window, &m.limits, &m.survey }) |b| {
             b[0] = @max(-90, b[0]);
             b[1] = @min(90, b[1]);
+            if (b == &m.limits) m.rlimits = .init(b.*, .limits);
+            if (b == &m.window) m.rwindow = .init(b.*, .window);
             if (b[2] > b[3] and b != &m.window) b[3] += 360;
             if (b == &m.window and (b[2] > 180 or b[3] < -180)) return error.InvalidWindow;
             if (b[1] <= b[0] or b[3] <= b[2] or b[3] - b[2] > 360 or @abs(b[2]) > 540)
@@ -246,8 +278,8 @@ const Map = struct {
             var lat = m.window[0];
             while (lat <= m.window[1]) : (lat += m.grid[2]) {
                 const g = Place{ .lat = .degrees(lat), .lon = .radians(pi) };
-                if (!within(m.window, g)) break;
-                if (within(m.limits, m.orientation.inverse().rotate(g))) {
+                if (!m.rwindow.contains(g)) break;
+                if (m.rlimits.contains(m.orientation.inverse().rotate(g))) {
                     m.cut = true;
                     break;
                 }
@@ -264,10 +296,15 @@ const Map = struct {
         return t;
     }
 
-    fn sample(m: *const Map, lat: f64, lon: f64, ignore_window: bool) ?Point {
+    fn sample(m: *const Map, lat: f64, lon: f64, purpose: enum { survey, vertex, position }) ?Point {
         const g = m.orientation.rotate(.degrees(lat, lon));
-        if (!ignore_window and !within(m.window, g)) return null;
-        return m.project(g, false);
+        if (purpose != .position and !(purpose == .survey and m.custom_survey) and !m.rwindow.contains(g)) {
+            // normproj returns -1 without modifying the input vertex.
+            return if (purpose == .vertex) .{ .x = lat, .y = lon } else null;
+        }
+        // Only the survey checks the requested sheet. A vertex or position
+        // on the opposite sheet still has valid projected coordinates.
+        return m.project(g, purpose != .survey);
     }
 
     fn prepare(m: *Map) !void {
@@ -282,7 +319,7 @@ const Map = struct {
                 lat = @min(lat, m.survey[1]);
                 var lon = m.survey[2];
                 while (lon < m.survey[3] + step - fuzz) : (lon += step) {
-                    const t = m.sample(lat, lon + if (lon < m.survey[3]) @as(f64, fuzz) else -fuzz, m.custom_survey) orelse continue;
+                    const t = m.sample(lat, lon + if (lon < m.survey[3]) @as(f64, fuzz) else -fuzz, .survey) orelse continue;
                     xmin = @min(xmin, t.x);
                     xmax = @max(xmax, t.x);
                     ymin = @min(ymin, t.y);
@@ -292,7 +329,7 @@ const Map = struct {
         } else {
             if (m.vertex_count < 2) return error.InvalidPolygon;
             for (m.vertices[0..m.vertex_count]) |*v| {
-                v.* = m.sample(v.x, v.y, false) orelse return error.InvisibleVertex;
+                v.* = m.sample(v.x, v.y, .vertex) orelse return error.InvisibleVertex;
                 xmin = @min(xmin, v.x);
                 xmax = @max(xmax, v.x);
                 ymin = @min(ymin, v.y);
@@ -314,6 +351,12 @@ const Map = struct {
                 const cross = (a.x - b.x) * (c.y - b.y) - (a.y - b.y) * (c.x - b.x);
                 if (@abs(cross) <= fuzz or turn * cross < 0) return error.InvalidPolygon;
                 turn = cross;
+                const sign: f64 = if (turn < 0) 1 else -1;
+                m.clip_edges[i] = .{
+                    .a = sign * (b.y - a.y),
+                    .b = sign * (a.x - b.x),
+                    .c = sign * (a.x * b.y - a.y * b.x),
+                };
             }
         }
         if (xmax <= xmin or ymax <= ymin) return error.EmptyMap;
@@ -323,9 +366,9 @@ const Map = struct {
         if (m.position[2] != 0) {
             const lat = m.position[0];
             const lon = m.position[1];
-            const from = m.sample(lat - 0.5, lon, true) orelse return error.InvalidPosition;
-            const to = m.sample(lat + 0.5, lon, true) orelse return error.InvalidPosition;
-            const center = m.sample(lat, lon, true) orelse return error.InvalidPosition;
+            const from = m.sample(lat - 0.5, lon, .position) orelse return error.InvalidPosition;
+            const to = m.sample(lat + 0.5, lon, .position) orelse return error.InvalidPosition;
+            const center = m.sample(lat, lon, .position) orelse return error.InvalidPosition;
             m.scale = 2 / (m.position[2] * std.math.hypot(to.x - from.x, to.y - from.y));
             m.xcenter = center.x;
             m.ycenter = center.y;
@@ -335,24 +378,24 @@ const Map = struct {
         m.scale *= 8192 * 0.9;
     }
 
-    fn pixel(m: *Map, g: Place, limb: bool, conn: u8) !u8 {
-        const t = m.project(g, limb) orelse return 0;
-        var sign: f64 = 0;
-        for (m.vertices[0..m.vertex_count], 0..) |v, i| {
-            const next = m.vertices[(i + 1) % m.vertex_count];
-            const side = (next.x - v.x) * (t.y - v.y) - (next.y - v.y) * (t.x - v.x);
-            if (@abs(side) < 10 * fuzz) continue;
-            if (sign * side < 0) return 0;
-            sign = side;
+    const Pixel = struct { x: i64, y: i64 };
+
+    fn clipped(m: *const Map, g: Place, limb: bool) ?Pixel {
+        const t = m.project(g, limb) orelse return null;
+        for (m.clip_edges[0..m.vertex_count]) |edge| {
+            if (t.x * edge.a + t.y * edge.b - edge.c > 10 * fuzz) return null;
         }
         const x = t.x - m.xcenter;
         const y = t.y - m.ycenter;
         const px = @round((x * m.rotation.cos - y * m.rotation.sin + m.center[0]) * m.scale);
         const py = @round((x * m.rotation.sin + y * m.rotation.cos + m.center[1]) * m.scale);
-        if (!(@abs(px) < 2147483648 and @abs(py) < 2147483648)) return 0;
-        const ix: i64 = @intFromFloat(px);
-        const iy: i64 = @intFromFloat(py);
-        return m.emitPixel(ix, iy, conn);
+        if (!(@abs(px) < 2147483648 and @abs(py) < 2147483648)) return null;
+        return .{ .x = @intFromFloat(px), .y = @intFromFloat(py) };
+    }
+
+    fn pixel(m: *Map, g: Place, limb: bool, conn: u8) !u8 {
+        const p = m.clipped(g, limb) orelse return 0;
+        return m.emitPixel(p.x, p.y, conn);
     }
 
     fn emitPixel(m: *Map, ix: i64, iy: i64, conn: u8) !u8 {
@@ -373,9 +416,9 @@ const Map = struct {
     }
 
     fn plot(m: *Map, place: Place, connected: u8, limb: bool) !u8 {
-        if (!within(m.limits, place)) return 0;
+        if (!m.rlimits.contains(place)) return 0;
         var g = m.orientation.rotate(place);
-        if (!within(m.window, g)) return 0;
+        if (!m.rwindow.contains(g)) return 0;
         var conn = connected;
         var cuts: [3]f64 = .{ pi, 0, 0 };
         var count: usize = @intFromBool(m.cut);
@@ -411,10 +454,13 @@ const Map = struct {
                 for (0..2) |_| {
                     g.lon = .radians(reduce(seam - reduce(g.lon.angle - seam)));
                     m.old.lon = .radians(reduce(seam - reduce(m.old.lon.angle - seam)));
-                    if (!within(m.limits, m.orientation.inverse().rotate(g))) continue;
-                    if (m.project(g, limb) == null or m.project(m.old, limb) == null) continue;
-                    _ = try m.pixel(m.old, limb, 0);
-                    _ = try m.pixel(g, limb, 1);
+                    if (!m.rlimits.contains(m.orientation.inverse().rotate(g))) continue;
+                    // A seam is drawn on each sheet only if both endpoints
+                    // on that sheet survive polygon clipping.
+                    const current = m.clipped(g, false) orelse continue;
+                    const prev = m.clipped(m.old, false) orelse continue;
+                    _ = try m.emitPixel(prev.x, prev.y, 0);
+                    _ = try m.emitPixel(current.x, current.y, 1);
                     drawn = 1;
                 }
                 m.old = g;
@@ -570,33 +616,40 @@ const Map = struct {
         m.long_lines = true;
         defer m.long_lines = old;
         var latitude: ?f64 = null;
+        // fscanf reads across lines and leaves the first nonnumeric byte
+        // for the label. Delay plotting until we know if this is a symbol.
+        var pending: ?Place = null;
         while (try reader.interface.takeDelimiter('\n')) |text| {
-            var words = std.mem.tokenizeAny(u8, text, " \t\r");
-            while (words.next()) |word| {
-                if (latitude == null) {
-                    if (std.mem.findScalar(u8, "+-.0123456789", word[0]) == null) {
-                        if (conn != 0) {
-                            const label = text[words.index - word.len + @as(usize, @intFromBool(word[0] == '"')) ..];
-                            if (word[0] == ':' or word[0] == '!') {
-                                try m.symbol(label, file.style);
-                                conn = 0;
-                                break;
-                            }
+            var rest = std.mem.trimStart(u8, text, &std.ascii.whitespace);
+            while (rest.len > 0) {
+                const symbol_label = rest[0] == ':' or rest[0] == '!';
+                if (pending) |place| {
+                    conn = try m.plot(place, if (conn == 0 and symbol_label) 3 else conn, false);
+                    pending = null;
+                }
+                if (latitude == null and std.mem.findScalar(u8, "+-.0123456789", rest[0]) == null) {
+                    if (conn != 0) {
+                        if (symbol_label) {
+                            try m.symbol(rest, file.style);
+                        } else {
+                            const label = rest[@intFromBool(rest[0] == '"')..];
                             const quote: Str = if (std.mem.startsWith(u8, label, " ")) "\"" else "";
                             try m.out.print("t {s}{s}{s}\n", .{ quote, label, quote });
                         }
-                        conn = 0;
-                        break;
                     }
-                    latitude = try number(word);
-                } else {
-                    const next = words.peek() orelse "";
-                    const isolated = conn == 0 and next.len > 0 and (next[0] == ':' or next[0] == '!');
-                    conn = try m.plot(.degrees(latitude.?, try number(word)), if (isolated) 3 else conn, false);
-                    latitude = null;
+                    conn = 0;
+                    break;
                 }
+                const token = numeric.prefix(rest, false);
+                const value = try number(token);
+                if (latitude) |lat| {
+                    pending = .degrees(lat, value);
+                    latitude = null;
+                } else latitude = value;
+                rest = std.mem.trimStart(u8, rest[token.len..], &std.ascii.whitespace);
             }
         }
+        if (pending) |place| _ = try m.plot(place, conn, false);
     }
 
     fn data(m: *Map, file: File) !void {
@@ -712,6 +765,20 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, args: Ar
     };
     // The installed reference exits 1 even after successful rendering.
     return 1;
+}
+
+test "geographic limits wrap past the date line while windows clip directly" {
+    const t = std.testing;
+    const east = Bounds.init(.{ -30, 30, 140, 220 }, .limits);
+    const west = Bounds.init(.{ -30, 30, -220, -140 }, .limits);
+    const window = Bounds.init(.{ -30, 30, 140, 220 }, .window);
+    for ([_]Bounds{ east, west }) |b| {
+        try t.expect(b.contains(.degrees(5, 155)));
+        try t.expect(b.contains(.degrees(-5, -155)));
+        try t.expect(!b.contains(.degrees(5, 120)));
+        try t.expect(!b.contains(.degrees(35, 155)));
+    }
+    try t.expect(!window.contains(.degrees(-5, -155)));
 }
 
 test "mapd empty frame and save flags" {

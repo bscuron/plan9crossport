@@ -24,7 +24,7 @@ pub fn run(argv: []const [:0]const u8, out: *std.Io.Writer) !u8 {
     }
     var values: [4]f64 = undefined;
     for (&values, args[0..4]) |*v, s| {
-        v.* = std.fmt.parseFloat(f64, s) catch 0;
+        v.* = @import("../atof.zig").atof(s);
         if (!std.math.isFinite(v.*)) return 1;
     }
     const a = Place.degrees(values[0], values[1]);
@@ -66,6 +66,9 @@ test "route orientation and short track" {
     var buf: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
     try std.testing.expectEqual(1, try run(&.{ "40", "74", "35", "118" }, &out));
+    try std.testing.expectEqualStrings("-o -49.6173 83.4108 169.7420 -w -10.47 10.47 -20.94 20.94 \n", out.buffered());
+    out.end = 0;
+    try std.testing.expectEqual(1, try run(&.{ "40N", "74W", "35N", "118W" }, &out));
     try std.testing.expectEqualStrings("-o -49.6173 83.4108 169.7420 -w -10.47 10.47 -20.94 20.94 \n", out.buffered());
     out.end = 0;
     try std.testing.expectEqual(1, try run(&.{ "-t", "40", "74", "40.1", "74.1" }, &out));

@@ -27,7 +27,10 @@ pub const Place = struct {
     lon: Coordinate,
 
     pub fn degrees(lat: f64, lon: f64) Place {
-        return .{ .lat = .degrees(lat), .lon = .degrees(lon) };
+        const latitude = wrap(lat);
+        if (@abs(latitude) > 90)
+            return .{ .lat = .degrees(std.math.copysign(@as(f64, 180), latitude) - latitude), .lon = .degrees(lon - 180) };
+        return .{ .lat = .degrees(latitude), .lon = .degrees(lon) };
     }
 };
 
@@ -72,4 +75,9 @@ test "rotating geographic coordinates and inverting the orientation" {
     const q = o.inverse().rotate(o.rotate(p));
     try std.testing.expectApproxEqAbs(p.lat.angle, q.lat.angle, 1e-12);
     try std.testing.expectApproxEqAbs(p.lon.angle, q.lon.angle, 1e-12);
+}
+
+test "latlon follows the opposite meridian across either pole" {
+    try std.testing.expectEqual(Place.degrees(68, -150), Place.degrees(112, 30));
+    try std.testing.expectEqual(Place.degrees(-75, 105), Place.degrees(-465, -75));
 }

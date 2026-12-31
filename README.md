@@ -418,6 +418,12 @@ Ctrl-C and Delete insert their bytes as in plan9port.
   and `Edit u-2` redoes them. `Edit e file` loads a file, `Edit 2r file`
   replaces line two with its contents and `Edit 2w copy` writes just line
   two to the named file, overwriting its contents if it exists.
+  Grouped reads, writes, filters and text replacements run in order. Addresses refer to the
+  original text. Undo reverses the buffer changes across matching windows.
+  Files already written to disk keep their new contents.
+  Run `python3 tests/acme-edit.py zig-out` and
+  `python3 tests/acme-edit.py "$PLAN9" --reference` to check both editors
+  on private X11 displays with temporary files.
 - **Run.** Select a command and its arguments in the body and middle-click to run it directly. Output appears
   in `+Errors`. Window commands get `winid` and `samfile`. An argument chord also sets `acmeaddr`.
   Prefix a command with `>` to send the selection, `<` to replace the
@@ -909,11 +915,16 @@ encryption. It exchanges upstream messages on
 standard input and output unless `-c` selects a Unix socket or TCP address.
 Use `-M` only for a previously negotiated stream. Each local client gets
 its own fid space. The upstream connection handles one request at a time,
-so a blocking file read can stall all clients. In-flight flush, descriptor
-passing, preauthenticated attach and log files remain pending.
+so a blocking file read can stall all clients. On a Unix socket listener,
+`9pserve` can translate a local openfd request into ordinary 9P file operations
+even when the upstream service lacks descriptor support. The descriptor
+retains its file after the client disconnects. Run `python3 tests/9pserve.py`
+to exercise this with a temporary ramfs. In-flight flush, preauthenticated
+attach and log files remain pending.
 
 `srv` runs in the foreground and shares its upstream stream through the
-same bridge as `9pserve`. Use `-n` to reject authentication requests.
+same bridge as `9pserve`. Local Unix clients can use `9p readfd` and
+`9p writefd` on the posted service. Use `-n` to reject authentication requests.
 Preauthentication through factotum remains pending. `9fs` checks for an
 existing service first and starts a foreground bridge if missing. The
 `sources` alias uses `9p.io`. Stale namespace sockets are left in place.
@@ -930,19 +941,27 @@ encryption and mounting are unsupported and fail before connecting.
 Use `-s` to select a local name. The default is the system address
 with `!` replaced by `:`. The service runs in the foreground.
 
-The client supports `read`, `write [-l]`, `rdwr`, `create`, `rm`, `stat`, and
-`ls [-dnt]`. For an existing local service, for example, run
+The `9p` client supports `read`, `write [-l]`, `rdwr`, `con [-r]`, `create`,
+`rm`, `stat` and `ls [-dlnt]`. The `-l` option selects long listings for
+`ls` and line-oriented input for `write`. Use `con` to read and write the
+same open file concurrently. It strips carriage returns from output unless
+you pass `-r`. Ctrl-R at the start of an input block ends the session.
 
 ```sh
-zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls /
+zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls -l /
 zig-out/bin/9p -n -a 'unix!/path/to/socket' read file
 ```
 
 Without `-a`, pass `service/path`. Set `NAMESPACE` explicitly on Windows. On
-Unix, an unset `NAMESPACE` defaults to a private directory based on `DISPLAY`.nThe client currently uses unauthenticated
-attach only. Use it with trusted services. Authenticated mounts, descriptor
-passing, `con`, and long listings remain pending. The codec supports the
-base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
+Unix, an unset `NAMESPACE` defaults to a private directory based on `DISPLAY`.
+The client uses unauthenticated attach. Use it with trusted services.
+Authenticated mounts and 9P2000.u remain pending.
+
+On Unix, `readfd` and `writefd` use the plan9port openfd extension over a
+local Unix socket. The server must support descriptor passing. For example,
+`zig-out/bin/9p readfd acme/1/body` reads the body of Acme window 1.
+Run `python3 tests/9p-console.py` to check console input, line-oriented
+operations and descriptor transfers on a temporary Unix socket.
 
 ## Zig libraries
 

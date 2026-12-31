@@ -7,6 +7,7 @@ const Str = []const u8;
 const p = @import("ninep.zig");
 const Msg = p.Message;
 const lib = @import("lib9p.zig");
+const fdpass = @import("openfd.zig");
 const post = @import("post9p.zig");
 const client = @import("client.zig");
 
@@ -23,6 +24,7 @@ pub const Bridge = struct {
     noauth: bool = false,
     verbose: bool = false,
     broken: bool = false,
+    descriptors: ?*Io.Group = null,
 
     pub fn negotiate(b: *Bridge, msize: ?u32) !void {
         const size = msize orelse blk: {
@@ -40,14 +42,96 @@ pub const Bridge = struct {
         return b.upstream.exchange(t);
     }
 
-    pub fn session(b: *Bridge, in: *Io.Reader, out: *Io.Writer) !void {
+    pub fn publish(b: *Bridge, user: Str, env: *const std.process.Environ.Map, name: Str) !void {
+        var listener = post.Listener{ .unix = try post.listen(b.io, b.a, user, env, name) };
+        defer listener.deinit(b.io);
+        try b.listen(&listener);
+    }
+
+    fn listen(b: *Bridge, service: *post.Listener) !void {
+        var descriptors: Io.Group = .init;
+        defer descriptors.cancel(b.io);
+        if (fdpass.supported and service.* == .unix) b.descriptors = &descriptors;
+        defer b.descriptors = null;
+        try service.run(b.io, b, session);
+    }
+
+    pub fn session(b: *Bridge, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
         var c = Connection{ .bridge = b };
+        defer if (c.pending) |end| end.close(b.io);
         defer {
             b.mutex.lockUncancelable(b.io);
             defer b.mutex.unlock(b.io);
             c.reset();
         }
-        try lib.serve(b.io, in, out, .{ .mutex = &b.mutex, .debug_name = if (b.verbose) "9pserve" else null }, &c, Connection.dispatch);
+        try lib.serve(b.io, in, &out.interface, .{
+            .descriptor = .{ .writer = out, .pending = &c.pending },
+            .mutex = &b.mutex,
+            .debug_name = if (b.verbose) "9pserve" else null,
+        }, &c, Connection.dispatch);
+    }
+};
+
+// The descriptor continues to own this upstream fid independently of
+// the connection which opened it. Serialize RPCs through the bridge and
+// release the lock before any local socket I/O.
+const Descriptor = struct {
+    bridge: *Bridge,
+    stream: Io.net.Stream,
+    fid: u32,
+    unit: u32,
+    mode: u8,
+
+    fn run(d: Descriptor) Io.Cancelable!void {
+        const b = d.bridge;
+        defer d.stream.close(b.io);
+        defer {
+            b.mutex.lockUncancelable(b.io);
+            defer b.mutex.unlock(b.io);
+            _ = b.rpc(.{ .kind = .Tclunk, .fid = d.fid }) catch {};
+        }
+        var tasks: Io.Group = .init;
+        defer tasks.cancel(b.io);
+        if (d.mode == 2) tasks.concurrent(b.io, read, .{d}) catch return;
+        if (d.mode == 0 or d.mode == 3) return d.read();
+        try d.write();
+        try tasks.await(b.io);
+    }
+
+    fn read(d: Descriptor) Io.Cancelable!void {
+        const b = d.bridge;
+        defer d.stream.shutdown(b.io, .send) catch {};
+        var out = d.stream.writer(b.io, &.{});
+        var offset: u64 = 0;
+        var buf: [lib.max_frame]u8 = undefined;
+        while (true) {
+            const data = blk: {
+                try b.mutex.lock(b.io);
+                defer b.mutex.unlock(b.io);
+                const r = b.rpc(.{ .kind = .Tread, .fid = d.fid, .count = d.unit, .offset = offset }) catch return;
+                if (r.kind == .Rerror or r.data.len == 0 or r.data.len > d.unit) return;
+                @memcpy(buf[0..r.data.len], r.data);
+                break :blk buf[0..r.data.len];
+            };
+            out.interface.writeAll(data) catch return;
+            offset += data.len;
+        }
+    }
+
+    fn write(d: Descriptor) Io.Cancelable!void {
+        const b = d.bridge;
+        var offset: u64 = 0;
+        var buf: [1024]u8 = undefined;
+        var slices = [_][]u8{buf[0..@min(buf.len, d.unit)]};
+        while (true) {
+            const n = d.stream.read(b.io, &slices) catch return;
+            if (n == 0) return;
+            try b.mutex.lock(b.io);
+            defer b.mutex.unlock(b.io);
+            const r = b.rpc(.{ .kind = .Twrite, .fid = d.fid, .offset = offset, .data = buf[0..n] }) catch return;
+            if (r.kind == .Rerror or r.count != n) return;
+            offset += n;
+        }
     }
 };
 
@@ -55,6 +139,7 @@ const Connection = struct {
     bridge: *Bridge,
     fids: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     limit: u32 = 0,
+    pending: ?Io.net.Stream = null,
 
     fn reset(c: *Connection) void {
         var it = c.fids.valueIterator();
@@ -85,6 +170,12 @@ const Connection = struct {
                 if (b.noauth) return failure("authentication rejected");
                 bind = t.afid;
             },
+            .Topenfd => if (fdpass.supported and b.descriptors != null) {
+                if (c.limit < 28) return failure("too large");
+                if (t.mode & ~@as(u8, 0x13) != 0) return failure("bad openfd mode");
+                req.kind = .Topen;
+                req.fid = c.fids.get(t.fid) orelse return failure("unknown fid");
+            } else return failure("unsupported request"),
             .Twalk, .Tcreate, .Topen, .Tread, .Twrite, .Tclunk, .Tremove, .Tstat, .Twstat => {
                 req.fid = c.fids.get(t.fid) orelse return failure("unknown fid");
                 if (t.kind == .Twalk) {
@@ -114,6 +205,23 @@ const Connection = struct {
             if (t.kind != .Twalk or r.nwalk == t.nwalk) c.fids.putAssumeCapacity(id, b.next - 1);
         }
         if (r.kind == .Ropen or r.kind == .Rcreate) r.iounit = @min(r.iounit, c.limit - 24);
+        if (fdpass.supported and t.kind == .Topenfd) {
+            const streams = fdpass.pair(b.io) catch return failure("cannot create socket pair");
+            const d = Descriptor{
+                .bridge = b,
+                .stream = streams[0],
+                .fid = req.fid,
+                .unit = if (r.iounit == 0) c.limit - 24 else r.iounit,
+                .mode = t.mode & 3,
+            };
+            b.descriptors.?.concurrent(b.io, Descriptor.run, .{d}) catch {
+                for (streams) |stream| stream.close(b.io);
+                return failure("cannot start openfd");
+            };
+            _ = c.fids.remove(t.fid);
+            c.pending = streams[1];
+            r.kind = .Ropenfd;
+        }
         return r;
     }
 };
@@ -160,7 +268,7 @@ pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
         bridge.upstream.writer = &writer.interface;
     }
     try bridge.negotiate(msize);
-    try service.run(io, &bridge, Bridge.session);
+    try bridge.listen(&service);
     return 0;
 }
 

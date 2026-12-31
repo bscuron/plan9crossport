@@ -47,6 +47,8 @@ const Text = struct {
     hold: bool = false,
     intr: u8 = 3,
     local_echo: bool = false,
+    raw_mode: bool = false,
+    raw_queue: std.ArrayList(u8) = .empty,
     echo: pty.Echo = .{},
     conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
@@ -65,6 +67,7 @@ const Text = struct {
     incomplete: [4]u8 = undefined,
     used: usize = 0,
     fn deinit(t: *Text) void {
+        t.raw_queue.deinit(t.a);
         t.echo.bytes.deinit(t.a);
         t.input.deinit(t.a);
         t.osc.deinit(t.a);
@@ -351,9 +354,26 @@ const Text = struct {
         t.show = at;
         try g.layout(t);
     }
+    fn rawInput(t: *Text, session: anytype, data: Str, newline: bool) !void {
+        if (t.hold) {
+            try t.raw_queue.appendSlice(t.a, data);
+            if (newline) try t.raw_queue.append(t.a, '\n');
+            return;
+        }
+        // WCread consumes editable text first, then raw input that never
+        // enters the transcript. Send can queue raw bytes during hold.
+        if (t.input.items.len != 0) try t.submit(session, t.input.items.len);
+        if (t.raw_queue.items.len != 0) {
+            try session.send(t.raw_queue.items);
+            t.raw_queue.clearRetainingCapacity();
+        }
+        if (data.len != 0) try session.send(data);
+        if (newline) try session.send("\n");
+    }
     fn commitLines(t: *Text, session: anytype) !void {
-        const n = (std.mem.lastIndexOfScalar(u21, t.input.items, '\n') orelse return) + 1;
-        try t.submit(session, n);
+        const last = std.mem.lastIndexOfAny(u21, t.input.items, &.{ 4, '\n' });
+        if (t.raw_mode and (last != null or t.raw_queue.items.len != 0)) return t.rawInput(session, "", false);
+        if (last) |at| try t.submit(session, at + 1);
     }
     fn submit(t: *Text, session: anytype, n: usize) !void {
         const bytes = try t.encode(t.output.items.len, t.output.items.len + n);
@@ -391,10 +411,6 @@ const Text = struct {
         for (begin..stop) |i| try utf.write(&bytes.writer, t.rune(i));
         return bytes.toOwnedSlice();
     }
-    fn commit(t: *Text, session: anytype) !void {
-        try t.submit(session, t.input.items.len);
-        t.cursor = t.output.items.len;
-    }
     fn localKey(t: *const Text, k: u32, cooked: bool) bool {
         if (cooked) return true;
         // ConPTY needs console navigation sequences. On Unix wkeyctl
@@ -407,8 +423,8 @@ const Text = struct {
         };
     }
     fn key(t: *Text, session: anytype, k: u32, local: bool, rows: usize) !void {
+        if (k == 0) return;
         if (!local) {
-            if (!windows and t.input.items.len != 0) try t.commit(session);
             const seq: ?Str = if (!windows) null else switch (k) {
                 0xf011 => "\x1b[D",
                 0xf012 => "\x1b[C",
@@ -421,6 +437,7 @@ const Text = struct {
             var buf: [4]u8 = undefined;
             if (k > utf.max) return;
             const n = try std.unicode.utf8Encode(@intCast(k), &buf);
+            if (!windows) return t.rawInput(session, buf[0..n], false);
             return session.send(buf[0..n]);
         }
         switch (k) {
@@ -486,11 +503,6 @@ const Text = struct {
         }
         const stop = if (history) 0 else t.output.items.len;
         switch (k) {
-            4 => {
-                if (history) return t.insert(4);
-                try t.commit(session);
-                try session.send("\x04");
-            },
             8 => if (t.cursor > stop) t.erase(t.cursor - 1, t.cursor),
             21, 23 => {
                 var start = t.cursor;
@@ -502,12 +514,13 @@ const Text = struct {
                 while (start > stop and t.rune(start - 1) != '\n' and (k == 21 or word(t.rune(start - 1)))) start -= 1;
                 t.erase(start, t.cursor);
             },
-            10 => {
-                try t.insert('\n');
+            4, 10 => {
+                try t.insert(@intCast(k));
                 if (!history and !t.hold) try t.commitLines(session);
             },
-            3, 9, 32...126, 129...0x10ffff => try t.insert(@intCast(k)),
-            else => {},
+            // wkeyctl inserts any remaining character literally, including
+            // control bytes that belong to the child's line discipline.
+            else => if (k <= utf.max) try t.insert(@intCast(k)),
         }
     }
 };
@@ -924,8 +937,12 @@ const Editor = struct {
                 const newline = send and data[data.len - 1] != '\n' and data[data.len - 1] != 4;
                 if (!send) t.cut();
                 if (!e.cook and !session.cooked() and (send or (!t.hold and t.cursor == t.len()))) {
-                    try session.send(data);
-                    if (newline) try session.send("\n");
+                    if (send) {
+                        t.cursor = t.len();
+                        t.anchor = 0;
+                        t.end = 0;
+                    }
+                    try t.rawInput(session, data, newline);
                 } else {
                     if (send) {
                         t.cursor = t.len();
@@ -1207,7 +1224,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             .close => return 0,
             .expose => try win.present(screen),
             .key => |k| {
-                const editing = text.localKey(k, editor.cook or session.cooked());
+                const cooked_key = editor.cook or session.cooked();
+                text.raw_mode = !windows and !cooked_key;
+                if (text.raw_mode and k == 127) text.hold = false;
+                const editing = text.localKey(k, cooked_key);
                 if (!windows and editing and (k == 3 or k == 127)) text.intr = session.interruptChar();
                 const shortcut: ?Action = switch (k) {
                     0xf100 + 'c' => .snarf,
@@ -1226,7 +1246,11 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 } else if (editing and (k == 6 or k == 0xf014)) {
                     editor.complete(&text, .cwd()) catch {};
                 } else {
-                    if (editing and text.anchor != text.end and (k == 3 or k == 8 or k == 21 or k == 23 or k == 10 or k == 9 or (k >= 32 and k < 127) or (k >= 129 and k < 0xf000))) {
+                    const replace = switch (k) {
+                        0, 1, 5, 27, 127, 0x80, 0xf000...0xf8ff => false,
+                        else => k <= utf.max,
+                    };
+                    if (editing and text.anchor != text.end and replace) {
                         editor.capture(&text) catch {};
                         text.cut();
                     }

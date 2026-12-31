@@ -662,3 +662,39 @@ test "installed Paint draws Cmd and exports the canvas through topng" {
     try t.expectEqual(0, WaitForSingleObject(id, 5000));
     try t.expect((try child.wait(io)).success());
 }
+
+test "Acme B2 combines file writes, rc filters, reads and substitutions on Windows" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "group λ.txt";
+    const script = "Edit ,{\n1w saved\n1|tr a-z A-Z\n2r saved\n3s/e/E/g\n}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "one\ntwo\nthree\n" ++ script });
+    const path = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
+    defer t.allocator.free(path);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-c1", "-f", "/mnt/font/Fixed/15/font", path } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try editorWindow(editor.id.?, "acme");
+    const y = try acmeBodyY(h, editor.id.?, .top);
+    try acmeMouse(h, .execute, (y + (45 << 16)) | 17, (y + (120 << 16)) | 280);
+    // The filter finishes asynchronously. Wait for the dirty square
+    // before Putall so the write cannot race the edit transaction.
+    for (0..200) |_| {
+        if (WaitForSingleObject(editor.id.?, 50) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (GetPixel(dc, 5, 37) == 0x990000) break;
+    } else return error.MissingGroupEdit;
+    try acmePutall(h);
+    try expectAcmeSave(editor.id.?, tmp.dir, file, "ONE\none\nthrEE\n" ++ script, "mixed Edit");
+    var data: [16]u8 = undefined;
+    try t.expectEqualStrings("one\n", try tmp.dir.readFile(io, "saved", &data));
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
+    try t.expect((try editor.wait(io)).success());
+}

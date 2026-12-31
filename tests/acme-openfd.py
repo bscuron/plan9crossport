@@ -87,5 +87,16 @@ with socket.socket(socket.AF_UNIX) as sock:
 
 with os.fdopen(held, "rb") as body:
     assert body.read() == "aβ λx".encode()
+# The CLI receives descriptors from the same service on fresh connections.
+assert client("readfd", base + "body") == "aβ λx".encode()
+client("write", base + "addr", b"#1,#3")
+client("write", base + "ctl", b"dot=addr")
+client("writefd", base + "wrsel", "Ω!".encode())
+for _ in range(50):
+    if client("readfd", base + "body") == "aΩ!λx".encode():
+        break
+    time.sleep(.05)
+else:
+    raise AssertionError("9p writefd selection replacement failed")
 client("write", base + "ctl", b"delete")
 print("Acme openfd read, append, rdsel, wrsel, event and fid reuse passed")

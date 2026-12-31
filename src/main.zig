@@ -166,7 +166,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .import => return @import("import.zig").run(io, alloc, user, env, args, out),
         .@"9import" => return @import("services.zig").import9(io, alloc, user, env, args),
         .@"9pserve" => return @import("proxy.zig").run(io, alloc, args, out),
-        .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, env.get("DISPLAY"), args, out),
+        .@"9p" => return @import("client.zig").runWithZone(io, alloc, user, namespace, env.get("DISPLAY"), env.get("timezone"), args, out),
         .Netfiles => return @import("netfiles.zig").run(io, alloc, user, env, args),
         .netfileget, .netfileput, .netfilestat => return @import("client.zig").netfile(io, alloc, user, env, cmd, args, out),
         .pic, .svgpic, .tpic => return @import("pic.zig").run(io, alloc, args, cmd == .svgpic, cmd == .tpic, out),

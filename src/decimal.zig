@@ -137,17 +137,51 @@ pub const Number = struct {
         }
     }
 
+    // tenot counts a base-100 digit as two columns even when its
+    // leading zero is suppressed, and never splits the pair across lines.
+    const DecimalLine = struct {
+        out: *Writer,
+        columns: usize = 0,
+
+        fn put(line: *DecimalLine, bytes: []const u8, width: usize) !void {
+            try line.out.writeAll(bytes);
+            line.columns += width;
+            if (line.columns >= 70) {
+                try line.out.writeAll("\\\n");
+                line.columns = 0;
+            }
+        }
+    };
+
     fn decimal(n: Number, a: Allocator, out: *Writer) !void {
         const digits = try n.mantissa.toConst().abs().toStringAlloc(a, 10, .lower);
-        const end = digits.len -| n.scale;
-        try out.writeAll(digits[0..end]);
-        if (n.scale > 0) {
-            // The leading base-100 digit straddles the decimal point at odd scales.
-            if (n.scale % 2 == 1 and digits.len == n.scale) try out.writeByte('0');
-            try out.writeByte('.');
-            try out.splatByteAll('0', n.scale -| digits.len);
-            try out.writeAll(digits[end..]);
+        var line = DecimalLine{ .out = out };
+        if (!n.mantissa.isPositive()) try line.put("-", 1);
+        var rest: []const u8 = digits;
+        var slots = (rest.len + 1) / 2;
+        while (slots * 2 >= n.scale + 2) : (slots -= 1) {
+            const size = 2 - rest.len % 2;
+            try line.put(rest[0..size], 2);
+            rest = rest[size..];
         }
+        if (n.scale == 0) return out.writeByte('\n');
+
+        if (slots * 2 > n.scale) {
+            // One base-100 digit straddles the decimal point.
+            const size = 2 - rest.len % 2;
+            try line.put(&.{ if (size == 2) rest[0] else '0', '.' }, 2);
+            try line.put(rest[size - 1 .. size], 1);
+            rest = rest[size..];
+        } else {
+            try line.put(".", 1);
+            for (slots * 2..n.scale) |_| try line.put("0", 1);
+        }
+        if (rest.len % 2 != 0) {
+            try line.put(&.{ '0', rest[0] }, 2);
+            rest = rest[1..];
+        }
+        while (rest.len != 0) : (rest = rest[2..]) try line.put(rest[0..2], 2);
+        try out.writeByte('\n');
     }
 
     fn fieldWidth(base: i32) usize {
@@ -223,12 +257,12 @@ pub const Number = struct {
             }
             return out.writeByte('\n');
         }
+        if (base == 10) return n.decimal(a, out);
         var text = Writer.Allocating.init(a);
         if (!n.mantissa.isPositive()) try text.writer.writeByte('-');
-        if (base == 10) try n.decimal(a, &text.writer) else try n.otherBase(a, &text.writer, base, k);
+        try n.otherBase(a, &text.writer, base, k);
         const s = text.written();
-        const len = if (base == 10) try n.length(a) else 0;
-        var count: usize = if (len % 2 == 1 and n.scale < len) 1 else 0;
+        var count: usize = 0;
         const width = fieldWidth(base);
         const line = 70 / width * width;
         for (s) |c| {
@@ -255,4 +289,14 @@ test "fixed decimal arithmetic truncates at the requested scale" {
     try (try two.binary(a, '/', three, 5)).print(a, &out.writer, 10, 5);
     try (try ten.binary(a, '^', try Number.integer(a, 40), 0)).print(a, &out.writer, 10, 0);
     try std.testing.expectEqualStrings("1.41421356237309504880\n0.66666\n10000000000000000000000000000000000000000\n", out.written());
+}
+
+test "dc wraps long decimals only after complete base-100 digits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    try (try Number.parse(a, "." ++ @as([69]u8, @splat('1')), 10)).print(a, &out.writer, 10, 0);
+    try (try Number.parse(a, "_" ++ @as([72]u8, @splat('2')), 10)).print(a, &out.writer, 10, 0);
+    try std.testing.expectEqualStrings("0." ++ @as([69]u8, @splat('1')) ++ "\\\n\n-" ++ @as([70]u8, @splat('2')) ++ "\\\n22\n", out.written());
 }

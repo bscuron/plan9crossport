@@ -24,7 +24,19 @@ fn name(data: Str) !Str {
 }
 const Node = struct { refs: u64 = 1, qid: u64 };
 const Handle = struct { unit: u32, dir: ?std.ArrayList(u8) = null };
+// lib9 nulldir: Twstat leaves all-ones numeric fields and empty strings
+// unchanged. Sending just this stat requests a sync.
+const unchanged = p.Stat{
+    .kind = 0xffff,
+    .dev = 0xffffffff,
+    .qid = .{ .kind = 0xff, .version = 0xffffffff, .path = std.math.maxInt(u64) },
+    .mode = 0xffffffff,
+    .atime = 0xffffffff,
+    .mtime = 0xffffffff,
+    .length = std.math.maxInt(u64),
+};
 const Bridge = struct {
+    io: Io,
     a: Alloc,
     c: *client.Client,
     nodes: std.AutoHashMapUnmanaged(u32, Node) = .empty,
@@ -69,6 +81,72 @@ const Bridge = struct {
     }
     fn stat(b: *Bridge, id: u32) !p.Stat {
         return p.Stat.decode((try b.call(.{ .kind = .Tstat, .fid = id })).stat);
+    }
+    fn wstat(b: *Bridge, fid: u32, changes: p.Stat) !void {
+        var buf: [512]u8 = undefined;
+        _ = try b.call(.{ .kind = .Twstat, .fid = fid, .stat = try changes.encode(&buf) });
+    }
+    fn attrs(b: *Bridge, out: *Io.Writer, id: u32, fid: u32) !void {
+        try put(out, u64, b.seconds);
+        try put(out, u32, b.nanos);
+        try put(out, u32, 0);
+        try b.attr(out, id, try b.stat(fid));
+    }
+    fn setattr(b: *Bridge, out: *Io.Writer, id: u32, data: Str) !void {
+        // Linux fuse_setattr_in, protocol 7.23. A file handle remains
+        // usable even if FORGET has already retired the lookup fid.
+        if (data.len < 88) return error.Invalid;
+        const F = struct {
+            const mode = 1;
+            const owner = 2 | 4;
+            const size = 8;
+            const atime = 16;
+            const mtime = 32;
+            const fh = 64;
+            const atime_now = 128;
+            const mtime_now = 256;
+        };
+        const valid = try get(u32, data, 0);
+        const fid = if (valid & F.fh != 0)
+            b.handle(data[8..]) catch return error.Stale
+        else if (b.nodes.contains(id)) id else return error.Stale;
+        if (valid & F.owner != 0) return error.NotPermitted; // no uid/gid mapping
+        const size = try get(u64, data, 16);
+        if (valid == F.size and size == 0) {
+            // Synthetic servers can support OTRUNC without Twstat.
+            const copy = try b.walk(id, null);
+            defer b.clunk(copy);
+            _ = try b.call(.{ .kind = .Topen, .fid = copy, .mode = 0x11 });
+        } else {
+            var changes = unchanged;
+            if (valid & F.mode != 0) {
+                const mode = try get(u32, data, 68);
+                changes.mode = mode & 0o777;
+                if (mode & 0o170000 == 0o040000) changes.mode |= 0x80000000;
+            }
+            if (valid & F.size != 0) changes.length = size;
+            if (valid & (F.atime | F.mtime | F.atime_now | F.mtime_now) != 0) {
+                const now: u32 = @truncate(@as(u64, @bitCast(Io.Timestamp.now(b.io, .real).toSeconds())));
+                if (valid & (F.atime | F.atime_now) != 0) changes.atime = if (valid & F.atime_now != 0) now else @truncate(try get(u64, data, 32));
+                if (valid & (F.mtime | F.mtime_now) != 0) changes.mtime = if (valid & F.mtime_now != 0) now else @truncate(try get(u64, data, 40));
+            }
+            try b.wstat(fid, changes);
+        }
+        try b.attrs(out, id, fid);
+    }
+    fn rename(b: *Bridge, id: u32, data: Str) !void {
+        if (try get(u64, data, 0) != id) return error.CrossDevice;
+        if (!b.nodes.contains(id)) return error.Stale;
+        const before = try name(data[8..]);
+        const after = try name(data[9 + before.len ..]);
+        for ([_]Str{ before, after }) |part| {
+            if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.Invalid;
+        }
+        const fid = try b.walk(id, before);
+        defer b.clunk(fid);
+        var change = unchanged;
+        change.name = after;
+        try b.wstat(fid, change);
     }
     fn attr(b: *Bridge, out: *Io.Writer, id: u32, st: p.Stat) !void {
         const dir = st.mode & 0x80000000 != 0;
@@ -163,11 +241,10 @@ const Bridge = struct {
             },
             3 => {
                 if (!b.nodes.contains(id)) return error.Missing;
-                try put(out, u64, b.seconds);
-                try put(out, u32, b.nanos);
-                try put(out, u32, 0);
-                try b.attr(out, id, try b.stat(id));
+                try b.attrs(out, id, id);
             },
+            4 => try b.setattr(out, id, data),
+            12 => try b.rename(id, data),
             14, 27 => {
                 const flags = try get(u32, data, 0);
                 const fid = try b.walk(id, null);
@@ -226,7 +303,12 @@ const Bridge = struct {
                 for ([_]u32{ 4096, 255, 4096 }) |v| try put(out, u32, v);
                 try out.splatByteAll(0, 28);
             },
-            20, 25, 30, 38 => {},
+            20, 30 => {
+                if (data.len < 16) return error.Invalid;
+                const fid = b.handle(data) catch return error.Stale;
+                try b.wstat(fid, unchanged);
+            },
+            25, 38 => {},
             else => return error.Unsupported,
         }
     }
@@ -239,7 +321,10 @@ const Bridge = struct {
         b.request(op, id, frame[40..], &out) catch |err| {
             out.end = 0;
             result = switch (err) {
+                error.NotPermitted => -1,
                 error.Missing => -2,
+                error.CrossDevice => -18,
+                error.Stale => -116,
                 error.Denied => -13,
                 error.Exists => -17,
                 error.NotEmpty => -39,
@@ -306,7 +391,7 @@ pub fn run(io: Io, a: Alloc, user: Str, argv: []const [:0]const u8, out: *Io.Wri
     var s: client.Session = undefined;
     try s.connect(io, path orelse args[0], user, spec, debug);
     defer s.close(io);
-    var b = Bridge{ .a = a, .c = &s.client, .seconds = @intFromFloat(timeout), .nanos = @intFromFloat((timeout - @floor(timeout)) * 1e9) };
+    var b = Bridge{ .io = io, .a = a, .c = &s.client, .seconds = @intFromFloat(timeout), .nanos = @intFromFloat((timeout - @floor(timeout)) * 1e9) };
     defer b.deinit();
     const root = try b.stat(1);
     try b.nodes.put(a, 1, .{ .qid = root.qid.path });
@@ -326,4 +411,32 @@ pub fn run(io: Io, a: Alloc, user: Str, argv: []const [:0]const u8, out: *Io.Wri
         if (try get(u32, packet, 4) == 38) break;
     }
     return 0;
+}
+
+test "FUSE sync and timestamp updates send partial Twstat and propagate server errors" {
+    for ([_]u32{ 20, 30, 4 }) |op| {
+        var reply: [64]u8 = undefined;
+        var reader = Io.Reader.fixed(try (p.Message{ .kind = .Rerror, .tag = 0, .ename = "permission denied" }).encode(&reply));
+        var sent: [256]u8 = undefined;
+        var wire = Io.Writer.fixed(&sent);
+        var c = client.Client{ .reader = &reader, .writer = &wire };
+        var b = Bridge{ .a = std.testing.allocator, .io = std.testing.io, .c = &c };
+        defer b.deinit();
+        try b.handles.put(b.a, 7, .{ .unit = 4096 });
+        var data: [88]u8 = @splat(0);
+        var expected = unchanged;
+        if (op == 4) {
+            std.mem.writeInt(u32, data[0..4], 16 | 32 | 64, endian);
+            std.mem.writeInt(u64, data[8..16], 7, endian);
+            std.mem.writeInt(u64, data[32..40], 17, endian);
+            std.mem.writeInt(u64, data[40..48], 19, endian);
+            expected.atime = 17;
+            expected.mtime = 19;
+        } else std.mem.writeInt(u64, data[0..8], 7, endian);
+        var out = Io.Writer.fixed(&.{});
+        try std.testing.expectError(error.Denied, b.request(op, 3, &data, &out));
+        const msg = try p.Message.decode(wire.buffered());
+        try std.testing.expect(msg.kind == .Twstat and msg.fid == 7);
+        try std.testing.expectEqualDeep(expected, try p.Stat.decode(msg.stat));
+    }
 }
