@@ -23,7 +23,7 @@ pub fn real(n: anytype) f64 {
 fn z(s: Str) Str {
     return std.mem.sliceTo(s, 0);
 }
-fn angle(out: *Writer, degrees: f64, hours: bool, precise: bool, radius: bool) !void {
+pub fn angle(out: *Writer, degrees: f64, hours: bool, precise: bool, radius: bool) !void {
     const total: usize = @intFromFloat(@round(@abs(degrees) / (if (hours) @as(f64, 15) else 1) * (if (precise) @as(f64, 36000) else 600)));
     const h = total / (if (precise) @as(usize, 36000) else 600);
     if (hours) try out.print("{d}h", .{h}) else if (radius) {

@@ -121,6 +121,7 @@ are separate processes and require an installation of their own.
 | `map projection [parameters] [-f features ...] [options]` | Select map feature files using MAPDIR |
 | `mapd projection [parameters] [options]` | Generate plot instructions from map files or tracks |
 | `route [-it] lat lon lat lon` | Suggest map orientation or emit a great-circle track |
+| `scat [directory]` | Look up planets and query optional .scat catalogs |
 | `astro [-adjklmopst] [-c n] [-C period] [-e object object]` | Calculate positions, distances, and daily astronomical events |
 | `seq [-w] [-f format] [first [incr]] last` | Print a sequence of floating point values |
 | `ascii [-8] [-xod or -b base] [-nct] [text ...]` | Print character tables or convert byte values and text |
@@ -140,7 +141,7 @@ are separate processes and require an installation of their own.
 `cat`, `wc`, `strings`, `md5sum` and `sha1sum` read standard input when given no files. File opens
 use native host paths. The two path manipulation commands always interpret
 slashes using Plan 9 conventions. Diagnostics and exit codes can differ from
-upstream. Upstream `fsize`, `route` and `mapd` return 1 even on success, and this port preserves that status.
+upstream. Upstream `fsize`, `route`, `scat` and `mapd` return 1 even on success, and this port preserves that status.
 Windows uses inherited permissions and does not enforce `mkdir -m` mode bits.
 See [the source inventory](PORTING.md) for the full remaining scope.
 
