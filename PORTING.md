@@ -141,14 +141,14 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/auxclog.c` | 1 | Partial (append timestamped complete lines, retry failed writes. Diagnostics differ) |
 | `src/cmd/auxstats` | 11 | Partial (OpenBSD, Linux and Windows collectors, load only on other BSDs and macOS) |
 | `src/cmd/awk` | 12 | Partial (printf widths, integer precision, flags and CONVFMT. Exact binary64 decimal rounding. Preflight validation of -safe scripts. Extreme precisions, regexp edge cases and diagnostics differ. Explicit shell commands use the host command interpreter) |
-| `src/cmd/basename.c` | 1 | Partial |
+| `src/cmd/basename.c` | 1 | Partial (directory and suffix handling, Plan 9 separators and usage compared on OpenBSD) |
 | `src/cmd/bc.y` | 1 | Partial (array arguments, local arrays, stacked assignments, lexical quit, abbreviated keywords, constants spanning comments and escapes, continuous input across files and stdin, same-line and nested error recovery, including control blocks cut off at EOF. Quoting and cross-file error locations may differ) |
 | `src/cmd/bzip2` | 36 | Implemented bzip2 and bunzip2, adaptive Huffman tables, legacy randomized blocks and checksum verification. Upstream accepts -D silently |
 | `src/cmd/cal.c` | 1 | Partial (uses GMT without a compatible TZif file, native validation pending) |
 | `src/cmd/calendar.c` | 1 | Partial (matches Brdline limits, embedded NUL handling, numeric prefixes and missing-file diagnostics. Timezone limitations as for date) |
 | `src/cmd/cat.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
 | `src/cmd/cb` | 5 | Partial (strict and joined layout, nested control flow, array initializers, labels, comments, long operators and folding compared with plan9port. Deep initializers, typedefs and whitespace edge cases remain) |
-| `src/cmd/cleanname.c` | 1 | Partial |
+| `src/cmd/cleanname.c` | 1 | Partial (relative paths, attached -d arguments, option termination and usage compared on OpenBSD) |
 | `src/cmd/cmp.c` | 1 | Partial |
 | `src/cmd/col.c` | 1 | Partial (reverse and half feeds, 128-line history, tab stops and legacy single-byte overstrikes compared with plan9port. Non-ASCII overstrikes can produce invalid UTF-8 as in the reference. Zig grows past the original 800-byte line limit) |
 | `src/cmd/comm.c` | 1 | Partial (column selection, repeated flags, stdin, 2048-byte chunks, NULs, malformed UTF-8 and directory reads compared on OpenBSD) |
@@ -239,7 +239,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/seq.c` | 1 | Partial (decimal and hexadecimal input prefixes, -w, lib9 floating flags and subnormal rounding. Finite values, single conversion, precision up to 200. Rounding edge cases may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |
 | `src/cmd/sha1sum.c` | 1 | Partial (stdin, multiple files, missing paths, directory reads, diagnostics and exit status compared with the original on OpenBSD) |
-| `src/cmd/sleep.c` | 1 | Partial |
+| `src/cmd/sleep.c` | 1 | Partial (lib9 atol base detection, signed prefixes and one-second sleep loop) |
 | `src/cmd/smugfs` | 16 | Partial (offline JSON paths, image settings, names, resolution URLs and 1000-entry metadata LRU with selective invalidation via plan9.smugfs. Original compact display checked on synthetic records. Stable indentation replaces undefined closing whitespace. Numeric formatting, malformed data behavior, download cache, 9P and service integration pending) |
 | `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. XQuartz to macOS pasteboard transfer. Windows and macOS execution, INCR and large transfers pending) |
 | `src/cmd/sort.c` | 1 | Partial (flag combinations, key offsets, field limits, option and path diagnostics compared with plan9port. Verbose argument lists, key bytes and character maps compared. Ten-way temporary merges and radix partition order tested. Nonstandard field syntax and temporary-file failures pending) |

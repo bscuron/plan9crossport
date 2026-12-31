@@ -187,6 +187,15 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     bad_age = run(nine, ["test", filename, "-older", "09m"], status=1)
     if bad_age.stderr != b"test: bad time syntax, 09m\n":
         raise RuntimeError(f"wrong test diagnostic: {bad_age.stderr!r}")
+    run(nine, ["basename", "-d", "C:/a b/δ"], output=b"C:/a b\n")
+    run(nine, ["uniq", "+0x1"], b"ab\ncb\nzz\n", output=b"ab\nzz\n")
+    run(nine, ["read", "-n", "0x2"], b"one\ntwo\nthree\n", output=b"one\ntwo\n")
+    run(nine, ["pr", "-ta2", "-w5", "-s:"], b"abc\nxyz\n123\n", output=b"abxy\n12\n")
+    sed_file = cwd / "saved lines"
+    sed_file.write_bytes(b"original\n")
+    run(nine, ["sed", "-n", "-e", "w saved lines", "-e", "s/a/b/w saved lines"], b"a\n")
+    if sed_file.read_bytes() != b"original\na\nb\n":
+        raise RuntimeError("sed did not append both writes in order")
     run(nine, ["tee", "copied data"], raw, output=raw)
     if (cwd / "copied data").read_bytes() != raw:
         raise RuntimeError("tee changed binary data")

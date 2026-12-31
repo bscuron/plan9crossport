@@ -223,7 +223,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .basename => {
             const dir = args.len > 0 and eq(args[0], "-d");
             if (dir) args = args[1..];
-            if (args.len < 1 or args.len > 2) return error.Usage;
+            if (args.len < 1 or args.len > 2) return usage("basename [-d] string [suffix]");
             const path = args[0];
             var result: Str = if (std.mem.cutScalarLast(u8, path, '/')) |parts| (if (dir) parts[0] else parts[1]) else if (dir) "." else path;
             if (!dir and args.len == 2 and std.mem.endsWith(u8, result, args[1])) result = result[0 .. result.len - args[1].len];
@@ -235,14 +235,14 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
                 const flag = args[0];
                 args = args[1..];
                 if (eq(flag, "--")) break;
-                if (flag[1] != 'd') return error.Usage;
+                if (flag[1] != 'd') return usage("cleanname [-d pwd] name...");
                 if (flag.len > 2) dir = flag[2..] else {
-                    if (args.len == 0) return error.Usage;
+                    if (args.len == 0) return usage("cleanname [-d pwd] name...");
                     dir = args[0];
                     args = args[1..];
                 }
             }
-            if (args.len == 0) return error.Usage;
+            if (args.len == 0) return usage("cleanname [-d pwd] name...");
             for (args) |arg| {
                 const path = if (dir != null and !std.mem.startsWith(u8, arg, "/")) try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir.?, arg }) else try alloc.dupe(u8, arg);
                 defer alloc.free(path);
@@ -311,8 +311,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {
             if (args.len == 0) return 0;
-            const seconds = fs.number(args[0], 10);
-            if (seconds > 0) try Io.sleep(io, .fromSeconds(seconds), .awake);
+            var seconds = @import("strtol.zig").atol(args[0]);
+            while (seconds > 0) : (seconds -= 1) try Io.sleep(io, .fromSeconds(1), .awake);
         },
         .split => return @import("split.zig").run(io, alloc, args, out),
         .xd => return @import("xd.zig").run(io, alloc, args, out),
@@ -358,6 +358,11 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, if (direct != null) self else @tagName(cmd), args, out),
     }
     return 0;
+}
+
+fn usage(comptime synopsis: Str) u8 {
+    std.debug.print("usage: " ++ synopsis ++ "\n", .{});
+    return 1;
 }
 
 fn option(arg: Str) bool {

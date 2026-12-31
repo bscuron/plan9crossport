@@ -82,8 +82,19 @@ for mode in -c -d -u -s; do
     compare uniq "$mode" -1 "$tmp/lines"
     compare uniq "$mode" +1 "$tmp/lines"
 done
+compare basename
+compare basename -d
+compare basename a b c
 compare basename -d /foo
+compare basename -d 'C:/a b/δ' ignored
+compare basename 'C:\dir\foo.txt' .txt
+compare basename /a/b/ b
+compare basename .txt .txt
 compare basename /a/b.txt .txt
+compare cleanname
+compare cleanname -d
+compare cleanname -x path
+compare cleanname -d/dir -- -file "" ../../x
 compare cleanname -d /a/b ../c /x //x/./y/..
 compare cleanname ../a/../../b 'a//b/' .
 for cmd in cat wc md5sum sha1sum; do
@@ -372,6 +383,8 @@ rm "$tmp/created"
 compare wc -lwrbc
 compare wc -rb "$tmp/input" src/main.zig
 compare sleep 0
+compare sleep -1
+compare sleep 0x0
 compare time
 if "$nine" time "$tmp/missing" 2>"$tmp/err"; then exit 1; fi
 grep -Fq "time: $tmp/missing: No such file or directory" "$tmp/err"
@@ -394,6 +407,9 @@ compare mtime "$tmp/nonexistent" "$tmp/input"
 compare fsize "$tmp/nonexistent" "$tmp/input"
 ln -s input "$tmp/link"
 ln -s nonexistent "$tmp/dangling"
+compare test -s "$tmp/dangling"
+compare test -f "$tmp/dangling"
+compare test "$tmp/link" -nt "$tmp/input"
 compare fsize "$tmp/link" "$tmp/dangling"
 compare mtime "$tmp/link" "$tmp/dangling"
 rm "$tmp/link" "$tmp/dangling"
@@ -404,6 +420,12 @@ test "$(find "$tmp/d" -perm 0700 | wc -l)" -eq 2
 compare mkdir -p "$tmp/d/sub"
 compare rm -f "$tmp/absent"
 compare test 010 -eq 0x8
+compare test 9223372036854775808 -eq -1
+compare test -s "$tmp/d"
+compare test -t -1
+compare test -t bad
+compare test "$tmp/input" -older 0x10m
+compare test "$tmp/input" -older 09m
 compare test ! -d "$tmp/input" -a -s "$tmp/input"
 compare test -e "$tmp/absent" -o -r "$tmp/input"
 compare test -n x -a "(" -z "" -o -f . ")"
