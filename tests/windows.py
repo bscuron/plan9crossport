@@ -16,13 +16,14 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         raise FileNotFoundError(nine)
     env.pop("PLAN9_DISPLAY", None)
     env.pop("PLAN9", None)
+    env.pop("NAMESPACE", None)
     env.pop("DEVDRAW", None)
     checks = 0
 
     def run(executable, args, data=b"", status=0, output=b""):
         nonlocal checks
         print(executable.name, *args, flush=True)
-        working = prefix / "bin" if executable.name in ("rio-test.exe", "rio-term.exe") else cwd
+        working = prefix / "bin" if executable.name in ("rio-test.exe", "rio-term.exe", "window-test.exe") else cwd
         result = subprocess.run([*runner, str(executable), *args], cwd=working, env=env,
                                 input=data, capture_output=True, timeout=90)
         if result.returncode != status or (output is not None and result.stdout != output):
@@ -69,11 +70,13 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
     run(nine, ["rc", "-c", "cat | cat | cat"], raw, output=raw)
     print(f"{checks} command checks passed", flush=True)
-    if desktop:
+    if desktop and (runner or env.get("GITHUB_ACTIONS") == "true"):
+        # A desktop-wide window manager must run in a disposable session.
         for name in ("rio-test.exe", "rio-term.exe"):
             result = run(prefix / name, ["rio.exe"], output=None)
             sys.stderr.buffer.write(result.stderr)
         print("Rio desktop tests passed", flush=True)
+    if desktop:
         result = run(prefix / "window-test.exe", [], output=None)
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)
