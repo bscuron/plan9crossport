@@ -25,3 +25,9 @@ printf 'tail α\n' >>"$NAMESPACE/in"
 cmp "$NAMESPACE/in" "$NAMESPACE/out"
 printf short | "$bin/9" netfileput local message
 test "$("$bin/9p" read local/message)" = short
+printf 'new file' | "$bin/netfileput" local /draft
+test "$("$bin/9p" read local/draft)" = 'new file'
+if printf 'bad' | "$bin/netfileput" local /missing/leaf 2>/dev/null; then exit 1; fi
+test "$("$bin/netfilestat" local missing)" = nonexistent
+test "$("$bin/netfilestat" local leaf)" = nonexistent
+if "$bin/netfileput" local / </dev/null 2>/dev/null; then exit 1; fi

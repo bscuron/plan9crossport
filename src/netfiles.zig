@@ -52,6 +52,8 @@ fn select(w: *acme.Window, addr: Str) !void {
     try w.ctl("show\n");
 }
 
+const Buffer = struct { name: Str, body: Str };
+
 const App = struct {
     io: Io,
     a: Alloc,
@@ -66,12 +68,12 @@ const App = struct {
     fn address(app: *App, a: Alloc, target: Target) !Str {
         return std.fmt.allocPrint(a, "unix!{s}/{s}", .{ app.ns, target.service });
     }
-    fn fetch(app: *App, a: Alloc, target: Target) !struct { name: Str, body: Str } {
+    fn fetch(app: *App, a: Alloc, target: Target) !Buffer {
         var output = Io.Writer.Allocating.init(a);
         const dir = try client.fetchBuffer(app.io, a, app.user, try app.address(a, target), target.path, &output.writer);
         return .{ .name = if (dir) try std.mem.concat(a, u8, &.{ target.name, "/" }) else target.name, .body = output.written() };
     }
-    fn show(app: *App, a: Alloc, target: Target) anyerror!void {
+    fn show(app: *App, a: Alloc, target: Target, allow_new: bool) anyerror!void {
         if (app.debug) std.debug.print("Netfiles: {s}\n", .{target.name});
         try app.mutex.lock(app.io);
         defer app.mutex.unlock(app.io);
@@ -81,7 +83,10 @@ const App = struct {
             defer existing.close(app.io);
             return select(&existing, target.addr);
         }
-        const file = try app.fetch(a, target);
+        const file = app.fetch(a, target) catch |err| switch (err) {
+            error.MissingLeaf => if (allow_new) Buffer{ .name = target.name, .body = "" } else return err,
+            else => return err,
+        };
         const w = try app.a.create(acme.Window);
         errdefer app.a.destroy(w);
         try w.connect(app.io, app.acme_addr, app.user, null);
@@ -135,7 +140,7 @@ const App = struct {
     fn handle(app: *App, a: Alloc, w: *acme.Window, name: Str, event: acme.Event) !bool {
         const text = event.expanded.text.bytes();
         switch (event.original.op) {
-            'l', 'L' => try app.show(a, try Target.parse(a, name, text, null)),
+            'l', 'L' => try app.show(a, try Target.parse(a, name, text, null), false),
             'x', 'X' => {
                 if (eq(text, "Del")) try w.ctl("del\n") else if (eq(text, "Delete")) try w.ctl("delete\n") else if (eq(text, "Get") or eq(text, "Put")) {
                     var tag = Io.Writer.Allocating.init(a);
@@ -205,7 +210,7 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, a
             const alloc = arena.allocator();
             const msg = Message.unpack(alloc, &data) catch |err| if (err == error.Incomplete) break else return err;
             const target = Target.parse(alloc, "", msg.data, msg.lookup("addr")) catch continue;
-            app.show(alloc, target) catch |err| {
+            app.show(alloc, target, true) catch |err| {
                 if (err == error.Canceled) return err;
                 std.debug.print("Netfiles: {s}: {s}\n", .{ target.name, @errorName(err) });
             };

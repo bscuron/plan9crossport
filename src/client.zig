@@ -181,6 +181,9 @@ fn transfer(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Wr
         .rdwr => 2,
         else => unreachable,
     });
+    try streamData(io, a, c, opts, out);
+}
+fn streamData(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Writer) !void {
     var offset: u64 = 0;
     var buf: [4096]u8 = undefined;
     if (opts.operation == .read) {
@@ -379,6 +382,38 @@ test "9P client and ramfs interoperate over a loopback stream" {
     _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
 }
 
+// Keep the parent fid for Tcreate. Only an explicit missing leaf permits
+// creation. A failed parent walk, denied access or broken connection does not.
+fn netWalk(c: *Client, path: Str) !bool {
+    if (path.len == 0 or path[path.len - 1] == '/') {
+        try c.walk(path);
+        return true;
+    }
+    const parts = std.mem.cutScalarLast(u8, path, '/') orelse .{ "", path };
+    try c.walk(parts[0]);
+    var walk = Msg{ .kind = .Twalk, .fid = c.fid, .newfid = c.fid + 1, .nwalk = 1 };
+    walk.names[0] = parts[1];
+    const reply = try c.exchange(walk);
+    if (reply.kind == .Rerror) {
+        if (eq(reply.ename, "file does not exist") or eq(reply.ename, "not found") or eq(reply.ename, "no such file or directory")) return false;
+        return error.Remote;
+    }
+    if (reply.nwalk != 1) return error.PartialWalk;
+    c.fid += 1;
+    return true;
+}
+
+fn netOpenWrite(c: *Client, path: Str) !void {
+    if (try netWalk(c, path)) {
+        if ((try c.stat()).mode & 0x80000000 != 0) return error.IsDir;
+        return c.open(17);
+    }
+    const leaf = if (std.mem.cutScalarLast(u8, path, '/')) |parts| parts[1] else path;
+    if (eq(leaf, ".") or eq(leaf, "..")) return error.BadName;
+    const reply = try c.call(.{ .kind = .Tcreate, .fid = c.fid, .name = leaf, .mode = 1, .perm = 0o666 });
+    if (reply.iounit != 0) c.unit = @min(c.unit, reply.iounit);
+}
+
 /// Fetch an Acme buffer from a named service, using the walked fid for
 /// both the type check and the read. Return true for a directory.
 pub fn fetchBuffer(io: Io, a: std.mem.Allocator, user: Str, address: Str, path: Str, out: *Io.Writer) !bool {
@@ -386,7 +421,7 @@ pub fn fetchBuffer(io: Io, a: std.mem.Allocator, user: Str, address: Str, path: 
     try s.connect(io, address, user, "", false);
     defer s.close(io);
     const c = &s.client;
-    try c.walk(path);
+    if (!try netWalk(c, path)) return error.MissingLeaf;
     const directory = (try c.stat()).mode & 0x80000000 != 0;
     if (directory) {
         var names = Io.Writer.Allocating.init(a);
@@ -403,9 +438,7 @@ pub fn putBuffer(io: Io, user: Str, address: Str, path: Str, bytes: Str) !void {
     try s.connect(io, address, user, "", false);
     defer s.close(io);
     const c = &s.client;
-    try c.walk(path);
-    if ((try c.stat()).mode & 0x80000000 != 0) return error.IsDir;
-    try c.open(17);
+    try netOpenWrite(c, path);
     if (bytes.len != 0) try c.write(0, bytes);
     _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
 }
@@ -441,6 +474,14 @@ pub fn netfile(io: Io, alloc: std.mem.Allocator, user: Str, env: *const std.proc
         };
         const stat = try c.stat();
         try out.writeAll(if (stat.mode & 0x80000000 != 0) "directory\n" else "file\n");
+        _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
+    } else if (cmd == .netfileput) {
+        var session: Session = undefined;
+        try session.connect(io, address, user, "", false);
+        defer session.close(io);
+        const c = &session.client;
+        try netOpenWrite(c, args[1]);
+        try streamData(io, a, c, opts, out);
         _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
     } else execute(io, a, user, opts, args[1], out) catch |err| {
         if (err != error.Remote) std.debug.print("{s}: {s}\n", .{ @tagName(cmd), @errorName(err) });

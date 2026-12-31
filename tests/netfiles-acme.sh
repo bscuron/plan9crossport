@@ -62,8 +62,21 @@ if test -n "${2:-}"; then
     printf reloaded | "$bin/netfileput" local message
     "$2" acme "$((18+9*${#get}))" 326
     retry read_equals body reloaded
+    # Replace the second window with a new, as yet unsaved document.
+    printf 'delete\n' | "$bin/9p" write "acme/$id/ctl"
+    "$bin/plumb" -d netfileedit /n/local/draft
+    retry locate /n/local/draft
+    test "$("$bin/netfilestat" local draft)" = nonexistent
+    printf 'created α' | "$bin/9p" write "acme/$id/body"
+    tag=$("$bin/9p" read "acme/$id/tag")
+    put=${tag%%Put*}
+    "$2" acme "$((18+9*${#put}))" 326
+    created(){ test "$("$bin/9p" read local/draft 2>/dev/null)" = 'created α'; }
+    retry created
 fi
 "$bin/plumb" -d netfileedit /n/local
 retry locate /n/local/
 "$bin/9p" read "acme/$id/body" | grep -q message
-test "$("$bin/9p" read acme/index | grep -c '/n/local/message ')" -eq 1
+if test -z "${2:-}"; then
+    test "$("$bin/9p" read acme/index | grep -c '/n/local/message ')" -eq 1
+fi
