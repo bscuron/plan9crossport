@@ -44,6 +44,7 @@ pub const Command = enum {
     yesterday,
     idiff,
     dial,
+    @"9pfuse",
     mnihongo,
     wintext,
     devdraw,
