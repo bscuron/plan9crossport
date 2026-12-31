@@ -1102,3 +1102,12 @@ flags when linking the NetBSD libc stub.
 counters, Linux reads procfs, and Windows reports CPU, power and memory
 statistics. Other BSDs and macOS currently report load only. The remote
 form launches the host SSH client.
+
+### Acid type definitions
+
+Run `9 acidtypes [-v] [-p prefix] executable...` to print Acid definitions
+for structures, unions, enumerations and typed variables. The prefix applies
+to anonymous types. The reader uses embedded, uncompressed DWARF in 32-bit
+and 64-bit ELF files of either byte order. It supports common DWARF 2–5
+C type records. STABS, split debug files, dynamic member locations and
+disambiguating conflicting definitions across compilation units remain open.

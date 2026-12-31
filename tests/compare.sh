@@ -1092,4 +1092,7 @@ compare mount
 compare vmount
 compare vmount0
 compare unmount
+compare acidtypes -z
+compare acidtypes -p
+compare acidtypes -v -p example "$tmp/missing"
 compare auxstats -z

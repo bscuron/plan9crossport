@@ -10,6 +10,28 @@ import sys
 import tempfile
 
 
+def dwarf_fixture(order):
+    # Small ELF32 with a struct Box containing a signed 4-byte member x.
+    names = b"\0.shstrtab\0.debug_info\0.debug_abbrev\0"
+    abbrev = bytes.fromhex(
+        "01 11 01 00 00 "  # compilation unit
+        "02 24 00 0b 0b 3e 0b 00 00 "  # base type, size and encoding
+        "03 13 01 03 08 0b 0b 00 00 "  # structure
+        "04 0d 00 03 08 49 11 38 0b 00 00 00")  # member
+    entries = b"\x01\x02\x04\x05\x03Box\0\x04\x04x\0\x0c\0\0\0"
+    info = struct.pack(order + "IHIB", 7 + len(entries), 4, 0, 4) + entries
+    ident = b"\x7fELF\x01" + bytes([1 if order == "<" else 2, 1]) + bytes(9)
+    header = ident + struct.pack(order + "HHIIIIIHHHHHH", 1, 3, 1, 0, 0, 52, 0, 52, 0, 0, 40, 4, 1)
+    sections = bytes(40)
+    data = b""
+    for name, kind, payload in [(b".shstrtab", 3, names), (b".debug_info", 1, info),
+                                (b".debug_abbrev", 1, abbrev)]:
+        sections += struct.pack(order + "10I", names.index(name), kind, 0, 0,
+                                52 + 160 + len(data), len(payload), 0, 0, 1, 0)
+        data += payload
+    return header + sections + data
+
+
 def exercise(prefix, runner, env, cwd, windows, desktop):
     ext = ".exe" if windows else ""
     nine = prefix / "bin" / ("9" + ext)
@@ -35,6 +57,13 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         return result
 
     run(nine, ["rio", "-version"])
+    for order in ("<", ">"):
+        (cwd / "box.o").write_bytes(dwarf_fixture(order))
+        run(nine, ["acidtypes", "box.o"], output=(
+            b"\n//\n// symbols for box.o\n//\n\nsizeofstruct_Box = 4;\naggr struct_Box {\n"
+            b"\t'D' 0 x;\n};\n\ndefn struct_Box(addr) { indent_struct_Box(addr, \"\"); }\n"
+            b"defn indent_struct_Box(addr, indent) {\n\tcomplex struct_Box addr;\n"
+            b'\tprint(indent, "x\t", addr.x, "\\n");\n};\n\n'))
     ascii_cmd = prefix / "bin" / ("ascii" + ext)
     run(ascii_cmd, ["-n", "é"], output=b"c3\na9\n\n")
     run(nine, ["ascii", "-dt", *map(str, range(256))], output=bytes(range(256)) + b"\n")

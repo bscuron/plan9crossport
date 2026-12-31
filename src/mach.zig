@@ -8,7 +8,7 @@ fn section(data: Str, hdr: std.elf.Elf64_Shdr) !Str {
     return data[@intCast(hdr.sh_offset)..][0..@intCast(hdr.sh_size)];
 }
 
-pub fn source(a: std.mem.Allocator, data: Str, names: []const Str) !?std.debug.SourceLocation {
+pub fn sections(data: Str, dwarf: *Dwarf) !?std.elf.Header {
     var r = std.Io.Reader.fixed(data);
     const hdr = try std.elf.Header.read(&r);
     const size: u64 = if (hdr.is_64) 64 else 40;
@@ -17,8 +17,6 @@ pub fn source(a: std.mem.Allocator, data: Str, names: []const Str) !?std.debug.S
     it.index = hdr.shstrndx;
     const strings = try section(data, (try it.next()) orelse return null);
     it.index = 0;
-    var dwarf: Dwarf = .{};
-    defer dwarf.deinit(a);
     while (try it.next()) |sh| {
         if (sh.sh_name >= strings.len) continue;
         const name = std.mem.sliceTo(strings[sh.sh_name..], 0);
@@ -26,6 +24,13 @@ pub fn source(a: std.mem.Allocator, data: Str, names: []const Str) !?std.debug.S
         const id = std.meta.stringToEnum(Dwarf.Section.Id, name[1..]) orelse continue;
         dwarf.sections[@backingInt(id)] = .{ .data = try section(data, sh), .owned = false };
     }
+    return hdr;
+}
+
+pub fn source(a: std.mem.Allocator, data: Str, names: []const Str) !?std.debug.SourceLocation {
+    var dwarf: Dwarf = .{};
+    defer dwarf.deinit(a);
+    const hdr = try sections(data, &dwarf) orelse return null;
     if (dwarf.section(.debug_info) == null or dwarf.section(.debug_abbrev) == null or dwarf.section(.debug_line) == null) return null;
     try dwarf.open(a, hdr.endian);
     for (names) |name| {
