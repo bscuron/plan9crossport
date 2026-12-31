@@ -57,7 +57,11 @@ def main():
     blocks = []
     pointer_differences = []
     gestures = []
-    for key, name in (("aim", "New"), ("box", "Drawing"), ("target", "Select window")):
+    pointers = [("aim", "New"), ("box", "Drawing"), ("target", "Select window")]
+    if not args.x11_port:
+        pointers.extend(("border-" + side, "Border " + side.upper())
+                        for side in ("n", "ne", "e", "se", "s", "sw", "w", "nw"))
+    for key, name in pointers:
         filename = f"cursor-{key}.txt"
         reference = args.x11 / filename
         if not reference.exists():  # Historical captures only stored desktop pixels.

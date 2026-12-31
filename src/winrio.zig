@@ -1,6 +1,7 @@
 // Windows rio. Keep regular applications top-level. Each decoration is
 // a separate hollow window directly behind its client in the Z order.
 const ui = @import("rioui.zig");
+const border_cursors = @import("riocursors.zig");
 const frame_class = wide("Plan9RioFrame");
 const border = 4;
 const std = @import("std");
@@ -732,6 +733,17 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
     const c = m.client(hwnd) orelse return DefWindowProcW(hwnd, msg, w, l);
     switch (msg) {
+        0x20, 0x200 => {
+            // Track the pointer across each strip, including transitions
+            // from a straight edge to a corner without leaving its HWND.
+            var p: Point = undefined;
+            if (GetCapture() == null and GetCursorPos(&p) != 0) {
+                const b = c.box;
+                border_cursors.hover(p.x - b.x, p.y - b.y, b.w, b.h, corner);
+                return if (msg == 0x20) 1 else 0;
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        },
         0x14 => return 1,
         0xf => {
             var paint: Paint = undefined;
@@ -848,6 +860,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
     try ui.loadMenuFont(io, a, font);
     defer ui.releaseMenuFont();
+    defer border_cursors.releaseBorders();
     defer ui.releasePointers();
     var cls = Class{ .instance = instance, .cursor = LoadCursorW(null, @ptrFromInt(32512)) };
     if (RegisterClassW(&cls) == 0) return error.RegisterClass;

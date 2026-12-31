@@ -81,6 +81,7 @@ def exercise(screen, env, cwd, manager, clients):
                 capture("04-pair", first, second)
             else:
                 visual["desktops"](screen, capture("03-first", first), background)
+                visual["border_cursors"](screen, *first)
             check(expanded, "rc list expansion failed in " + label + " terminal")
         screen.move(632, 340)
         screen.button(3, True)
