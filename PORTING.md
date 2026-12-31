@@ -180,7 +180,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/gzip` | 7 | Pending |
 | `src/cmd/hget.c` | 1 | Pending |
 | `src/cmd/hist.c` | 1 | Pending |
-| `src/cmd/hoc` | 7 | Pending |
+| `src/cmd/hoc` | 7 | Partial (diagnostics, nested statements, input boundaries and floating point rounding may differ) |
 | `src/cmd/htmlfmt` | 5 | Pending |
 | `src/cmd/htmlroff` | 28 | Pending |
 | `src/cmd/idiff.c` | 1 | Pending |

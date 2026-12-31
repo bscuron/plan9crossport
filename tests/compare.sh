@@ -80,6 +80,9 @@ printf "1 2 start\\n10 200 end\\n" > "$tmp/input"
 compare graph -x l -y l -g 1
 printf "0 1 2\\n1 2 3\\n2 4 8\\n" > "$tmp/input"
 compare graph -o 2 -m -1 -p rb
+compare hoc -e "x=2" -e "x^3" -e "_+1"
+compare hoc -e "func fac(n) if(n<=1) return 1 else return n*fac(n-1)" -e "fac(10)"
+compare hoc -e "for(i=1;i<=3;i++) print i"
 compare seq -w 0 .05 .1
 compare seq 3 -2 -1
 compare seq -f '%.2e%%' 1

@@ -5,6 +5,7 @@ pub const Command = enum {
     calendar,
     units,
     graph,
+    hoc,
     cal,
     seq,
     ascii,
