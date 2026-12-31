@@ -33,7 +33,7 @@ const Options = struct {
     parents: bool = false,
     mode: u32 = 0o777,
     existing: bool = false,
-    time: ?u32 = null,
+    time: ?i64 = null,
 };
 
 fn parse(cmd: Command, args: *Args) !Options {
@@ -61,7 +61,7 @@ fn parse(cmd: Command, args: *Args) !Options {
                     if (cmd == .mkdir and flag == 'm') {
                         opts.mode = number(value, 8);
                         if (opts.mode > 0o777 or std.mem.startsWith(u8, value, "-")) return error.Usage;
-                    } else if (cmd == .touch and flag == 't') opts.time = number(value, 0) else return error.Usage;
+                    } else if (cmd == .touch and flag == 't') opts.time = @bitCast(@import("strtol.zig").number(value, false).value) else return error.Usage;
                     break;
                 },
                 else => return error.Usage,
@@ -80,22 +80,60 @@ fn mkdir(cwd: Io.Dir, io: Io, path: []const u8, opts: Options) !void {
     _ = try cwd.createDirPathStatus(io, path, perm);
 }
 
+// A write-only file handle excludes directories. Request just the
+// attribute right so Windows can timestamp both files and directories.
+fn openAttributes(dir: Io.Dir, name: []const u8) !Io.File {
+    const w = std.os.windows;
+    const wide = try Io.Threaded.sliceToPrefixedFileW(dir.handle, name, .{});
+    const path = wide.span();
+    var handle: w.HANDLE = undefined;
+    var result: w.IO_STATUS_BLOCK = undefined;
+    switch (w.ntdll.NtCreateFile(
+        &handle,
+        .{ .SPECIFIC = .{ .FILE = .{ .WRITE_ATTRIBUTES = true } }, .STANDARD = .{ .SYNCHRONIZE = true } },
+        &.{
+            .RootDirectory = if (Io.Dir.path.isAbsoluteWindowsWtf16(path)) null else dir.handle,
+            .ObjectName = @constCast(&w.UNICODE_STRING.init(path)),
+        },
+        &result,
+        null,
+        .{ .NORMAL = true },
+        .VALID_FLAGS,
+        .OPEN,
+        .{ .IO = .SYNCHRONOUS_NONALERT },
+        null,
+        0,
+    )) {
+        .SUCCESS => return .{ .handle = handle, .flags = .{ .nonblocking = false } },
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+        .ACCESS_DENIED => return error.AccessDenied,
+        else => return error.InputOutput,
+    }
+}
+
 fn touch(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, stamp: Io.File.SetTimestamp) !void {
+    // An all-ones mtime is the lib9 nulldir sentinel. Even an absent
+    // file is left alone when no attribute was requested.
+    if (opts.time == -1) return;
+    if (@import("builtin").os.tag == .windows) {
+        const ticks = @divExact(@as(i128, stamp.new.nanoseconds), 100) - @as(i128, std.time.epoch.windows) * 10_000_000;
+        if (ticks <= 0 or ticks > std.math.maxInt(i64)) return error.InvalidTime;
+    }
     // Some std.Io implementations treat ENOENT from setTimestamps as unexpected.
     _ = cwd.statFile(io, path, .{}) catch |err| {
         if (opts.existing or err != error.FileNotFound) return err;
         const f = try cwd.createFile(io, path, .{ .truncate = false });
         defer f.close(io);
-        if (opts.time != null) try f.setTimestamps(io, .{ .modify_timestamp = stamp });
+        if (opts.time != null) try f.setTimestamps(io, .{ .access_timestamp = stamp, .modify_timestamp = stamp });
         return;
     };
     // Zig's Windows backend implements timestamps only on open handles.
     if (@import("builtin").os.tag == .windows) {
-        const file = try cwd.openFile(io, path, .{ .mode = .write_only });
+        const file = try openAttributes(cwd, path);
         defer file.close(io);
-        return file.setTimestamps(io, .{ .modify_timestamp = stamp });
+        return file.setTimestamps(io, .{ .access_timestamp = stamp, .modify_timestamp = stamp });
     }
-    try cwd.setTimestamps(io, path, .{ .modify_timestamp = stamp });
+    try cwd.setTimestamps(io, path, .{ .access_timestamp = stamp, .modify_timestamp = stamp });
 }
 
 pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
@@ -141,7 +179,7 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
                     continue;
                 };
                 if (cmd == .mtime)
-                    try out.print("{d:>11} {s}\n", .{ metadata.seconds(info, false), path })
+                    try out.print("{d:>11} {s}\n", .{ @as(u64, @bitCast(info.mtime.toSeconds())), path })
                 else
                     try out.print("{s}: {d}\n", .{ path, info.size });
             },
@@ -166,6 +204,7 @@ test "touch creates and updates without truncation" {
     try touch(cwd, io, path, .{ .existing = true }, stamp);
     const stat = try cwd.statFile(io, path, .{});
     try std.testing.expectEqual(5, stat.size);
+    if (stat.atime) |atime| try std.testing.expectEqual(1234567890, atime.toSeconds());
     try std.testing.expectEqual(1234567890, stat.mtime.toSeconds());
 }
 

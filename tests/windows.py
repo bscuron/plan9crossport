@@ -225,6 +225,14 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     # Upstream fsize returns status 1 even when every stat succeeds.
     run(nine, ["fsize", filename, "."], status=1,
         output=f"{filename}: {len(raw)}\n.: 0\n".encode())
+    (cwd / "time dir").mkdir()
+    run(nine, ["touch", "-t", "-1", "untouched"])
+    if (cwd / "untouched").exists():
+        raise RuntimeError("touch created a file for the lib9 unchanged timestamp")
+    run(nine, ["touch", "-t", "0x100000000", "time dir", "time dir/new"])
+    run(nine, ["mtime", "time dir/new"], output=b" 4294967296 time dir/new\n")
+    run(nine, ["touch", "-t1234567890", "time dir"])
+    run(nine, ["mtime", "time dir"], output=b" 1234567890 time dir\n")
     run(nine, ["touch", "-t", "1234567890", "copied data"])
     run(nine, ["mtime", "copied data"], output=b" 1234567890 copied data\n")
     missing = run(nine, ["mtime", "missing", "copied data"], status=1,
