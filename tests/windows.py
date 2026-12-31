@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 
-def dwarf_fixture(order):
+def dwarf_fixture(order, name=b"Box"):
     # Small ELF32 with a struct Box containing a signed 4-byte member x.
     names = b"\0.shstrtab\0.debug_info\0.debug_abbrev\0"
     abbrev = bytes.fromhex(
@@ -18,7 +18,7 @@ def dwarf_fixture(order):
         "02 24 00 0b 0b 3e 0b 00 00 "  # base type, size and encoding
         "03 13 01 03 08 0b 0b 00 00 "  # structure
         "04 0d 00 03 08 49 11 38 0b 00 00 00")  # member
-    entries = b"\x01\x02\x04\x05\x03Box\0\x04\x04x\0\x0c\0\0\0"
+    entries = b"\x01\x02\x04\x05\x03" + name + b"\0\x04\x04x\0\x0c\0\0\0"
     info = struct.pack(order + "IHIB", 7 + len(entries), 4, 0, 4) + entries
     ident = b"\x7fELF\x01" + bytes([1 if order == "<" else 2, 1]) + bytes(9)
     header = ident + struct.pack(order + "HHIIIIIHHHHHH", 1, 3, 1, 0, 0, 52, 0, 52, 0, 0, 40, 4, 1)
@@ -64,6 +64,10 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
             b"\t'D' 0 x;\n};\n\ndefn struct_Box(addr) { indent_struct_Box(addr, \"\"); }\n"
             b"defn indent_struct_Box(addr, indent) {\n\tcomplex struct_Box addr;\n"
             b'\tprint(indent, "x\t", addr.x, "\\n");\n};\n\n'))
+    (cwd / "anon.o").write_bytes(dwarf_fixture("<", b""))
+    result = run(nine, ["acidtypes", "-p", "test", "anon.o"], output=None)
+    if b"sizeoftest_2_ = 4;" not in result.stdout:
+        raise RuntimeError(f"Incorrect anonymous type number {result.stdout!r}")
     ascii_cmd = prefix / "bin" / ("ascii" + ext)
     run(ascii_cmd, ["-n", "é"], output=b"c3\na9\n\n")
     run(nine, ["ascii", "-dt", *map(str, range(256))], output=bytes(range(256)) + b"\n")

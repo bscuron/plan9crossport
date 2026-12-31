@@ -69,7 +69,7 @@ fn aggregate(t: dt.Types, e: E, w: *W) !void {
         const v = t.resolve(m.ref) orelse continue;
         try w.print("\tprint(indent, \"{s}\t", .{m.name});
         if (v.aggregate()) {
-            try w.print("{0s}{{\\n\");\n\tindent_{0s}(addr+{1d}, indent+\"  \");\n\tprint(indent, \"}}\\n\");\n", .{ v.alias, m.value });
+            try w.print("{s}{{\\n\");\n\tindent_{s}(addr+{d}, indent+\"  \");\n\tprint(indent, \"}}\\n\");\n", .{ if (v.anonymous) "" else v.alias, v.alias, m.value });
             continue;
         }
         if (v.tag == T.pointer_type) if (t.resolve(v.ref)) |p| {
@@ -82,21 +82,35 @@ fn aggregate(t: dt.Types, e: E, w: *W) !void {
     }
     try w.writeAll("};\n\n");
 }
-fn emit(a: Alloc, t: dt.Types, prefix: Str, w: *W) !void {
+fn number(e: *E, generation: *usize) void {
+    if (e.generation != 0) return;
+    generation.* += 1;
+    e.generation = generation.*;
+}
+
+fn emit(a: Alloc, t: dt.Types, prefix: Str, w: *W, generation: *usize) !void {
     var list: std.ArrayList(*E) = .empty;
     for (t.entries.items) |*e| {
+        // Acid assigns type numbers in encounter order, including forward references.
+        switch (e.tag) {
+            T.structure_type, T.union_type, T.class_type, T.enumeration_type, T.base_type, T.subroutine_type, T.typedef, T.pointer_type, T.array_type, T.const_type, T.volatile_type => number(e, generation),
+            else => {},
+        }
+        switch (e.tag) {
+            T.member, T.variable, T.formal_parameter, T.typedef, T.pointer_type, T.array_type, T.const_type, T.volatile_type => if (t.index.get(e.ref)) |index| number(&t.entries.items[index], generation),
+            else => {},
+        }
         if (e.aggregate() or e.tag == T.enumeration_type) try list.append(a, e) else e.name = try fixed(a, e.name);
     }
     std.mem.sort(*E, list.items, {}, less);
-    var anon: usize = 1;
     for (list.items) |e| {
         if (e.alias.len != 0) {
             e.alias = try fixed(a, e.alias);
         } else if (e.name.len != 0) {
             e.alias = try std.fmt.allocPrint(a, "{s}_{s}", .{ if (e.tag == T.union_type) "union" else "struct", e.name });
         } else {
-            e.alias = try std.fmt.allocPrint(a, "{s}_{d}_", .{ prefix, anon });
-            anon += 1;
+            e.alias = try std.fmt.allocPrint(a, "{s}_{d}_", .{ prefix, e.generation });
+            e.anonymous = true;
         }
     }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -151,6 +165,7 @@ pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, w: *W) !u8 {
         };
     }
     if (i == args.len) return usage();
+    var generation: usize = 0;
     for (args[i..]) |path| {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -174,7 +189,7 @@ pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, w: *W) !u8 {
             try diagnostic(w, "dwarf2acid", path, @errorName(err));
             continue;
         };
-        try emit(a, t, prefix, w);
+        try emit(a, t, prefix, w, &generation);
     }
     return 0;
 }
