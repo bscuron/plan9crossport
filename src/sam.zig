@@ -165,7 +165,13 @@ const Editor = struct {
     owner: ?*Menu = null,
     history: std.ArrayList(Snapshot) = .empty,
     redo: std.ArrayList(Snapshot) = .empty,
-    saved_name: ?Str = null,
+    // sam remembers a clean edit sequence independently of the change
+    // marker shown by the file menu. Undo restores the old marker even
+    // when its buffer predates the most recent write.
+    revision: usize = 0,
+    clean_revision: usize = 0,
+    next_revision: usize = 1,
+    modified: bool = false,
     stamp: ?Stamp = null,
     quiet: bool = true,
     substitution: ?Range = null,
@@ -175,10 +181,9 @@ const Editor = struct {
     close_warned: bool = false,
     io: ?Io = null,
     name: Str = "",
-    saved: ?Str = null,
-    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize };
+    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize, revision: usize, modified: bool };
     fn snapshot(e: *Editor, dot: Range, serial: usize) Snapshot {
-        return .{ .text = e.text, .name = e.name, .dot = dot, .mark = e.mark, .serial = serial };
+        return .{ .text = e.text, .name = e.name, .dot = dot, .mark = e.mark, .serial = serial, .revision = e.revision, .modified = e.modified };
     }
     fn checkpoint(e: *Editor, dot: Range) !void {
         try e.history.ensureUnusedCapacity(e.a, 1);
@@ -187,6 +192,9 @@ const Editor = struct {
     fn checkpointReserved(e: *Editor, dot: Range) void {
         e.history.appendAssumeCapacity(e.snapshot(dot, if (e.owner) |menu| menu.serial else 0));
         e.redo.clearRetainingCapacity();
+        e.revision = e.next_revision;
+        e.next_revision += 1;
+        e.modified = true;
         e.close_warned = false;
     }
     fn latest(e: *Editor, forward: bool) ?usize {
@@ -202,6 +210,8 @@ const Editor = struct {
         e.name = target.name;
         e.dot = target.dot;
         e.mark = target.mark;
+        e.revision = target.revision;
+        e.modified = target.modified;
         e.close_warned = false;
     }
     fn undo(e: *Editor, forward: bool, n: usize) !void {
@@ -217,23 +227,25 @@ const Editor = struct {
         }
     }
     fn dirty(e: *const Editor) bool {
-        if (e.saved_name) |name| if (!std.mem.eql(u8, name, e.name)) return true;
-        return if (e.saved) |s| !std.mem.eql(u8, s, e.text) else true;
+        return e.revision != e.clean_revision;
+    }
+    fn clean(e: *Editor) void {
+        e.clean_revision = e.revision;
+        e.modified = false;
     }
     fn message(e: *Editor, comptime fmt: Str, args: anytype) void {
         if (e.quiet) return;
         if (e.owner) |m| m.message(fmt, args) catch {} else std.debug.print(fmt, args);
     }
     fn status(e: *Editor) void {
-        e.message("{c}-. {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), e.name });
+        e.message("{c}-. {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), e.name });
     }
     fn fileCommand(e: *Editor, cmd: u8, raw: Str, d: Range) !void {
         const io = e.io orelse return error.Command;
         const arg = if (e.owner) |m| try m.fileLabel(raw) else raw;
         if (cmd == 'n' or cmd == 'f') {
-            if (cmd == 'f' and arg.len != 0 and !std.mem.eql(u8, arg, e.name)) {
+            if (cmd == 'f' and arg.len != 0) {
                 try e.checkpoint(e.dot);
-                if (e.saved_name == null) e.saved_name = e.name;
                 e.name = arg;
             }
             e.status();
@@ -263,8 +275,7 @@ const Editor = struct {
             }
             if (e.name.len == 0) e.name = path;
             if (std.mem.eql(u8, path, e.name) and bytes.len == e.text.len) {
-                e.saved = e.text;
-                e.saved_name = e.name;
+                e.clean();
             }
         } else {
             const stamp = Stamp.get(io, full);
@@ -278,8 +289,7 @@ const Editor = struct {
             } else {
                 try e.checkpoint(e.dot);
                 e.text = bytes;
-                e.saved = bytes;
-                e.saved_name = path;
+                e.clean();
                 e.stamp = stamp;
                 e.name = path;
                 e.dot = span(0, 0);
@@ -419,6 +429,7 @@ const Editor = struct {
         return span(lhs.start, right.end);
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
+        if (d.start == d.end and s.len == 0) return;
         if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) return error.Sequence;
         try e.changes.append(e.a, .{ .range = d, .text = s });
     }
@@ -799,7 +810,6 @@ const Menu = struct {
         }.run;
         for (m.files.items) |e| {
             e.name = try update(m, &names, path, e.name);
-            if (e.saved_name) |saved| e.saved_name = try update(m, &names, path, saved);
             for (e.history.items) |*entry| entry.name = try update(m, &names, path, entry.name);
             for (e.redo.items) |*entry| entry.name = try update(m, &names, path, entry.name);
         }
@@ -822,7 +832,7 @@ const Menu = struct {
     }
     fn create(m: *Menu, path: Str) !*Editor {
         const e = try m.a.create(Editor);
-        e.* = .{ .owner = m, .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .saved = "", .dot = span(0, 0) };
+        e.* = .{ .owner = m, .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .dot = span(0, 0) };
         var i: usize = 0;
         while (i < m.files.items.len and std.mem.lessThan(u8, m.files.items[i].name, path)) i += 1;
         try m.files.insert(m.a, i, e);
@@ -831,12 +841,12 @@ const Menu = struct {
     fn matches(m: *Menu, e: *Editor, pattern: *const re.Regex) !bool {
         // File expressions match the entire menu line, including its
         // changed/current flags and the newline after the name.
-        const label = try std.fmt.allocPrint(m.scratch, "{c}-{c} {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), @as(u8, if (m.current == e) '.' else ' '), e.name });
+        const label = try std.fmt.allocPrint(m.scratch, "{c}-{c} {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), @as(u8, if (m.current == e) '.' else ' '), e.name });
         defer m.scratch.free(label);
         return try pattern.find(label, 0) != null;
     }
     fn display(m: *Menu, e: *Editor) void {
-        e.message("{c}-{c} {s}\n", .{ @as(u8, if (e.dirty()) '\'' else ' '), @as(u8, if (e == m.current) '.' else ' '), e.name });
+        e.message("{c}-{c} {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), @as(u8, if (e == m.current) '.' else ' '), e.name });
     }
     fn load(m: *Menu, e: *Editor) void {
         if (e.loaded) return;
@@ -850,7 +860,7 @@ const Menu = struct {
             return;
         };
         e.stamp = stamp;
-        e.saved = e.text;
+        e.clean();
     }
     fn dirty(m: *Menu) bool {
         for (m.files.items) |e| if (e.dirty()) return true;
@@ -1060,7 +1070,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
         menu.current = menu.files.items[0];
         menu.load(menu.current.?);
     }
-    var e = Editor{ .shell = &menu.shell, .io = io, .saved = input.written(), .a = a, .out = out, .text = input.written(), .dot = span(0, input.written().len), .scratch = gpa };
+    var e = Editor{ .shell = &menu.shell, .io = io, .a = a, .out = out, .text = input.written(), .dot = span(0, input.written().len), .scratch = gpa };
     var source = Io.Reader.fixed(script.written());
     const commands = if (stream) &source else &reader.interface;
     var warned = false;
@@ -1229,7 +1239,7 @@ const Terminal = struct {
         var label = try Frame.init(a, t.font, draw.Rect(4, 107, width, 123));
         defer label.deinit();
         if (t.menu.current) |e| {
-            try label.insert(0, if (e.dirty()) "'-. " else " -. ");
+            try label.insert(0, if (e.modified) "'-. " else " -. ");
             try label.insert(label.count(), e.name);
             var f = try t.body(e);
             defer f.deinit();
@@ -1750,16 +1760,18 @@ test "sam keyboard editing and headless clipboard preserve Unicode and CRLF" {
     const e = try menu.add("");
     menu.current = e;
     e.text = "αb\r\nλc";
-    e.saved = e.text;
+    e.clean();
     var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 320, 225), Terminal.draw.XRGB32) };
     defer term.image.deinit();
     defer term.clip.deinit(t.allocator);
     const kb = @import("keyboard.zig");
     for ([_]u32{ 27, kb.Kright, kb.Kdown, kb.Kdel, 10, '🚀' }) |k| _ = try term.key(k);
     try t.expectEqualStrings("αb\r\nλ\r\n🚀", e.text);
-    for ([_]u32{ 26, 1, 24, 22 }) |k| _ = try term.key(k);
-    try t.expectEqualStrings("αb\r\nλc", e.text);
+    _ = try term.key(26);
     try t.expect(!e.dirty());
+    for ([_]u32{ 1, 24, 22 }) |k| _ = try term.key(k);
+    try t.expectEqualStrings("αb\r\nλc", e.text);
+    try t.expect(e.dirty());
     for ([_]u32{ kb.Khome, kb.Kright, kb.Kright, kb.Kdel }) |k| _ = try term.key(k);
     try t.expectEqualStrings("αbλc", e.text);
 }
@@ -1778,7 +1790,7 @@ test "sam mouse menus edit, cancel, switch and protect dirty files" {
     menu.current = e;
     e.loaded = true;
     e.text = "αβ αβ";
-    e.saved = e.text;
+    e.clean();
     e.dot = span(0, 4);
     var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 320, 320), Terminal.draw.XRGB32) };
     defer term.image.deinit();
@@ -2147,4 +2159,23 @@ test "sam substitutions keep document anchors and allow zero-width ranges at the
     try e.command("u");
     try e.command("0s/^/zero/");
     try t.expectEqualStrings("zeroαβ\nγδ", e.text);
+}
+
+test "sam matching replacements change revision and undo restores menu markers independently" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var e = Editor{ .a = a, .scratch = t.allocator, .text = "aa\n", .out = &out.writer, .dot = span(0, 0) };
+    try e.command("1s/a/a/");
+    try t.expect(e.modified and e.dirty());
+    e.clean();
+    try e.command("u");
+    try t.expect(!e.modified and e.dirty());
+    try e.command("u-1");
+    try t.expect(!e.modified and !e.dirty());
+    try e.command("u");
+    try e.command("1s/a/a/");
+    try t.expect(e.modified and e.dirty());
 }
