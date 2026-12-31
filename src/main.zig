@@ -40,6 +40,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct
     switch (cmd) {
         .ramfs => return @import("ramfs.zig").run(io, alloc, user, args, out),
         .@"9p" => return @import("client.zig").run(io, alloc, user, namespace, args, out),
+        .ascii => return @import("ascii.zig").run(args, out),
         .unicode => return @import("text.zig").unicode(args, out),
         .unutf => return @import("text.zig").unutf(io, out),
         .strings => return @import("text.zig").strings(io, args, out),

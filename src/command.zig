@@ -1,6 +1,7 @@
 pub const Command = enum {
     ramfs,
     @"9p",
+    ascii,
     unicode,
     unutf,
     strings,

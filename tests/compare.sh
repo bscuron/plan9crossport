@@ -65,6 +65,10 @@ compare mtime "$tmp/input" "$tmp/created"
 cmp "$tmp/ref" "$tmp/got"
 test "$(wc -c < "$tmp/got")" -eq 119
 
+compare ascii
+compare ascii -8b2
+compare ascii -n é
+compare ascii -dt 65 66 255
 compare unicode -n 'A日😀' 'λ'
 compare unicode 0041 65e5 1f600
 compare unicode -t 0x41 0 10ffff
