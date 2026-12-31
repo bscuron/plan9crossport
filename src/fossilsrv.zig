@@ -169,6 +169,15 @@ const Settings = struct {
             if (!eq(o.volume, volume)) o.volume = try o.keep(volume);
             break :blk words.next() orelse return;
         } else first;
+        if (eq(cmd, "unconfig")) {
+            if (o.opened or o.service != null) return error.AlreadyOpen;
+            if (o.path == null or words.next() != null) return error.BadConfig;
+            o.path = null;
+            o.host = null;
+            o.schedule = .{};
+            o.cache = 1000;
+            return;
+        }
         if (eq(cmd, "close") and o.terminal) {
             if (!o.opened or words.next() != null) return error.BadConfig;
             o.opened = false;
@@ -184,9 +193,12 @@ const Settings = struct {
             }
             return;
         }
-        if (eq(cmd, "stat") or eq(cmd, "df") or eq(cmd, "epoch") or eq(cmd, "sync")) {
-            if (!o.opened or eq(cmd, "stat") != (words.peek() != null)) return error.BadConfig;
-            try o.queries.append(o.a, .{ .name = cmd, .args = words.rest() });
+        const has_args = eq(cmd, "stat") or eq(cmd, "block") or eq(cmd, "label");
+        if (has_args or eq(cmd, "df") or eq(cmd, "epoch") or eq(cmd, "sync")) {
+            if (!o.opened or has_args != (words.peek() != null)) return error.BadConfig;
+            // Parse the entire query before committing any staged edits.
+            const request = if (eq(cmd, "block") or eq(cmd, "label")) try Query.inspect(cmd, words.rest()) else null;
+            try o.queries.append(o.a, .{ .name = cmd, .args = words.rest(), .request = request });
             return;
         }
         if (eq(cmd, "snapclean") or eq(cmd, "snap") or eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
@@ -289,7 +301,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     defer arena.deinit();
     const alloc = arena.allocator();
     var args = argv;
-    var o = Settings{ .a = alloc, .host = env.get("venti"), .zone = env.get("timezone") };
+    var o = Settings{ .a = alloc, .zone = env.get("timezone") };
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
@@ -353,7 +365,7 @@ const Console = struct {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (eq(line, "exit") or eq(line, "quit")) break;
             if (eq(line, "help")) {
-                try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nsrv name stat df epoch sync check vac create remove wstat snap snapclean snaptime close exit\n");
+                try out.writeAll("fsys name config path [host]\nopen [-rV] [-c blocks]\nsrv name stat label block df epoch sync check vac create remove wstat snap snapclean snaptime close unconfig exit\n");
                 continue;
             }
             if (line.len == 0 or line[0] == '#') continue;
@@ -418,6 +430,7 @@ fn reports(a: Alloc, o: *Settings, reader: *fs.Reader, out: *Io.Writer) !void {
 const Query = struct {
     name: Str,
     args: Str,
+    request: ?Inspect,
 
     fn stat(a: Alloc, r: *const fs.Reader, path: Str, out: *Io.Writer) !void {
         const buf = try a.alloc(u8, r.image.header.block_size);
@@ -460,11 +473,37 @@ const Query = struct {
             try out.writeByte(byte);
         }
     }
+    const Inspect = struct { addr: u32, offset: u32 = 0, count: u32 = std.math.maxInt(u32) };
+
+    fn inspect(name: Str, args: Str) !Inspect {
+        var words = std.mem.tokenizeAny(u8, args, " \t\r");
+        var request = Inspect{ .addr = try std.fmt.parseInt(u32, words.next() orelse return error.BadConfig, 0) };
+        if (eq(name, "block")) {
+            request.offset = try std.fmt.parseInt(u32, words.next() orelse return error.BadConfig, 0);
+            if (words.next()) |count| request.count = try std.fmt.parseInt(u32, count, 0);
+        }
+        if (words.next() != null) return error.BadConfig;
+        return request;
+    }
+
     fn runQuery(q: Query, a: Alloc, r: *const fs.Reader, volume: Str, out: *Io.Writer) !void {
         const im = r.image;
         if (eq(q.name, "stat")) {
             var words = std.mem.tokenizeAny(u8, q.args, " \t\r");
             while (words.next()) |path| try stat(a, r, path, out);
+        } else if (eq(q.name, "label")) {
+            const req = q.request.?;
+            const l = try im.label(req.addr);
+            try out.print("label 0x{x} {d} {d} {d} {d} 0x{x}\n", .{ req.addr, l.kind, l.state, l.epoch, l.close, l.tag });
+        } else if (eq(q.name, "block")) {
+            const req = q.request.?;
+            const size = im.header.block_size;
+            if (req.offset >= size) return error.BadOffset;
+            const n = @min(req.count, size - req.offset);
+            const buf = try a.alloc(u8, req.offset + n);
+            defer a.free(buf);
+            try im.read(req.addr, buf);
+            try out.print("\tblock 0x{x} {d} {d} {X}\n", .{ req.addr, req.offset, n, buf[req.offset..] });
         } else if (eq(q.name, "epoch")) {
             try out.print("\tlow {d} hi {d}\n", .{ im.super.low, im.super.high });
         } else if (eq(q.name, "df")) {
@@ -502,8 +541,9 @@ fn execute(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, o: 
     var im = try fs.Image.open(d);
     if (o.terminal and o.service == null and !o.pending()) return 0;
     var session: vt.Session = undefined;
-    const online = !o.offline and o.host != null;
-    if (online) try session.connect(io, o.host.?);
+    const host = o.host orelse env.get("venti");
+    const online = !o.offline and host != null;
+    if (online) try session.connect(io, host.?);
     defer if (online) session.close(io);
     if (online) for (o.edits.items) |*action| {
         action.client = &session.client;
