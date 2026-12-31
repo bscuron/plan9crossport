@@ -31,6 +31,7 @@ pub fn read(io: Io, argv: Args, out: *Io.Writer) !u8 {
             else => return usage(),
         };
     }
+    // The reference shares its remaining count across file operands.
     var status: u8 = 0;
     for (0..@max(args.len, 1)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch |err| {
@@ -41,14 +42,13 @@ pub fn read(io: Io, argv: Args, out: *Io.Writer) !u8 {
         // Other commands in a shell sequence may share the same stdin.
         var buf: [8192]u8 = undefined;
         var input = file.readerStreaming(io, if (args.len == 0 and !multi) buf[0..1] else &buf);
-        if (try readLines(&input.interface, out, if (multi) null else @max(1, count))) status = 1;
+        if (try readLines(&input.interface, out, if (multi) null else &count)) status = 1;
     }
     return status;
 }
 
 // EOF is an unsuccessful read only when no bytes remain for a requested line.
-fn readLines(in: *Io.Reader, out: *Io.Writer, limit: ?u32) !bool {
-    var left = limit;
+fn readLines(in: *Io.Reader, out: *Io.Writer, limit: ?*u32) !bool {
     while (true) {
         const n = try in.streamDelimiterEnding(out, '\n');
         if (in.seek != in.end) {
@@ -56,8 +56,8 @@ fn readLines(in: *Io.Reader, out: *Io.Writer, limit: ?u32) !bool {
             try out.writeByte('\n');
         } else if (n == 0) return true;
         try out.flush();
-        if (left) |*l| {
-            l.* -= 1;
+        if (limit) |l| {
+            l.* -|= 1;
             if (l.* == 0) return false;
         }
     }
@@ -166,9 +166,10 @@ test "read leaves following lines available and reports EOF on an empty read" {
     var input = Io.Reader.fixed("first\nlast");
     var out = Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try std.testing.expect(!try readLines(&input, &out.writer, 1));
+    var remaining: u32 = 1;
+    try std.testing.expect(!try readLines(&input, &out.writer, &remaining));
     try std.testing.expectEqualStrings("first\n", out.written());
-    try std.testing.expect(!try readLines(&input, &out.writer, 1));
+    try std.testing.expect(!try readLines(&input, &out.writer, &remaining));
     try std.testing.expectEqualStrings("first\nlast", out.written());
-    try std.testing.expect(try readLines(&input, &out.writer, 1));
+    try std.testing.expect(try readLines(&input, &out.writer, &remaining));
 }
