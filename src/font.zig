@@ -195,6 +195,19 @@ pub const Font = struct {
         f.arena.deinit();
         f.* = undefined;
     }
+    /// Open a packed subfont as a font whose rune numbers start at zero.
+    /// A path without a depth suffix selects the deepest available file.
+    pub fn openSubfont(io: Io, gpa: Alloc, path: Str) !Font {
+        var font = Font{ .io = io, .arena = std.heap.ArenaAllocator.init(gpa), .height = 0, .ascent = 0, .ranges = &.{} };
+        errdefer font.deinit();
+        const sub = try font.read(path);
+        if (sub.table.len < 12) return error.BadSubfont;
+        font.ranges = try font.arena.allocator().alloc(Range, 1);
+        font.height = draw.Dy(sub.bits.r);
+        font.ascent = sub.ascent;
+        font.ranges[0] = .{ .low = 0, .high = @intCast(sub.table.len / 6 - 2), .offset = 0, .path = "", .sub = sub };
+        return font;
+    }
     fn read(f: *Font, path: Str) !Subfont {
         const a = f.arena.allocator();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
