@@ -108,7 +108,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .lpdaemon => return @import("lpdaemon.zig").run(io, alloc, env, out),
         .LOCK, .UNLOCK => return @import("lp.zig").lock(io, args, cmd == .UNLOCK),
         .lp => return @import("lp.zig").run(io, alloc, env, args, out),
-        .page => return @import("page.zig").run(io, alloc, args, out),
+        .page, .psv => return @import("page.zig").run(io, alloc, args, out),
         .proof => return @import("proof.zig").run(io, alloc, args, out),
         .tr2post => return @import("tr2post.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .psdownload, .psfonts => return @import("psdownload.zig").run(io, alloc, env.get("PLAN9"), args, cmd == .psfonts, out),

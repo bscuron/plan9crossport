@@ -51,7 +51,7 @@ const Options = struct {
         return i;
     }
 };
-const Preview = struct {
+pub const Preview = struct {
     a: Alloc,
     out: *Io.Writer,
     options: Options,
@@ -65,12 +65,12 @@ const Preview = struct {
     sheet_dpi: ?i32 = null,
     count: i32 = 0,
     columns: i32 = 1,
-    fn init(a: Alloc, opt: Options, out: *Io.Writer) Preview {
+    pub fn init(a: Alloc, opt: Options, out: *Io.Writer) Preview {
         var d: Preview = .{ .a = a, .options = opt, .out = out, .columns = if (opt.views == 4) 2 else @min(opt.views, 3) };
         for ([_]Str{ "R", "I", "B", "BI", "CW", "H", "HI", "HB", "S1", "S" }, 1..) |face, i| d.faces[i] = face;
         return d;
     }
-    fn deinit(d: *Preview) void {
+    pub fn deinit(d: *Preview) void {
         if (d.raster) |*r| r.deinit();
         if (d.sheet) |*s| s.deinit();
     }

@@ -66,16 +66,17 @@ fn native(a: Alloc, bytes: Str, reverse: bool, out: *Io.Writer) !void {
 }
 fn document(a: Alloc, options: Options, bytes: Str, name: Str, out: *Io.Writer) !void {
     if (bytes.len == 0) return error.EmptyInput;
-    if (starts(bytes, "x T ")) {
+    const post = starts(bytes, "%!") or starts(bytes, "\x04%!");
+    if (starts(bytes, "x T ") or post) {
         const dpi = options.ppi orelse 100;
-        if (!options.reverse) return proof.render(a, bytes, dpi, out);
         var rendered = Io.Writer.Allocating.init(a);
         defer rendered.deinit();
-        try proof.render(a, bytes, dpi, &rendered.writer);
-        return native(a, rendered.written(), true, out);
+        const target = if (options.reverse) &rendered.writer else out;
+        if (post) try @import("postscript/dpost.zig").render(a, bytes, dpi, target) else try proof.render(a, bytes, dpi, target);
+        if (options.reverse) try native(a, rendered.written(), true, out);
+        return;
     }
     if (starts(bytes, "%PDF-")) return error.UnsupportedPdf;
-    if (starts(bytes, "%!") or starts(bytes, "\x04%!")) return error.UnsupportedPostScript;
     if (options.ppi != null) return error.ResolutionOnGraphics;
     const opts: ppm.Options = .{ .chan = draw.RGB24 };
     var image = if (starts(bytes, "\x89PNG\r\n\x1a\n"))
@@ -139,4 +140,19 @@ test "reverse two ditroff pages using exact ppi" {
         try t.expectEqual(draw.Rect(0, 0, 170, 220), image.r);
         try t.expectEqual(expected, image.pixel(draw.Pt(10, 20)));
     }
+}
+
+test "dpost and ditroff render identical glyphs, escaped text, and vectors" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = "x T utf\np1\ns10\nf1\nH720\nV240\ncA\n72B\n67(\n33)\nf3\nH1440\nV720\ncZ\nDl 200 300 .\nDc 300\nDa 50 50 50 -50\nD~ 100 200 100 -200\n";
+    var post = Io.Writer.Allocating.init(a);
+    try @import("tr2post.zig").convertInput(t.io, a, ".", &.{}, data, &post.writer);
+    var direct = Io.Writer.Allocating.init(a);
+    var from_ps = Io.Writer.Allocating.init(a);
+    try document(a, .{ .ppi = 50 }, data, "input", &direct.writer);
+    try document(a, .{ .ppi = 50 }, post.written(), "output", &from_ps.writer);
+    try t.expectEqualSlices(u8, direct.written(), from_ps.written());
 }
