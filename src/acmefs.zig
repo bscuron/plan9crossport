@@ -193,7 +193,12 @@ const Window = struct {
         const name = try w.path();
         const dir = Io.Dir.cwd();
         const saved = blk: {
-            const file = if (w.stamp != null) try dir.openFile(h.io, name, .{ .mode = .read_write }) else try dir.createFile(h.io, name, .{ .exclusive = true });
+            // Windows File.stat queries FILE_ALL_INFORMATION, which requires
+            // read attributes even when the file was just created for writing.
+            const file = if (w.stamp != null)
+                try dir.openFile(h.io, name, .{ .mode = .read_write })
+            else
+                try dir.createFile(h.io, name, .{ .exclusive = true, .read = @import("builtin").os.tag == .windows });
             defer file.close(h.io);
             if (w.stamp) |old| {
                 const info = try file.stat(h.io);

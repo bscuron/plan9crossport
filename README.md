@@ -697,7 +697,11 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 classification functions, including `tolowerrune`, `totitlerune` and
 `isspacerune`. The tables match the pinned Plan 9 revision. Run
 `PLAN9=/path/to/plan9port sh tests/runetype.sh` to compare all code points
-with an installed original lib9.
+with an installed original lib9. UTF searches return optional byte offsets
+and rune string searches return optional rune offsets. Rune string functions
+accept `u32` slices, stopping at an embedded zero or the slice end. Bounded
+copies take destination slices and return `error.NoSpaceLeft` if the specified
+write exceeds their capacity. `utfecpy` and `runestrecpy` truncate to fit.
 
 `plan9.mux.Mux` routes tagged responses to synchronous or asynchronous
 callers. A transport supplies `send`, `receive` and `discard`. Use `start` and
@@ -741,7 +745,9 @@ the 9P2000 codec,
 a synchronous client and the stream-based RAM filesystem server.
 Use `plan9.ar.Header` for fixed-width archive members and `plan9.keyboard`
 for special key runes. `plan9.cursor.scalecursor` doubles the masks and
-offset of a 16-pixel cursor. `Display.setCursor` installsnthe supplied 32-pixel shape or doubles the 16-pixel one. Pass two nullsnto restore the standard arrow. `plan9.mach.source` finds a named function
+offset of a 16-pixel cursor. `Display.setCursor` installs
+the supplied 32-pixel shape or doubles the 16-pixel one. Pass two nulls
+to restore the standard arrow. `plan9.mach.source` finds a named function
 in an ELF image with embedded DWARF.
 Keep registered AVL walks at a stable address until `end()`. Release an
 owned filename completion with `deinit()`.
@@ -783,7 +789,10 @@ expression. Call `deinit()` on the result when done. Options include
 offsets or `findRunes(input, start)` for rune offsets. Both return an
 optional match with group zero spanning the entire leftmost longest match.
 `match.substitute(input, replacement, writer)` expands `&` and numbered
-captures in UTF-8 replacements.
+captures in UTF-8 replacements. After `findRunes`, use
+`match.substituteRunes(input, replacement, dest)` with `u21` slices.
+The returned slice excludes the trailing zero. A nonempty destination
+reserves one rune for it and truncates excess output.
 
 ## Verification
 
@@ -812,7 +821,12 @@ The last screenshots show an independent Notepad window before and
 after rio exits.
 
 To compare the Windows build to an installed X11 plan9port, set `PLAN9`
-to its installation root. Use a fresh output directory for each run.
+to its installation root. Run both test sessions and generate a report with
+`sh tests/rio-parity.sh zig-out/windows zig-out/rio-tests`. An optional third
+argument gives the X11 menu font path for a second, pixel-exact check.
+Each run keeps its own screenshots and HTML reports in a fresh directory.
+
+For separate captures and a report at a fixed path, run the steps individually.
 
 ```sh
 python3 tests/rio-reference.py zig-out/reference
