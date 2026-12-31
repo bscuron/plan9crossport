@@ -748,3 +748,8 @@ printf '\102\115\076\000\000\000\000\000\000\000\066\000\000\000\050\000\000\000
 compare bmp -3
 compare bmp -9
 compare bmp -kc
+printf 'Hello world.\nMore text!\n.br\nTest\n' > "$tmp/input"
+compare htmlroff
+printf '.ce\nTitle\nHello \\fIitalics\\fP <&> café\n.sp\n.nf\nA  B\n' > "$tmp/input"
+compare htmlroff
+compare htmlroff -u

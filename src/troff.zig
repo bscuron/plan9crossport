@@ -226,6 +226,7 @@ const Formatter = struct {
     last_condition: bool = false,
     stopped: bool = false,
     fuel: usize = 1000000,
+    html: ?@import("htmlroff.zig").Renderer = null,
     fn terminal(f: *Formatter) bool {
         return f.d.mode == .terminal;
     }
@@ -340,7 +341,7 @@ const Formatter = struct {
         }
         return result.written();
     }
-    fn font(f: *Formatter, face: Str) void {
+    pub fn font(f: *Formatter, face: Str) void {
         var next = f.prev.face;
         if (face.len != 0 and !eq(face, "P")) {
             next = std.fmt.parseInt(usize, face, 10) catch for (face_names, 1..) |item, i| {
@@ -351,7 +352,7 @@ const Formatter = struct {
         f.prev.face = f.style.face;
         f.style.face = next;
     }
-    fn size(f: *Formatter, sz: Str) void {
+    pub fn size(f: *Formatter, sz: Str) void {
         if (f.terminal()) return;
         const next = if (sz.len == 0 or eq(sz, "0")) f.prev.size else f.relative(sz, 'u', f.style.size);
         f.prev.size = f.style.size;
@@ -613,6 +614,12 @@ const Formatter = struct {
         for (breaking) |key| {
             if (eq(cmd, key)) break;
         } else return;
+        if (f.html) |*html| {
+            if (eq(cmd, "sp")) return html.space(if (arg.len == 0) f.spacing else f.value(arg, 'v'));
+            if (eq(cmd, "bp")) return html.space(360);
+            if (eq(cmd, "ne")) return;
+            if (!eq(cmd, "ce")) try html.close();
+        }
         if (line_input[0] == '.') {
             try f.appendWord();
             try f.flush(false);
@@ -656,7 +663,7 @@ const Formatter = struct {
                 continue;
             }
             const expanded = try f.expand(raw, 0);
-            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else try f.text(expanded);
+            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded) else try f.text(expanded);
         }
     }
     fn file(f: *Formatter, path: Str, depth: u8) !void {
@@ -717,4 +724,49 @@ test "terminal formatter macro arguments, register expansion and paragraph spaci
     try f.process(".pl 5\n.de XX\nHello \\\\$1.\n..\n.XX reader\n.nr X 4\nValue \\nX\n.sp\nEnd\n", 0);
     try f.finish();
     try std.testing.expectEqualStrings("Hello reader.  Value 4\n\nEnd\n\n\n", out.written());
+}
+
+pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse ".", .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .out = out } };
+    var args = argv;
+    var stdin = false;
+    try f.init();
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..], 2..) |flag, n| switch (flag) {
+            'i' => stdin = true,
+            'u' => f.html.?.unicode = true,
+            'v' => {},
+            'm', 'r' => {
+                const param: Str = if (n < arg.len) arg[n..] else if (args.len != 0) blk: {
+                    const v = args[0];
+                    args = args[1..];
+                    break :blk v;
+                } else return error.Usage;
+                if (flag == 'm') try f.file(try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, param }), 0) else if (param.len > 0) try f.regs.put(a, param[0..1], f.value(param[1..], 'u'));
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    for (args) |path| try f.file(path, 0);
+    if (args.len == 0 or stdin) try f.file("-", 0);
+    try f.html.?.space(360);
+    try out.writeByte(10);
+    return 0;
+}
+
+test "HTML renderer shares roff strings and escapes Unicode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var f = Formatter{ .io = std.testing.io, .root = ".", .d = .{ .a = a, .out = &w.writer, .mode = .ascii }, .html = .{ .out = &w.writer } };
+    try f.process(".ds X café\n\\*X & test\n", 0);
+    try std.testing.expect(std.mem.find(u8, w.written(), "caf&eacute; &amp; test") != null);
 }
