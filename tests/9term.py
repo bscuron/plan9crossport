@@ -230,6 +230,39 @@ def raw_input(prefix, custom_interrupt=False):
                 proc.wait(timeout=5)
 
 
+def cooked_input(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        lines = b"".join(b"line %03d\n" % i for i in range(80))
+        (cwd / "lines").write_bytes(lines)
+        script = ("cat lines; read x; cat lines; sleep 1; stty -echo; wintext >first; "
+                  "read x; echo ok; sleep 1; wintext >second")
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         record_listener + script + wait_for_done],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+
+        def expect(name, data):
+            path = cwd / name
+            for _ in range(80):
+                if path.exists() and path.read_bytes() == data:
+                    return
+                time.sleep(.1)
+            raise RuntimeError(f"Incorrect cooked input transcript in {name}")
+
+        try:
+            time.sleep(.8)
+            listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
+            window = C.c_ulong(int(listing.split()[0], 16))
+            screen.x.XSetInputFocus(screen.display, window, 1, 0)
+            screen.x.XSync(screen.display, 0)
+            screen.type("abcd\n")
+            first = lines + b"abcd\n" + lines
+            expect("first", first)
+            screen.type("testline\n")
+            expect("second", first + b"testline\nok\n")
+        finally:
+            finish(proc, cwd)
+
+
 def thumb_top(im):
     return next(y for y in range(1, 439) if im.color(5, y) == "ffffff")
 
@@ -492,6 +525,7 @@ if __name__ == "__main__":
     for root in prefixes:
         defaults(root)
         transcript(root)
+        cooked_input(root)
         plumbing(root)
         raw_input(root)
         raw_input(root, custom_interrupt=True)
