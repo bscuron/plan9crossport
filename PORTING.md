@@ -115,7 +115,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `plumb` | 3 | Partial (rule matching, capture expansion and file checks, client startup pending) |
 | `postscript` | 503 | Installed verbatim (fonts, prologues and troff tables) |
 | `proto` | 1 | Installed (allproto verbatim) |
-| `root files` | 11 | Partial (Zig build, license and installation instructions. Legacy configure and rcmain behavior incomplete) |
+| `root files` | 11 | Partial (Zig build, license and installation instructions. Basic rcmain defaults and profiles. Legacy configure and full startup behavior incomplete) |
 | `sky` | 4 | All four pinned files installed. Optional external scat database is separate |
 | `src build files` | 12 | Partial (Zig build, installation and mk2make and make2mk filters. Legacy mk rules pending) |
 | `src/cmd/9660` | 20 | Partial (mk9660 and dump9660 -M, uses actual sector count, Rock Ridge extensions limited to one continuation sector, incremental dumps and boot testing pending) |
@@ -220,7 +220,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/primes.c` | 1 | Pending |
 | `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11, AppKit and Win32, Times fonts, drawing primitives, magnification, offsets and split views. Tracking, custom fonts and MAP files pending) |
 | `src/cmd/ramfs.c` | 1 | Partial (stdio and foreground namespace service, mount and private mode pending) |
-| `src/cmd/rc` | 29 | Partial (batch execution, rune-aware patterns and filename expansion. Job control and interactive mode pending) |
+| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, rune-aware patterns and filename expansion. Job control, signal traps and full startup behavior pending) |
 | `src/cmd/read.c` | 1 | Partial |
 | `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |

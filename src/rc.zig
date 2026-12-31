@@ -89,6 +89,7 @@ const Shell = struct {
     vars: std.StringHashMapUnmanaged(Words) = .empty,
     functions: std.StringHashMapUnmanaged(Words) = .empty,
     status: u8 = 0,
+    flags: [256]bool = @splat(false),
     exiting: bool = false,
     last_if: bool = false,
     capture: bool = false,
@@ -103,6 +104,7 @@ const Shell = struct {
     }
 
     fn get(sh: *Shell, name: Str) !Words {
+        if (eq(name, "PATH")) if (sh.vars.get("path")) |paths| return sh.one(try std.mem.join(sh.a, &.{std.fs.path.delimiter}, paths));
         if (eq(name, "status")) return sh.one(if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status}));
         if (std.fmt.parseInt(usize, name, 10)) |i| {
             if (i > 0) {
@@ -310,7 +312,9 @@ const Shell = struct {
             try sh.vars.put(sh.a, "*", old);
             return;
         }
-        if (eq(args[0], "echo")) {
+        if (eq(args[0], "flag") and args.len == 2 and args[1].len == 1) {
+            sh.status = @intFromBool(!sh.flags[args[1][0]]);
+        } else if (eq(args[0], "echo")) {
             const no_newline = args.len > 1 and eq(args[1], "-n");
             for (args[if (no_newline) @as(usize, 2) else 1..], 0..) |arg, i| {
                 if (i != 0) try sh.out.writeByte(' ');
@@ -324,7 +328,7 @@ const Shell = struct {
             try sh.vars.put(sh.a, "*", old[@min(old.len, n)..]);
             sh.status = 0;
         } else if (eq(args[0], "cd")) {
-            const path = if (args.len > 1) args[1] else sh.env.get("HOME") orelse return error.NoHome;
+            const path = if (args.len > 1) args[1] else if (sh.vars.get("home")) |h| h[0] else return error.NoHome;
             const dest = try std.fs.path.resolve(sh.a, &.{ sh.cwd, path });
             var dir = Io.Dir.cwd().openDir(sh.io, dest, .{}) catch {
                 std.debug.print("cd: can't cd {s}\n", .{path});
@@ -362,6 +366,7 @@ const Shell = struct {
         while (it.next()) |entry| {
             if (Env.validateKeyForPut(entry.key_ptr.*)) try child_env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
         }
+        if (sh.vars.get("path")) |paths| try child_env.put("PATH", try std.mem.join(sh.a, &.{std.fs.path.delimiter}, paths));
         var children: std.ArrayList(std.process.Child) = .empty;
         defer for (children.items) |*child| child.kill(sh.io);
         var rest = words;
@@ -444,6 +449,53 @@ const Shell = struct {
     }
 };
 
+fn interactive(sh: *Shell) !void {
+    // Avoid reading past a command into input intended for its children.
+    var byte: [1]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(sh.io, &byte);
+    const r = &input.interface;
+    var source = Io.Writer.Allocating.init(sh.a);
+    while (!sh.exiting) {
+        try sh.out.flush();
+        const prompts = try sh.get("prompt");
+        const which: usize = @intFromBool(source.written().len != 0);
+        if (which < prompts.len) std.debug.print("{s}", .{prompts[which]});
+        const eof = if (r.streamDelimiter(&source.writer, '\n')) |_| blk: {
+            r.toss(1);
+            break :blk false;
+        } else |err| switch (err) {
+            error.EndOfStream => true,
+            else => return err,
+        };
+        if (eof and source.written().len == 0) break;
+        const words = tokens(sh.a, source.written()) catch |err| switch (err) {
+            error.UnclosedQuote => {
+                if (eof) return err;
+                try source.writer.writeByte('\n');
+                continue;
+            },
+            else => return err,
+        };
+        var depth: i32 = 0;
+        for (words) |word| {
+            if (is(word, &.{ "(", "{" })) depth += 1;
+            if (is(word, &.{ ")", "}" })) depth -= 1;
+        }
+        if (!eof and (depth > 0 or (words.len > 0 and is(words[words.len - 1], &.{ "|", "&&", "||" })))) {
+            try source.writer.writeByte(if (depth > 0) '\n' else ' ');
+            continue;
+        }
+        sh.eval(words) catch |err| {
+            std.debug.print("rc: {s}\n", .{@errorName(err)});
+            sh.status = 1;
+        };
+        // Function bodies and variable names borrow their source text.
+        source = Io.Writer.Allocating.init(sh.a);
+        if (eof) break;
+    }
+    try sh.out.flush();
+}
+
 pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -451,28 +503,78 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
     var sh = Shell{ .cwd = try std.process.currentPathAlloc(io, a), .bin = std.process.executableDirPathAlloc(io, a) catch null, .a = a, .io = io, .env = Env.init(a), .out = out };
     try sh.env.putAll(env);
     var args = argv;
-    var source: Str = undefined;
-    var name: Str = "rc";
-    if (args.len >= 2 and eq(args[0], "-c")) {
-        source = args[1];
-        args = args[2..];
+    var code: ?Str = null;
+    var tty: ?bool = null;
+    flags: while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..], 2..) |flag, i| {
+            sh.flags[flag] = true;
+            switch (flag) {
+                'i' => tty = true,
+                'I' => tty = false,
+                'l', 'p', 'e' => {},
+                'c' => {
+                    if (i < arg.len) code = arg[i..] else {
+                        if (args.len == 0) return error.Usage;
+                        code = args[0];
+                        args = args[1..];
+                    }
+                    break :flags;
+                },
+                else => return error.Usage,
+            }
+        }
+    }
+    const talk = tty orelse (args.len == 0 and code == null and try Io.File.stdin().isTty(io));
+    sh.flags['i'] = talk;
+    const home = env.get("home") orelse env.get("HOME") orelse env.get("USERPROFILE") orelse "/";
+    try sh.vars.put(a, "home", try sh.one(home));
+    try sh.vars.put(a, "ifs", try sh.one(env.get("ifs") orelse " \t\n"));
+    const prompt = try a.alloc(Str, 2);
+    prompt[0] = env.get("prompt") orelse "% ";
+    prompt[1] = "\t";
+    try sh.vars.put(a, "prompt", prompt);
+    var paths: std.ArrayList(Str) = .empty;
+    var parts = std.mem.splitScalar(u8, env.get("PATH") orelse "", std.fs.path.delimiter);
+    while (parts.next()) |part| try paths.append(a, part);
+    try sh.vars.put(a, "path", if (sh.flags['p']) &.{ "/bin", "/usr/bin" } else paths.items);
+    const root = env.get("PLAN9") orelse if (sh.bin) |bin| std.fs.path.dirname(bin) orelse "." else ".";
+    const rcname = try std.fs.path.join(a, &.{ root, "bin", "rc" });
+    try sh.vars.put(a, "rcname", try sh.one(rcname));
+    var name: Str = "/dev/stdin";
+    if (code) |s| {
+        try sh.vars.put(a, "cflag", try sh.one(s));
+        name = try std.fs.path.join(a, &.{ root, "rcmain" });
     } else if (args.len > 0) {
         name = args[0];
-        source = try Io.Dir.cwd().readFileAlloc(io, name, a, .unlimited);
+        code = try Io.Dir.cwd().readFileAlloc(io, name, a, .unlimited);
         args = args[1..];
-    } else {
-        var buf: [4096]u8 = undefined;
-        var input = Io.File.stdin().readerStreaming(io, &buf);
-        source = try input.interface.allocRemaining(a, .unlimited);
     }
     const positional = try a.alloc(Str, args.len);
     for (args, 0..) |arg, i| positional[i] = arg;
     try sh.vars.put(a, "*", positional);
     try sh.vars.put(a, "0", try sh.one(name));
-    try sh.eval(try tokens(a, source));
+    if (sh.flags['l']) {
+        const profile = try std.fs.path.join(a, &.{ home, "lib", "profile" });
+        if (Io.Dir.cwd().readFileAlloc(io, profile, a, .unlimited)) |data| {
+            try sh.eval(try tokens(a, data));
+            if (sh.exiting) return sh.status;
+            sh.status = 0;
+        } else |err| switch (err) {
+            error.FileNotFound, error.AccessDenied => {},
+            else => return err,
+        }
+    }
+    if (code) |src| try sh.eval(try tokens(a, src));
+    if (talk and !sh.flags['c']) try interactive(&sh) else if (code == null) {
+        var buf: [4096]u8 = undefined;
+        var input = Io.File.stdin().readerStreaming(io, &buf);
+        try sh.eval(try tokens(a, try input.interface.allocRemaining(a, .unlimited)));
+    }
     return sh.status;
 }
-
 test "rc lists, quotes, control flow, functions and positional arguments" {
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
