@@ -265,7 +265,7 @@ const Manager = struct {
     instance: win.HINSTANCE,
     drag: ?Drag = null,
     select: ?usize = null,
-    reshape: ?HWND = null,
+    picked: ?HWND = null,
     hidden: std.ArrayList(HWND) = .empty,
     busy: bool = false,
     host: ?HWND = null,
@@ -465,8 +465,8 @@ const Manager = struct {
         if (m.busy) return;
         m.refresh();
         if (id == 11 and l != -1) {
-            const f = m.reshape orelse return;
-            m.reshape = null;
+            const f = m.picked orelse return;
+            m.picked = null;
             const c = m.client(f) orelse return;
             if (c.frames[0] != f or !c.visible(m.desktop)) return;
             var box = Box.unpack(l) orelse return;
@@ -479,7 +479,7 @@ const Manager = struct {
         }
         if (l == -1 and (id == 4 or id == 5 or id == 10 or id == 11)) {
             m.select = id;
-            m.reshape = null;
+            m.picked = null;
             captureForeground(host);
             _ = SetCapture(host);
             _ = SetTimer(host, 2, 16, null);
@@ -546,7 +546,7 @@ const Manager = struct {
             return;
         }
         const pressed = GetAsyncKeyState(2) < 0;
-        if (pressed == (m.reshape != null)) return;
+        if (pressed == (m.picked != null)) return;
         var p: Point = .{};
         if (GetCursorPos(&p) == 0) return;
         _ = m.motion(host, if (pressed) 0x204 else 0x205, p);
@@ -569,9 +569,22 @@ const Manager = struct {
                 cursor(32515);
                 return true;
             }
-            if (id == 11 and m.reshape != null) {
+            if (m.picked) |f| {
                 m.cancel();
-                if (msg == 0x205) ui.sweep(host, 11) else m.reshape = null;
+                m.picked = null;
+                if (msg != 0x205) return true;
+                const c = m.client(f) orelse return true;
+                if (c.frames[0] != f or !c.visible(m.desktop)) return true;
+                if (id == 11) {
+                    m.picked = f;
+                    ui.sweep(host, 11);
+                } else if (c.window()) |h| {
+                    if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else {
+                        c.hidden = true;
+                        c.show(false);
+                        if (m.current == h) m.next();
+                    }
+                }
                 return true;
             }
             if (msg != 0x204) {
@@ -587,18 +600,9 @@ const Manager = struct {
                 m.cancel();
                 return true;
             };
-            if (id == 11) {
-                m.select = 11;
-                m.reshape = c.frames[0];
-            } else if (id == 10) m.begin(c, p, false) else {
-                m.cancel();
-                if (c.window()) |h| {
-                    if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else {
-                        c.hidden = true;
-                        c.show(false);
-                        if (m.current == h) m.next();
-                    }
-                }
+            if (id == 10) m.begin(c, p, false) else {
+                m.select = id;
+                m.picked = c.frames[0];
             }
             return true;
         }
@@ -633,6 +637,7 @@ const Manager = struct {
     }
     fn cancel(m: *Manager) void {
         m.select = null;
+        m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
         m.drag = null;
         _ = ReleaseCapture();
