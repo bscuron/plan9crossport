@@ -291,3 +291,15 @@ now verifies both cases alongside SIGHUP on both installations. It
 reloads each session and checks the original file was never modified.
 The ordinary Exit command and Windows close request still use the dirty
 window checks while the UI is available.
+
+### MOUSE-28 tag resizing
+
+Verified with `-b -W 800x600 -c1` on both editors. Click at (600,40) in
+the file tag, move to (120,55) in the body and type a newline and abc.
+The pointer now moves to (120,67), below the expanded tag. A wheel-up
+at (130,55) collapses the tag and moves to (130,46). The old port left
+the pointer at y=55 in both cases. A separate 9P probe found that
+appending two lines to tag or using ctl cleartag preserves the old
+frame height upstream. The port now keeps the old frame until relayout
+and changes its height on an up/down wheel cycle. [The joint layout
+suite](acme-layout.py) checks these cases.
