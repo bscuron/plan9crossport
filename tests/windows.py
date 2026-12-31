@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tarfile
 import zipfile
 
 
@@ -120,8 +121,25 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
             if (not details.startswith(b"--r--r--r-- M 0 ") or
                     not details.endswith(b" sample.txt\n") or b" M 0 none none " in details):
                 raise RuntimeError(f"Missing read-only attribute or file owner in {details!r}")
+            run(nine, ["zip", "-f", "nested.zip", r"nested\sample.txt"])
+            with zipfile.ZipFile(cwd / "nested.zip") as archive:
+                entry = archive.getinfo("nested/sample.txt")
+                if not entry.external_attr & 1 or archive.read(entry) != b"fixture":
+                    raise RuntimeError("zip lost the read-only flag or file content")
+            run(nine, ["unzip", "-cf", "nested.zip", r"nested\sample.txt"], output=b"fixture")
+            run(nine, ["tar", "cf", "nested.tar", r"nested\sample.txt"])
+            with tarfile.open(cwd / "nested.tar") as archive:
+                entry = archive.getmember("nested/sample.txt")
+                if entry.mode != 0o444:
+                    raise RuntimeError(f"Unexpected tar member mode {entry.mode:o}")
+            run(nine, ["tar", "tf", "nested.tar", r"nested\sample.txt"], output=b"nested/sample.txt\n")
         finally:
             text.chmod(0o666)
+        for args in (["tar", "xf", "nested.tar"], ["unzip", "-f", "nested.zip"]):
+            text.unlink()
+            run(nine, args)
+            if text.read_bytes() != b"fixture":
+                raise RuntimeError(f"Bad extract from {args[-1]}")
         timed = run(nine, ["time", r".\9.exe", "awk", "BEGIN {for(i=0;i<60000;i++) n+=i}"])
         match = re.search(rb"(\d+\.\d{3})u (\d+\.\d{3})s (\d+\.\d{3})r", timed.stderr)
         if not match or float(match[1]) + float(match[2]) == 0:

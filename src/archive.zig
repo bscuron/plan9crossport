@@ -2,6 +2,51 @@ const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 
+// Archive member names always use slashes. Strip the Windows drive or UNC
+// share from the stored name only, retaining the source path for file I/O.
+fn windowsTail(path: Str) Str {
+    var tail = path;
+    const initial = std.fs.path.parsePathWindows(u8, tail);
+    if (initial.kind == .local_device) tail = tail[initial.root.len..];
+    const root = std.fs.path.parsePathWindows(u8, tail).root;
+    const relative = std.mem.trim(u8, tail[root.len..], "/\\");
+    return if (relative.len == 0) "." else relative;
+}
+
+pub fn windowsName(alloc: std.mem.Allocator, path: Str) ![]u8 {
+    const name = try alloc.dupe(u8, windowsTail(path));
+    for (name) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    return name;
+}
+
+pub fn selected(name: Str, filter: Str) bool {
+    if (@import("builtin").os.tag == .windows) return selectedWindows(name, filter);
+    return std.mem.startsWith(u8, name, filter) and (name.len == filter.len or name[filter.len] == '/');
+}
+
+fn selectedWindows(name: Str, filter: Str) bool {
+    const relative = windowsTail(filter);
+    if (name.len < relative.len or (name.len > relative.len and name[relative.len] != '/')) return false;
+    for (relative, 0..) |c, i| {
+        if (name[i] != (if (c == '\\') @as(u8, '/') else c)) return false;
+    }
+    return true;
+}
+
+test "Windows archive paths and filters use relative slash-separated components" {
+    const t = std.testing;
+    for ([_]Str{ "nested\\file", "C:\\nested\\file", "C:/nested/file", "\\\\server\\share\\nested\\file" }) |path| {
+        const name = try windowsName(t.allocator, path);
+        defer t.allocator.free(name);
+        try t.expectEqualStrings("nested/file", name);
+        try t.expect(selectedWindows(name, path));
+        try t.expect(selectedWindows(name, "nested\\"));
+        try t.expect(!selectedWindows(name, "nest"));
+    }
+}
+
 pub fn validPath(path: Str) bool {
     if (std.mem.findAny(u8, path, "\\:\x00") != null) return false;
     var parts = std.mem.tokenizeScalar(u8, path, '/');
