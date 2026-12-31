@@ -194,8 +194,14 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                         e.xkey.keycode=XKeysymToKeycode(d,'z');
                         XSendEvent(d,w,False,KeyPressMask,&e);
                         if(tag){
-                            e.xkey.keycode=XKeysymToKeycode(d,0xff0d);
-                            XSendEvent(d,w,False,KeyPressMask,&e);
+                            // With -b, return focus to the body by clicking it.
+                            e.xbutton.type=ButtonPress;
+                            e.xbutton.x=60;
+                            e.xbutton.y=140;
+                            e.xbutton.button=1;
+                            XSendEvent(d,w,False,ButtonPressMask,&e);
+                            e.xbutton.type=ButtonRelease;
+                            XSendEvent(d,w,False,ButtonReleaseMask,&e);
                         }
                     }
                     XSync(d,False);
