@@ -9,9 +9,9 @@ reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin/diff"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 
-def check(*args):
+def check(*args, data=b""):
     def run(*command):
-        result = subprocess.run([*command, *args], input=b"", capture_output=True, timeout=20)
+        result = subprocess.run([*command, *args], cwd=temp, input=data, capture_output=True, timeout=20)
         message = result.stderr.replace(os.fsencode(reference) + b": ", b"diff: ")
         return result.returncode, result.stdout, message
 
@@ -54,3 +54,71 @@ with tempfile.TemporaryDirectory() as temp:
         check("-m", *files)
     check("-h")
     check(x)
+
+    # A directory and a file of the same name compare against a file
+    # nested one level deeper. Directory reports preserve trailing slashes.
+    (left / "file").mkdir()
+    (left / "file" / "file").write_bytes(b"original\n")
+    (right / "file").write_bytes(b"changed\n")
+    (right / "added").mkdir()
+    for mode in ([], ["-r"], ["-m"], ["-n"], ["-c"], ["-e"]):
+        for paths in (("left/", "right/"), ("left//", "right"),
+                      ("left/common", "right/"), ("left/", "right/common"),
+                      ("left/common", "left/added", "right/"),
+                      ("left/common", "missing", "right"),
+                      ("left/file", "right/file"), ("left/added", "right/added")):
+            check(*mode, *paths)
+
+    # Two operands are stat'ed up front, including a literal "-".
+    check("-", y, data=b"input\n")
+    check(x, "-", data=b"input\n")
+    check("-", "-")
+
+    # The installed reference crashes trying to create a temporary file
+    # for a missing "-" in a longer list. Test the port's snapshot directly.
+    (right / "-").write_bytes(b"old\n")
+    (right / "common").write_bytes(x.read_bytes())
+    target = os.fsencode(right / "-")
+    for command in ((nine, "diff"), (nine.with_name("diff"),)):
+        for paths in (("-", x, right), (x, "-", right)):
+            for data, status, output in (
+                (b"new\n", 1, b"diff - " + target + b"\n1c1\n< new\n---\n> old\n"),
+                (b"old\n", 0, b""),
+                (b"", 1, b"diff - " + target + b"\n0a1\n> old\n"),
+            ):
+                p = subprocess.run([*command, *paths], cwd=temp, input=data,
+                                   capture_output=True, timeout=10)
+                assert (p.returncode, p.stdout, p.stderr) == (status, output, b""), p
+
+    # An existing file named "-" takes precedence over stdin.
+    (Path(temp) / "-").write_bytes(b"literal\n")
+    check("-", right / "-", data=b"old\n")
+    check(x, "-", right, data=b"old\n")
+
+    # A short pipe reaches EOF during the binary sample. The second
+    # operand skips the sample if the first already established binary mode.
+    if Path("/dev/stdin").exists():
+        stream = "/dev/stdin"
+        for file_data in (b"", b"abc\n", b"a\x00bcdef\n"):
+            x.write_bytes(file_data)
+            for data in (b"", b"abc\n", b"a\x00bcdef\n", b"x" * 1023):
+                check(x, stream, data=data)
+                check(stream, x, data=data)
+        x.write_bytes(b"abc\n")
+        for opt in ("-m", "-c", "-e", "-f", "-n", "-b", "-w"):
+            check(opt, x, stream, data=b"abc\ndef\n")
+            check(opt, stream, x, data=b"abc\ndef\n")
+
+        # Fetching lines after a failed seek can yield undefined output
+        # upstream. A full sample or larger must retain the snapshot.
+        for size in (1024, 1025, 8192, 16384):
+            data = b"abc\n" * (size // 4) + b"z" * (size % 4)
+            x.write_bytes(data)
+            for command in ((nine, "diff"), (nine.with_name("diff"),)):
+                p = subprocess.run([*command, stream, x], cwd=temp, input=data,
+                                   capture_output=True, timeout=10)
+                assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+    if Path("/dev/null").exists():
+        x.write_bytes(b"abc\n")
+        check(x, "/dev/null")
+        check("/dev/null", x)
