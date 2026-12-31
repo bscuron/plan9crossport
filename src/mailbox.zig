@@ -4,6 +4,34 @@ const Io = std.Io;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
 const eq = std.ascii.eqlIgnoreCase;
+// Like lib9/tokenize, fold doubled quotes within a quoted field. Compact
+// in the writable request copy so returned fields live through the write.
+pub const Fields = struct {
+    rest: []u8,
+
+    pub fn next(it: *Fields) ?Str {
+        const sep = " \t\r\n";
+        const first = std.mem.findNone(u8, it.rest, sep) orelse return null;
+        const src = it.rest[first..];
+        var quoted = false;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < src.len) : (i += 1) {
+            if (src[i] == '\'') {
+                if (!quoted or i + 1 == src.len or src[i + 1] != '\'') {
+                    quoted = !quoted;
+                    continue;
+                }
+                i += 1;
+            } else if (!quoted and std.mem.findScalar(u8, sep, src[i]) != null) break;
+            src[n] = src[i];
+            n += 1;
+        }
+        it.rest = src[i..];
+        return src[0..n];
+    }
+};
+
 fn trim(s: Str) Str {
     return std.mem.trim(u8, s, " \t\r\n");
 }

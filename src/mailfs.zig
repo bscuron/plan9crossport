@@ -116,33 +116,7 @@ fn notice(out: *Io.Writer, mount: Str, name: Str, m: *const mailbox.Message, del
     try event.pack(out);
 }
 
-// Like lib9/tokenize, fold doubled quotes within a quoted field. Compact
-// in the writable request copy so returned fields live through the write.
-const Fields = struct {
-    rest: []u8,
-
-    fn next(it: *Fields) ?Str {
-        const sep = " \t\r\n";
-        const first = std.mem.findNone(u8, it.rest, sep) orelse return null;
-        const src = it.rest[first..];
-        var quoted = false;
-        var n: usize = 0;
-        var i: usize = 0;
-        while (i < src.len) : (i += 1) {
-            if (src[i] == '\'') {
-                if (!quoted or i + 1 == src.len or src[i + 1] != '\'') {
-                    quoted = !quoted;
-                    continue;
-                }
-                i += 1;
-            } else if (!quoted and std.mem.findScalar(u8, sep, src[i]) != null) break;
-            src[n] = src[i];
-            n += 1;
-        }
-        it.rest = src[i..];
-        return src[0..n];
-    }
-};
+const Fields = mailbox.Fields;
 
 const Store = struct {
     io: Io,
@@ -285,11 +259,13 @@ const Store = struct {
         if (s.current) |old| if (std.mem.eql(u8, old.bytes, bytes)) return;
         s.publish(try s.build(bytes, &.{}));
     }
-    fn write(s: *Store, path: Str, expected: ?Str, content: Str) !void {
+    const Update = union(enum) { replace: Str, save, write };
+    fn write(s: *Store, path: Str, update: Update, content: Str) !void {
+        const expected = if (update == .replace) update.replace else null;
         const io = s.io;
         const cwd = Io.Dir.cwd();
         const info: ?Io.File.Stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => if (expected == null) null else return error.MailboxChanged,
+            error.FileNotFound => if (update == .save) null else return error.MailboxChanged,
             else => return err,
         };
         if (info) |stat| if (stat.kind != .file or stat.nlink != 1) return error.InvalidMailbox;
@@ -316,12 +292,13 @@ const Store = struct {
                 } else {
                     if (pos == 0 and !std.mem.startsWith(u8, chunk, "From ")) return error.InvalidMailbox;
                     try tmp.file.writeStreamingAll(io, chunk);
-                    if (pos + chunk.len == before.size and chunk[chunk.len - 1] != '\n') try tmp.file.writeStreamingAll(io, "\n");
+                    if (update == .save and pos + chunk.len == before.size and chunk[chunk.len - 1] != '\n') try tmp.file.writeStreamingAll(io, "\n");
                 }
                 pos += chunk.len;
             }
         }
         try tmp.file.writeStreamingAll(io, content);
+        if (update == .write) try tmp.file.writeStreamingAll(io, "\n");
         try tmp.file.sync(io);
         if (info) |before| {
             const now = try cwd.statFile(io, path, .{ .follow_symlinks = false });
@@ -342,7 +319,7 @@ const Store = struct {
         if (std.mem.eql(u8, op, "refresh") and args.next() == null) return s.refresh();
         const target = args.next() orelse return error.BadControl;
         const current = s.current.?;
-        if (std.mem.eql(u8, op, "save")) {
+        if (std.mem.eql(u8, op, "save") or std.mem.eql(u8, op, "write")) {
             if (!Registry.valid(target) or
                 std.ascii.eqlIgnoreCase(target, std.fs.path.basename(s.path))) return error.BadMailboxName;
             const id = try number(args.next() orelse return error.BadControl);
@@ -350,7 +327,7 @@ const Store = struct {
             const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(s.path) orelse ".", target });
             for (current.messages) |m| if (m.remote_id == id) {
                 if (m.unixheader.len == 0) return error.InvalidMailbox;
-                return s.write(path, null, m.raw);
+                return s.write(path, if (op[0] == 's') .save else .write, m.raw);
             };
             return error.MessageUnavailable;
         }
@@ -371,7 +348,7 @@ const Store = struct {
         if (count != removed.items.len) return error.MessageUnavailable;
         const view = try s.build(remaining.written(), removed.items);
         errdefer view.release(s.a);
-        try s.write(s.path, current.bytes, view.bytes);
+        try s.write(s.path, .{ .replace = current.bytes }, view.bytes);
         s.publish(view);
     }
     fn number(raw: Str) !usize {
