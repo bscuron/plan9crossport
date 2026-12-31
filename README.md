@@ -66,10 +66,17 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 ## Zig libraries
 
 The build exports the `plan9` module rooted at `src/plan9.zig`. It includes
-an intrusive AVL tree, filename completion, rune I/O, the 9P2000 codec,
+an intrusive AVL tree, filename completion, extensible strings, rune I/O,
+the 9P2000 codec,
 a synchronous client and the stream-based RAM filesystem server.
 Keep registered AVL walks at a stable address until `end()`. Release an
 owned filename completion with `deinit()`.
+
+`plan9.string.String` has a cursor for writing and parsing. Use `retain()`
+to share storage, `unique()` before modifying shared data, and `deinit()`
+to release each reference. `InputStack` follows nested `#include` directives
+relative to the directory passed to its initializer. It reports excessive
+nesting as an error at 32 open files.
 
 ## Verification
 

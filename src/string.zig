@@ -1,0 +1,292 @@
+// Plan 9 libString. The cursor can be a write position or a parse position.
+const std = @import("std");
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const Storage = struct {
+    alloc: Alloc,
+    refs: std.atomic.Value(usize) = .init(1),
+    bytes: []u8,
+    fixed: bool,
+};
+
+pub const String = struct {
+    storage: *Storage,
+    pos: usize = 0,
+
+    pub fn init(a: Alloc, capacity: usize) !String {
+        const buffer = try a.alloc(u8, @max(capacity, 128));
+        errdefer a.free(buffer);
+        @memset(buffer, 0);
+        const storage = try a.create(Storage);
+        storage.* = .{ .alloc = a, .bytes = buffer, .fixed = false };
+        return .{ .storage = storage };
+    }
+    /// The buffer remains owned by the caller and must outlive every reference.
+    pub fn array(a: Alloc, buffer: []u8) !String {
+        const storage = try a.create(Storage);
+        storage.* = .{ .alloc = a, .bytes = buffer, .fixed = true };
+        return .{ .storage = storage };
+    }
+    pub fn copy(a: Alloc, source: Str) !String {
+        var result = try init(a, source.len + 1);
+        errdefer result.deinit();
+        try result.append(source);
+        return result;
+    }
+    pub fn deinit(s: *String) void {
+        const b = s.storage;
+        if (b.refs.fetchSub(1, .acq_rel) == 1) {
+            if (!b.fixed) b.alloc.free(b.bytes);
+            b.alloc.destroy(b);
+        }
+        s.* = undefined;
+    }
+    pub fn retain(s: String) String {
+        _ = s.storage.refs.fetchAdd(1, .monotonic);
+        return s;
+    }
+    pub fn unique(s: *String) !void {
+        const b = s.storage;
+        if (b.refs.load(.acquire) == 1) return;
+        var other = try init(b.alloc, b.bytes.len);
+        @memcpy(other.storage.bytes[0..b.bytes.len], b.bytes);
+        other.pos = s.pos;
+        s.deinit();
+        s.* = other;
+    }
+    pub fn bytes(s: String) Str {
+        return s.storage.bytes[0..s.pos];
+    }
+    pub fn text(s: String) Str {
+        return std.mem.sliceTo(s.storage.bytes, 0);
+    }
+    pub fn reset(s: *String) !void {
+        try s.restart();
+        try s.terminate();
+    }
+    pub fn restart(s: *String) !void {
+        try s.unique();
+        s.pos = 0;
+    }
+    pub fn grow(s: *String, incr: usize) !void {
+        if (s.storage.fixed) return error.FixedBuffer;
+        try s.unique();
+        const b = s.storage;
+        const old = b.bytes.len;
+        b.bytes = try b.alloc.realloc(b.bytes, try std.math.add(usize, old, @max(incr, old / 2)));
+        @memset(b.bytes[old..], 0);
+    }
+    fn reserve(s: *String, count: usize) !void {
+        if (s.storage.refs.load(.acquire) != 1) return error.SharedString;
+        const space = s.storage.bytes.len - s.pos;
+        if (count > space) try s.grow(count - space);
+    }
+    pub fn terminate(s: *String) !void {
+        try s.reserve(1);
+        s.storage.bytes[s.pos] = 0;
+    }
+    pub fn put(s: *String, c: u8) !void {
+        try s.reserve(1);
+        s.storage.bytes[s.pos] = c;
+        s.pos += 1;
+    }
+    pub fn append(s: *String, source: Str) !void {
+        try s.appendBytes(std.mem.sliceTo(source, 0));
+    }
+    pub fn appendN(s: *String, source: Str, count: usize) !void {
+        try s.append(source[0..@min(source.len, count)]);
+    }
+    pub fn appendBytes(s: *String, source: Str) !void {
+        // Preserve the offset if the input aliases this allocation and it grows.
+        const offset = @intFromPtr(source.ptr) -% @intFromPtr(s.storage.bytes.ptr);
+        const internal = offset < s.storage.bytes.len;
+        try s.reserve(source.len + 1);
+        const src = if (internal) s.storage.bytes[offset..][0..source.len] else source;
+        @memmove(s.storage.bytes[s.pos..][0..src.len], src);
+        s.pos += src.len;
+        try s.terminate();
+    }
+    pub fn lower(s: *String) !void {
+        try s.unique();
+        for (std.mem.sliceTo(s.storage.bytes[s.pos..], 0)) |*c| c.* = std.ascii.toLower(c.*);
+    }
+    /// Like s_parse, consume trailing whitespace only. Leading whitespace
+    /// therefore produces one empty field.
+    pub fn parse(s: *String) ?Str {
+        const rest = std.mem.sliceTo(s.storage.bytes[s.pos..], 0);
+        if (rest.len == 0) return null;
+        const quote = rest[0] == '\'' or rest[0] == '"';
+        const start: usize = @intFromBool(quote);
+        var end = start;
+        while (end < rest.len) : (end += 1) {
+            if (if (quote) rest[end] == rest[0] else whitespace(rest[end])) break;
+        }
+        var next = end + @as(usize, @intFromBool(quote and end < rest.len));
+        while (next < rest.len and whitespace(rest[next])) next += 1;
+        s.pos += next;
+        return rest[start..end];
+    }
+    fn whitespace(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\n';
+    }
+
+    pub fn read(s: *String, r: *Io.Reader, count: usize) !usize {
+        const start = s.pos;
+        while (s.pos - start < count) {
+            const take = @min(4096, count - (s.pos - start));
+            try s.reserve(take + 1);
+            const n = try r.readSliceShort(s.storage.bytes[s.pos..][0..take]);
+            s.pos += n;
+            if (n < take) break;
+        }
+        try s.terminate();
+        return s.pos - start;
+    }
+    pub fn readLine(s: *String, r: *Io.Reader) !?Str {
+        try s.terminate();
+        const line = r.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => return err,
+        };
+        const start = s.pos;
+        try s.appendBytes(line);
+        return s.bytes()[start..];
+    }
+    pub fn getLine(s: *String, r: *Io.Reader) !?Str {
+        while (try s.logicalLine(r, false)) |line| {
+            if (!std.mem.startsWith(u8, line, "#")) return line;
+            s.pos -= line.len;
+            try s.terminate();
+        }
+        return null;
+    }
+    fn logicalLine(s: *String, r: *Io.Reader, strip_cr: bool) !?Str {
+        try s.terminate();
+        const start = s.pos;
+        while (true) {
+            const c = r.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
+            if (s.pos == start and (whitespace(c) or c == '\r')) continue;
+            if (c == '\n') break;
+            if (c == '\r' and strip_cr) continue;
+            if (c == '\\') {
+                const escaped = r.takeByte() catch |err| if (err == error.EndOfStream) {
+                    try s.put(c);
+                    break;
+                } else return err;
+                if (escaped == '\n') continue;
+                try s.put(c);
+                try s.put(escaped);
+            } else try s.put(c);
+        }
+        try s.terminate();
+        return if (s.pos == start) null else s.bytes()[start..];
+    }
+};
+
+pub const InputStack = struct {
+    const Frame = struct { file: Io.File, reader: Io.File.Reader, buffer: [8192]u8 };
+    a: Alloc,
+    io: Io,
+    base: Io.Dir,
+    frames: [32]*Frame = undefined,
+    depth: usize = 0,
+
+    pub fn init(a: Alloc, io: Io, base: Io.Dir, path: Str) !InputStack {
+        var stack = InputStack{ .a = a, .io = io, .base = base };
+        try stack.push(path);
+        return stack;
+    }
+    fn push(stack: *InputStack, path: Str) !void {
+        if (stack.depth == stack.frames.len) return error.IncludesTooDeep;
+        const frame = try stack.a.create(Frame);
+        errdefer stack.a.destroy(frame);
+        frame.file = try stack.base.openFile(stack.io, path, .{});
+        frame.reader = frame.file.readerStreaming(stack.io, &frame.buffer);
+        stack.frames[stack.depth] = frame;
+        stack.depth += 1;
+    }
+    fn pop(stack: *InputStack) void {
+        stack.depth -= 1;
+        const frame = stack.frames[stack.depth];
+        frame.file.close(stack.io);
+        stack.a.destroy(frame);
+    }
+    pub fn deinit(stack: *InputStack) void {
+        while (stack.depth != 0) stack.pop();
+    }
+    pub fn next(stack: *InputStack, dest: *String) !?Str {
+        while (stack.depth != 0) {
+            const frame = stack.frames[stack.depth - 1];
+            const line = try dest.logicalLine(&frame.reader.interface, true) orelse {
+                stack.pop();
+                continue;
+            };
+            if (line[0] != '#') return line;
+            dest.pos -= line.len;
+            if (std.mem.startsWith(u8, line, "#include ") or std.mem.startsWith(u8, line, "#include\t")) {
+                const path = std.mem.trimStart(u8, line[8..], " \t");
+                stack.push(path) catch |err| switch (err) {
+                    error.FileNotFound, error.AccessDenied => {},
+                    else => return err,
+                };
+            }
+            try dest.terminate();
+        }
+        return null;
+    }
+};
+
+test "sharing, cursor parsing, fixed buffers and binary append" {
+    const t = std.testing;
+    var s = try String.copy(t.allocator, "A 'two words' \"B C\"");
+    defer s.deinit();
+    var other = s.retain();
+    defer other.deinit();
+    try t.expectError(error.SharedString, s.put('x'));
+    try other.restart();
+    try t.expectEqualStrings("A", other.parse().?);
+    try other.lower();
+    try t.expectEqualStrings("two words", other.parse().?);
+    try t.expectEqualStrings("b c", other.parse().?);
+    try t.expect(other.parse() == null);
+    try t.expectEqualStrings("A 'two words' \"B C\"", s.text());
+    try s.reset();
+    try s.appendBytes("a\x00z");
+    for (0..7) |_| try s.appendBytes(s.bytes());
+    try t.expectEqual(384, s.bytes().len);
+    try t.expectEqualStrings("a", s.text());
+    var buf: [4]u8 = undefined;
+    var fixed = try String.array(t.allocator, &buf);
+    defer fixed.deinit();
+    try fixed.appendN("abcd", 3);
+    try t.expectError(error.FixedBuffer, fixed.append("x"));
+    try t.expectEqualStrings("abc", fixed.text());
+}
+test "nested input restores the outer reader" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outer", .data = " # comment\r\nfirst\n#include inner\n#include absent\nlast" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "inner", .data = "  in\\\nside\r\n" });
+    var stack = try InputStack.init(t.allocator, t.io, tmp.dir, "outer");
+    defer stack.deinit();
+    var s = try String.init(t.allocator, 0);
+    defer s.deinit();
+    for ([_]Str{ "first", "inside", "last" }) |expected| try t.expectEqualStrings(expected, (try stack.next(&s)).?);
+    try t.expect(try stack.next(&s) == null);
+    try t.expectEqualStrings("firstinsidelast", s.text());
+}
+
+test "raw reads, newline preservation and logical lines" {
+    const t = std.testing;
+    var s = try String.init(t.allocator, 0);
+    defer s.deinit();
+    var input = Io.Reader.fixed("abcd\n # ignored\n\n  two\\\nparts\nend");
+    try t.expectEqual(2, try s.read(&input, 2));
+    try t.expectEqualStrings("cd\n", (try s.readLine(&input)).?);
+    try t.expectEqualStrings("twoparts", (try s.getLine(&input)).?);
+    try t.expectEqualStrings("end", (try s.getLine(&input)).?);
+    try t.expect(try s.getLine(&input) == null);
+    try t.expectEqualStrings("abcd\ntwopartsend", s.bytes());
+}
