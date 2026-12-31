@@ -89,6 +89,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, user: Str, namespace: ?Str, direct
             var input = Io.File.stdin().readerStreaming(io, &buf);
             _ = try input.interface.streamDelimiterEnding(out, 0);
         },
+        .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
         .sleep => {
             if (args.len == 0) return 0;
             const seconds = fs.number(args[0], 10);

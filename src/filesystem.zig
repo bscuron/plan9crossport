@@ -5,6 +5,10 @@ const Args = []const [:0]const u8;
 
 // Like strtoul, stop at the first non-digit. Base zero accepts octal and hex.
 pub fn number(text: []const u8, base: u8) u32 {
+    return @intCast(@min(std.math.maxInt(u32), number64(text, base)));
+}
+
+pub fn number64(text: []const u8, base: u8) u64 {
     var digits = std.mem.trimStart(u8, text, " \t\r\n");
     if (std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
     var radix = base;
@@ -16,7 +20,7 @@ pub fn number(text: []const u8, base: u8) u32 {
             radix = 16;
         }
     }
-    var result: u32 = 0;
+    var result: u64 = 0;
     for (digits) |c| {
         const d = std.fmt.charToDigit(c, radix) catch break;
         result = result *| radix +| d;

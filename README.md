@@ -25,6 +25,8 @@ use the `.exe` suffix.
 | `read [-m] [-n nlines] [file ...]` | Read one line by default, with status 1 on an empty read |
 | `uniq [-cdu] [-fields] [+bytes] [file]` | Filter adjacent matching newline-terminated records |
 | `zerotrunc` | Copy standard input up to the first zero byte |
+| `cmp [-lsL] file1 file2 [offset1 [offset2]]` | Compare bytes with optional start offsets |
+| `comm [-123] file1 file2` | Merge sorted lines, suppressing selected columns. Use `-` for stdin |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
 | `md5sum [file ...]` | Print an MD5 checksum per input |
 | `sha1sum [file ...]` | Print a SHA-1 checksum per input |
