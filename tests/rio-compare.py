@@ -53,28 +53,35 @@ def main():
     parser.add_argument("--exact", action="store_true", help="fail for any mismatched pixel")
     args = parser.parse_args()
     blocks = []
-    total = 0
+    total = changed = 0
     for stage in STAGES:
         a, b = (capture(folder / (stage + ".png")) for folder in (args.x11, args.wine))
         n, bounds = compare(a, b)
         total += n
+        changed += int(n != 0)
         print(f"{stage:25} {n:7} changed   {bounds}")
         summary = f"{n:,} different pixels ({100*n/(a[0]*a[1]):.3f}%) · {bounds}"
-        blocks.append(f"""<section><h2>{html.escape(stage)}</h2><p>{summary}</p>
+        blocks.append(f"""<section class="{'different' if n else 'same'}"><h2>{html.escape(stage)}</h2><p>{summary}</p>
         <div><img alt="Installed X11 rio" src="data:image/png;base64,{a[3]}">
         <img alt="Windows rio under Wine" src="data:image/png;base64,{b[3]}"></div></section>""")
+    overview = (f"{len(STAGES)-changed} of {len(STAGES)} stages match exactly. "
+                f"{total:,} differing pixels across {changed} stages.")
+    print(overview)
     args.report.write_text("""<!doctype html><meta charset=utf-8><title>rio desktop comparison</title>
     <style>body{background:#172126;color:#eef4f1;font:16px system-ui;margin:2%}
     header{position:sticky;top:0;background:#172126;padding:12px 0;z-index:2}
     h2{font-size:18px;margin-bottom:0}section{margin-bottom:3em}div{display:flex;position:relative}
     img{width:50%;height:auto}button{padding:.5em;margin-right:1em}
+    .only-changes .same{display:none}button[aria-pressed=true]{background:#b8ebdc}
+    .different h2{color:#ffd384}p{max-width:80ch}
     .diff img{width:100%}.diff img+img{position:absolute;left:0;mix-blend-mode:difference}
     .diff div{isolation:isolate}</style>
     <h1>rio desktop comparison</h1>
+    <strong>""" + overview + """</strong>
     <p>Each row counts exact RGB differences and gives their inclusive bounding box in screen pixels.
     In difference view, black means identical. Screenshots exclude the hardware pointer.</p>
-    <header><button onclick="document.body.className=''">Side by side</button>
-    <button onclick="document.body.className='diff'">Difference</button>
+    <header><button aria-pressed="false" onclick="this.setAttribute('aria-pressed',document.body.classList.toggle('diff'))">Difference view</button>
+    <button aria-pressed="false" onclick="this.setAttribute('aria-pressed',document.body.classList.toggle('only-changes'))">Only changed stages</button>
     Installed X11 rio on the left · Windows rio under Wine on the right</header>
     """ + "".join(blocks), encoding="utf-8")
     if args.exact and total:
