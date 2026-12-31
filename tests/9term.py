@@ -38,7 +38,8 @@ def defaults(prefix):
 def transcript(prefix):
     with private_display(prefix) as (screen, env, cwd):
         lines = b"".join(b"line %03d\n" % i for i in range(72))
-        (cwd / "lines").write_bytes(lines + b"\x1b];work/-host\x07")
+        controls = b"HELLO\x1b[32mword\x1b[m\nabc\b!\nX\n\bY\n"
+        (cwd / "lines").write_bytes(lines + controls + b"\x1b];work/-host\x07")
         proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
                          "cat lines; sleep 1; wintext >seen && touch ready; read done"],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
@@ -47,7 +48,8 @@ def transcript(prefix):
                 if (cwd / "ready").exists():
                     break
                 time.sleep(.1)
-            check((cwd / "seen").read_bytes() == lines, "wintext lost scrollback or included title data")
+            expected = lines + b"HELLO\x1b[32mword\x1b[m\nab!\nXY\n"
+            check((cwd / "seen").read_bytes() == expected, "wintext changed scrollback or control bytes")
             listing = sp.check_output([prefix / "bin/xshove"], env=env, cwd=cwd, timeout=5)
             window = C.c_ulong(int(listing.split()[0], 16))
             title = C.c_char_p()

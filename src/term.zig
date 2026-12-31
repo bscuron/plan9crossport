@@ -45,6 +45,7 @@ const Text = struct {
     end: usize = 0,
     hold: bool = false,
     local_echo: bool = false,
+    conpty: bool = windows,
     // Top display row, independent of the last fully populated page.
     top: usize = 0,
     dropped: usize = 0,
@@ -190,6 +191,18 @@ const Text = struct {
     fn receive(t: *Text, data: Str) !void {
         const boundary = t.output.items.len;
         for (data) |byte| {
+            // Unix 9term removes only the Plan 9 title and hold messages.
+            // Preserve ordinary escape bytes, even when a read splits the
+            // prefix. ConPTY uses CSI sequences to position console text.
+            if (!t.conpty and ((t.escape == .esc and byte != ']') or
+                (t.escape == .osc and t.osc.items.len == 0 and byte != ';')))
+            {
+                if (t.cr) t.rewindLine();
+                t.cr = false;
+                try t.output.append(t.a, 27);
+                if (t.escape == .osc) try t.output.append(t.a, ']');
+                t.escape = .none;
+            }
             switch (t.escape) {
                 .esc => {
                     if (byte == ']') t.osc.clearRetainingCapacity();
@@ -241,10 +254,10 @@ const Text = struct {
                 continue;
             }
             if (byte == 8) {
-                if (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
+                if (t.output.items.len != 0 and (!t.conpty or t.output.items[t.output.items.len - 1] != '\n')) _ = t.output.pop();
                 continue;
             }
-            if (byte < 32 and byte != '\t' and byte != '\n') continue;
+            if (byte == 0 or (t.conpty and byte < 32 and byte != '\t' and byte != '\n')) continue;
             t.incomplete[t.used] = byte;
             t.used += 1;
             while (t.used > 0) {
@@ -1221,7 +1234,7 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     try t.receive("\xac!\r\nabc\x08");
     const bytes = try t.encode(0, t.len());
     defer a.free(bytes);
-    try std.testing.expectEqualStrings("€!\nab", bytes);
+    try std.testing.expectEqualStrings(if (windows) "€!\nab" else "\x1b[32m€!\nab", bytes);
     var writer = Io.Writer.Allocating.init(a);
     defer writer.deinit();
     const Fake = struct {
@@ -1249,9 +1262,22 @@ test "9term split UTF-8, cursor motion, hold, word deletion and raw input" {
     try std.testing.expect(std.mem.endsWith(u21, t.output.items, &.{ 'e', 'c', 'h', 'o', ' ', 'o', 'k', '\n' }));
 }
 
+test "9term Unix transcript keeps literal controls except title and hold" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a, .conpty = false };
+    defer t.deinit();
+    try t.receive("one\n\x08two\x1b");
+    try t.receive("[C\x1b]");
+    try t.receive("0;other\x07\x1b];work\x07");
+    const encoded = try t.encode(0, t.len());
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings("onetwo\x1b[C\x1b]0;other\x07", encoded);
+    try std.testing.expectEqualStrings("work", t.title.items);
+}
+
 test "9term preserves ConPTY cursor-forward spaces across reads" {
     const a = std.testing.allocator;
-    var t = Text{ .a = a, .columns = 12 };
+    var t = Text{ .a = a, .columns = 12, .conpty = true };
     defer t.deinit();
     try t.receive("echo\x1b[?25l\x1b[K\x1b[1");
     try t.receive("C\x1b[?25hhi\x1b[Cthere\x1b[?3C");
