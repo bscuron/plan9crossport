@@ -1,0 +1,288 @@
+// AppKit via the system Objective-C runtime. Resolve framework symbols at
+// runtime so the Zig cross build does not need an Apple SDK or SDK stubs.
+const Cocoa = @This();
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+const Z = [*:0]const u8;
+const Image = @import("memdraw.zig").Image;
+const Id = usize;
+const Point = extern struct { x: f64, y: f64 };
+const Size = extern struct { width: f64, height: f64 };
+const Rect = extern struct { origin: Point, size: Size };
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32 };
+pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
+
+// Each objc_msgSend call must use its actual non-variadic prototype. On
+// arm64 the variadic convention puts the extra arguments on the stack.
+const Objc = struct {
+    class: *const fn (Z) callconv(.c) Id,
+    selector: *const fn (Z) callconv(.c) Id,
+    send: *const anyopaque,
+    mode: Id,
+    fn load() !Objc {
+        var lib = try std.DynLib.open("/usr/lib/libobjc.A.dylib");
+        var foundation = try std.DynLib.open("/System/Library/Frameworks/Foundation.framework/Foundation");
+        _ = try std.DynLib.open("/System/Library/Frameworks/AppKit.framework/AppKit");
+        return .{
+            .class = lib.lookup(@FieldType(Objc, "class"), "objc_getClass") orelse return error.NoRuntime,
+            .selector = lib.lookup(@FieldType(Objc, "selector"), "sel_registerName") orelse return error.NoRuntime,
+            .send = lib.lookup(*const anyopaque, "objc_msgSend") orelse return error.NoRuntime,
+            .mode = (foundation.lookup(*const Id, "NSDefaultRunLoopMode") orelse return error.NoRunLoop).*,
+        };
+    }
+    fn msg(o: Objc, comptime R: type, obj: Id, name: Z, args: anytype) R {
+        const F = switch (args.len) {
+            0 => fn (Id, Id) callconv(.c) R,
+            1 => fn (Id, Id, @TypeOf(args[0])) callconv(.c) R,
+            2 => fn (Id, Id, @TypeOf(args[0]), @TypeOf(args[1])) callconv(.c) R,
+            3 => fn (Id, Id, @TypeOf(args[0]), @TypeOf(args[1]), @TypeOf(args[2])) callconv(.c) R,
+            4 => fn (Id, Id, @TypeOf(args[0]), @TypeOf(args[1]), @TypeOf(args[2]), @TypeOf(args[3])) callconv(.c) R,
+            else => @compileError("unsupported Objective-C arity"),
+        };
+        const call: *const F = @ptrCast(@alignCast(o.send));
+        return @call(.auto, call, .{ obj, o.selector(name) } ++ args);
+    }
+    fn alloc(o: Objc, name: Z) Id {
+        return o.msg(Id, o.class(name), "alloc", .{});
+    }
+    fn pool(o: Objc) Id {
+        return o.msg(Id, o.class("NSAutoreleasePool"), "new", .{});
+    }
+    fn drain(o: Objc, p: Id) void {
+        o.msg(void, p, "drain", .{});
+    }
+    fn release(o: Objc, obj: Id) void {
+        o.msg(void, obj, "release", .{});
+    }
+    fn string(o: Objc, s: Str) Id {
+        return o.msg(Id, o.alloc("NSString"), "initWithBytes:length:encoding:", .{ s.ptr, s.len, @as(usize, 4) });
+    }
+};
+var runtime: ?Objc = null;
+const nil: Id = 0;
+o: Objc,
+app: Id,
+window: Id,
+view: Id,
+rep: Id,
+width: u16,
+height: u16,
+buttons: u32 = 0,
+queue: [128]Event = undefined,
+head: usize = 0,
+count: usize = 0,
+closed: bool = false,
+
+pub fn open(w: *Cocoa, title: Str, width: u16, height: u16) !void {
+    if (runtime == null) runtime = try Objc.load();
+    const o = runtime.?;
+    const pool = o.pool();
+    defer o.drain(pool);
+    if (o.msg(u8, o.class("NSThread"), "isMainThread", .{}) == 0) return error.RequiresMainThread;
+    const app = o.msg(Id, o.class("NSApplication"), "sharedApplication", .{});
+    if (app == 0) return error.NoApplication;
+    _ = o.msg(u8, app, "setActivationPolicy:", .{@as(isize, 0)});
+    if (o.msg(u8, app, "isRunning", .{}) == 0) o.msg(void, app, "finishLaunching", .{});
+    const rect = Rect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(width), .height = @floatFromInt(height) } };
+    const window = o.msg(Id, o.alloc("NSWindow"), "initWithContentRect:styleMask:backing:defer:", .{ rect, @as(usize, 7), @as(usize, 2), @as(u8, 0) });
+    if (window == nil) return error.NoWindow;
+    o.msg(void, window, "setReleasedWhenClosed:", .{@as(u8, 0)});
+    errdefer o.release(window);
+    const view = o.msg(Id, o.alloc("NSImageView"), "initWithFrame:", .{rect});
+    if (view == nil) return error.NoView;
+    defer o.release(view);
+    o.msg(void, window, "setContentView:", .{view});
+    o.msg(void, window, "setAcceptsMouseMovedEvents:", .{@as(u8, 1)});
+    const rgb = o.string("NSDeviceRGBColorSpace");
+    defer o.release(rgb);
+    const ctor: *const fn (Id, Id, Id, isize, isize, isize, isize, u8, u8, Id, isize, isize) callconv(.c) Id = @ptrCast(@alignCast(o.send));
+    const rep = ctor(o.alloc("NSBitmapImageRep"), o.selector("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"), nil, width, height, 8, 3, 0, 0, rgb, @as(isize, width) * 3, 24);
+    if (rep == nil) return error.NoBitmap;
+    errdefer o.release(rep);
+    w.* = .{ .o = o, .app = app, .window = window, .view = view, .rep = rep, .width = width, .height = height };
+    try w.label(title);
+    o.msg(void, window, "center", .{});
+    o.msg(void, window, "makeKeyAndOrderFront:", .{nil});
+    o.msg(void, app, "activateIgnoringOtherApps:", .{@as(u8, 1)});
+    w.push(.expose);
+}
+pub fn close(w: *Cocoa) void {
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    w.o.msg(void, w.window, "close", .{});
+    w.o.release(w.rep);
+    w.o.release(w.window);
+}
+pub fn label(w: *Cocoa, text: Str) !void {
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    const title = w.o.string(text);
+    if (title == nil) return error.InvalidLabel;
+    defer w.o.release(title);
+    w.o.msg(void, w.window, "setTitle:", .{title});
+}
+fn rgb24(dst: []u8, src: Str) void {
+    for (0..src.len / 4) |i| {
+        dst[i * 3] = src[i * 4 + 2];
+        dst[i * 3 + 1] = src[i * 4 + 1];
+        dst[i * 3 + 2] = src[i * 4];
+    }
+}
+pub fn present(w: *Cocoa, im: Image) !void {
+    if (im.chan != @import("draw.zig").XRGB32 or im.stride != @as(usize, w.width) * 4 or im.data.len != im.stride * w.height) return error.WrongFrame;
+    const o = w.o;
+    const pool = o.pool();
+    defer o.drain(pool);
+    const data = o.msg(?[*]u8, w.rep, "bitmapData", .{}) orelse return error.NoBitmap;
+    const row = o.msg(usize, w.rep, "bytesPerRow", .{});
+    const rgb_width = @as(usize, w.width) * 3;
+    if (row < rgb_width) return error.WrongFrame;
+    for (0..w.height) |i| rgb24(data[row * i ..][0..rgb_width], im.data[im.stride * i ..][0..im.stride]);
+    const size = Size{ .width = @floatFromInt(w.width), .height = @floatFromInt(w.height) };
+    const image = o.msg(Id, o.alloc("NSImage"), "initWithSize:", .{size});
+    if (image == nil) return error.NoImage;
+    defer o.release(image);
+    o.msg(void, image, "addRepresentation:", .{w.rep});
+    o.msg(void, w.view, "setImage:", .{image});
+    o.msg(void, w.view, "display", .{});
+}
+fn push(w: *Cocoa, e: Event) void {
+    if (w.count == w.queue.len) return;
+    w.queue[(w.head + w.count) % w.queue.len] = e;
+    w.count += 1;
+}
+fn key(r: u32) u32 {
+    return switch (r) {
+        13 => 10,
+        127 => 8,
+        0xf700 => 0xf00e,
+        0xf701 => 0x80,
+        0xf702 => 0xf011,
+        0xf703 => 0xf012,
+        0xf704...0xf70f => r - 0xf704 + 0xf001,
+        0xf727 => 0xf014,
+        0xf728 => 127,
+        0xf729 => 0xf00d,
+        0xf72b => 0xf018,
+        0xf72c => 0xf00f,
+        0xf72d => 0xf013,
+        else => r,
+    };
+}
+fn keys(w: *Cocoa, text: Str, command: bool) void {
+    var rest = text;
+    while (@import("utf.zig").decode(rest)) |r| {
+        if (command) {
+            if (r.value == 'q' or r.value == 'w') w.closed = true;
+            return;
+        }
+        w.push(.{ .key = key(r.value) });
+        rest = rest[r.width..];
+    }
+}
+fn mouse(w: *Cocoa, kind: usize, pt: Point, time: u32, delta: f64) bool {
+    const x: i32 = @intFromFloat(@floor(pt.x));
+    const y = @as(i32, w.height) - 1 - @as(i32, @intFromFloat(@floor(pt.y)));
+    if (w.buttons == 0 and (x < 0 or y < 0 or x >= w.width or y >= w.height)) return false;
+    switch (kind) {
+        1 => w.buttons |= 1,
+        2 => w.buttons &= ~@as(u32, 1),
+        3 => w.buttons |= 4,
+        4 => w.buttons &= ~@as(u32, 4),
+        25 => w.buttons |= 2,
+        26 => w.buttons &= ~@as(u32, 2),
+        22 => if (delta != 0) {
+            const wheel: u32 = if (delta > 0) 8 else 16;
+            w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.buttons | wheel } });
+        },
+        else => {},
+    }
+    w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.buttons } });
+    return true;
+}
+fn dispatch(w: *Cocoa, e: Id) void {
+    const o = w.o;
+    const kind = o.msg(usize, e, "type", .{});
+    if (o.msg(Id, e, "window", .{}) == w.window) switch (kind) {
+        10 => {
+            const chars = o.msg(Id, e, "characters", .{});
+            const text = o.msg(?[*:0]const u8, chars, "UTF8String", .{}) orelse return;
+            const flags = o.msg(usize, e, "modifierFlags", .{});
+            w.keys(std.mem.span(text), flags & (1 << 20) != 0);
+            return;
+        },
+        1...7, 22, 25...27 => {
+            const point = o.msg(Point, e, "locationInWindow", .{});
+            const stamp = o.msg(f64, e, "timestamp", .{});
+            const time: u32 = @truncate(@as(u64, @intFromFloat(stamp * 1000)));
+            if (w.mouse(kind, point, time, if (kind == 22) o.msg(f64, e, "scrollingDeltaY", .{}) else 0)) return;
+        },
+        else => {},
+    };
+    o.msg(void, w.app, "sendEvent:", .{e});
+}
+pub fn waitEvent(w: *Cocoa, ms: i32) !bool {
+    if (w.closed or w.count != 0) return true;
+    const o = w.o;
+    const pool = o.pool();
+    defer o.drain(pool);
+    const date = o.class("NSDate");
+    const deadline = if (ms < 0) o.msg(Id, date, "distantFuture", .{}) else o.msg(Id, date, "dateWithTimeIntervalSinceNow:", .{@as(f64, @floatFromInt(ms)) / 1000});
+    while (!w.closed and w.count == 0) {
+        const e = o.msg(Id, w.app, "nextEventMatchingMask:untilDate:inMode:dequeue:", .{ @as(usize, std.math.maxInt(usize)), deadline, o.mode, @as(u8, 1) });
+        if (e == nil) {
+            if (o.msg(u8, w.window, "isVisible", .{}) == 0 and o.msg(u8, w.window, "isMiniaturized", .{}) == 0) w.closed = true;
+            break;
+        }
+        w.dispatch(e);
+        o.msg(void, w.app, "updateWindows", .{});
+        if (o.msg(u8, w.window, "isVisible", .{}) == 0 and o.msg(u8, w.window, "isMiniaturized", .{}) == 0) w.closed = true;
+    }
+    return w.closed or w.count != 0;
+}
+pub fn ready(w: *Cocoa, buffered: bool) !bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+    while (true) {
+        if (try w.waitEvent(0)) return true;
+        if (buffered or try std.posix.poll(&fds, 0) != 0) return false;
+        if (try w.waitEvent(10)) return true;
+    }
+}
+pub fn event(w: *Cocoa) !Event {
+    while (!try w.waitEvent(-1)) {}
+    if (w.closed) return .close;
+    const e = w.queue[w.head];
+    w.count -= 1;
+    w.head = (w.head + 1) % w.queue.len;
+    return e;
+}
+test "Cocoa top-down RGB, Unicode, function keys, buttons and scrolling" {
+    const t = std.testing;
+    var bytes: [6]u8 = undefined;
+    rgb24(&bytes, &.{ 0, 0, 255, 0, 255, 0, 0, 0 });
+    try t.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 0, 255 }, &bytes);
+    var w = Cocoa{ .o = undefined, .window = 0, .app = 0, .view = 0, .rep = 0, .width = 120, .height = 48 };
+    w.keys("λ\r\u{f702}", false);
+    try t.expectEqual('λ', w.queue[0].key);
+    try t.expectEqual(10, w.queue[1].key);
+    try t.expectEqual(0xf011, w.queue[2].key);
+    try t.expect(!w.mouse(1, .{ .x = 4, .y = 52 }, 1, 0));
+    try t.expect(w.mouse(25, .{ .x = 4, .y = 40 }, 1, 0));
+    try t.expectEqual(Mouse{ .x = 4, .y = 7, .time = 1, .buttons = 2 }, w.queue[3].mouse);
+    try t.expect(w.mouse(26, .{ .x = 4, .y = 40 }, 2, 0));
+    try t.expect(w.mouse(22, .{ .x = 5, .y = 40 }, 3, -1));
+    try t.expectEqual(16, w.queue[5].mouse.buttons);
+    try t.expectEqual(0, w.queue[6].mouse.buttons);
+}
+
+pub fn verifyPixels(w: *Cocoa, x: usize, y: usize, expected: *const [3]u8) !void {
+    const data = w.o.msg(?[*]u8, w.rep, "bitmapData", .{}) orelse return error.NoBitmap;
+    const row = w.o.msg(usize, w.rep, "bytesPerRow", .{});
+    try std.testing.expectEqualSlices(u8, expected, data[row * y + x * 3 ..][0..3]);
+}
+pub fn requestClose(w: *Cocoa) void {
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    w.o.msg(void, w.window, "performClose:", .{nil});
+}
