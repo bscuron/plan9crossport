@@ -126,6 +126,10 @@ arena-owned tree with paths, permissions and owner information.
 Plan 9 controller files or the BIOS geometry fallback. Call `Disk.close`
 when finished with the file.
 
+`plan9.diskfs.Disk` reads bounded file or memory views into caller buffers.
+Partition views borrow their parent disk. A `diskfs.Cache` adds a synchronized
+least-recently-used block cache, invalidated by `Disk.sync` or `Cache.sync`.
+
 The `plan9.flate` module provides raw and zlib DEFLATE streams using Zig
 readers and writers, bounded block operations, CRC tables and Adler-32.
 Stream operations return the uncompressed size and CRC-32. Zig allocators

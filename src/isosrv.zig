@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const server = @import("ramfs.zig");
+const Disk = @import("diskfs.zig").Disk;
 const Entry = server.ImageEntry;
 const Sector = [2048]u8;
 const Format = enum { iso9660, joliet, plan9, ridge };
@@ -31,9 +32,7 @@ fn counted(a: Allocator, p: *Str) !Str {
 }
 
 const Image = struct {
-    io: Io,
-    file: Io.File,
-    size: u64,
+    disk: Disk,
     a: Allocator,
     format: Format = .iso9660,
     block: u16 = 2048,
@@ -41,7 +40,7 @@ const Image = struct {
     entries: std.ArrayList(Entry) = .empty,
 
     fn load(self: *Image, off: u64, buf: []u8) !void {
-        if (off > self.size or buf.len > self.size - off or try self.file.readPositionalAll(self.io, buf, off) != buf.len) return error.ShortImage;
+        try self.disk.read(off, buf);
     }
 
     fn extensions(self: *Image, entry: *Entry, area: Str, detect: bool) !void {
@@ -82,7 +81,7 @@ const Image = struct {
         const lba = number(r[2..]);
         const size = number(r[10..]);
         const off = (@as(u64, lba) + r[1]) * self.block;
-        if (size != 0 and off + size > self.size) return error.ShortImage;
+        if (size != 0 and off + size > self.disk.size) return error.ShortImage;
         var entry = Entry{ .parent = parent, .offset = off, .stat = .{
             .qid = .{ .path = lba, .kind = if (directory) 0x80 else 0 },
             .name = ".",
@@ -207,14 +206,14 @@ pub fn run(io: Io, a: Allocator, args: []const [:0]const u8, out: *Io.Writer) !u
         };
     }
     if (!stdio or path == null) return error.Usage;
-    const file = try Io.Dir.cwd().openFile(io, path.?, .{});
-    defer file.close(io);
+    const disk = try Disk.open(io, Io.Dir.cwd(), path.?);
+    defer disk.close();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var image = Image{ .io = io, .file = file, .a = arena.allocator(), .size = (try file.stat(io)).size };
+    var image = Image{ .disk = disk, .a = arena.allocator() };
     try image.index(options);
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    try server.serveImage(io, a, file, image.entries.items, image.format != .plan9 and image.format != .ridge, &input.interface, out, debug);
+    try server.serveImage(io, a, disk, image.entries.items, image.format != .plan9 and image.format != .ridge, &input.interface, out, debug);
     return 0;
 }

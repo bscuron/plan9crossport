@@ -1,4 +1,5 @@
 const std = @import("std");
+const Disk = @import("diskfs.zig").Disk;
 const p = @import("ninep.zig");
 const Msg = p.Message;
 const Str = []const u8;
@@ -57,8 +58,7 @@ const Node = struct {
 const Fid = struct { id: u32, user: Str, index: usize, mode: ?u8 = null };
 pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64 };
 const Image = struct {
-    file: Io.File,
-    io: Io,
+    disk: Disk,
     entries: []const ImageEntry,
     fold: bool,
 };
@@ -291,7 +291,7 @@ const Server = struct {
                 if (count == 0) return null;
                 const buf = s.scratch[0..count];
                 const off = image.entries[f.index].offset + t.offset;
-                if ((image.file.readPositionalAll(image.io, buf, off) catch return "I/O error") != count) return "I/O error";
+                image.disk.read(off, buf) catch return "I/O error";
                 r.data = buf;
                 return null;
             },
@@ -365,11 +365,11 @@ pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug
     try serveLoop(io, &s, in, out, debug);
 }
 
-pub fn serveImage(io: Io, a: Alloc, file: Io.File, entries: []const ImageEntry, fold: bool, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
+pub fn serveImage(io: Io, a: Alloc, disk: Disk, entries: []const ImageEntry, fold: bool, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
     if (entries.len == 0) return error.InvalidImage;
     const nodes = try a.alloc(?Node, entries.len);
     @memset(nodes, null);
-    var s = Server{ .a = a, .nodes = nodes, .image = .{ .io = io, .file = file, .entries = entries, .fold = fold } };
+    var s = Server{ .a = a, .nodes = nodes, .image = .{ .disk = disk, .entries = entries, .fold = fold } };
     defer s.deinit();
     for (nodes, entries) |*node, e| {
         if (e.parent >= nodes.len or e.offset +| e.stat.length == std.math.maxInt(u64)) return error.InvalidImage;
