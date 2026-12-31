@@ -1,4 +1,4 @@
-"""Exercise 9p con against a private Unix socket with delayed read replies."""
+"""Exercise 9p con, rdwr and write -l against a private Unix socket."""
 import os
 from pathlib import Path
 import socket
@@ -10,13 +10,42 @@ import tempfile
 command = sys.argv[1:] or [os.environ.get("NINE", "zig-out/bin/9"), "9p"]
 
 
-def exercise(raw, end):
+def records(child, fid, request, reply, rdwr):
+    child.stdin.write(b"ab\x00cd\n\x00xyz\nend")
+    child.stdin.close()
+    # A failed read leaves offset zero. After each successful read, rdwr
+    # writes from its end. Line-oriented operations continue after Rerror.
+    for i, data in enumerate((b"ab", b"", b"end", None)):
+        if rdwr:
+            tag, read = request(116)
+            assert unpack_from("<IQ", read) == (fid, 0)
+            if i == 0:
+                reply(107, tag, pack("<H", 4) + b"oops")
+            else:
+                reply(117, tag, pack("<I", 4) + b"text")
+        if data is None:
+            break
+        tag, write = request(118)
+        offset = 4 if rdwr and i > 0 else 0
+        assert write == pack("<IQI", fid, offset, len(data)) + data
+        if i == 0:
+            reply(107, tag, pack("<H", 4) + b"nope")
+        else:
+            reply(119, tag, pack("<I", len(data)))
+    tag, _ = request(120)
+    reply(121, tag, b"")
+    assert child.wait(timeout=4) == 0
+    assert child.stdout.read() == (b"text\n" * 3 if rdwr else b"")
+    assert child.stderr.read() == (b"read: oops\n" if rdwr else b"") + b"write: nope\n"
+
+
+def exercise(args, end=None):
     with tempfile.TemporaryDirectory() as ns, socket.socket(socket.AF_UNIX) as server:
         server.bind(str(Path(ns) / "example"))
         server.listen(1)
         server.settimeout(4)
-        child = sp.Popen(command + ["-n", "con"] + (["-r"] if raw else []) + ["example/console"],
-                         env=dict(os.environ, NAMESPACE=ns), stdin=sp.PIPE, stdout=sp.PIPE)
+        child = sp.Popen(command + ["-n"] + args + ["example/console"],
+                         env=dict(os.environ, NAMESPACE=ns), stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
         try:
             conn, _ = server.accept()
             with conn, conn.makefile("rb") as pipe:
@@ -39,9 +68,11 @@ def exercise(raw, end):
                 reply(111, tag, pack("<H", 1) + bytes(13))
                 tag, opened = request(112)
                 fid, mode = unpack("<IB", opened)
-                assert mode == 2
+                assert mode == (17 if args[0] == 'write' else 2)
                 reply(113, tag, bytes(13) + pack("<I", 4096))
 
+                if args[0] != "con":
+                    return records(child, fid, request, reply, args[0] == "rdwr")
                 # Keep Tread outstanding until input has arrived on the same fid.
                 read_tag, read = request(116)
                 assert unpack_from("<IQ", read) == (fid, 0)
@@ -63,16 +94,19 @@ def exercise(raw, end):
                     child.stdin.flush()
                 assert child.wait(timeout=4) == 0
                 data = child.stdout.read()
-                assert data == (b"a\r\nb" if raw else b"a\nb"), data
+                assert data == (b"a\r\nb" if "-r" in args else b"a\nb"), data
         finally:
             if child.poll() is None:
                 child.terminate()
             child.wait(timeout=4)
             child.stdin.close()
             child.stdout.close()
+            child.stderr.close()
 
 
 for preserve_cr in (False, True):
     for stop in ("remote", "local", "ctrl-r"):
-        exercise(preserve_cr, stop)
-print("9p con duplex input, CR filtering, EOF and Ctrl-R passed")
+        exercise(["con", "-r"] if preserve_cr else ["con"], stop)
+exercise(["rdwr"])
+exercise(["write", "-l"])
+print("9p con duplex input, CR filtering, EOF, Ctrl-R and line commands passed")
