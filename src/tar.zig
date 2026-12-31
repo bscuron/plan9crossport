@@ -203,9 +203,12 @@ const Archive = struct {
         var header: Header = @splat(0);
         const dir = info.kind == .directory;
         var buf: [257]u8 = undefined;
-        const name = if (dir) try std.fmt.bufPrint(&buf, "{s}/", .{path}) else path;
+        const windows = @import("builtin").os.tag == .windows;
+        const relative = if (windows) try @import("archive.zig").windowsName(a.alloc, path) else path;
+        defer if (windows) a.alloc.free(relative);
+        const name = if (dir) try std.fmt.bufPrint(&buf, "{s}/", .{relative}) else relative;
         try headerName(&header, name, a.opts.posix);
-        const mode: u32 = if (@import("builtin").os.tag == .windows) (if (dir) @as(u32, 0o777) else 0o666) else info.permissions.toMode() & 0o777;
+        const mode: u32 = if (windows) meta.windowsMode(relative, dir, meta.windowsReadOnly(path)) else info.permissions.toMode() & 0o777;
         _ = try std.fmt.bufPrint(header[100..108], "{o:>6} ", .{mode});
         _ = try std.fmt.bufPrint(header[108..116], "{o:>6} ", .{a.opts.uid});
         _ = try std.fmt.bufPrint(header[116..124], "{o:>6} ", .{a.opts.gid});
@@ -337,7 +340,7 @@ fn writeStream(io: Io, alloc: std.mem.Allocator, opts: Options, target: *Io.Writ
 fn matches(path: Str, filters: Args) bool {
     if (filters.len == 0) return true;
     const name = std.mem.trimEnd(u8, path, "/");
-    for (filters) |f| if (std.mem.startsWith(u8, name, f) and (name.len == f.len or name[f.len] == '/')) return true;
+    for (filters) |f| if (@import("archive.zig").selected(name, f)) return true;
     return false;
 }
 

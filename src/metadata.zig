@@ -36,6 +36,33 @@ pub fn errorText(err: anyerror) []const u8 {
     };
 }
 
+extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
+
+pub fn windowsReadOnlyW(path: [*:0]const u16) bool {
+    const raw = GetFileAttributesW(path);
+    if (raw == std.math.maxInt(u32)) return false;
+    const attrs: std.os.windows.FILE.ATTRIBUTE = @bitCast(raw);
+    return attrs.READONLY;
+}
+
+pub fn windowsReadOnly(path: []const u8) bool {
+    const win = std.os.windows;
+    var wide: [win.PATH_MAX_WIDE + 1]u16 = undefined;
+    const n = win.wtf8ToWtf16Le(wide[0..win.PATH_MAX_WIDE], path) catch return false;
+    wide[n] = 0;
+    return windowsReadOnlyW(wide[0..n :0].ptr);
+}
+
+pub fn windowsMode(name: []const u8, directory: bool, read_only: bool) u32 {
+    var bits: u32 = if (read_only) 0o444 else 0o666;
+    if (directory) return bits | 0o111;
+    const ext = std.fs.path.extension(name);
+    for ([_][]const u8{ ".exe", ".com", ".bat", ".cmd" }) |executable| {
+        if (std.ascii.eqlIgnoreCase(ext, executable)) bits |= 0o111;
+    }
+    return bits;
+}
+
 pub const Owner = struct { uid: u32, gid: u32, generation: u32 = 0 };
 
 pub fn owner(path: []const u8) ?Owner {

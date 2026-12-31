@@ -173,6 +173,7 @@ const Archive = struct {
     }
 
     fn add(a: *Archive, path: Str, depth: usize) !void {
+        const windows = @import("builtin").os.tag == .windows;
         const cwd = Io.Dir.cwd();
         const stat = try cwd.statFile(a.io, path, .{});
         if (a.archive_id) |archive| if (archive.inode == stat.inode and stat.kind == .file) {
@@ -181,8 +182,9 @@ const Archive = struct {
             if (std.meta.eql(Identity.init(probe.handle, stat.inode), archive)) return;
         };
         const dir = stat.kind == .directory;
-        const root = dir and std.mem.eql(u8, path, ".");
-        const name = if (root) "" else if (dir) try std.fmt.allocPrint(a.alloc, "{s}/", .{path}) else path;
+        const relative = if (windows) try @import("archive.zig").windowsName(a.alloc, path) else path;
+        const root = dir and std.mem.eql(u8, relative, ".");
+        const name = if (root) "" else if (dir) try std.fmt.allocPrint(a.alloc, "{s}/", .{relative}) else relative;
         if (!root) {
             var member: Member = .{
                 .name = name,
@@ -191,7 +193,7 @@ const Archive = struct {
                 // for expansion on incompressible input and unknown streams.
                 .wide = !dir and (stat.kind != .file or stat.size >= max32 - max32 / 16),
                 .dir = dir,
-                .readonly = if (@import("builtin").os.tag == .windows) false else stat.permissions.toMode() & 0o700 == 0,
+                .readonly = if (windows) @import("metadata.zig").windowsReadOnly(path) else stat.permissions.toMode() & 0o700 == 0,
                 .date = DosTime.pack(a.io, a.options.zone, stat.mtime.toSeconds()),
             };
             if (a.options.verbose != 0) std.debug.print("adding {s}\n", .{name});
@@ -210,7 +212,10 @@ const Archive = struct {
             try Identity.init(folder.handle, stat.inode).enter(&a.ancestors, depth);
             var it = folder.iterate();
             while (try it.next(a.io)) |entry| {
-                const child = try std.mem.concat(a.alloc, u8, &.{ name, entry.name });
+                const child = if (windows and !std.mem.eql(u8, path, "."))
+                    try std.fs.path.join(a.alloc, &.{ path, entry.name })
+                else
+                    try std.mem.concat(a.alloc, u8, &.{ name, entry.name });
                 try a.add(child, depth + 1);
             }
         }
@@ -291,7 +296,7 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) !u
 
 fn want(name: Str, filters: Args) bool {
     if (filters.len == 0) return true;
-    for (filters) |filter| if (std.mem.startsWith(u8, name, filter) and (filter.len == name.len or name[filter.len] == '/')) return true;
+    for (filters) |filter| if (@import("archive.zig").selected(name, filter)) return true;
     return false;
 }
 

@@ -32,7 +32,7 @@ const Entry = struct {
         };
         if (e.info.kind == .sym_link) mode[1] = 'L';
         const bits: u32 = if (windows)
-            windowsMode(e.name, e.info.kind == .directory, e.readonly)
+            meta.windowsMode(e.name, e.info.kind == .directory, e.readonly)
         else
             e.info.permissions.toMode();
         for ("rwxrwxrwx", 0..) |c, i| {
@@ -92,7 +92,6 @@ const WindowsNames = struct {
     by_sid: std.StringHashMapUnmanaged(Str) = .empty,
 
     const Sid = *const anyopaque;
-    extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
     extern "kernel32" fn LocalFree(*anyopaque) callconv(.winapi) ?*anyopaque;
     extern "advapi32" fn GetNamedSecurityInfoW([*:0]const u16, u32, u32, *?Sid, *?Sid, ?*anyopaque, ?*anyopaque, *?*anyopaque) callconv(.winapi) u32;
     extern "advapi32" fn GetLengthSid(Sid) callconv(.winapi) u32;
@@ -118,11 +117,7 @@ const WindowsNames = struct {
         const n = win.wtf8ToWtf16Le(wide[0..win.PATH_MAX_WIDE], entry.path) catch return;
         wide[n] = 0;
         const path = wide[0..n :0].ptr;
-        const raw = GetFileAttributesW(path);
-        if (raw != std.math.maxInt(u32)) {
-            const attrs: win.FILE.ATTRIBUTE = @bitCast(raw);
-            entry.readonly = attrs.READONLY;
-        }
+        entry.readonly = meta.windowsReadOnlyW(path);
         const file_object = 1;
         const owner_and_group = 1 | 2;
         var owner: ?Sid = null;
@@ -136,16 +131,6 @@ const WindowsNames = struct {
         if (group) |sid| entry.group = try names.resolve(alloc, sid);
     }
 };
-
-fn windowsMode(name: Str, directory: bool, read_only: bool) u32 {
-    var bits: u32 = if (read_only) 0o444 else 0o666;
-    if (directory) return bits | 0o111;
-    const ext = std.fs.path.extension(name);
-    for ([_]Str{ ".exe", ".com", ".bat", ".cmd" }) |executable| {
-        if (std.ascii.eqlIgnoreCase(ext, executable)) bits |= 0o111;
-    }
-    return bits;
-}
 
 const Listing = struct {
     alloc: std.mem.Allocator,
@@ -294,9 +279,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tz: ?Str, argv: Args, out: *Io.Writ
 }
 
 test "Windows listing maps file attributes and executable suffixes" {
-    try std.testing.expectEqual(0o444, windowsMode("notes.txt", false, true));
-    try std.testing.expectEqual(0o555, windowsMode("VIEW.ExE", false, true));
-    try std.testing.expectEqual(0o666, windowsMode("view.exe.txt", false, false));
-    try std.testing.expectEqual(0o777, windowsMode("build.cmd", false, false));
-    try std.testing.expectEqual(0o777, windowsMode("folder", true, false));
+    try std.testing.expectEqual(0o444, meta.windowsMode("notes.txt", false, true));
+    try std.testing.expectEqual(0o555, meta.windowsMode("VIEW.ExE", false, true));
+    try std.testing.expectEqual(0o666, meta.windowsMode("view.exe.txt", false, false));
+    try std.testing.expectEqual(0o777, meta.windowsMode("build.cmd", false, false));
+    try std.testing.expectEqual(0o777, meta.windowsMode("folder", true, false));
 }
