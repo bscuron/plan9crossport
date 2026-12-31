@@ -255,6 +255,7 @@ are separate processes and require an installation of their own.
 | `web`, `osxvers` | Launch a browser for links or local files and report the macOS compiler flag |
 | `macargv` | Print file and URL arguments received through AppKit on macOS |
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
+| `dhcpleases` | Show active leases from local `$PLAN9/ndb/dhcp` binding files |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
 | `acme [-ar] [-l session] [-c columns] [-W size] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |

@@ -116,6 +116,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .auxclog => return @import("console.zig").clog(io, env.get("timezone"), args),
         .readcons => return @import("console.zig").readcons(io, alloc, args, out),
         .adict => return @import("adict.zig").run(io, alloc, user, env, args),
+        .dhcpleases => return @import("dhcpleases.zig").run(io, alloc, env.get("PLAN9"), env.get("timezone"), out),
         .ndbquery, .ndbipquery => return @import("ndb.zig").run(io, alloc, env.get("PLAN9"), args, out, cmd == .ndbipquery),
         .ndbmkhash => return @import("ndb.zig").mkhash(io, alloc, args),
         .ndbmkdb => return @import("ndb.zig").mkdb(io, alloc, out),

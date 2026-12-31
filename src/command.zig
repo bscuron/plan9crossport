@@ -22,6 +22,7 @@ pub const Command = enum {
     getflags,
     ramfs,
     namespace,
+    dhcpleases,
     ndbquery,
     ndbmkdb,
     ndbmkhash,

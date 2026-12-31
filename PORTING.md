@@ -186,7 +186,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/idiff.c` | 1 | Partial. Interactive merge and rc escapes. EOF cancels the merge. |
 | `src/cmd/import.c` | 1 | Partial (SSH import and export, -R remote helper, foreground only, diagnostics to stderr) |
 | `src/cmd/index` | 20 | Partial (make.index in memory. Standalone stages and intermediate files pending) |
-| `src/cmd/ip` | 50 | Pending |
+| `src/cmd/ip` | 50 | Partial (dhcpleases reads active local binding files without creating or modifying records. Concurrent daemon locking, dhcpd and remaining IP tools pending) |
 | `src/cmd/join.c` | 1 | Partial (implements documented -v, uses OpenBSD line length limit) |
 | `src/cmd/jpg` | 32 | Partial (Huffman sequential and progressive jpg with field merging, ico and toico, yuv, animated gif viewing, first frame conversion with transparency and togif output, bmp with pinned 64-bit palette offset and 16-bit row spacing, ppm, toppm, non-interlaced png and topng file conversion, X11, AppKit and Win32 viewing. jpg -F streams field pairs at source speed with one frame of read-ahead. Clean EOF after a movie succeeds instead of the pinned decoder’s final read error. Icon strip menus export images and masks, including PNG transparency. Streaming of other formats and other displays pending. The pinned png reader rejects interlaced PNG) |
 | `src/cmd/lex` | 8 | Partial (C scanner output with NFA tables, REJECT and variable trailing context. Nested context operators, legacy internals and diagnostics pending) |
