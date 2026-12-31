@@ -8,7 +8,6 @@ const fs = @import("fossil.zig");
 const vac = @import("vac.zig");
 const vt = @import("venti.zig");
 const ram = @import("ramfs.zig");
-const p = @import("ninep.zig");
 const Node = ram.Node;
 const dir: u32 = 0x80000000;
 const append: u32 = 0x40000000;
@@ -106,7 +105,7 @@ const Tx = struct {
             const node = &t.nodes[i].?;
             if (!vac.validName(node.stat.name)) return error.BadName;
             if (j != 0 and eq(node.stat.name, t.nodes[children.items[j - 1]].?.stat.name)) return error.DuplicateName;
-            try metadata.add(node.stat, index);
+            try metadata.add(node.*, index);
             if (node.isDir()) {
                 const pair = try t.folder(i, depth + 1);
                 try t.entry(&data, &index, pair.data);
@@ -120,7 +119,7 @@ const Tx = struct {
         const pair = try t.folder(0, 0);
         var metadata = Metadata{ .a = t.a, .size = t.im.header.block_size };
         defer metadata.bytes.deinit(t.a);
-        try metadata.add(t.nodes[0].?.stat, 0);
+        try metadata.add(t.nodes[0].?, 0);
         const meta = try t.source(0, metadata.bytes.items);
         var entries: [120]u8 = undefined;
         @memcpy(entries[0..40], &try pair.data.pack());
@@ -160,10 +159,11 @@ const Metadata = struct {
     count: u16 = 0,
     end: u16 = 0,
 
-    fn add(m: *Metadata, s: p.Stat, index: u32) !void {
+    fn add(m: *Metadata, node: Node, index: u32) !void {
+        const s = node.stat;
         if (s.mode & ~@as(u32, dir | append | exclusive | 0o777) != 0) return error.UnsupportedMode;
         const mode = (s.mode & 0o777) | ((s.mode & dir) >> 16) | ((s.mode & append) >> 18) | ((s.mode & exclusive) >> 16);
-        const d = vac.Dir{ .name = s.name, .uid = s.uid, .gid = s.gid, .mid = s.muid, .atime = s.atime, .mtime = s.mtime, .ctime = s.mtime, .mcount = s.qid.version, .mode = mode, .qid = s.qid.path, .index = index, .mindex = if (s.mode & dir != 0) index + 1 else fs.nil };
+        const d = vac.Dir{ .name = s.name, .uid = s.uid, .gid = s.gid, .mid = s.muid, .atime = s.atime, .mtime = s.mtime, .ctime = node.ctime orelse s.mtime, .mcount = s.qid.version, .mode = mode, .qid = s.qid.path, .index = index, .mindex = if (s.mode & dir != 0) index + 1 else fs.nil };
         var encoded = Io.Writer.Allocating.init(m.a);
         defer encoded.deinit();
         try d.pack(&encoded.writer, 9);
@@ -239,3 +239,178 @@ test "local Fossil transaction reopens nested data and retains the old root on i
     try t.expectEqual(11, try r.readAt(e, 33 * 512, &buf, &scratch));
     try t.expectEqualStrings("hello world", &buf);
 }
+
+pub const Action = struct { op: Str, args: Str };
+
+fn parseMode(raw: Str) !u32 {
+    var m: u32 = 0;
+    for (raw, 0..) |c, i| switch (c) {
+        'd' => m |= dir,
+        'a' => m |= append,
+        'l' => m |= exclusive,
+        '0'...'7' => {
+            const perm = try std.fmt.parseInt(u32, raw[i..], 8);
+            if (perm > 0o777) return error.InvalidMode;
+            return m | perm;
+        },
+        else => return error.InvalidMode,
+    };
+    return error.InvalidMode;
+}
+
+/// Writable single-epoch local images keep one shared in-memory tree. Reject
+/// archives and metadata this representation cannot preserve on a fresh save.
+pub const Editor = struct {
+    a: Alloc,
+    im: fs.Image,
+    nodes: std.ArrayList(?Node) = .empty,
+    qid: u64,
+    total: u64 = 0,
+
+    pub fn open(a: Alloc, im: fs.Image) !Editor {
+        const reader = fs.Reader{ .image = im };
+        a.free(try @import("fossilcheck.zig").owned(a, reader));
+        var e = Editor{ .a = a, .im = im, .qid = im.super.qid };
+        errdefer e.deinit();
+        const buf = try a.alloc(u8, im.header.block_size);
+        defer a.free(buf);
+        try reader.block(fs.reference(im.super.active), vt.dir_type, 1, buf);
+        const source = try fs.Entry.unpack(buf[0..40]);
+        if (source.file.size != 120 or source.snap != 0) return error.BadRoot;
+        const raw = try reader.leaf(source, 0, buf);
+        const metadata = try fs.Entry.unpack(raw[80..120]);
+        const root = try vac.Meta.init(try reader.leaf(metadata, 0, buf));
+        if (root.count != 1) return error.BadRoot;
+        _ = try e.insert(0, try root.get(0));
+        try e.visit(reader, 0, try reader.root(buf), 0);
+        const n = e.nodes.items.len;
+        try e.nodes.resize(a, n + 2048);
+        @memset(e.nodes.items[n..], null);
+        return e;
+    }
+
+    pub fn deinit(e: *Editor) void {
+        for (e.nodes.items) |*slot| if (slot.*) |*n| n.deinit(e.a);
+        e.nodes.deinit(e.a);
+    }
+    fn insert(e: *Editor, parent: usize, d: vac.Dir) !usize {
+        if (d.mode & ~@as(u32, vac.directory | (1 << 12) | (1 << 13) | 0o777) != 0 or d.qidmax != null or d.qidoffset != 0) return error.UnsupportedMode;
+        e.qid = @max(e.qid, try std.math.add(u64, d.qid, 1));
+        const m = (d.mode & 0o777) | ((d.mode & vac.directory) << 16) | ((d.mode & (1 << 12)) << 18) | ((d.mode & (1 << 13)) << 16);
+        const i = e.nodes.items.len;
+        try e.nodes.ensureUnusedCapacity(e.a, 1);
+        var n = try Node.init(e.a, parent, .{ .mode = m, .qid = .{ .path = d.qid, .version = d.mcount, .kind = @intCast(m >> 24) }, .name = d.name, .uid = d.uid, .gid = d.gid, .muid = d.mid, .mtime = d.mtime, .atime = d.atime });
+        n.ctime = d.ctime;
+        e.nodes.appendAssumeCapacity(n);
+        return i;
+    }
+    fn visit(e: *Editor, r: fs.Reader, parent: usize, pair: fs.Pair, depth: u16) anyerror!void {
+        if (depth > 256) return error.TooDeep;
+        var it = try fs.Iterator.init(e.a, &r, pair);
+        defer it.deinit();
+        while (try it.next()) |item| {
+            if (item.data.snap != 0 or item.data.archive != 0 or item.data.file.flags & vt.Entry.noarchive != 0) return error.UnsupportedSource;
+            const i = try e.insert(parent, item.dir);
+            if (item.children) |children| try e.visit(r, i, children, depth + 1) else {
+                const n = &e.nodes.items[i].?;
+                e.total += item.data.file.size;
+                if (e.total >= max_file) return error.FileTooBig;
+                try n.resize(e.a, @intCast(item.data.file.size));
+                if (try r.readAt(item.data, 0, n.data.items, it.scratch) != item.data.file.size) return error.ShortRead;
+            }
+        }
+    }
+
+    fn find(e: *Editor, parent: usize, name: Str) ?usize {
+        for (e.nodes.items[1..], 1..) |slot, i| if (slot) |n| {
+            if (n.parent == parent and eq(n.stat.name, name)) return i;
+        };
+        return null;
+    }
+    fn edit(e: *Editor, op: Str, path: Str, fields: []const Str) !void {
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        var name = parts.next() orelse return error.InvalidPath;
+        var parent: usize = 0;
+        while (parts.next()) |next| {
+            parent = e.find(parent, name) orelse return error.FileNotFound;
+            if (!e.nodes.items[parent].?.isDir()) return error.NotDir;
+            name = next;
+        }
+        if (!vac.validName(name)) return error.BadName;
+        const old = e.find(parent, name);
+        const now: u32 = @intCast(Io.Timestamp.now(e.im.disk.io, .real).toSeconds());
+        if (eq(op, "create")) {
+            if (old != null) return error.PathAlreadyExists;
+            const i = for (e.nodes.items, 0..) |slot, i| {
+                if (slot == null) break i;
+            } else return error.TooManyFiles;
+            const uid = fields[0];
+            const gid = fields[1];
+            if (!vac.validName(uid) or !vac.validName(gid) or eq(uid, "noworld")) return error.BadUser;
+            const m = try parseMode(fields[2]);
+            const qid = e.qid;
+            e.qid = try std.math.add(u64, qid, 1);
+            e.nodes.items[i] = try Node.init(e.a, parent, .{ .name = name, .uid = uid, .gid = gid, .muid = uid, .mode = m, .qid = .{ .kind = @intCast(m >> 24), .path = qid }, .mtime = now, .atime = now });
+        } else {
+            const i = old orelse return error.FileNotFound;
+            const n = &e.nodes.items[i].?;
+            if (eq(op, "remove")) {
+                for (e.nodes.items) |child| if (child) |c| {
+                    if (c.parent == i) return error.DirNotEmpty;
+                };
+                e.total -= n.data.items.len;
+                n.deinit(e.a);
+                e.nodes.items[i] = null;
+            } else {
+                if (!eq(fields[0], "-") and !eq(fields[0], name) and e.find(parent, fields[0]) != null) return error.PathAlreadyExists;
+                for (fields[0..3], [_]*Str{ &n.stat.name, &n.stat.uid, &n.stat.gid }) |value, field| {
+                    if (eq(value, "-")) continue;
+                    if (!vac.validName(value)) return error.BadName;
+                    const copy = try e.a.dupe(u8, value);
+                    e.a.free(field.*);
+                    field.* = copy;
+                }
+                if (!eq(fields[3], "-")) {
+                    const m = try parseMode(fields[3]);
+                    if ((m & dir) != (n.stat.mode & dir)) return error.InvalidMode;
+                    n.stat.mode = m;
+                    n.stat.qid.kind = @intCast(m >> 24);
+                }
+                if (!eq(fields[4], "-")) {
+                    if (n.isDir()) return error.IsDir;
+                    const len = try std.fmt.parseInt(u48, fields[4], 0);
+                    e.total = e.total - n.data.items.len + len;
+                    if (e.total >= max_file) return error.FileTooBig;
+                    try n.resize(e.a, @intCast(len));
+                    n.stat.mtime = now;
+                }
+                n.stat.qid.version +%= 1;
+                n.ctime = now;
+            }
+        }
+        const pdir = &e.nodes.items[parent].?.stat;
+        pdir.mtime = now;
+        pdir.qid.version +%= 1;
+    }
+    pub fn apply(e: *Editor, actions: []const Action) !void {
+        for (actions) |action| {
+            var words = std.mem.tokenizeAny(u8, action.args, " \t\r");
+            const path = words.next() orelse return error.MissingPath;
+            if (eq(action.op, "remove")) {
+                try e.edit("remove", path, &.{});
+                while (words.next()) |next| try e.edit("remove", next, &.{});
+                continue;
+            }
+            var fields: [5]Str = undefined;
+            const args = fields[0..if (eq(action.op, "create")) @as(usize, 3) else 5];
+            for (args) |*arg| arg.* = words.next() orelse return error.BadConfig;
+            if (words.next() != null) return error.BadConfig;
+            try e.edit(action.op, path, args);
+        }
+        if (actions.len != 0) try e.flush();
+    }
+    pub fn flush(e: *Editor) !void {
+        try save(e.a, e.im, e.nodes.items, e.qid);
+        e.im.super.qid = e.qid;
+    }
+};

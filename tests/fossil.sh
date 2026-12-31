@@ -34,6 +34,17 @@ grep -qx '/active/' out
 grep -qx '/archive/' out
 grep -qx '/snapshot/' out
 
+edit() {
+    "$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -V' "$@"
+}
+edit -c 'create /active/test adm adm d775' -c 'create /active/test/file adm adm 664'
+edit -c 'fsys main wstat /active/test/file new - - 644 9000'
+if edit -c 'create /active/lost adm adm d755' -c 'remove /active/test' 2>/dev/null; then exit 1; fi
+if "$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -rV' -c 'remove /active/test/new' 2>/dev/null; then exit 1; fi
+"$nine" fossil/flchk -f -v image >out
+grep -q 'lost=0(0.0%)' out
+grep -qx '/active/test/' out
+if grep -qx '/active/lost/' out; then exit 1; fi
 export NAMESPACE="$tmp"
 printf 'fsys main config *\nfsys main open -rV\nsrv fstest\n' | "$nine" fossil/conf -w image
 "$nine" fossil/fossil -f image &
@@ -49,4 +60,13 @@ grep -qx active out
 grep -qx archive out
 grep -qx snapshot out
 "$nine" 9p ls fstest/ >out
-test ! -s out
+grep -qx test out
+"$nine" 9p read fstest/test/new >out
+test "$(wc -c <out)" -eq 9000
+kill "$pid"
+wait "$pid" 2>/dev/null || :
+pid=
+edit -c 'remove /active/test/new /active/test'
+"$nine" fossil/flchk -f -v image >out
+grep -q 'lost=0(0.0%)' out
+if grep -qx '/active/test/' out; then exit 1; fi

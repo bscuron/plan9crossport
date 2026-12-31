@@ -25,6 +25,7 @@ pub const Node = struct {
     stat: p.Stat,
     data: std.ArrayList(u8) = .empty,
     opens: usize = 0,
+    ctime: ?u32 = null,
 
     pub fn init(a: Alloc, parent: usize, stat: p.Stat) !Node {
         var s = stat;

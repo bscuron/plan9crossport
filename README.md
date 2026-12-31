@@ -282,7 +282,7 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
-| `fossil/fossil [-Di] [-c command] [-f image]` | Serve a read-only Fossil tree over 9P from startup commands or an embedded configuration |
+| `fossil/fossil [-Di] [-c command] [-f image]` | Edit local Fossil images and serve a read-only tree over 9P |
 | `fossil/flchk [-fv] [-c cacheblocks] [-h host] image` | Check epochs, labels, references and directories, reporting unreachable blocks |
 | `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
 | `fossil/flfmt [-y] [-b blocksize] [-l label] [-h host] [-v score] image` | Format a pre-sized regular file as a new Fossil filesystem |
@@ -330,6 +330,22 @@ configuration sector in place without creating a backup.
 `fossil/flchk` runs read-only. Pass `-v` to print directory names and
 `-f` to skip fetching Venti blocks. The checker stops on invalid block
 links, and directory checks require accessible metadata.
+
+For offline edits, open a local image with `fsys main open -V` and use
+`create path uid gid perm`, `remove path ...` or
+`wstat path name uid gid mode length` in subsequent `-c` commands.
+Use `d755` for a directory, `644` for a regular file, and `-` for
+unchanged fields in `wstat`. The commands are staged together. The writer
+takes an exclusive lock on a regular file, stores a fresh tree in free
+blocks and syncs its labels before publishing the root source. It then
+frees superseded blocks. Interrupted updates may leave unreachable blocks.
+Use a backup and check with `fossil/flchk` after an interruption.
+
+Writes require a single epoch, no archived or remote data, enough free
+space for a second copy of the active tree, and less than 512 MiB of
+in-memory file contents. The editor accepts standard files and directories,
+including append and exclusive flags. It reserves 2048 additional entries
+per session.
 
 For a local read-only Fossil service, start the foreground server with
 `9 fossil/fossil -c 'fsys main config image' -c 'fsys main open -rV' -c 'srv store'`.
