@@ -64,3 +64,17 @@ with tempfile.TemporaryDirectory() as directory:
                  b"\xc0\xc1\n\xed\xa0\x80\n\xff\n", b"tail\x80\ntail\xff\n"):
         check("comm", "-", "empty", data=data)
         check("uniq", "-c", data=data)
+
+    # Two input blocks precede this difference in line number mode.
+    for name, suffix in (("a", b"\n"), ("b", b"x")):
+        Path(directory, name).write_bytes(b"word\n" * 26500 + suffix)
+    for mode in ("-l", "-L", "-sl", "--"):
+        check("cmp", mode, "a", "b")
+        check("cmp", mode, "rows", ".")
+        check("cmp", mode, ".", ".")
+        check("cmp", mode, "empty", ".")
+        check("cmp", mode, "rows/subfile", "empty")
+    for offset in ("010", "0x2", "\v3", "-+1", "-1", "9223372036854775807",
+                   "18446744073709551616"):
+        check("cmp", "-L", "numbers", "rows", offset)
+        check("cmp", "-L", "numbers", "rows", "1", offset)

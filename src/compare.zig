@@ -43,18 +43,21 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
         };
         owned[i] = true;
     }
+    var overflow: [2]bool = @splat(false);
     if (cmd == .cmp) {
         for (args[2..], 0..) |offset, i| {
             if (i >= 2) return usage(cmd);
-            const digits = std.mem.trimStart(u8, offset, " \t\r\n");
-            const negative = std.mem.startsWith(u8, digits, "-");
-            const n = @import("filesystem.zig").number64(digits[@intFromBool(negative)..], 0);
-            if (negative and n != 0) {
+            const n = @import("strtol.zig").atol(offset);
+            if (n < 0) {
                 if (!silent) std.debug.print("cmp: seek by offset{d}: Invalid argument\n", .{i + 1});
                 return 1;
             }
-            io.vtable.fileSeekTo(io.userdata, files[i], @min(std.math.maxInt(i64), n)) catch |err| {
-                if (!silent) std.debug.print("cmp: seek by offset{d}: {s}\n", .{ i + 1, @errorName(err) });
+            // cmp.c reads 64 KiB after seeking. If the resulting end
+            // offset would overflow off_t, model the failed read without
+            // issuing a system call with an unrepresentable range.
+            overflow[i] = n > std.math.maxInt(i64) - 65536;
+            io.vtable.fileSeekTo(io.userdata, files[i], if (overflow[i]) 0 else @intCast(n)) catch |err| {
+                if (!silent) std.debug.print("cmp: seek by offset{d}: {s}\n", .{ i + 1, if (err == error.Unseekable) "Illegal seek" else @import("metadata.zig").errorText(err) });
                 return 1;
             };
         }
@@ -63,36 +66,41 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
     var a = files[0].readerStreaming(io, &buffers[0]);
     var b = files[1].readerStreaming(io, &buffers[1]);
     if (cmd == .comm) return merge(&a.interface, &b.interface, flags, out);
-    return compare(&a.interface, &b.interface, args, flags, out) catch |err| {
-        if (!silent) std.debug.print("cmp: {s}\n", .{@errorName(err)});
-        return 1;
-    };
+    const left = if (overflow[0]) null else &a.interface;
+    const right = if (overflow[1]) null else &b.interface;
+    return compare(left, right, args, flags, out);
 }
 
-fn chunk(reader: *Io.Reader) !Str {
-    return reader.peekGreedy(1) catch |err| switch (err) {
-        error.EndOfStream => "",
-        else => return err,
+// cmp.c compares the signed read lengths, including -1 on failure.
+// A failed read is shorter than a successful read at EOF.
+fn chunk(input: ?*Io.Reader) isize {
+    const reader = input orelse return -1;
+    const bytes = reader.peekGreedy(1) catch |err| switch (err) {
+        error.EndOfStream => return 0,
+        error.ReadFailed => return -1,
     };
+    return @intCast(bytes.len);
 }
 
-fn compare(a: *Io.Reader, b: *Io.Reader, paths: Args, flags: [3]bool, out: *Io.Writer) !u8 {
+fn compare(a: ?*Io.Reader, b: ?*Io.Reader, paths: Args, flags: [3]bool, out: *Io.Writer) !u8 {
     const list, const silent, const lines = flags;
     var pos: u64 = 1;
     var line: u64 = 1;
     while (true) {
-        const x = try chunk(a);
-        const y = try chunk(b);
-        const n = @min(x.len, y.len);
-        if (n == 0) {
+        const nx = chunk(a);
+        const ny = chunk(b);
+        if (nx <= 0 or ny <= 0) {
             // Upstream -l succeeds for equal lengths even if bytes differed.
-            if (x.len == y.len) return 0;
-            if (!silent) try out.print("EOF on {s}\n", .{paths[@intFromBool(y.len == 0)]});
+            if (nx == ny) return 0;
+            if (!silent) try out.print("EOF on {s}\n", .{paths[@intFromBool(ny < nx)]});
             return 1;
         }
-        if (!std.mem.eql(u8, x[0..n], y[0..n])) {
+        const n: usize = @intCast(@min(nx, ny));
+        const x = a.?.buffered()[0..n];
+        const y = b.?.buffered()[0..n];
+        if (!std.mem.eql(u8, x, y)) {
             if (silent) return 1;
-            for (x[0..n], y[0..n], 0..) |left, right, i| {
+            for (x, y, 0..) |left, right, i| {
                 if (left == right) continue;
                 if (list) {
                     try out.print("{d:>6} 0x{x:0>2} 0x{x:0>2}\n", .{ pos + i, left, right });
@@ -104,9 +112,9 @@ fn compare(a: *Io.Reader, b: *Io.Reader, paths: Args, flags: [3]bool, out: *Io.W
                 }
             }
         }
-        if (lines and !list) line += std.mem.countScalar(u8, x[0..n], '\n');
-        a.toss(n);
-        b.toss(n);
+        if (lines and !list) line += std.mem.countScalar(u8, x, '\n');
+        a.?.toss(n);
+        b.?.toss(n);
         pos += n;
     }
 }
@@ -176,4 +184,15 @@ test "comm preserves duplicate rows, column indentation and record boundaries" {
     var out = Io.Writer.fixed(&buf);
     try std.testing.expectEqual(0, try merge(&a, &b, .{ false, false, false }, &out));
     try std.testing.expectEqualStrings("\t\ta\na\n\tb\n\t\tc\n\td\n", out.buffered());
+}
+
+test "cmp distinguishes a failed read from EOF" {
+    var empty = Io.Reader.fixed("");
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const flags: [3]bool = @splat(false);
+    try std.testing.expectEqual(0, try compare(null, null, &.{ "a", "b" }, flags, &out));
+    try std.testing.expectEqual(1, try compare(null, &empty, &.{ "a", "b" }, flags, &out));
+    try std.testing.expectEqual(1, try compare(&empty, null, &.{ "a", "b" }, flags, &out));
+    try std.testing.expectEqualStrings("EOF on a\nEOF on b\n", out.buffered());
 }
