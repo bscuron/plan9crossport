@@ -6,6 +6,7 @@ const Str = []const u8;
 const Args = []const [:0]const u8;
 const plain = "text/plain";
 const octet = "application/octet-stream";
+const sample_size = 6000;
 const Result = struct { Str, Str };
 
 fn starts(data: Str, prefix: Str) bool {
@@ -241,9 +242,14 @@ fn picture(data: Str, length: u64) ?Str {
     const row = (xy[2] * depth + 7) / 8 - xy[0] * depth / 8;
     const len = 60 +| row *| (xy[3] - xy[1]);
     if (length < len +| 12) return if (old) "old plan 9 image" else "plan 9 image";
-    if (len +| 36 <= data.len) for (0..3) |i| {
-        _ = imageNumber(data[@as(usize, @intCast(len)) + i * 12 ..]) orelse return null;
-    };
+    // The reference assumes a subfont if the pixels extend beyond its
+    // sample buffer. Within that buffer all three fields must be present.
+    if (len +| 36 <= sample_size + 1) {
+        if (len + 36 > data.len) return null;
+        for (0..3) |i| {
+            _ = imageNumber(data[@as(usize, @intCast(len)) + i * 12 ..]) orelse return null;
+        }
+    }
     return if (old) "old subfont file" else "subfont file";
 }
 
@@ -330,7 +336,7 @@ pub fn run(io: Io, _: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
         };
         defer if (args.len != 0) input.close(io);
         const length = input.length(io) catch 0;
-        var data: [6000]u8 = undefined;
+        var data: [sample_size]u8 = undefined;
         const n = input.readStreaming(io, &.{&data}) catch |err| switch (err) {
             error.EndOfStream => 0,
             else => {
@@ -359,7 +365,21 @@ test "classify file input without opening a path" {
 
 /// Return the MIME type detected from an in-memory file prefix.
 pub fn mimeType(io: Io, path: Str, data: Str, buf: []u8) !Str {
-    const prefix = data[0..@min(data.len, 6000)];
+    const prefix = data[0..@min(data.len, sample_size)];
     const stats = Stats.init(prefix);
     return (try identify(io, path, data.len, prefix, &stats, buf))[1];
+}
+
+test "Plan 9 subfonts need all three fields when their header fits the sample" {
+    const t = std.testing;
+    const image = "         k8           0           0           8           1 12345678";
+    const font_data = image ++ "          1          12          10 ";
+    try t.expectEqualStrings("plan 9 image", picture(image, image.len).?);
+    for (12..36) |n| {
+        const truncated = font_data[0 .. image.len + n];
+        try t.expect(picture(truncated, truncated.len) == null);
+    }
+    try t.expectEqualStrings("subfont file", picture(font_data, font_data.len).?);
+    const big = "         k8           0           0          80          80 ";
+    try t.expectEqualStrings("subfont file", picture(big, 6500).?);
 }

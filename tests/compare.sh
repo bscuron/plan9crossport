@@ -276,6 +276,14 @@ compare file
 compare file -m
 compare file src src/main.zig README.md tests/compare.sh "$tmp/input"
 compare file -m src src/main.zig README.md tests/compare.sh "$tmp/input"
+printf '%11s %11d %11d %11d %11d ' k8 0 0 8 1 > "$tmp/created"
+printf '12345678%11d ' 1 >> "$tmp/created"
+compare file "$tmp/created"
+compare file -m "$tmp/created"
+printf '%11d %11d ' 12 10 >> "$tmp/created"
+compare file "$tmp/created"
+compare file -m "$tmp/created"
+rm "$tmp/created"
 compare ls -dsmqF src README.md
 compare ls -lr src
 compare ls -p src/main.zig tests/compare.sh

@@ -166,7 +166,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/eqn` | 26 | Partial (inline and display expressions, fractions, scripts, radicals. Matrices, accents, limits, sizing and device tuning pending) |
 | `src/cmd/faces` | 7 | Partial (dblook, 48-pixel face loading, offscreen contact sheets, X11, AppKit and Win32 browsing, history and showmail. Live seemail events and resizing pending) |
 | `src/cmd/factor.c` | 1 | Pending |
-| `src/cmd/file.c` | 1 | Partial (host device types and rare headers need further checks) |
+| `src/cmd/file.c` | 1 | Partial (regular-file and MIME classification, Plan 9 subfont validation and 106 header fixtures compared with upstream. Special device validation pending) |
 | `src/cmd/fmt.c` | 1 | Partial |
 | `src/cmd/fontsrv` | 9 | Partial (installed bitmap fonts, scaled 32-rune subfonts, -p dumps and 9P service. X11 PCF and named TrueType collection discovery, single-dictionary CFF1 Type 2 outlines. CID fonts, CFF2, hinting and native mounts pending) |
 | `src/cmd/fortune.c` | 1 | Partial (reservoir sampling without the index cache) |
