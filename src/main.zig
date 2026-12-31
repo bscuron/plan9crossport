@@ -194,7 +194,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .psdownload, .psfonts => return @import("psdownload.zig").run(io, alloc, env.get("PLAN9"), args, cmd == .psfonts, out),
         .grap => return @import("grap.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .graph => return @import("graph.zig").run(io, alloc, args, out),
-        .hoc => return @import("hoc.zig").run(io, alloc, args, out),
+        .hoc => return @import("hoc.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
         .bc => return @import("bc.zig").run(io, alloc, env, args, out),
         .map => return @import("map/map.zig").wrapper(io, alloc, env, args, out),
         .mapdemo => return @import("mapdemo.zig").run(io, alloc, env, args, out),
