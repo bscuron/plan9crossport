@@ -177,6 +177,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .crop => return @import("crop.zig").run(io, alloc, args, out),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
         .ppm => return @import("ppm.zig").ppm(io, alloc, args, out),
+        .topng => return @import("png.zig").topng(io, alloc, args, out),
         .resample => return @import("resample.zig").run(io, alloc, args, out),
         .nobs => {
             const sed_args = try alloc.alloc([:0]const u8, args.len + 1);
