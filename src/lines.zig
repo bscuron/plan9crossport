@@ -63,6 +63,20 @@ fn readLines(in: *Io.Reader, out: *Io.Writer, limit: ?*u32) !bool {
     }
 }
 
+// lib9 atoi parses a signed long with strtol(..., 0), then narrows to
+// int. A nonpositive count never enters either of uniq's skip loops.
+fn lineCount(text: []const u8) u32 {
+    var digits = std.mem.trimStart(u8, text, &std.ascii.whitespace);
+    const negative = std.mem.startsWith(u8, digits, "-");
+    if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
+    if (digits.len == 0 or !std.ascii.isDigit(digits[0])) return 0;
+    const n = @import("filesystem.zig").number64(digits, 0);
+    const limit: u64 = @as(u64, std.math.maxInt(i64)) + @as(u64, @intFromBool(negative));
+    const magnitude: u32 = @truncate(@min(n, limit));
+    const count: i32 = @bitCast(if (negative) 0 -% magnitude else magnitude);
+    return @intCast(@max(0, count));
+}
+
 const Options = struct {
     fields: usize = 0,
     letters: usize = 0,
@@ -95,9 +109,9 @@ pub fn uniq(io: Io, argv: Args, out: *Io.Writer) !u8 {
     while (args.len > 0) : (args = args[1..]) {
         const arg = args[0];
         switch (arg[0]) {
-            '+' => opts.letters = number(arg[1..], 10),
+            '+' => opts.letters = lineCount(arg[1..]),
             '-' => if (std.ascii.isDigit(arg[1])) {
-                opts.fields = number(arg[1..], 10);
+                opts.fields = lineCount(arg[1..]);
             } else {
                 opts.mode = arg[1];
             },
@@ -125,10 +139,9 @@ fn groups(in: *Io.Reader, out: *Io.Writer, opts: Options) !u8 {
     var count: usize = 0;
     while (true) {
         var record = Io.Writer.fixed(&buffers[index]);
-        const len = in.streamDelimiterEnding(&record, '\n') catch |err| switch (err) {
-            error.WriteFailed => break,
-            else => return err,
-        };
+        // Brdline ends input both on read failure and when a record
+        // fills the buffer without a delimiter.
+        const len = in.streamDelimiterEnding(&record, '\n') catch break;
         // Brdline only returns complete records.
         if (in.seek == in.end or len >= 8192) break;
         in.toss(1);
@@ -152,6 +165,17 @@ fn groups(in: *Io.Reader, out: *Io.Writer, opts: Options) !u8 {
     }
     if (count != 0) try opts.emit(out, first, count);
     return 0;
+}
+
+test "lib9 counts accept numeric prefixes and narrow to signed int" {
+    const t = std.testing;
+    try t.expectEqual(8, lineCount("010"));
+    try t.expectEqual(0, lineCount("09"));
+    try t.expectEqual(2, lineCount("\x0b+0x2suffix"));
+    try t.expectEqual(0, lineCount("2147483648"));
+    try t.expectEqual(1, lineCount("4294967297"));
+    try t.expectEqual(0, lineCount("18446744073709551616"));
+    try t.expectEqual(0, lineCount("-1"));
 }
 
 test "uniq retains first spelling and ignores incomplete records" {

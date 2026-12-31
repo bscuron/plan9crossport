@@ -1,0 +1,43 @@
+"""Compare Plan 9 line commands with both the dispatcher and command aliases."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin"
+nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
+
+
+def check(command, *args, data=b""):
+    def run(*cmd):
+        p = subprocess.run([*cmd, *args], input=data, capture_output=True,
+                           cwd=directory, timeout=10)
+        return p.returncode, p.stdout, p.stderr
+
+    expected = run(reference / command)
+    for invocation in ((nine, command), (nine.with_name(command),)):
+        actual = run(*invocation)
+        if expected != actual:
+            raise AssertionError((invocation, args, len(data), expected[0],
+                                  actual[0], expected[1][:120], actual[1][:120],
+                                  expected[2], actual[2]))
+
+
+with tempfile.TemporaryDirectory() as directory:
+    records = b"a blue\nb blue\nc green\nc green\nc greens\nlast"
+    Path(directory, "rows").write_bytes(records)
+    for count in ("0", "1", "09", "010", "0x1", "1x", "4294967297"):
+        check("uniq", "-c", "-" + count, "rows")
+        check("uniq", "-c", "+" + count, data=records)
+    for flag in ("+", "+\v1", "+-1", "+2147483648", "+99999999999999999999"):
+        check("uniq", "-c", flag, data=records)
+    for mode in ("-", "-c", "-d", "-s", "-u"):
+        check("uniq", mode, data=b"a\na\x00hidden\nb\nbc\nbd\nd\nd\npartial")
+        check("uniq", "-d", mode, "-1", "+1", "rows")
+    for size in (7997, 7998, 8191, 8192, 9000):
+        check("uniq", "-c", data=b"a\nb\n" + b"x" * size + b"\nc\n")
+        check("uniq", "-c", data=b"a\nb\n" + b"x" * size)
+    check("uniq", ".")
+    check("uniq", "missing")
+    check("uniq", "rows", "extra")
