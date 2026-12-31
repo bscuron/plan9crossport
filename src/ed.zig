@@ -22,14 +22,27 @@ fn digits(s: *Str) ?usize {
     return n;
 }
 
-fn delimited(s: *Str, delim: u8) Str {
+fn delimiter(s: *Str) !Str {
+    const r = utf.decode(s.*) orelse return error.Syntax;
+    const d = s.*[0..r.width];
+    s.* = s.*[r.width..];
+    return d;
+}
+fn delimited(s: *Str, delim: Str) Str {
     const text = s.*;
-    var n: usize = 0;
-    while (n < text.len and text[n] != delim) : (n += 1) {
-        if (text[n] == '\\' and n + 1 < text.len) n += 1;
+    while (s.len != 0 and !std.mem.startsWith(u8, s.*, delim)) {
+        _ = take(s, '\\');
+        if (utf.decode(s.*)) |r| s.* = s.*[r.width..];
     }
-    s.* = text[n..];
-    return text[0..n];
+    return text[0 .. text.len - s.len];
+}
+fn takeDelimiter(s: *Str, d: Str) bool {
+    if (!std.mem.startsWith(u8, s.*, d)) return false;
+    s.* = s.*[d.len..];
+    return true;
+}
+fn validSuffix(s: Str) bool {
+    return s.len == 0 or (s.len == 1 and std.mem.findScalar(u8, "pln", s[0]) != null);
 }
 
 fn readLine(a: Allocator, r: *Io.Reader) !?Str {
@@ -94,6 +107,8 @@ const Editor = struct {
     page: usize = 20,
     browse_mode: u8 = 'p',
     quitting: bool = false,
+    seekable: bool = false,
+    failed_path: Str = "",
 
     fn make(e: *Editor, text: Str) Line {
         e.counter += 1;
@@ -147,9 +162,9 @@ const Editor = struct {
         if (first <= 1 and last == e.lines.items.len) e.changed = false;
     }
 
-    fn compile(e: *Editor, s: *Str, delim: u8) !void {
+    fn compile(e: *Editor, s: *Str, delim: Str) !void {
         const pattern = delimited(s, delim);
-        _ = take(s, delim);
+        _ = takeDelimiter(s, delim);
         if (pattern.len > 0) {
             const re = try regexp.compile(e.gpa, pattern, .{});
             if (e.re) |*old| old.deinit();
@@ -175,7 +190,7 @@ const Editor = struct {
         } else if (s.len > 0 and (s.*[0] == '/' or s.*[0] == '?')) {
             const delim = s.*[0];
             s.* = s.*[1..];
-            try e.compile(s, delim);
+            try e.compile(s, if (delim == '/') "/" else "?");
             for (0..len) |_| {
                 addr = if (delim == '/') if (addr == len) 1 else addr + 1 else if (addr <= 1) len else addr - 1;
                 if (try e.re.?.find(e.lines.items[addr - 1].text, 0) != null) break;
@@ -190,14 +205,15 @@ const Editor = struct {
     }
 
     fn substitute(e: *Editor, s: *Str, first: usize, last: usize, global_cmd: bool) !bool {
-        const nth = digits(s) orelse 1;
+        const nth = @max(1, digits(s) orelse 1);
         if (s.len == 0) return error.Syntax;
-        const delim = s.*[0];
-        s.* = s.*[1..];
+        const delim = try delimiter(s);
+        if (delim[0] == ' ') return error.Syntax;
         try e.compile(s, delim);
         const replacement = delimited(s, delim);
-        const print_after = !take(s, delim);
+        const print_after = !takeDelimiter(s, delim);
         const all = take(s, 'g');
+        if (!validSuffix(s.*)) return error.Syntax;
         var changed = false;
         var offset: usize = 0;
         for (first - 1..last) |original| {
@@ -271,12 +287,15 @@ const Editor = struct {
             last = len;
         }
         if (first == 0 and std.mem.findScalar(u8, "cdjklnpmPstux", op) != null) return error.Address;
+        if (given and std.mem.findScalar(u8, "eEfqQ!", op) != null) return error.Address;
+        if (std.mem.findScalar(u8, "aciudjplnPqQ=", op) != null and !validSuffix(s)) return error.Syntax;
         var suffix: u8 = 0;
         switch (op) {
-            'p', 'P', 'l', 'n' => return e.print(first, last, op),
+            'p', 'P', 'l', 'n' => return e.print(first, last, if (s.len != 0 and s[0] != 'p') s[0] else op),
             '=' => try e.out.print("{d}\n", .{last}),
             'a', 'i', 'c' => {
-                const start = if (op == 'a') last else first -| 1;
+                if (op == 'i' and given and first == 0) return error.Address;
+                const start = if (op == 'a') last else if (op == 'i') last -| 1 else first -| 1;
                 var new: std.ArrayList(Line) = .empty;
                 while (try readLine(e.a, input)) |line| {
                     if (std.mem.eql(u8, line, ".")) break;
@@ -308,12 +327,16 @@ const Editor = struct {
             'b' => {
                 const back = take(&s, '-');
                 _ = take(&s, '+');
-                if (digits(&s)) |n| e.page = n;
+                if (digits(&s)) |n| if (n > 0) {
+                    e.page = n;
+                };
+                if (!validSuffix(s)) return error.Syntax;
                 if (s.len > 0) e.browse_mode = s[0];
                 return e.print(if (back) @max(1, last -| e.page) else last, if (back) last else @min(len, last +| e.page), e.browse_mode);
             },
             't', 'm' => {
                 var dest = try e.address(&s) orelse return error.Address;
+                if (!validSuffix(s)) return error.Syntax;
                 const copy = try e.a.dupe(Line, e.lines.items[first - 1 .. last]);
                 if (op == 'm') {
                     if (dest >= first and dest <= last) return error.Address;
@@ -338,8 +361,7 @@ const Editor = struct {
             },
             'g', 'v' => {
                 if (global_cmd or s.len == 0) return error.Syntax;
-                const delim = s[0];
-                s = s[1..];
+                const delim = try delimiter(&s);
                 try e.compile(&s, delim);
                 for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
                 const script = if (s.len == 0) "p" else s;
@@ -379,7 +401,11 @@ const Editor = struct {
                 if (op == 'w' or op == 'W') {
                     try e.writeFile(path, first, last, op == 'W');
                     if (quit_mode != 0) try e.quit(quit_mode == 'Q');
-                } else try e.readFile(path, last);
+                } else e.readFile(path, last) catch |err| {
+                    if (err == error.OutOfMemory or err == error.WriteFailed) return err;
+                    e.failed_path = path;
+                    return error.OpenFailed;
+                };
                 return;
             },
             'q', 'Q' => return e.quit(op == 'Q'),
@@ -417,7 +443,14 @@ const Editor = struct {
             }
             e.command(s, input, false) catch |err| {
                 if (err == error.WriteFailed or err == error.OutOfMemory) return err;
-                try e.out.writeAll("?\n");
+                try e.out.print("?{s}\n", .{e.failed_path});
+                e.failed_path = "";
+                // The original error handler seeks stdin to its end. This
+                // terminates command files but leaves interactive pipes open.
+                if (e.seekable) {
+                    if (e.verbose and e.changed and e.lines.items.len > 0) try e.out.writeAll("?\n");
+                    break;
+                }
             };
         }
         try e.out.flush();
@@ -443,9 +476,13 @@ pub fn run(io: Io, gpa: Allocator, env: *const Env, argv: []const [:0]const u8, 
     }
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
+    e.seekable = if (Io.File.stdin().stat(io)) |st| st.kind == .file else |_| false;
     if (e.out != out) try e.command("a", &input.interface, false) else if (args.len > 0) {
         e.saved = args[0];
-        e.readFile(e.saved, 0) catch try e.out.print("?{s}\n", .{e.saved});
+        e.readFile(e.saved, 0) catch {
+            try e.out.print("?{s}\n", .{e.saved});
+            if (e.seekable) return 0;
+        };
     }
     try e.execute(&input.interface);
     return 0;

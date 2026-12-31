@@ -915,3 +915,11 @@ compare sed 's//x/'
 compare sed '0p'
 compare sed '{'
 compare sed '}'
+printf 'a\nabc\ndef\n.\n1s✓a✓x✓p\ng✓b✓n\nQ\n' > "$tmp/input"
+compare ed
+printf 'a\naa\nbb\n.\n1pn\n2np\n1=n\n1s/a/b/zz\n,p\n1q\n1f\nQ\n' > "$tmp/input"
+compare ed
+printf 'a\na\nb\n.\n1,2i\ne\n.\n,n\nQ\n' > "$tmp/input"
+compare ed
+printf 'e %s\nf\nr %s\nQ\n' "$tmp/not-there" "$tmp/not-either" > "$tmp/input"
+compare ed
