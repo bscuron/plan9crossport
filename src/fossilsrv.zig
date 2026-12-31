@@ -25,6 +25,7 @@ const Settings = struct {
     opened: bool = false,
     readonly: bool = false,
     a: Alloc = undefined,
+    zone: ?Str = null,
     edits: std.ArrayList(writes.Action) = .empty,
     cache: usize = 1000,
     export_path: ?Str = null,
@@ -47,18 +48,13 @@ const Settings = struct {
             o.volume = volume;
             break :blk words.next() orelse return;
         } else first;
-        if (eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
+        if (eq(cmd, "snap") or eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
             if (!o.opened or o.readonly) return error.ReadOnly;
-            try o.edits.append(o.a, .{ .op = cmd, .args = words.rest() });
+            try o.edits.append(o.a, .{ .op = cmd, .args = words.rest(), .zone = o.zone });
             return;
         }
         if (eq(cmd, "vac") or eq(cmd, "check")) {
             if (!o.opened) return error.MissingPath;
-            if (eq(cmd, "create") or eq(cmd, "remove") or eq(cmd, "wstat")) {
-                if (!o.opened or o.readonly) return error.ReadOnly;
-                try o.edits.append(o.a, .{ .op = cmd, .args = words.rest() });
-                return;
-            }
             if (eq(cmd, "vac")) o.export_path = words.next() orelse return error.MissingPath else o.check = true;
             if (words.next() != null) return error.BadConfig;
             return;
@@ -150,7 +146,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     defer arena.deinit();
     const alloc = arena.allocator();
     var args = argv;
-    var o = Settings{ .a = alloc, .host = env.get("venti") };
+    var o = Settings{ .a = alloc, .host = env.get("venti"), .zone = env.get("timezone") };
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];

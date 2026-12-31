@@ -125,17 +125,17 @@ const Checker = struct {
                 const path = try std.fmt.allocPrint(c.a, "{s}/{s}", .{ prefix, item.dir.name });
                 defer c.a.free(path);
                 if (c.verbose) try c.out.print("{s}/\n", .{path});
-                try c.visit(children, path, depth + 1);
+                if (item.dir.mode & fs.snapshot_bit == 0) try c.visit(children, path, depth + 1);
             }
         }
     }
 };
 
-/// Validate ownership before a local copy-on-write transaction. Closed,
-/// shared and archived blocks need epoch-aware reclamation.
+/// Mark active blocks with 1 and closed historical blocks with 2.
+/// Reject shared or archived epochs that cannot be reclaimed this way.
 pub fn owned(a: Alloc, r: fs.Reader) ![]u8 {
     const im = &r.image;
-    if (im.super.high != im.super.low or im.super.current != fs.nil or im.super.next != fs.nil) return error.EpochHistory;
+    if (im.super.current != fs.nil or im.super.next != fs.nil) return error.EpochHistory;
     const seen = try a.alloc(u8, im.header.count());
     errdefer a.free(seen);
     @memset(seen, 0);
@@ -146,8 +146,8 @@ pub fn owned(a: Alloc, r: fs.Reader) ![]u8 {
     for (seen, 0..) |*mark, i| {
         const label = try im.label(@intCast(i));
         if (label.state == 0 and mark.* == 0) continue;
-        if (mark.* == 0 or label.state != fs.Label.allocated or label.epoch != im.super.high) return error.UnsupportedLabel;
-        mark.* = 1;
+        if (mark.* == 0) return error.UnsupportedLabel;
+        if (label.epoch == im.super.high and label.state == fs.Label.allocated) mark.* = 1 else if (label.epoch < im.super.high and label.state == fs.Label.allocated | fs.Label.closed and label.close == label.epoch + 1) mark.* = 2 else return error.UnsupportedLabel;
     }
     return seen;
 }

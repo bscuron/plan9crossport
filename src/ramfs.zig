@@ -26,6 +26,7 @@ pub const Node = struct {
     data: std.ArrayList(u8) = .empty,
     opens: usize = 0,
     ctime: ?u32 = null,
+    readonly: bool = false,
 
     pub fn init(a: Alloc, parent: usize, stat: p.Stat) !Node {
         var s = stat;
@@ -191,7 +192,7 @@ const Server = struct {
         if (f.mode != null) n.opens -= 1;
         if (!remove and (f.mode orelse 0) & 64 == 0) return null;
         const parent = &s.nodes[n.parent].?;
-        if (s.image != null or f.index == 0 or !parent.permits(f.user, 2)) return denied;
+        if (s.image != null or n.readonly or parent.readonly or f.index == 0 or !parent.permits(f.user, 2)) return denied;
         if (n.isDir()) for (s.nodes) |node| if (node) |other| {
             if (other.parent == f.index) return "directory not empty";
         };
@@ -229,7 +230,7 @@ const Server = struct {
     fn create(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node, now: u32) !?Str {
         if (f.mode != null) return opened;
         if (!n.isDir()) return "not a directory";
-        if (!n.permits(f.user, 2)) return denied;
+        if (n.readonly or !n.permits(f.user, 2)) return denied;
         if (s.backend != null) {
             if (!@import("vac.zig").validName(t.name) or t.name.len > 255) return "illegal name";
             if (t.perm & ~@as(u32, dir | append | exclusive | 0o777) != 0 or (t.perm & dir != 0 and t.mode & 3 != 0)) return denied;
@@ -269,6 +270,7 @@ const Server = struct {
             n.opens += 1;
             return null;
         }
+        if (n.readonly and (t.mode & (16 | 64) != 0 or t.mode & 3 == 1 or t.mode & 3 == 2)) return denied;
         if (n.stat.mode & exclusive != 0 and n.opens > 0) return "exclusive use file already open";
         if (n.isDir()) {
             if (t.mode != 0) return denied;
@@ -321,6 +323,7 @@ const Server = struct {
         r.data = s.scratch[0..used];
     }
     fn wstat(s: *Server, t: *const Msg, f: *Fid, n: *Node, now: u32) !?Str {
+        if (n.readonly) return denied;
         const changes = p.Stat.decode(t.stat) catch return "bad stat";
         const parent = &s.nodes[n.parent].?;
         const resize = changes.length != std.math.maxInt(u64) and changes.length != n.stat.length;
@@ -444,6 +447,7 @@ const Server = struct {
             .Topen => return s.open(t, r, f, n),
             .Tread => s.read(t, r, f, n, now),
             .Twrite => {
+                if (n.readonly) return denied;
                 if (n.isDir()) return "file is a directory";
                 const off = if (n.stat.mode & append != 0) n.stat.length else t.offset;
                 if (!s.canResize(n, off +| t.data.len)) return "write too big";

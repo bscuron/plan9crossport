@@ -1,4 +1,4 @@
-// Local single-epoch Fossil transactions. Build replacement blocks in free
+// Local Fossil transactions. Build replacement blocks in free
 // space and sync their labels before switching the active root source.
 const std = @import("std");
 const Io = std.Io;
@@ -18,6 +18,8 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
+const snapshot_bit = fs.snapshot_bit;
+const Snapshots = std.AutoHashMapUnmanaged(usize, fs.Pair);
 const Block = struct { addr: u32, label: fs.Label };
 const Tx = struct {
     a: Alloc,
@@ -27,6 +29,7 @@ const Tx = struct {
     pending: []u8,
     before: []const ?fs.Entry,
     after: []?fs.Entry,
+    snapshots: Snapshots = .empty,
     next: u32 = 0,
     blocks: std.ArrayList(Block) = .empty,
     buf: []u8,
@@ -130,9 +133,10 @@ const Tx = struct {
             const node = &t.nodes[i].?;
             if (!vac.validName(node.stat.name)) return error.BadName;
             if (j != 0 and eq(node.stat.name, t.nodes[children.items[j - 1]].?.stat.name)) return error.DuplicateName;
-            try metadata.add(node.*, index);
+            const snapshot = t.snapshots.get(i);
+            try metadata.add(node.*, index, snapshot);
             if (node.isDir()) {
-                const pair = try t.folder(i, depth + 1);
+                const pair = snapshot orelse try t.folder(i, depth + 1);
                 try t.entry(&data, &index, pair.data);
                 try t.entry(&data, &index, pair.metadata);
             } else {
@@ -148,7 +152,7 @@ const Tx = struct {
         const pair = try t.folder(0, 0);
         var metadata = Metadata{ .a = t.a, .size = t.im.header.block_size };
         defer metadata.bytes.deinit(t.a);
-        try metadata.add(t.nodes[0].?, 0);
+        try metadata.add(t.nodes[0].?, 0, null);
         const meta = try t.source(0, metadata.bytes.items);
         var entries: [120]u8 = undefined;
         @memcpy(entries[0..40], &try pair.data.pack());
@@ -188,11 +192,16 @@ const Metadata = struct {
     count: u16 = 0,
     end: u16 = 0,
 
-    fn add(m: *Metadata, node: Node, index: u32) !void {
+    fn add(m: *Metadata, node: Node, index: u32, snapshot: ?fs.Pair) !void {
         const s = node.stat;
         if (s.mode & ~@as(u32, dir | append | exclusive | 0o777) != 0) return error.UnsupportedMode;
         const mode = (s.mode & 0o777) | ((s.mode & dir) >> 16) | ((s.mode & append) >> 18) | ((s.mode & exclusive) >> 16);
-        const d = vac.Dir{ .name = s.name, .uid = s.uid, .gid = s.gid, .mid = s.muid, .atime = s.atime, .mtime = s.mtime, .ctime = node.ctime orelse s.mtime, .mcount = s.qid.version, .mode = mode, .qid = s.qid.path, .index = index, .mindex = if (s.mode & dir != 0) index + 1 else fs.nil };
+        var d = vac.Dir{ .name = s.name, .uid = s.uid, .gid = s.gid, .mid = s.muid, .atime = s.atime, .mtime = s.mtime, .ctime = node.ctime orelse s.mtime, .mcount = s.qid.version, .mode = mode, .qid = s.qid.path, .index = index, .mindex = if (s.mode & dir != 0) index + 1 else fs.nil };
+        if (snapshot) |pair| {
+            d.mode |= snapshot_bit;
+            d.gen = pair.data.file.gen;
+            d.mgen = pair.metadata.file.gen;
+        }
         var encoded = Io.Writer.Allocating.init(m.a);
         defer encoded.deinit();
         try d.pack(&encoded.writer, 9);
@@ -225,22 +234,25 @@ fn save(a: Alloc, im: fs.Image, nodes: []const ?Node, qid: u64) !void {
     const prior = try a.alloc(?fs.Entry, nodes.len);
     defer a.free(prior);
     @memset(prior, null);
-    try saveTree(a, im, nodes, qid, owned, prior);
+    try saveTree(a, im, nodes, qid, owned, prior, .empty);
 }
 
 // Keep maps for both versions until the commit succeeds. Only identical
 // file leaves are shared. Source pointers and directories are rebuilt.
-fn saveTree(a: Alloc, im: fs.Image, nodes: []const ?Node, qid: u64, owned: []u8, prior: []?fs.Entry) !void {
+fn saveTree(a: Alloc, im: fs.Image, nodes: []const ?Node, qid: u64, owned: []u8, prior: []?fs.Entry, snapshots: Snapshots) !void {
     const pending = try a.alloc(u8, owned.len);
     defer a.free(pending);
     @memset(pending, 0);
+    for (owned, 0..) |mark, i| if (mark == 2) {
+        pending[i] = 2;
+    };
     pending[im.super.active] = 1;
     const after = try a.alloc(?fs.Entry, nodes.len);
     defer a.free(after);
     @memset(after, null);
     const buf = try a.alloc(u8, im.header.block_size);
     defer a.free(buf);
-    var t = Tx{ .a = a, .im = im, .nodes = nodes, .owned = owned, .buf = buf, .before = prior, .after = after, .pending = pending };
+    var t = Tx{ .snapshots = snapshots, .a = a, .im = im, .nodes = nodes, .owned = owned, .buf = buf, .before = prior, .after = after, .pending = pending };
     defer t.blocks.deinit(a);
     const root = try t.root();
     try t.commit(root, qid);
@@ -287,7 +299,7 @@ test "local Fossil transaction reopens nested data and retains the old root on i
     try t.expectEqualStrings("hello world", &buf);
 }
 
-pub const Action = struct { op: Str, args: Str };
+pub const Action = struct { op: Str, args: Str, zone: ?Str = null };
 
 fn parseMode(raw: Str) !u32 {
     var m: u32 = 0;
@@ -315,6 +327,7 @@ pub const Editor = struct {
     total: u64 = 0,
     owned: []u8,
     prior: std.ArrayList(?fs.Entry) = .empty,
+    snapshots: Snapshots = .empty,
 
     pub fn open(a: Alloc, im: fs.Image) !Editor {
         const reader = fs.Reader{ .image = im };
@@ -343,10 +356,11 @@ pub const Editor = struct {
         for (e.nodes.items) |*slot| if (slot.*) |*n| n.deinit(e.a);
         e.nodes.deinit(e.a);
         e.prior.deinit(e.a);
+        e.snapshots.deinit(e.a);
         e.a.free(e.owned);
     }
     fn insert(e: *Editor, parent: usize, d: vac.Dir) !usize {
-        if (d.mode & ~@as(u32, vac.directory | (1 << 12) | (1 << 13) | 0o777) != 0 or d.qidmax != null or d.qidoffset != 0) return error.UnsupportedMode;
+        if (d.mode & ~@as(u32, snapshot_bit | vac.directory | (1 << 12) | (1 << 13) | 0o777) != 0 or d.qidmax != null or d.qidoffset != 0) return error.UnsupportedMode;
         e.qid = @max(e.qid, try std.math.add(u64, d.qid, 1));
         const m = (d.mode & 0o777) | ((d.mode & vac.directory) << 16) | ((d.mode & (1 << 12)) << 18) | ((d.mode & (1 << 13)) << 16);
         const i = e.nodes.items.len;
@@ -362,8 +376,15 @@ pub const Editor = struct {
         var it = try fs.Iterator.init(e.a, &r, pair);
         defer it.deinit();
         while (try it.next()) |item| {
-            if (item.data.snap != 0 or item.data.archive != 0 or item.data.file.flags & vt.Entry.noarchive != 0) return error.UnsupportedSource;
+            const is_snapshot = item.dir.mode & snapshot_bit != 0;
+            if ((!is_snapshot and item.data.snap != 0) or item.data.archive != 0 or item.data.file.flags & vt.Entry.noarchive != 0) return error.UnsupportedSource;
             const i = try e.insert(parent, item.dir);
+            e.nodes.items[i].?.readonly = e.nodes.items[parent].?.readonly or is_snapshot;
+            if (is_snapshot) {
+                const saved = item.children orelse return error.BadSnapshot;
+                if (saved.data.snap >= e.im.super.high or saved.metadata.snap >= e.im.super.high) return error.BadSnapshot;
+                try e.snapshots.put(e.a, i, saved);
+            }
             if (item.children) |children| try e.visit(r, i, children, depth + 1) else {
                 const n = &e.nodes.items[i].?;
                 e.prior.items[i] = item.data;
@@ -391,7 +412,9 @@ pub const Editor = struct {
             name = next;
         }
         if (!vac.validName(name)) return error.BadName;
+        if (e.nodes.items[parent].?.readonly) return error.ReadOnly;
         const old = e.find(parent, name);
+        if (old) |i| if (e.nodes.items[i].?.readonly) return error.ReadOnly;
         const now: u32 = @intCast(Io.Timestamp.now(e.im.disk.io, .real).toSeconds());
         if (eq(op, "create")) {
             if (old != null) return error.PathAlreadyExists;
@@ -446,8 +469,136 @@ pub const Editor = struct {
         pdir.mtime = now;
         pdir.qid.version +%= 1;
     }
+    fn resolve(e: *Editor, path: Str) !usize {
+        var index: usize = 0;
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| index = e.find(index, part) orelse return error.FileNotFound;
+        return index;
+    }
+    fn sourcePair(e: *Editor, path: Str) !fs.Pair {
+        const reader = fs.Reader{ .image = e.im };
+        const buf = try e.a.alloc(u8, e.im.header.block_size);
+        defer e.a.free(buf);
+        var pair = try reader.root(buf);
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            var it = try fs.Iterator.init(e.a, &reader, pair);
+            defer it.deinit();
+            while (try it.next()) |item| {
+                if (!eq(item.dir.name, part)) continue;
+                pair = item.children orelse return error.NotDir;
+                break;
+            } else return error.FileNotFound;
+        }
+        return pair;
+    }
+    fn dated(e: *Editor, zone: ?Str, buf: []u8) !Str {
+        const now = @import("calendar.zig").Civil.localTime(e.im.disk.io, zone, Io.Timestamp.now(e.im.disk.io, .real).toSeconds());
+        const year = try std.fmt.bufPrint(buf, "/snapshot/{d}", .{@as(u32, @intCast(now.year))});
+        try e.ensureDir(year);
+        const day = try std.fmt.bufPrint(buf[year.len..], "/{d:0>2}{d:0>2}", .{ now.month, now.day });
+        const base = year.len + day.len;
+        try e.ensureDir(buf[0..base]);
+        const minute = try std.fmt.bufPrint(buf[base..], "/{d:0>2}{d:0>2}", .{ now.time.getHoursIntoDay(), now.time.getMinutesIntoHour() });
+        const n = base + minute.len;
+        var name: Str = buf[0..n];
+        var suffix: u32 = 0;
+        while (true) {
+            _ = e.resolve(name) catch |err| switch (err) {
+                error.FileNotFound => return name,
+            };
+            suffix = try std.math.add(u32, suffix, 1);
+            const extra = try std.fmt.bufPrint(buf[n..], ".{d}", .{suffix});
+            name = buf[0 .. n + extra.len];
+        }
+    }
+    fn ensureDir(e: *Editor, path: Str) !void {
+        const i = e.resolve(path) catch |err| switch (err) {
+            error.FileNotFound => return e.edit("create", path, &.{ "adm", "adm", "d555" }),
+        };
+        if (!e.nodes.items[i].?.isDir()) return error.NotDir;
+    }
+
+    fn snapshot(e: *Editor, args: Str, zone: ?Str) !void {
+        var words = std.mem.tokenizeAny(u8, args, " \t\r");
+        var src: Str = "/active";
+        var dest: ?Str = null;
+        while (words.next()) |arg| {
+            if (eq(arg, "-s")) src = words.next() orelse return error.MissingPath else if (eq(arg, "-d")) dest = words.next() orelse return error.MissingPath else return error.UnsupportedOption;
+        }
+        const origin = try e.resolve(src);
+        if (origin == 0 or e.nodes.items[origin].?.readonly) return error.BadSnapshot;
+        // Reopening a writable service materializes snapshot data as well.
+        // Refuse a snapshot that would exceed the editor's memory bound.
+        var total = e.total;
+        for (e.nodes.items) |slot| if (slot) |node| {
+            if (node.isDir()) continue;
+            var parent = node.parent;
+            while (parent != 0 and parent != origin) parent = e.nodes.items[parent].?.parent;
+            if (parent == origin) total += node.data.items.len;
+            if (total >= max_file) return error.FileTooBig;
+        };
+        var pair = try e.sourcePair(src);
+        pair.data.snap = e.im.super.high;
+        pair.metadata.snap = e.im.super.high;
+        var path: [96]u8 = undefined;
+        const name = dest orelse try e.dated(zone, &path);
+        try e.edit("create", name, &.{ "adm", "adm", "d555" });
+        const index = try e.resolve(name);
+        try e.snapshots.put(e.a, index, pair);
+
+        // A new epoch owns a complete active tree, while the snapshot entries
+        // reference the original sources. No new data is written to old blocks.
+        var im = e.im;
+        const old = im.super;
+        if (old.high >= fs.nil - 1) return error.EpochOverflow;
+        im.super.high += 1;
+        const h = im.header;
+        var arena = std.heap.ArenaAllocator.init(e.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const prior = try a.alloc(?fs.Entry, e.nodes.items.len);
+        @memset(prior, null);
+        const pending = try a.alloc(u8, e.owned.len);
+        @memset(pending, 0);
+        var t = Tx{ .a = a, .im = im, .nodes = e.nodes.items, .owned = e.owned, .snapshots = e.snapshots, .buf = try a.alloc(u8, h.block_size), .before = prior, .after = try a.alloc(?fs.Entry, prior.len), .pending = pending };
+        const root = try t.root();
+        const hint = fs.Entry{ .file = .{ .psize = h.block_size - h.block_size % 40, .dsize = h.block_size, .kind = 8, .flags = vt.Entry.active | vt.Entry.local, .link = fs.reference(old.active), .size = 80 }, .tag = 1, .snap = old.high };
+        var raw: [80]u8 = undefined;
+        @memcpy(raw[0..40], &try root.pack());
+        @memcpy(raw[40..80], &try hint.pack());
+        im.super.active = fs.local(try t.write(&raw, 8, 1)).?;
+        im.super.qid = e.qid;
+        const io = im.disk.io;
+        const file = im.disk.source.file;
+        for (t.blocks.items) |b| try file.writePositionalAll(io, &b.label.pack(), try h.labelOffset(b.addr));
+        try file.sync(io);
+        try file.writePositionalAll(io, &im.super.pack(), h.blockOffset(h.super));
+        try file.sync(io);
+        for (e.owned, 0..) |mark, i| {
+            if (mark != 1) continue;
+            const addr: u32 = @intCast(i);
+            var l = try im.label(addr);
+            l.state |= fs.Label.closed;
+            l.close = im.super.high;
+            try file.writePositionalAll(io, &l.pack(), try h.labelOffset(addr));
+        }
+        try file.sync(io);
+        const updated = try Editor.open(e.a, im);
+        e.deinit();
+        e.* = updated;
+    }
+
     pub fn apply(e: *Editor, actions: []const Action) !void {
+        var changed = false;
         for (actions) |action| {
+            if (eq(action.op, "snap")) {
+                if (changed) try e.flush();
+                try e.snapshot(action.args, action.zone);
+                changed = false;
+                continue;
+            }
+            changed = true;
             var words = std.mem.tokenizeAny(u8, action.args, " \t\r");
             const path = words.next() orelse return error.MissingPath;
             if (eq(action.op, "remove")) {
@@ -461,10 +612,10 @@ pub const Editor = struct {
             if (words.next() != null) return error.BadConfig;
             try e.edit(action.op, path, args);
         }
-        if (actions.len != 0) try e.flush();
+        if (changed) try e.flush();
     }
     pub fn flush(e: *Editor) !void {
-        try saveTree(e.a, e.im, e.nodes.items, e.qid, e.owned, e.prior.items);
+        try saveTree(e.a, e.im, e.nodes.items, e.qid, e.owned, e.prior.items, e.snapshots);
         e.im.super.qid = e.qid;
     }
 };

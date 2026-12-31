@@ -337,13 +337,20 @@ For offline edits, open a local image with `fsys main open -V` and use
 Use `d755` for a directory, `644` for a regular file, and `-` for
 unchanged fields in `wstat`. The commands are staged together. The writer
 takes an exclusive lock on a regular file, retains unchanged file data blocks,
-writes changed data and new directories in free space and syncs labels before publishing the root source. It then
-frees superseded blocks. Interrupted updates may leave unreachable blocks.
+writes changed data and new directories in free space and syncs labels
+before publishing the root source. It then frees superseded blocks. Interrupted updates may leave unreachable blocks.
 Use a backup and check with `fossil/flchk` after an interruption.
 
-Writes require a single epoch, no archived or remote data, enough free
-space for the modified blocks and directory and pointer trees, and less than 512 MiB of
-in-memory file contents. The editor accepts standard files and directories,
+Use `snap [-s source] [-d destination]` to keep a read-only copy of a
+directory. This publishes any preceding edits and starts a new epoch.
+The source defaults to `/active`. The default destination is
+`/snapshot/YYYY/MMDD/hhmm`, with numbered suffixes as needed.
+Each new epoch needs space for a full copy of the active tree.
+Older epochs remain on disk.
+
+Writes require local data without shared or archived blocks. Allow free
+space for modified data, directories and pointer trees and keep file
+contents under 512 MiB total, including snapshots. The editor accepts standard files and directories,
 including append and exclusive flags. It reserves 2048 additional entries
 per session.
 

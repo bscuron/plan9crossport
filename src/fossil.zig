@@ -9,6 +9,7 @@ const vt = @import("venti.zig");
 const vac = @import("vac.zig");
 const Disk = @import("diskfs.zig").Disk;
 pub const nil = std.math.maxInt(u32);
+pub const snapshot_bit = 1 << 20;
 pub const offset = 128 * 1024;
 pub const config_offset = offset - 1024;
 pub const config_magic = "fossil config\n";
