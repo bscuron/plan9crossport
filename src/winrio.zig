@@ -347,7 +347,7 @@ const Manager = struct {
         startup.cb = @sizeOf(win.STARTUPINFOW);
         startup.dwFlags = win.STARTF_FORCEOFFFEEDBACK;
         var p: win.PROCESS.INFORMATION = undefined;
-        if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return error.CreateProcess;
+        if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_no_window = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return error.CreateProcess;
         defer _ = CloseHandle(p.hThread);
         errdefer {
             _ = TerminateProcess(p.hProcess, 1);
@@ -720,9 +720,11 @@ const Manager = struct {
         cursor(32512);
     }
 };
-fn captureForeground(host: HWND) void {
-    _ = SetForegroundWindow(host);
-    _ = SetWindowPos(host, bottom, 0, 0, 0, 0, 0x13);
+// Capture across process boundaries requires a foreground input queue.
+// Activating the desktop itself would briefly cover every client.
+threadlocal var input_window: ?HWND = null;
+fn captureForeground(_: HWND) void {
+    if (input_window) |h| _ = SetForegroundWindow(h);
 }
 fn cursor(id: usize) void {
     _ = SetCursor(LoadCursorW(null, @ptrFromInt(id)));
@@ -757,6 +759,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 }
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
+    if (msg == 0x21) return 3; // MA_NOACTIVATE
     if (m.track(hwnd, msg, w, l)) return 0;
     if (msg == 0x204 or msg == 0x207) captureForeground(hwnd);
     if (msg == 0x204) {
@@ -876,12 +879,19 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     defer active = null;
     const host = CreateWindowExW(0, class_name, title, 0x80000000, 0, 0, 1, 1, null, null, instance, null) orelse return error.CreateWindow;
     defer _ = DestroyWindow(host);
+    input_window = CreateWindowExW(0x80, wide("STATIC"), wide(""), 0x80000000, -32000, -32000, 1, 1, null, null, instance, null) orelse return error.CreateWindow;
+    defer {
+        _ = DestroyWindow(input_window.?);
+        input_window = null;
+    }
+    _ = ShowWindow(input_window.?, 4);
     manager.host = host;
     placeDesktop(host);
     if (SetTimer(host, 1, 100, null) == 0) return error.Timer;
     while (!manager.exit) {
         var msg: Message = undefined;
         if (GetMessageW(&msg, null, 0, 0) <= 0) break;
+        if (msg.hwnd == input_window and msg.id == 0x100) msg.hwnd = host;
         _ = TranslateMessage(&msg);
         _ = DispatchMessageW(&msg);
     }

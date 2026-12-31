@@ -190,9 +190,26 @@ fn bitmapLabel(dc: HDC, label: []const u16, top: i32, color: u32) bool {
     }
     return true;
 }
+extern "gdi32" fn CreateCompatibleDC(HDC) callconv(.winapi) ?HDC;
+extern "gdi32" fn CreateCompatibleBitmap(HDC, i32, i32) callconv(.winapi) ?Handle;
+extern "gdi32" fn DeleteDC(HDC) callconv(.winapi) i32;
+extern "gdi32" fn BitBlt(HDC, i32, i32, i32, i32, HDC, i32, i32, u32) callconv(.winapi) i32;
+extern "user32" fn UpdateWindow(HWND) callconv(.winapi) i32;
+const topmost: HWND = @ptrFromInt(std.math.maxInt(usize));
 fn paint(menu: HWND) void {
     const dc = GetDC(menu) orelse return;
     defer _ = ReleaseDC(menu, dc);
+    // Publish a complete menu, including bitmap glyphs, in one blit.
+    const buffer = CreateCompatibleDC(dc) orelse return render(dc);
+    defer _ = DeleteDC(buffer);
+    const image = CreateCompatibleBitmap(dc, state.width, state.height) orelse return render(dc);
+    defer _ = DeleteObject(image);
+    const previous = SelectObject(buffer, image) orelse return render(dc);
+    defer _ = SelectObject(buffer, previous);
+    render(buffer);
+    if (BitBlt(dc, 0, 0, state.width, state.height, buffer, 0, 0, 0xcc0020) == 0) render(dc);
+}
+fn render(dc: HDC) void {
     const old = SelectObject(dc, GetStockObject(17));
     defer if (old) |f| {
         _ = SelectObject(dc, f);
@@ -259,11 +276,12 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui) void {
     if (state.hit(p) != index) _ = SetCursorPos(pos.x + @divTrunc(state.width, 2), pos.y + offset);
     _ = SetCapture(host);
     state.mode = .menu;
-    state.popup = CreateWindowExW(0x08000088, menu_class, wide(""), 0x90000000, pos.x, pos.y, state.width, state.height, host, null, instance, null) orelse {
+    state.popup = CreateWindowExW(0x08000088, menu_class, wide(""), 0x80000000, pos.x, pos.y, state.width, state.height, null, null, instance, null) orelse {
         cancel(host);
         return;
     };
-    paint(state.popup.?);
+    _ = SetWindowPos(state.popup.?, topmost, 0, 0, 0, 0, 0x53);
+    _ = UpdateWindow(state.popup.?);
 }
 // Four nonactivating, topmost strips remain visible over native clients.
 // Unlike XOR drawing, moving or cancelling never changes client pixels.
@@ -288,7 +306,10 @@ pub fn clearOutline() void {
         _ = DestroyWindow(hwnd);
     }
 }
-pub fn preview(host: HWND, x: i32, y: i32, width: i32, height: i32) void {
+extern "user32" fn BeginDeferWindowPos(i32) callconv(.winapi) ?Handle;
+extern "user32" fn DeferWindowPos(Handle, HWND, HWND, i32, i32, i32, i32, u32) callconv(.winapi) ?Handle;
+extern "user32" fn EndDeferWindowPos(Handle) callconv(.winapi) i32;
+pub fn preview(_: HWND, x: i32, y: i32, width: i32, height: i32) void {
     if (width <= 0 or height <= 0) return clearOutline();
     const instance = GetModuleHandleW(null) orelse return;
     if (edges[0] == null) _ = RegisterClassW(&.{ .instance = instance, .name = edge_class, .proc = edgeProc });
@@ -299,9 +320,18 @@ pub fn preview(host: HWND, x: i32, y: i32, width: i32, height: i32) void {
         .{ x, y, dx, height }, .{ x + width - dx, y, dx, height },
     };
     for (&edges, boxes) |*edge, b| {
-        if (edge.* == null) edge.* = CreateWindowExW(0x080000a8, edge_class, wide(""), 0x80000000, b[0], b[1], b[2], b[3], host, null, instance, null) orelse return clearOutline();
-        _ = SetWindowPos(edge.*.?, null, b[0], b[1], b[2], b[3], 0x54);
+        if (edge.* == null) edge.* = CreateWindowExW(0x080000a8, edge_class, wide(""), 0x80000000, b[0], b[1], b[2], b[3], null, null, instance, null) orelse return clearOutline();
     }
+    // Commit all four sides together. Ownership by the desktop would
+    // lower the outline along with it when another client gains focus.
+    var batch = BeginDeferWindowPos(4);
+    for (edges, boxes) |edge, b| {
+        batch = DeferWindowPos(batch orelse break, edge.?, topmost, b[0], b[1], b[2], b[3], 0x50);
+    }
+    if (batch == null or EndDeferWindowPos(batch.?) == 0) {
+        for (edges, boxes) |edge, b| _ = SetWindowPos(edge.?, topmost, b[0], b[1], b[2], b[3], 0x50);
+    }
+    for (edges) |edge| _ = UpdateWindow(edge.?);
 }
 fn outline(host: HWND) void {
     const r = state.rectangle();
@@ -337,7 +367,8 @@ pub fn sweep(host: HWND, command: usize) void {
 pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
     const bits: usize = @bitCast(l);
     const p = Point{ .x = coord(bits), .y = coord(bits >> 16) };
-    if (msg == 20 or msg == 15) {
+    if (msg == 20) return 1;
+    if (msg == 15) {
         var r: Rect = undefined;
         if (GetClientRect(host, &r) != 0) {
             if (GetDC(host)) |dc| {
@@ -345,7 +376,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
                 _ = ReleaseDC(host, dc);
             }
         }
-        if (msg == 15) _ = ValidateRect(host, null);
+        _ = ValidateRect(host, null);
         return 1;
     }
     if (state.mode == .idle) {
