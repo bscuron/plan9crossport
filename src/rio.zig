@@ -78,6 +78,7 @@ const Manager = struct {
     drag: ?Drag = null,
     frame: Frame = .{},
     new_rect: ?X.Rect = null,
+    restarting: bool = false,
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
         if (button == 3) {
@@ -112,15 +113,17 @@ const Manager = struct {
         }
         m.new_rect = r;
     }
-    fn closeClient(m: *Manager, id: u32) !void {
-        var protocols = try m.q.property(id, m.atoms.protocols);
+    fn closeClient(m: *Manager, id: u32, force: bool) !void {
+        var protocols: Str = if (force) "" else try m.q.property(id, m.atoms.protocols);
         while (protocols.len >= 4) : (protocols = protocols[4..]) {
             if (X.word(protocols, 0) == m.atoms.delete) {
                 try m.w.request(25, 0, &.{ id, 0, 33 | (32 << 8), id, m.atoms.protocols, m.atoms.delete, 0, 0, 0, 0 }, "");
                 return;
             }
         }
-        try m.w.request(4, 0, &.{id}, "");
+        // XKillClient closes the connection that owns this managed
+        // window. DestroyWindow alone leaves the application running.
+        try m.w.request(113, 0, &.{id}, "");
     }
     fn cancel(m: *Manager) !void {
         try m.w.request(27, 0, &.{0}, "");
@@ -129,7 +132,7 @@ const Manager = struct {
         m.drag = null;
         m.target = 0;
     }
-    fn release(m: *Manager, button: u8, p: Point) !void {
+    fn release(m: *Manager, button: u8, p: Point, child: u32, shift: bool) !void {
         if (m.menu.n != 0) {
             const item = try m.menu.release(button, p.x, p.y) orelse return;
             switch (item.action) {
@@ -153,10 +156,23 @@ const Manager = struct {
             return;
         }
         const action = m.pending orelse return;
-        const drag = m.drag orelse return;
         const id = m.target;
+        const drag = m.drag orelse {
+            // selectwin commits a pick only on release in the same client.
+            if (button != 3 or id == 0 or id != child) return m.cancel();
+            const i = m.find(id) orelse return m.cancel();
+            if (action == .reshape) {
+                try m.w.request(30, 0, &.{ m.w.id + 13, 0, 0x200c }, "");
+                return;
+            }
+            try m.cancel();
+            if (action == .delete) try m.closeClient(id, shift);
+            if (action == .hide) try m.hide(i);
+            return;
+        };
         try m.cancel();
         if (button != drag.button) return;
+        if (drag.original != null and p.x == drag.from.x and p.y == drag.from.y) return;
         // Sweep dimensions include both edges of the four-pixel frame.
         var r = drag.rect(p);
         const border: i32 = if (action == .new) 4 else X.half(&try m.q.dimensions(id), 20);
@@ -173,7 +189,7 @@ const Manager = struct {
     }
     fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point) !void {
         if (m.pending) |action| {
-            if (button != 3) return m.cancel();
+            if (button != 3 or m.drag != null) return m.cancel();
             if (action == .new or (action == .reshape and m.target != 0)) {
                 try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                 m.drag = .{ .from = p, .button = button };
@@ -187,18 +203,7 @@ const Manager = struct {
                     m.drag = Drag.begin(button, p, try m.q.dimensions(id));
                     m.target = id;
                 },
-                .reshape => {
-                    try m.w.request(30, 0, &.{ m.w.id + 13, 0, 0x200c }, "");
-                    m.target = id;
-                },
-                .delete => {
-                    try m.cancel();
-                    try m.closeClient(id);
-                },
-                .hide => {
-                    try m.cancel();
-                    try m.hide(i);
-                },
+                .reshape, .hide, .delete => m.target = id,
                 else => try m.cancel(),
             }
         } else if (m.find(target)) |i| {
@@ -210,6 +215,7 @@ const Manager = struct {
             };
             const drag = Drag.begin(button, p, g);
             if (drag.onBorder(X.half(&g, 20))) {
+                if (button > 3) return m.w.request(35, 0, &.{0}, "");
                 m.drag = drag;
                 m.target = target;
                 m.pending = if (button == 3) .move else .reshape;
@@ -311,7 +317,12 @@ const Manager = struct {
     fn manage(m: *Manager, id: u32, already: bool) !void {
         if (m.find(id)) |i| return m.activate(i);
         const attr = try m.q.attributes(id);
-        if (attr[27] != 0 or X.half(&attr, 12) != 1 or (already and attr[26] != 2)) return;
+        if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
+        const iconic = already and attr[26] != 2;
+        if (iconic) {
+            const state = try m.q.property(id, m.atoms.state);
+            if (state.len < 4 or X.word(state, 0) != 3) return;
+        }
         const g = try m.q.dimensions(id);
         const border = X.half(&g, 20);
         const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else Frame.thickness;
@@ -323,11 +334,18 @@ const Manager = struct {
             try rect.configure(m.w, id);
             m.new_rect = null;
         };
+        // The X server remaps save-set members if the manager dies, even
+        // on SIGKILL where process cleanup cannot run.
+        try m.w.request(6, 0, &.{id}, "");
         // PropertyChangeMask tracks 9term entering or leaving hold mode.
         // Enter and pointer motion reveal a crossing onto the native border.
         try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | 0x50 }, "");
         for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
         try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
+        if (iconic and m.history.push(id)) {
+            m.clients.items[m.clients.items.len - 1].hidden = true;
+            return;
+        }
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
         try m.focus(id, !already);
     }
@@ -342,6 +360,7 @@ const Manager = struct {
         const c = m.clients.orderedRemove(i);
         m.history.remove(c.id);
         if (unmap) {
+            try m.w.request(6, 1, &.{id}, "");
             try m.w.request(2, 0, &.{ id, 1 << 11, 0 }, "");
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
             try m.w.request(12, 0, &.{ id, 16, c.border }, "");
@@ -376,12 +395,14 @@ const Manager = struct {
     fn cleanup(m: *Manager) !void {
         try m.cancel();
         for (m.clients.items) |c| {
-            if (!c.visible(m.desktop)) try m.w.request(8, 0, &.{c.id}, "");
+            const keep_hidden = m.restarting and c.hidden;
+            if (!keep_hidden and !c.visible(m.desktop)) try m.w.request(8, 0, &.{c.id}, "");
             if (m.q.dimensions(c.id) catch null) |g| {
                 const dx = @as(i32, X.half(&g, 20)) - @as(i32, c.border);
                 try m.w.request(12, 0, &.{ c.id, 19, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), c.border }, "");
             }
-            try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
+            if (!keep_hidden) try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
+            try m.w.request(6, 1, &.{c.id}, "");
         }
         for ([_]u32{ m.atoms.active, m.atoms.number, m.atoms.current }) |atom| try m.w.request(19, 0, &.{ m.w.root, atom }, "");
         try m.w.request(42, 1, &.{ 1, 0 }, "");
@@ -400,7 +421,7 @@ const Manager = struct {
                 const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
                 switch (msg[0] & 127) {
                     4 => try m.press(msg[1], m.frame.owner(m.w, X.word(msg, 12)), m.frame.owner(m.w, X.word(msg, 16)), p),
-                    5 => try m.release(msg[1], p),
+                    5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28) & 1 != 0),
                     else => {
                         const target = X.word(msg, 12);
                         if (m.menu.n != 0) {
@@ -490,9 +511,15 @@ const Screen = struct {
         screen.queries.close();
     }
 };
+var stop_requested = std.atomic.Value(bool).init(false);
+fn requestStop(_: std.posix.SIG) callconv(.c) void {
+    stop_requested.store(true, .monotonic);
+}
+
 fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
     var fds: [255]std.posix.pollfd = undefined;
     while (true) {
+        if (stop_requested.load(.monotonic)) return .exit;
         _ = arena.reset(.retain_capacity);
         var status: i32 = 0;
         while (true) {
@@ -506,7 +533,7 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
             buffered = buffered or w.input.interface.bufferedLen() != 0;
             fds[i] = .{ .fd = w.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
         }
-        _ = try std.posix.poll(fds[0..screens.len], if (buffered) 0 else 1000);
+        _ = try std.posix.poll(fds[0..screens.len], if (buffered) 0 else 100);
         for (screens, 0..) |*screen, i| {
             const w = &screen.events;
             if (fds[i].revents == 0 and w.input.interface.bufferedLen() == 0) continue;
@@ -585,6 +612,15 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
     }
     const screens = try a.alloc(Screen, conn.screen_count);
     defer a.free(screens);
+    stop_requested.store(false, .monotonic);
+    const signals = [_]std.posix.SIG{ .TERM, .INT, .HUP };
+    var old: [signals.len]std.posix.Sigaction = undefined;
+    for (signals, &old) |sig, *saved| {
+        std.posix.sigaction(sig, null, saved);
+        if (saved.handler.handler == @as(@TypeOf(saved.handler.handler), @ptrFromInt(1))) continue;
+        std.posix.sigaction(sig, &.{ .handler = .{ .handler = requestStop }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+    }
+    defer for (signals, &old) |sig, *saved| std.posix.sigaction(sig, saved, null);
     while (true) {
         var history: History = .{};
         var started: usize = 0;
@@ -600,6 +636,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
             started += 1;
         }
         if (try dispatch(screens, &arena) == .exit) return 0;
+        for (screens) |*screen| screen.manager.restarting = true;
     }
 }
 
