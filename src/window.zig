@@ -19,6 +19,53 @@ pub fn screenFraction(width: u32, height: u32) Size {
 }
 
 pub fn initialSize(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map) !Size {
+    return (try desktop(io, a, env)).size;
+}
+
+pub const Desktop = struct {
+    size: Size,
+    dpi: i32 = 133,
+
+    pub fn scale(d: Desktop, n: i32) i32 {
+        return if (d.dpi <= 133) n else @divTrunc(n * d.dpi + 66, 133);
+    }
+    pub fn high(d: Desktop) bool {
+        return d.dpi >= 133 * 3 / 2;
+    }
+};
+
+fn resourceDpi(resources: []const u8) ?i32 {
+    var lines = std.mem.tokenizeScalar(u8, resources, '\n');
+    while (lines.next()) |line| {
+        const pair = std.mem.cutScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, pair[0], " \t");
+        if (!std.mem.eql(u8, key, "Xft.dpi") and !std.mem.eql(u8, key, "Xft*dpi")) continue;
+        var values = std.mem.tokenizeAny(u8, pair[1], " \t\r.");
+        const dpi = std.fmt.parseInt(i32, values.next() orelse continue, 10) catch continue;
+        if (dpi > 0 and dpi <= 2048) return dpi;
+    }
+    return null;
+}
+
+fn xDpi(screen: *@import("xwindow.zig"), io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map) !?i32 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const q = @import("xclient.zig").Query{ .w = screen, .a = alloc };
+    // GetProperty lengths are in units of four bytes. Read the whole
+    // resource database up to the X client reply limit.
+    const local = try q.intern("SCREEN_RESOURCES");
+    for ([_]u32{ local, 23 }) |atom| {
+        const reply = try q.ask(20, &.{ screen.root, atom, 0, 0, 65536 }, "");
+        if (resourceDpi(reply.data)) |dpi| return dpi;
+        if (atom == 23 and reply.msg[1] != 0) return null;
+    }
+    const home = env.get("HOME") orelse return null;
+    const path = try std.fs.path.join(alloc, &.{ home, ".Xdefaults" });
+    return resourceDpi(try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(262144)));
+}
+
+pub fn desktop(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map) !Desktop {
     if (win) {
         const api = struct {
             extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
@@ -26,13 +73,13 @@ pub fn initialSize(io: std.Io, a: std.mem.Allocator, env: *const std.process.Env
         const width = api.GetSystemMetrics(0);
         const height = api.GetSystemMetrics(1);
         if (width <= 0 or height <= 0) return error.NoDisplay;
-        return screenFraction(@intCast(width), @intCast(height));
+        return .{ .size = screenFraction(@intCast(width), @intCast(height)) };
     }
-    if (mac and !std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11")) return .{ .w = 800, .h = 600 };
+    if (mac and !std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11")) return .{ .size = .{ .w = 800, .h = 600 } };
     var screen: @import("xwindow.zig") = undefined;
     try screen.openHidden(io, a, env);
     defer screen.close();
-    return screenFraction(screen.root_width, screen.root_height);
+    return .{ .size = screenFraction(screen.root_width, screen.root_height), .dpi = (xDpi(&screen, io, a, env) catch null) orelse 133 };
 }
 
 test "devdraw startup size limits wide and tall desktops" {

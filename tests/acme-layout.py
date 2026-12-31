@@ -4,6 +4,7 @@ import ctypes as C
 from contextlib import contextmanager
 from pathlib import Path
 import runpy
+import shutil
 import subprocess as sp
 import time
 
@@ -11,9 +12,12 @@ fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
 
 
 @contextmanager
-def acme(prefix, options, names, body=None):
+def acme(prefix, options, names, body=None, dpi=None, header=17):
     with fixture["private_display"](prefix) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
+        if dpi:
+            sp.run(["xrdb", "-merge"], cwd=cwd, env=env, check=True,
+                   input=f"Xft.dpi: {dpi}\n".encode())
         for name in {*names, "two"}:
             (cwd / name).write_bytes((body or "Zerox\ntwo\n" + "a\n" * 50).encode())
         cmd = [prefix / "bin/acme", "-f", "/lib/font/bit/lucsans/unicode.8.font"]
@@ -29,8 +33,17 @@ def acme(prefix, options, names, body=None):
                         return
                 raise RuntimeError("Unexpected Acme geometry during " + name)
 
-            wait("ready", lambda im: im.color(1, 18) == "8888cc")
-            yield screen, wait
+            wait("ready", lambda im: im.color(1, header+1) == "8888cc")
+            if dpi:
+                ctl = sp.check_output([prefix / "bin/9p", "read", "acme/1/ctl"],
+                                      cwd=cwd, env=env, timeout=10).split()
+                width = 800 if "-W" in options else 900
+                assert width - int(ctl[5]) == {17: 16, 18: 23, 34: 32}[header], ctl
+                assert int(ctl[7]) == (72 if header == 34 else 36), ctl
+            def ninep(path, data=None):
+                return sp.check_output([prefix / "bin/9p", "read" if data is None else "write",
+                                        "acme/" + path], input=data, cwd=cwd, env=env, timeout=10)
+            yield screen, wait, ninep
         finally:
             if editor.poll() is None:
                 editor.terminate()
@@ -45,16 +58,46 @@ def tags(image, count=600):
 
 
 def main(prefix):
+    # devdraw reads Xft.dpi only in the absence of explicit geometry.
+    if shutil.which("xrdb"):
+        for dpi, header, box, options in ((192, 18, 17, []), (266, 34, 24, []),
+                                          (266, 17, 12, ["-W", "800x600"])):
+            with acme(prefix, ["-c1", *options], ["one"], dpi=dpi, header=header) as (_, wait, _):
+                border = {17: 2, 18: 3, 34: 4}[header]
+                wait("dpi", lambda im: im.color(border-1, 2*header+10) == "8888cc"
+                     and im.color(border, 2*header+10) == "eaffff"
+                     and im.color(1, header-1) == "000000"
+                     and im.color(box-1, header) == "8888cc"
+                     and im.color(box, header) == "eaffff")
     # The private screen is 1280 by 800. The 3:2 limit reduces the
     # default width from 960 to 900. Explicit sizes take precedence.
     for opts, w, h in (([], 900, 600), (["-W", "622x453"], 622, 453)):
-        with acme(prefix, ["-c1", *opts], ["one"]) as (_, wait):
+        with acme(prefix, ["-c1", *opts], ["one"]) as (_, wait, _):
             wait("startup", lambda im: im.color(w-1, 5) == "eaffff"
                  and im.color(w, 5) != "eaffff"
                  and im.color(w-5, h-1) == "ffffea"
                  and im.color(w-5, h) != "ffffea")
 
-    with acme(prefix, ["-W", "800x600", "-c2"], []) as (screen, wait):
+    body = "needle\n" + ("line\n"*99 + "needle\n")*2
+    with acme(prefix, ["-W", "800x600", "-c2"], ["lines"], body) as (screen, wait, ninep):
+        screen.click(3, 32, 57)
+        for i, (y, thumb) in enumerate(((196, 298), (196, 571), (61, 50))):
+            if i:
+                screen.button(3, True)
+                screen.button(3, False)
+            wait(f"look-{i}", lambda im: screen.pointer_state()[:2] == (20, y)
+                 and im.color(1, thumb) == "ffffea" and im.color(1, thumb-1) != "ffffea")
+
+        # Console writes follow the end without moving focus to +Errors.
+        for i, (data, thumb) in enumerate(((b"warning\n", 50), (b"second\n"*50, 503),
+                                           (b"last\n", 496))):
+            ninep("cons", data)
+            wait(f"cons-{i}", lambda im: im.color(481, thumb) == "ffffea"
+                 and im.color(481, thumb-1) != "ffffea" and im.color(481, 599) == "ffffea")
+            entry = ninep("index").splitlines()[-1].split()
+            assert entry[4:] == [b"1", b"+Errors", b"Del", b"Snarf", b"|", b"Look"], entry
+
+    with acme(prefix, ["-W", "800x600", "-c2"], []) as (screen, wait, _):
         wait("columns", lambda im: im.color(315, 210) == "ffffff"
              and im.color(478, 21) == im.color(479, 21) == "000000"
              and im.color(480, 21) == "8888cc")
@@ -62,7 +105,7 @@ def main(prefix):
         wait("newcol", lambda im: im.color(480, 21) == im.color(672, 21) == "8888cc"
              and im.color(673, 38) == "8888cc")
 
-    with acme(prefix, ["-W", "800x600", "-c1"], ["one"]) as (screen, wait):
+    with acme(prefix, ["-W", "800x600", "-c1"], ["one"]) as (screen, wait, _):
         wait("separators", lambda im: all(im.color(710, y) == "000000" for y in (15, 16, 32, 33))
              and im.color(710, 49) == im.color(5, 49) == "8888cc")
         screen.click(2, 28, 55)
@@ -72,7 +115,7 @@ def main(prefix):
         screen.click(3, 24, 72)
         wait("opened", lambda im: tags(im) == [34, 172, 322, 460])
 
-    with acme(prefix, ["-W", "800x600", "-c2"], ["one"]) as (screen, wait):
+    with acme(prefix, ["-W", "800x600", "-c2"], ["one"]) as (screen, wait, _):
         screen.click(2, 28, 55)
         wait("before-resize", lambda im: tags(im) == [34, 322])
         screen.click(2, 28, 55)
@@ -87,10 +130,10 @@ def main(prefix):
             wait(f"resize-{width}", lambda im: tags(im, height) == [34, y1, y2]
                  and im.color(col-1, 18) == "000000" and im.color(col, 18) == "8888cc")
 
-    with acme(prefix, ["-W", "800x600", "-c1"], [f"file{i}" for i in range(20)]) as (_, wait):
+    with acme(prefix, ["-W", "800x600", "-c1"], [f"file{i}" for i in range(20)]) as (_, wait, _):
         wait("crowded", lambda im: len(tags(im)) == 20)
     body = "    first one      two      \nA\r\nA\n" + "λλλλ\n"*33 + "aaaa\n"*36
-    with acme(prefix, ["-W", "800x600", "-c1"], ["body"], body) as (screen, wait):
+    with acme(prefix, ["-W", "800x600", "-c1"], ["body"], body) as (screen, wait, _):
         wait("thumb", lambda im: im.color(5, 338) == "ffffea" and im.color(5, 339) == "99994c")
         wait("caret", lambda im: all(im.color(16, y) == "000000" for y in range(50, 65))
              and im.color(15, 50) == im.color(17, 50) == "000000")

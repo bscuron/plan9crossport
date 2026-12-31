@@ -163,6 +163,8 @@ const Window = struct {
     fixed: bool = false,
     custom: ?*CustomFont = null,
     frame_width: ?i32 = null,
+    frame_end: usize = 0,
+    reveal_output: bool = false,
     indent: ?bool = null,
     tabstop: ?u16 = null,
     id: u32,
@@ -350,7 +352,7 @@ const Window = struct {
         // stable address for the font arena and its lazily loaded subfonts.
         const custom = try h.a.create(CustomFont);
         errdefer h.a.destroy(custom);
-        custom.face = try Font.openAt(h.io, h.a, h.root, font_path);
+        custom.face = try Font.openDpiAt(h.io, h.a, h.root, font_path, h.high_dpi);
         errdefer custom.face.deinit();
         if (custom.face.height > 290) return error.FontTooLarge;
         custom.tab = try h.measureTab(&custom.face);
@@ -1063,6 +1065,7 @@ const Host = struct {
     columns: ?usize = null,
     dump_starts: ?[Dump.max_columns]f64 = null,
     explicit_size: bool = false,
+    high_dpi: bool = false,
     size: @import("imageview.zig").Size = .{ .w = 800, .h = 600 },
     // IDs and open 9P fids index windows. Reordering the panes must leave
     // those identities alone, including the slots for deleted windows.
@@ -1330,21 +1333,28 @@ const Host = struct {
         defer h.a.free(message);
         try h.output(0, message);
     }
+    const OutputKind = enum { warning, console, errors };
     fn output(h: *Host, source: u32, bytes: Str) !void {
+        return h.writeOutput(source, bytes, .warning);
+    }
+    fn writeOutput(h: *Host, source: u32, bytes: Str, kind: OutputKind) !void {
         const owner = h.get(source);
         const dir = if (owner) |w| blk: {
             const name = w.tag.items[0..w.name_len];
             break :blk if (w.isdir) name else std.fs.path.dirname(name) orelse "";
         } else "";
-        try h.outputIn(source, dir, bytes);
+        try h.appendOutput(source, dir, bytes, kind);
     }
     fn outputIn(h: *Host, source: u32, dir: Str, bytes: Str) !void {
+        return h.appendOutput(source, dir, bytes, .console);
+    }
+    fn appendOutput(h: *Host, source: u32, dir: Str, bytes: Str, kind: OutputKind) !void {
         if (bytes.len == 0) return;
         const name = try std.fs.path.join(h.a, &.{ if (eq(dir, ".")) "" else dir, "+Errors" });
         defer h.a.free(name);
         const w = blk: {
             for (h.windows.items) |out| {
-                if (!out.deleted and !out.doc.dirty and eq(out.tag.items[0..out.name_len], name)) break :blk out;
+                if (!out.deleted and eq(out.tag.items[0..out.name_len], name)) break :blk out;
             }
             const out = try h.create(name);
             out.column = h.visible_columns -| 1;
@@ -1365,11 +1375,24 @@ const Host = struct {
         const pos = w.doc.body.items.len;
         const ins = try Insertion.init(h.a, w.doc.body.items, pos, bytes);
         defer ins.deinit(h.a);
-        try w.editFrom(h, .{ .start = ins.at, .end = pos }, ins.text, 'F');
-        w.resetHistory(h.a);
-        w.doc.dirty = false;
-        w.doc.saved_revision = w.doc.revision;
-        w.origin = ins.at;
+        const where = Range{ .start = ins.at, .end = pos };
+        if (kind == .warning) {
+            // flushwarnings selects the new warning. Direct writes to
+            // cons and errors instead place an empty selection at EOF.
+            try w.editFrom(h, where, ins.text, 'F');
+            w.resetHistory(h.a);
+            w.doc.dirty = false;
+            w.doc.saved_revision = w.doc.revision;
+            w.dot = .{ .start = ins.at, .end = w.doc.body.items.len };
+            w.reveal_output = true;
+        } else {
+            const follow = kind == .console or w.reveal_output or (w.origin <= pos and pos <= w.frame_end);
+            try w.edit(h, where, ins.text, 'F');
+            if (follow) {
+                w.dot = .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len };
+                w.reveal_output = true;
+            }
+        }
         h.changed = true;
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
@@ -1772,7 +1795,7 @@ const Session = struct {
         if (n.kind == .editout and n.id == 0) {
             try h.collect(text);
         } else if (n.kind == .cons or n.kind == .errors) {
-            try h.output(n.id, text);
+            try h.writeOutput(n.id, text, if (n.kind == .cons) .console else .errors);
         } else {
             const w = h.get(n.id) orelse return error.Deleted;
             if (n.kind == .editout) {
@@ -2139,6 +2162,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
     h.root = root;
     h.tabstop = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
+    const display = env.get("PLAN9_DISPLAY") orelse "";
+    const graphical = (@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env);
+    const desktop = if (graphical and !h.explicit_size) try @import("window.zig").desktop(io, a, env) else @import("window.zig").Desktop{ .size = h.size };
+    h.size = desktop.size;
+    h.high_dpi = desktop.high();
     if (state) |data| {
         if (rest.len != 0) return error.Usage;
         h.loadInitial(data) catch |err| {
@@ -2146,13 +2174,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             load_failure = err;
         };
     }
-    var main_font = try Font.openAt(io, a, root, h.fonts[0]);
+    var main_font = try Font.openDpiAt(io, a, root, h.fonts[0], h.high_dpi);
     defer main_font.deinit();
-    var alt_font = try Font.openAt(io, a, root, h.fonts[1]);
+    var alt_font = try Font.openDpiAt(io, a, root, h.fonts[1], h.high_dpi);
     defer alt_font.deinit();
     for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = try h.measureTab(face);
-    const display = env.get("PLAN9_DISPLAY") orelse "";
-    const graphical = (@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env);
     for (rest) |arg| {
         const path = try std.fs.path.resolve(a, &.{ cwd, arg });
         defer a.free(path);
@@ -2188,7 +2214,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             };
         }
         if (load_failure) |err| try h.loadWarning(load_file.?, err);
-        try interactive(&h, env, &main_font, &alt_font, start_directory);
+        try interactive(&h, env, &main_font, &alt_font, start_directory, desktop);
         return 0;
     }
     if (load_failure) |err| try h.loadWarning(load_file.?, err);
@@ -2234,6 +2260,9 @@ const View = struct {
     font: *Font,
     alternate: *Font,
     top: i32,
+    divider: i32 = 2,
+    text_gutter: i32 = gutter,
+    scroll_width: i32 = 12,
     target: Image,
     warp: ?draw.Point = null,
     pointer: ?draw.Point = null,
@@ -2356,9 +2385,8 @@ const View = struct {
     const menu = " Del Snarf |";
     const file_text = menu ++ " Look ";
     const gutter = 16;
-    const border = 2;
-    fn dividerBefore(has_next: bool) i32 {
-        return if (has_next) border else 0;
+    fn dividerBefore(v: *const View, has_next: bool) i32 {
+        return if (has_next) v.divider else 0;
     }
     const Band = enum { row, column, file };
 
@@ -2599,7 +2627,7 @@ const View = struct {
     }
     fn headerHeight(v: *const View, index: usize) i32 {
         _ = index;
-        return v.font.height + border;
+        return v.font.height + v.divider;
     }
     fn bodyTop(v: *const View, i: usize) i32 {
         return v.headerHeight(0) + v.headerHeight(1 + v.columnAt(i));
@@ -2608,7 +2636,7 @@ const View = struct {
         const widths = v.widths[0..v.visible()];
         const width = draw.Dx(v.target.r);
         const minimum = @min(column_base, @divTrunc(width, @as(i32, @intCast(@max(1, widths.len)))));
-        return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - dividerBefore(i + 1 < widths.len), v.target.r.max.y);
+        return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - v.dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
     fn resize(v: *View, next: Image) void {
         const width = draw.Dx(next.r);
@@ -2623,7 +2651,7 @@ const View = struct {
             for (0..v.ncol) |i| {
                 const remaining: i32 = @intCast(v.ncol - 1 - i);
                 const scaled: i32 = @intCast(@divTrunc(@as(i64, v.pane(i).max.x) * width, old_width));
-                const right = if (remaining == 0) width else std.math.clamp(scaled + border, left + 50, width - 50 * remaining);
+                const right = if (remaining == 0) width else std.math.clamp(scaled + v.divider, left + 50, width - 50 * remaining);
                 widths[i] = right - left - column_base;
                 left = right;
             }
@@ -2645,8 +2673,8 @@ const View = struct {
                 const extra: i32 = @intCast(@divTrunc(@as(i64, @max(0, old - min_height)) * new_free, old_free));
                 const tag_height = v.fileHeight(member);
                 const line = v.bodyFont(member).height;
-                const rows = @divTrunc(@max(0, min_height + extra - border - tag_height), line);
-                const used = if (rows == 0) 0 else rows * line + tag_height + border - min_height;
+                const rows = @divTrunc(@max(0, min_height + extra - v.divider - tag_height), line);
+                const used = if (rows == 0) 0 else rows * line + tag_height + v.divider - min_height;
                 weights[j] = @min(used, left) * 10;
                 left -= @min(used, left);
             }
@@ -2727,7 +2755,7 @@ const View = struct {
             }
         }
         r.min.y = @min(r.max.y, y + boundary(weights[0..s.len], index, height, v.headerHeight(0)));
-        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, v.headerHeight(0)) - border;
+        if (index + 1 < s.len) r.max.y = y + boundary(weights[0..s.len], index + 1, height, v.headerHeight(0)) - v.divider;
         return r;
     }
     fn fileHeight(v: *View, w: *Window) i32 {
@@ -2740,8 +2768,8 @@ const View = struct {
             .file => v.slot(i, w.?),
         };
         r.max.y = r.min.y + switch (band) {
-            .row => v.headerHeight(0) - border,
-            .column => v.headerHeight(1 + v.columnAt(i)) - border,
+            .row => v.headerHeight(0) - v.divider,
+            .column => v.headerHeight(1 + v.columnAt(i)) - v.divider,
             .file => v.fileHeight(w.?) - 1,
         };
         return r;
@@ -2825,7 +2853,7 @@ const View = struct {
         if (hit == null and band != .file) {
             v.fill(rect, 0xeaffff);
             if (band != .row) {
-                const square = draw.Rect(left, rect.min.y, left + 12, rect.max.y);
+                const square = draw.Rect(left, rect.min.y, left + v.scroll_width, rect.max.y);
                 v.fill(square, 0x8888cc);
             }
         } else if (hit == null) {
@@ -2835,7 +2863,7 @@ const View = struct {
             const slot_rect = v.slot(i, w);
             rect.max.y = if (w.tag_expanded) @max(rect.min.y + v.font.height, slot_rect.max.y - v.bodyFont(w).height - 1) else rect.min.y + v.font.height;
         }
-        rect.min.x = @min(rect.max.x, rect.min.x + gutter);
+        rect.min.x = @min(rect.max.x, rect.min.x + v.text_gutter);
         var f = try Frame.init(v.host.a, v.font, rect);
         defer f.deinit();
         f.maxtab = v.host.tabs[0];
@@ -2878,9 +2906,9 @@ const View = struct {
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
             const line = @as(i32, @intFromBool(rect.max.y < v.slot(i, w).max.y));
             v.fill(draw.Rect(left, rect.max.y, rect.max.x, rect.max.y + line), 0x8888cc);
-            const square = draw.Rect(left, rect.min.y, left + 12, rect.min.y + v.font.height + line);
+            const square = draw.Rect(left, rect.min.y, left + v.scroll_width, rect.min.y + v.font.height + line);
             v.fill(square, 0x8888cc);
-            v.fill(draw.insetrect(square, 2), if (w.modified()) 0x000099 else 0xeaffff);
+            v.fill(draw.insetrect(square, v.divider), if (w.modified()) 0x000099 else 0xeaffff);
         }
         if (hit) |point| {
             if (!draw.ptinrect(point, rect)) return;
@@ -3221,7 +3249,7 @@ const View = struct {
         var rect = v.slot(i, w);
         rect.min.y = @min(rect.max.y, rect.min.y + v.fileHeight(w));
         if (draw.Dy(rect) < v.bodyFont(w).height) rect.min.y = rect.max.y;
-        rect.min.x = @min(rect.max.x, rect.min.x + gutter);
+        rect.min.x = @min(rect.max.x, rect.min.x + v.text_gutter);
         return rect;
     }
     fn bodyFont(v: *View, w: *Window) *Font {
@@ -3287,11 +3315,16 @@ const View = struct {
                 w.frame_width = draw.Dx(body);
                 if (w.isdir) try w.columnate(v.host, v.bodyFont(w), draw.Dx(body));
                 if (draw.Dy(body) == 0) continue;
+                if (w.reveal_output) {
+                    try v.revealIn(w, i);
+                    w.reveal_output = false;
+                }
                 r.min.y = body.min.y;
                 v.fill(r, 0xffffea);
                 var f = try v.bodyFrame(w, body);
                 defer f.deinit();
                 const end = advance(w.doc.body.items, w.origin, f.count());
+                w.frame_end = end;
                 const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false) else null;
                 try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff, .tick_margin = true, .sweep = sweeping }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
@@ -3299,7 +3332,7 @@ const View = struct {
                 const thumb = w.thumb(f.count(), scale);
                 const y0 = top + thumb.start;
                 const y1 = top + thumb.end;
-                r.max.x = @min(r.max.x, r.min.x + 12);
+                r.max.x = @min(r.max.x, r.min.x + v.scroll_width);
                 v.fill(r, 0x99994c);
                 v.fill(draw.Rect(r.min.x, @intCast(y0), r.max.x - 1, @intCast(y1)), 0xffffea);
             }
@@ -4174,7 +4207,7 @@ const View = struct {
     fn pinScroll(v: *View, w: *Window, m: XWindow.Mouse) void {
         const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
         if (draw.Dy(rect) <= 2) return;
-        const center = rect.min.x - gutter + 6;
+        const center = rect.min.x - v.text_gutter + @divTrunc(v.scroll_width, 2);
         const y = std.math.clamp(m.y, rect.min.y + 1, rect.max.y - 1);
         if (m.x != center or m.y != y) v.warp = draw.Pt(center, y);
     }
@@ -4277,7 +4310,7 @@ const View = struct {
         const point = v.pointer orelse return v.key(k);
         if (!draw.ptinrect(point, v.target.r)) return;
         if (point.y < v.headerHeight(0)) {
-            if (point.x < gutter) return;
+            if (point.x < v.text_gutter) return;
             v.focusHeader(0);
         } else {
             if (v.ncol == 0) return;
@@ -4285,14 +4318,14 @@ const View = struct {
             const pane_rect = v.pane(i);
             if (point.x >= pane_rect.max.x) return;
             if (point.y < v.bodyTop(i)) {
-                if (point.x < pane_rect.min.x + gutter) return;
+                if (point.x < pane_rect.min.x + v.text_gutter) return;
                 v.focusHeader(1 + v.columnAt(i));
             } else {
                 const w = v.paneWindow(i, point.y) orelse return;
                 const r = v.slot(i, w);
                 if (!draw.ptinrect(point, r)) return;
                 const tag_hit = point.y < r.min.y + v.fileHeight(w);
-                if (tag_hit and point.x < r.min.x + gutter) return;
+                if (tag_hit and point.x < r.min.x + v.text_gutter) return;
                 if (v.focus != w.id) v.activate(w.id);
                 if (tag_hit and (!v.tagging or v.header != null)) {
                     v.cursor = w.tag_dot.end;
@@ -4500,6 +4533,9 @@ const View = struct {
         const i = @min(w.column, v.visible() - 1);
         if (w.id == v.focus and draw.Dy(v.bodyArea(i, w)) < v.bodyFont(w).height)
             v.growFile(i, w, 1);
+        try v.revealIn(w, i);
+    }
+    fn revealIn(v: *View, w: *Window, i: usize) !void {
         var frame = try v.bodyFrame(w, v.bodyArea(i, w));
         defer frame.deinit();
         const end = advance(w.doc.body.items, w.origin, frame.count());
@@ -4538,7 +4574,7 @@ const View = struct {
     fn beginDrag(v: *View, i: usize, m: XWindow.Mouse) bool {
         if (m.buttons != 1 and m.buttons != 2 and m.buttons != 4) return false;
         const pane_rect = v.pane(i);
-        if (m.x < pane_rect.min.x or m.x >= pane_rect.min.x + 12 or m.y < pane_rect.min.y) return false;
+        if (m.x < pane_rect.min.x or m.x >= pane_rect.min.x + v.scroll_width or m.y < pane_rect.min.y) return false;
         const start = draw.Pt(m.x, m.y);
         if (m.y < v.bodyTop(i)) {
             v.drag = .{ .band = .column, .id = 0, .column = i, .button = m.buttons, .start = start };
@@ -4596,17 +4632,17 @@ const View = struct {
         } else {
             // rowdragcol places the divider at the pointer, leaving
             // 80 pixels of text and a scrollbar on either side.
-            const lo = starts[from - 1] + 92 + border;
-            const hi = starts[from + 1] - 92;
+            const lo = starts[from - 1] + 80 + v.scroll_width + v.divider;
+            const hi = starts[from + 1] - 80 - v.scroll_width;
             if (lo > hi) return;
-            starts[from] = std.math.clamp(x, lo - border, hi - border) + border;
+            starts[from] = std.math.clamp(x, lo - v.divider, hi - v.divider) + v.divider;
         }
         for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - column_base;
-        v.warp = draw.Pt(starts[target] + 6, v.headerHeight(0) + @divTrunc(v.font.height, 2));
+        v.warp = draw.Pt(starts[target] + @divTrunc(v.scroll_width, 2), v.headerHeight(0) + @divTrunc(v.font.height, 2));
     }
     fn warpFile(v: *View, i: usize, w: *Window) void {
         const origin = v.slot(i, w).min;
-        v.warp = draw.Pt(origin.x + 6, origin.y + @divTrunc(v.font.height, 2));
+        v.warp = draw.Pt(origin.x + @divTrunc(v.scroll_width, 2), origin.y + @divTrunc(v.font.height, 2));
     }
     // Freeze the current pixel heights before changing one divider. A
     // window's weight measures the space beyond one tag line.
@@ -4614,7 +4650,7 @@ const View = struct {
         const weights = v.host.layout.items(.measured);
         for (s.windows[0..s.len], 0..) |member, j| {
             const r = v.slot(i, member);
-            weights[j] = @max(0, (draw.Dy(r) + dividerBefore(j + 1 < s.len) - v.headerHeight(0)) * 10);
+            weights[j] = @max(0, (draw.Dy(r) + v.dividerBefore(j + 1 < s.len) - v.headerHeight(0)) * 10);
         }
         for (s.windows[0..s.len], 0..) |member, j| member.weight = weights[j];
     }
@@ -4624,7 +4660,7 @@ const View = struct {
         const line = v.bodyFont(upper).height;
         var divider = y;
         if (divider > body) divider -= @mod(divider - body, line);
-        const boundary_y = std.math.clamp(divider + border, start + minimum, @max(start + minimum, end - minimum));
+        const boundary_y = std.math.clamp(divider + v.divider, start + minimum, @max(start + minimum, end - minimum));
         upper.weight = @max(0, (boundary_y - start - minimum) * 10);
         lower.weight = @max(0, (end - boundary_y - minimum) * 10);
     }
@@ -4707,7 +4743,7 @@ const View = struct {
                 divider = @min(divider, if (lines == 0) r.min.y + v.font.height else body.min.y + lines * v.bodyFont(landing).height);
             }
             v.measureStack(to, members);
-            v.divideFiles(landing, w, r.min.y, r.max.y + dividerBefore(landing != members.windows[members.len - 1]), divider);
+            v.divideFiles(landing, w, r.min.y, r.max.y + v.dividerBefore(landing != members.windows[members.len - 1]), divider);
             // Only presentation order changes. File IDs, 9P references
             // and the underlying document remain stable.
             const order = v.host.order.items;
@@ -4806,7 +4842,7 @@ const View = struct {
         if (s.active == 0) return;
         const above = s.windows[s.active - 1];
         const start = v.slot(i, above).min.y;
-        const end = v.slot(i, w).max.y + dividerBefore(s.active + 1 < s.len);
+        const end = v.slot(i, w).max.y + v.dividerBefore(s.active + 1 < s.len);
         v.measureStack(i, s);
         v.divideFiles(above, w, start, end, m.y);
         v.warpFile(i, w);
@@ -5018,7 +5054,7 @@ const View = struct {
         const band: Band = if (s.index == 0) .row else .column;
         const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
         const rect = v.area(i, band, w);
-        return v.tag(i, band, w, draw.Pt(std.math.clamp(m.x, rect.min.x + gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+        return v.tag(i, band, w, draw.Pt(std.math.clamp(m.x, rect.min.x + v.text_gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
     }
     fn sweepMouse(v: *View, m: XWindow.Mouse) !void {
         const s = v.sweep.?;
@@ -5048,7 +5084,7 @@ const View = struct {
         const i = @min(v.selected, v.visible() - 1);
         if (s.in_tag) {
             const rect = v.area(i, .file, w);
-            const x = @max(rect.min.x + gutter, @min(m.x, rect.max.x - 1));
+            const x = @max(rect.min.x + v.text_gutter, @min(m.x, rect.max.x - 1));
             return v.tag(i, .file, w, draw.Pt(x, std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
         }
         var f = try v.bodyFrame(w, v.bodyArea(i, w));
@@ -5174,11 +5210,11 @@ const View = struct {
                 const band: Band = if (index == 0) .row else .column;
                 const col = if (index == 0) 0 else @min(index - 1, v.visible() - 1);
                 const rect = v.area(col, band, owner);
-                return v.tag(col, band, owner, draw.Pt(@max(rect.min.x + gutter, @min(m.x, rect.max.x - 1)), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+                return v.tag(col, band, owner, draw.Pt(@max(rect.min.x + v.text_gutter, @min(m.x, rect.max.x - 1)), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
             }
             const col = @min(v.selected, v.visible() - 1);
             const rect = v.area(col, .file, owner);
-            const left = rect.min.x + gutter;
+            const left = rect.min.x + v.text_gutter;
             return v.tag(col, .file, owner, draw.Pt(@max(left, @min(m.x, rect.max.x - 1)), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
         }
         if (m.buttons & 1 == 0) v.anchor = null;
@@ -5202,7 +5238,7 @@ const View = struct {
                     m.y += v.slot(i, pane_window).min.y - old_top;
                 }
             } else {
-                if (m.y < v.bodyTop(i) and (pressed & 6 != 0 or m.x >= v.pane(i).min.x + gutter)) {
+                if (m.y < v.bodyTop(i) and (pressed & 6 != 0 or m.x >= v.pane(i).min.x + v.text_gutter)) {
                     const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
                     return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
@@ -5219,7 +5255,7 @@ const View = struct {
             }
             return;
         }
-        if (m.x < v.pane(i).min.x + 12 and (pressed == 1 or pressed == 2 or pressed == 4)) {
+        if (m.x < v.pane(i).min.x + v.scroll_width and (pressed == 1 or pressed == 2 or pressed == 4)) {
             v.pinScroll(w, m);
             v.scroll_hold = .{ .id = w.id, .button = pressed, .y = m.y, .due = Io.Timestamp.now(v.host.io, .awake).toMilliseconds() + 280 };
             _ = try v.scrollStep();
@@ -5254,12 +5290,11 @@ const View = struct {
 fn service(s: *post.Service, h: *Host) !void {
     try s.run(h.io, h, Host.session);
 }
-fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alternate: *Font, start_directory: bool) !void {
+fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alternate: *Font, start_directory: bool, desktop: @import("window.zig").Desktop) !void {
     const io = h.io;
     const a = h.a;
     if (font.height > 290 or alternate.height > 290) return error.FontTooLarge;
     var x: XWindow = undefined;
-    if (!h.explicit_size) h.size = try @import("window.zig").initialSize(io, a, env);
     try x.openResizable(io, a, env, "acme", h.size.w, h.size.h);
     if (@import("builtin").os.tag == .windows) x.notify_capture_loss = true;
     defer x.close();
@@ -5267,6 +5302,9 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     var view = View{ .host = h, .font = font, .alternate = alternate, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, h.size.w, h.size.h), draw.XRGB32) };
     defer view.target.deinit();
     defer view.entry.deinit(a);
+    view.divider = desktop.scale(2);
+    view.scroll_width = desktop.scale(12);
+    view.text_gutter = view.scroll_width + desktop.scale(4);
     view.clip.attach(io, env, &x);
     defer view.clip.deinit(a);
     view.initialLayout(start_directory);
@@ -5996,8 +6034,8 @@ test "Acme B2 submits local commands and never executes unsolicited external 9P 
     try t.expect(!output.doc.dirty);
     try output.replace(&h, zero, "manual ");
     try h.output(w.id, "third\n");
-    try t.expect(h.error_window.? != output.id);
-    try t.expectEqualStrings("manual hello\nagain\n", output.doc.body.items);
+    try t.expectEqual(output.id, h.error_window.?);
+    try t.expectEqualStrings("manual hello\nagain\nthird\n", output.doc.body.items);
 }
 
 test "Acme selection pipes log one undo step and avoid overwriting concurrent edits" {

@@ -37,3 +37,30 @@ Zig layout put it at x=617, 418 and 480 and started the resized file
 tags at y=34, 380 and 545 instead of 34, 367 and 520 on the first
 resize. Both builds now pass the same three resize checks in
 `acme-layout.py`. The test includes the final partial line of slack.
+
+VIS-18 reproduced on private X11 displays using xrdb and Xft.dpi.
+With a single file and no -W, the original Zig port always used
+17-pixel headers, a 12-pixel layout button and a 16-pixel gutter.
+The reference at 192 DPI gave 18, 17 and 23 respectively, with a
+36-pixel tab. At 266 DPI it gave 34, 24 and 32, with a 72-pixel tab.
+Both implementations now pass these checks in `acme-layout.py`,
+including the reference's unscaled behavior with -W. The test requires
+xrdb for this section. Native macOS Retina metrics remain unverified
+because the reference runs on Linux here. The X11 parser handles the
+Xft.dpi and Xft*dpi keys directly, without general Xrm pattern matching.
+
+VIS-13 reproduced with a two-column Acme, one file and three writes
+to acme/cons (8 bytes, 50 lines of 7 bytes each, then 5 bytes).
+The reference's right-column +Errors thumb started at y=50, 503 and
+496, the old Zig thumb at y=50, 62 and 592. The reference's index
+showed a modified scratch window with "Del Snarf | Look" after the
+name. A separate test writing acme/1/errors before and after inserting
+"manual " into the resulting directory +Errors showed that subsequent
+writes still used the same window. These checks now match. Warnings
+select the newly inserted text, while console writes follow the end.
+
+VIS-14 did not reproduce on the current branch. In a 201-line file
+with "needle" every 100 lines, three successive right clicks on the
+word put the pointer at (20,196), (20,196) and (20,61) and the thumb
+at y=298, 571 and 50 on both builds. Added this regression check and
+the VIS-13 console sequence to `acme-layout.py`.
