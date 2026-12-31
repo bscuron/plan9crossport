@@ -71,6 +71,7 @@ pub const Command = enum {
     rc,
     p,
     @"9p",
+    Netfiles,
     netfileget,
     netfileput,
     netfilestat,

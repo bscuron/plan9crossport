@@ -379,6 +379,37 @@ test "9P client and ramfs interoperate over a loopback stream" {
     _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
 }
 
+/// Fetch an Acme buffer from a named service, using the walked fid for
+/// both the type check and the read. Return true for a directory.
+pub fn fetchBuffer(io: Io, a: std.mem.Allocator, user: Str, address: Str, path: Str, out: *Io.Writer) !bool {
+    var s: Session = undefined;
+    try s.connect(io, address, user, "", false);
+    defer s.close(io);
+    const c = &s.client;
+    try c.walk(path);
+    const directory = (try c.stat()).mode & 0x80000000 != 0;
+    if (directory) {
+        var names = Io.Writer.Allocating.init(a);
+        defer names.deinit();
+        try list(c, a, .{ .address = address, .operation = .ls, .mark_directories = true }, &names.writer);
+        try @import("columns.zig").arrange(a, names.written(), out);
+    } else try transfer(io, a, c, .{ .address = address, .operation = .read }, out);
+    _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
+    return directory;
+}
+
+pub fn putBuffer(io: Io, user: Str, address: Str, path: Str, bytes: Str) !void {
+    var s: Session = undefined;
+    try s.connect(io, address, user, "", false);
+    defer s.close(io);
+    const c = &s.client;
+    try c.walk(path);
+    if ((try c.stat()).mode & 0x80000000 != 0) return error.IsDir;
+    try c.open(17);
+    if (bytes.len != 0) try c.write(0, bytes);
+    _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
+}
+
 /// Netfiles helpers for services already posted in the local 9P namespace.
 pub fn netfile(io: Io, alloc: std.mem.Allocator, user: Str, env: *const std.process.Environ.Map, cmd: @import("command.zig").Command, argv: Args, out: *Io.Writer) !u8 {
     const directory = cmd == .netfileget and argv.len != 0 and eq(argv[0], "-d");

@@ -1,0 +1,52 @@
+#!/bin/sh
+# Keep all traffic inside a new namespace.
+set -eu
+bin=$(cd "${1:-zig-out/bin}" && pwd)
+NAMESPACE=$(mktemp -d)
+export NAMESPACE PLAN9_DISPLAY=offscreen
+pids=
+cleanup(){
+    for p in $pids; do kill "$p" 2>/dev/null || :; done
+    for p in $pids; do wait "$p" 2>/dev/null || :; done
+    rm -rf "$NAMESPACE"
+}
+trap cleanup EXIT
+printf 'type is text\nplumb to netfileedit\n' >"$NAMESPACE/rules"
+"$bin/ramfs" -S local &
+pids="$!"
+"$bin/plumber" -f -p "$NAMESPACE/rules" &
+pids="$! $pids"
+"$bin/acme" &
+pids="$! $pids"
+retry(){
+    n=0
+    until "$@"; do
+        n=$((n+1))
+        test "$n" -lt 100 || return 1
+        sleep .05
+    done
+}
+for svc in local plumb acme; do retry test -S "$NAMESPACE/$svc"; done
+"$bin/9p" create local/message
+printf 'αβγ\n' | "$bin/netfileput" local message
+"$bin/Netfiles" &
+pids="$! $pids"
+retry "$bin/plumb" -d netfileedit -a 'addr=#1,#2' /n/local/message
+locate(){
+    id=$("$bin/9p" read acme/index | awk -v name="$1" '$6 == name {print $1}')
+    test -n "$id"
+}
+retry locate /n/local/message
+read_equals(){
+    test "$("$bin/9p" read "acme/$id/$1")" = "$2"
+}
+retry read_equals rdsel β
+read_equals body αβγ
+printf edited | "$bin/9p" write "acme/$id/body"
+"$bin/plumb" -d netfileedit -a 'addr=#0,#1' /n/local/message
+retry read_equals rdsel α
+read_equals body "$(printf 'αβγ\nedited')"
+"$bin/plumb" -d netfileedit /n/local
+retry locate /n/local/
+"$bin/9p" read "acme/$id/body" | grep -q message
+test "$("$bin/9p" read acme/index | grep -c '/n/local/message ')" -eq 1
