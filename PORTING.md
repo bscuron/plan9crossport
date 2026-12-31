@@ -174,6 +174,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/freq.c` | 1 | Partial |
 | `src/cmd/fsize.c` | 1 | Partial |
 | `src/cmd/getflags.c` | 1 | Partial |
+| `src/cmd/grap` | 15 | Pending |
 | `src/cmd/graph` | 5 | Partial (4096 marks per axis, 65536 overlays, empty input and malformed values differ) |
 | `src/cmd/grep` | 6 | Partial (uses libregexp, malformed input and diagnostics may differ) |
 | `src/cmd/gzip` | 7 | Partial (gzip and gunzip, debug output differs, zip implemented, unzip pending) |
