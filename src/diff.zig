@@ -259,8 +259,13 @@ const Diff = struct {
         for (edits) |change| try p.display(change, d.mode);
     }
 
-    fn names(d: *Diff, a: Allocator, path: Str) ![]Str {
-        var dir = try Io.Dir.cwd().openDir(d.io, path, .{ .iterate = true });
+    fn names(d: *Diff, a: Allocator, path: Str) !?[]Str {
+        var dir = Io.Dir.cwd().openDir(d.io, path, .{ .iterate = true }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try d.out.flush();
+            std.debug.print("diff: can't open {s}\n", .{path});
+            return null;
+        };
         defer dir.close(d.io);
         var it = dir.iterate();
         var list: std.ArrayList(Str) = .empty;
@@ -303,8 +308,11 @@ const Diff = struct {
         const pair = [2]Io.File.INode{ xs.inode, ys.inode };
         if ((try d.seen.getOrPut(d.alloc, pair)).found_existing) return;
         defer _ = d.seen.remove(pair);
-        var l = try d.names(a, x);
-        var r = try d.names(a, y);
+        // scandir tries both operands before abandoning an unreadable pair.
+        const left_names = try d.names(a, x);
+        const right_names = try d.names(a, y);
+        var l = left_names orelse return;
+        var r = right_names orelse return;
         while (l.len != 0 or r.len != 0) {
             const cmp = if (l.len == 0) std.math.Order.gt else if (r.len == 0) std.math.Order.lt else std.mem.order(u8, l[0], r[0]);
             if (cmp == .eq) {

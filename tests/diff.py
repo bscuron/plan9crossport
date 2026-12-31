@@ -140,3 +140,20 @@ with tempfile.TemporaryDirectory() as temp:
         y.write_bytes(b)
         for mode in ([], ["-n"], ["-c"], ["-a"], ["-e"], ["-f"], ["-b"], ["-w"]):
             check(*mode, x, y)
+
+    # A failed directory scan still tries the other operand. Recursive
+    # traversal continues with the next sibling after an unreadable pair.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        (left / "z").write_bytes(b"later left\n")
+        (right / "z").write_bytes(b"later right\n")
+        for a, b in ((left / "nested", right / "nested"), (x, y)):
+            mode = 0o700 if a.is_dir() else 0o600
+            try:
+                for amode, bmode in ((0, mode), (mode, 0), (0, 0)):
+                    a.chmod(amode)
+                    b.chmod(bmode)
+                    check(a, b)
+                    check("-r", left, right)
+            finally:
+                a.chmod(mode)
+                b.chmod(mode)
