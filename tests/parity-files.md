@@ -146,3 +146,27 @@ and Zig produced the same results in each case.
   They remain reserved by the editor, so programs with these names need
   an explicit path. This intentional extension was excluded from the
   command equivalence checks.
+
+### Acme Edit
+
+On a private display with the file containing `one\ntwo\none\n`,
+execute these tag selections via Mx and compare body, rdsel and +Errors.
+The Zig editor previously ignored the selected Edit event. The in-memory
+evaluator now handles these without attaching a shell or file handles.
+
+* CMD-43/44. `Edit 2` selects the second line without output. `Edit 1,2=`
+  and `Edit 2=#` print the filename followed by `:1,2` and `:#4,#8`.
+* CMD-46. `Edit ,x/one/p` and `Edit ,x//p` each print oneone.
+* CMD-41. `Edit "file"2p` prints two and `Edit X/file/ ,s/o/O/g` changes
+  all three lines. Tests also exercise two documents in one operation.
+* CMD-40. A group with address comma, 1c/hi/ and 3c/end/ on separate
+  lines between braces selects the full resulting text on both editors.
+* CMD-45. In a fresh fixture, 1c with hello, world and a period on
+  separate lines replaces line one with two lines in the reference.
+  A unit test covers this with a quoted file address.
+* CMD-49. Nonempty Edit arguments from a local sweep already submit
+  immediately through selectedCommand. The one-word Edit prompt remains.
+
+Nested process and file operations, out-of-order changes and combined
+undo across files remain open. Top-level process commands require local
+input or a matching delegated gesture.

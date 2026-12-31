@@ -1095,6 +1095,7 @@ const Header = struct {
 };
 
 const Host = struct {
+    edit_pattern: Buffer = .empty,
     // Scoped to a single UI dispatch under mutex. Asynchronous file
     // operations pass explicit origins when they acquire the same lock.
     event_origin: u8 = 'K',
@@ -1203,6 +1204,7 @@ const Host = struct {
         while (next) |job| : (next = job.next) job.control.stop(h.io);
         h.mutex.unlock(h.io);
         h.descriptors.cancel(h.io);
+        h.edit_pattern.deinit(h.a);
         h.commands.cancel(h.io);
         for (h.body_defaults) |path| if (path) |name| h.a.free(name);
         h.clearCollection();
@@ -3936,8 +3938,11 @@ const View = struct {
         if (!lookup) {
             if (!external) if (source) |src| return v.executeArgument(w, needle, src);
             if (external) {
-                // A 9P client may replay a built-in, but may not launch
-                // jobs, inject arguments or synthesize an Edit submission.
+                // Unsolicited Edit events can evaluate in-memory commands.
+                // Never route these through the file or process dispatcher.
+                const line = std.mem.trim(u8, needle, " \t\r\n");
+                if (line.len > 4 and eq(commandWord(line), "Edit"))
+                    return v.editMemory(w, std.mem.trimStart(u8, line[4..], " \t\r\n"));
                 if (!builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
@@ -4081,11 +4086,38 @@ const View = struct {
     }
     fn editCommand(v: *View, w: *Window, script: Str) !void {
         if (try v.editFileCommand(w, script)) return;
+        try v.editMemory(w, script);
+    }
+    fn editMemory(v: *View, w: *Window, script: Str) !void {
         const h = v.host;
         var arena = std.heap.ArenaAllocator.init(h.a);
         defer arena.deinit();
+        const sam = @import("sam.zig");
+        const a = arena.allocator();
+        var windows: std.ArrayList(*Window) = .empty;
+        try windows.append(a, w);
+        if (std.mem.findAny(u8, script, "XY\"") != null) {
+            outer: for (h.windows.items) |other| {
+                if (other.deleted or other.isdir or other.scratch()) continue;
+                for (windows.items) |seen| if (seen.doc == other.doc) continue :outer;
+                try windows.append(a, other);
+            }
+        }
+        const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
+        for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
+        const result = try sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items);
+        if (!eq(h.edit_pattern.items, result.pattern)) {
+            try h.edit_pattern.ensureTotalCapacity(h.a, result.pattern.len);
+            h.edit_pattern.clearRetainingCapacity();
+            h.edit_pattern.appendSliceAssumeCapacity(result.pattern);
+        }
+        for (windows.items, buffers) |win, f| {
+            if (!eq(win.doc.body.items, f.text) or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
+        }
+        try h.output(0, result.output);
+    }
+    fn applyEdit(h: *Host, w: *Window, result: @import("sam.zig").AcmeFile) !void {
         const old = w.doc.body.items;
-        const result = try @import("sam.zig").editBuffer(arena.allocator(), h.a, old, w.dot, script);
         if (!eq(old, result.text)) {
             // Log the changed span as one undo record even when sam matched
             // multiple ranges. Do not split a UTF-8 rune at either end.
@@ -4098,7 +4130,6 @@ const View = struct {
         }
         w.dot = result.dot;
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
-        try h.output(0, result.output);
     }
     fn editFiles(v: *View, w: *Window, op: u8, list: Str) !void {
         const h = v.host;
@@ -6213,6 +6244,42 @@ test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in 
     try v.key(0xf00d);
     try t.expectEqual(0, w.origin);
     try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
+}
+
+test "Acme Edit selects, prints addresses, reuses patterns and groups changes across files" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.rename(a, "file");
+    try w.doc.body.appendSlice(a, "one\ntwo\none\n");
+    try v.editCommand(w, "2");
+    try t.expectEqualStrings("two\n", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqual(1, h.windows.items.len);
+    try v.editCommand(w, "1,2=");
+    try v.editCommand(w, "2=#");
+    try v.editCommand(w, ",x/one/p");
+    try v.editCommand(w, ",x//p");
+    try t.expectEqualStrings("file:1,2\nfile:#4,#8\noneoneoneone", h.windows.items[1].doc.body.items);
+    const other = try v.newWindow();
+    try other.rename(a, "second");
+    try other.doc.body.appendSlice(a, "two\n");
+    try v.editCommand(w, "X/file|second/ ,s/o/O/g");
+    try t.expectEqualStrings("One\ntwO\nOne\n", w.doc.body.items);
+    try t.expectEqualStrings("twO\n", other.doc.body.items);
+    try v.editCommand(w, "\"second\"1c\nhello\nworld\n.");
+    try t.expectEqualStrings("hello\nworld\n", other.doc.body.items);
+    try v.editCommand(w, ",{\n1c/hi/\n3c/end/\n}");
+    try t.expectEqualStrings("hitwO\nend", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("One\ntwO\nOne\n", w.doc.body.items);
 }
 
 test "Acme Look wraps and Edit applies sam substitutions as one undoable change" {
