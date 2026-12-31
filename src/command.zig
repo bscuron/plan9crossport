@@ -44,6 +44,7 @@ pub const Command = enum {
     freq,
     tee,
     tail,
+    tar,
     gunzip,
     gzip,
     file,
