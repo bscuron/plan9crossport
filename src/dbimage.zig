@@ -95,17 +95,9 @@ pub const Image = struct {
         other.segments = try a.dupe(Segment, im.segments);
         return other;
     }
-    pub fn relocate(im: Image, name: Str, start: u64, end: u64, off: u64) !void {
-        for (im.segments) |*seg| {
-            if (!std.mem.eql(u8, name, seg.kind)) continue;
-            if (end < start) return error.MapEnd;
-            if (!seg.zero and (off > im.data.len or end - start > im.data.len - off)) return error.MapOffset;
-            seg.base = start;
-            seg.size = end - start;
-            seg.offset = off;
-            return;
-        }
-        return error.Map;
+    pub fn segment(im: Image, name: Str) ?*Segment {
+        for (im.segments) |*seg| if (std.mem.eql(u8, name, seg.kind)) return seg;
+        return null;
     }
     pub fn read(im: Image, at: u64, n: usize) !u64 {
         if (n > 8) return error.Unmapped;
@@ -114,6 +106,8 @@ pub const Image = struct {
             const pos = std.math.add(u64, at, i) catch return error.Unmapped;
             for (im.segments) |seg| {
                 if (pos < seg.base or pos - seg.base >= seg.size) continue;
+                // Map fields are editable independently of the underlying file.
+                if (!seg.zero and (seg.offset >= im.data.len or pos - seg.base >= im.data.len - seg.offset)) return error.Unmapped;
                 bytes[i] = if (seg.zero) 0 else im.data[@intCast(seg.offset + (pos - seg.base))];
                 break;
             } else return error.Unmapped;
@@ -194,7 +188,7 @@ pub const Image = struct {
             try out.print("{c} map           \t`{s}'\n", .{ c, if (c == '?') im.filename else "-" });
             for (im.segments) |seg| {
                 try out.print("{s}       \t", .{seg.kind});
-                for ([_]u64{ seg.base, seg.base + seg.size, seg.offset }) |v| {
+                for ([_]u64{ seg.base, seg.base +% seg.size, seg.offset }) |v| {
                     var buf: [24]u8 = undefined;
                     const text = if (v == 0) "0" else try std.fmt.bufPrint(&buf, "0x{x}", .{v});
                     try out.print("{s:<16} ", .{text});

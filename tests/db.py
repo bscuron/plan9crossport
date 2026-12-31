@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import struct
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import tempfile
 
 def fixture(symbols=False):
     data = bytearray(8192 + 64)
+
     def put(offset, fmt, *args):
         struct.pack_into("<" + fmt, data, offset, *args)
 
@@ -59,6 +61,10 @@ commands = b"""$m
 0x2000?s
 0x1000,2/aXn
 0x2000?YVZ
+?m
+?m text
+?m text 0
+?m text 0 1
 0x2040?X
 0x1000?l #0302
 0x1000?L #07060504
@@ -121,3 +127,12 @@ with tempfile.TemporaryDirectory() as temp:
         got = capture(argv, b"0?4C\n0?w 0\n", "sample")
         assert b"A\\x01\\x09\\x0a" in got[0] and raw.read_bytes() == b"A\x01\t\n"
         assert image.read_bytes() == fixture()
+
+    if shutil.which("cc"):
+        (root / "source.c").write_text("int marker(void) {\n    return 12;\n}\n"
+                                       "int main(void) {\n    return marker();\n}\n")
+        subprocess.run(["cc", "-g", "-gdwarf-4", "-o", "source", "source.c"],
+                       cwd=root, timeout=30, check=True)
+        if (root / "source").read_bytes().startswith(b"\x7fELF"):
+            loc, err = capture([bin_dir / "db"], b"marker=z\nmain=z\n$q\n", "source")
+            assert b"source.c:1\n" in loc and b"source.c:4\n" in loc, (loc, err)
