@@ -338,15 +338,26 @@ with tempfile.TemporaryDirectory() as root:
             time.sleep(.02)
         assert body==b"a",body
         assert ctl()==[b"/mnt/font/Fixed/30a/font",b"90"]
-        # Hand a tag command back to Acme as a 9P client would.
-        tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
-        pos=tag.index("Font")
-        subprocess.run([sys.argv[1],"9p","write","acme/1/event"],
-                       input=f"Mx{pos} {pos+4}\n".encode(),check=True)
-        for _ in range(100):
-            if ctl()==[b"/mnt/font/Fixed/15/font",b"45"]: break
-            time.sleep(.02)
-        assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
+        # Opening event hides Undo and Put and changes tag coordinates.
+        # Keep the reader open until the command has been handled.
+        reader=subprocess.Popen([sys.argv[1],"9p","read","acme/1/event"],stdout=subprocess.PIPE)
+        try:
+            import select
+            assert select.select([reader.stdout],[],[],4)[0]
+            changes=os.read(reader.stdout.fileno(),512)
+            assert changes.startswith(b"Ed") and b"\nEi" in changes,changes
+            tag=subprocess.check_output([sys.argv[1],"9p","read","acme/1/tag"]).decode()
+            assert "Undo Put |" not in tag
+            pos=tag.index("Font")
+            subprocess.run([sys.argv[1],"9p","write","acme/1/event"],
+                           input=f"Mx{pos} {pos+4}\n".encode(),check=True)
+            for _ in range(100):
+                if ctl()==[b"/mnt/font/Fixed/15/font",b"45"]: break
+                time.sleep(.02)
+            assert ctl()==[b"/mnt/font/Fixed/15/font",b"45"]
+        finally:
+            reader.kill()
+            reader.wait()
         # Shift-button 3 on the first word wraps to the last occurrence.
         subprocess.run([sys.argv[1],"9p","write","acme/1/body"],
                        input=b"bc abc abc",check=True)

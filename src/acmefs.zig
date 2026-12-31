@@ -175,6 +175,7 @@ const Window = struct {
     tag_height: i32 = 0,
     tag_expanded: bool = true,
     file_menu: bool = true,
+    menu_origin: u8 = 'K',
     menu_state: ?u4 = 0,
     edit_serial: u64 = 0,
     edit_output: ?Buffer = null,
@@ -242,7 +243,7 @@ const Window = struct {
     }
     fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
         w.join_next = false;
-        return w.replaceFrom(h, where, data, 'K');
+        return w.replaceFrom(h, where, data, h.event_origin);
     }
     // Coalesce the current keyboard run in history, while publishing
     // each insertion or erase separately to 9P event readers and Zerox.
@@ -267,13 +268,16 @@ const Window = struct {
         try w.replace(h, where, data);
     }
     fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
+        return w.replacePair(h, where, data, source, source);
+    }
+    fn replacePair(w: *Window, h: *Host, where: Range, data: Str, remove: u8, insert: u8) !void {
         if (where.start == where.end and data.len == 0) return;
         const old = try h.a.dupe(u8, w.doc.body.items[where.start..where.end]);
         errdefer h.a.free(old);
         const new = try h.a.dupe(u8, data);
         errdefer h.a.free(new);
         try w.doc.changes.ensureUnusedCapacity(h.a, 1);
-        try w.editFrom(h, where, new, source);
+        try w.editPair(h, where, new, remove, insert);
         w.recordChange(h, where.start, old, new, false);
     }
     fn changeName(w: *Window, h: *Host, name: Str) !void {
@@ -284,7 +288,7 @@ const Window = struct {
         errdefer h.a.free(new);
         try w.doc.changes.ensureUnusedCapacity(h.a, 1);
         const stamp = w.doc.stamp;
-        try w.rename(h.a, new);
+        try w.renameFrom(h.a, new, h);
         w.join_next = false;
         w.recordChange(h, 0, old, new, true);
         w.doc.changes.items[w.doc.revision - 1].name_stamp = stamp;
@@ -307,12 +311,12 @@ const Window = struct {
             const to = if (redo) c.after.items else c.before;
             if (c.rename) {
                 const previous_stamp = w.doc.stamp;
-                try w.rename(h.a, to);
+                try w.renameFrom(h.a, to, h);
                 w.doc.stamp = c.name_stamp;
                 w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1].name_stamp = previous_stamp;
                 w.doc.warned = false;
             } else {
-                try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, 'K');
+                try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, h.event_origin);
                 w.dot = .{ .start = c.at, .end = c.at + to.len };
             }
             if (c.file_crlf) |crlf| {
@@ -471,14 +475,25 @@ const Window = struct {
         }
     }
     fn rename(w: *Window, a: Alloc, name: Str) !void {
+        return w.renameFrom(a, name, null);
+    }
+    fn renameFrom(w: *Window, a: Alloc, name: Str, h: ?*Host) !void {
         if (std.mem.indexOfAny(u8, name, "\x00\r\n") != null) return error.BadName;
         const changed = !eq(w.tag.items[0..w.name_len], name);
         if (w.tag.items.len == 0) try w.tag.appendSlice(a, View.file_text);
         if (!changed) return;
         if (w.otherView() and std.mem.endsWith(u8, name, "/")) return error.IsDir;
-        for (w.doc.views.items) |view| if (!view.deleted) try view.tag.ensureTotalCapacity(a, view.tag.items.len - view.name_len + name.len);
         for (w.doc.views.items) |view| {
             if (view.deleted) continue;
+            try view.tag.ensureTotalCapacity(a, view.tag.items.len - view.name_len + name.len);
+            if (h != null and view.readers != 0) try view.events.ensureUnusedCapacity(a, 194 + @min(1024, name.len));
+        }
+        for (w.doc.views.items) |view| {
+            if (view.deleted) continue;
+            if (h) |host| {
+                try view.tagEvents(host, 0, view.name_len, name, host.event_origin);
+                view.menu_origin = host.event_origin;
+            }
             view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
             view.movePrefix(view.name_len, name.len);
             view.name_len = name.len;
@@ -489,7 +504,8 @@ const Window = struct {
     }
     // Match winsettag1. Invalidate the generated words when a keyboard
     // edit touches them. Keep the user's command suffix after the bar.
-    fn syncMenu(w: *Window, a: Alloc) !void {
+    fn syncMenu(w: *Window, h: *Host) !void {
+        const a = h.a;
         const menu_enabled = w.file_menu and !w.isdir and !std.mem.endsWith(u8, w.tag.items[0..w.name_len], "+Errors");
         const undo = menu_enabled and w.doc.revision > 0;
         const redo = menu_enabled and w.doc.revision < w.doc.changes.items.len;
@@ -507,7 +523,13 @@ const Window = struct {
             if (missing_bar and w.doc.revision == 0) @as(Str, " Look ") else "",
         });
         const old = w.bar();
-        try w.tag.replaceRange(a, w.name_len, old - w.name_len, menu);
+        // winsettag1 rewrites only the changed tail up to and including
+        // the bar. Never send the unchanged suffix as a second insertion.
+        const previous_menu = w.tag.items[w.name_len..old];
+        const common = std.mem.indexOfDiff(u8, previous_menu, menu) orelse menu.len;
+        try w.tag.ensureTotalCapacity(a, w.tag.items.len - previous_menu.len + menu.len);
+        try w.tagEvents(h, w.name_len + common, old, menu[common..], w.menu_origin);
+        w.tag.replaceRangeAssumeCapacity(w.name_len, old - w.name_len, menu);
         w.movePrefix(old, w.name_len + menu.len);
         w.menu_state = state;
     }
@@ -775,7 +797,7 @@ const Window = struct {
         h.logWindow(w, "put");
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
-        try w.syncMenu(h.a);
+        try w.syncMenu(h);
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.doc.dirty and !w.doc.warned) });
         if (!verbose) return;
         const width: u32 = @intCast(@max(0, w.frame_width orelse @as(i32, @intCast(h.size.w))));
@@ -791,6 +813,9 @@ const Window = struct {
         try out.print(" {d:>11} {d:>11} {d:>11} ", .{ @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
+        const prior = h.event_origin;
+        h.event_origin = 'F';
+        defer h.event_origin = prior;
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (eq(line, "show")) {
@@ -807,12 +832,15 @@ const Window = struct {
                 w.doc.dirty = eq(line, "dirty");
                 if (!w.doc.dirty) w.resetHistory(h.a);
             } else if (eq(line, "cleartag")) {
-                w.tag.shrinkRetainingCapacity(w.bar());
+                const end = w.bar();
+                try w.tagEvents(h, end, w.tag.items.len, "", 'F');
+                w.tag.shrinkRetainingCapacity(end);
                 w.tag_dot = zero;
             } else if (eq(line, "menu") or eq(line, "nomenu")) {
                 w.file_menu = eq(line, "menu");
+                w.menu_origin = 'F';
                 w.menu_state = null;
-                try w.syncMenu(h.a);
+                try w.syncMenu(h);
             } else if (std.mem.startsWith(u8, line, "font ")) {
                 try w.setFont(h, line[5..]);
             } else if (std.mem.startsWith(u8, line, "dump ") or std.mem.startsWith(u8, line, "dumpdir ")) {
@@ -869,18 +897,22 @@ const Window = struct {
         try w.events.append(h.a, '\n');
         h.ready.broadcast(h.io);
     }
+    fn tagEvents(w: *Window, h: *Host, lo: usize, hi: usize, insert: Str, source: u8) !void {
+        if (w.readers == 0 or (lo == hi and insert.len == 0)) return;
+        try w.events.ensureUnusedCapacity(h.a, 194 + @min(1024, insert.len));
+        const q0 = runes(w.tag.items[0..lo]);
+        if (hi != lo) try w.notify(h, source, 'd', q0, q0 + runes(w.tag.items[lo..hi]), "");
+        if (insert.len != 0) try w.notify(h, source, 'i', q0, q0 + runes(insert), insert);
+    }
     fn changeTag(w: *Window, h: *Host, lo: usize, hi: usize, insert: Str, source: u8) !void {
         if (lo == hi and insert.len == 0) return;
         const queued = w.events.items.len;
         errdefer w.events.shrinkRetainingCapacity(queued);
-        if (w.readers != 0) {
-            const q0 = runes(w.tag.items[0..lo]);
-            if (hi != lo) try w.notify(h, source, 'd', q0, q0 + runes(w.tag.items[lo..hi]), "");
-            if (insert.len != 0) try w.notify(h, source, 'i', q0, q0 + runes(insert), insert);
-        }
+        try w.tagEvents(h, lo, hi, insert, source);
+        w.menu_origin = source;
         // Keyboard edits may include the name and the generated menu. Keep
         // the filename boundary independent of spaces in native paths.
-        const editing_name = source == 'K' and (lo < w.name_len or (lo == hi and lo == w.name_len));
+        const editing_name = (source == 'K' or source == 'M') and (lo < w.name_len or (lo == hi and lo == w.name_len));
         const updated_len = if (editing_name) w.name_len - (@min(w.name_len, hi) - lo) + insert.len else w.name_len;
         // Group keystrokes in a single inline rename. A save, another
         // view's edit or a new click starts a separate undo record.
@@ -931,6 +963,9 @@ const Window = struct {
         w.join_next = w.nomark;
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
+        return w.editPair(h, where, text, source, source);
+    }
+    fn editPair(w: *Window, h: *Host, where: Range, text: Str, remove: u8, insert: u8) !void {
         // Reserve every destination before publishing any notifications.
         const doc = w.doc;
         try doc.body.ensureTotalCapacity(h.a, doc.body.items.len - (where.end - where.start) + text.len);
@@ -938,14 +973,15 @@ const Window = struct {
         for (doc.views.items) |view| {
             if (view.deleted or view.readers == 0) continue;
             const q0 = runes(doc.body.items[0..where.start]);
-            if (where.start != where.end) try view.notify(h, source, 'D', q0, q0 + runes(doc.body.items[where.start..where.end]), "");
-            if (text.len != 0) try view.notify(h, source, 'I', q0, q0 + runes(text), text);
+            if (where.start != where.end) try view.notify(h, remove, 'D', q0, q0 + runes(doc.body.items[where.start..where.end]), "");
+            if (text.len != 0) try view.notify(h, insert, 'I', q0, q0 + runes(text), text);
         }
         doc.body.replaceRangeAssumeCapacity(where.start, where.end - where.start, text);
         doc.generation +%= 1;
         for (doc.views.items) |view| {
             if (view.deleted) continue;
             if (view != w) view.join_next = false;
+            view.menu_origin = if (text.len != 0) insert else remove;
             view.rebase(where, text);
         }
         doc.dirty = true;
@@ -1059,6 +1095,9 @@ const Header = struct {
 };
 
 const Host = struct {
+    // Scoped to a single UI dispatch under mutex. Asynchronous file
+    // operations pass explicit origins when they acquire the same lock.
+    event_origin: u8 = 'K',
     // The first tag spans the row. The remaining entries follow the columns.
     headers: [Dump.max_columns + 1]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([Dump.max_columns]Header, @splat(Header.initial(View.col_text.len))),
     io: Io,
@@ -1894,7 +1933,7 @@ const Session = struct {
         var out = Io.Writer.fixed(&s.buf);
         switch (n.kind) {
             .tag => {
-                try w.syncMenu(h.a);
+                try w.syncMenu(h);
                 return slice(w.tag.items, t.offset, buf.len);
             },
             .body => return slice(body, t.offset, buf.len),
@@ -2038,10 +2077,13 @@ const Session = struct {
                     const w = h.get(n.id).?;
                     if (w.readers == 0 and !w.isdir) {
                         w.file_menu = false;
+                        w.menu_origin = 'E';
                         w.menu_state = null;
                         h.changed = true;
                     }
                     w.readers += 1;
+                    errdefer w.readers -= 1;
+                    try w.syncMenu(h);
                 }
                 f.mode = mode;
                 return .{ .kind = .Ropen, .qid = n.qid(), .iounit = s.limit - 24 };
@@ -2258,7 +2300,10 @@ const Command = struct {
         }
         if (job.replace and result.success and w != null and w.?.doc.generation == job.generation) {
             const selected = std.meta.eql(w.?.dot, job.where);
-            try w.?.replace(h, job.where, result.out);
+            // wrsel truncates on open and writes the output through
+            // the file server. Preserve both origins in one undo step.
+            w.?.join_next = false;
+            try w.?.replacePair(h, job.where, result.out, 'E', 'F');
             if (selected) w.?.dot = .{ .start = job.where.start, .end = job.where.start + result.out.len };
             return h.outputIn(job.id, job.output_dir, result.diagnostics);
         }
@@ -3482,7 +3527,7 @@ const View = struct {
                 v.fill(r, 0xffffff);
             }
             for (s.windows[0..s.len]) |w| {
-                if (!(v.tagging and v.header == null and v.focus == w.id)) try w.syncMenu(v.host.a);
+                if (!(v.tagging and v.header == null and v.focus == w.id)) try w.syncMenu(v.host);
                 try v.tag(i, .file, w, null);
                 var r = v.slot(i, w);
                 const body = v.bodyArea(i, w);
@@ -3672,6 +3717,9 @@ const View = struct {
         try v.reveal(target);
     }
     fn replay(v: *View) !void {
+        const prior = v.host.event_origin;
+        v.host.event_origin = 'M';
+        defer v.host.event_origin = prior;
         const replies = &v.host.replies;
         defer replies.clearRetainingCapacity();
         for (replies.items) |event| {
@@ -4208,12 +4256,12 @@ const View = struct {
         } else if (v.tagging) {
             const file = w.?;
             const menu_edit = lo < file.bar() and (hi > file.name_len or lo > file.name_len);
-            try file.changeTag(h, lo, hi, insert, 'K');
+            try file.changeTag(h, lo, hi, insert, h.event_origin);
             if (menu_edit) file.menu_state = null;
             const caret = lo + insert.len;
             const suffix = !menu_edit and lo >= file.bar();
             file.tag_dot = .{ .start = caret, .end = caret };
-            try file.syncMenu(h.a);
+            try file.syncMenu(h);
             v.cursor = if (suffix) file.tag_dot.end else caret;
             v.clampTag(file.tag.items);
             return;
@@ -5376,6 +5424,9 @@ const View = struct {
         }
     }
     fn mouse(v: *View, event: XWindow.Mouse) !void {
+        const prior = v.host.event_origin;
+        v.host.event_origin = 'M';
+        defer v.host.event_origin = prior;
         // Losing Win32 capture must not commit a drag or run a partial
         // command, and a held scrollbar must stop even without a release.
         if (@import("builtin").os.tag == .windows and event.cancelled) {
@@ -6067,6 +6118,7 @@ test "Acme double-click selection and button chords use the active buffer and de
     const w = try v.newWindow();
     const text = "x λabc (x(y)z)\r\nsecond\n";
     try w.replace(&h, zero, text);
+    w.readers = 1;
     const nested = View.doubleClick(text, "x λabc (".len);
     try t.expectEqualStrings("x(y)z", text[nested.start..nested.end]);
     const line = View.doubleClick(text, "x λabc (x(y)z)".len);
@@ -6080,6 +6132,7 @@ test "Acme double-click selection and button chords use the active buffer and de
     for ([_]u32{ 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(100 + 10 * i) });
     try t.expectEqualStrings(text, w.doc.body.items);
     try t.expectEqualStrings("λabc", text[w.dot.start..w.dot.end]);
+    try t.expectEqualStrings("MD2 6 0 0 \nMI2 6 0 4 λabc\n", w.events.items);
     const rev = w.doc.revision;
     for ([_]u32{ 1, 5, 1, 5, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = insert, .y = y, .time = @intCast(1100 + 10 * i) });
     try t.expectEqualStrings(text, w.doc.body.items);
@@ -6317,7 +6370,9 @@ test "Acme selection pipes log one undo step and avoid overwriting concurrent ed
     w.dot = .{ .start = 6, .end = 8 };
     var job = Command{ .host = &h, .id = w.id, .where = w.dot, .generation = w.doc.generation, .replace = true };
     defer job.arena.deinit();
+    w.readers = 1;
     try job.publish(.{ .out = "middle", .success = true });
+    try t.expectEqualStrings("ED6 7 0 0 \nFI6 12 0 6 middle\n", w.events.items);
     try t.expectEqualStrings("first middle last", w.doc.body.items);
     try t.expectEqualStrings("middle", w.doc.body.items[w.dot.start..w.dot.end]);
     try t.expectEqual(1, w.doc.revision);
@@ -8862,7 +8917,7 @@ test "Acme directory and +Errors tags omit file commands, and Zerox of a directo
     try t.expectEqualStrings("folder/ is a directory; Zerox illegal\n", log.doc.body.items);
     for ([_]*Window{ w, log }) |win| {
         try win.replace(&h, zero, "edit");
-        try win.syncMenu(a);
+        try win.syncMenu(&h);
         for ([_]Str{ "Undo", "Redo", "Put" }) |name| try t.expect(std.mem.find(u8, win.tag.items, name) == null);
     }
 }
@@ -8944,11 +8999,11 @@ test "Acme event menu follows the last reader, data clunk ends nomark and backsp
         _ = try s.dispatch(&.{ .kind = .Topen, .fid = fid, .mode = 2 }, h.io);
     }
     for ([_]u32{ 1, 2 }) |fid| {
-        try w.syncMenu(h.a);
+        try w.syncMenu(&h);
         try t.expect(std.mem.find(u8, w.tag.items, "Undo") == null);
         _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = fid }, h.io);
     }
-    try w.syncMenu(h.a);
+    try w.syncMenu(&h);
     try t.expect(std.mem.find(u8, w.tag.items, "Undo Put") != null);
     try w.control(&h, "nomark");
     try w.write(&h, .addr, "#0");
@@ -8976,7 +9031,7 @@ test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
     try v.key(23);
     try t.expectEqualStrings("file Del Snarf | Look ", w.tag.items);
     try w.replace(&h, zero, "z");
-    try w.syncMenu(a);
+    try w.syncMenu(&h);
     v.cursor = w.tag.items.len;
     try v.key(23);
     try v.key(23);
@@ -9053,4 +9108,18 @@ test "Acme lookup events carry absolute filenames, addresses and source rune coo
     try t.expectEqual(3, target.original.flag);
     try t.expectEqual(1, target.expanded.flag);
     try t.expectEqualStrings(":2", target.expanded.text.bytes());
+}
+
+test "Acme ctl publishes changed tag ranges using rune offsets and file-server origin" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("λ");
+    try w.control(&h, "nomenu");
+    w.readers = 1;
+    try w.control(&h, "name renamed\ncleartag\nmenu\nnomenu\n");
+    try t.expectEqualStrings("Fd0 1 0 0 \nFi0 7 0 7 renamed\nFd19 25 0 0 \n" ++
+        "Fd18 19 0 0 \nFi18 28 0 10 Undo Put |\nFd18 28 0 0 \nFi18 19 0 1 |\n", w.events.items);
+    try t.expectEqualStrings("renamed Del Snarf |", w.tag.items);
+    try t.expectEqual(@as(u8, 'K'), h.event_origin);
 }
