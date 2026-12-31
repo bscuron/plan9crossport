@@ -386,6 +386,15 @@ const Document = struct {
     }
 };
 
+pub fn convertInput(io: Io, a: std.mem.Allocator, root: Str, args: []const [:0]const u8, data: Str, out: *Io.Writer) !void {
+    var opt: Options = .{};
+    _ = try opt.parse(args);
+    var body = Io.Writer.Allocating.init(a);
+    var d: Document = .{ .out = &body.writer, .fonts = try Fonts.init(io, a, root), .opt = opt };
+    try d.convert(data);
+    try d.output(out, body.written());
+}
+
 pub fn run(io: Io, gpa: std.mem.Allocator, root: ?Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
