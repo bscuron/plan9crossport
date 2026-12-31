@@ -133,3 +133,16 @@ for rune in ("å", "漢", "🍅"):
 # Padding still applies to the preceding complete odd page.
 for options in ("-t2b -l2 -s: -p", "-t2b -l2 -s: -p -f", "-t2b -l2 -s: -p +2"):
     check(b"1\n2\n3\n4\npartial", options)
+
+# A second numeric tab or numbering option changes the width while
+# retaining the character previously supplied to intopt.
+for options in ("-te:2 -e4", "-te:2 -e", "-ti.4 -i2", "-ti.4 -i",
+                "-tn:1 -n2", "-tn:1 -n", "-t2 -n:2 -n3 -s:", "-ti.4 -o10 -i2"):
+    check(b"a:b_c\td    e            f\nfoo\nbar\n", options)
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "file"
+    path.write_bytes(b"hello\n")
+    for options in ("-t", "-t2", "-ta2", "-tm"):
+        check(b"", options, [directory, path])
+        check(b"", options, [path, directory])
