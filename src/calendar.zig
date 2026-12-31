@@ -155,7 +155,7 @@ pub const Civil = struct {
     }
 };
 
-fn secondsArgument(s: Str) i64 {
+fn integerPrefix(s: Str) i64 {
     var digits = std.mem.trimStart(u8, s, " \t\n\r");
     const negative = std.mem.startsWith(u8, digits, "-");
     if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
@@ -192,7 +192,7 @@ pub fn date(io: Io, zone_path: ?Str, argv: Args, out: *Io.Writer) !u8 {
             },
         };
     }
-    const now = if (args.len == 1) secondsArgument(args[0]) else Io.Timestamp.now(io, .real).toSeconds();
+    const now = if (args.len == 1) integerPrefix(args[0]) else Io.Timestamp.now(io, .real).toSeconds();
     if (as_number) {
         try out.print("{d}\n", .{now});
         return 0;
@@ -300,7 +300,7 @@ pub fn calendar(io: Io, env: *const std.process.Environ.Map, argv: Args, out: *I
                     args = args[1..];
                     break :blk arg;
                 };
-                ahead = std.fmt.parseInt(i32, s, 10) catch 0;
+                ahead = @truncate(integerPrefix(s));
                 break;
             },
             else => return usage(),
@@ -327,21 +327,19 @@ pub fn calendar(io: Io, env: *const std.process.Environ.Map, argv: Args, out: *I
     for (0..@max(1, args.len)) |i| {
         const path: Str = if (args.len > 0) args[i] else try std.fmt.bufPrint(&path_buf, "{s}/lib/calendar", .{env.get("HOME") orelse ""});
         const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-            std.debug.print("calendar: can't open {s}: {s}\n", .{ path, @errorName(err) });
+            std.debug.print("calendar: can't open {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
             return 1;
         };
         defer file.close(io);
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &buf);
         while (true) {
-            const line = reader.interface.takeSentinel('\n') catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.StreamTooLong => {
-                    _ = reader.interface.discardDelimiterInclusive('\n') catch break;
-                    continue;
-                },
-                else => return err,
+            // Brdline stops scanning this file when no full line fits in
+            // the Biobuf, including an unterminated final line.
+            const raw = reader.interface.takeSentinel('\n') catch |err| switch (err) {
+                error.EndOfStream, error.StreamTooLong, error.ReadFailed => break,
             };
+            const line = std.mem.sliceTo(raw, 0);
             for (dates[0..n]) |day| {
                 if (reminder(line[0..@min(line.len, 1023)], day, check_year)) {
                     try out.print("{s}\n", .{line});

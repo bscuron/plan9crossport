@@ -454,6 +454,13 @@ compare date -u 0
 compare date -u 951782400
 compare date -u -- -1
 compare calendar -ydp 10 "$tmp/input"
+compare calendar -dp 010suffix "$tmp/input"
+compare calendar -dp 0x10 "$tmp/input"
+compare calendar "$tmp/not-a-calendar"
+# Exercise calendar's 8192-byte Brdline limit and C-string handling.
+day=$("$ref/date" | awk '{print $2,$3}')
+printf '%s\000suffix\n%8192s\n%s\n' "$day" '' "$day" > "$tmp/lines"
+compare calendar "$tmp/lines"
 printf "inch\\ncm\\n3 meters²\\ncm²\\n32 °F\\n°C\\n" > "$tmp/input"
 compare units -v
 compare units src/data/units
