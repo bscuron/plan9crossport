@@ -295,7 +295,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libmp` | 38 | Pending |
 | `src/libmux` | 6 | Pending |
 | `src/libndb` | 23 | Pending |
-| `src/libplumb` | 5 | Pending |
+| `src/libplumb` | 5 | Partial (message framing and attributes) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, UTF-8 substitution. Rune substitution pending) |
 | `src/libsec` | 65 | Pending |
 | `src/libsunrpc` | 17 | Pending |
