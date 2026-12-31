@@ -137,7 +137,7 @@ const Shell = struct {
         if (dirs.len == 0 or std.fs.path.isAbsolute(name) or
             std.mem.startsWith(u8, name, "./") or std.mem.startsWith(u8, name, "../") or
             (@import("builtin").os.tag == .windows and
-                (std.mem.startsWith(u8, name, ".\\") or std.mem.startsWith(u8, name, "..\\")))) return &.{"."};
+                (std.mem.startsWith(u8, name, ".\\") or std.mem.startsWith(u8, name, "..\\")))) return &.{""};
         return dirs;
     }
 
@@ -307,6 +307,74 @@ const Shell = struct {
             statements = next;
         }
         if (matched) try sh.eval(arm.?[0 .. arm.?.len - statements.len]);
+    }
+
+    fn writeWord(sh: *Shell, word: Str) !void {
+        // rc's %q accepts glob characters and quotes only lexical separators.
+        if (word.len == 0 or std.mem.findAny(u8, word, "\n \t#;&|^$=`'{}()<>") != null)
+            return @import("flags.zig").quote(sh.out, word);
+        try sh.out.writeAll(word);
+    }
+
+    fn whatis(sh: *Shell, names: Words) !void {
+        if (names.len == 0) {
+            std.debug.print("rc: Usage: whatis name ...\n", .{});
+            sh.status = 1;
+            return;
+        }
+        sh.status = 0;
+        for (names) |name| {
+            const values = try sh.get(name);
+            if (values.len != 0) {
+                try sh.out.print("{s}=", .{name});
+                if (values.len > 1) try sh.out.writeByte('(');
+                for (values, 0..) |value, i| {
+                    if (i != 0) try sh.out.writeByte(' ');
+                    try sh.writeWord(value);
+                }
+                if (values.len > 1) try sh.out.writeByte(')');
+                try sh.out.writeByte('\n');
+            }
+            if (sh.functions.get(name)) |body| {
+                try sh.out.print("fn {s} {{", .{name});
+                var prev: Str = "";
+                for (body) |word| {
+                    if (eq(word, ";") and is(prev, &.{ "", ";" })) continue;
+                    if (!is(prev, &.{ "", ";", "{", "(", ")" }) and !is(word, &.{ ";", "}", "(", ")" }))
+                        try sh.out.writeByte(' ');
+                    try sh.out.writeAll(word);
+                    prev = word;
+                }
+                try sh.out.writeAll("}\n");
+                continue;
+            }
+            if (is(name, &.{ "cd", "whatis", "eval", "exec", "exit", "shift", ".", "flag" })) {
+                try sh.out.print("builtin {s}\n", .{name});
+                continue;
+            }
+            const executable = try sh.programName(name);
+            const dirs = try sh.searchPath(name);
+            for (dirs) |dir| {
+                const candidate = if (dir.len == 0) executable else try std.mem.concat(sh.a, u8, &.{ dir, "/", executable });
+                const full = try std.fs.path.resolve(sh.a, &.{ sh.cwd, candidate });
+                Io.Dir.cwd().access(sh.io, full, .{ .execute = true }) catch continue;
+                const info = Io.Dir.cwd().statFile(sh.io, full, .{}) catch continue;
+                if (info.kind == .directory) continue;
+                try sh.out.print("{s}\n", .{candidate});
+                break;
+            } else if (values.len == 0) {
+                try sh.out.flush();
+                std.debug.print("{s}: not found\n", .{name});
+                sh.status = 1;
+                sh.pipe_status = "not found";
+            }
+        }
+    }
+
+    fn programName(sh: *Shell, name: Str) !Str {
+        const ext = @import("builtin").target.exeFileExt();
+        if (ext.len == 0 or std.ascii.endsWithIgnoreCase(name, ext)) return name;
+        return std.mem.concat(sh.a, u8, &.{ name, ext });
     }
 
     fn changeDirectory(sh: *Shell, args: Words) !void {
@@ -482,6 +550,8 @@ const Shell = struct {
             const n = if (args.len > 1) try std.fmt.parseInt(usize, args[1], 10) else 1;
             try sh.vars.put(sh.a, "*", old[@min(old.len, n)..]);
             sh.status = 0;
+        } else if (eq(args[0], "whatis")) {
+            try sh.whatis(args[1..]);
         } else if (eq(args[0], "cd")) {
             try sh.changeDirectory(args[1..]);
         } else if (eq(args[0], "exit")) {
@@ -584,10 +654,7 @@ const Shell = struct {
         }
         // spawn would search the parent process PATH. Resolve each candidate
         // in rc's own cwd and let the OS decide whether it is executable.
-        const executable = if (ext.len > 0 and std.fs.path.extension(program).len == 0)
-            try std.mem.concat(sh.a, u8, &.{ program, ext })
-        else
-            program;
+        const executable = try sh.programName(program);
         var denied = false;
         for (try sh.searchPath(program)) |dir| {
             argv[0] = try std.fs.path.resolve(sh.a, &.{ sh.cwd, dir, executable });
