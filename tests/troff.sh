@@ -104,7 +104,7 @@ compare troff
 export PLAN9="$(cd "$ref/.." && pwd)"
 # Exercise the complete typesetter pipeline, including the selected man/fonts
 # mounts and spacing around an italic manual reference.
-for name in sleep cal cat echo basename cleanname 9term; do
+for name in sleep cal cat echo basename cleanname 9term ls acme ps; do
     "$ref/man" -t 1 "$name" >"$tmp/want"
     "$nine" man -t 1 "$name" >"$tmp/have"
     cmp "$tmp/want" "$tmp/have"
