@@ -125,6 +125,15 @@ pub const Entry = struct {
     size: u48 = 0,
     link: Score = empty,
 
+    fn validate(e: Entry) !void {
+        if (e.flags & Entry.active == 0 or e.kind >= root_type) return error.InvalidEntry;
+        if (e.dsize < 256 or e.psize < 256) return error.InvalidBlockSize;
+        const depth = e.kind & 7;
+        var capacity: u64 = e.dsize;
+        for (0..depth) |_| capacity *|= e.psize / 20;
+        if (capacity < e.size) return error.InvalidEntry;
+    }
+
     pub fn pack(e: Entry) ![encoded_size]u8 {
         if (e.kind >= root_type) return error.InvalidType;
         const big = e.psize >= 65536 or e.dsize >= 65536;
@@ -387,12 +396,9 @@ pub const File = struct {
     cached: [8]?Score = @splat(null),
 
     pub fn open(a: Alloc, c: *Client, e: Entry, max_block: u32) !File {
-        if (e.flags & Entry.active == 0 or e.kind >= root_type) return error.InvalidEntry;
-        if (e.dsize < 256 or e.psize < 256 or e.dsize > max_block or e.psize > max_block) return error.InvalidBlockSize;
+        try e.validate();
+        if (e.dsize > max_block or e.psize > max_block) return error.InvalidBlockSize;
         const depth = e.kind & 7;
-        var capacity: u64 = e.dsize;
-        for (0..depth) |_| capacity *|= e.psize / 20;
-        if (capacity < e.size) return error.InvalidEntry;
         const total: u64 = @as(u64, e.psize) * depth + e.dsize;
         return .{ .client = c, .entry = e, .blocks = try a.alloc(u8, std.math.cast(usize, total) orelse return error.FileTooBig) };
     }
@@ -459,6 +465,71 @@ pub const File = struct {
             try out.writeAll(data[0..n]);
             pos += n;
         }
+    }
+
+    /// Directory slots never straddle blocks. Up to 39 padding bytes at the
+    /// end of each block are excluded from the slot count.
+    pub fn dirSize(f: *const File) !u32 {
+        const e = f.entry;
+        if (e.kind & dir_type == 0) return error.NotDirectory;
+        const slots = (e.size / e.dsize) * (e.dsize / Entry.encoded_size) + (e.size % e.dsize) / Entry.encoded_size;
+        return std.math.cast(u32, slots) orelse error.FileTooBig;
+    }
+
+    fn dirOffset(f: *const File, index: u32) u64 {
+        const bs = f.entry.dsize;
+        const per = bs / Entry.encoded_size;
+        return @as(u64, index / per) * bs + index % per * Entry.encoded_size;
+    }
+
+    fn slot(f: *File, index: u32) !Entry {
+        var buf: [Entry.encoded_size]u8 = undefined;
+        if (try f.readAt(f.dirOffset(index), &buf) != buf.len) return error.BadIndex;
+        return Entry.unpack(&buf);
+    }
+
+    /// A generation mismatch indicates a stale reference to a reused slot.
+    pub fn child(f: *File, index: u32, gen: u32) !Entry {
+        if (index >= try f.dirSize()) return error.BadIndex;
+        const e = try f.slot(index);
+        if (e.flags & Entry.active == 0 or e.gen != gen) return error.BadIndex;
+        return e;
+    }
+
+    pub const Insert = struct { directory: Entry, index: u32, gen: u32 };
+
+    /// Store a new child in the first available slot. Slots whose
+    /// generations would wrap are permanently retired.
+    pub fn insert(f: *File, a: Alloc, value: Entry) !Insert {
+        const count = try f.dirSize();
+        try value.validate();
+        var index: u32 = 0;
+        var e = value;
+        e.gen = 0;
+        while (index < count) : (index += 1) {
+            const old = try f.slot(index);
+            if (old.flags & Entry.active != 0 or old.gen == std.math.maxInt(u32)) continue;
+            e.gen = old.gen;
+            break;
+        }
+        if (index == std.math.maxInt(u32)) return error.FileTooBig;
+        const size: u48 = @intCast(@max(f.dirOffset(index + 1), f.entry.size));
+        const dir = try Edit.apply(a, f, size, f.dirOffset(index), &try e.pack());
+        return .{ .directory = dir, .index = index, .gen = e.gen };
+    }
+
+    /// Replace a live entry without changing its generation or base type.
+    pub fn replace(f: *File, a: Alloc, index: u32, value: Entry) !Entry {
+        const old = try f.child(index, value.gen);
+        try value.validate();
+        if ((old.kind ^ value.kind) & dir_type != 0) return error.InvalidType;
+        return f.writeAt(a, f.dirOffset(index), &try value.pack());
+    }
+
+    pub fn remove(f: *File, a: Alloc, index: u32, gen: u32) !Entry {
+        _ = try f.child(index, gen);
+        const retired = Entry{ .flags = 0, .kind = 0, .gen = gen +| 1, .psize = 0, .dsize = 0 };
+        return f.writeAt(a, f.dirOffset(index), &try retired.pack());
     }
 
     /// Return a new entry, preserving this snapshot. Gaps are zero-filled.

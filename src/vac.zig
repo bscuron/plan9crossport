@@ -219,13 +219,8 @@ pub const Iterator = struct {
         it.meta.close(it.a);
     }
     fn entry(it: *Iterator, index: u32, gen: u32, dir: bool) !vt.Entry {
-        const dsize = it.data.entry.dsize;
-        const per = dsize / 40;
-        const pos = @as(u64, index / per) * dsize + index % per * 40;
-        var b: [40]u8 = undefined;
-        if (try it.data.readAt(pos, &b) != 40) return error.BadIndex;
-        const e = try vt.Entry.unpack(&b);
-        if (e.flags & vt.Entry.active == 0 or e.gen != gen or (e.kind >= vt.dir_type) != dir) return error.BadIndex;
+        const e = try it.data.child(index, gen);
+        if ((e.kind >= vt.dir_type) != dir) return error.BadIndex;
         return e;
     }
     pub const Item = struct { dir: Dir, data: vt.Entry, children: ?Pair };

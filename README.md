@@ -707,7 +707,11 @@ padding in the fixed-width name and type fields.
 supports random access and sequential copies, caching a single block per
 level of the pointer tree. Its `writeAt` and `resize` methods return a new
 entry, preserving the original snapshot and sharing unchanged subtrees.
-Gaps read as zeros. Sync the client before publishing the new entry.
+Gaps read as zeros. Directory files support `dirSize`, `child`, `insert`,
+`replace` and `remove`. Retain the index and generation from `insert` to
+identify the child across updates. Removing a child increments the slot
+generation so stale references fail. Sync the client before publishing
+a new entry.
 `plan9.diskfs.VentiDisk.open` exposes a
 single-file Venti disk as a read-only disk view, including partitions and
 block caching. Keep the client open for the lifetime of the disk.
