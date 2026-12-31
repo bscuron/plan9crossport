@@ -104,13 +104,8 @@ compare troff
 export PLAN9="$(cd "$ref/.." && pwd)"
 # Exercise the complete typesetter pipeline, including the selected man/fonts
 # mounts and spacing around an italic manual reference.
-for name in sleep cal cat echo basename cleanname 9term ls acme ps; do
-    "$ref/man" -t 1 "$name" >"$tmp/want"
-    "$nine" man -t 1 "$name" >"$tmp/have"
-    cmp "$tmp/want" "$tmp/have"
-    "$(dirname "$nine")/man" -t 1 "$name" >"$tmp/have"
-    cmp "$tmp/want" "$tmp/have"
-done
+python3 tests/manual-pages.py --typeset sleep.1 cal.1 cat.1 echo.1 basename.1 cleanname.1 9term.1 ls.1 acme.1 ps.1
+python3 tests/manual-pages.py --preview acme.1 9term.1 ps.1
 for name in echo basename comm tbl calendar hget look plot sleep tail cat seq p wintext; do
     "$ref/man" -n 1 "$name" >"$tmp/want"
     "$nine" man -n 1 "$name" >"$tmp/have"
