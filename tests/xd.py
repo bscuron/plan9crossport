@@ -1,6 +1,7 @@
-"""Compare xd with the installed Plan 9 utilities using synthetic inputs."""
+"""Compare xd and unutf with the installed Plan 9 utilities using synthetic inputs."""
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 
@@ -40,3 +41,31 @@ with tempfile.TemporaryDirectory() as directory:
         for data in (b"", b"\x00\xff\x7f\r\n", b"a" * 15 + "🌍".encode() + b"b",
                      b"a" * 80 + b"b" * 65, bytes(range(256))):
             check("xd", *options.split(), data=data)
+
+
+    for data in (b"", bytes(range(256)), b"A\xc0\x80z\xf0\x9f", "Ω日🌍".encode(),
+                 b"A" * 8191 + "日".encode() + b"B"):
+        check("unutf", data=data)
+
+    if os.name == "posix":
+        for cmd in ((reference / "unutf",), (nine, "unutf"), (nine.with_name("unutf"),)):
+            # unutf must write a full rune before requesting the next one.
+            with subprocess.Popen(cmd, cwd=directory, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE) as proc:
+                try:
+                    for data, expected in [(b"A", b"0x41\n"), ("日".encode(), b"0x65e5\n")]:
+                        proc.stdin.write(data)
+                        proc.stdin.flush()
+                        if not select.select([proc.stdout], [], [], 5)[0]:
+                            raise AssertionError((cmd, "output held until EOF"))
+                        assert proc.stdout.readline() == expected
+                finally:
+                    proc.communicate(timeout=5)
+                assert proc.returncode == 0
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                p = subprocess.run(cmd, cwd=directory, stdin=fd, capture_output=True,
+                                   timeout=5)
+                assert (p.returncode, p.stdout, p.stderr) == (0, b"", b"")
+            finally:
+                os.close(fd)
