@@ -140,6 +140,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .awk => return @import("awk.zig").run(io, alloc, args, out),
         .ed => return @import("ed.zig").run(io, alloc, env, args, out),
         .deroff => return @import("deroff.zig").run(io, alloc, args, out),
+        .delatex => return @import("delatex.zig").run(io, alloc, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {

@@ -461,3 +461,13 @@ compare deroff
 compare deroff -w
 compare deroff -_
 compare deroff -ms
+
+cat > "$tmp/input" <<'TEX'
+\documentclass[letter]{article}
+\begin{document}
+A hy\-phen isn't ABC test@example.com \(hidden\) word % ignored
+\cite{ignored} \textbf{printed} \verb+ignored text+
+\end{document}
+TEX
+compare delatex
+compare delatex "$tmp/input" "$tmp/input"
