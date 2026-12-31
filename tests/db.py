@@ -68,6 +68,23 @@ commands = b"""$m
 unknown=X
 1+
 0xf00d=D
+0x1000?4f
+0x1000?F
+0x1020?f
+0x1020?F
+0x3f800000=f
+0x3ff0000000000000=F
+0.000014=f
+#7f800000=f
+#ffffffff=f
+0x1=f
+?m text 0x3000 0x3040 0x1000
+$m
+0x3000?4b
+0x1000/4b
+0x1000?4b
+@0x3000=X
+*0x1000=X
 $q
 777=X
 """
@@ -84,7 +101,7 @@ with tempfile.TemporaryDirectory() as temp:
         return proc.stdout, proc.stderr
 
     (root / "symbols").write_bytes(fixture(symbols=True))
-    symbol_input = b"$S\nmain=X\nmain+2?4b\nletters?8C\nletters+4=a\nmain+1=z\nmain+20=a\n$q\n"
+    symbol_input = b"$e\n$S\nmain=X\nmain+2?4b\nletters?8C\nletters+4=a\nmain+1=z\nmain+20=a\n$q\n"
     expected_symbols = capture([original], symbol_input, "symbols")
     assert b"main+0x2?" in expected_symbols[0] and b"letters?" in expected_symbols[0]
     want = capture([original])

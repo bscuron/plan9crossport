@@ -36,7 +36,7 @@ pub const Image = struct {
     machine: Str = "unknown",
     order: Endian = .little,
     ptr_size: u8 = 4,
-    segments: []const Segment = &.{},
+    segments: []Segment = &.{},
     symbols: []const Symbol = &.{},
 
     pub fn init(a: Alloc, path: Str, data: Str) !Image {
@@ -89,6 +89,23 @@ pub const Image = struct {
         result.segments = try segs.toOwnedSlice(a);
         result.symbols = try result.readSymbols(a, header, wide);
         return result;
+    }
+    pub fn separateMap(im: Image, a: Alloc) !Image {
+        var other = im;
+        other.segments = try a.dupe(Segment, im.segments);
+        return other;
+    }
+    pub fn relocate(im: Image, name: Str, start: u64, end: u64, off: u64) !void {
+        for (im.segments) |*seg| {
+            if (!std.mem.eql(u8, name, seg.kind)) continue;
+            if (end < start) return error.MapEnd;
+            if (!seg.zero and (off > im.data.len or end - start > im.data.len - off)) return error.MapOffset;
+            seg.base = start;
+            seg.size = end - start;
+            seg.offset = off;
+            return;
+        }
+        return error.Map;
     }
     pub fn read(im: Image, at: u64, n: usize) !u64 {
         if (n > 8) return error.Unmapped;
@@ -172,8 +189,8 @@ pub const Image = struct {
             try out.print("{s:>8} {c} {s}\n", .{ label, sym.kind, sym.name });
         }
     }
-    pub fn maps(im: Image, out: *std.Io.Writer) !void {
-        for ("?/") |c| {
+    pub fn maps(primary: Image, data: Image, out: *std.Io.Writer) !void {
+        for ("?/", [_]Image{ primary, data }) |c, im| {
             try out.print("{c} map           \t`{s}'\n", .{ c, if (c == '?') im.filename else "-" });
             for (im.segments) |seg| {
                 try out.print("{s}       \t", .{seg.kind});

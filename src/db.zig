@@ -68,6 +68,7 @@ const Input = struct {
 const Session = struct {
     out: *Io.Writer,
     image: Image = .{},
+    data_map: Image = .{},
     dot: u64 = 0,
     ditto: u64 = 0,
     inc: i64 = 0,
@@ -118,9 +119,9 @@ const Session = struct {
         }
         try s.value(v, 16, 0, false);
     }
-    fn read(s: *Session, at: u64, n: usize) !u64 {
+    fn read(s: *Session, cmd: u8, at: u64, n: usize) !u64 {
         s.fault = at;
-        return s.image.read(at, n);
+        return if (cmd == '/' or cmd == '*') s.data_map.read(at, n) else s.image.read(at, n);
     }
     fn offset(v: u64, n: i64) !u64 {
         return if (n < 0) std.math.sub(u64, v, @abs(n)) catch error.Wrap else std.math.add(u64, v, @intCast(n)) catch error.Wrap;
@@ -141,7 +142,7 @@ const Session = struct {
                 return switch (c) {
                     '-' => 0 -% v,
                     '~' => ~v,
-                    else => try s.read(v, 4),
+                    else => try s.read(c, v, 4),
                 };
             },
             '.', '"', '+', '^' => {
@@ -209,6 +210,26 @@ const Session = struct {
         const n = std.unicode.utf8Encode(r, &b) catch return s.emit("�");
         try s.emit(b[0..n]);
     }
+    fn floating(s: *Session, bits: u64, wide: bool) !void {
+        const sign: u64 = if (wide) 1 << 63 else 1 << 31;
+        const fraction: u64 = if (wide) (1 << 52) - 1 else (1 << 23) - 1;
+        const mag = bits & (sign - 1);
+        const exponent = mag & ~fraction;
+        const mantissa = mag & fraction;
+        var buf: [600]u8 = undefined;
+        try s.emit(if (bits & sign == 0) " " else "-");
+        if (mag == 0) try s.emit("0.") else if (exponent == 0 or exponent == sign - 1 - fraction) {
+            if (mantissa == 0) try s.emit("Inf") else {
+                try s.emit(if (exponent == 0) "DeN(" else "NaN(");
+                if (wide) try s.emit(try std.fmt.bufPrint(&buf, "{x:0>16})", .{mantissa})) else try s.emit(try std.fmt.bufPrint(&buf, "{x:0>8})", .{mantissa}));
+            }
+        } else {
+            const v: f64 = if (wide) @bitCast(mag) else @floatCast(@as(f32, @bitCast(@as(u32, @truncate(mag)))));
+            const fmt = @import("floatfmt.zig").Format{ .precision = if (wide) 18 else 9 };
+            try s.emit(try fmt.render(&buf, v));
+        }
+        try s.emit("\n");
+    }
     fn unit(s: *Session, cmd: u8, c: u8, first: bool, text: Str, count: usize) !i64 {
         const literal = cmd == '=';
         if ((first and !literal and c != 'A') or c == 'a') {
@@ -235,11 +256,16 @@ const Session = struct {
                 }
                 try s.emit("\n");
             },
+            'f', 'F' => {
+                const n: usize = if (c == 'f') 4 else 8;
+                try s.floating(if (literal) s.dot else try s.read(cmd, s.dot, n), c == 'F');
+                return @intCast(n);
+            },
             'S', 's', 'R' => {
                 var i: u64 = 0;
                 const bytes: usize = if (c == 'R') 2 else 1;
                 while (!literal or i < 4) : (i += bytes) {
-                    const v: u16 = @truncate(if (literal) s.dot >> @intCast(i * 8) else try s.read(s.dot +% i, bytes));
+                    const v: u16 = @truncate(if (literal) s.dot >> @intCast(i * 8) else try s.read(cmd, s.dot +% i, bytes));
                     if ((if (c == 'R') v else v & 255) == 0 and (!literal or c == 's')) break;
                     if (c == 'R') try s.rune(v) else try s.byte(@truncate(v), c == 'S');
                     if (s.col >= s.width) try s.end();
@@ -254,7 +280,7 @@ const Session = struct {
                     'Z', 'V', 'Y' => 8,
                     else => return error.Modifier,
                 };
-                const v = if (literal) s.dot & (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * n)) else try s.read(s.dot, n);
+                const v = if (literal) s.dot & (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * n)) else try s.read(cmd, s.dot, n);
                 switch (c) {
                     'c', 'C' => try s.byte(@truncate(v), c == 'C'),
                     'r' => try s.rune(@truncate(v)),
@@ -331,12 +357,23 @@ const Session = struct {
                     if (cmd == '=') return error.Eq;
                     const op = p.take();
                     if (op == 'w' or op == 'W') return error.ReadOnly;
-                    if (op == 'm') return error.Map;
+                    if (op == 'm') {
+                        p.space();
+                        const name = p.rest;
+                        while (std.ascii.isAlphanumeric(p.peek()) or p.peek() == '_') _ = p.take();
+                        const kind = name[0 .. name.len - p.rest.len];
+                        const base = try s.expression(p, 0) orelse return error.MapBase;
+                        const end_at = try s.expression(p, 0) orelse return error.MapEnd;
+                        const off = try s.expression(p, 0) orelse return error.MapOffset;
+                        const image = if (cmd == '?') s.image else s.data_map;
+                        try image.relocate(kind, base, end_at, off);
+                        return false;
+                    }
                     s.inc = if (op == 'l') 2 else 4;
                     const want = try s.expression(p, 0) orelse return error.Expected;
                     const mask = try s.expression(p, 0) orelse std.math.maxInt(u64);
                     var loc = s.dot;
-                    while ((try s.read(loc, @intCast(s.inc))) & mask != want) loc = try offset(loc, s.inc);
+                    while ((try s.read(cmd, loc, @intCast(s.inc))) & mask != want) loc = try offset(loc, s.inc);
                     s.dot = loc;
                     try s.address(loc);
                     return false;
@@ -356,7 +393,17 @@ const Session = struct {
                 'w' => s.width = addr orelse 80,
                 's' => {},
                 'S' => try s.image.list(s.out),
-                'm' => try s.image.maps(s.out),
+                'm' => try s.image.maps(s.data_map, s.out),
+                'e' => for (s.image.symbols) |sym| {
+                    if (std.ascii.toLower(sym.kind) == 't') continue;
+                    const v = s.data_map.read(sym.address, 4) catch continue;
+                    try s.emit(sym.name);
+                    try s.emit("/");
+                    try s.tab(12);
+                    try s.value(v, 16, 0, false);
+                    try s.end();
+                },
+                'b', 'B' => {},
                 0, '?' => try s.emit("no process\nregisters not mapped\n"),
                 'r', 'R' => try s.emit("registers not mapped\n"),
                 else => return error.Dollar,
@@ -384,6 +431,9 @@ const Session = struct {
                     error.Wrap => "address wraparound",
                     error.ReadOnly => "read-only file",
                     error.Map => "Invalid map name",
+                    error.MapBase => "Invalid base address",
+                    error.MapEnd => "Invalid end address",
+                    error.MapOffset => "Invalid file offset",
                     error.TooLong => "format too long",
                     error.TooDeep => "expression too deep",
                     error.Unmapped => {
@@ -426,6 +476,7 @@ pub fn run(io: Io, a: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
             },
             else => return err,
         };
+        s.data_map = try s.image.separateMap(arena.allocator());
         if (!quiet and s.image.elf) std.debug.print("{s}: linux {s} executable\n", .{ name, s.image.machine });
     } else |err| {
         const message = if (err == error.FileNotFound) "No such file or directory" else @errorName(err);
