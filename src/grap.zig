@@ -57,10 +57,11 @@ const Axis = struct {
     tmax: f64 = 0,
     decades: bool = false,
     fn add(a: *Axis, v: f64) void {
-        if (!a.explicit) {
-            a.low = @min(a.low, v);
-            a.high = @max(a.high, v);
-        }
+        if (!a.explicit) a.extend(v);
+    }
+    fn extend(a: *Axis, v: f64) void {
+        a.low = @min(a.low, v);
+        a.high = @max(a.high, v);
     }
     fn convert(a: Axis, v: f64) !f64 {
         if (!a.log) return v;
@@ -189,20 +190,21 @@ const Graph = struct {
             y = try std.fmt.parseFloat(f64, values.next() orelse break);
         }
     }
-    fn tick(c: *Coordinate, out: *Writer, sides: u8, inward: u8, grid: bool, desc: Str, t: Tick, inside: bool, labels: bool) !void {
+    fn tick(c: *Coordinate, out: *Writer, sides: u8, inward: u8, grid: bool, desc: Str, t: Tick, inside: bool, labels: u8) !void {
         var buf: [1000]u8 = undefined;
         const label = if (t.label) |str| str else try std.fmt.bufPrint(&buf, "{s}{f}", .{ if (t.v < 0) "\\" else "", g(t.v) });
         for ([_]u8{ 1, 2, 4, 8 }, 0..) |bit, i| {
             if (sides & bit == 0) continue;
             const horizontal = i < 2;
-            const v = try (if (horizontal) c.x else c.y).convert(t.v);
+            const use_log = (sides & 3 != 0 and c.x.log) or (sides & 12 != 0 and c.y.log);
+            const v = if (use_log) try (if (c.x.log) c.x else c.y).convert(t.v) else t.v;
             const reverse = grid or inward & bit != 0;
             const dirs = [_]Str{ "down", "up", "left", "right" };
             const dir = dirs[if (reverse) i ^ 1 else i];
-            const len: Str = if (!grid) "ticklen" else if (horizontal) "frameht" else "framewid";
+            const len: Str = if (!grid) "ticklen" else if (sides & 3 != 0) "frameht" else "framewid";
             try out.print("\tline {s} {s} {s} from ", .{ desc, dir, len });
             if (horizontal) try out.print("(x_{s}({f}),{s})\n", .{ c.name, g(v), if (i == 0) "0" else "frameht" }) else try out.print("({s},y_{s}({f}))\n", .{ if (i == 2) "0" else "framewid", c.name, g(v) });
-            if (!labels or (t.label == null and grid)) continue;
+            if (labels & bit == 0 or (t.label == null and grid)) continue;
             const end: Str = if (inside) "start" else "end";
             const width = f(label.len) / 7.5 + @as(f64, if (inside) 0 else 0.1);
             switch (i) {
@@ -218,18 +220,18 @@ const Graph = struct {
         const sides = graph.auto & mask;
         if (sides == 0 or a.high < a.low) return;
         try out.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(graph.expr.vars.map.get("ticklen") orelse 0.1) });
-        if (a.high == a.low or a.q <= 0) return tick(c, out, sides, graph.inside, false, "", .{ .v = a.low }, false, true);
+        if (a.high == a.low or a.q <= 0) return tick(c, out, sides, graph.inside, false, "", .{ .v = a.low }, false, sides);
         if (a.decades) {
             var x = a.q;
             while (x < a.high) : (x *= 10) for ([_]f64{ 1, 2, 5 }) |factor| {
                 if (factor > 1 and a.high / a.low > 100) continue;
-                if (x * factor >= a.low and x * factor <= a.high) try tick(c, out, sides, graph.inside, false, "", .{ .v = x * factor }, false, true);
+                if (x * factor >= a.low and x * factor <= a.high) try tick(c, out, sides, graph.inside, false, "", .{ .v = x * factor }, false, sides);
             };
         } else {
             var x = @ceil((a.tmin - a.q / 100) / a.q) * a.q;
             const end = @floor((a.tmax + a.q / 100) / a.q) * a.q + a.q / 2;
             while (x <= end) : (x += a.q) {
-                try tick(c, out, sides, graph.inside, false, "", .{ .v = x }, false, true);
+                try tick(c, out, sides, graph.inside, false, "", .{ .v = x }, false, sides);
                 if (x + a.q == x) break;
             }
         }
@@ -276,10 +278,16 @@ const Graph = struct {
         }
         try out.print("{s}\n] {s}\n", .{ text, graph.placement });
     }
+    fn beginsValue(graph: *Graph, word: Str) bool {
+        return number(word) or eq(word, "(") or graph.expr.vars.map.contains(word);
+    }
     fn description(graph: *Graph, l: *Lexer) !Str {
         const s = style(l.peek()) orelse return "";
         _ = l.take();
-        if (number(l.peek())) return std.fmt.allocPrint(graph.alloc, "{s} {f}", .{ s, g(try graph.val(l)) });
+        if (graph.beginsValue(l.peek())) {
+            const spacing = try graph.val(l);
+            if (spacing != 0) return std.fmt.allocPrint(graph.alloc, "{s} {f}", .{ s, g(spacing) });
+        }
         return s;
     }
     const Text = struct { content: Str, count: usize, width: usize };
@@ -371,12 +379,13 @@ const Graph = struct {
     }
     fn ticks(graph: *Graph, l: *Lexer, grid: bool) !void {
         var sides: u8 = 0;
-        var inward = grid;
+        var inward = false;
         var shift = pic.P{};
-        var suppress = false;
+        var suppress: u8 = 0;
+        var off: u8 = 0;
         var tick_length: f64 = 0.1;
         var line_style: Str = "";
-        var chosen: ?*Coordinate = null;
+        var has_list = false;
         var list: std.ArrayList(Tick) = .empty;
         while (l.peek().len != 0) {
             const word = l.peek();
@@ -384,18 +393,23 @@ const Graph = struct {
                 sides |= if (l.take()[0] == 'x') @as(u8, 1) else 4;
                 continue;
             }
-            if (!grid and (eq(word, "up") or eq(word, "down"))) {
+            if (eq(word, "up") or eq(word, "down")) {
                 try graph.adjust(l, &shift);
                 continue;
             }
             if (side(word) != 0) {
                 var ahead = l.*;
                 _ = ahead.take();
-                if (!grid and side(word) >= 4 and number(ahead.peek())) {
+                if (side(word) >= 4 and graph.beginsValue(ahead.peek())) {
                     try graph.adjust(l, &shift);
                     continue;
                 }
-                sides |= side(l.take());
+                const bit = side(l.take());
+                if (!grid and l.accept("off")) off |= bit else sides |= bit;
+                continue;
+            }
+            if (l.accept("width") or l.accept("wid")) {
+                _ = try graph.val(l);
                 continue;
             }
             if (style(word) != null) {
@@ -405,20 +419,22 @@ const Graph = struct {
             if (eq(word, "off") or (grid and eq(word, "ticks"))) {
                 if (grid) _ = l.accept("ticks");
                 try l.expect("off");
-                if (!grid) {
-                    graph.auto &= ~@as(u8, if (sides == 0) 15 else sides);
-                    return;
-                }
-                suppress = true;
+                if (grid) suppress = sides else off = 15;
                 continue;
             }
             if (eq(word, "in") or eq(word, "out")) {
                 inward = eq(l.take(), "in");
-                if (number(l.peek())) tick_length = try graph.val(l);
+                if (graph.beginsValue(l.peek())) tick_length = try graph.val(l);
                 continue;
             }
-            if (l.accept("from")) {
-                chosen = try graph.optionalName(l);
+            // A statement may interleave lists, iterators and changes of
+            // side, direction or grid style. Emit each list at its position.
+            const iterator = l.accept("from");
+            if (!iterator and !l.accept("at")) return error.InvalidTicks;
+            const c = try graph.optionalName(l);
+            has_list = true;
+            list.clearRetainingCapacity();
+            if (iterator) {
                 var x = try graph.val(l);
                 try l.expect("to");
                 _ = try graph.optionalName(l);
@@ -442,10 +458,7 @@ const Graph = struct {
                     if (!std.math.isFinite(next_x) or (if (descending) next_x >= x else next_x <= x)) break;
                     x = next_x;
                 }
-                continue;
-            }
-            if (l.accept("at")) {
-                chosen = try graph.optionalName(l);
+            } else {
                 while (l.peek().len != 0) {
                     const v = try graph.val(l);
                     if (list.items.len >= 200) return error.TooManyTicks;
@@ -453,26 +466,30 @@ const Graph = struct {
                     try list.append(graph.alloc, .{ .v = v, .shift = shift, .label = if (tag.len == 0) null else try graph.expr.formatted(unquote(tag), v) });
                     if (!l.accept(",")) break;
                 }
-                continue;
             }
-            return error.InvalidTicks;
+            if (grid) {
+                inward = true;
+                try graph.body.print("Grid_{s}:\n", .{c.name});
+            } else try graph.body.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(tick_length) });
+            const explicit = for (list.items) |t| {
+                if (t.label != null) break true;
+            } else false;
+            for (list.items) |t| {
+                // halfrange in the pinned grap gates each tick list on
+                // the opposite axis and ignores lists spanning several sides.
+                if ((sides == 1 or sides == 2) and !c.y.explicit) c.x.extend(t.v);
+                if ((sides == 4 or sides == 8) and !c.x.explicit) c.y.extend(t.v);
+                const labels = if (explicit and t.label == null) 0 else sides & ~suppress;
+                try tick(c, graph.body, sides, if (inward) sides else 0, grid, line_style, t, inward, labels);
+            }
+            line_style = "";
         }
+        graph.auto &= ~off;
         if (sides & 3 != 0) graph.auto &= ~@as(u8, 3);
         if (sides & 12 != 0) graph.auto &= ~@as(u8, 12);
-        if (chosen == null) {
+        if (!has_list) {
             graph.auto |= sides;
             if (inward) graph.inside |= sides;
-            return;
-        }
-        const c = chosen.?;
-        if (grid) try graph.body.print("Grid_{s}:\n", .{c.name}) else try graph.body.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(tick_length) });
-        const explicit = for (list.items) |t| {
-            if (t.label != null) break true;
-        } else false;
-        for (list.items) |t| {
-            if (sides & 3 != 0) c.x.add(t.v);
-            if (sides & 12 != 0) c.y.add(t.v);
-            try tick(c, graph.body, sides, if (inward) sides else 0, grid, line_style, t, inward, !suppress and (!explicit or t.label != null));
         }
     }
     pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64) !void {
@@ -766,4 +783,25 @@ test "grap label style inheritance, formatted values and tick shifts" {
     try std.testing.expect(std.mem.find(u8, result, "\"\\s+2a\\s-2\" above \"\\s+2b\\s-2\" above") != null);
     try std.testing.expect(std.mem.find(u8, result, "\"x=1.2, y=3\" at xy_gg(5,10)") != null);
     try std.testing.expectEqual(3, std.mem.count(u8, result, " + (-0.4,0.1)"));
+}
+
+test "grap applies each tick or grid list with its active attributes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    var context = Context{ .io = t.io, .alloc = a, .out = &out.writer, .lib = null };
+    try context.picture(
+        \\coord x 0,100 y 0,100
+        \\ticks bottom in .2 at 1,2 out .3 at 4,5
+        \\grid left dotted at 2 "here" ticks off dashed from 4 to 6
+    );
+    const result = out.written();
+    try t.expectEqual(2, std.mem.count(u8, result, "Ticks_gg:"));
+    try t.expectEqual(2, std.mem.count(u8, result, "Grid_gg:"));
+    try t.expect(std.mem.find(u8, result, "ticklen = 0.2\n\tline  up ticklen from (x_gg(1),0)") != null);
+    try t.expect(std.mem.find(u8, result, "ticklen = 0.3\n\tline  down ticklen from (x_gg(4),0)") != null);
+    try t.expectEqual(1, std.mem.count(u8, result, "rjust"));
+    try t.expectEqual(3, std.mem.count(u8, result, "line dashed right framewid"));
 }
