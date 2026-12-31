@@ -46,6 +46,7 @@ extern "user32" fn GetMessageW(*Message, ?HWND, u32, u32) callconv(.winapi) i32;
 extern "user32" fn TranslateMessage(*const Message) callconv(.winapi) i32;
 extern "user32" fn DispatchMessageW(*const Message) callconv(.winapi) isize;
 extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
+extern "user32" fn KillTimer(HWND, usize) callconv(.winapi) i32;
 extern "user32" fn SetTimer(HWND, usize, u32, ?*anyopaque) callconv(.winapi) usize;
 extern "user32" fn GetWindowThreadProcessId(HWND, *u32) callconv(.winapi) u32;
 extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) i32;
@@ -58,6 +59,9 @@ extern "user32" fn GetWindowLongW(HWND, i32) callconv(.winapi) u32;
 extern "user32" fn SetWindowLongW(HWND, i32, u32) callconv(.winapi) u32;
 extern "user32" fn GetParent(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn MapWindowPoints(?HWND, ?HWND, *Point, u32) callconv(.winapi) i32;
+extern "user32" fn GetCapture() callconv(.winapi) ?HWND;
+extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
+extern "user32" fn GetAsyncKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
 extern "user32" fn SetCursor(?Handle) callconv(.winapi) ?Handle;
@@ -86,10 +90,6 @@ extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
 extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
 extern "user32" fn WindowFromPoint(Point) callconv(.winapi) ?HWND;
 extern "user32" fn GetAncestor(HWND, u32) callconv(.winapi) ?HWND;
-extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
-extern "user32" fn SetWindowRgn(HWND, Handle, i32) callconv(.winapi) i32;
-extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(.winapi) ?Handle;
-extern "gdi32" fn CombineRgn(Handle, Handle, Handle, i32) callconv(.winapi) i32;
 extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
 extern "user32" fn AttachThreadInput(u32, u32, i32) callconv(.winapi) i32;
 extern "user32" fn SetActiveWindow(HWND) callconv(.winapi) ?HWND;
@@ -102,19 +102,6 @@ fn workarea() Rect {
     var r: Rect = undefined;
     if (SystemParametersInfoW(0x30, 0, &r, 0) == 0) return .{ .left = 0, .top = 0, .right = 960, .bottom = 650 };
     return r;
-}
-fn hollow(h: HWND, w: i32, height: i32) bool {
-    const outside = CreateRectRgn(0, 0, w, height) orelse return false;
-    const inside = CreateRectRgn(border, border, w - border, height - border) orelse {
-        _ = DeleteObject(outside);
-        return false;
-    };
-    defer _ = DeleteObject(inside);
-    if (CombineRgn(outside, outside, inside, 4) == 0 or SetWindowRgn(h, outside, 1) == 0) {
-        _ = DeleteObject(outside);
-        return false;
-    }
-    return true;
 }
 const Box = struct {
     x: i32,
@@ -147,32 +134,60 @@ const Client = struct {
     desktop: u8,
     hidden: bool = false,
     hwnd: ?HWND = null,
-    frame: ?HWND = null,
+    frames: [4]?HWND = @splat(null),
     saved: Saved = undefined,
     box: Box = undefined,
     requested: ?Box = null,
+    fn destroyFrames(c: *Client) void {
+        for (&c.frames) |*f| if (f.*) |handle| {
+            f.* = null;
+            _ = DestroyWindow(handle);
+        };
+    }
+    fn hideFrames(c: Client) void {
+        for (c.frames) |maybe| if (maybe) |f| {
+            if (IsWindowVisible(f) != 0) _ = ShowWindow(f, 0);
+        };
+    }
+    fn repaint(c: Client) void {
+        for (c.frames) |maybe| if (maybe) |f| {
+            _ = InvalidateRect(f, null, 1);
+        };
+    }
     fn show(c: *Client, visible_: bool) void {
         const h = c.window() orelse return;
         _ = ShowWindow(h, if (visible_) 4 else 0);
         if (!visible_) {
-            if (c.frame) |f| _ = ShowWindow(f, 0);
+            c.hideFrames();
         } else c.syncFrame();
     }
     fn syncFrame(c: *Client) void {
-        const f = c.frame orelse return;
+        if (c.frames[0] == null) return;
         const h = c.window() orelse return;
         if (IsWindowVisible(h) == 0 or IsIconic(h) != 0 or IsZoomed(h) != 0) {
-            if (IsWindowVisible(f) != 0) _ = ShowWindow(f, 0);
+            c.hideFrames();
             return;
         }
         var r: Rect = undefined;
         if (GetWindowRect(h, &r) == 0) return;
         const b = Box{ .x = r.left - border, .y = r.top - border, .w = r.right - r.left + 2 * border, .h = r.bottom - r.top + 2 * border };
-        const resized = b.w != c.box.w or b.h != c.box.h;
-        if (!resized and c.box.x == b.x and c.box.y == b.y and GetWindow(h, 2) == f and IsWindowVisible(f) != 0) return;
-        if (resized and !hollow(f, b.w, b.h)) return;
+        // Four narrow popups keep input and painting out of the client's
+        // interior even when the host misplaces a shaped window region.
+        const strips = [_]Box{
+            .{ .x = b.x, .y = b.y, .w = b.w, .h = border },
+            .{ .x = b.x, .y = r.bottom, .w = b.w, .h = border },
+            .{ .x = b.x, .y = r.top, .w = border, .h = r.bottom - r.top },
+            .{ .x = r.right, .y = r.top, .w = border, .h = r.bottom - r.top },
+        };
+        const moved = !std.meta.eql(b, c.box);
         c.box = b;
-        _ = SetWindowPos(f, h, b.x, b.y, b.w, b.h, 0x50);
+        var above = h;
+        for (c.frames, strips) |maybe, edge| {
+            const f = maybe orelse return;
+            if (moved or GetWindow(above, 2) != f or IsWindowVisible(f) == 0)
+                _ = SetWindowPos(f, above, edge.x, edge.y, edge.w, edge.h, 0x50);
+            above = f;
+        }
     }
     fn layout(c: *Client, host: HWND, box: Box) void {
         const h = c.window() orelse return;
@@ -194,15 +209,18 @@ const Client = struct {
             b.x += work.left;
             b.y += work.top;
         }
-        const f = CreateWindowExW(0x08000080, frame_class, wide(""), 0x80000000, b.x, b.y, b.w, b.h, null, null, m.instance, null) orelse return false;
-        c.frame = f;
+        for (&c.frames) |*edge| {
+            edge.* = CreateWindowExW(0x08000080, frame_class, wide(""), 0x80000000, b.x, b.y, border, border, null, null, m.instance, null) orelse {
+                c.destroyFrames();
+                return false;
+            };
+        }
         c.box = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
         // Remove only native nonclient edges. Keep application menus and
         // taskbar membership. Never change the parent or owner.
         const next = (c.saved.style & ~@as(u32, 0xc40000)) | 0x80000000;
         if (SetWindowLongW(h, -16, next) == 0) {
-            _ = DestroyWindow(f);
-            c.frame = null;
+            c.destroyFrames();
             return false;
         }
         _ = SetWindowLongW(h, -20, c.saved.ex & ~@as(u32, 0x20301));
@@ -214,9 +232,8 @@ const Client = struct {
         return true;
     }
     fn detach(c: *Client, desktop: u8) void {
-        const frame = c.frame orelse return;
-        c.frame = null;
-        _ = DestroyWindow(frame);
+        if (c.frames[0] == null) return;
+        c.destroyFrames();
         if (c.window()) |h| {
             const r = c.saved.r;
             const style = GetWindowLongW(h, -16);
@@ -248,6 +265,7 @@ const Manager = struct {
     instance: win.HINSTANCE,
     drag: ?Drag = null,
     select: ?usize = null,
+    reshape: ?HWND = null,
     hidden: std.ArrayList(HWND) = .empty,
     busy: bool = false,
     host: ?HWND = null,
@@ -281,7 +299,7 @@ const Manager = struct {
         const last = m.current;
         m.current = h;
         for (m.clients.items) |c| if (c.hwnd == last or c.hwnd == h) {
-            if (c.frame) |f| _ = InvalidateRect(f, null, 1);
+            c.repaint();
         };
     }
     fn focus(m: *Manager, h: HWND) void {
@@ -348,6 +366,7 @@ const Manager = struct {
             return 1;
         }
         m.clients.appendAssumeCapacity(c);
+        c.repaint();
         if (GetForegroundWindow() == h) m.update(h);
         return 1;
     }
@@ -366,7 +385,7 @@ const Manager = struct {
                 _ = m.clients.orderedRemove(i);
                 continue;
             }
-            if (c.visible(m.desktop) and c.frame != null) {
+            if (c.visible(m.desktop) and c.frames[0] != null) {
                 c.syncFrame();
                 if (c.hwnd == foreground) m.update(c.hwnd);
             }
@@ -392,7 +411,7 @@ const Manager = struct {
         };
         for (0..list.len) |j| {
             const c = list[(at + j) % list.len];
-            if (c.frame != null and c.visible(m.desktop)) if (c.window()) |h| return m.focus(h);
+            if (c.frames[0] != null and c.visible(m.desktop)) if (c.window()) |h| return m.focus(h);
         }
         m.update(null);
     }
@@ -411,7 +430,7 @@ const Manager = struct {
         if (GetClientRect(host, &r) == 0) return;
         const work = workarea();
         var n: i32 = 0;
-        for (m.clients.items) |c| if (c.visible(m.desktop) and c.frame != null) {
+        for (m.clients.items) |c| if (c.visible(m.desktop) and c.frames[0] != null) {
             n += 1;
         };
         if (n == 0) return;
@@ -423,7 +442,7 @@ const Manager = struct {
         if (dx < 10 or dy < 10) return;
         var i: i32 = 0;
         for (m.clients.items) |*c| {
-            if (!c.visible(m.desktop) or c.frame == null) continue;
+            if (!c.visible(m.desktop) or c.frames[0] == null) continue;
             c.layout(host, .{ .x = work.left + @mod(i, cols) * dx + 1, .y = work.top + @divTrunc(i, cols) * dy + 1, .w = dx - 2, .h = dy - 2 });
             i += 1;
         }
@@ -445,9 +464,25 @@ const Manager = struct {
     fn command(m: *Manager, host: HWND, id: usize, l: isize) void {
         if (m.busy) return;
         m.refresh();
+        if (id == 11 and l != -1) {
+            const f = m.reshape orelse return;
+            m.reshape = null;
+            const c = m.client(f) orelse return;
+            if (c.frames[0] != f or !c.visible(m.desktop)) return;
+            var box = Box.unpack(l) orelse return;
+            const r = workarea();
+            box.x += r.left;
+            box.y += r.top;
+            c.layout(host, box);
+            m.focus(c.window() orelse return);
+            return;
+        }
         if (l == -1 and (id == 4 or id == 5 or id == 10 or id == 11)) {
             m.select = id;
+            m.reshape = null;
+            captureForeground(host);
             _ = SetCapture(host);
+            _ = SetTimer(host, 2, 16, null);
             cursor(32515);
             return;
         }
@@ -466,7 +501,9 @@ const Manager = struct {
                     m.next();
                 } else {
                     m.select = id;
+                    captureForeground(host);
                     _ = SetCapture(host);
+                    _ = SetTimer(host, 2, 16, null);
                     cursor(32515);
                 }
             },
@@ -482,7 +519,7 @@ const Manager = struct {
         }
     }
     fn client(m: *Manager, h: HWND) ?*Client {
-        for (m.clients.items) |*c| if (c.frame == h or c.hwnd == h) return c;
+        for (m.clients.items) |*c| if (c.hwnd == h or std.mem.indexOfScalar(?HWND, &c.frames, h) != null) return c;
         return null;
     }
     fn begin(m: *Manager, c: *Client, p: Point, resize: bool) void {
@@ -494,10 +531,25 @@ const Manager = struct {
         const vert = resize and (near_y or !near_x);
         const left = p.x < b.x + @divTrunc(b.w, 2);
         const top = p.y < b.y + @divTrunc(b.h, 2);
-        m.drag = .{ .frame = c.frame orelse return, .base = b, .anchor = p, .left = horiz and left, .top = vert and top, .right = horiz and !left, .bottom = vert and !top };
+        m.drag = .{ .frame = c.frames[0] orelse return, .base = b, .anchor = p, .left = horiz and left, .top = vert and top, .right = horiz and !left, .bottom = vert and !top };
+        captureForeground(m.host orelse return);
         _ = SetCapture(m.host orelse return);
         cursor(if (!resize) @as(usize, 32646) else if (!vert) @as(usize, 32644) else if (!horiz) @as(usize, 32645) else if (left == top) @as(usize, 32642) else @as(usize, 32643));
-        m.focus(h);
+        m.update(h);
+    }
+    // Some Wine X11 drivers leave capture set but deliver a fresh press
+    // over a client to that client. Check only the target-selection button
+    // while we own capture, stopping as soon as the selection ends.
+    fn checkSelection(m: *Manager, host: HWND) void {
+        if (m.select == null or GetCapture() != host) {
+            _ = KillTimer(host, 2);
+            return;
+        }
+        const pressed = GetAsyncKeyState(2) < 0;
+        if (pressed == (m.reshape != null)) return;
+        var p: Point = .{};
+        if (GetCursorPos(&p) == 0) return;
+        _ = m.motion(host, if (pressed) 0x204 else 0x205, p);
     }
     fn track(m: *Manager, host: HWND, msg: u32, w: usize, l: isize) bool {
         if (m.select == null and m.drag == null) return false;
@@ -509,9 +561,17 @@ const Manager = struct {
         if (msg < 0x200 or msg > 0x209) return false;
         var p = point(l);
         _ = MapWindowPoints(host, null, &p, 1);
+        return m.motion(host, msg, p);
+    }
+    fn motion(m: *Manager, host: HWND, msg: u32, p: Point) bool {
         if (m.select) |id| {
             if (msg == 0x200) {
                 cursor(32515);
+                return true;
+            }
+            if (id == 11 and m.reshape != null) {
+                m.cancel();
+                if (msg == 0x205) ui.sweep(host, 11) else m.reshape = null;
                 return true;
             }
             if (msg != 0x204) {
@@ -527,11 +587,17 @@ const Manager = struct {
                 m.cancel();
                 return true;
             };
-            if (id == 10 or id == 11) m.begin(c, p, id == 11) else {
+            if (id == 11) {
+                m.select = 11;
+                m.reshape = c.frames[0];
+            } else if (id == 10) m.begin(c, p, false) else {
                 m.cancel();
                 if (c.window()) |h| {
-                    m.focus(h);
-                    m.command(host, id, 0);
+                    if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else {
+                        c.hidden = true;
+                        c.show(false);
+                        if (m.current == h) m.next();
+                    }
                 }
             }
             return true;
@@ -559,16 +625,24 @@ const Manager = struct {
             b.y += dy;
         }
         c.layout(host, b);
-        if (msg == 0x202 or msg == 0x205 or msg == 0x208) m.cancel();
+        if (msg == 0x202 or msg == 0x205 or msg == 0x208) {
+            m.cancel();
+            if (c.window()) |h| m.focus(h);
+        }
         return true;
     }
     fn cancel(m: *Manager) void {
         m.select = null;
+        if (m.host) |host| _ = KillTimer(host, 2);
         m.drag = null;
         _ = ReleaseCapture();
         cursor(32512);
     }
 };
+fn captureForeground(host: HWND) void {
+    _ = SetForegroundWindow(host);
+    _ = SetWindowPos(host, bottom, 0, 0, 0, 0, 0x13);
+}
 fn cursor(id: usize) void {
     _ = SetCursor(LoadCursorW(null, @ptrFromInt(id)));
 }
@@ -590,7 +664,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         0x201, 0x204, 0x207 => {
             var p = point(l);
             _ = MapWindowPoints(hwnd, null, &p, 1);
-            m.begin(c, p, msg != 0x201);
+            m.begin(c, p, msg != 0x204);
             return 0;
         },
         0x21 => return 3,
@@ -601,6 +675,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
     if (m.track(hwnd, msg, w, l)) return 0;
+    if (msg == 0x204 or msg == 0x207) captureForeground(hwnd);
     if (msg == 0x204) {
         m.hidden.clearRetainingCapacity();
         for (m.clients.items) |c| if (c.hidden and c.desktop == m.desktop) {
@@ -611,12 +686,15 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     switch (msg) {
         0x10 => m.exit = true,
         0x113 => {
+            if (w == 2) {
+                m.checkSelection(hwnd);
+                return 0;
+            }
             m.refresh();
             if (GetWindow(hwnd, 2) != null) _ = SetWindowPos(hwnd, bottom, 0, 0, 0, 0, 0x13);
         },
         0x1a, 0x7e => placeDesktop(hwnd),
         0x111 => m.command(hwnd, w & 0xffff, l),
-        0x8002 => return if (m.current) |h| @bitCast(@intFromPtr(h)) else 0,
         0x20a => {
             const delta: i16 = @bitCast(@as(u16, @truncate(w >> 16)));
             m.switchTo((m.desktop + if (delta > 0) m.count - 1 else @as(u8, 1)) % m.count);
