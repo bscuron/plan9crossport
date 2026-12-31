@@ -337,6 +337,9 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
   Views share edits and undo history, with independent selections and
   scroll positions. Drag the square on a column or file tag to
   resize it. Drag a file square across columns to move the file.
+  Left-click a file square to grow the window. Middle-click to leave
+  only the other tags visible or right-click to fill the column.
+  Left-click the square again to bring back the other windows.
 - **Tags.** Click in the top row, in a column tag or after the vertical bar
   in a file tag to edit its commands. Dump preserves these changes.
   Drag to select text, then type to replace it or middle-click a selected
