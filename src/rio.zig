@@ -62,7 +62,8 @@ const Manager = struct {
                 i -= 1;
                 const c = m.clients.items[i];
                 if (!c.hidden or c.desktop != m.desktop) continue;
-                const label = m.q.property(c.id, 39) catch continue;
+                var label = m.q.property(c.id, 37) catch continue;
+                if (label.len == 0) label = m.q.property(c.id, 39) catch continue;
                 m.menu.add(if (label.len > 0) std.mem.sliceTo(label, 0) else "unnamed", .restore, c.id);
             }
         }
@@ -117,7 +118,11 @@ const Manager = struct {
         const id = m.target;
         try m.cancel();
         if (button != drag.button) return;
-        const r = drag.rect(p);
+        // Sweep dimensions include both edges of the four-pixel frame.
+        var r = drag.rect(p);
+        const border: i32 = if (action == .new) 4 else X.half(&try m.q.dimensions(id), 20);
+        r.width -= 2 * border;
+        r.height -= 2 * border;
         if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return;
         if (action == .new) {
             if (r.width < 32 or r.height < 24) return;
@@ -188,13 +193,20 @@ const Manager = struct {
         try m.w.request(18, 0, &.{ m.w.root, atom, ty, 32, 1, value }, "");
     }
     fn select(m: *Manager, id: u32, active: bool) !void {
-        try m.w.request(2, 0, &.{ id, 8, if (active) @as(u32, 0x000055) else 0x999999 }, "");
+        try m.w.request(2, 0, &.{ id, 8, if (active) @as(u32, 0x55aaaa) else 0x9eeeee }, "");
     }
     fn focus(m: *Manager, id: u32, raise: bool) !void {
         if (m.focused != id) {
             if (m.focused != 0) try m.select(m.focused, false);
             m.focused = id;
-            if (id != 0) try m.select(id, true);
+            if (id != 0) {
+                try m.select(id, true);
+                // The most recently active visible client regains focus on Hide.
+                if (m.find(id)) |i| {
+                    const client = m.clients.orderedRemove(i);
+                    m.clients.appendAssumeCapacity(client);
+                }
+            }
             try m.property(m.atoms.active, 33, id);
         }
         if (raise and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
@@ -441,7 +453,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         var w: Window = undefined;
         try w.openHidden(io, a, env);
         defer w.close();
-        var manager = Manager{ .a = a, .w = &w, .q = q, .atoms = atoms, .count = count, .grey = grey, .term = term, .menu = try Menu.init(&w, font orelse "fixed") };
+        var manager = Manager{ .a = a, .w = &w, .q = q, .atoms = atoms, .count = count, .grey = grey, .term = term, .menu = try Menu.init(&w, arena.allocator(), font) };
         if (try manager.loop(&arena) == .exit) return 0;
     }
 }

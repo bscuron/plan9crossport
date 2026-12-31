@@ -93,8 +93,10 @@ static void button(Display *d, Window root,Window child,int type,int x,int y){
     usleep(50000);
 }
 static void selectitem(Display *d,Window root,int row){
+    static int last;
     button(d,root,0,ButtonPress,510,120);
-    button(d,root,0,ButtonRelease,510,120+18*row);
+    button(d,root,0,ButtonRelease,510,120+14*(row-last));
+    last=row==5 ? 4 : row; /* restoring the only hidden item shrinks the menu */
 }
 int main(int argc,char **argv) {
     Display *d=XOpenDisplay(0);
@@ -172,7 +174,7 @@ int main(int argc,char **argv) {
             button(d,root,target,ButtonRelease,200,92);
             XGetWindowAttributes(d,target,&a);
             if(a.x+a.border_width!=150 || a.y+a.border_width!=72) return 8;
-            drag(d,1,351,183,365,205);
+            drag(d,1,351,183,368,208);
             XGetWindowAttributes(d,target,&a);
             if(a.width!=214 || a.height!=132) return 10;
             drag(d,3,148,134,153,144);
@@ -182,12 +184,12 @@ int main(int argc,char **argv) {
             button(d,root,target,ButtonPress,180,90);
             button(d,root,target,ButtonRelease,180,90);
             button(d,root,0,ButtonPress,96,56);
-            button(d,root,0,ButtonRelease,296,166);
+            button(d,root,0,ButtonRelease,304,174);
             XGetWindowAttributes(d,target,&a);
             if(a.x+a.border_width!=100 || a.y+a.border_width!=60) return 9;
             selectitem(d,root,0);
             button(d,root,0,ButtonPress,396,156);
-            button(d,root,0,ButtonRelease,596,286);
+            button(d,root,0,ButtonRelease,604,294);
             e.xkey.type=KeyPress;
             e.xkey.keycode=XKeysymToKeycode(d,'q');
             XSendEvent(d,watch,False,KeyPressMask,&e);

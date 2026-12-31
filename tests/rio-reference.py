@@ -17,8 +17,9 @@ check_outline = visual["check_outline"]
 check_frame = visual["check_frame"]
 
 
-def exercise(screen, env, cwd):
-    rio = Path(env["PLAN9"]) / "bin/rio"
+def exercise(screen, env, cwd, manager):
+    original = Path(env["PLAN9"]) / "bin/rio"
+    rio = manager.resolve() if manager else original
     # Original rio grabs the server while tracking the red sweep outline.
     # Keep this private display's XTest client responsive during the grab.
     screen.xt.XTestGrabControl(screen.display, 1)
@@ -28,7 +29,7 @@ def exercise(screen, env, cwd):
     def capture(name, *frames):
         time.sleep(.1)
         shot = screen.snapshot(name)
-        geometry = sp.check_output([rio.with_name("xshove")], env=env, cwd=cwd, timeout=5, text=True)
+        geometry = sp.check_output([original.with_name("xshove")], env=env, cwd=cwd, timeout=5, text=True)
         measurements[name] = geometry.splitlines()
         print(geometry, end="", flush=True)
         (screen.output / "geometry.json").write_text(json.dumps(measurements, indent=2) + "\n")
@@ -46,7 +47,7 @@ def exercise(screen, env, cwd):
     proc = sp.Popen([rio, *options, "-virtuals", "2", "-term", "9term -w rc -i"], cwd=cwd, env=env, stdin=sp.DEVNULL)
     try:
         time.sleep(1)
-        check(proc.poll() is None, "Original rio failed to start")
+        check(proc.poll() is None, "X11 rio failed to start")
         background = capture("01-desktop")
         first = (40, 90, 570, 410)
         second = (655, 215, 570, 410)
@@ -122,7 +123,7 @@ def exercise(screen, env, cwd):
         time.sleep(.4)
         capture("09-visible", second, first, third)
         sp.run([rio, "exit"], env=env, cwd=cwd, timeout=5, check=True)
-        check(proc.wait(timeout=5) == 0, "Original rio exit failed")
+        check(proc.wait(timeout=5) == 0, "X11 rio exit failed")
         capture("reference-restored")
     finally:
         if proc.poll() is None:
@@ -134,6 +135,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--plan9", type=Path, default=os.environ.get("PLAN9"))
+    parser.add_argument("--manager", type=Path, help="test another X11 rio with the same reference clients")
     args = parser.parse_args()
     if not args.plan9 or not all((args.plan9 / "bin" / name).is_file() for name in
                                  ("rio", "9term", "devdraw", "rc", "xshove")):
@@ -166,7 +168,7 @@ def main():
                 raise RuntimeError("Private display not ready")
             screen = Screen(env, args.output)
             try:
-                exercise(screen, env, cwd)
+                exercise(screen, env, cwd, args.manager)
             finally:
                 screen.x.XCloseDisplay(screen.display)
         finally:

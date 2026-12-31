@@ -172,6 +172,14 @@ class Screen:
         if preview:
             time.sleep(.15)
             shot = self.snapshot(preview)
+            # XSync on the input connection cannot flush the manager's drawing.
+            # Keep the button down for at most another half second if the
+            # screen still lacks even one four-pixel segment of the outline.
+            for _ in range(5):
+                if b"\xdd\x00\x00" * 4 in shot.data:
+                    break
+                time.sleep(.1)
+                shot = self.snapshot(preview)
         self.button(button, False)
         if preview:
             return shot

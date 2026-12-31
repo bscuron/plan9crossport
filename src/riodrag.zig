@@ -15,16 +15,17 @@ bottom: bool = false,
 last: ?Rect = null,
 
 pub fn begin(button: u8, from: Point, g: X.Message) Drag {
-    const original = Rect{ .x = X.signed(&g, 12), .y = X.signed(&g, 14), .width = X.half(&g, 16), .height = X.half(&g, 18) };
-    const x = from.x - original.x - X.half(&g, 20);
-    const y = from.y - original.y - X.half(&g, 20);
+    const border: i32 = X.half(&g, 20);
+    const original = Rect{ .x = X.signed(&g, 12), .y = X.signed(&g, 14), .width = X.half(&g, 16) + 2 * border, .height = X.half(&g, 18) + 2 * border };
+    const x = from.x - original.x;
+    const y = from.y - original.y;
     return .{ .button = button, .from = from, .original = original, .left = x < 10, .right = x >= original.width - 10, .top = y < 10, .bottom = y >= original.height - 10 };
 }
 pub fn onBorder(d: Drag, border: i32) bool {
     const r = d.original.?;
     const x = d.from.x - r.x - border;
     const y = d.from.y - r.y - border;
-    return x < 0 or y < 0 or x >= r.width or y >= r.height;
+    return x < 0 or y < 0 or x >= r.width - 2 * border or y >= r.height - 2 * border;
 }
 pub fn rect(d: Drag, p: Point) Rect {
     var r = d.original orelse return .{ .x = @min(d.from.x, p.x), .y = @min(d.from.y, p.y), .width = @intCast(@abs(d.from.x - p.x)), .height = @intCast(@abs(d.from.y - p.y)) };
@@ -35,13 +36,13 @@ pub fn rect(d: Drag, p: Point) Rect {
         r.y += dy;
     } else {
         if (d.left) {
-            r.x += dx;
-            r.width -= dx;
-        } else if (d.right) r.width += dx;
+            r.width += r.x - p.x;
+            r.x = p.x;
+        } else if (d.right) r.width = p.x - r.x;
         if (d.top) {
-            r.y += dy;
-            r.height -= dy;
-        } else if (d.bottom) r.height += dy;
+            r.height += r.y - p.y;
+            r.y = p.y;
+        } else if (d.bottom) r.height = p.y - r.y;
     }
     return r;
 }
