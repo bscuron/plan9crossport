@@ -119,6 +119,20 @@ pub const Screen = struct {
     }
 };
 fn copy(dst: Image, r: R, src: Image, origin: P) void {
+    // Full client windows are normally XRGB32. Copy whole scanlines
+    // without unpacking the same four channels at each exposure.
+    if (dst.depth >= 8 and dst.chan == src.chan) {
+        const pixel: usize = dst.depth / 8;
+        const width: usize = @as(usize, @intCast(draw.Dx(r))) * pixel;
+        var dest = @as(usize, @intCast(r.min.y - dst.r.min.y)) * dst.stride + @as(usize, @intCast(r.min.x - dst.r.min.x)) * pixel;
+        var from = @as(usize, @intCast(origin.y - src.r.min.y)) * src.stride + @as(usize, @intCast(origin.x - src.r.min.x)) * pixel;
+        for (0..@intCast(draw.Dy(r))) |_| {
+            @memcpy(dst.data[dest..][0..width], src.data[from..][0..width]);
+            dest += dst.stride;
+            from += src.stride;
+        }
+        return;
+    }
     var y = r.min.y;
     while (y < r.max.y) : (y += 1) {
         var x = r.min.x;

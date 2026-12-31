@@ -7,6 +7,9 @@ const Alloc = std.mem.Allocator;
 const draw = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Image = mem.Image;
+const layer = @import("memlayer.zig");
+const Stack = struct { base: u32, state: layer.Screen, released: bool = false };
+const View = struct { screen: u32, window: *layer.Layer };
 const Rect = draw.Rectangle;
 const Point = draw.Point;
 
@@ -61,9 +64,9 @@ fn coord(r: *Io.Reader, previous: i32) !i32 {
 pub const Device = struct {
     a: Alloc,
     images: std.AutoHashMapUnmanaged(u32, Image) = .empty,
-    visible: u32 = 0,
+    views: std.AutoHashMapUnmanaged(u32, View) = .empty,
     flush: bool = false,
-    screens: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    screens: std.AutoHashMapUnmanaged(u32, Stack) = .empty,
     pending: std.ArrayList(u8) = .empty,
     snarf: std.ArrayList(u8) = .empty,
     native_pasteboard: bool = false,
@@ -147,7 +150,10 @@ pub const Device = struct {
         var it = d.images.valueIterator();
         while (it.next()) |im| im.deinit();
         d.images.deinit(d.a);
+        var stacks = d.screens.valueIterator();
+        while (stacks.next()) |s| s.state.deinit();
         d.screens.deinit(d.a);
+        d.views.deinit(d.a);
         d.pending.deinit(d.a);
         d.snarf.deinit(d.a);
     }
@@ -166,7 +172,50 @@ pub const Device = struct {
         try d.images.put(d.a, 0, im);
     }
     fn image(d: *Device, id: u32) !*Image {
+        if (d.views.get(id)) |v| return &v.window.image;
         return d.images.getPtr(id) orelse error.UnknownImage;
+    }
+    fn refresh(d: *Device, id: u32) void {
+        var it = d.screens.valueIterator();
+        while (it.next()) |s| {
+            if (s.base != id) continue;
+            var views = d.views.iterator();
+            while (views.next()) |v| if (d.screens.get(v.value_ptr.screen).?.base == id) {
+                d.refresh(v.key_ptr.*);
+            };
+            s.state.expose(s.state.image.r);
+        }
+    }
+    fn isBase(d: *Device, id: u32) bool {
+        var it = d.screens.valueIterator();
+        while (it.next()) |s| if (s.base == id) return true;
+        return false;
+    }
+    fn releaseScreen(d: *Device, id: u32) !void {
+        const stack = d.screens.getPtr(id) orelse return error.UnknownScreen;
+        if (stack.state.layers.items.len != 0) {
+            stack.released = true;
+            return;
+        }
+        stack.state.deinit();
+        _ = d.screens.remove(id);
+    }
+    fn restack(d: *Device, r: *Io.Reader) !void {
+        const front = try r.takeByte() != 0;
+        const n = try r.takeInt(u16, .little);
+        if (n == 0) return;
+        const list = try d.a.alloc(View, n);
+        defer d.a.free(list);
+        for (list) |*v| {
+            v.* = d.views.get(try number(r)) orelse return error.UnknownWindow;
+            if (v.screen != list[0].screen) return error.MixedScreens;
+        }
+        const stack = &d.screens.getPtr(list[0].screen).?.state;
+        var i = list.len;
+        while (i > 0) {
+            i -= 1;
+            if (front) stack.toFront(list[i].window) else stack.toRear(list[i].window);
+        }
     }
     fn info(d: *Device, id: u32) !void {
         const im = try d.image(id);
@@ -188,6 +237,11 @@ pub const Device = struct {
         var tmp = try Image.init(d.a, area, im.chan);
         defer tmp.deinit();
         if (op == 'r') {
+            var stacks = d.screens.valueIterator();
+            while (stacks.next()) |s| if (s.state.image.data.ptr == im.data.ptr) {
+                d.refresh(s.base);
+                break;
+            };
             copyPixels(tmp, im.*, area);
             try d.pending.appendSlice(d.a, tmp.data);
         } else {
@@ -204,7 +258,21 @@ pub const Device = struct {
                 'l' => try d.loadChar(&r),
                 's', 'x' => try d.text(&r, cmd == 'x'),
                 'J' => {},
-                'v' => d.flush = true,
+                'v' => {
+                    d.refresh(0);
+                    d.flush = true;
+                },
+                't' => try d.restack(&r),
+                'o' => {
+                    const id = try number(&r);
+                    _ = try d.image(id);
+                    const logical = try point(&r);
+                    const physical = try point(&r);
+                    if (d.views.get(id)) |v| {
+                        if (d.isBase(id)) return error.ImageInUse;
+                        _ = try d.screens.getPtr(v.screen).?.state.origin(v.window, logical, physical);
+                    }
+                },
                 'I' => try d.info(0),
                 'D' => _ = try r.takeByte(),
                 'q' => {
@@ -217,15 +285,19 @@ pub const Device = struct {
                 'A' => {
                     const screen = try number(&r);
                     const base = try number(&r);
-                    _ = try d.image(base);
-                    _ = try d.image(try number(&r));
+                    const output = try d.image(base);
+                    const fill = try d.image(try number(&r));
                     _ = try r.takeByte();
-                    try d.screens.put(d.a, screen, base);
+                    if (screen == 0 or d.screens.contains(screen) or d.isBase(base)) return error.ScreenExists;
+                    var stack = try layer.Screen.init(d.a, output.*);
+                    errdefer stack.deinit();
+                    try mem.memimagedraw(stack.background, output.r, fill.*, draw.ZP, null, draw.ZP, .S);
+                    try d.screens.put(d.a, screen, .{ .base = base, .state = stack });
                 },
-                'F' => _ = d.screens.remove(try number(&r)),
+                'F' => try d.releaseScreen(try number(&r)),
                 'b' => {
                     const id = try number(&r);
-                    if (d.images.contains(id)) return error.ImageExists;
+                    if (d.images.contains(id) or d.views.contains(id)) return error.ImageExists;
                     const screen = try number(&r);
                     if (screen != 0 and !d.screens.contains(screen)) return error.UnknownScreen;
                     _ = try r.takeByte();
@@ -235,19 +307,34 @@ pub const Device = struct {
                     try imageRect(area);
                     const clip = try clipRect(&r);
                     const color = try number(&r);
+                    if (screen != 0) {
+                        const stack = d.screens.getPtr(screen).?;
+                        if (stack.released or chan != stack.state.image.chan or repl) return error.BadWindow;
+                        try d.views.ensureUnusedCapacity(d.a, 1);
+                        const view = try stack.state.create(area, color);
+                        view.image.clipr = clip;
+                        d.views.putAssumeCapacity(id, .{ .screen = screen, .window = view });
+                        continue;
+                    }
                     var im = try Image.init(d.a, area, chan);
                     errdefer im.deinit();
                     im.clipr = clip;
                     im.repl = repl;
                     if (color != 0xffffff00) im.fill(color);
                     try d.images.put(d.a, id, im);
-                    if (screen != 0 and d.screens.get(screen).? == 0 and chan == draw.XRGB32 and std.meta.eql(area, (try d.image(0)).r)) d.visible = id;
                 },
                 'f' => {
                     const id = try number(&r);
                     if (id != 0) {
+                        if (d.isBase(id)) return error.ImageInUse;
+                        if (d.views.fetchRemove(id)) |entry| {
+                            const stack = d.screens.getPtr(entry.value.screen).?;
+                            stack.state.delete(entry.value.window);
+                            if (stack.released) try d.releaseScreen(entry.value.screen);
+                            d.removeFont(id);
+                            continue;
+                        }
                         var item = d.images.fetchRemove(id) orelse return error.UnknownImage;
-                        if (d.visible == id) d.visible = 0;
                         d.removeFont(id);
                         item.value.deinit();
                     }
@@ -442,7 +529,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
             switch (try window.event()) {
                 .key => |k| events.keys.add(k),
                 .mouse => |m| events.mouse.add(m),
-                .expose => try window.present((try device.image(device.visible)).*),
+                .expose => try window.present((try device.image(0)).*),
                 .close => return,
                 .ignored => {},
             }
@@ -486,7 +573,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 try window.label(try string(&fields));
             }
             if (active and device.flush) {
-                try window.present((try device.image(device.visible)).*);
+                try window.present((try device.image(0)).*);
                 device.flush = false;
             }
         }
