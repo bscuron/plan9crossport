@@ -98,7 +98,27 @@ pub const Image = struct {
     }
 };
 
+/// A persistent backend owns its nodes and must keep them live while serving.
+/// All sessions serialize mutations and their associated commits.
+pub const Persistence = struct {
+    context: *anyopaque,
+    commit: *const fn (*anyopaque, u64) anyerror!void,
+    volume: Str,
+    user: Str,
+    failed: bool = false,
+
+    pub fn serve(b: *Persistence, io: Io, a: Alloc, nodes: []?Node, next: u64, env: *const std.process.Environ.Map, service: ?Str, debug: bool, out: *Io.Writer) !void {
+        var owner = Server{ .a = a, .nodes = nodes, .next_path = next, .backend = b };
+        var host = Host{ .owner = &owner, .io = io, .debug = debug };
+        if (service) |name| return @import("post9p.zig").serve(io, a, b.user, env, name, &host, Host.session);
+        var buf: [max_frame]u8 = undefined;
+        var input = Io.File.stdin().readerStreaming(io, &buf);
+        try host.session(&input.interface, out);
+    }
+};
+
 const Server = struct {
+    backend: ?*Persistence = null,
     shared: ?*Host = null,
     image: ?*const Image = null,
     a: Alloc,
@@ -144,6 +164,25 @@ const Server = struct {
     fn valid(s: *Server, f: *const Fid) bool {
         return if (s.nodes[f.index]) |n| n.stat.qid.path == f.path else false;
     }
+    fn canResize(s: *Server, n: *const Node, len: u64) bool {
+        if (len >= max_size) return false;
+        if (s.backend == null or len <= n.stat.length) return true;
+        var total = len - n.stat.length;
+        for (s.nodes) |slot| if (slot) |other| {
+            total += other.stat.length;
+            if (total >= max_size) return false;
+        };
+        return true;
+    }
+    fn checkpoint(s: *Server) ?Str {
+        const b = s.backend orelse return null;
+        if (b.failed) return "storage unavailable";
+        b.commit(b.context, s.shared.?.owner.next_path) catch |err| {
+            b.failed = true;
+            return @errorName(err);
+        };
+        return null;
+    }
     fn close(s: *Server, i: usize, remove: bool, now: u32) ?Str {
         const f = s.fids.swapRemove(i);
         defer s.a.free(f.user);
@@ -157,9 +196,10 @@ const Server = struct {
             if (other.parent == f.index) return "directory not empty";
         };
         parent.stat.mtime = now;
+        if (s.backend != null) parent.stat.qid.version +%= 1;
         n.deinit(s.a);
         s.nodes[f.index] = null;
-        return null;
+        return s.checkpoint();
     }
     fn walk(s: *Server, t: *const Msg, r: *Msg, f: *Fid, now: u32) !?Str {
         if (f.mode != null) return opened;
@@ -168,10 +208,11 @@ const Server = struct {
         for (t.names[0..t.nwalk]) |name| {
             const node = &s.nodes[index].?;
             if (!node.isDir()) return "not a directory";
+            if (s.backend != null and !node.permits(f.user, 1)) return denied;
             if (s.image == null) node.stat.atime = now;
             if (s.image) |image| if (image.enforce_permissions and !node.permits(f.user, 1)) return denied;
             if (!eq(name, ".")) {
-                if (s.image == null and !s.nodes[node.parent].?.permits(f.user, 1)) return denied;
+                if (s.image == null and s.backend == null and !s.nodes[node.parent].?.permits(f.user, 1)) return denied;
                 index = if (eq(name, "..")) (if (index == f.root) index else node.parent) else s.child(index, name) orelse break;
             }
             r.qids[r.nwalk] = s.nodes[index].?.stat.qid;
@@ -189,6 +230,10 @@ const Server = struct {
         if (f.mode != null) return opened;
         if (!n.isDir()) return "not a directory";
         if (!n.permits(f.user, 2)) return denied;
+        if (s.backend != null) {
+            if (!@import("vac.zig").validName(t.name) or t.name.len > 255) return "illegal name";
+            if (t.perm & ~@as(u32, dir | append | exclusive | 0o777) != 0 or (t.perm & dir != 0 and t.mode & 3 != 0)) return denied;
+        }
         if (eq(t.name, ".") or eq(t.name, "..")) return "illegal name";
         if (s.child(f.index, t.name) != null) return "file in use";
         const idx = for (s.nodes, 0..) |slot, i| {
@@ -199,10 +244,12 @@ const Server = struct {
         const next_path = if (s.shared) |host| &host.owner.next_path else &s.next_path;
         // Slot 1 originally holds the built-in file with qid.path 1.
         if (idx == 1 and next_path.* == 1) next_path.* = 2;
-        r.qid = .{ .path = next_path.*, .kind = if (mode & dir != 0) 0x80 else 0 };
+        if (next_path.* == std.math.maxInt(u64)) return "no free qids";
+        r.qid = .{ .path = next_path.*, .kind = if (s.backend != null) @intCast(mode >> 24) else if (mode & dir != 0) 0x80 else 0 };
         next_path.* += 1;
         s.nodes[idx] = try Node.init(s.a, f.index, .{ .mode = mode, .name = t.name, .qid = r.qid, .uid = f.user, .gid = n.stat.gid, .muid = n.stat.muid, .mtime = now, .atime = now });
         n.stat.mtime = now;
+        if (s.backend != null) n.stat.qid.version +%= 1;
         f.index = idx;
         f.path = r.qid.path;
         f.mode = t.mode;
@@ -225,6 +272,11 @@ const Server = struct {
         if (n.stat.mode & exclusive != 0 and n.opens > 0) return "exclusive use file already open";
         if (n.isDir()) {
             if (t.mode != 0) return denied;
+            if (s.backend != null) {
+                if (!n.permits(f.user, 4)) return denied;
+                f.mode = t.mode;
+                n.opens += 1;
+            }
             r.qid = n.stat.qid;
             return null;
         }
@@ -275,8 +327,13 @@ const Server = struct {
         const rename = changes.name.len != 0 and !eq(changes.name, n.stat.name);
         const chmod = changes.mode != std.math.maxInt(u32) and changes.mode != n.stat.mode;
         const chgrp = changes.gid.len != 0 and !eq(changes.gid, n.stat.gid);
+        if (s.backend != null) {
+            if (rename and (!@import("vac.zig").validName(changes.name) or changes.name.len > 255)) return "illegal name";
+            if (chmod and changes.mode & ~@as(u32, dir | append | exclusive | 0o777) != 0) return denied;
+            if (resize and (n.isDir() or n.stat.mode & append != 0)) return denied;
+        }
         if (resize and !n.permits(f.user, 2)) return denied;
-        if (resize and changes.length >= max_size) return "write too big";
+        if (resize and !s.canResize(n, changes.length)) return "write too big";
         if (rename and !parent.permits(f.user, 2)) return denied;
         if (rename and s.child(n.parent, changes.name) != null) return "file exists";
         if (!eq(f.user, n.stat.uid)) {
@@ -297,6 +354,11 @@ const Server = struct {
             n.stat.gid = v;
         }
         if (chmod) n.stat.mode = (changes.mode & 0x7fffffff) | (n.stat.mode & dir);
+        if (s.backend != null) {
+            n.stat.qid.kind = @intCast(n.stat.mode >> 24);
+            n.stat.qid.version +%= 1;
+            n.ctime = now;
+        }
         parent.stat.mtime = now;
         return null;
     }
@@ -319,7 +381,9 @@ const Server = struct {
                 if (s.lookup(t.fid) != null) return badfid;
                 const user: Str = if (t.uname.len == 0) "none" else t.uname;
                 var root: usize = 0;
-                if (s.image) |image| if (image.volume) |volume| {
+                if (s.backend) |b| if (!eq(user, b.user)) return denied;
+                const attached = if (s.image) |image| image.volume else if (s.backend) |b| b.volume else null;
+                if (attached) |volume| {
                     if (t.aname.len == 0) {
                         root = s.child(0, "active") orelse return missing;
                     } else {
@@ -328,11 +392,11 @@ const Server = struct {
                         while (path.next()) |part| {
                             if (part.len == 0 or eq(part, ".")) continue;
                             if (eq(part, "..")) return missing;
-                            if (image.enforce_permissions and !s.nodes[root].?.permits(user, 1)) return denied;
+                            if ((s.backend != null or s.image.?.enforce_permissions) and !s.nodes[root].?.permits(user, 1)) return denied;
                             root = s.child(root, part) orelse return missing;
                         }
                     }
-                };
+                }
                 try s.bind(t.fid, root, user, root);
                 r.qid = s.nodes[root].?.stat.qid;
                 return null;
@@ -344,6 +408,11 @@ const Server = struct {
         const f = &s.fids.items[index];
         if (!s.valid(f)) return missing;
         const n = &s.nodes[f.index].?;
+        if (s.backend != null and (t.kind == .Tread or t.kind == .Twrite)) {
+            const mode = (f.mode orelse return denied) & 3;
+            if (t.kind == .Twrite and mode != 1 and mode != 2) return denied;
+            if (t.kind == .Tread and mode == 1) return denied;
+        }
         if (s.image != null and s.image.?.enforce_permissions and t.kind == .Tread and f.mode == null) return denied;
         if (s.image) |image| switch (t.kind) {
             .Tcreate, .Twrite, .Twstat => return denied,
@@ -377,7 +446,7 @@ const Server = struct {
             .Twrite => {
                 if (n.isDir()) return "file is a directory";
                 const off = if (n.stat.mode & append != 0) n.stat.length else t.offset;
-                if (off +| t.data.len >= max_size) return "write too big";
+                if (!s.canResize(n, off +| t.data.len)) return "write too big";
                 const start: usize = @intCast(off);
                 const end = start + t.data.len;
                 if (end > n.data.items.len) try n.resize(s.a, end);
@@ -394,7 +463,14 @@ const Server = struct {
     }
     fn respond(s: *Server, t: *const Msg, now: u32) !Msg {
         var r = Msg{ .kind = .Rerror, .tag = t.tag };
+        if (s.backend) |b| if (b.failed) return .{ .kind = .Rerror, .tag = t.tag, .ename = "storage unavailable" };
         if (try s.handle(t, &r, now)) |reason| return .{ .kind = .Rerror, .tag = t.tag, .ename = reason };
+        const changed = switch (t.kind) {
+            .Topen => t.mode & 16 != 0,
+            .Tcreate, .Twstat, .Twrite => true,
+            else => false,
+        };
+        if (changed) if (s.checkpoint()) |reason| return .{ .kind = .Rerror, .tag = t.tag, .ename = reason };
         return r;
     }
 };
@@ -410,7 +486,7 @@ const Host = struct {
     mutex: Io.Mutex = .init,
 
     fn connect(h: *Host) Server {
-        return .{ .a = h.owner.a, .nodes = h.owner.nodes, .shared = h };
+        return .{ .a = h.owner.a, .nodes = h.owner.nodes, .shared = h, .backend = h.owner.backend };
     }
     fn disconnect(h: *Host, s: *Server) void {
         h.mutex.lockUncancelable(h.io);

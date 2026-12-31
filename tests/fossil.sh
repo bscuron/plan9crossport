@@ -11,7 +11,7 @@ cleanup() {
         kill "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
     fi
-    rm -f "$tmp/image" "$tmp/conf" "$tmp/out" "$tmp/fstest"
+    rm -f "$tmp/fsreopen" "$tmp/fsmutable" "$tmp/payload" "$tmp/image" "$tmp/conf" "$tmp/out" "$tmp/fstest"
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -70,3 +70,40 @@ edit -c 'remove /active/test/new /active/test'
 "$nine" fossil/flchk -f -v image >out
 grep -q 'lost=0(0.0%)' out
 if grep -qx '/active/test/' out; then exit 1; fi
+
+user=${USER:-${USERNAME:-none}}
+"$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -V' \
+    -c "create /active/work $user $user d775" -c 'srv fsmutable' &
+pid=$!
+i=0
+while ! test -S fsmutable; do
+    i=$((i+1))
+    test "$i" -lt 100 || exit 1
+    sleep .05
+done
+dd if=/dev/zero of=payload bs=4096 count=8 2>/dev/null
+printf 'after pointer boundary\n' >>payload
+"$nine" 9p create fsmutable/work/file
+"$nine" 9p write fsmutable/work/file <payload
+"$nine" 9p read fsmutable/work/file >out
+cmp payload out
+"$nine" 9p create fsmutable/work/transient
+"$nine" 9p rm fsmutable/work/transient
+kill "$pid"
+wait "$pid" 2>/dev/null || :
+pid=
+"$nine" fossil/flchk -f -v image >out
+grep -q 'lost=0(0.0%)' out
+"$nine" fossil/fossil -c 'fsys main config image' -c 'fsys main open -rV' -c 'srv fsreopen' &
+pid=$!
+i=0
+while ! test -S fsreopen; do
+    i=$((i+1))
+    test "$i" -lt 100 || exit 1
+    sleep .05
+done
+"$nine" 9p read fsreopen/work/file >out
+cmp payload out
+"$nine" 9p ls fsreopen/work/ >out
+test "$(cat out)" = file
+if "$nine" 9p rm fsreopen/work/file 2>/dev/null; then exit 1; fi

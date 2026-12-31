@@ -1,4 +1,4 @@
-// Read-only Fossil image service. Startup commands may come from -c or
+// Fossil image service. Startup commands may come from -c or
 // the embedded configuration read by -f. Paths in -f can use * for the image.
 const std = @import("std");
 const Io = std.Io;
@@ -139,6 +139,12 @@ const Catalog = struct {
     }
 };
 
+fn commit(raw: *anyopaque, qid: u64) !void {
+    const editor: *writes.Editor = @ptrCast(@alignCast(raw));
+    editor.qid = qid;
+    try editor.flush();
+}
+
 pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -163,12 +169,13 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     const editing = o.edits.items.len != 0;
     const report = o.check or o.export_path != null;
     if (args.len != 0 or !o.opened or (o.stdio and (report or o.service != null)) or (!o.stdio and !report and o.service == null and !editing)) return error.Usage;
-    const d = if (editing) try @import("ventimove.zig").locked(io, o.path.?, true) else try disk.Disk.open(io, .cwd(), o.path.?);
+    const writable = !o.readonly and (o.service != null or o.stdio);
+    const d = try @import("ventimove.zig").locked(io, o.path.?, editing or writable);
     defer d.close();
     var im = try fs.Image.open(d);
-    if (editing) {
-        var editor = try writes.Editor.open(a, im);
-        defer editor.deinit();
+    var state = if (editing or writable) try writes.Editor.open(a, im) else null;
+    defer if (state) |*editor| editor.deinit();
+    if (state) |*editor| {
         try editor.apply(o.edits.items);
         if (!report and o.service == null and !o.stdio) return 0;
         im = editor.im;
@@ -190,6 +197,12 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     if (report) {
         try out.flush();
         if (o.service == null) return 0;
+    }
+    if (writable) {
+        const editor = &state.?;
+        var backend = ram.Persistence{ .context = editor, .commit = commit, .volume = o.volume, .user = user };
+        try backend.serve(io, a, editor.nodes.items, editor.qid, env, o.service, o.debug, out);
+        return 0;
     }
     const root = try cat.reader.root(cat.scratch);
     try cat.items.append(alloc, .{ .parent = 0, .offset = 0, .stat = .{ .name = "/", .mode = 0x80000000 | 0o555, .uid = "adm", .gid = "adm", .qid = .{ .path = 1, .kind = 0x80 } } });

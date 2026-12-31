@@ -282,7 +282,7 @@ are separate processes and require an installation of their own.
 | `venti/devnull [-v] [-a address]`, `venti/ro [-v] [-a address] [-h upstream]` | Discard writes or expose a read-only Venti proxy |
 | `venti/dump`, `venti/readlist`, `venti/copy` | Inspect a score tree, check block lists or copy trees between stores |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
-| `fossil/fossil [-Di] [-c command] [-f image]` | Edit local Fossil images and serve a read-only tree over 9P |
+| `fossil/fossil [-Di] [-c command] [-f image]` | Edit local Fossil images and serve trees over 9P |
 | `fossil/flchk [-fv] [-c cacheblocks] [-h host] image` | Check epochs, labels, references and directories, reporting unreachable blocks |
 | `fossil/conf [-w] image [config]` | Read or replace the Fossil configuration sector |
 | `fossil/flfmt [-y] [-b blocksize] [-l label] [-h host] [-v score] image` | Format a pre-sized regular file as a new Fossil filesystem |
@@ -357,7 +357,11 @@ volume. Instead of `srv`, use `-c 'fsys main check'` to check the image
 or `-c 'fsys main vac /active'` to export that tree to Venti and print a
 VAC score. Export leaves the source image unchanged, reuses existing
 Venti data scores and stores local file data as needed.
-This implementation supports one static volume without user
+For writable 9P access, omit `-r`. The startup edit restrictions apply.
+Writable attaches must name the user running the service. The service
+checks file permissions and serializes changes across connections. Every
+mutation writes a fresh tree before replying. After a storage failure,
+restart and check the image. The server handles one volume without user
 authentication. Keep its socket in a private namespace.
 
 `plan9.sunrpc` supplies bounded XDR encoders and decoders, Sun RPC v2
