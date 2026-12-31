@@ -72,3 +72,166 @@ pub fn toppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     try write(im, comment orelse "", out);
     return 0;
 }
+
+const Parser = struct {
+    bytes: Str,
+    fn next(p: *Parser) !u8 {
+        if (p.bytes.len == 0) return error.EndOfStream;
+        const c = p.bytes[0];
+        p.bytes = p.bytes[1..];
+        return c;
+    }
+    fn skip(p: *Parser) !void {
+        while (true) {
+            p.bytes = std.mem.trimStart(u8, p.bytes, " \r\n\t");
+            if (p.bytes.len == 0) return error.EndOfStream;
+            if (p.bytes[0] != '#') return;
+            p.bytes = p.bytes[std.mem.findScalar(u8, p.bytes, '\n') orelse return error.EndOfStream ..];
+        }
+    }
+    fn number(p: *Parser) !u32 {
+        try p.skip();
+        const i = std.mem.findAny(u8, p.bytes, " \r\n\t#") orelse p.bytes.len;
+        const value = try std.fmt.parseInt(u32, p.bytes[0..i], 10);
+        p.bytes = p.bytes[i..];
+        if (p.bytes.len != 0 and p.bytes[0] != '#') p.bytes = p.bytes[1..];
+        return value;
+    }
+};
+pub const Options = struct {
+    chan: u32 = d.CMAP8,
+    force_rgb: bool = false,
+    diffuse: bool = true,
+};
+pub fn read(a: Alloc, bytes: Str, opt: Options) !mem.Image {
+    var p = Parser{ .bytes = bytes };
+    if (try p.next() != 'P') return error.BadFormat;
+    const kind = try p.next();
+    if (kind < '1' or kind > '6') return error.BadFormat;
+    const bitmap = kind == '1' or kind == '4';
+    const grey = kind != '3' and kind != '6';
+    const width = try p.number();
+    const height = try p.number();
+    const max = if (bitmap) @as(u32, 1) else try p.number();
+    if (width == 0 or height == 0 or max == 0 or max > 65535 or width > 0x7fffffff or height > 0x7fffffff) return error.BadFormat;
+    const min_bytes = if (kind == '4') (@as(u64, width) + 7) / 8 else width;
+    if (min_bytes * height > p.bytes.len) return error.EndOfStream;
+    const chan = if (grey and !opt.force_rgb and opt.chan == d.RGB24) d.GREY8 else opt.chan;
+    var im = try mem.Image.init(a, d.Rect(0, 0, @intCast(width), @intCast(height)), chan);
+    errdefer im.deinit();
+    const Triple = [3]i32;
+    const errors = try a.alloc(Triple, if (chan == d.CMAP8 and opt.diffuse) width + 1 else 0);
+    defer a.free(errors);
+    @memset(errors, @splat(0));
+    var palette: [4096]?u8 = @splat(null);
+    for (0..height) |y| {
+        var carry: Triple = @splat(0);
+        var bits: u8 = 0;
+        for (0..width) |x| {
+            var rgb: Triple = undefined;
+            for (0..if (grey) @as(usize, 1) else 3) |i| {
+                const n: u32 = switch (kind) {
+                    '1' => blk: {
+                        try p.skip();
+                        const ch = try p.next();
+                        if (ch != '0' and ch != '1') return error.BadFormat;
+                        break :blk ch - '0';
+                    },
+                    '4' => blk: {
+                        // The pinned reader starts at bit 6 and pads the eighth pixel.
+                        if (x % 8 == 0) bits = (try p.next()) << 1;
+                        const b = bits >> 7;
+                        bits <<= 1;
+                        break :blk b;
+                    },
+                    '2', '3' => try p.number(),
+                    else => try p.next(),
+                };
+                if (n > max) return error.BadFormat;
+                rgb[i] = @intCast((if (bitmap) max - n else n) * 255 / max);
+            }
+            if (grey) rgb = @splat(rgb[0]);
+            const pixel: u32 = switch (chan) {
+                d.GREY8 => @intCast(@divTrunc(rgb[0] * 721 + rgb[1] * 7154 + rgb[2] * 2125, 10000)),
+                d.RGB24 => @intCast(rgb[0] * 65536 + rgb[1] * 256 + rgb[2]),
+                d.CMAP8 => blk: {
+                    var scaled: [3]u8 = undefined;
+                    for (0..3) |i| {
+                        if (errors.len != 0) rgb[i] += errors[x][i];
+                        const clamped = std.math.clamp(rgb[i], 0, 255);
+                        if (!grey) rgb[i] = clamped;
+                        scaled[i] = @intCast((clamped & 240) + 8);
+                    }
+                    const key = (@as(usize, scaled[0] >> 4) << 8) | (scaled[1] & 240) | (scaled[2] >> 4);
+                    const idx = palette[key] orelse d.rgb2cmap(scaled[0], scaled[1], scaled[2]);
+                    palette[key] = idx;
+                    if (errors.len != 0) {
+                        const color = d.cmap2rgb(idx);
+                        for (0..3) |i| {
+                            const delta = rgb[i] - @as(i32, @intCast((color >> @intCast(16 - 8 * i)) & 255));
+                            const t = (3 * delta) >> 4;
+                            errors[x][i] = t + carry[i];
+                            errors[x + 1][i] += t;
+                            carry[i] = delta - 3 * t;
+                        }
+                    }
+                    break :blk idx;
+                },
+                else => return error.InvalidChannel,
+            };
+            im.put(d.Pt(@intCast(x), @intCast(y)), pixel);
+        }
+    }
+    return im;
+}
+fn ppmUsage() u8 {
+    std.debug.print("usage: ppm -39cdektv -W winsize [file.ppm ...]\n", .{});
+    return 1;
+}
+pub fn ppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    var opt = Options{};
+    var raw = false;
+    var compressed = false;
+    var quiet = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const flags = args[0][1..];
+        args = args[1..];
+        if (std.mem.eql(u8, flags, "-")) break;
+        for (flags) |c| switch (c) {
+            '9' => raw = true,
+            'c' => compressed = true,
+            'e' => opt.diffuse = false,
+            'k' => opt.chan = d.GREY8,
+            'v' => opt.chan = d.CMAP8,
+            'd' => quiet = true,
+            '3', 't' => {
+                compressed = true;
+                opt.chan = d.RGB24;
+                if (c == '3') opt.force_rgb = true;
+            },
+            else => return ppmUsage(),
+        };
+    }
+    if (!raw and !compressed and !quiet) return error.DisplayUnavailable;
+    for (0..@max(1, args.len)) |i| {
+        const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
+        defer if (args.len != 0) file.close(io);
+        var buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(io, &buf);
+        const data = try reader.interface.allocRemaining(a, .unlimited);
+        defer a.free(data);
+        var im = try read(a, data, opt);
+        defer im.deinit();
+        if (raw) {
+            var desc: [8]u8 = undefined;
+            try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
+            try out.writeAll(im.data);
+        } else if (compressed) try mem.writememimage(im, out);
+        if (raw or compressed) {
+            if (args.len > 1) std.debug.print("ppm: exiting after one file\n", .{});
+            break;
+        }
+    }
+    return 0;
+}
