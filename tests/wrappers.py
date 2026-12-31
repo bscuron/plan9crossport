@@ -202,3 +202,11 @@ with tempfile.TemporaryDirectory() as home:
     data = "".join(f".EQ\n{x}\n.EN\n" for x in displays).encode()
     compare("eqn", data=data)
     compare("eqn", "-Tutf", "-s12", data=data)
+    macros = ["ifdef post !x! ifdef utf !y!", "post utf", "tdefine tst !x! ndefine n !y! tst n",
+              "define frac /{ $1 } over { $2 }/ frac(a, frac(b,c))",
+              'define pair ! $2 + $1 ! pair("x,y",f(a,b))', "ifdef frac !frac(a,b)!",
+              "define sq !{ $1 } sup 2! sq(x + 1)", "define last !$10! last(a,b,c,d,e,f,g,h,i,j)",
+              'x "abc" roman "r" bold "b" italic "i"', 'gfont B x "abc"']
+    data = "".join(f".EQ\n{x}\n.EN\n" for x in macros).encode()
+    compare("eqn", data=data)
+    compare("eqn", "-Tutf", "-fB", data=data)

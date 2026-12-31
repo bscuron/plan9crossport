@@ -282,7 +282,7 @@ fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
     try w.print(".ds {d} \"", .{b.id});
     if (starts(token, "\"")) {
         if (std.mem.find(u8, token, "\\f") != null) return w.print("{s}\n", .{token[1..]});
-        return w.print("\\f{s}{s}\\fP\n", .{ font, token[1..] });
+        return w.print("\\f{s}{s}\\fP\n", .{ p.ctx.quoted_font orelse font, token[1..] });
     }
     if (eq(token, "~")) return w.writeAll("\\ \n");
     if (eq(token, "^")) return w.writeAll("\\|\n");
@@ -657,12 +657,13 @@ const Parser = struct {
             p.ctx.radical = true;
             try w.print(".nr 10 {d:.3}u*\\n(.su/10\n", .{9.2 * b.height});
             try w.print(".ds {d} \\v'{d}m'\\s(\\n(10{s}\\(sr\\l'\\n({d}u\\(rn'{s}\\s0\\v'{d}m'\\h'-\\n({d}u'\\^\\*({d}\n", .{ b.id, rounded(b.base / scale), if (p.ctx.lower_radical) @as(Str, "\\v'-.2m'") else "", b.id, if (p.ctx.lower_radical) @as(Str, "\\v'.2m'") else "", rounded(-b.base / scale), b.id, b.id });
-        } else if (eq(word, "font")) {
-            const face = try p.take();
+        } else if (eq(word, "font") or eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
+            const face = if (eq(word, "font")) try p.take() else word;
             const code = try fontCode(p.ctx.a, face);
+            const saved = p.ctx.quoted_font;
+            p.ctx.quoted_font = null;
+            defer p.ctx.quoted_font = saved;
             b = try p.unit(id, level + 1, code, 4, scale);
-        } else if (eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
-            b = try p.unit(id, level + 1, if (word[0] == 'b') "3" else if (word[0] == 'r') "1" else "2", 4, scale);
         } else try text(p, &b, word, font);
         while (p.tokens.len > 0) {
             const op = p.peek();
@@ -735,12 +736,59 @@ const Context = struct {
     delta: i32 = 3,
     delta_set: bool = false,
     global_font: Str = "2",
+    quoted_font: ?Str = null,
     radical: bool = false,
     delim: Str = "",
     suppress: bool = false,
     defs: std.StringHashMapUnmanaged(Str) = .empty,
+    device: Str = "post",
+    expansion_left: usize = 0,
+    fn expand(ctx: *Context, body: Str, rest: *Str) !Str {
+        var args: [20]Str = @splat("");
+        var index: usize = 0;
+        var start: usize = 1;
+        var quoted = false;
+        var nesting: usize = 0;
+        for (rest.*[1..], 1..) |c, i| {
+            if (c == '"') quoted = !quoted;
+            if (quoted) continue;
+            if (c == '(') nesting += 1;
+            if (c != ')' and c != ',') continue;
+            if (nesting != 0) {
+                if (c == ')') nesting -= 1;
+                continue;
+            }
+            if (index == args.len) return error.TooManyArguments;
+            args[index] = rest.*[start..i];
+            index += 1;
+            start = i + 1;
+            if (c == ')') {
+                rest.* = rest.*[start..];
+                break;
+            }
+        } else return error.UnclosedArguments;
+        var expanded: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < body.len) {
+            const offset = i;
+            i += 1;
+            var part = body[offset..i];
+            if (body[offset] == '$' and i < body.len and std.ascii.isDigit(body[i])) {
+                while (i < body.len and std.ascii.isDigit(body[i])) i += 1;
+                const n = std.fmt.parseInt(usize, body[offset + 1 .. i], 10) catch 0;
+                part = if (n >= 1 and n <= args.len) args[n - 1] else "";
+            }
+            if (expanded.items.len + part.len > ctx.expansion_left) return error.DefinitionTooDeep;
+            try expanded.appendSlice(ctx.a, part);
+        }
+        return expanded.items;
+    }
     fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Str)) anyerror!void {
         if (depth > 24 or tokens.items.len > 100000) return error.DefinitionTooDeep;
+        if (depth > 0) {
+            if (input.len >= ctx.expansion_left) return error.DefinitionTooDeep;
+            ctx.expansion_left -= input.len + 1;
+        }
         var s = input;
         while (s.len > 0) {
             if (has(" \n\r", s[0])) {
@@ -762,6 +810,14 @@ const Context = struct {
                 continue;
             }
             const end = std.mem.findAny(u8, s, "{}~^\t \n\r\"") orelse s.len;
+            if (std.mem.findScalar(u8, s[0..end], '(')) |open| {
+                if (ctx.defs.get(s[0..open])) |body| {
+                    s = s[open..];
+                    const expanded = try ctx.expand(body, &s);
+                    try ctx.lex(expanded, depth + 1, tokens);
+                    continue;
+                }
+            }
             const token = s[0..end];
             s = s[end..];
             if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
@@ -773,6 +829,7 @@ const Context = struct {
                 if (eq(token, "space")) {
                     ctx.space = arg;
                 } else if (eq(token, "gfont")) {
+                    ctx.quoted_font = null;
                     ctx.global_font = try fontCode(ctx.a, arg);
                 } else {
                     const size = try pointSize(arg, ctx.base_points);
@@ -793,16 +850,23 @@ const Context = struct {
                     ctx.delim = s[0..2];
                     s = s[2..];
                 } else return error.BadDelimiter;
-            } else if (eq(token, "define") or eq(token, "tdefine") or eq(token, "ndefine")) {
+            } else if (eq(token, "define") or eq(token, "tdefine") or eq(token, "ndefine") or eq(token, "ifdef")) {
                 s = std.mem.trimStart(u8, s, " \t\n");
                 const n = std.mem.findAny(u8, s, " \t\n") orelse return error.BadDefinition;
                 const key = s[0..n];
                 s = std.mem.trimStart(u8, s[n..], " \t\n");
                 if (s.len == 0) return error.BadDefinition;
                 const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse return error.BadDefinition;
-                if (!eq(token, "ndefine")) try ctx.defs.put(ctx.a, key, s[1 .. stop + 1]);
+                const body = s[1 .. stop + 1];
+                if (eq(token, "ifdef")) {
+                    if (ctx.defs.contains(key) or eq(key, ctx.device)) try ctx.lex(body, depth + 1, tokens);
+                } else if (!eq(token, "ndefine")) try ctx.defs.put(ctx.a, key, body);
                 s = s[stop + 2 ..];
-            } else if (ctx.defs.get(token)) |definition| try ctx.lex(definition, depth + 1, tokens) else try tokens.append(ctx.a, token);
+            } else if (ctx.defs.get(token)) |definition| {
+                try ctx.lex(definition, depth + 1, tokens);
+            } else if (eq(token, ctx.device)) {
+                try tokens.append(ctx.a, try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }));
+            } else try tokens.append(ctx.a, token);
         }
     }
     fn emit(ctx: *Context, input: Str, id: usize) !?usize {
@@ -812,6 +876,7 @@ const Context = struct {
             try ctx.out.writeAll(".nr MK 0\n");
         }
         if (ctx.absolute) try ctx.out.writeAll(".nr 99 \\n(.s\n");
+        ctx.expansion_left = 1024 * 1024;
         try ctx.lex(input, 0, &tokens);
         if (tokens.items.len == 0) return null;
         var parser = Parser{ .absolute = ctx.absolute, .ctx = ctx, .tokens = tokens.items };
@@ -930,10 +995,12 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             },
             'T' => {
                 const device = arg[2..];
+                ctx.device = device;
                 ctx.min_points = if (eq(device, "post")) 4 else if (eq(device, "cat")) 6 else 5;
                 ctx.lower_radical = eq(device, "cat") or eq(device, "aps");
             },
-            'm', 'f' => {}, // Overridden by the device and font tables in plan9port.
+            'f' => ctx.quoted_font = arg[2..],
+            'm' => {}, // settype overrides minsize in plan9port.
             else => return error.Usage,
         }
     }
@@ -978,4 +1045,15 @@ test "matrix columns require equal row counts and bounded registers" {
     for (0..100) |_| try data.writer.writeAll(" above y");
     try data.writer.writeAll("}");
     try std.testing.expectError(error.ExpressionTooDeep, ctx.emit(data.written(), 11));
+}
+
+test "macro arguments require closing parentheses and bounded expansion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var ctx = Context{ .a = a, .out = &w.writer };
+    try std.testing.expectError(error.UnclosedArguments, ctx.emit("define f /$1/ f(x", 11));
+    try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define f /f($1)/ f(x)", 11));
+    try std.testing.expectError(error.BadSize, ctx.emit("size -10 x", 11));
 }
