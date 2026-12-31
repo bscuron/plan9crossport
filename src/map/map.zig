@@ -702,7 +702,8 @@ pub fn wrapper(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const dir = env.get("MAPDIR") orelse try std.fs.path.join(a, &.{ env.get("PLAN9") orelse "", "map" });
+    const requested = env.get("MAPDIR") orelse "";
+    const dir = if (requested.len != 0) requested else try std.fs.path.join(a, &.{ env.get("PLAN9") orelse "", "map" });
     var args: std.ArrayList([:0]const u8) = .empty;
     var extra: std.ArrayList([:0]const u8) = .empty;
     var feature_mode = false;
@@ -742,7 +743,26 @@ pub fn wrapper(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv
         if (Io.Dir.cwd().access(io, path, .{})) |_| try args.append(a, "101") else |_| {}
         try args.appendSlice(a, extra.items);
     }
-    return run(io, gpa, env, args.items, out);
+    var vars = try env.clone(a);
+    const configured: Str = vars.get("MAP") orelse "";
+    if (configured.len == 0) try vars.put("MAP", "world");
+    if (requested.len == 0) try vars.put("MAPDIR", dir);
+    const program = env.get("MAPPROG") orelse "";
+    if (program.len == 0) return run(io, gpa, &vars, args.items, out);
+    // Pass the selected program and feature paths as distinct arguments.
+    // In particular, do not interpret a path containing spaces as shell code.
+    var command: std.ArrayList(Str) = .empty;
+    try command.append(a, program);
+    for (args.items) |arg| try command.append(a, arg);
+    var child = try std.process.spawn(io, .{ .argv = command.items, .environ_map = &vars, .stdout = .pipe });
+    errdefer child.kill(io);
+    var buffer: [8192]u8 = undefined;
+    var stream = child.stdout.?.readerStreaming(io, &buffer);
+    _ = try stream.interface.streamRemaining(out);
+    return switch (try child.wait(io)) {
+        .exited => |status| status,
+        else => 1,
+    };
 }
 
 test "map resolves feature lists against MAPDIR" {
@@ -754,4 +774,20 @@ test "map resolves feature lists against MAPDIR" {
     var out = Io.Writer.fixed(&buf);
     try std.testing.expectEqual(1, try wrapper(std.testing.io, gpa, &env, &.{ "mercator", "-f", "rivers3", "states", "-b", "-g" }, &out));
     try std.testing.expectEqualStrings("o\ne\nra -8192 -8192 8192 8192\nco z\npe dotted\nco z\npe solid\nm 8192 -8192\ncl\n", out.buffered());
+}
+
+test "map passes projection arguments and defaults to a selected MAPPROG" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("MAPPROG", "/bin/sh");
+    try env.put("MAPDIR", "nonexistent map");
+    try env.put("MAP", "");
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const code = try wrapper(t.io, t.allocator, &env, &.{ "-c", "printf '%s\n' \"$MAP\" \"$MAPDIR\" \"$@\"; exit 7", "map", "mercator", "-f", "rivers3", "-t", "a b" }, &out);
+    try t.expectEqual(7, code);
+    try t.expectEqualStrings("world\nnonexistent map\nmercator\n-t\na b\n-m\n", out.buffered());
+    try t.expectEqualStrings("", env.get("MAP").?);
 }
