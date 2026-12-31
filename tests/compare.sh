@@ -583,3 +583,8 @@ compare sprog -b
 compare spell
 printf '1:2:cat\n1:3:zzxxxyyy\n' > "$tmp/input"
 compare sprog -a
+(
+    unset winid text9term TMUX
+    compare wintext
+)
+compare awd -bad

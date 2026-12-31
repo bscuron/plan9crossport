@@ -53,7 +53,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/E` | 1 | Pending |
 | `bin/Getdir` | 1 | Pending |
 | `bin/adict` | 1 | Pending |
-| `bin/awd` | 1 | Pending |
+| `bin/awd` | 1 | Partial |
 | `bin/bundle` | 1 | Pending |
 | `bin/disk` | 1 | Pending |
 | `bin/doctype` | 1 | Partial (also accepts standard input) |
@@ -62,7 +62,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/g` | 1 | Partial (native source discovery, no /dev/null count or listing) |
 | `bin/ipso` | 1 | Pending |
 | `bin/kill` | 1 | Pending |
-| `bin/label` | 1 | Pending |
+| `bin/label` | 1 | Partial |
 | `bin/lc` | 1 | Partial |
 | `bin/lookman` | 1 | Partial |
 | `bin/macedit` | 1 | Pending |
@@ -97,7 +97,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/vmount` | 1 | Pending |
 | `bin/vwhois` | 1 | Pending |
 | `bin/web` | 1 | Pending |
-| `bin/wintext` | 1 | Pending |
+| `bin/wintext` | 1 | Partial (Acme, 9term and tmux, live window testing pending) |
 | `bin/wmail` | 1 | Pending |
 | `bin/yesterday` | 1 | Pending |
 | `dict` | 1 | Pending |
