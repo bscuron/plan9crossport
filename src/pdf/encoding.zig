@@ -1,5 +1,5 @@
-// Decode simple font encodings and the one- and two-byte codes found in
-// horizontal PDF ToUnicode maps. A map entry is a UTF-16BE string.
+// Decode simple font encodings and the variable-length codes found in
+// PDF ToUnicode maps. A map entry is a UTF-16BE string.
 const std = @import("std");
 const pdf = @import("document.zig");
 const data = @import("../tcsdata.zig");
@@ -7,11 +7,17 @@ const eq = pdf.eq;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Encoding = @This();
-map: std.AutoHashMapUnmanaged(u16, u21) = .empty,
+const Code = @import("cmap.zig").Code;
+map: std.AutoHashMapUnmanaged(u64, u21) = .empty,
 base: Str = "",
 
 pub fn rune(e: *const Encoding, c: u16) u21 {
-    if (e.map.get(c)) |v| return v;
+    return e.decode(.{ .value = c, .len = if (c <= 255) 1 else 2 });
+}
+pub fn decode(e: *const Encoding, raw: Code) u21 {
+    if (e.map.get(raw.key())) |v| return v;
+    if (raw.value > 65535) return '?';
+    const c: u16 = @intCast(raw.value);
     if (e.base.len == 0 or c > 255) return c;
     const index = @as(usize, c) * 2;
     const r = std.mem.readInt(u16, e.base[index..][0..2], .little);
@@ -47,18 +53,11 @@ pub fn simpleNames(e: *Encoding, a: Alloc, doc: *const pdf.Document, encoding: S
         }
         if (c > 255) return error.InvalidEncoding;
         if (slots) |names| names[c] = item;
-        if (name(item)) |r| try e.map.put(a, c, r);
+        if (name(item)) |r| try e.map.put(a, (Code{ .value = c }).key(), r);
         c += 1;
     }
 }
 
-fn code(s: Str) !u16 {
-    var it = try pdf.ByteString.init(s);
-    const hi: u16 = try it.next() orelse return error.BadCMap;
-    const lo = try it.next() orelse return hi;
-    if (try it.next() != null) return error.BadCMap;
-    return hi << 8 | lo;
-}
 fn scalar(s: Str) !u21 {
     var it = try pdf.ByteString.init(s);
     var v: u21 = 0;
@@ -80,14 +79,15 @@ pub fn unicode(e: *Encoding, a: Alloc, stream: Str) !void {
         if (!range and !eq(op, "beginbfchar")) continue;
         while (it.next()) |token| {
             if (eq(token, "endbfchar") or eq(token, "endbfrange")) break;
-            const start = try code(token);
-            const last = if (range) try code(it.next() orelse return error.BadCMap) else start;
-            if (last < start or @as(usize, last) - start + 1 > budget) return error.BadCMap;
+            const start = (try Code.parse(token)).key();
+            const last = if (range) (try Code.parse(it.next() orelse return error.BadCMap)).key() else start;
+            if (last < start or last >> 32 != start >> 32 or last - start + 1 > budget) return error.BadCMap;
             const dst = it.value() orelse return error.BadCMap;
             var list = pdf.Lexer.array(dst);
             const array = pdf.starts(dst, "[");
             const base = if (array) 0 else try scalar(dst);
-            for (start..@as(usize, last) + 1) |c| {
+            var c = start;
+            while (c <= last) : (c += 1) {
                 const r: u21 = if (array) try scalar(list.next() orelse return error.BadCMap) else base + @as(u21, @intCast(c - start));
                 if (r <= 0x10ffff and (r < 0xd800 or r > 0xdfff)) try e.map.put(a, @intCast(c), r);
                 budget -= 1;
