@@ -193,6 +193,7 @@ are separate processes and require an installation of their own.
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `vacfs [-dipVs] [-S service] [-h host] archive` | Browse a VAC archive through a read-only 9P service |
 | `vac [-Vsv] [-b size] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
 | `unvac [-TVcdstv] [-h host] archive [file ...]` | List or restore files from a VAC score or score file |
 | `venti/writefile`, `venti/readfile` | Store stdin as a Venti file and retrieve it by its `file:` score |
@@ -201,7 +202,7 @@ are separate processes and require an installation of their own.
 | `srv [-Dn] address [service]`, `9fs system` | Post a dialed 9P service in the namespace |
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
-| `9pserve [-nuv] [-c address] [-M msize] unix!path` | Share one upstream 9P stream over a local socket |
+| `9pserve [-nuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
@@ -232,7 +233,9 @@ and default to TCP port 17034. A Unix socket can be specified as
 padding in the fixed-width name and type fields.
 `plan9.venti.writeFile` streams blocks from a reader. `plan9.venti.File`
 supports random access and sequential copies, caching a single block per
-level of the pointer tree.
+level of the pointer tree. `plan9.diskfs.VentiDisk.open` exposes a
+single-file Venti disk as a read-only disk view, including partitions and
+block caching. Keep the client open for the lifetime of the disk.
 
 `plan9.vac.Builder` builds directories with indexed metadata and publishes
 a VAC root. `vac` streams file contents and keeps directory metadata in
@@ -244,6 +247,12 @@ Use `unvac -t` to list, `-tv` for details, `-c` to stream file data to
 stdout, or `-d` to reuse matching local blocks during extraction. Regular
 files are replaced atomically after verification. Special files are skipped.
 The reader accepts Venti block sizes up to 16 MiB and 256 directory levels.
+
+`vacfs -i` serves standard I/O. Without `-i`, it posts a foreground service
+named `vacfs.<archive>`, `vacfs` with `-s`, or the name set by `-S`.
+It loads catalog metadata on startup and reads file blocks on demand.
+Use a trusted namespace. The server checks permissions against the user
+named in the attach request unless `-p` disables those checks.
 
 `plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.
@@ -266,7 +275,9 @@ packs whole directory records and tracks the offset of the next read.
 `mntgen -s service` uses this interface to expose a dynamic directory in
 the namespace. Native mounting under `/n` remains pending.
 
-`9pserve` runs in the foreground. It exchanges upstream messages on
+`9pserve` runs in the foreground. Specify the listener as `unix!path` or
+`tcp!127.0.0.1!port` for local clients. The service has no transport
+encryption. It exchanges upstream messages on
 standard input and output unless `-c` selects a Unix socket or TCP address.
 Use `-M` only for a previously negotiated stream. Each local client gets
 its own fid space. The upstream connection handles one request at a time,

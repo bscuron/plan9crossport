@@ -22,29 +22,61 @@ pub const Service = struct {
     /// Each session owns its stream for the duration of the callback. The
     /// context is shared and must be safe for concurrent client requests.
     pub fn run(s: *Service, io: Io, context: anytype, comptime session: anytype) !void {
-        const Worker = struct {
-            fn serveClient(stream: Io.net.Stream, task_io: Io, ctx: @TypeOf(context)) Io.Cancelable!void {
-                defer stream.close(task_io);
-                var rb: [8192 + 24]u8 = undefined;
-                var wb: [8192 + 24]u8 = undefined;
-                var r = stream.reader(task_io, &rb);
-                var w = stream.writer(task_io, &wb);
-                session(ctx, &r.interface, &w.interface) catch return;
-                w.interface.flush() catch return;
-            }
-        };
-        var clients: Io.Group = .init;
-        defer clients.cancel(io);
-        while (true) {
-            const stream = s.listener.accept(io) catch |err| switch (err) {
-                error.ConnectionAborted => continue,
-                else => return err,
-            };
-            clients.concurrent(io, Worker.serveClient, .{ stream, io, context }) catch |err| {
-                stream.close(io);
-                return err;
-            };
+        return runListener(&s.listener, io, context, session);
+    }
+};
+
+fn runListener(listener: *Io.net.Server, io: Io, context: anytype, comptime session: anytype) !void {
+    const Worker = struct {
+        fn serveClient(stream: Io.net.Stream, task_io: Io, ctx: @TypeOf(context)) Io.Cancelable!void {
+            defer stream.close(task_io);
+            var rb: [8192 + 24]u8 = undefined;
+            var wb: [8192 + 24]u8 = undefined;
+            var r = stream.reader(task_io, &rb);
+            var w = stream.writer(task_io, &wb);
+            session(ctx, &r.interface, &w.interface) catch return;
+            w.interface.flush() catch return;
         }
+    };
+    var clients: Io.Group = .init;
+    defer clients.cancel(io);
+    while (true) {
+        const stream = listener.accept(io) catch |err| switch (err) {
+            error.ConnectionAborted => continue,
+            else => return err,
+        };
+        clients.concurrent(io, Worker.serveClient, .{ stream, io, context }) catch |err| {
+            stream.close(io);
+            return err;
+        };
+    }
+}
+
+/// Plan 9 service listener for explicit Unix or TCP addresses.
+/// TCP accepts numeric IPv4 and IPv6 addresses, localhost and *.
+pub const Listener = union(enum) {
+    unix: Service,
+    tcp: Io.net.Server,
+
+    pub fn init(io: Io, a: Allocator, address: Str) !Listener {
+        if (std.mem.startsWith(u8, address, "unix!")) return .{ .unix = try listenPath(io, a, address[5..]) };
+        if (!std.mem.startsWith(u8, address, "tcp!")) return error.BadAddress;
+        const parts = std.mem.cutScalar(u8, address[4..], '!') orelse return error.BadAddress;
+        const host = if (std.mem.eql(u8, parts[0], "*")) "0.0.0.0" else if (std.mem.eql(u8, parts[0], "localhost")) "127.0.0.1" else parts[0];
+        const port: u16 = if (std.mem.eql(u8, parts[1], "9fs")) 564 else if (std.mem.eql(u8, parts[1], "venti")) 17034 else try std.fmt.parseInt(u16, parts[1], 10);
+        const ip = try Io.net.IpAddress.parse(host, port);
+        return .{ .tcp = try ip.listen(io, .{}) };
+    }
+    pub fn deinit(l: *Listener, io: Io) void {
+        switch (l.*) {
+            inline else => |*s| s.deinit(io),
+        }
+    }
+    pub fn run(l: *Listener, io: Io, context: anytype, comptime session: anytype) !void {
+        return switch (l.*) {
+            .unix => |*s| s.run(io, context, session),
+            .tcp => |*s| runListener(s, io, context, session),
+        };
     }
 };
 
@@ -125,4 +157,12 @@ test "namespace service accepts simultaneous clients and unposts on cancellation
         try t.expectEqual('x', try in.interface.takeByte());
     }
     try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "echo", .{}));
+}
+
+test "TCP listeners accept an explicit loopback address" {
+    const t = std.testing;
+    var l = try Listener.init(t.io, t.allocator, "tcp!127.0.0.1!0");
+    defer l.deinit(t.io);
+    try t.expect(l.tcp.socket.address.getPort() != 0);
+    try t.expectError(error.BadAddress, Listener.init(t.io, t.allocator, "tcp!localhost"));
 }

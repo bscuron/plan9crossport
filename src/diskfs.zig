@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const vt = @import("venti.zig");
 pub const Ffs = @import("ffs.zig").Ffs;
 pub const Hfs = @import("hfs.zig").Hfs;
 pub const Ext2 = @import("ext2.zig").Ext2;
@@ -16,7 +17,7 @@ test {
 
 pub const Disk = struct {
     io: Io,
-    source: union(enum) { file: Io.File, memory: []const u8, cache: *Cache },
+    source: union(enum) { file: Io.File, memory: []const u8, cache: *Cache, venti: *VentiDisk },
     offset: u64 = 0,
     size: u64,
     owned: bool = false,
@@ -46,9 +47,65 @@ pub const Disk = struct {
             .file => |file| if (try file.readPositionalAll(d.io, out, start) != out.len) return error.ShortRead,
             .memory => |data| @memcpy(out, data[@intCast(start)..][0..out.len]),
             .cache => |cache| try cache.read(start, out),
+            .venti => |device| try device.read(d.io, start, out),
         }
     }
 };
+
+/// A Venti-backed disk borrows the client. Its partitions and cache views
+/// must be closed before the device. Reads share a single file block cache.
+pub const VentiDisk = struct {
+    file: vt.File,
+    a: Allocator,
+    mutex: Io.Mutex = .init,
+
+    pub fn open(a: Allocator, c: *vt.Client, link: vt.Score) !VentiDisk {
+        var root_buf: [vt.Root.size]u8 = undefined;
+        const root = try vt.Root.unpack(try c.read(link, vt.root_type, &root_buf));
+        if (root.blocksize < 512 or !std.math.isPowerOfTwo(root.blocksize)) return error.InvalidBlockSize;
+        var buf: [vt.Entry.encoded_size]u8 = undefined;
+        const bytes = try c.read(root.link, vt.dir_type, &buf);
+        vt.extend(vt.dir_type, &buf, bytes.len);
+        const entry = try vt.Entry.unpack(&buf);
+        if (entry.kind >= vt.dir_type) return error.InvalidEntry;
+        return .{ .a = a, .file = try vt.File.open(a, c, entry, @min(root.blocksize, 16 * 1024 * 1024)) };
+    }
+    pub fn close(d: *VentiDisk) void {
+        d.file.close(d.a);
+    }
+    pub fn disk(d: *VentiDisk, io: Io) Disk {
+        return .{ .io = io, .source = .{ .venti = d }, .size = d.file.entry.size };
+    }
+    fn read(d: *VentiDisk, io: Io, off: u64, out: []u8) !void {
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        if (try d.file.readAt(off, out) != out.len) return error.ShortRead;
+    }
+};
+
+test "Venti disk partitions read across data blocks" {
+    const t = std.testing;
+    const e = vt.Entry{ .kind = 1, .psize = 512, .dsize = 512, .size = 1024 };
+    const entry = try e.pack();
+    const root = try (vt.Root{ .name = "disk", .kind = "file", .link = vt.score(&entry), .blocksize = 512 }).pack();
+    var responses: [352]u8 = undefined;
+    var w = Io.Writer.fixed(&responses);
+    try w.writeAll("\x00\x00\x01\x2e\x0d\x00");
+    try w.writeAll(&root);
+    try w.writeAll("\x00\x00\x00\x2a\x0d\x01");
+    try w.writeAll(&entry);
+    var in = Io.Reader.fixed(w.buffered());
+    var sent: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&sent);
+    var client = vt.Client{ .in = &in, .out = &out };
+    var device = try VentiDisk.open(t.allocator, &client, vt.score(&root));
+    defer device.close();
+    const part = try device.disk(t.io).part(508, 10);
+    var buf: [10]u8 = undefined;
+    try part.read(0, &buf);
+    try t.expect(std.mem.allEqual(u8, &buf, 0));
+    try t.expectError(error.PastEnd, part.read(1, &buf));
+}
 
 pub const Cache = struct {
     const Slot = struct { offset: ?u64 = null, stamp: u64 = 0 };

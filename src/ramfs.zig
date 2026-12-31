@@ -69,6 +69,8 @@ pub const Image = struct {
     disk: Disk,
     entries: []const ImageEntry,
     fold: bool = false,
+    enforce_permissions: bool = false,
+    preserve_qids: bool = false,
 
     pub fn serve(image: *const Image, user: Str, env: *const std.process.Environ.Map, service: ?Str, out: *Io.Writer) !void {
         const io = image.disk.io;
@@ -164,12 +166,13 @@ const Server = struct {
             const node = &s.nodes[index].?;
             if (!node.isDir()) return "not a directory";
             if (s.image == null) node.stat.atime = now;
+            if (s.image) |image| if (image.enforce_permissions and !node.permits(f.user, 1)) return denied;
             if (!eq(name, ".")) {
                 if (s.image == null and !s.nodes[node.parent].?.permits(f.user, 1)) return denied;
                 index = if (eq(name, "..")) node.parent else s.child(index, name) orelse break;
             }
             r.qids[r.nwalk] = s.nodes[index].?.stat.qid;
-            if (s.image != null) r.qids[r.nwalk].version = 0;
+            if (s.image != null and !s.image.?.preserve_qids) r.qids[r.nwalk].version = 0;
             r.nwalk += 1;
         }
         if (r.nwalk != t.nwalk) return if (r.nwalk == 0) missing else null;
@@ -206,11 +209,12 @@ const Server = struct {
     }
     fn open(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node) !?Str {
         if (f.mode != null) return opened;
-        if (s.image != null) {
+        if (s.image) |image| {
             const mode = t.mode & ~@as(u8, 32);
             if (mode != 0 and mode != 3) return denied;
+            if (image.enforce_permissions and ((n.isDir() and mode != 0) or !n.permits(f.user, if (mode == 3) 1 else 4))) return denied;
             r.qid = n.stat.qid;
-            r.qid.version = 0;
+            if (!image.preserve_qids) r.qid.version = 0 else r.iounit = s.limit - 24;
             f.mode = t.mode;
             n.opens += 1;
             return null;
@@ -321,6 +325,7 @@ const Server = struct {
         const f = &s.fids.items[index];
         if (!s.valid(f)) return missing;
         const n = &s.nodes[f.index].?;
+        if (s.image != null and s.image.?.enforce_permissions and t.kind == .Tread and f.mode == null) return denied;
         if (s.image) |image| switch (t.kind) {
             .Tcreate, .Twrite, .Twstat => return denied,
             .Tread => if (!n.isDir()) {
@@ -336,8 +341,10 @@ const Server = struct {
             },
             .Tstat => {
                 var stat = n.stat;
-                stat.qid.version = 0;
-                if (f.index == 0) stat.qid.path = 0;
+                if (!image.preserve_qids) {
+                    stat.qid.version = 0;
+                    if (f.index == 0) stat.qid.path = 0;
+                }
                 r.stat = stat.encode(&s.scratch) catch return "stat too large";
                 return null;
             },

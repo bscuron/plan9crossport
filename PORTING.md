@@ -123,7 +123,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/9import.c` | 1 | Partial (explicit -A clear exportfs handshake, namespace posting, no auth, filters, encryption or mounts) |
 | `src/cmd/9p.c` | 1 | Partial |
 | `src/cmd/9pfuse` | 7 | Pending |
-| `src/cmd/9pserve.c` | 1 | Partial (Unix listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
+| `src/cmd/9pserve.c` | 1 | Partial (Unix or TCP listener, stdio or dialed upstream, serialized requests, no openfd or preauthenticated attach) |
 | `src/cmd/9term` | 22 | Pending |
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
@@ -262,7 +262,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/unutf.c` | 1 | Partial |
 | `src/cmd/upas` | 133 | Partial (unesc, msgtok with pinned classifier, mbox and MIME parsing. Read-only upas/fs snapshots and nedmail browsing. Mailbox editing, live updates, filtering, composition and transport still pending) |
 | `src/cmd/usage.c` | 1 | Partial |
-| `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, unvac including incremental restore, advanced archive options and vacfs pending) |
+| `src/cmd/vac` | 17 | Partial (metadata versions 7–9, vac creation, unvac including incremental restore, vacfs over stdio or namespace, advanced archive options and native mounts pending) |
 | `src/cmd/vbackup` | 28 | Pending |
 | `src/cmd/venti` | 90 | Partial (read, write, sync, root, mkroot, readfile, writefile) |
 | `src/cmd/wc.c` | 1 | Partial |
@@ -281,7 +281,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libbio` | 22 | Partial |
 | `src/libcomplete` | 3 | Partial |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
-| `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti and NFS wire integration pending) |
+| `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views, NFS wire integration pending) |
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap font loading and glyph rendering, offscreen server protocol subset. Client connection and native display pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |

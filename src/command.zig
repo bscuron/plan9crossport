@@ -55,6 +55,7 @@ pub const Command = enum {
     @"venti/sync",
     @"venti/root",
     @"venti/mkroot",
+    vacfs,
     vac,
     unvac,
     mntgen,
