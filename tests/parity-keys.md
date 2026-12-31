@@ -171,3 +171,17 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
 - **KEY-15** The trailing-space comparison is under CMD-20 in
   [the file checks](parity-files.md), along with the file and command
   findings for KEY-30 and KEY-33 through KEY-42.
+- **FS-27** See KEY-01 for `-b`. With a valid temporary dump and an
+  extra file argument, the installed reference loaded only the dump
+  containing `abc`. With an invalid dump, it opened the file and a
+  warning. The port previously returned Usage for both. Both paths
+  now work. The parse warning is shorter in Zig.
+  Using `-m` with private helper scripts showed that Acme asks
+  `mount9p - <mountpoint>` to mount a connected descriptor and
+  refuses to open the absolute mount point itself. The installed
+  test checks the connected Unix socket without mounting anything.
+  The Zig fallback passes the explicit service address to 9pfuse.
+  Actual kernel mounts and Windows mount support were not exercised.
+  The reference's `-D` enables libthread tracing to /tmp/acme.tlog.
+  The Zig port logs service and worker lifetimes to a new
+  `acme.tlog` in the private namespace, leaving stderr intact.

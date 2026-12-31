@@ -113,11 +113,24 @@ printf 'font no-such-acme.font\n' | "$bin/9p" write acme/1/ctl
         printf 'f%11d %11d %11d %11d %11.7f \n' 1 2 0 0 10
         printf '%11d %11d %11d %11d %11d clean Del | \n' 2 12 8 0 0
     } >"$NAMESPACE/acme.dump"
-    PLAN9_DISPLAY=offscreen "$bin/acme" -l "$NAMESPACE/acme.dump" &
+    # A valid dump wins over additional files. Record the -m request
+    # using a private helper and never mount anything in the test.
+    mkdir "$NAMESPACE/tools" "$NAMESPACE/mount"
+    cat >"$NAMESPACE/tools/mount9p" <<'HELPER'
+#!/bin/sh
+set -eu
+test "$1" = -
+test "$2" = "$NAMESPACE/mount"
+python3 -c 'import socket; assert socket.socket(fileno=0).getpeername().endswith("/acme")'
+touch "$NAMESPACE/requested"
+HELPER
+    chmod +x "$NAMESPACE/tools/mount9p"
+    cp "$NAMESPACE/tools/mount9p" "$NAMESPACE/tools/9pfuse"
+    PATH="$NAMESPACE/tools:$PATH" PLAN9_DISPLAY=offscreen "$bin/acme" -D -m "$NAMESPACE/mount" -l "$NAMESPACE/acme.dump" "$NAMESPACE/ignored" &
     reload=$!
     trap 'kill "$reload" 2>/dev/null || :; wait "$reload" 2>/dev/null || :' EXIT
     n=0
-    while ! test -S "$NAMESPACE/acme"; do
+    while ! test -S "$NAMESPACE/acme" || ! test -f "$NAMESPACE/requested"; do
         n=$((n+1))
         test "$n" -lt 100
         sleep .05
@@ -125,6 +138,8 @@ printf 'font no-such-acme.font\n' | "$bin/9p" write acme/1/ctl
     test "$("$bin/9p" read acme/1/rdsel)" = β
     test "$("$bin/9p" read acme/1/body)" = αβγ
     test "$("$bin/9p" read acme/2/body)" = "on disk"
+    if "$bin/9p" read acme/index | grep -q ignored; then exit 1; fi
+    grep -q 'client worker started' "$NAMESPACE/acme.tlog"
 )
 python3 "$(dirname "$0")/acme-mux.py" "$bin/9p"
 python3 "$(dirname "$0")/acme-openfd.py" "$bin/9p"

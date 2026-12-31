@@ -566,6 +566,7 @@ const Window = struct {
         return .{ .start = @min(lo, pixels - 2), .end = @min(pixels, @max(lo + 2, hi)) };
     }
     fn getDirectory(w: *Window, h: *Host) !void {
+        if (h.selfMount(w.tag.items[0..w.name_len])) return error.SelfMount;
         var dir = try Io.Dir.cwd().openDir(h.io, w.tag.items[0..w.name_len], .{ .iterate = true });
         defer dir.close(h.io);
         var arena = std.heap.ArenaAllocator.init(h.a);
@@ -720,6 +721,7 @@ const Window = struct {
 
     const FileText = struct { text: []u8, state: DiskState, converted: bool = false };
     fn readText(h: *Host, name: Str) !FileText {
+        if (h.selfMount(name)) return error.SelfMount;
         const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
         const raw = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
         errdefer h.a.free(raw);
@@ -767,6 +769,7 @@ const Window = struct {
         }
     }
     fn saveFile(w: *Window, h: *Host, name: Str, automatic: bool) !void {
+        if (h.selfMount(name)) return error.SelfMount;
         const same = eq(name, w.tag.items[0..w.name_len]);
         const disk = Stamp.get(h.io, name);
         if (disk == null and automatic) {
@@ -1125,6 +1128,10 @@ const Header = struct {
 };
 
 const Host = struct {
+    mountpoint: ?Str = null,
+    debug_threads: bool = false,
+    log_file: ?Io.File = null,
+
     edit_pattern: Buffer = .empty,
     // Scoped to a single UI dispatch under mutex. Asynchronous file
     // operations pass explicit origins when they acquire the same lock.
@@ -1491,7 +1498,19 @@ const Host = struct {
         }
         h.changed = true;
     }
+    fn selfMount(h: *const Host, path: Str) bool {
+        const root = h.mountpoint orelse return false;
+        if (!std.mem.startsWith(u8, path, root)) return false;
+        return path.len == root.len or (root.len > 0 and std.fs.path.isSep(root[root.len - 1])) or std.fs.path.isSep(path[root.len]);
+    }
+    fn trace(h: *Host, message: Str) void {
+        const file = h.log_file orelse return;
+        file.writeStreamingAll(h.io, message) catch {};
+    }
+
     fn session(h: *Host, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
+        h.trace("acme: client worker started\n");
+        defer h.trace("acme: client worker stopped\n");
         var s = Session{ .h = h };
         defer {
             h.mutex.lockUncancelable(h.io);
@@ -2375,12 +2394,17 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         for (arg[1..], 2..) |flag, next| switch (flag) {
             'a' => h.autoindent = true,
             'b' => h.click_focus = true,
+            'D' => h.debug_threads = true,
             'r' => h.reverse_scroll = true,
-            'c', 'W', 'f', 'F', 'l' => {
+            'c', 'W', 'f', 'F', 'l', 'm' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
                 switch (flag) {
                     'f', 'F' => h.fonts[@intFromBool(flag == 'F')] = value,
                     'l' => load_file = value,
+                    'm' => {
+                        if (value.len == 0) return error.Usage;
+                        h.mountpoint = value;
+                    },
                     'W' => {
                         h.size = @import("imageview.zig").Size.parse(value) catch return error.Usage;
                         h.explicit_size = true;
@@ -2397,6 +2421,9 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             else => return error.Usage,
         };
     }
+    const mountpoint = if (h.mountpoint) |dir| try std.fs.path.resolve(a, &.{ cwd, dir }) else null;
+    defer if (mountpoint) |dir| a.free(dir);
+    h.mountpoint = mountpoint;
     var load_failure: ?anyerror = null;
     const state = if (load_file) |file| Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
@@ -2419,11 +2446,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     h.size = desktop.size;
     h.high_dpi = desktop.high();
     if (state) |data| {
-        if (rest.len != 0) return error.Usage;
         h.loadInitial(data) catch |err| {
             if (err == error.OutOfMemory) return err;
             load_failure = err;
         };
+        if (load_failure == null) rest = &.{};
     }
     var main_font = try Font.openDpiAt(io, a, root, h.fonts[0], h.high_dpi);
     defer main_font.deinit();
@@ -2433,6 +2460,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     for (rest) |arg| {
         const path = try std.fs.path.resolve(a, &.{ cwd, arg });
         defer a.free(path);
+        if (h.selfMount(path)) {
+            _ = try h.create(path);
+            try h.warn("will not open self mount point {s}\n", .{path});
+            continue;
+        }
         const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => {
                 _ = try h.create(path);
@@ -2469,7 +2501,9 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         return 0;
     }
     if (load_failure) |err| try h.loadWarning(load_file.?, err);
-    try @import("post9p.zig").serve(io, a, user, env, "acme", &h, Host.session);
+    var listener = try post.listen(io, a, user, env, "acme");
+    defer listener.deinit(io);
+    try service(&listener, &h);
     return 0;
 }
 test "selection replacement maps UTF-8 byte offsets to rune addresses" {
@@ -3636,6 +3670,7 @@ const View = struct {
     fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !void {
         const h = v.host;
         if (v.existingPath(path)) |other| return v.activate(other.id);
+        if (h.selfMount(path)) return error.FileNotFound;
         const info: ?Io.File.Stat = Io.Dir.cwd().statFile(h.io, path, .{}) catch |err| if (allow_missing and err == error.FileNotFound) null else return err;
         if (info) |s| if (s.kind != .directory and s.kind != .file) return error.NotRegularFile;
         const name = if (info != null and info.?.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
@@ -3707,6 +3742,7 @@ const View = struct {
     }
     fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
+        if (v.host.selfMount(path)) return false;
         _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.NameTooLong => return false,
             else => return err,
@@ -5644,7 +5680,56 @@ const View = struct {
         }
     }
 };
+// Keep the 9P server responsive while the optional mount helper runs.
+// mount9p takes a connected descriptor. 9pfuse accepts the service address.
+fn mountWorker(h: *Host, path: Str, target: Str) Io.Cancelable!void {
+    mountService(h, path, target) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        std.debug.print("acme: mount {s}: {s}\n", .{ target, @errorName(err) });
+    };
+}
+fn mountService(h: *Host, path: Str, target: Str) !void {
+    if (@import("builtin").os.tag == .windows) return error.UnsupportedMount;
+    const io = h.io;
+    const endpoint = try Io.net.UnixAddress.init(path);
+    const stream = try endpoint.connect(io);
+    defer stream.close(io);
+    const input: Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "mount9p", "-", target },
+        .environ_map = h.command_env,
+        .stdin = .{ .file = input },
+    }) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            const addr = try std.fmt.allocPrint(std.heap.page_allocator, "unix!{s}", .{path});
+            defer std.heap.page_allocator.free(addr);
+            break :blk try std.process.spawn(io, .{ .argv = &.{ "9pfuse", addr, target }, .environ_map = h.command_env, .stdin = .ignore });
+        },
+        else => return err,
+    };
+    defer child.kill(io);
+    switch (try child.wait(io)) {
+        .exited => |status| if (status != 0) return error.MountFailed,
+        else => return error.MountFailed,
+    }
+}
 fn service(s: *post.Service, h: *Host) !void {
+    // libthread's -D writes a thread log. Keep this worker log in the
+    // private namespace and leave the application's stderr intact.
+    if (h.debug_threads) {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}.tlog", .{s.path});
+        h.log_file = Io.Dir.cwd().createFile(h.io, path, .{ .exclusive = true }) catch |err| blk: {
+            std.debug.print("acme: {s}: {s}\n", .{ path, @errorName(err) });
+            break :blk null;
+        };
+    }
+    defer if (h.log_file) |f| f.close(h.io);
+    h.trace("acme: 9P service started\n");
+    defer h.trace("acme: 9P service stopped\n");
+    var group: Io.Group = .init;
+    defer group.cancel(h.io);
+    if (h.mountpoint) |target| try group.concurrent(h.io, mountWorker, .{ h, s.path, target });
     try s.run(h.io, h, Host.session);
 }
 fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alternate: *Font, start_directory: bool, desktop: @import("window.zig").Desktop) !void {
