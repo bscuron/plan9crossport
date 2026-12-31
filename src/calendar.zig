@@ -398,3 +398,12 @@ pub fn isoDate(stamp: u32) [7]u8 {
     const c = Civil.fromSeconds(stamp, .{});
     return .{ @intCast(c.year - 1900), @intCast(c.month), c.day, c.time.getHoursIntoDay(), c.time.getMinutesIntoHour(), c.time.getSecondsIntoMinute(), 0 };
 }
+
+pub fn mailDate(io: Io, now: i64, out: *Io.Writer) !void {
+    const zone = Zone.local(io, null, now);
+    const civil = Civil.fromSeconds(now, zone);
+    const offset = @abs(zone.offset) / 60;
+    try out.print("{s}, {d} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} {c}{d:0>2}{d:0>2}\n", .{
+        weekdays[civil.weekday], civil.day, months[civil.month - 1][0..3], civil.year, civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour(), civil.time.getSecondsIntoMinute(), if (zone.offset < 0) @as(u8, '-') else '+', offset / 60, offset % 60,
+    });
+}

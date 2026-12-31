@@ -130,3 +130,11 @@ test -s "$tmp/faces.png"
 "$nine" upas/filter -b user "$tmp/default" 'One=20message' "$tmp/headers" < "$tmp/msg/rawunix"
 test "$(grep -c '^From local' "$tmp/headers")" = 2
 test ! -f "$tmp/default"
+printf '\000\001\002' >"$tmp/bytes"
+printf 'A café\n' | "$nine" upas/marshal -o "$tmp/draft" -s 'Offline' -C cc@example.invalid -t application/octet-stream -a "$tmp/bytes" recipient@example.invalid
+grep -q '^Subject: Offline$' "$tmp/draft"
+grep -q '^AAEC$' "$tmp/draft"
+printf '1.2w %s\nq\n' "$tmp/extract" | "$nine" upas/nedmail -f "$tmp/draft" >"$tmp/log"
+cmp "$tmp/bytes" "$tmp/extract"
+printf 'To: offline@example.invalid\n\nHello\n' | "$nine" mail -o - -8 >"$tmp/preview"
+grep -q '^Hello$' "$tmp/preview"

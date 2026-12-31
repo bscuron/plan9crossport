@@ -356,3 +356,10 @@ test "classify file input without opening a path" {
         try std.testing.expectEqualStrings(expected, result[0]);
     }
 }
+
+/// Return the MIME type detected from an in-memory file prefix.
+pub fn mimeType(io: Io, path: Str, data: Str, buf: []u8) !Str {
+    const prefix = data[0..@min(data.len, 6000)];
+    const stats = Stats.init(prefix);
+    return (try identify(io, path, data.len, prefix, &stats, buf))[1];
+}
