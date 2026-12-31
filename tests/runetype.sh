@@ -17,6 +17,15 @@ int main(void)
         if (flags || c != lo || c != hi || c != title)
             printf("%u %u %u %u %d\n", c, lo, hi, title, flags);
     }
+    char text[] = "Aλ界𐀀Z";
+    char buf[sizeof text];
+    for (int i = 0; i <= sizeof text; i++) {
+        int n = utfecpy(buf, buf+i, text) - buf;
+        printf("%d %d %.*s\n", utfnlen(text, i), n, n, buf);
+    }
+    Rune rs[] = {'a', 0x3bb, 0x10000, 0}, copy[5];
+    for (int i=0; i<=5; i++)
+        printf("%ld\n", (long)(runestrecpy(copy, copy+i, rs)-copy));
     return 0;
 }
 C
@@ -37,6 +46,16 @@ pub fn main(init: std.process.Init) !void {
         const title = u.totitlerune(c);
         if (flags != 0 or c != lo or c != hi or c != title)
             try out.interface.print("{d} {d} {d} {d} {d}\n", .{c, lo, hi, title, flags});
+    }
+    const text = "Aλ界𐀀Z";
+    var buf: [text.len+1]u8 = undefined;
+    for (0..buf.len+1) |i| {
+        const n = u.utfecpy(buf[0..i], text);
+        try out.interface.print("{d} {d} {s}\n", .{u.utfnlen(text,i),n,buf[0..n]});
+    }
+    var copy: [5]u32 = undefined;
+    for (0..copy.len+1) |i| {
+        try out.interface.print("{d}\n", .{u.runestrecpy(copy[0..i], &.{'a',0x3bb,0x10000})});
     }
     try out.interface.flush();
 }

@@ -40,7 +40,7 @@ pub fn read(reader: *Io.Reader) !?Rune {
 }
 pub fn write(out: *Io.Writer, value: u21) !void {
     var buf: [4]u8 = undefined;
-    const n = std.unicode.wtf8Encode(if (value > max) 0xfffd else value, &buf) catch unreachable;
+    const n = runetochar(&buf, value);
     try out.writeAll(buf[0..n]);
 }
 test "invalid leads consume one byte and incomplete stream tails stop" {
@@ -50,4 +50,208 @@ test "invalid leads consume one byte and incomplete stream tails stop" {
     try std.testing.expectEqual(0xd800, (try read(&input)).?.value);
     try std.testing.expect((try read(&input)) == null);
     try std.testing.expectEqual(bad, decode("\xe2\x82").?);
+}
+
+pub const UTFmax = 4;
+pub const Runemax = max;
+pub const Runeerror = 0xfffd;
+pub const Runesync = 0x80;
+pub const Runeself = 0x80;
+pub const chartorune = decode;
+
+pub fn fullrune(bytes: []const u8) bool {
+    return bytes.len > 0 and bytes.len >= required(bytes[0]);
+}
+pub fn runetochar(dest: *[UTFmax]u8, value: u32) u3 {
+    return std.unicode.wtf8Encode(if (value > max) Runeerror else @intCast(value), dest) catch unreachable;
+}
+pub fn runelen(value: u32) u3 {
+    return switch (value) {
+        0...0x7f => 1,
+        0x80...0x7ff => 2,
+        0x10000...max => 4,
+        else => 3,
+    };
+}
+/// Unlike string operations this counts embedded zero runes, too.
+pub fn runenlen(runes: []const u32) usize {
+    var n: usize = 0;
+    for (runes) |value| n += runelen(value);
+    return n;
+}
+
+fn count(bytes: []const u8, bounded: bool) usize {
+    var rest = bytes;
+    var n: usize = 0;
+    while (rest.len != 0 and rest[0] != 0) {
+        if (bounded and !fullrune(rest)) break;
+        rest = rest[decode(rest).?.width..];
+        n += 1;
+    }
+    return n;
+}
+pub fn utflen(bytes: []const u8) usize {
+    return count(bytes, false);
+}
+/// A byte limit may split the final encoding. Ignore that partial rune.
+pub fn utfnlen(bytes: []const u8, limit: usize) usize {
+    return count(bytes[0..@min(limit, bytes.len)], true);
+}
+fn findRune(bytes: []const u8, value: u32, last: bool) ?usize {
+    const s = std.mem.sliceTo(bytes, 0);
+    if (value == 0) return s.len;
+    var result: ?usize = null;
+    var i: usize = 0;
+    while (decode(s[i..])) |r| : (i += r.width) {
+        if (r.value == value) {
+            if (!last) return i;
+            result = i;
+        }
+    }
+    return result;
+}
+pub fn utfrune(bytes: []const u8, value: u32) ?usize {
+    return findRune(bytes, value, false);
+}
+pub fn utfrrune(bytes: []const u8, value: u32) ?usize {
+    return findRune(bytes, value, true);
+}
+/// Return a byte offset. Do not match a malformed lead inside another rune.
+pub fn utfutf(bytes: []const u8, pattern: []const u8) ?usize {
+    const s = std.mem.sliceTo(bytes, 0);
+    const needle = std.mem.sliceTo(pattern, 0);
+    const first = decode(needle) orelse return 0;
+    if (first.value <= Runesync) return std.mem.indexOf(u8, s, needle);
+    var i: usize = 0;
+    while (i < s.len) {
+        const r = decode(s[i..]).?;
+        if (r.value == first.value) {
+            if (std.mem.startsWith(u8, s[i..], needle)) return i;
+            i += first.width;
+        } else i += r.width;
+    }
+    return null;
+}
+/// Return the terminating zero's offset. Preserve the reference's extra
+/// byte of headroom when truncation rolls back over the final encoding.
+pub fn utfecpy(dest: []u8, source: []const u8) usize {
+    if (dest.len == 0) return 0;
+    const s = std.mem.sliceTo(source, 0);
+    var n = @min(dest.len, s.len);
+    @memcpy(dest[0..n], s[0..n]);
+    if (n == dest.len) {
+        n -= 1;
+        while (n > 0) {
+            n -= 1;
+            if (dest[n] & 0xc0 != 0x80) break;
+        }
+    }
+    dest[n] = 0;
+    return n;
+}
+
+const Runes = []const u32;
+fn text(s: Runes) Runes {
+    return std.mem.sliceTo(s, 0);
+}
+pub fn runestrlen(s: Runes) usize {
+    return text(s).len;
+}
+pub fn runestrchr(s: Runes, value: u32) ?usize {
+    const str = text(s);
+    return if (value == 0) str.len else std.mem.indexOfScalar(u32, str, value);
+}
+pub fn runestrrchr(s: Runes, value: u32) ?usize {
+    const str = text(s);
+    return if (value == 0) str.len else std.mem.lastIndexOfScalar(u32, str, value);
+}
+pub fn runestrstr(s: Runes, needle: Runes) ?usize {
+    return std.mem.indexOf(u32, text(s), text(needle));
+}
+pub fn runestrcmp(a: Runes, b: Runes) i32 {
+    return switch (std.mem.order(u32, text(a), text(b))) {
+        .lt => -1,
+        .gt => 1,
+        .eq => 0,
+    };
+}
+pub fn runestrncmp(a: Runes, b: Runes, limit: usize) i32 {
+    return runestrcmp(a[0..@min(a.len, limit)], b[0..@min(b.len, limit)]);
+}
+pub fn runestrdup(a: std.mem.Allocator, s: Runes) ![:0]u32 {
+    return a.dupeSentinel(u32, text(s), 0);
+}
+pub fn runestrcpy(dest: []u32, source: Runes) ![:0]u32 {
+    const str = text(source);
+    if (dest.len <= str.len) return error.NoSpaceLeft;
+    @memcpy(dest[0..str.len], str);
+    dest[str.len] = 0;
+    return dest[0..str.len :0];
+}
+/// Pad shorter strings with zeros. A full buffer has no terminator.
+pub fn runestrncpy(dest: []u32, source: Runes, n: usize) ![]u32 {
+    if (n > dest.len) return error.NoSpaceLeft;
+    const str = text(source[0..@min(source.len, n)]);
+    @memcpy(dest[0..str.len], str);
+    @memset(dest[str.len..n], 0);
+    return dest[0..n];
+}
+/// The original runestrecpy returns one past the zero on a complete
+/// copy and the offset of the zero itself after truncation.
+pub fn runestrecpy(dest: []u32, source: Runes) usize {
+    if (dest.len == 0) return 0;
+    const str = text(source[0..@min(source.len, dest.len)]);
+    const n = @min(str.len, dest.len - 1);
+    @memcpy(dest[0..n], str[0..n]);
+    dest[n] = 0;
+    return if (str.len == dest.len) n else n + 1;
+}
+pub fn runestrncat(dest: []u32, source: Runes, n: usize) ![:0]u32 {
+    const start = runestrlen(dest);
+    const added = try runestrcpy(dest[start..], source[0..@min(source.len, n)]);
+    return dest[0 .. start + added.len :0];
+}
+pub fn runestrcat(dest: []u32, source: Runes) ![:0]u32 {
+    return runestrncat(dest, source, source.len);
+}
+
+test "full and truncated UTF, byte offsets and bounded copy" {
+    const t = std.testing;
+    var buf: [4]u8 = undefined;
+    try t.expectEqual(3, runetochar(&buf, 0x110000));
+    try t.expectEqualSlices(u8, "\xef\xbf\xbd", buf[0..3]);
+    try t.expectEqual(10, runenlen(&.{ 0, 0x80, 0x800, 0x10000 }));
+    try t.expectEqual(4, utflen("aλ𐀀λ\x00b"));
+    try t.expectEqual(2, utfnlen("aλ𐀀λ", 5));
+    try t.expectEqual(2, utflen("x\xff"));
+    try t.expectEqual(1, utfnlen("x\xff", 2));
+    try t.expectEqual(1, utfrune("aλ𐀀λ", 'λ').?);
+    try t.expectEqual(7, utfrrune("aλ𐀀λ", 'λ').?);
+    try t.expectEqual(3, utfutf("aλ𐀀λ", "𐀀λ").?);
+    try t.expectEqual(null, utfutf("λ", "\xbb"));
+    try t.expectEqual(null, utfutf("x\xff", "�"));
+    try t.expectEqual(2, utfecpy(&buf, "abcd"));
+    try t.expectEqual(1, utfecpy(&buf, "xλy"));
+    try t.expectEqual(3, utfecpy(&buf, "xλ"));
+    try t.expectEqualSlices(u8, "xλ\x00", &buf);
+}
+test "rune string offsets, bounded copies, concatenation and padding" {
+    const t = std.testing;
+    var buf: [7]u32 = undefined;
+    const s = &[_]u32{ 'λ', 'a', 'λ', 0, 'b' };
+    const copy = try runestrdup(t.allocator, s);
+    defer t.allocator.free(copy);
+    try t.expectEqual(3, copy.len);
+    try t.expectEqual(0, runestrchr(s, 'λ').?);
+    try t.expectEqual(2, runestrrchr(s, 'λ').?);
+    try t.expectEqual(3, runestrchr(s, 0).?);
+    try t.expectEqual(1, runestrstr(s, &.{ 'a', 'λ' }).?);
+    try t.expectEqual(0, runestrncmp(s, &.{'λ'}, 1));
+    try t.expectEqual(1, runestrcmp(s, &.{'λ'}));
+    try t.expectEqual(4, runestrecpy(&buf, s));
+    try t.expectEqual(2, runestrecpy(buf[0..3], s));
+    try t.expectEqualSlices(u32, &.{ 'λ', 'a', 'λ' }, try runestrncat(&buf, s, 1));
+    try t.expectEqual(6, (try runestrcat(&buf, s)).len);
+    try t.expectError(error.NoSpaceLeft, runestrcat(&buf, s));
+    try t.expectEqualSlices(u32, &.{ 'λ', 'a', 'λ', 0, 0 }, try runestrncpy(&buf, s, 5));
 }

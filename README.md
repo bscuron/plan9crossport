@@ -694,7 +694,11 @@ base 9P2000 messages and the openfd wire format. It does not implement 9P2000.u.
 classification functions, including `tolowerrune`, `totitlerune` and
 `isspacerune`. The tables match the pinned Plan 9 revision. Run
 `PLAN9=/path/to/plan9port sh tests/runetype.sh` to compare all code points
-with an installed original lib9.
+with an installed original lib9. UTF searches return optional byte offsets
+and rune string searches return optional rune offsets. Rune string functions
+accept `u32` slices, stopping at an embedded zero or the slice end. Bounded
+copies take destination slices and return `error.NoSpaceLeft` if the specified
+write exceeds their capacity. `utfecpy` and `runestrecpy` truncate to fit.
 
 `plan9.mux.Mux` routes tagged responses to synchronous or asynchronous
 callers. A transport supplies `send`, `receive` and `discard`. Use `start` and
