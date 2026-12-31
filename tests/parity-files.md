@@ -18,6 +18,8 @@ All writes and deletes used temporary files.
 | CMD-20 | Indent on then Put trimmed trailing spaces and tabs in the body and on disk. The reference kept leading spaces and also trimmed the final line without a newline. |
 | KEY-36, CMD-04, FS-07 | Write to acme/cons directly, then write to acme/1/errors and run echo in a file in folder. The console used bare +Errors. The other two outputs shared folder/+Errors. Rightmost placement and include inheritance follow util.c errorwin1. The 9P index does not expose columns, so those two properties have Zig tests rather than a reference measurement. |
 | CMD-07 | Pass inherited acmeaddr to Acme, select and run printenv acmeaddr without an argument chord. The reference reported printenv exited 1. The command environment must omit acmeaddr by default. |
+| CMD-05, CMD-08, CMD-09 | Use a scratch acmeshell wrapper that logs each invocation and runs /bin/sh. Run `echo one; sleep 1; echo two >&2; echo three`. During sleep the log already contained one. After exit it contained one, two, three in order. The wrapper ran even for false, which reported `false: exit 1`. Large output and more than 16 jobs were identified from the port source, without stressing the reference desktop. |
+| CMD-10 | Select init in initial and run a filter that writes first, sleeps, writes second and exits 4. The reference replaced the selection before exit and kept both lines after failure. The port still buffers replacement text and leaves the selection intact on failure pending a decision on discarding text. Ordinary command output streams immediately. |
 
 Run the regression tests with `zig test src/acmefs.zig -j1`.
 The Put tests also change the disk file again after the first warning
