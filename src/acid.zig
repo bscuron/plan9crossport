@@ -212,7 +212,7 @@ fn token(source: *Str) Str {
         }
     } else if (identifier(s[0])) {
         while (n < s.len and (identifier(s[n]) or (std.ascii.isDigit(s[0]) and s[n] == '.'))) n += 1;
-    } else if (s.len >= 2 and (s[0] == '\\' or std.meta.stringToEnum(Ops, s[0..2]) != null)) n = 2;
+    } else if (s.len >= 2 and (s[0] == '\\' or eq(s[0..2], "++") or eq(s[0..2], "--") or std.meta.stringToEnum(Ops, s[0..2]) != null)) n = 2;
     source.* = s[n..];
     return s[0..n];
 }
@@ -545,8 +545,32 @@ const Parser = struct {
         }
         return null;
     }
+    fn increment(p: *Parser, name: Str, op: Str, prefix: bool, active: bool) !Value {
+        if (name.len == 0 or !identifier(name[0]) or std.ascii.isDigit(name[0])) return error.InvalidAssignment;
+        if (!active) return .{};
+        const ptr = p.locals.getPtr(name) orelse p.s.variables.getPtr(name) orelse return error.UndefinedVariable;
+        const original = ptr.*;
+        const sign: i64 = if (op[0] == '+') 1 else -1;
+        switch (ptr.data) {
+            .real => |*n| n.* += @floatFromInt(sign),
+            .integer => |*n| {
+                // Acid increments integer addresses by the current display width.
+                const width: i64 = switch (ptr.fmt) {
+                    'C', 'b', 'c' => 1,
+                    'd', 'o', 'q', 'r', 'u', 'x' => 2,
+                    'F', 'G', 'V', 'Y', 'W', 'Z' => 8,
+                    'A', 'B', 'D', 'O', 'Q', 'R', 'S', 'U', 'X', 'a', 'f', 'g', 's' => 4,
+                    else => return error.InvalidFormat,
+                };
+                n.* +%= sign * width;
+            },
+            else => return error.ExpectedNumber,
+        }
+        return if (prefix) ptr.* else original;
+    }
     fn primary(p: *Parser, word: Str, depth: u16, active: bool) anyerror!Value {
         if (word.len == 0) return error.MissingExpression;
+        if (eq(word, "++") or eq(word, "--")) return p.increment(token(&p.rest), word, true, active);
         if (eq(word, "(")) {
             const x = try p.expr(1, depth + 1, active);
             try p.expect(")");
@@ -619,6 +643,12 @@ const Parser = struct {
         var assignable = identifier(name[0]) and !std.ascii.isDigit(name[0]);
         while (true) {
             const next = p.peek();
+            if (eq(next, "++") or eq(next, "--")) {
+                if (!assignable) return error.InvalidAssignment;
+                v = try p.increment(name, token(&p.rest), false, active);
+                assignable = false;
+                continue;
+            }
             if (p.eat("[")) {
                 const idx = try p.expr(1, depth + 1, active);
                 try p.expect("]");

@@ -1183,6 +1183,17 @@ while i<3 do {print(i); i=i+1;}
 loop 1,4 do print("A")
 defn fact(n){if n<=1 then return 1; return n*fact(n-1);}
 print(fact(5))
+x=20
+print(x++,x)
+print(--x,x)
+x=x\b
+print(x++,x)
+x=x\d
+print(x++,x)
+x=x\Y
+print(x++,x)
+x=1.5
+print(x++,x)
 ACID
 HOME="$tmp" home="$tmp" "$ref/acid" <"$tmp/input" 2>"$tmp/referr" | sed -n '/^acid; /,$p' >"$tmp/ref"
 "$nine" acid <"$tmp/input" >"$tmp/got"
