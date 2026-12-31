@@ -73,6 +73,8 @@ test "native resize updates the client frame" {
     try w.present(frame);
 }
 
+extern "user32" fn LoadCursorW(?win.HINSTANCE, *const anyopaque) callconv(.winapi) ?win.HANDLE;
+extern "user32" fn SetCursor(?win.HANDLE) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn GetCursor() callconv(.winapi) ?win.HANDLE;
 extern "user32" fn SendMessageW(win.HWND, u32, usize, isize) callconv(.winapi) isize;
 test "client area selects and resets a Plan 9 cursor" {
@@ -82,12 +84,18 @@ test "client area selects and resets a Plan 9 cursor" {
     var w: Window = undefined;
     try w.open(t.io, t.allocator, &env, "Cursor", 200, 100);
     defer w.close();
+    const arrow = LoadCursorW(null, @ptrFromInt(32512)) orelse return error.NoArrow;
+    const wait = LoadCursorW(null, @ptrFromInt(32514)) orelse return error.NoWaitCursor;
+    _ = SetCursor(wait);
+    try t.expect(GetCursor() == wait);
+    try t.expectEqual(1, SendMessageW(w.hwnd, 0x20, @intFromPtr(w.hwnd), 1));
+    try t.expect(GetCursor() == arrow);
     try w.setCursor(.{ .offset = draw.Pt(-3, -5), .clr = @splat(255), .set = @splat(85) });
     const custom = w.custom_cursor orelse return error.CursorMissing;
     try t.expectEqual(1, SendMessageW(w.hwnd, 0x20, @intFromPtr(w.hwnd), 1));
     try t.expect(GetCursor() == custom);
     try w.setCursor(null);
-    try t.expect(GetCursor() != custom);
+    try t.expect(GetCursor() == arrow);
 }
 
 extern "user32" fn FindWindowExW(?win.HWND, ?win.HWND, [*:0]const u16, ?[*:0]const u16) callconv(.winapi) ?win.HWND;

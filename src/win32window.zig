@@ -208,11 +208,10 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
     switch (id) {
         0x20 => if ((l & 0xffff) == 1) { // WM_SETCURSOR, HTCLIENT
-            if (self.custom_cursor) |h| {
-                _ = api.SetCursor(h);
-                return 1;
-            }
-        },
+            // Never leave the previous application's busy cursor in place.
+            _ = api.SetCursor(self.custom_cursor orelse api.LoadCursorW(null, @ptrFromInt(32512)));
+            return 1;
+        } else return api.DefWindowProcW(hwnd, id, w, l),
         5 => { // WM_SIZE, excluding minimized zero-sized windows
             const coords: usize = @bitCast(l);
             if (w != 1) self.onSize(@truncate(coords), @truncate(coords >> 16));
