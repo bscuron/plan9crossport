@@ -836,3 +836,8 @@ compare ssam 's/a/X/
 p'
 printf '1,2=\n,x/a/c/X/\n,p\nu\n,p\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines"
+printf '1c\nhello\n.\n,x/a/{\ni/</\na/>/\n}\n,p\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
+printf '1w %s\n' "$tmp/created" > "$tmp/input"
+compare sam -d "$tmp/lines"
+test "$(cat "$tmp/created")" = aa
