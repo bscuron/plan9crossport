@@ -285,7 +285,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libdraw` | 61 | Partial (geometry, clipping, channel descriptors, palette, lazy bitmap, PCF and TrueType fonts, virtual font paths, DPI pairs, scaled glyph rendering, server protocol subset and local X11, AppKit and Win32. Synchronous devdraw client. Concurrent input handling pending) |
 | `src/libflate` | 14 | Partial (raw and zlib streams, bounded blocks, checksums and error strings, debug tracing pending) |
 | `src/libframe` | 11 | Partial (rune layout, insertion, deletion, selection, hit testing, clipping and redrawing. Mouse tracking and scroll callbacks pending) |
-| `src/libgeometry` | 7 | Partial (geometry, quaternions and space stacks, qball event integration pending) |
+| `src/libgeometry` | 7 | Partial (geometry, quaternions, space stacks and constrained qball tracking. Native pointer parity pending) |
 | `src/libhtml` | 9 | Partial (scanner, tags, attributes and entity decoding. Structured item and layout APIs pending) |
 | `src/libhttpd` | 20 | Partial (request and response streams, escapes, queries, content matching, redirects and dates. Legacy Hio, header negotiation and diagnostics pending) |
 | `src/libip` | 25 | Partial (IP and Ethernet parsing, masks, protocol sums. Interface APIs and legacy syntax pending) |

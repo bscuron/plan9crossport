@@ -409,3 +409,94 @@ test "space stack, perspective, plane translation and viewport round trip" {
     const projected = xformpointd(p, null, top);
     try std.testing.expect(closept3(p, xformpointd(projected, top, null), 1e-10));
 }
+
+const draw = @import("draw.zig");
+const Window = @import("window.zig").Window;
+
+const Ball = struct {
+    center: draw.Point,
+    radius: f64,
+    axis: ?Quaternion,
+
+    fn project(b: Ball, m: Window.Mouse) Quaternion {
+        const x = @as(f64, @floatFromInt(@as(i64, m.x) - b.center.x)) / b.radius;
+        const y = @as(f64, @floatFromInt(@as(i64, m.y) - b.center.y)) / b.radius;
+        const rr = x * x + y * y;
+        var p = if (rr > 1) div3(point(x, y, 0), @sqrt(rr)) else point(x, y, @sqrt(1 - rr));
+        if (b.axis) |axis| {
+            const normal = axis.vector();
+            p = sub3(p, mul3(normal, dot3(normal, p)));
+            const len = len3(p);
+            if (len != 0) p = div3(p, len);
+        }
+        return .from(0, p);
+    }
+};
+
+/// Track a press through release using Window.event or an equivalent source.
+/// The renderer's redraw(Quaternion) method presents the current orientation.
+/// A unit axis constrains motion to the plane perpendicular to its vector.
+pub fn qball(source: anytype, r: draw.Rectangle, mouse: *Window.Mouse, result: *Quaternion, renderer: anytype, axis: ?Quaternion) !void {
+    const radius = @divTrunc(@min(draw.Dx(r), draw.Dy(r)), 2) - 4;
+    if (radius <= 0) return error.SmallControl;
+    const ball = Ball{
+        .center = draw.divpt(draw.addpt(r.min, r.max), 2),
+        .radius = @floatFromInt(radius),
+        .axis = axis,
+    };
+    const start = ball.project(mouse.*);
+    if (qlen(start) == 0) return error.DegenerateAxis;
+    const down = qinv(start);
+    const initial = result.*;
+    while (true) switch (try source.event()) {
+        .mouse => |m| {
+            mouse.* = m;
+            if (m.buttons == 0) return;
+            const next = ball.project(m);
+            if (qlen(next) == 0) continue;
+            result.* = qmul(initial, qmul(down, next));
+            try renderer.redraw(result.*);
+        },
+        .expose => try renderer.redraw(result.*),
+        .close => return error.WindowClosed,
+        else => {},
+    };
+}
+
+test "qball tracks a constrained drag relative to the initial rotation" {
+    const Events = struct {
+        pending: []const Window.Event,
+        frames: [3]Quaternion = undefined,
+        n: usize = 0,
+        fn event(self: *@This()) !Window.Event {
+            const e = self.pending[0];
+            self.pending = self.pending[1..];
+            return e;
+        }
+        fn redraw(self: *@This(), orientation: Quaternion) !void {
+            self.frames[self.n] = orientation;
+            self.n += 1;
+        }
+    };
+    const r = draw.Rect(10, 20, 118, 168);
+    const press = Window.Mouse{ .x = 64, .y = 94, .buttons = 1, .time = 0 };
+    var mouse = press;
+    var events = Events{ .pending = &.{
+        .{ .key = 'a' },
+        .{ .mouse = .{ .x = 94, .y = 94, .buttons = 1, .time = 1 } },
+        .expose,
+        .{ .mouse = .{ .x = 124, .y = 154, .buttons = 1, .time = 2 } },
+        .{ .mouse = .{ .x = 64, .y = 94, .buttons = 0, .time = 3 } },
+        .close,
+    } };
+    var q = Quaternion.from(0, point(1, 0, 0));
+    try qball(&events, r, &mouse, &q, &events, Quaternion.from(0, point(0, 1, 0)));
+    try std.testing.expectEqual(3, events.n);
+    try std.testing.expectEqual(events.frames[0], events.frames[1]);
+    try std.testing.expectApproxEqAbs(0.8, events.frames[0].i, 1e-12);
+    try std.testing.expectApproxEqAbs(-0.6, events.frames[0].k, 1e-12);
+    try std.testing.expectApproxEqAbs(-1.0, q.k, 1e-12);
+    try std.testing.expectEqual(0, mouse.buttons);
+    try std.testing.expectError(error.WindowClosed, qball(&events, r, &mouse, &q, &events, null));
+    try std.testing.expectError(error.SmallControl, qball(&events, draw.ZR, &mouse, &q, &events, null));
+}
