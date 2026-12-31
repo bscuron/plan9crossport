@@ -211,6 +211,7 @@ are separate processes and require an installation of their own.
 | `mnihongo` | Embed Japanese bitmap glyphs as PostScript masks in ditroff streams |
 | `ps`, `psu` | Show process status using host ps or Windows tasklist |
 | `kill`, `slay`, `start`, `stop` | Print proposed signal commands for matching user processes |
+| `hist`, `yesterday` | List file versions and locate, compare or restore dated dumps |
 | `pbd` | Print the current directory basename |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |

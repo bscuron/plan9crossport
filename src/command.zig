@@ -40,6 +40,8 @@ pub const Command = enum {
     start,
     stop,
     pbd,
+    hist,
+    yesterday,
     idiff,
     mnihongo,
     wintext,
