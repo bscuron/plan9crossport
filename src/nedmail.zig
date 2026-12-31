@@ -24,7 +24,9 @@ pub fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Mes
     var messages: std.ArrayList(Message) = .empty;
     for (ids.items) |id| {
         const msgpath = try std.fmt.allocPrint(a, "{s}/{d}", .{ path, id });
-        try messages.append(a, try Message.parse(a, try mail.load(io, a, env, msgpath), 0));
+        var message = try Message.parse(a, try mail.load(io, a, env, msgpath), 0);
+        message.remote_id = id;
+        try messages.append(a, message);
     }
     return messages.items;
 }

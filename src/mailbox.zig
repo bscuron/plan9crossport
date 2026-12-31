@@ -75,6 +75,7 @@ pub fn words(a: Alloc, s: Str) !Str {
     return out.written();
 }
 pub const Message = struct {
+    remote_id: ?usize = null,
     raw: Str,
     rawbody: Str = "",
     unixheader: Str = "",

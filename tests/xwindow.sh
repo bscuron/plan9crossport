@@ -14,7 +14,7 @@ cat >"$tmp/probe.c" <<'C'
 #include <X11/Xutil.h>
 #include <string.h>
 #include <unistd.h>
-int main(int argc, char **argv){ int acme=argc>1; (void)argv;
+int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(argv[1],"faces"); int step=0;
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d), parent, *wins;
@@ -25,7 +25,36 @@ int main(int argc, char **argv){ int acme=argc>1; (void)argv;
             Window w=wins[0];
             char *s=0;
             XFetchName(d,w,&s);
-            if(s && !strcmp(s,acme?"acme":"Zig test")){
+            if(faces && s && !strncmp(s,"faces",5)){
+                XEvent e={0};
+                e.xkey.window=w;
+                if(step==0 || (step==1 && strstr(s,"young")) || (step==2 && strstr(s,"old"))){
+                    if(step==1){
+                        e.xkey.type=KeyPress;
+                        e.xkey.keycode=XKeysymToKeycode(d,'j');
+                        XSendEvent(d,w,False,KeyPressMask,&e);
+                    }
+                    e.xbutton.x=5; e.xbutton.y=5;
+                    e.xbutton.button=step==2?1:3;
+                    e.xbutton.type=ButtonPress;
+                    XSendEvent(d,w,False,ButtonPressMask,&e);
+                    e.xbutton.type=ButtonRelease;
+                    XSendEvent(d,w,False,ButtonReleaseMask,&e);
+                    XSync(d,False);
+                    step++;
+                }else if(step==3 && !strcmp(s,"faces")){
+                    XImage *im=XGetImage(d,w,0,0,54,84,AllPlanes,ZPixmap);
+                    for(int y=0;y<84;y++) for(int x=0;x<54;x++)
+                        if(XGetPixel(im,x,y)!=0xffffff) return 3;
+                    XDestroyImage(im);
+                    e.xkey.type=KeyPress;
+                    e.xkey.keycode=XKeysymToKeycode(d,'q');
+                    XSendEvent(d,w,False,KeyPressMask,&e);
+                    XSync(d,False);
+                    return 0;
+                }
+            }
+            if(!faces && s && !strcmp(s,acme?"acme":"Zig test")){
                 XImage *im=XGetImage(d,w,0,0,10,10,AllPlanes,ZPixmap);
                 if(acme || XGetPixel(im,5,5)==0xff0000){
                     XEvent e={0};
@@ -96,5 +125,16 @@ with tempfile.TemporaryDirectory() as root:
         assert body==b"a",body
     finally:
         p.terminate()
+        p.wait()
+    path=root+"/mbox"
+    with open(path, "w") as f:
+        for name in ("old","young"):
+            f.write(f"From {name} Tue Jan  2 10:00:00 2024\nFrom: {name}@example.org\nSubject: note\n\nTest\n")
+    p=subprocess.Popen([sys.argv[1],"faces","-h","-m",path,"-W","54x84"])
+    try:
+        subprocess.run([sys.argv[2],"faces"],check=True)
+        assert p.wait(timeout=3)==0
+    finally:
+        if p.poll() is None: p.kill()
         p.wait()
 PY
