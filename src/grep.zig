@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
+const errorText = @import("metadata.zig").errorText;
 const Matcher = @import("regexp.zig").Matcher;
 
 const Pattern = union(enum) {
@@ -43,7 +44,9 @@ const Grep = struct {
         return g.flags['v'];
     }
 
-    fn scan(g: *Grep, alloc: Allocator, input: *Io.Reader, name: Str, stdin: bool, out: *Io.Writer) !bool {
+    fn scan(g: *Grep, alloc: Allocator, source: anytype, name: Str, stdin: bool, out: *Io.Writer) !bool {
+        const file = @TypeOf(source) == *Io.File.Reader;
+        const input = if (file) &source.interface else source;
         var line = Io.Writer.Allocating.init(alloc);
         defer line.deinit();
         var lower: std.ArrayList(u8) = .empty;
@@ -59,6 +62,12 @@ const Grep = struct {
                 previous = line.written().len;
                 _ = input.peekByte() catch |err| {
                     if (err == error.EndOfStream) break false;
+                    if (file and err == error.ReadFailed) {
+                        readError(name, source.err orelse return err);
+                        // A failed read ends just this file. Preserve matches
+                        // and omit the final count and file-name summaries.
+                        return count != 0;
+                    }
                     return err;
                 };
                 const bytes = input.buffered();
@@ -150,7 +159,11 @@ fn usage() u8 {
 }
 
 fn openError(path: Str, err: anyerror) void {
-    std.debug.print("grep: can't open {s}: {s}\n", .{ path, if (err == error.FileNotFound) "No such file or directory" else @errorName(err) });
+    std.debug.print("grep: can't open {s}: {s}\n", .{ path, errorText(err) });
+}
+
+fn readError(path: Str, err: anyerror) void {
+    std.debug.print("grep: read error on {s}: {s}\n", .{ path, errorText(err) });
 }
 
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool, out: *Io.Writer) !u8 {
@@ -205,7 +218,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
     var found = false;
     if (args.len == 0) {
         var input = Io.File.stdin().readerStreaming(io, &buf);
-        found = try g.scan(alloc, &input.interface, "stdin", true, out);
+        found = try g.scan(alloc, &input, "stdin", true, out);
     }
     for (args) |name| {
         if (std.mem.eql(u8, name, "/dev/null")) {
@@ -214,16 +227,12 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
             continue;
         }
         const file = Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
-            openError(name, err);
+            if (err == error.IsDir) readError(name, err) else openError(name, err);
             continue;
         };
         defer file.close(io);
         var input = file.readerStreaming(io, &buf);
-        const hit = g.scan(alloc, &input.interface, name, false, out) catch |err| {
-            if (err != error.ReadFailed) return err;
-            std.debug.print("grep: read error on {s}\n", .{name});
-            continue;
-        };
+        const hit = try g.scan(alloc, &input, name, false, out);
         found = found or hit;
     }
     return @intFromBool(!found);
