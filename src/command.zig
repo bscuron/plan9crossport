@@ -24,6 +24,8 @@ pub const Command = enum {
     rc,
     p,
     @"9p",
+    pic,
+    svgpic,
     scat,
     astro,
     date,
