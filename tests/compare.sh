@@ -485,6 +485,8 @@ printf "0 1 2\\n1 2 3\\n2 4 8\\n" > "$tmp/input"
 compare graph -o 2 -m -1 -p rb
 printf '1 1\n2 2\n5.2.4\n6 6\n' > "$tmp/input"
 compare graph -p -g1suffix -w 1.25in -x +1s 7x
+printf '0 0\n1 1\n2 1e100\n3 3\n4 4\n' > "$tmp/input"
+compare graph -x 0 5 -y 0 5 -g 0
 compare hoc -e "x=2" -e "x^3" -e "_+1"
 compare hoc -e "func fac(n) if(n<=1) return 1 else return n*fac(n-1)" -e "fac(10)"
 compare hoc -e "for(i=1;i<=3;i++) print i"
