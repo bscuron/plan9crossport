@@ -979,6 +979,8 @@ Run `sh tests/compare.sh` from the project root for optional output and exit sta
 It expects a built plan9port at `../plan9port` or the directory named by
 `PLAN9`. The Zig tests run independently and use an ephemeral loopback TCP socket.
 
+Run `PLAN9=/path/to/plan9port sh tests/diagrams.sh` for byte-for-byte checks of graph, grap, pic, svgpic and tpic output.
+
 For larger text fixtures, run `sh tests/awk.sh`, `sh tests/editors.sh`,
 `sh tests/troff.sh`, `sh tests/manuscript.sh` and `sh tests/generators.sh`. The generator comparisons
 compile the resulting C with the host compiler. To compare terminal output

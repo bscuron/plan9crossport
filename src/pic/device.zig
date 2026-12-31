@@ -6,6 +6,17 @@ const Str = []const u8;
 pub fn real(n: anytype) f64 {
     return @floatFromInt(n);
 }
+const Fixed = struct {
+    value: f64,
+    pub fn format(v: Fixed, out: *std.Io.Writer) !void {
+        var buf: [600]u8 = undefined;
+        const fmt: @import("../floatfmt.zig").Format = .{ .printf = true, .verb = 'f', .precision = 3 };
+        try out.writeAll(fmt.render(&buf, v.value) catch return error.WriteFailed);
+    }
+};
+pub fn fixed(v: f64) Fixed {
+    return .{ .value = v };
+}
 pub const Device = struct {
     out: *std.Io.Writer,
     origin: P,

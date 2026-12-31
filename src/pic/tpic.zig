@@ -51,8 +51,9 @@ fn integer(v: f64) !i32 {
     return @intFromFloat(v);
 }
 fn fixed(out: *Writer, v: f64, comptime decimals: usize) !void {
-    var buf: [128]u8 = undefined;
-    const str = try std.fmt.bufPrint(&buf, if (decimals == 3) "{d:.3}" else "{d:.2}", .{v});
+    var buf: [600]u8 = undefined;
+    const fmt: @import("../floatfmt.zig").Format = .{ .printf = true, .verb = 'f', .precision = decimals };
+    const str = if (std.math.isFinite(v)) try fmt.render(&buf, v) else try std.fmt.bufPrint(&buf, "{d}", .{v});
     for (str.len..@max(str.len, decimals + 3)) |_| try out.writeByte(' ');
     try out.writeAll(str);
 }

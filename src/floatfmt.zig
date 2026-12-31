@@ -10,6 +10,9 @@ fn field(s: Str, i: *usize) !usize {
 }
 
 pub const Format = struct {
+    /// C printf rounds the exact binary value. Plan 9 fmt rounds the
+    /// decimal representation, so the two can disagree at a tie.
+    printf: bool = false,
     before: Str = "",
     after: Str = "",
     verb: u8 = 'g',
@@ -59,6 +62,13 @@ pub const Format = struct {
 
     pub fn render(fmt: Format, buf: *[600]u8, v: f64) !Str {
         if (!std.math.isFinite(v)) return if (std.math.isNan(v)) "NaN" else if (v > 0) "+Inf" else "-Inf";
+        if (fmt.printf) {
+            const digits = try @import("awkfloat.zig").render(fmt, buf, @abs(v));
+            if (!std.math.signbit(v)) return digits;
+            std.mem.copyBackwards(u8, buf[1 .. digits.len + 1], digits);
+            buf[0] = '-';
+            return buf[0 .. digits.len + 1];
+        }
         const general = std.ascii.toLower(fmt.verb) == 'g';
         var p = fmt.precision;
         if (fmt.verb != 'f') {
@@ -114,3 +124,14 @@ pub const Format = struct {
         if (!std.mem.endsWith(u8, if (fmt.verb == 0) fmt.before else fmt.after, "\n")) try out.writeByte('\n');
     }
 };
+
+test "signed fixed decimals, binary rounding and negative zero" {
+    var buf: [600]u8 = undefined;
+    var fmt = try Format.parse("%.2f");
+    try std.testing.expectEqualStrings("-0.13", try fmt.render(&buf, -0.125));
+    try std.testing.expectEqualStrings("2.68", try fmt.render(&buf, 2.675));
+    fmt.printf = true;
+    try std.testing.expectEqualStrings("-0.12", try fmt.render(&buf, -0.125));
+    try std.testing.expectEqualStrings("2.67", try fmt.render(&buf, 2.675));
+    try std.testing.expectEqualStrings("-0.00", try fmt.render(&buf, -0.0));
+}

@@ -2,6 +2,7 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const device = @import("device.zig");
 const Device = device.Device;
+const fixed = device.fixed;
 const P = layout.P;
 const Object = layout.Object;
 const Str = []const u8;
@@ -9,17 +10,17 @@ const Writer = std.Io.Writer;
 fn number(out: *Writer, v: f64) !void {
     var buf: [600]u8 = undefined;
     if (std.math.signbit(v)) try out.writeByte('-');
-    try out.writeAll(try (@import("../floatfmt.zig").Format{}).render(&buf, @abs(v)));
+    try out.writeAll(try (@import("../floatfmt.zig").Format{ .printf = true }).render(&buf, @abs(v)));
 }
 fn move(d: Device, p: P) !void {
     const q = d.point(p);
-    if (@abs(q.x) >= 0.0005) try d.out.print("\\h'{d:.3}i'", .{q.x});
-    if (@abs(q.y) >= 0.0005) try d.out.print("\\v'{d:.3}i'", .{q.y});
+    if (@abs(q.x) >= 0.0005) try d.out.print("\\h'{f}i'", .{fixed(q.x)});
+    if (@abs(q.y) >= 0.0005) try d.out.print("\\v'{f}i'", .{fixed(q.y)});
 }
 fn line(d: Device, a: P, b: P) !void {
     try move(d, a);
     const delta = d.point(b).sub(d.point(a));
-    try d.out.print("\\D'l{d:.3}i {d:.3}i'\n.sp -1\n", .{ delta.x, delta.y });
+    try d.out.print("\\D'l{f}i {f}i'\n.sp -1\n", .{ fixed(delta.x), fixed(delta.y) });
 }
 fn segment(d: Device, o: Object, a: P, b: P) !void {
     const step = b.sub(a);
@@ -80,13 +81,13 @@ fn primitive(d: Device, o: Object, previous: P) !void {
         },
         .circle, .ellipse => {
             try move(d, left);
-            if (o.kind == .circle) try out.print("\\D'c{d:.3}i'\n.sp -1\n", .{o.size.x * d.sx}) else try out.print("\\D'e{d:.3}i {d:.3}i'\n.sp -1\n", .{ o.size.x * d.sx, o.size.y * d.sy });
+            if (o.kind == .circle) try out.print("\\D'c{f}i'\n.sp -1\n", .{fixed(o.size.x * d.sx)}) else try out.print("\\D'e{f}i {f}i'\n.sp -1\n", .{ fixed(o.size.x * d.sx), fixed(o.size.y * d.sy) });
         },
         .arc => {
             try move(d, o.path[0]);
             const p = o.center.sub(o.path[0]);
             const q = o.path[1].sub(o.center);
-            try out.print("\\D'a{d:.3}i {d:.3}i {d:.3}i {d:.3}i'\n.sp -1\n", .{ p.x * d.sx, -p.y * d.sy, q.x * d.sx, -q.y * d.sy });
+            try out.print("\\D'a{f}i {f}i {f}i {f}i'\n.sp -1\n", .{ fixed(p.x * d.sx), fixed(-p.y * d.sy), fixed(q.x * d.sx), fixed(-q.y * d.sy) });
         },
         .line, .arrow => for (o.path[1..], 0..) |pt, i| try segment(d, o, o.path[i], pt),
         .spline => {
@@ -94,7 +95,7 @@ fn primitive(d: Device, o: Object, previous: P) !void {
             try out.writeAll("\\D'~");
             for (o.path[1..], 0..) |p, i| {
                 const v = p.sub(o.path[i]);
-                try out.print(" {d:.3}i {d:.3}i", .{ v.x * d.sx, -v.y * d.sy });
+                try out.print(" {f}i {f}i", .{ fixed(v.x * d.sx), fixed(-v.y * d.sy) });
             }
             try out.writeAll("'\n.sp -1\n");
         },
@@ -130,7 +131,7 @@ pub fn render(d: Device, drawing: *layout.Layout, params: Str, ending: Str, n: u
         try out.writeByte(' ');
         try number(out, v);
     }
-    try out.print("\n... 0.000i {d:.3}i {d:.3}i 0.000i\n.nr 00 \\n(.u\n.nf\n.PS {d:.3}i {d:.3}i {s}\n.lf {d}\n", .{ d.height, d.width, d.height, d.width, params, n });
+    try out.print("\n... 0.000i {f}i {f}i 0.000i\n.nr 00 \\n(.u\n.nf\n.PS {f}i {f}i {s}\n.lf {d}\n", .{ fixed(d.height), fixed(d.width), fixed(d.height), fixed(d.width), params, n });
     var previous = d.origin;
     for (drawing.objects.items) |o| {
         try primitive(d, o, previous);
@@ -140,6 +141,6 @@ pub fn render(d: Device, drawing: *layout.Layout, params: Str, ending: Str, n: u
             else => o.center,
         };
     }
-    if (std.mem.findScalar(u8, ending, 'F') == null) try out.print(".sp 1+{d:.3}i\n", .{d.height});
+    if (std.mem.findScalar(u8, ending, 'F') == null) try out.print(".sp 1+{f}i\n", .{fixed(d.height)});
     try out.print("{s}\n.if \\n(00 .fi\n", .{ending});
 }
