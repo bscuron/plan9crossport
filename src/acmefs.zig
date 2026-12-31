@@ -10,8 +10,9 @@ const Msg = p.Message;
 const Range = @import("regexp.zig").Span;
 const zero = Range{ .start = 0, .end = 0 };
 const Buffer = std.ArrayList(u8);
-const Kind = enum(u8) { root, index, new, dir, ctl, addr, body, tag, data, xdata, rdsel, wrsel, event };
-const files = [_]Kind{ .addr, .body, .ctl, .data, .event, .rdsel, .wrsel, .tag, .xdata };
+const Kind = enum(u8) { root, index, new, dir, ctl, addr, body, tag, data, xdata, rdsel, wrsel, event, errors, cons, label, log };
+const roots = [_]Kind{ .cons, .index, .label, .log, .new };
+const files = [_]Kind{ .addr, .body, .ctl, .data, .errors, .event, .rdsel, .wrsel, .tag, .xdata };
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -40,12 +41,20 @@ const Node = struct {
     fn qid(n: Node) p.Qid {
         return .{ .kind = if (n.directory()) 0x80 else 0, .path = (@as(u64, n.id) << 8) | @backingInt(n.kind) };
     }
+    fn mode(n: Node) u32 {
+        if (n.directory()) return 0x80000140;
+        return switch (n.kind) {
+            .index, .log, .rdsel => 0o400,
+            .errors, .wrsel => 0o200,
+            else => 0o600,
+        };
+    }
     fn stat(n: Node, h: *Host) p.Stat {
         return .{ .name = switch (n.kind) {
             .root => "/",
             .dir => h.windows.items[n.id - 1].number,
             else => @tagName(n.kind),
-        }, .qid = n.qid(), .uid = h.user, .gid = h.user, .mode = if (n.directory()) 0x80000140 else if (n.kind == .index or n.kind == .rdsel) 0o400 else if (n.kind == .wrsel) 0o200 else 0o600 };
+        }, .qid = n.qid(), .uid = h.user, .gid = h.user, .mode = n.mode() };
     }
 };
 const Stamp = @import("metadata.zig").Stamp;
@@ -246,6 +255,7 @@ const Window = struct {
         w.stamp = stamp;
         w.dirty = false;
         w.saved_revision = w.revision;
+        h.logWindow(w, "put");
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
@@ -260,6 +270,7 @@ const Window = struct {
             }
             if (eq(line, "get")) {
                 try w.getFile(h);
+                h.logWindow(w, "get");
             } else if (eq(line, "put")) {
                 try w.putFile(h);
             } else if (eq(line, "clean") or eq(line, "dirty")) {
@@ -279,6 +290,7 @@ const Window = struct {
                 w.addr = w.dot;
             } else if (eq(line, "delete") or eq(line, "del")) {
                 if (eq(line, "del") and w.dirty) return error.Dirty;
+                h.logWindow(w, "del");
                 w.deleted = true;
                 w.resetHistory(h.a);
                 w.body.clearAndFree(h.a);
@@ -370,8 +382,29 @@ const Host = struct {
     replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize }) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
+    // The log is a broadcast stream. Each open starts at the current end.
+    // Retain a bounded history so an abandoned reader cannot grow it forever.
+    log_entries: [256]?Str = @splat(null),
+    log_end: u64 = 0,
+    log_readers: usize = 0,
+    fn clearLog(h: *Host) void {
+        for (&h.log_entries) |*slot| {
+            if (slot.*) |text| h.a.free(text);
+            slot.* = null;
+        }
+    }
+    fn logWindow(h: *Host, w: *Window, op: Str) void {
+        if (h.log_readers == 0) return;
+        const entry = std.fmt.allocPrint(h.a, "{d} {s} {s}\n", .{ w.id, op, w.tag.items[0..w.name_len] }) catch return;
+        const slot = &h.log_entries[h.log_end % h.log_entries.len];
+        if (slot.*) |old| h.a.free(old);
+        slot.* = entry;
+        h.log_end += 1;
+        h.ready.broadcast(h.io);
+    }
     fn deinit(h: *Host) void {
         h.commands.cancel(h.io);
+        h.clearLog();
         for (h.windows.items) |w| w.deinit(h.a);
         h.windows.deinit(h.a);
         h.replies.deinit(h.a);
@@ -392,6 +425,7 @@ const Host = struct {
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
         try h.windows.append(h.a, w);
+        h.logWindow(w, "new");
         h.changed = true;
         return w;
     }
@@ -487,6 +521,8 @@ const Fid = struct {
     node: Node = .{},
     mode: ?u8 = null,
     dir: lib.DirReader = .{},
+    log_at: u64 = 0,
+    log_offset: usize = 0,
     snapshot: ?Str = null,
     output: Range = zero,
     generation: u64 = 0,
@@ -530,8 +566,8 @@ const Listing = struct {
     fn generate(l: Listing, i: usize) ?p.Stat {
         if (l.node.kind == .dir) return if (i < files.len) (Node{ .kind = files[i], .id = l.node.id }).stat(l.h) else null;
         if (l.node.kind != .root) return null;
-        if (i < 2) return (Node{ .kind = if (i == 0) .index else .new }).stat(l.h);
-        var index: usize = 2;
+        if (i < roots.len) return (Node{ .kind = roots[i] }).stat(l.h);
+        var index: usize = roots.len;
         for (l.h.windows.items) |w| {
             if (w.deleted) continue;
             if (index == i) return (Node{ .kind = .dir, .id = w.id }).stat(l.h);
@@ -548,6 +584,10 @@ const Session = struct {
     buf: [lib.max_frame]u8 = undefined,
     reply: Buffer = .empty,
     fn drop(s: *Session, f: Fid) void {
+        if (f.node.kind == .log and f.mode != null) {
+            s.h.log_readers -= 1;
+            if (s.h.log_readers == 0) s.h.clearLog();
+        }
         if (f.snapshot) |snapshot| s.h.a.free(snapshot);
         if (f.node.kind == .wrsel and f.mode != null) {
             const w = s.h.get(f.node.id) orelse return;
@@ -573,8 +613,7 @@ const Session = struct {
         if (eq(name, "..")) return .{};
         if (n.kind == .root) {
             if (eq(name, "acme")) return .{};
-            if (eq(name, "index")) return .{ .kind = .index };
-            if (eq(name, "new")) return .{ .kind = .dir, .id = (try s.h.create("")).id };
+            for (roots) |kind| if (eq(name, @tagName(kind))) return if (kind == .new) .{ .kind = .dir, .id = (try s.h.create("")).id } else .{ .kind = kind };
             const id = std.fmt.parseInt(u32, name, 10) catch return null;
             if (s.h.get(id) == null) return null;
             return .{ .kind = .dir, .id = id };
@@ -601,6 +640,23 @@ const Session = struct {
         const h = s.h;
         const n = f.node;
         if (n.directory()) return f.dir.read(t.offset, buf, Listing{ .h = h, .node = n }, Listing.generate);
+        if (n.kind == .cons or n.kind == .label) return "";
+        if (n.kind == .log) {
+            while (f.log_at == h.log_end) try h.ready.wait(h.io, &h.mutex);
+            if (h.log_end - f.log_at > h.log_entries.len) {
+                f.log_at = h.log_end - h.log_entries.len;
+                f.log_offset = 0;
+                return error.LogOverrun;
+            }
+            const entry = h.log_entries[f.log_at % h.log_entries.len].?;
+            const bytes = slice(entry, f.log_offset, buf.len);
+            f.log_offset += bytes.len;
+            if (f.log_offset == entry.len) {
+                f.log_offset = 0;
+                f.log_at += 1;
+            }
+            return bytes;
+        }
         if (n.kind == .index) {
             var text = Io.Writer.Allocating.init(h.a);
             defer text.deinit();
@@ -673,8 +729,17 @@ const Session = struct {
             .Tstat => return .{ .kind = .Rstat, .stat = try n.stat(h).encode(&s.buf) },
             .Topen => {
                 const mode = t.mode & 3;
-                if (f.mode != null or ((n.directory() or n.kind == .index or n.kind == .rdsel) and mode != 0)) return failure("permission denied");
-                if (n.kind == .wrsel and mode != 1) return failure("permission denied");
+                const access: u32 = switch (mode) {
+                    0 => 0o400,
+                    1 => 0o200,
+                    2 => 0o600,
+                    else => return failure("permission denied"),
+                };
+                if (f.mode != null or n.mode() & access != access) return failure("permission denied");
+                if (n.kind == .log) {
+                    f.log_at = h.log_end;
+                    h.log_readers += 1;
+                }
                 if (n.kind == .rdsel or n.kind == .wrsel) try f.openSelection(h, h.get(n.id).?);
                 if (n.kind == .event) h.get(n.id).?.readers += 1;
                 f.mode = mode;
@@ -686,6 +751,10 @@ const Session = struct {
             },
             .Twrite => {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
+                if (n.kind == .cons or n.kind == .errors or n.kind == .label) {
+                    if (n.kind != .label) try h.output(n.id, t.data);
+                    return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
+                }
                 const w = h.get(n.id) orelse return failure("window deleted");
                 (if (n.kind == .wrsel) f.writeSelection(h, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(@errorName(err));
                 return .{ .kind = .Rwrite, .count = @intCast(t.data.len) };
@@ -1308,7 +1377,7 @@ const View = struct {
         if (eq(cmd, "Undo")) return v.key(26);
         if (eq(cmd, "Redo")) return v.key(25);
         if (eq(cmd, "Put")) return v.key(19);
-        if (eq(cmd, "Get")) return w.getFile(v.host) catch |err| {
+        if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
             v.warning = @errorName(err);
         };
         if (eq(cmd, "Font")) w.fixed = !w.fixed;
@@ -2701,4 +2770,23 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
     try t.expectEqualStrings("xz", w.body.items);
+}
+
+test "Acme log readers track separate offsets and start with new events" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    const first = try h.create("one");
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .log } });
+    try s.fids.put(h.a, 2, .{ .node = .{ .kind = .log } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 0 }, h.io);
+    _ = try h.create("λ");
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 0 }, h.io);
+    try first.control(&h, "del");
+    try t.expectEqualStrings("2 ne", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 4 }, h.io)).data);
+    try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 2, .count = 99 }, h.io)).data);
+    try t.expectEqualStrings("w λ\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
+    try t.expectEqualStrings("1 del one\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
 }
