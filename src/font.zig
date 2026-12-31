@@ -63,11 +63,51 @@ pub const Font = struct {
     height: i32,
     ascent: i32,
     ranges: []Range,
+    pcf: ?@import("pcf.zig") = null,
+    generated: ?*@import("fontsrv.zig").Generator = null,
 
     pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
+        if (!alias(path)) return openLocal(io, gpa, path);
+        const bin = try std.process.executableDirPathAlloc(io, gpa);
+        defer gpa.free(bin);
+        return openAt(io, gpa, std.fs.path.dirname(bin) orelse ".", path);
+    }
+    fn alias(path: Str) bool {
+        for ([_]Str{ "/mnt/font/", "/lib/font/bit/", "#9/font/", "*default*" }) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) return true;
+        }
+        return false;
+    }
+    /// Resolve virtual names against a caller-supplied PLAN9 installation.
+    pub fn openAt(io: Io, gpa: Alloc, root: Str, path: Str) !Font {
+        if (std.mem.startsWith(u8, path, "/mnt/font/")) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            const generator = try @import("fontsrv.zig").Generator.open(io, a, root, path[10..]);
+            const ranges = try a.alloc(Range, generator.face.blocks.len);
+            for (ranges, generator.face.blocks) |*r, lo| r.* = .{ .low = lo, .high = lo + 31, .offset = 0, .path = "" };
+            return .{ .arena = arena, .io = io, .height = generator.size, .ascent = generator.ascent(), .ranges = ranges, .generated = generator };
+        }
+        const rel = if (std.mem.eql(u8, path, "*default*")) "fixed/unicode.9x15.font" else if (std.mem.startsWith(u8, path, "#9/font/")) path[8..] else if (std.mem.startsWith(u8, path, "/lib/font/bit/")) path[14..] else return openLocal(io, gpa, path);
+        const file = try std.fs.path.join(gpa, &.{ root, "font", rel });
+        defer gpa.free(file);
+        return openLocal(io, gpa, file);
+    }
+    pub fn openLocal(io: Io, gpa: Alloc, path: Str) !Font {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        if (std.mem.endsWith(u8, path, ".pcf") or std.mem.endsWith(u8, path, ".pcf.gz")) {
+            const pcf = try @import("pcf.zig").open(io, a, path);
+            var ranges: std.ArrayList(Range) = .empty;
+            for (0..pcf.encoding.len / 32) |i| {
+                const lo: u21 = @intCast(i * 32);
+                if (std.mem.min(u16, pcf.encoding[lo..][0..32]) != 65535)
+                    try ranges.append(a, .{ .low = lo, .high = lo + 31, .offset = 0, .path = path });
+            }
+            return .{ .io = io, .arena = arena, .pcf = pcf, .ranges = ranges.items, .height = pcf.height, .ascent = pcf.ascent };
+        }
         const descriptor = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
         var lines = std.mem.splitScalar(u8, descriptor, '\n');
         var height: i32 = 0;
@@ -115,6 +155,8 @@ pub const Font = struct {
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
         for (f.ranges) |*r| {
             if (rune < r.low or rune > r.high or r.missing) continue;
+            if (r.sub == null and f.generated != null) r.sub = try f.generated.?.block(f.arena.allocator(), r.low);
+            if (r.sub == null and f.pcf != null) r.sub = try f.pcf.?.block(f.arena.allocator(), r.low);
             if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {
                 error.FileNotFound => {
                     r.missing = true;
@@ -160,4 +202,13 @@ test "fixed Unicode subfonts, measurement and clipped rendering" {
         ink += 1;
     };
     try std.testing.expect(ink != 0);
+}
+test "read X11 9x15 when installed" {
+    const t = std.testing;
+    var f = Font.open(t.io, t.allocator, "/usr/X11R6/lib/X11/fonts/misc/9x15.pcf.gz") catch |err| if (err == error.FileNotFound) return error.SkipZigTest else return err;
+    defer f.deinit();
+    try t.expectEqual(15, f.height);
+    try t.expectEqual(9, try f.runeWidth('A'));
+    const glyph = (try f.glyphExact('A')).?;
+    try t.expect(std.mem.max(u8, glyph.image.data) > 0);
 }

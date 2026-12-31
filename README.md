@@ -99,7 +99,7 @@ are separate processes and require an installation of their own.
 | `auxpm [-mpercent] [files ...]` | Single-column troff page composition with margins, spacing and page titles. |
 | `troff2png [troff options] [files ...]` | Render a cropped manuscript page with embedded Times bitmap fonts at 144 dpi. |
 | `hget [-dhv] [-o file] [-p body] url` | HTTP downloads, form posts, redirects, proxy and file resumption |
-| `fontsrv [-s name] [-p path]` | Serve scaled bitmap and antialiased Plan 9 fonts over 9P or print a file or directory |
+| `fontsrv [-s name] [-p path]` | Serve scaled bitmap and antialiased Plan 9 and X11 PCF fonts over 9P or print a file or directory |
 | `grep [options] pattern [files ...]` | Select matching lines with Plan 9 expressions |
 | `g [options] pattern [files ...]` | Search source files with filename and line number tags |
 | `wc [-lwrbc] [file ...]` | Count lines, words, runes, malformed runes and bytes |
@@ -340,6 +340,11 @@ lasts until EOF. Without `-i`, the server runs in the foreground, posting
 `ramfs` or the service name set with `-S`. Clients share files and have
 independent file handles. Use a trusted, private namespace because the
 service accepts unauthenticated attach. Mounting and `-p` remain pending.
+
+`plan9.font.Font.openAt(io, allocator, root, path)` resolves `#9/font/`,
+`/lib/font/bit/` and `/mnt/font/` names against the given Plan 9 installation.
+For example, `/mnt/font/Fixed/19a/font` generates grayscale subfonts lazily
+without running a separate file server. Use `fontsrv -p .` to list faces.
 
 `plan9.httpd` exposes Zig HTTP server and request streams with helpers
 for parsing queries, matching content types, formatting dates, escaping
