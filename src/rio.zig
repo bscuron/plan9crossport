@@ -505,7 +505,9 @@ const Manager = struct {
             const keep_hidden = m.restarting and c.hidden;
             if (!keep_hidden and !c.visible(m.desktop)) try m.w.request(8, 0, &.{c.id}, "");
             if (m.q.dimensions(c.id) catch null) |g| {
-                const dx = @as(i32, X.half(&g, 20)) - @as(i32, c.border);
+                // Return the native border to the client's original outer
+                // origin. The next manager adopts that same origin.
+                const dx: i32 = X.half(&g, 20);
                 try m.w.request(12, 0, &.{ c.id, 19, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), c.border }, "");
             }
             if (!keep_hidden) try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");

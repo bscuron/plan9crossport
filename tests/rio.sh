@@ -45,7 +45,7 @@ listing 1 '33,34,163,164'
 id=$(cut -d' ' -f1 "$tmp/actual")
 "$nine" xshove -s 1 "$id" -5x3
 listing 1 '34,35,159,162'
-"$nine" rio -font fixed -term "xmessage -timeout 6 -name spawned hello" -virtuals 3 &
+"$nine" rio -font fixed -term "xmessage -timeout 6 -name spawned -geometry 200x130+400+160 hello" -virtuals 3 &
 manager=$!
 sleep 1
 kill -0 "$manager"
@@ -101,6 +101,17 @@ static void selectitem(Display *d,Window root,int row){
     button(d,root,0,ButtonRelease,510,120+14*(row-last));
     last=row==5 ? 4 : row; /* restoring the only hidden item shrinks the menu */
 }
+/* Manager and client use separate X connections. XSync on the sender
+ * cannot guarantee the other connection has serviced the event. */
+static int waitmap(Display *d, Window w, int state) {
+    for(int i=0;i<100;i++){
+        XWindowAttributes a;
+        if(!XGetWindowAttributes(d,w,&a)) return 0;
+        if(a.map_state==state) return 1;
+        usleep(20000);
+    }
+    return 0;
+}
 int main(int argc,char **argv) {
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
@@ -116,8 +127,6 @@ int main(int argc,char **argv) {
     }
     if(argc>1 && !strcmp(argv[1],"-new")){
         selectitem(d,root,0);
-        button(d,root,0,ButtonPress,396,156);
-        button(d,root,0,ButtonRelease,604,294);
         XSync(d,False);
         return 0;
     }
@@ -173,8 +182,7 @@ int main(int argc,char **argv) {
             XSync(d,False);
             usleep(100000);
             XWindowAttributes a;
-            XGetWindowAttributes(d,target,&a);
-            if(a.map_state!=IsUnmapped) return 4;
+            if(!waitmap(d,target,IsUnmapped)) return 4;
             Atom current=XInternAtom(d,"_NET_CURRENT_DESKTOP",False),actual;
             int format;
             unsigned long count,remaining;
@@ -187,21 +195,18 @@ int main(int argc,char **argv) {
             XSendEvent(d,root,False,ButtonPressMask,&e);
             XSync(d,False);
             usleep(100000);
-            XGetWindowAttributes(d,target,&a);
-            if(a.map_state!=IsViewable) return 5;
+            if(!waitmap(d,target,IsViewable)) return 5;
             selectitem(d,root,4);
             button(d,root,target,ButtonPress,150,80);
             button(d,root,target,ButtonRelease,150,80);
-            XGetWindowAttributes(d,target,&a);
-            if(a.map_state!=IsUnmapped) return 6;
+            if(!waitmap(d,target,IsUnmapped)) return 6;
             /* Hidden windows can be moved between virtual desktops. */
             e.xbutton.button=5;
             XSendEvent(d,root,False,ButtonPressMask,&e);
             XSync(d,False);
             usleep(100000);
             selectitem(d,root,5);
-            XGetWindowAttributes(d,target,&a);
-            if(a.map_state!=IsViewable) return 18;
+            if(!waitmap(d,target,IsViewable)) return 18;
             selectitem(d,root,4);
             button(d,root,target,ButtonPress,150,80);
             button(d,root,target,ButtonRelease,150,80);
@@ -209,11 +214,9 @@ int main(int argc,char **argv) {
             XSendEvent(d,root,False,ButtonPressMask,&e);
             XSync(d,False);
             usleep(100000);
-            XGetWindowAttributes(d,target,&a);
-            if(a.map_state!=IsUnmapped) return 19;
+            if(!waitmap(d,target,IsUnmapped)) return 19;
             selectitem(d,root,5);
-            XGetWindowAttributes(d,target,&a);
-            if(a.map_state!=IsViewable) return 7;
+            if(!waitmap(d,target,IsViewable)) return 7;
             selectitem(d,root,2);
             button(d,root,target,ButtonPress,150,80);
             button(d,root,target,ButtonRelease,200,92);
@@ -243,8 +246,6 @@ int main(int argc,char **argv) {
             XGetWindowAttributes(d,target,&a);
             if(a.x+a.border_width!=100 || a.y+a.border_width!=60) return 9;
             selectitem(d,root,0);
-            button(d,root,0,ButtonPress,396,156);
-            button(d,root,0,ButtonRelease,604,294);
             e.xkey.type=KeyPress;
             e.xkey.keycode=XKeysymToKeycode(d,'q');
             XSendEvent(d,watch,False,KeyPressMask,&e);
@@ -284,7 +285,8 @@ listing 0 '100,60,300,170'
 "$nine" rio exit
 wait "$manager"
 manager=
-listing 0 '100,60,300,170'
+# xmessage has its own one-pixel border again after rio exits.
+listing 0 '101,61,301,171'
 
 "$nine" rio -grey &
 manager=$!
