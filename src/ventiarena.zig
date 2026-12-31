@@ -278,3 +278,137 @@ test "arena trailer distinguishes unsealed, verified and corrupt input" {
     in = .fixed(&bytes);
     try t.expectError(error.ScoreMismatch, verify(t.io, t.allocator, &in, 512, 0));
 }
+
+fn units(raw: Str) !u64 {
+    if (raw.len == 0) return error.BadSize;
+    const shift: u6 = switch (std.ascii.toLower(raw[raw.len - 1])) {
+        'k' => 10,
+        'm' => 20,
+        'g' => 30,
+        't' => 40,
+        else => 0,
+    };
+    const n = try std.fmt.parseInt(u64, raw[0 .. raw.len - @intFromBool(shift != 0)], 0);
+    return std.math.mul(u64, n, @as(u64, 1) << shift);
+}
+
+const Layout = struct {
+    block: u32 = 8192,
+    arena: u64 = 512 * 1024 * 1024,
+    version: u32 = 5,
+    clear: bool = false,
+
+    fn format(l: Layout, io: Io, a: Alloc, file: Io.File, prefix: Str) !usize {
+        if (!validSize(l.block) or l.arena < 1024 * 1024 or l.arena % l.block != 0) return error.BadArenaSize;
+        if (prefix.len == 0 or prefix.len > 63) return error.BadName;
+        for (prefix) |c| if (c <= 32 or c >= 127) return error.BadName;
+        const info = try file.stat(io);
+        if (info.kind != .file) return error.ExpectedRegularFile;
+        const total = mem.alignBackward(u64, info.size, l.block);
+        const tab = mem.alignForward(u32, blank + 512, l.block);
+        const len = 512 * 1024;
+        const first = tab + len;
+        if (total < first + 1024 * 1024) return error.FileTooSmall;
+        const available = total - first;
+        const n = available / l.arena + @intFromBool(available % l.arena >= 1024 * 1024);
+        if (n == 0 or n > 31 * 1024) return error.BadArenaCount;
+        const mapping = try a.alloc(u8, len);
+        defer a.free(mapping);
+        @memset(mapping, 0);
+        var map = Io.Writer.fixed(mapping);
+        try map.print("{d}\n", .{n});
+        // Validate every range and name before modifying the file.
+        for (0..@as(usize, @intCast(n))) |i| {
+            var name_buf: Name = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{s}{d}", .{ prefix, i });
+            const lo = first + i * l.arena;
+            const hi = if (i + 1 == n) total else lo + l.arena;
+            try map.print("{s}\t{d}\t{d}\n", .{ name, lo, hi });
+        }
+        const block = try a.alloc(u8, l.block);
+        defer a.free(block);
+        if (l.clear) {
+            @memset(block, 0);
+            var pos: u64 = blank;
+            while (pos < total) : (pos += l.block) try file.writePositionalAll(io, block, pos);
+        }
+        for (0..@as(usize, @intCast(n))) |i| {
+            const lo = first + i * l.arena;
+            const hi = if (i + 1 == n) total else lo + l.arena;
+            @memset(block, 0);
+            mem.writeInt(u32, block[0..4], head_magic, .big);
+            mem.writeInt(u32, block[4..8], l.version, .big);
+            _ = try std.fmt.bufPrint(block[8..72], "{s}{d}", .{ prefix, i });
+            mem.writeInt(u32, block[72..76], l.block, .big);
+            mem.writeInt(u64, block[76..84], hi - lo, .big);
+            var magic: u32 = old_clump_magic;
+            if (l.version == 5) {
+                while (magic == old_clump_magic or magic == 0) io.random(mem.asBytes(&magic));
+                mem.writeInt(u32, block[84..88], magic, .big);
+            }
+            try file.writePositionalAll(io, block, lo);
+            mem.writeInt(u32, block[0..4], tail_magic, .big);
+            @memset(block[72..], 0);
+            if (l.version == 5) mem.writeInt(u32, block[88..92], magic, .big);
+            try file.writePositionalAll(io, block, hi - l.block);
+            @memset(block, 0);
+            try file.writePositionalAll(io, block, lo + l.block);
+        }
+        try file.writePositionalAll(io, mapping, tab);
+        @memset(block, 0);
+        mem.writeInt(u32, block[0..4], part_magic, .big);
+        mem.writeInt(u32, block[4..8], 3, .big);
+        mem.writeInt(u32, block[8..12], l.block, .big);
+        mem.writeInt(u32, block[12..16], first, .big);
+        try file.writePositionalAll(io, block[0..512], blank);
+        try file.sync(io);
+        return @intCast(n);
+    }
+};
+
+pub fn fmtArenas(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
+    var args = argv;
+    var layout = Layout{};
+    var skip = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (mem.eql(u8, arg, "--")) break;
+        for (arg[1..], 2..) |flag, end| switch (flag) {
+            '4' => layout.version = 4,
+            'Z' => skip = true,
+            'a', 'b' => {
+                const size = try units(try @import("services.zig").value(arg[end..], &args));
+                if (flag == 'a') layout.arena = size else layout.block = std.math.cast(u32, size) orelse return error.BadBlockSize;
+                break;
+            },
+            else => return error.Usage,
+        };
+    }
+    if (args.len != 2) return error.Usage;
+    layout.clear = layout.version == 4 and !skip;
+    const file = try Io.Dir.cwd().openFile(io, args[1], .{ .mode = .read_write, .follow_symlinks = false });
+    defer file.close(io);
+    const n = try layout.format(io, a, file, args[0]);
+    std.debug.print("fmtarenas {s}: {d} arenas\n", .{ args[1], n });
+    return 0;
+}
+
+test "formatting a temporary partition preserves the leading reserved area" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile(t.io, "arenas", .{ .read = true });
+    defer f.close(t.io);
+    try f.setLength(t.io, 4 * 1024 * 1024);
+    try f.writePositionalAll(t.io, "reserved", 0);
+    const layout = Layout{ .version = 4, .clear = true, .arena = 2 * 1024 * 1024 };
+    try t.expectEqual(2, try layout.format(t.io, t.allocator, f, "test"));
+    const d = Disk{ .io = t.io, .size = 4 * 1024 * 1024, .source = .{ .file = f } };
+    var leading: [8]u8 = undefined;
+    try d.read(0, &leading);
+    try t.expectEqualStrings("reserved", &leading);
+    const part = try Partition.open(t.allocator, d);
+    defer part.deinit(t.allocator);
+    try t.expectEqualStrings("test1", text(&part.arenas[1].head.name));
+}
