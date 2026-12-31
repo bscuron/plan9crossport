@@ -45,7 +45,7 @@ listing 1 '33,34,163,164'
 id=$(cut -d' ' -f1 "$tmp/actual")
 "$nine" xshove -s 1 "$id" -5x3
 listing 1 '34,35,159,162'
-"$nine" rio -virtuals 3 &
+"$nine" rio -font fixed -term "xmessage -timeout 6 -name spawned hello" -virtuals 3 &
 manager=$!
 sleep 1
 kill -0 "$manager"
@@ -59,7 +59,23 @@ cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
 #include <string.h>
 #include <unistd.h>
-int main(void) {
+static void button(Display *d, Window root,Window child,int type,int x,int y){
+    XEvent e={0};
+    e.xbutton.type=type;
+    e.xbutton.window=root;
+    e.xbutton.subwindow=child;
+    e.xbutton.button=3;
+    e.xbutton.x_root=x;
+    e.xbutton.y_root=y;
+    XSendEvent(d,root,False,type==ButtonPress ? ButtonPressMask : ButtonReleaseMask,&e);
+    XSync(d,False);
+    usleep(50000);
+}
+static void selectitem(Display *d,Window root,int row){
+    button(d,root,0,ButtonPress,510,120);
+    button(d,root,0,ButtonRelease,510,120+18*row);
+}
+int main(int argc,char **argv) {
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d),parent,*wins,watch=0,target=0;
@@ -68,6 +84,13 @@ int main(void) {
     for(int i=0;i<n;i++){
         char *name=0;
         XFetchName(d,wins[i],&name);
+        if(argc>1 && name && !strcmp(name,argv[1])){
+            selectitem(d,root,3);
+            button(d,root,wins[i],ButtonPress,450,196);
+            button(d,root,wins[i],ButtonRelease,450,196);
+            XSync(d,False);
+            return 0;
+        }
         if(name && !strcmp(name,"winwatch")) watch=wins[i];
         if(name && !strcmp(name,"alpha")) target=wins[i];
         if(name) XFree(name);
@@ -107,6 +130,29 @@ int main(void) {
             usleep(100000);
             XGetWindowAttributes(d,target,&a);
             if(a.map_state!=IsViewable) return 5;
+            selectitem(d,root,4);
+            button(d,root,target,ButtonPress,150,80);
+            button(d,root,target,ButtonRelease,150,80);
+            XGetWindowAttributes(d,target,&a);
+            if(a.map_state!=IsUnmapped) return 6;
+            selectitem(d,root,5);
+            XGetWindowAttributes(d,target,&a);
+            if(a.map_state!=IsViewable) return 7;
+            selectitem(d,root,2);
+            button(d,root,target,ButtonPress,150,80);
+            button(d,root,target,ButtonRelease,200,92);
+            XGetWindowAttributes(d,target,&a);
+            if(a.x+a.border_width!=150 || a.y+a.border_width!=72) return 8;
+            selectitem(d,root,1);
+            button(d,root,target,ButtonPress,180,90);
+            button(d,root,target,ButtonRelease,180,90);
+            button(d,root,0,ButtonPress,96,56);
+            button(d,root,0,ButtonRelease,296,166);
+            XGetWindowAttributes(d,target,&a);
+            if(a.x+a.border_width!=100 || a.y+a.border_width!=60) return 9;
+            selectitem(d,root,0);
+            button(d,root,0,ButtonPress,396,156);
+            button(d,root,0,ButtonRelease,596,286);
             e.xkey.type=KeyPress;
             e.xkey.keycode=XKeysymToKeycode(d,'q');
             XSendEvent(d,watch,False,KeyPressMask,&e);
@@ -127,6 +173,11 @@ listing 0 'winwatch .*Plan9'
 "$tmp/probe"
 wait "$watch"
 watch=
+sleep 1
+listing 0 "400,160,600,290 .*spawned"
+"$tmp/probe" spawned
+sleep 1
+if "$nine" xshove | grep -q spawned; then exit 1; fi
 "$nine" rio restart
 sleep 1
 kill -0 "$manager"

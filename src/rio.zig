@@ -2,6 +2,9 @@
 // See LICENSE.rio. Keep clients directly under the root, using their own
 // borders so they survive a lost manager connection without reparenting.
 const std = @import("std");
+const Menu = @import("riomenu.zig").Menu;
+const Action = @import("riomenu.zig").Action;
+const Point = @import("draw.zig").Point;
 const X = @import("xclient.zig");
 const Window = @import("xwindow.zig");
 const Str = []const u8;
@@ -44,6 +47,132 @@ const Manager = struct {
     desktop: u8 = 0,
     count: u8,
     grey: bool,
+    menu: Menu,
+    term: ?Str,
+    pending: ?Action = null,
+    target: u32 = 0,
+    drag: ?Point = null,
+    new_rect: ?X.Rect = null,
+    fn popup(m: *Manager, button: u8, p: Point) !void {
+        m.menu.start(button, m.count);
+        if (button == 3) {
+            var i = m.clients.items.len;
+            while (i > 0) {
+                i -= 1;
+                const c = m.clients.items[i];
+                if (!c.hidden or c.desktop != m.desktop) continue;
+                const label = m.q.property(c.id, 39) catch continue;
+                m.menu.add(if (label.len > 0) std.mem.sliceTo(label, 0) else "unnamed", .restore, c.id);
+            }
+        }
+        try m.menu.open(p.x, p.y);
+    }
+    fn terminal(m: *Manager, r: X.Rect) !void {
+        const io = m.w.io;
+        const a = m.q.a;
+        if (m.term) |command| {
+            _ = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", command } });
+        } else {
+            const path = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "9term" });
+            const size = try std.fmt.allocPrint(a, "{d}x{d}", .{ r.width, r.height });
+            _ = std.process.spawn(io, .{ .argv = &.{ path, "-w", "-W", size } }) catch try std.process.spawn(io, .{ .argv = &.{ "xterm", "-ut" } });
+        }
+        m.new_rect = r;
+    }
+    fn closeClient(m: *Manager, id: u32) !void {
+        var protocols = try m.q.property(id, m.atoms.protocols);
+        while (protocols.len >= 4) : (protocols = protocols[4..]) {
+            if (X.word(protocols, 0) == m.atoms.delete) {
+                try m.w.request(25, 0, &.{ id, 0, 33 | (32 << 8), id, m.atoms.protocols, m.atoms.delete, 0, 0, 0, 0 }, "");
+                return;
+            }
+        }
+        try m.w.request(4, 0, &.{id}, "");
+    }
+    fn cancel(m: *Manager) !void {
+        try m.w.request(27, 0, &.{0}, "");
+        m.pending = null;
+        m.drag = null;
+        m.target = 0;
+    }
+    fn release(m: *Manager, button: u8, p: Point) !void {
+        if (m.menu.n != 0) {
+            const item = try m.menu.release(button, p.x, p.y) orelse return;
+            switch (item.action) {
+                .desktop => try m.changeDesktop(@intCast(item.id)),
+                .restore => if (m.find(item.id)) |i| try m.activate(i),
+                else => {
+                    m.pending = item.action;
+                    m.target = 0;
+                    // Subsequent presses over clients must come to the manager.
+                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, 0, 0 }, "");
+                },
+            }
+            return;
+        }
+        const action = m.pending orelse return;
+        const from = m.drag orelse return;
+        if (action == .reshape and m.target == 0) return;
+        const id = m.target;
+        try m.cancel();
+        if (button != 3) return;
+        switch (action) {
+            .new, .reshape => {
+                const r = X.Rect{ .x = @min(from.x, p.x), .y = @min(from.y, p.y), .width = @intCast(@abs(from.x - p.x)), .height = @intCast(@abs(from.y - p.y)) };
+                if (r.width < 32 or r.height < 24) return;
+                if (action == .new) {
+                    m.terminal(r) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)});
+                } else {
+                    try r.configure(m.w, id);
+                    try m.focus(id, true);
+                }
+            },
+            .move => {
+                const g = try m.q.dimensions(id);
+                try m.w.request(12, 0, &.{ id, 3, @bitCast(X.signed(&g, 12) + p.x - from.x), @bitCast(X.signed(&g, 14) + p.y - from.y) }, "");
+                try m.focus(id, true);
+            },
+            else => {},
+        }
+    }
+    fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point) !void {
+        if (m.pending) |action| {
+            if (button != 3) return m.cancel();
+            if (action == .new or (action == .reshape and m.target != 0)) {
+                m.drag = p;
+                return;
+            }
+            const i = m.find(if (target == m.w.root) child else target) orelse return m.cancel();
+            const id = m.clients.items[i].id;
+            switch (action) {
+                .move => {
+                    m.drag = p;
+                    m.target = id;
+                },
+                .reshape => {
+                    m.target = id;
+                },
+                .delete => {
+                    try m.cancel();
+                    try m.closeClient(id);
+                },
+                .hide => {
+                    try m.cancel();
+                    try m.hide(i);
+                },
+                else => try m.cancel(),
+            }
+        } else if (button == 1) {
+            if (m.find(target)) |i| try m.activate(i);
+            try m.w.request(35, 2, &.{0}, "");
+        } else if (target == m.w.root) {
+            if (button == 4 or button == 5) {
+                try m.changeDesktop((m.desktop + if (button == 4) m.count - 1 else @as(u8, 1)) % m.count);
+            } else if (button == 3 or (button == 2 and m.count > 1)) {
+                try m.popup(button, p);
+            }
+        }
+    }
     fn find(m: *Manager, id: u32) ?usize {
         for (m.clients.items, 0..) |c, i| if (c.id == id) return i;
         return null;
@@ -112,6 +241,10 @@ const Manager = struct {
         const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else 4;
         const dx = @as(i32, border) - @as(i32, @intCast(thickness));
         try m.w.request(12, 0, &.{ id, 19, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), thickness }, "");
+        if (!already) if (m.new_rect) |rect| {
+            try rect.configure(m.w, id);
+            m.new_rect = null;
+        };
         try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border });
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
         try m.focus(id, !already);
@@ -175,13 +308,13 @@ const Manager = struct {
     fn event(m: *Manager, msg: Str) !?Result {
         const id = X.word(msg, 8);
         switch (msg[0] & 127) {
-            4 => {
-                const target = X.word(msg, 12);
-                if (msg[1] == 1) {
-                    if (m.find(target)) |i| try m.activate(i);
-                    try m.w.request(35, 2, &.{0}, "");
-                } else if (target == m.w.root and (msg[1] == 4 or msg[1] == 5)) {
-                    try m.changeDesktop((m.desktop + if (msg[1] == 4) m.count - 1 else @as(u8, 1)) % m.count);
+            1 => if (msg[1] != 0) try m.cancel(),
+            4, 5, 6 => {
+                const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
+                switch (msg[0] & 127) {
+                    4 => try m.press(msg[1], X.word(msg, 12), X.word(msg, 16), p),
+                    5 => try m.release(msg[1], p),
+                    else => if (m.menu.n != 0) try m.menu.motion(p.x, p.y),
                 }
             },
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
@@ -220,6 +353,12 @@ const Manager = struct {
         while (true) {
             _ = arena.reset(.retain_capacity);
             try w.output.interface.flush();
+            var status: i32 = 0;
+            while (true) {
+                const child = std.posix.system.waitpid(-1, &status, std.posix.W.NOHANG);
+                if (std.posix.errno(child) != .SUCCESS or child == 0) break;
+            }
+            if (!try w.waitEvent(1000)) continue;
             var msg: X.Message = undefined;
             try w.input.interface.readSliceAll(&msg);
             if (m.event(&msg) catch |err| switch (err) {
@@ -232,6 +371,8 @@ const Manager = struct {
 pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
     var count: u8 = 1;
     var grey = false;
+    var term: ?Str = null;
+    var font: Str = "fixed";
     var action: ?Result = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -239,6 +380,10 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         if (eq(arg, "-version")) {
             std.debug.print("rio version 1.0, Copyright (c) 1994-1996 David Hogan, (c) 2004 Russ Cox\n", .{});
             return 0;
+        } else if (eq(arg, "-term") or eq(arg, "-font")) {
+            i += 1;
+            if (i == args.len) return error.Usage;
+            if (eq(arg, "-font")) font = args[i] else term = args[i];
         } else if (eq(arg, "-virtuals")) {
             i += 1;
             if (i >= args.len) return error.Usage;
@@ -267,7 +412,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
         var w: Window = undefined;
         try w.openHidden(io, a, env);
         defer w.close();
-        var manager = Manager{ .a = a, .w = &w, .q = q, .atoms = atoms, .count = count, .grey = grey };
+        var manager = Manager{ .a = a, .w = &w, .q = q, .atoms = atoms, .count = count, .grey = grey, .term = term, .menu = try Menu.init(&w, font) };
         if (try manager.loop(&arena) == .exit) return 0;
     }
 }
