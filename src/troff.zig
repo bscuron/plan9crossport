@@ -266,6 +266,7 @@ const Formatter = struct {
     no_break: bool = false,
     inner_gap: i64 = 0,
     manual_pages: bool = false,
+    manual_title: Str = "",
     manual_start: bool = true,
     manual_left: i64 = 50,
     patterns: @import("troff/hyphen.zig") = .{},
@@ -273,6 +274,7 @@ const Formatter = struct {
     spacing: i64 = 120,
     length: i64 = 4680,
     title_length: i64 = 4680,
+    justify_from_end: bool = false,
     indent: i64 = 0,
     prior_indent: i64 = 0,
     underline: i64 = 0,
@@ -508,6 +510,26 @@ const Formatter = struct {
     }
 
     fn fire(f: *Formatter, key: Str) anyerror!void {
+        // tmac.an runs its header and footer in a separate environment.
+        if (f.manual_title.len != 0 and (eq(key, "}H") or eq(key, "}F"))) {
+            const style = f.style;
+            const spacing = f.spacing;
+            defer f.style = style;
+            defer f.spacing = spacing;
+            f.style = .{ .size = 9 };
+            f.spacing = 110;
+            if (eq(key, "}H")) {
+                f.d.y = 3 * f.spacing;
+                try f.title(f.manual_title);
+                f.d.y += 3 * f.spacing;
+                f.no_space = true;
+            } else {
+                f.d.y = f.d.page_len - 3 * f.spacing;
+                try f.title("||%||");
+                f.d.y = f.d.page_len;
+            }
+            return;
+        }
         const body = f.macros.get(key) orelse return;
         if (f.trap_depth >= 32) return error.MacroRecursion;
         f.trap_depth += 1;
@@ -609,6 +631,7 @@ const Formatter = struct {
         }
         var left = f.temp orelse f.indent;
         const extra = @max(0, f.length - left - f.position);
+        f.justify_from_end = justify and !f.justify_from_end;
         if (f.center > 0 or f.adjust == .center) left += @divTrunc(extra, 2) else if (f.adjust == .right) left += extra else if (justify and f.adjust == .both) {
             var count: i64 = 0;
             for (f.line.items) |g| if (g.word) {
@@ -616,8 +639,11 @@ const Formatter = struct {
             };
             if (count > 0) {
                 var rem = @rem(extra, count);
+                var remaining = count;
                 for (f.line.items) |*g| if (g.word) {
-                    const bonus = rem > 0;
+                    // Plan 9 alternates the end receiving the leftover units.
+                    const bonus = if (f.justify_from_end) rem >= remaining else rem > 0;
+                    remaining -= 1;
                     g.gap += @divTrunc(extra, count) + @as(i64, @intFromBool(bonus));
                     if (bonus) rem -= 1;
                 };
@@ -1245,6 +1271,7 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     try f.init();
     try f.strings.put(a, "9", root);
     if (mode == .device) {
+        f.manual_title = page.device_title;
         const macro = try std.fs.path.join(a, &.{ root, "tmac", "tmac.an" });
         const definitions = Io.Dir.cwd().readFileAlloc(io, macro, a, .limited(1024 * 1024)) catch "";
         var lines = std.mem.splitScalar(u8, definitions, '\n');
