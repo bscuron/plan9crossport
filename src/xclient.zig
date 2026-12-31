@@ -70,8 +70,11 @@ pub const Query = struct {
     pub fn attributes(q: Query, id: u32) !Message {
         return (try q.ask(3, &.{id}, "")).msg;
     }
+    pub fn dimensions(q: Query, id: u32) !Message {
+        return (try q.ask(14, &.{id}, "")).msg;
+    }
     pub fn geometry(q: Query, id: u32) !Rect {
-        const g = (try q.ask(14, &.{id}, "")).msg;
+        const g = try q.dimensions(id);
         const t = (try q.ask(40, &.{ id, q.w.root, 0 }, "")).msg;
         return .{ .x = signed(&t, 12), .y = signed(&t, 14), .width = half(&g, 16), .height = half(&g, 18) };
     }

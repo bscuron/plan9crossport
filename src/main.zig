@@ -293,6 +293,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .snarfer => return @import("snarfer.zig").run(io, alloc, env, args, out),
         .xshove => return @import("xshove.zig").run(io, alloc, env, args, out),
         .winwatch => return @import("winwatch.zig").run(io, alloc, env, args),
+        .rio => return @import("rio.zig").run(io, alloc, env, args),
         .win => return @import("win.zig").run(io, alloc, env, self, user, args),
         .@"9term" => return @import("term.zig").run(io, alloc, env, self, args),
         .paint => return @import("paint.zig").run(io, alloc, env, args),
