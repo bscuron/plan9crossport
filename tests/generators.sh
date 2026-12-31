@@ -72,3 +72,46 @@ if test -n "${PLAN9:-}" && test -x "$PLAN9/bin/yacc"; then
         fi
     done
 fi
+
+# Trailing context counts towards longest match but is returned to input.
+cat >scanner.l <<'LEX'
+D [0-9]
+%%
+[a-z]+/{D}+  { printf("name(%s)",yytext); }
+{D}+         { printf("num(%s)",yytext); }
+(x|y)+/(a|b)+  { printf("xy(%s)",yytext); }
+.            ECHO;
+%%
+int yywrap(void) { return 1; }
+int main(void){ yyin=stdin; yyout=stdout; return yylex(); }
+LEX
+"$bin/9" lex scanner.l
+cc -std=c99 lex.yy.c -o scanner
+printf 'abc123 456 xyxabab abc0\n' | ./scanner >actual
+printf 'name(abc)num(123) num(456) xy(xyx)abab name(abc)num(0)\n' >expected
+cmp expected actual
+if test -n "${PLAN9:-}" && test -x "$PLAN9/bin/lex"; then
+    "$PLAN9/bin/lex" -t <scanner.l >copy.c
+    cc -std=c99 copy.c -o scanner
+    printf 'abc123 456 xyxabab abc0\n' | ./scanner >expected
+    cmp expected actual
+fi
+
+# REJECT tries same-length alternatives first, then shorter matches.
+cat >scanner.l <<'LEX'
+%%
+^ab/c+    { printf("head(%s)", yytext); REJECT; }
+abc+      { printf("full(%s)", yytext); REJECT; }
+ab[c]+    { printf("next(%s)", yytext); REJECT; }
+ab        { printf("short(%s)", yytext); }
+a+/a+     { printf("cut(%s)", yytext); }
+z         { printf("bad(%s)", yytext); REJECT; }
+.         ECHO;
+%%
+int main(void){ return yylex(); }
+LEX
+"$bin/lex" -t <scanner.l >lex.yy.c
+cc -std=c99 lex.yy.c -o scanner
+printf 'abcc aaaa z\nabc\n' | ./scanner >actual
+printf 'head(ab)full(abcc)next(abcc)head(ab)full(abc)next(abc)short(ab)cc cut(aaa)a bad(z)z\nhead(ab)full(abc)next(abc)short(ab)c\n' >expected
+cmp expected actual
