@@ -48,3 +48,18 @@ Index now lists only view 2 after cloning and omits text after the first
 newline in a tag. Open log, create 265 windows with walks to new/ctl,
 then read log. Both editors return the first new record. The old ring
 buffer returned a read error.
+
+FS-36 and FS-38. Walk two fids to 1/rdsel. The reference rejected the
+second concurrent open with `already in use`. The port allowed both.
+A test now checks that another client can open the file after the first
+clunks its fid. Walking a missing name returned `file does not exist` and
+walking 1/bad returned one qid on both servers, so those paths were left
+unchanged.
+
+FS-18 (partial). Run Mail against two fabricated numbered messages
+served by ramfs on a private display. The original lists 2 then 1.
+Button 3 on 2/ opens the message and button 2 on Reply opens a clean
+draft with an Include line. The port lacked Mail and added Get to
+9P window labels ending in a slash. tests/acme-mail.py checks the
+captured tags and bodies with a local upas/fs fixture. No delivery is
+attempted. Post, mailbox changes, plumbing and multipart UI remain open.

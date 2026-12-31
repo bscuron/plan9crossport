@@ -47,6 +47,7 @@ read_equals(){
 }
 retry read_equals rdsel β
 read_equals body αβγ
+"$bin/9p" read "acme/$id/tag" | grep -qF "| Get Put Look "
 printf edited | "$bin/9p" write "acme/$id/body"
 "$bin/plumb" -d netfileedit -a 'addr=#0,#1' /n/local/message
 retry read_equals rdsel α

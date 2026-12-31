@@ -101,7 +101,10 @@ const App = struct {
         errdefer w.close(app.io);
         errdefer w.ctl("delete\n") catch {};
         try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{file.name}));
-        try w.write("tag", "Get ");
+        // Opening event suppresses Acme's generated file menu. Keep the
+        // remote operations available even when this buffer is clean.
+        try w.ctl("cleartag\n");
+        try w.write("tag", " Get Put Look ");
         if (file.body.len != 0) try w.write("body", file.body);
         try w.ctl("clean\n");
         try select(w, if (target.addr.len == 0) "#0" else target.addr);

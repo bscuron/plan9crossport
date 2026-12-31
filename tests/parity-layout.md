@@ -27,7 +27,7 @@ A second VIS-17 check opened 20 files at 800×600 in one column.
 Both 9P indexes contained 20 files, but the reference showed 20 tags
 while Zig stopped at 16. The layout workspace now grows with the window
 list. A test checks every tag pixel, position and mouse target. Columns
-still have an eight-column limit and a short display still needs room
+have a ten-column limit and a short display still needs room
 for the requested tags and one body line.
 
 For VIS-21 and VIS-22 the reference split a 50-line file into three
@@ -64,3 +64,18 @@ with "needle" every 100 lines, three successive right clicks on the
 word put the pointer at (20,196), (20,196) and (20,61) and the thumb
 at y=298, 571 and 50 on both builds. Added this regression check and
 the VIS-13 console sequence to `acme-layout.py`.
+
+VIS-05 and VIS-07 already matched for a two-column drag from (485,22)
+to (577,22), followed by middle-clicking Del in the only file's body.
+Both retained the old divider until release, then warped to (585,24).
+Both showed white in the empty column and returned an empty 9P index.
+A separate VIS-07 regression surfaced with ten columns from a dump.
+Dragging the last square to (65,22) crashed Zig because its remapping
+table had eight slots. The reference placed it in the second position
+with the pointer at (71,24). Both builds now pass these checks.
+
+VIS-15 reproduced with XFixes during that same column drag. The reference
+had 220 visible pixels in a 16×16 box relative to a (7,7) hotspot. Zig
+had 880 pixels and a (15,15) hotspot. The X11 test checks every visible
+pixel during the drag. VIS-11 and VIS-12 are labeled ADDED and no
+port-specific action or prompt was removed in these layout fixes.

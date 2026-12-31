@@ -110,3 +110,31 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   now covered by a reversed-range unit case. Direct writes to `addr`
   still reject trailing junk and, for safe slicing, reversed ranges.
   Upstream accepted a direct write of `3,1`.
+- **MOUSE-14, KEY-21, KEY-22, FS-14** Used private Xvfb sessions and a
+  temporary namespace with two explicit rules. Messages from Acme went
+  to a capture reader, other text went to `edit`. No programs were
+  launched by the rules. Upstream, clicking the second rune in
+  `αb!c, xx` sent the six bytes of `αb!c,` with `click=1` and the file's
+  directory. A selected `b!c` had no click attribute. Sending a file
+  with `addr=2` selected its second line. Two `plumb -i` messages gave
+  clean windows named `show` (via `filename`) and `Untitled-1`. `B bee`
+  opened the local file. Before this change the port sent no message
+  and the plumber reported no reader. Both the upstream and Zig
+  plumbers now give the matching results with graphical Zig Acme.
+  Exiting the port with the reader still subscribed returned status 0.
+  Offscreen 9P-only Acme remains unsubscribed. Synthetic 9P look
+  replies stay local so they cannot invoke programs via plumbing.
+- **MOUSE-12** Append `word` to a file tag, hold its event file open,
+  and click after the tag at x=485, 515 and 725. Upstream emitted
+  `Mx48 48` or `Ml48 48` and the corresponding expansion `44 48` for
+  `word`. The port previously emitted nothing. All six now match.
+- **MOUSE-15** Covered by the visible and distant lookups for KEY-27
+  through KEY-29 and failed lookup checks for KEY-26 and KEY-32.
+- **MOUSE-21** With 1,000 lines of ten runes each and a body starting
+  at y=50, button 2 at x=6 and y=285, 400 and 579 yielded first lines
+  425, 635 and 962 in both editors. No rounding change was necessary.
+  Buttons 2 and 3 at x=12 and x=15 generated the same second-line
+  text events as x=16 in both. The wheel differed. Down at x=6, 12,
+  15, 16 and 11 showed lines 0, 1, 2, 3 and 3 upstream and 0, 0, 0,
+  1 and 1 in the port. Including the four-pixel gap in the text target
+  now gives the upstream sequence.
