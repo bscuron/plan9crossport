@@ -1,0 +1,390 @@
+const std = @import("std");
+const Io = std.Io;
+const Alloc = std.mem.Allocator;
+const Str = []const u8;
+const re = @import("regexp.zig");
+const Range = re.Span;
+const Args = []const [:0]const u8;
+fn span(start: usize, end: usize) Range {
+    return .{ .start = start, .end = end };
+}
+fn next(s: Str, i: usize) usize {
+    return if (i >= s.len) s.len + 1 else i + @import("utf.zig").decode(s[i..]).?.width;
+}
+fn runeCount(s: Str) usize {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < s.len) : (i = next(s, i)) n += 1;
+    return n;
+}
+fn endLine(s: Str, i: usize) usize {
+    return if (std.mem.indexOfScalar(u8, s[i..], '\n')) |n| i + n + 1 else s.len;
+}
+const Parser = struct {
+    s: Str,
+    fn peek(p: Parser) u8 {
+        return if (p.s.len == 0) 0 else p.s[0];
+    }
+    fn take(p: *Parser) u8 {
+        const ch = p.peek();
+        if (p.s.len != 0) p.s = p.s[1..];
+        return ch;
+    }
+    fn skip(p: *Parser) void {
+        p.s = std.mem.trimStart(u8, p.s, " \t");
+    }
+    fn num(p: *Parser, default: usize) !usize {
+        if (!std.ascii.isDigit(p.peek())) return default;
+        var n: usize = 0;
+        while (std.ascii.isDigit(p.peek())) n = try std.math.add(usize, try std.math.mul(usize, n, 10), p.take() - '0');
+        return n;
+    }
+    fn field(p: *Parser, a: Alloc, delim: u8, kind: enum { pattern, text, replace }) !Str {
+        if (delim == 0) return error.Delimiter;
+        var buf = Io.Writer.Allocating.init(a);
+        while (p.s.len > 0) {
+            const ch = p.take();
+            if (ch == delim) break;
+            if (ch == '\\' and p.s.len != 0) {
+                const c = p.take();
+                if (c == 'n') {
+                    try buf.writer.writeByte('\n');
+                    continue;
+                }
+                if (c != delim and !(kind == .text and c == '\\')) try buf.writer.writeByte('\\');
+                try buf.writer.writeByte(c);
+            } else try buf.writer.writeByte(ch);
+        }
+        return buf.written();
+    }
+};
+
+const Change = struct { range: Range, text: Str };
+const Editor = struct {
+    a: Alloc,
+    out: *Io.Writer,
+    text: Str,
+    dot: Range,
+    mark: Range = span(0, 0),
+    last: Str = "",
+    changes: std.ArrayList(Change) = .empty,
+    history: std.ArrayList(struct { text: Str, dot: Range }) = .empty,
+    quiet: bool = true,
+    substitution: ?Range = null,
+    scratch: Alloc = std.heap.page_allocator,
+    fn regex(e: *Editor, p: *Parser, delim: u8) !re.Regex {
+        const pat = try p.field(e.a, delim, .pattern);
+        if (pat.len != 0) e.last = pat;
+        if (e.last.len == 0) return error.NoPattern;
+        return re.compile(e.scratch, e.last, .{});
+    }
+    fn line(e: *Editor, start: usize, n: usize) !Range {
+        var pos = start;
+        if (n == 0) return span(pos, pos);
+        for (1..n) |_| {
+            if (pos >= e.text.len) return error.Address;
+            pos = endLine(e.text, pos);
+        }
+        if (pos >= e.text.len) return error.Address;
+        return span(pos, endLine(e.text, pos));
+    }
+    fn simple(e: *Editor, p: *Parser, dot: Range) !?Range {
+        p.skip();
+        var d: Range = switch (p.peek()) {
+            '.' => blk: {
+                _ = p.take();
+                break :blk dot;
+            },
+            '\'' => blk: {
+                _ = p.take();
+                break :blk e.mark;
+            },
+            '$' => blk: {
+                _ = p.take();
+                break :blk span(e.text.len, e.text.len);
+            },
+            '#' => blk: {
+                _ = p.take();
+                var i: usize = 0;
+                for (0..try p.num(1)) |_| {
+                    if (i >= e.text.len) return error.Address;
+                    i = next(e.text, i);
+                }
+                break :blk span(i, i);
+            },
+            '0'...'9' => try e.line(0, try p.num(0)),
+            '+', '-' => dot,
+            '/' => blk: {
+                var r = try e.regex(p, p.take());
+                defer r.deinit();
+                const m = try r.find(e.text, dot.end) orelse try r.find(e.text, 0) orelse return error.Search;
+                break :blk m.groups[0].?;
+            },
+            else => return null,
+        };
+        while (true) {
+            p.skip();
+            if (p.peek() != '+' and p.peek() != '-') break;
+            const positive = p.take() == '+';
+            if (p.peek() == '#') {
+                _ = p.take();
+                var pos = if (positive) d.end else d.start;
+                for (0..try p.num(1)) |_| {
+                    if (positive) {
+                        if (pos >= e.text.len) return error.Address;
+                        pos = next(e.text, pos);
+                    } else {
+                        if (pos == 0) return error.Address;
+                        pos -= 1;
+                        while (pos > 0 and e.text[pos] & 0xc0 == 0x80) pos -= 1;
+                    }
+                }
+                d = span(pos, pos);
+            } else {
+                const n = try p.num(1);
+                if (positive) {
+                    const from = if (d.end != 0 and e.text[d.end - 1] != '\n') endLine(e.text, d.end) else d.end;
+                    d = try e.line(from, n);
+                } else {
+                    const count = std.mem.countScalar(u8, e.text[0..d.start], '\n');
+                    if (n > count + 1) return error.Address;
+                    d = try e.line(0, count + 1 - n);
+                }
+            }
+        }
+        return d;
+    }
+    fn address(e: *Editor, p: *Parser, dot: Range) !?Range {
+        const left = try e.simple(p, dot);
+        if (p.peek() != ',' and p.peek() != ';') return left;
+        const lhs = left orelse span(0, 0);
+        const relative = p.take() == ';';
+        const right = try e.simple(p, if (relative) lhs else dot) orelse span(e.text.len, e.text.len);
+        if (right.end < lhs.start) return error.Address;
+        return span(lhs.start, right.end);
+    }
+    fn change(e: *Editor, d: Range, s: Str) !void {
+        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) return error.Order;
+        try e.changes.append(e.a, .{ .range = d, .text = s });
+    }
+    fn apply(e: *Editor, old: Range) !void {
+        var result = Io.Writer.Allocating.init(e.a);
+        var pos: usize = 0;
+        var substart: ?usize = null;
+        for (e.changes.items) |edit| {
+            try result.writer.writeAll(e.text[pos..edit.range.start]);
+            const start = result.written().len;
+            if (e.substitution) |sub| {
+                if (edit.range.start >= sub.start and substart == null) substart = start - (edit.range.start - sub.start);
+            }
+            try result.writer.writeAll(edit.text);
+            e.dot = span(start, result.written().len);
+            pos = edit.range.end;
+        }
+        if (substart) |start| e.dot = span(start, result.written().len + (e.substitution.?.end - pos));
+        try result.writer.writeAll(e.text[pos..]);
+        try e.history.append(e.a, .{ .text = e.text, .dot = old });
+        e.text = result.written();
+        e.mark = span(@min(e.text.len, e.mark.start), @min(e.text.len, e.mark.end));
+    }
+    fn execute(e: *Editor, script: Str, initial: Range, depth: usize) anyerror!void {
+        if (depth > 64) return error.Nesting;
+        var p = Parser{ .s = script };
+        const addr = try e.address(&p, initial);
+        p.skip();
+        const cmd = p.take();
+        p.skip();
+        const d = addr orelse initial;
+        const s = e.text[d.start..d.end];
+        e.dot = d;
+        switch (cmd) {
+            0, 'p' => try e.out.writeAll(s),
+            'k' => e.mark = d,
+            'd' => try e.change(d, ""),
+            'a', 'i', 'c' => {
+                const value = try p.field(e.a, p.take(), .text);
+                try e.change(if (cmd == 'a') span(d.end, d.end) else if (cmd == 'i') span(d.start, d.start) else d, value);
+            },
+            'm', 't' => {
+                const to = (try e.address(&p, d) orelse return error.Address).end;
+                if (cmd == 'm' and to > d.start) try e.change(d, "");
+                try e.change(span(to, to), s);
+                if (cmd == 'm' and to <= d.start) try e.change(d, "");
+            },
+            '=' => {
+                if (e.quiet) return;
+                if (p.peek() != '#') {
+                    const first = std.mem.countScalar(u8, e.text[0..d.start], '\n') + 1;
+                    const last = first + std.mem.countScalar(u8, s, '\n') - @as(usize, @intFromBool(std.mem.endsWith(u8, s, "\n")));
+                    std.debug.print("{d}", .{first});
+                    if (last > first) std.debug.print(",{d}", .{last});
+                    std.debug.print("; ", .{});
+                }
+                const start = runeCount(e.text[0..d.start]);
+                std.debug.print("#{d}", .{start});
+                if (s.len != 0) std.debug.print(",#{d}", .{start + runeCount(s)});
+                std.debug.print("\n", .{});
+            },
+            'u' => {
+                if (depth != 0) return error.Command;
+                for (0..try p.num(1)) |_| {
+                    const prev = e.history.pop() orelse break;
+                    e.text = prev.text;
+                    e.dot = prev.dot;
+                    e.mark = span(0, 0);
+                }
+            },
+            'g', 'v', 'x', 'y', 's' => {
+                if (cmd == 'x' and (p.peek() == 0 or script[script.len - p.s.len - 1] == ' ' or script[script.len - p.s.len - 1] == '\t')) {
+                    var pos = d.start;
+                    while (pos < d.end) {
+                        const stop = @min(d.end, endLine(e.text, pos));
+                        try e.execute(p.s, span(pos, stop), depth + 1);
+                        pos = stop;
+                    }
+                    return;
+                }
+                const nth = if (cmd == 's') try p.num(1) else 1;
+                const delim = p.take();
+                var r = try e.regex(&p, delim);
+                defer r.deinit();
+                if (cmd == 'g' or cmd == 'v') {
+                    if ((try r.find(s, 0) != null) == (cmd == 'g')) try e.execute(p.s, d, depth + 1);
+                    return;
+                }
+                const replacement = if (cmd == 's') try p.field(e.a, delim, .replace) else "";
+                var pos: usize = 0;
+                var prev: usize = 0;
+                var n: usize = 0;
+                while (pos <= s.len) {
+                    const m = try r.find(s, pos) orelse break;
+                    const h = m.groups[0].?;
+                    if (h.start == s.len) break;
+                    pos = if (h.start == h.end) next(s, h.end) else h.end;
+                    if (h.start == h.end and prev == h.end and n > 0) continue;
+                    n += 1;
+                    const hit = span(d.start + h.start, d.start + h.end);
+                    if (cmd == 's') {
+                        if (n >= nth) {
+                            var value = Io.Writer.Allocating.init(e.a);
+                            try m.substitute(s, replacement, &value.writer);
+                            try e.change(hit, value.written());
+                            if (p.peek() != 'g') break;
+                        }
+                    } else try e.execute(p.s, if (cmd == 'x') hit else span(d.start + prev, hit.start), depth + 1);
+                    prev = h.end;
+                }
+                if (cmd == 'y') try e.execute(p.s, span(d.start + prev, d.end), depth + 1);
+                if (cmd == 's' and n >= nth) e.substitution = d;
+                if (cmd == 's' and n < nth and depth == 0) return error.Substitution;
+            },
+            else => return error.Command,
+        }
+    }
+    fn command(e: *Editor, script: Str) !void {
+        const old = e.dot;
+        e.changes.clearRetainingCapacity();
+        e.substitution = null;
+        try e.execute(script, old, 0);
+        if (e.changes.items.len != 0) try e.apply(old);
+    }
+};
+
+fn usage() u8 {
+    std.debug.print("usage: ssam [-n] [-e script] [-f sfile] [ file ... ]\n", .{});
+    return 1;
+}
+pub fn run(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer, stream: bool) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var args = argv;
+    var print = stream;
+    var expression: ?Str = null;
+    var script = Io.Writer.Allocating.init(a);
+    if (stream) {
+        while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+            const flag = args[0];
+            args = args[1..];
+            if (std.mem.eql(u8, flag, "--")) break;
+            if (std.mem.eql(u8, flag, "-n")) {
+                print = false;
+                continue;
+            }
+            if (flag[1] != 'e' and flag[1] != 'f') return usage();
+            const value: Str = if (flag.len > 2) flag[2..] else blk: {
+                if (args.len == 0) return usage();
+                const value = args[0];
+                args = args[1..];
+                break :blk value;
+            };
+            if (flag[1] == 'e') expression = value else try script.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited));
+        }
+        if (expression == null and script.written().len == 0) {
+            if (args.len == 0) return usage();
+            expression = args[0];
+            args = args[1..];
+        }
+        if (expression) |expr| try script.writer.print("{s}\n", .{expr});
+    } else {
+        if (args.len == 0 or !std.mem.eql(u8, args[0], "-d")) {
+            std.debug.print("sam: graphical terminal unavailable\n", .{});
+            return 1;
+        }
+        args = args[1..];
+    }
+    var input = Io.Writer.Allocating.init(a);
+    var buf: [8192]u8 = undefined;
+    var reader = Io.File.stdin().readerStreaming(io, &buf);
+    if (stream and args.len == 0) _ = try reader.interface.streamRemaining(&input.writer);
+    for (args) |file| {
+        try input.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited));
+        if (!stream) break;
+    }
+    const name: Str = if (args.len != 0) args[0] else "";
+    if (!stream) {
+        std.debug.print(" -. {s}\n", .{name});
+        _ = try reader.interface.streamRemaining(&script.writer);
+    }
+    var e = Editor{ .a = a, .out = out, .text = input.written(), .dot = span(0, if (stream) input.written().len else 0), .scratch = gpa, .quiet = stream };
+    var lines = std.mem.splitScalar(u8, script.written(), '\n');
+    var warned = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "q")) {
+            if (stream or warned or e.history.items.len == 0) break;
+            std.debug.print("?changed files\n", .{});
+            warned = true;
+            continue;
+        }
+        if (!stream and (std.mem.eql(u8, line, "f") or std.mem.eql(u8, line, "n"))) {
+            std.debug.print("{c}-. {s}\n", .{ @as(u8, if (e.history.items.len == 0) ' ' else '\''), name });
+            continue;
+        }
+        e.command(line) catch |err| {
+            if (!stream) std.debug.print("?{s}\n", .{@as(Str, switch (err) {
+                error.Substitution => "substitution",
+                error.Address => "address range",
+                error.Search => "search",
+                else => "command",
+            })});
+            continue;
+        };
+        try out.flush();
+    }
+    if (!stream and !warned and e.history.items.len != 0) std.debug.print("?changed files\n", .{});
+    if (print) try out.writeAll(e.text);
+    return 0;
+}
+
+test "sam nested changes use the original coordinates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var e = Editor{ .a = a, .out = &out.writer, .text = "ax\ny\nax\n", .dot = span(0, 0) };
+    try e.command(",x g/x/s/(a)x/\\1long/");
+    try std.testing.expectEqualStrings("along\ny\nalong\n", e.text);
+    try e.command("u");
+    try std.testing.expectEqualStrings("ax\ny\nax\n", e.text);
+}

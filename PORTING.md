@@ -83,7 +83,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/soelim` | 1 | Partial (64 nested includes, diagnostics differ) |
 | `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
 | `bin/src` | 1 | Pending |
-| `bin/ssam` | 1 | Pending |
+| `bin/ssam` | 1 | Partial (stream editing, -n, -e, -f. Shares sam command limits) |
 | `bin/stack` | 1 | Pending |
 | `bin/start` | 1 | Pending |
 | `bin/stop` | 1 | Pending |
@@ -226,7 +226,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering, padding and color conversion edge cases pending) |
 | `src/cmd/rio` | 29 | Pending |
 | `src/cmd/rm.c` | 1 | Partial |
-| `src/cmd/sam` | 26 | Pending |
+| `src/cmd/sam` | 26 | Partial (sam -d single-buffer batch edits, addresses, x, y, g, v, substitution and undo. Interactive mode, file commands, compound commands and terminal protocol pending) |
 | `src/cmd/samterm` | 14 | Pending |
 | `src/cmd/scat` | 18 | Partial (astro, catalogue and name queries, patch decoding, flat, print, keep, drop gamma, expand and offscreen chart output. Chart details, DSS plates and validation with the optional full catalogue pending) |
 | `src/cmd/sed.c` | 1 | Partial (error diagnostics, non-ASCII delimiters, script limits and some label parsing differ) |

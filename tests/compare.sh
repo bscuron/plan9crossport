@@ -800,3 +800,15 @@ compare bundle
 compare bundle "$tmp/input" "$tmp/lines"
 compare samsave "$tmp/created" -f
 cmp "$tmp/input" "$tmp/created"
+
+printf 'aa\nb\nabé\n' > "$tmp/lines"
+cp "$tmp/lines" "$tmp/input"
+compare ssam
+compare ssam 'x g/a/s/(a)/<\1>/g'
+compare ssam -n 'x/./p'
+compare ssam -e 'x/^/a/-/' "$tmp/lines"
+compare ssam -n '#1,#3p'
+compare ssam 's/a/X/
+p'
+printf '1,2=\n,x/a/c/X/\n,p\nu\n,p\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
