@@ -57,8 +57,8 @@ const Range = struct {
 const Change = struct { old: Range, new: Range };
 const Candidate = struct { x: usize, y: usize, previous: ?usize };
 
-// Compute a longest common subsequence over matching pairs. Process the
-// second file's occurrences in reverse so each first-file line is used once.
+// Hunt-Szymanski matching in increasing second-file order, as in
+// diffreg.c. Only keep a candidate when it improves an existing chain.
 fn changes(a: Allocator, x: []const Line, y: []const Line) ![]Change {
     var prefix: usize = 0;
     var xe = x.len;
@@ -78,10 +78,10 @@ fn changes(a: Allocator, x: []const Line, y: []const Line) ![]Change {
     var ends: std.ArrayList(usize) = .empty;
     for (x[prefix..xe], prefix..) |line, i| {
         const found = index.get(line.key) orelse continue;
-        var n = found.items.len;
-        while (n != 0) {
-            n -= 1;
-            const j = found.items[n];
+        var displaced: ?usize = null;
+        var level: usize = 0;
+        for (found.items) |j| {
+            if (displaced) |old| if (j <= chain.items[old].y) continue;
             var lo: usize = 0;
             var hi = ends.items.len;
             while (lo < hi) {
@@ -90,8 +90,16 @@ fn changes(a: Allocator, x: []const Line, y: []const Line) ![]Change {
             }
             if (lo < ends.items.len and chain.items[ends.items[lo]].y == j) continue;
             const pos = chain.items.len;
-            try chain.append(a, .{ .x = i, .y = j, .previous = if (lo == 0) null else ends.items[lo - 1] });
-            if (lo == ends.items.len) try ends.append(a, pos) else ends.items[lo] = pos;
+            // Never link two matches from this same first-file line.
+            const previous = if (lo == level) displaced else ends.items[lo - 1];
+            try chain.append(a, .{ .x = i, .y = j, .previous = previous });
+            if (lo == ends.items.len) {
+                try ends.append(a, pos);
+                break;
+            }
+            displaced = ends.items[lo];
+            level = lo + 1;
+            ends.items[lo] = pos;
         }
     }
     var list: std.ArrayList(Change) = .empty;
@@ -188,9 +196,16 @@ const Diff = struct {
     changed: bool = false,
     seen: std.AutoHashMapUnmanaged([2]Io.File.INode, void) = .empty,
 
+    fn problem(d: *Diff, operation: Str, path: Str, err: anyerror) !void {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try d.out.flush();
+        std.debug.print("diff: cannot {s} {s}: {s}\n", .{ operation, path, @import("metadata.zig").errorText(err) });
+        if (!d.multiple) return error.ComparisonFailed;
+    }
+
     fn files(d: *Diff, a: Allocator, x: Str, y: Str) !void {
-        const left = try Io.Dir.cwd().readFileAlloc(d.io, x, a, .unlimited);
-        const right = try Io.Dir.cwd().readFileAlloc(d.io, y, a, .unlimited);
+        const left = Io.Dir.cwd().readFileAlloc(d.io, x, a, .unlimited) catch |err| return d.problem("open", x, err);
+        const right = Io.Dir.cwd().readFileAlloc(d.io, y, a, .unlimited) catch |err| return d.problem("open", y, err);
         if (std.mem.eql(u8, left, right)) return;
         if (binary(left) or binary(right)) {
             // Upstream's binary comparison reports differences without changing status.
@@ -225,8 +240,8 @@ const Diff = struct {
         var arena = std.heap.ArenaAllocator.init(d.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const xs = try Io.Dir.cwd().statFile(d.io, x, .{});
-        const ys = try Io.Dir.cwd().statFile(d.io, y, .{});
+        const xs = Io.Dir.cwd().statFile(d.io, x, .{}) catch |err| return d.problem("stat", x, err);
+        const ys = Io.Dir.cwd().statFile(d.io, y, .{}) catch |err| return d.problem("stat", y, err);
         if (xs.kind != .directory or ys.kind != .directory) {
             const left = if (xs.kind == .directory) try std.fs.path.join(a, &.{ x, std.fs.path.basename(y) }) else x;
             const right = if (ys.kind == .directory) try std.fs.path.join(a, &.{ y, std.fs.path.basename(x) }) else y;
@@ -252,6 +267,18 @@ const Diff = struct {
     }
 };
 
+const diff_usage = "diff [ -acefmnbwr ] file1 ... file2\n";
+
+fn diffUsage() u8 {
+    std.debug.print("diff: " ++ diff_usage, .{});
+    return 1;
+}
+
+fn missing(path: Str) u8 {
+    std.debug.print("diff: can't stat {s}\n", .{path});
+    return 1;
+}
+
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var d = Diff{ .io = io, .alloc = alloc, .out = out };
     defer d.seen.deinit(alloc);
@@ -266,20 +293,23 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             },
             'm' => d.multiple = true,
             else => {
-                std.debug.print("Usage: diff [ -acefmnbwr ] file1 ... file2\n", .{});
+                std.debug.print("Usage: " ++ diff_usage, .{});
                 return 1;
             },
         };
         args = args[1..];
     }
-    if (args.len < 2) return error.Usage;
+    if (args.len < 2) return diffUsage();
     const target = args[args.len - 1];
+    const info = Io.Dir.cwd().statFile(io, target, .{}) catch return missing(target);
     if (args.len > 2) {
-        const info = try Io.Dir.cwd().statFile(io, target, .{});
-        if (info.kind != .directory) return error.Usage;
+        if (info.kind != .directory) return diffUsage();
         d.multiple = true;
+    } else {
+        _ = Io.Dir.cwd().statFile(io, args[0], .{}) catch return missing(args[0]);
     }
     for (args[0 .. args.len - 1]) |path| d.compare(path, target, false) catch |err| {
+        if (err == error.ComparisonFailed) return 1;
         if (err == error.WriteFailed or err == error.OutOfMemory) return err;
         std.debug.print("diff: {s} {s}: {s}\n", .{ path, target, @errorName(err) });
         if (!d.multiple) return 1;
@@ -297,6 +327,19 @@ test "diff prunes common ends and emits middle insertions and deletions" {
     const edits = try changes(a, p.old, p.new);
     for (edits) |c| try p.display(c, 0);
     try std.testing.expectEqualStrings("2d1\n< x\n3a3\n> y\n", w.buffered());
+}
+
+test "repeated lines keep the first extending candidate" {
+    var memory: [128 * 1024]u8 = undefined;
+    var storage = std.heap.FixedBufferAllocator.init(&memory);
+    const a = storage.allocator();
+    const repeated = Line{ .text = "same", .key = "same" };
+    const old = Line{ .text = "x", .key = "x" };
+    const new = Line{ .text = "y", .key = "y" };
+    const middle: [400]Line = @splat(repeated);
+    const edits = try changes(a, &([_]Line{old} ++ middle ++ [_]Line{old}), &([_]Line{new} ++ middle ++ [_]Line{new}));
+    try std.testing.expectEqual(2, edits.len);
+    try std.testing.expectEqual(401, edits[1].old.start);
 }
 
 // Line.text is clipped for diff's comparison. Keep the original bytes for
