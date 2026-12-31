@@ -747,6 +747,28 @@ const Host = struct {
     log_end: u64 = 0,
     log_readers: usize = 0,
     editout_busy: bool = false,
+    collection_serial: u64 = 0,
+    collection: ?struct {
+        op: u8,
+        source: u32,
+        generation: u64,
+        bytes: Buffer = .empty,
+        done: bool = false,
+    } = null,
+    fn beginCollection(h: *Host, w: *Window, op: u8) !void {
+        if (h.collection != null or h.editout_busy) return error.FilterInProgress;
+        h.collection_serial +%= 1;
+        h.collection = .{ .op = op, .source = w.id, .generation = w.doc.generation };
+    }
+    fn clearCollection(h: *Host) void {
+        if (h.collection) |*c| c.bytes.deinit(h.a);
+        h.collection = null;
+    }
+    fn collect(h: *Host, text: Str) !void {
+        const b = &h.collection.?.bytes;
+        if (text.len > 4 * 1024 * 1024 - b.items.len) return error.TooLarge;
+        try b.appendSlice(h.a, text);
+    }
     fn measureTab(h: *Host, face: *Font) !i32 {
         return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
     }
@@ -767,6 +789,7 @@ const Host = struct {
     }
     fn deinit(h: *Host) void {
         h.commands.cancel(h.io);
+        h.clearCollection();
         h.clearLog();
         for (&h.headers) |*header| if (header.text) |*t| t.deinit(h.a);
         for (h.windows.items) |w| w.deinit(h.a);
@@ -1021,6 +1044,7 @@ const Session = struct {
         if (f.node.kind == .editout and f.mode != null) {
             if (f.node.id == 0) {
                 s.h.editout_busy = false;
+                s.h.changed = true;
             } else if (s.h.get(f.node.id)) |w| {
                 if (f.generation == w.edit_serial) w.edit_busy = false;
             }
@@ -1177,7 +1201,9 @@ const Session = struct {
             }
             break :blk valid.written();
         };
-        if (n.kind == .cons or n.kind == .errors) {
+        if (n.kind == .editout and n.id == 0) {
+            try h.collect(text);
+        } else if (n.kind == .cons or n.kind == .errors) {
             try h.output(n.id, text);
         } else {
             const w = h.get(n.id) orelse return error.Deleted;
@@ -1231,6 +1257,8 @@ const Session = struct {
                 if (n.kind == .editout) {
                     if (n.id == 0) {
                         if (h.editout_busy) return failure("file in use");
+                        if (h.collection) |c| if (c.done) return failure("permission denied");
+                        f.generation = h.collection_serial;
                         h.editout_busy = true;
                     } else {
                         const w = h.get(n.id).?;
@@ -1263,8 +1291,12 @@ const Session = struct {
                 switch (n.kind) {
                     .label => {},
                     .editout => {
-                        const w = h.get(n.id) orelse return failure("permission denied");
-                        if (w.edit_output == null or w.edit_serial != f.generation) return failure("permission denied");
+                        if (n.id == 0) {
+                            if (h.collection == null or h.collection_serial != f.generation) return failure("permission denied");
+                        } else {
+                            const w = h.get(n.id) orelse return failure("permission denied");
+                            if (w.edit_output == null or w.edit_serial != f.generation) return failure("permission denied");
+                        }
                         s.writeText(f, t.data) catch |err| return failure(@errorName(err));
                     },
                     .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
@@ -1292,13 +1324,14 @@ const Command = struct {
     input: ?Str = null,
     replace: bool = false,
     is_filter: bool = false,
+    collecting: bool = false,
     generation: u64 = 0,
     where: Range = zero,
     fn free(job: *Command) void {
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
     }
-    fn start(h: *Host, w: *Window, script: Str, address: ?Range) !void {
+    fn start(h: *Host, w: *Window, script: Str, address: ?Range, list: ?u8) !void {
         const where = address orelse w.dot;
         if (h.active_commands >= 16) return error.TooManyCommands;
         if (script.len == 0 or std.mem.indexOfAny(u8, script, "\x00\r\n") != null) return error.InvalidCommand;
@@ -1328,6 +1361,9 @@ const Command = struct {
         job.is_filter = job.replace and address != null;
         if (job.is_filter) try w.beginFilter();
         errdefer if (job.is_filter) w.endFilter(h.a);
+        job.collecting = list != null;
+        if (list) |op| try h.beginCollection(w, op);
+        errdefer if (job.collecting) h.clearCollection();
         h.active_commands += 1;
         errdefer h.active_commands -= 1;
         try h.commands.concurrent(h.io, worker, .{job});
@@ -1347,6 +1383,16 @@ const Command = struct {
     fn publish(job: *Command, captured: Result) !void {
         const h = job.host;
         const w = h.get(job.id);
+        if (job.collecting) {
+            errdefer h.clearCollection();
+            if (!captured.success or w == null) {
+                h.clearCollection();
+                return h.output(job.id, captured.diagnostics);
+            }
+            try h.collect(captured.out);
+            h.collection.?.done = true;
+            return h.output(job.id, captured.diagnostics);
+        }
         var result = captured;
         if (job.is_filter and w != null) {
             defer w.?.endFilter(h.a);
@@ -2536,18 +2582,74 @@ const View = struct {
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         try h.output(w.id, result.output);
     }
+    fn editFiles(v: *View, w: *Window, op: u8, list: Str) !void {
+        const h = v.host;
+        if (list.len == 0) {
+            if (op == 'B') return error.NoName;
+            return v.execute(w, "Del");
+        }
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        const name = w.tag.items[0..w.name_len];
+        // D can remove its source window before processing the next name.
+        const dir = try std.fs.path.resolve(h.a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
+        defer h.a.free(dir);
+        var names = std.mem.tokenizeAny(u8, list, " \r\n\t");
+        var item = names.next();
+        if (item == null and op == 'B') {
+            v.selected = w.column;
+            _ = try v.newWindow();
+            return;
+        }
+        while (true) {
+            const path = try std.fs.path.resolve(h.a, &.{ dir, item orelse "" });
+            defer h.a.free(path);
+            if (op == 'B') {
+                try v.openPathFrom(path, w, w.column, true);
+            } else {
+                const wanted: Str = if (item == null) "" else path;
+                for (h.windows.items) |other| {
+                    if (other.deleted) continue;
+                    const tagged = other.tag.items[0..other.name_len];
+                    const file = if (other.isdir and tagged.len > 1) tagged[0 .. tagged.len - 1] else tagged;
+                    if (!eq(file, wanted) and !(@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(file, wanted))) continue;
+                    try other.control(h, if (other.readers != 0) "delete" else "del");
+                    break;
+                } else return error.FileNotFound;
+            }
+            item = names.next();
+            if (item == null) break;
+        }
+        _ = try v.current();
+    }
+    fn finishCollection(v: *View) !void {
+        const h = v.host;
+        const c = h.collection orelse return;
+        // Upstream waits for the editout writer even after the process exits.
+        if (!c.done or h.editout_busy) return;
+        defer h.clearCollection();
+        const w = h.get(c.source) orelse return;
+        if (w.doc.generation != c.generation) return error.SelectionChanged;
+        try v.editFiles(w, c.op, c.bytes.items);
+    }
     fn submitEntry(v: *View, w: *Window) !void {
         const h = v.host;
         if (v.prompt == .dump) return v.saveDump(v.entry.items);
-        if (v.prompt == .run) return Command.start(h, w, v.entry.items, null);
+        if (v.prompt == .run) return Command.start(h, w, v.entry.items, null, null);
         if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
         if (v.prompt == .edit) {
+            const script = std.mem.trimStart(u8, v.entry.items, " \t");
+            if (script.len != 0 and (script[0] == 'B' or script[0] == 'D') and (script.len == 1 or std.ascii.isWhitespace(script[1]) or script[1] == '<')) {
+                const arg = std.mem.trimStart(u8, script[1..], " \t");
+                if (arg.len != 0 and arg[0] == '<') return Command.start(h, w, arg, null, script[0]);
+                return v.editFiles(w, script[0], arg);
+            }
             // Only explicit confirmation in this GUI prompt can launch a
             // filter. Event replies and the in-memory evaluator cannot.
             var arena = std.heap.ArenaAllocator.init(h.a);
             defer arena.deinit();
             if (try @import("sam.zig").addressedFilter(arena.allocator(), h.a, w.doc.body.items, w.dot, v.entry.items)) |filter| {
-                return Command.start(h, w, filter.command, filter.where);
+                return Command.start(h, w, filter.command, filter.where, null);
             }
             return v.editCommand(w, v.entry.items);
         }
@@ -3109,6 +3211,9 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
         {
             try h.mutex.lock(io);
             defer h.mutex.unlock(io);
+            view.finishCollection() catch |err| {
+                view.warning = @errorName(err);
+            };
             if (try view.showRequested()) {
                 try x.foreground();
                 repaint = true;
@@ -4814,4 +4919,45 @@ test "Acme renames preserve disk identity on undo and invalidate older selection
     try w.history(&h, false);
     try t.expectEqualStrings(name, try w.path());
     try t.expectEqualStrings("newbefore", w.doc.body.items);
+}
+
+test "Acme root editout collects UTF-8 names until command and 9P writer finish" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "λ", .data = "hello" });
+    const name = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    const w = try h.create(name);
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    try h.beginCollection(w, 'B');
+    try t.expectError(error.FilterInProgress, h.beginCollection(w, 'D'));
+    try s.fids.put(a, 1, .{ .node = .{ .kind = .editout } });
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io)).kind);
+    for ([_]Str{ "\xce", "\xbb\n" }) |bytes| try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = bytes }, h.io)).kind);
+    var job = Command{ .host = &h, .id = w.id, .collecting = true };
+    defer job.arena.deinit();
+    try job.publish(.{ .out = "new", .success = true });
+    try v.finishCollection();
+    try t.expectEqual(1, h.windows.items.len);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try v.finishCollection();
+    try t.expect(h.collection == null);
+    try t.expectEqual(3, h.windows.items.len);
+    try t.expectEqualStrings("hello", h.get(2).?.doc.body.items);
+    try t.expectEqualStrings("new", std.fs.path.basename(try h.get(3).?.path()));
+    try h.beginCollection(w, 'D');
+    try job.publish(.{ .out = "λ new", .success = false });
+    try v.finishCollection();
+    try t.expect(h.get(2) != null and h.get(3) != null);
+    try h.beginCollection(w, 'D');
+    try job.publish(.{ .out = "λ new", .success = true });
+    try v.finishCollection();
+    try t.expect(h.get(2) == null and h.get(3) == null);
+    try t.expectEqual(w, try v.current());
 }
