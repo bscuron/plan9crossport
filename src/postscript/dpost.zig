@@ -4,6 +4,9 @@ const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 const proof = @import("../proof.zig");
+const mem = @import("../memdraw.zig");
+const draw = @import("../draw.zig");
+const Raster = @import("../raster.zig").Raster;
 const ditroff = @import("../ditroff.zig");
 const number = ditroff.number;
 const word = ditroff.word;
@@ -112,27 +115,93 @@ fn graphic(d: *proof.Preview, line: Str) !void {
         else => return error.UnsupportedPostScript,
     }
 }
+// Recognize the numeric definitions emitted by tr2post and text2post.
+// Both prologues translate in inches before scaling, and rotate logical
+// landscape pages 90 degrees counterclockwise on the physical sheet.
+const Layout = struct {
+    x: f64 = 0,
+    y: f64 = 0,
+    margin: f64 = 0,
+    aspect: f64 = 1,
+    mag: f64 = 1,
+    landscape: bool = false,
+    scale_x: f64 = 1,
+    scale_y: f64 = 1,
+
+    fn setup(l: *Layout, line: Str) !void {
+        var s = line;
+        const key = word(&s);
+        const field = word(&s);
+        if (!eq(word(&s), "def")) return;
+        if (eq(key, "/landscape")) {
+            l.landscape = eq(field, "true");
+            return;
+        }
+        const dst = if (eq(key, "/xoffset")) &l.x else if (eq(key, "/yoffset")) &l.y else if (eq(key, "/margin")) &l.margin else if (eq(key, "/aspectratio")) &l.aspect else if (eq(key, "/magnification")) &l.mag else return;
+        const value = try std.fmt.parseFloat(f64, field);
+        if (!std.math.isFinite(value) or @abs(value) > 1000) return error.BadOffset;
+        dst.* = value;
+    }
+    fn begin(l: *Layout, d: *proof.Preview, dpi: i32, text_page: bool) !void {
+        if (l.mag <= 0 or l.aspect <= 0 or dpi < 1 or dpi > 1200) return error.InvalidResolution;
+        const units: f64 = @floatFromInt(dpi);
+        const width = if (l.landscape) dpi * 11 else @divTrunc(dpi * 17, 2);
+        const height = if (l.landscape) @divTrunc(dpi * 17, 2) else dpi * 11;
+        // postprint.ps also fits the short side when in landscape.
+        const sx = units * l.mag * (if (text_page and l.landscape) @as(f64, 8.5 / 11.0) else 1);
+        const sy = sx * l.aspect;
+        // Rasterize at the smaller effective resolution, then expand the
+        // other axis. This keeps one-pixel drawing primitives visible.
+        const resolution = @min(9600, @floor(@min(sx, sy)));
+        if (resolution < 1) return error.InvalidResolution;
+        l.scale_x = sx / resolution;
+        l.scale_y = sy / resolution;
+        const w: i32 = @intFromFloat(@ceil(@as(f64, @floatFromInt(width)) / l.scale_x));
+        const h: i32 = @intFromFloat(@ceil(@as(f64, @floatFromInt(height)) / l.scale_y));
+        d.options.offset = .{
+            .x = (l.x + l.margin / 144) * units / l.scale_x,
+            .y = (l.y + l.margin / 144) * units / l.scale_y,
+        };
+        d.pos = .{};
+        d.raster = try Raster.init(d.a, w, h, @intFromFloat(resolution));
+    }
+
+    fn finish(l: Layout, d: *proof.Preview, dpi: i32) !void {
+        if (d.raster == null) return;
+        if (!l.landscape and l.scale_x == 1 and l.scale_y == 1) return d.endPage();
+        const src = d.raster.?.image;
+        const width: usize = @intCast(@divTrunc(dpi * 17, 2));
+        const height: usize = @intCast(dpi * 11);
+        var sheet = try mem.Image.init(d.a, draw.Rect(0, 0, @intCast(width), @intCast(height)), draw.GREY8);
+        defer sheet.deinit();
+        for (0..height) |y| {
+            for (0..width) |x| {
+                const u = if (l.landscape) height - 1 - y else x;
+                const v = if (l.landscape) x else y;
+                const i: usize = @intFromFloat(@as(f64, @floatFromInt(u)) / l.scale_x);
+                const j: usize = @intFromFloat(@as(f64, @floatFromInt(v)) / l.scale_y);
+                sheet.data[y * sheet.stride + x] = src.data[j * src.stride + i];
+            }
+        }
+        try mem.writememimage(sheet, d.out);
+        d.raster.?.deinit();
+        d.raster = null;
+    }
+};
+
 // Parse only the text2post drawing operations. Neither setup snippets nor
 // arbitrary PostScript in the input are executable here.
 const TextPage = struct {
-    left: i64 = 230,
-    top: i64 = 230,
     tabs: i64 = 8,
     space: i64 = 32,
     high: i64 = 0,
-    fn setting(value: Str) !i64 {
-        var s = value;
-        const v = try std.fmt.parseFloat(f64, word(&s));
-        if (!std.math.isFinite(v) or @abs(v) > 1000) return error.BadOffset;
-        return 50 + @as(i64, @intFromFloat(@round(v * 720)));
-    }
     fn setup(t: *TextPage, d: *proof.Preview, m: *Metrics, line: Str) !void {
         var rest = line;
         const op = word(&rest);
         if (eq(op, "/pointsize")) {
             d.size = try number(&rest);
             if (d.size < 1 or d.size > 1000) return error.BadPointSize;
-        } else if (eq(op, "/xoffset")) t.left = try setting(rest) else if (eq(op, "/yoffset")) t.top = try setting(rest) else if (eq(op, "/tabwidth")) {
+        } else if (eq(op, "/tabwidth")) {
             const prefix = "/tabwidth /Courier f (";
             if (starts(line, prefix)) {
                 const count = std.mem.findScalar(u8, line[prefix.len..], ')') orelse return error.BadTab;
@@ -169,7 +238,7 @@ const TextPage = struct {
                     try d.move(if (back) -delta else delta);
                 }
                 if (eq(op, "l")) {
-                    try d.motion('H', t.left);
+                    try d.motion('H', 0);
                     try d.motion('v', d.size * 11);
                 }
             } else if (s[0] == '/') {
@@ -184,8 +253,8 @@ const TextPage = struct {
                 if (eq(op, "pagesetup")) return;
                 if (eq(op, "tab")) {
                     const tab = t.tabs * d.size * 6;
-                    const x = @as(i64, @intFromFloat(d.pos.x)) - t.left;
-                    try d.motion('H', t.left + (@divTrunc(x, tab) + n) * tab);
+                    const x = @as(i64, @intFromFloat(d.pos.x));
+                    try d.motion('H', (@divTrunc(x, tab) + n) * tab);
                 } else if (eq(op, "sp")) try d.move(@divTrunc(n * t.space * d.size, 10)) else return error.UnsupportedPostScript;
             } else if (eq(word(&s), "pw")) {
                 try d.glyph("?");
@@ -201,6 +270,7 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
     const troff = std.mem.find(u8, input, marker);
     const index = troff orelse std.mem.find(u8, input, "% Version 3.3.2 prologue for text files.") orelse return error.UnsupportedPostScript;
     var page = TextPage{};
+    var layout = Layout{};
     var d = proof.Preview.init(a, .{ .ppi = dpi }, out);
     defer d.deinit();
     var lines = std.mem.tokenizeScalar(u8, input[index..], '\n');
@@ -213,13 +283,12 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
         if (eq(line, "%ps_include: begin")) embedded = true;
         if (eq(line, "%ps_include: end")) embedded = false;
         if (embedded or line.len == 0) continue;
+        if (pages == 0 and line[0] == '/') try layout.setup(line);
         if (starts(line, "%%Page: ")) {
+            try layout.finish(&d, dpi);
             pages += 1;
-            try d.startPage(@intCast(pages));
-            if (troff == null) {
-                try d.motion('H', page.left);
-                try d.motion('V', page.top + d.size * 11);
-            }
+            try layout.begin(&d, dpi, troff == null);
+            if (troff == null) try d.motion('V', d.size * 11);
             active = true;
         } else if (starts(line, "%%EndPage:") or starts(line, "%%Trailer")) {
             active = false;
@@ -246,5 +315,5 @@ pub fn render(a: std.mem.Allocator, input: Str, dpi: i32, out: *Io.Writer) !void
         }
     }
     if (pages == 0) return error.NoPages;
-    try d.endPage();
+    try layout.finish(&d, dpi);
 }
