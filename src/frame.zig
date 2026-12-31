@@ -1,11 +1,16 @@
 // Rune-oriented text frame backed by a memory image.
 const std = @import("std");
+const Window = @import("window.zig").Window;
 const draw = @import("draw.zig");
 const Point = draw.Point;
 const Rect = draw.Rectangle;
 const Font = @import("font.zig").Font;
 const Image = @import("memdraw.zig").Image;
 const Alloc = std.mem.Allocator;
+pub const Scroll = struct {
+    call: *const fn (*Frame, i32, ?*anyopaque) anyerror!void,
+    context: ?*anyopaque = null,
+};
 pub const Palette = struct {
     back: u32 = 0xffffffff,
     high: u32 = 0xccccffff,
@@ -63,6 +68,60 @@ pub const Frame = struct {
     pub fn select(f: *Frame, anchor: usize, point: usize) void {
         f.p0 = @min(anchor, point, f.count());
         f.p1 = @min(@max(anchor, point), f.count());
+    }
+    /// Start with a pressed button. Preserve the anchor when the selected
+    /// range reverses and stop on release or the start of a button chord.
+    /// The renderer presents the frame with redraw(*Frame). A scroll hook
+    /// adjusts frame contents and selection, and receives zero after selection.
+    pub fn trackSelection(f: *Frame, source: anytype, mouse: *Window.Mouse, renderer: anytype, scroll: ?Scroll) !void {
+        const buttons = mouse.buttons;
+        if (buttons == 0) return;
+        var anchor = f.charOfPoint(draw.Pt(mouse.x, mouse.y));
+        var reverse = false;
+        f.select(anchor, anchor);
+        while (mouse.buttons == buttons) {
+            const pt = draw.Pt(mouse.x, mouse.y);
+            const lines = if (scroll == null) 0 else f.scrollLines(pt);
+            if (lines != 0) {
+                try scroll.?.call(f, lines, scroll.?.context);
+                anchor = if (reverse) f.p1 else f.p0;
+            }
+            const target = f.charOfPoint(pt);
+            f.select(anchor, target);
+            reverse = target < anchor;
+            if (lines != 0) try scroll.?.call(f, 0, scroll.?.context);
+            try renderer.redraw(f);
+            // Continue auto-scrolling while the pointer is stationary.
+            while (lines == 0 or try source.waitEvent(50)) {
+                switch (try source.event()) {
+                    .mouse => |m| {
+                        mouse.* = m;
+                        break;
+                    },
+                    .expose => try renderer.redraw(f),
+                    .close => return error.WindowClosed,
+                    else => {},
+                }
+            }
+        }
+    }
+    fn scrollLines(f: *const Frame, pt: Point) i32 {
+        if (pt.y < f.r.min.y) return -@divTrunc(f.r.min.y - pt.y, f.font.height) - 1;
+        if (pt.y > f.r.max.y) return @divTrunc(pt.y - f.r.max.y, f.font.height) + 1;
+        return 0;
+    }
+    /// Paint the background of a selection, including the unused width
+    /// of wrapped lines. Both points are positions returned by pointOfChar.
+    pub fn paintSelection(f: *const Frame, dst: Image, start: Point, end: Point, color: u32) void {
+        if (start.y >= f.r.max.y or start.y > end.y) return;
+        const height = f.font.height;
+        if (start.y == end.y) {
+            if (start.x < end.x) paint(dst, draw.Rect(start.x, start.y, end.x, end.y + height), color);
+            return;
+        }
+        paint(dst, draw.Rect(@min(start.x, f.r.max.x - 1), start.y, f.r.max.x, start.y + height), color);
+        if (end.y > start.y + height) paint(dst, draw.Rect(f.r.min.x, start.y + height, f.r.max.x, end.y), color);
+        if (end.x > f.r.min.x and end.y < f.r.max.y) paint(dst, draw.Rect(f.r.min.x, end.y, end.x, end.y + height), color);
     }
     pub fn pointOfChar(f: *const Frame, n: usize) Point {
         return if (n < f.count()) f.cells.items[n].point else f.end;
@@ -141,7 +200,7 @@ pub const Frame = struct {
     }
     pub fn redraw(f: *Frame, dst: Image, colors: Palette, tick: bool) !void {
         paint(dst, f.r, colors.back);
-        for (f.cells.items[f.p0..f.p1]) |c| paint(dst, draw.Rpt(c.point, draw.addpt(c.point, draw.Pt(c.width, f.font.height))), colors.high);
+        f.paintSelection(dst, f.pointOfChar(f.p0), f.pointOfChar(f.p1), colors.high);
         for (f.cells.items, 0..) |c, i| {
             if (c.rune == '\n' or c.rune == '\t' or (f.join_crlf and c.rune == '\r' and c.width == 0)) continue;
             if (try f.font.glyph(c.rune)) |g| g.render(dst, c.point, f.r, if (f.p0 <= i and i < f.p1) colors.htext else colors.text);
@@ -194,4 +253,47 @@ test "frame wraps runes, snaps tabs, clips to full rows and maps selection" {
     frame.clear();
     try frame.redraw(image, .{}, true);
     try std.testing.expectEqual(0, image.pixel(rect.min));
+}
+
+test "drag through anchor, scroll above frame, then stop at chord" {
+    const Controller = struct {
+        pending: []const Window.Event,
+        frames: usize = 0,
+        scrolls: usize = 0,
+        fn event(self: *@This()) !Window.Event {
+            const e = self.pending[0];
+            self.pending = self.pending[1..];
+            return e;
+        }
+        fn waitEvent(self: *@This(), _: i32) !bool {
+            return self.scrolls > 1;
+        }
+        fn scroll(f: *Frame, lines: i32, context: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (lines == 0) return;
+            try std.testing.expectEqual(-2, lines);
+            try f.insert(0, "q");
+            self.scrolls += 1;
+        }
+        fn redraw(self: *@This(), f: *Frame) !void {
+            const expected = [_][2]usize{ .{ 3, 3 }, .{ 3, 5 }, .{ 1, 3 }, .{ 0, 4 }, .{ 0, 5 } };
+            try std.testing.expectEqual(expected[self.frames], [2]usize{ f.p0, f.p1 });
+            self.frames += 1;
+        }
+    };
+    var events = Controller{ .pending = &.{
+        .{ .mouse = .{ .x = 45, .y = 0, .buttons = 1, .time = 1 } },
+        .{ .mouse = .{ .x = 9, .y = 0, .buttons = 1, .time = 2 } },
+        .{ .mouse = .{ .x = 9, .y = -16, .buttons = 1, .time = 3 } },
+        .{ .mouse = .{ .x = 9, .y = -16, .buttons = 5, .time = 4 } },
+    } };
+    var font = try Font.open(std.testing.io, std.testing.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var f = try Frame.init(std.testing.allocator, &font, draw.Rect(0, 0, 120, 45));
+    defer f.deinit();
+    try f.insert(0, "abcdef");
+    var mouse = Window.Mouse{ .x = 27, .y = 0, .buttons = 1, .time = 0 };
+    try f.trackSelection(&events, &mouse, &events, .{ .call = Controller.scroll, .context = &events });
+    try std.testing.expectEqual(5, events.frames);
+    try std.testing.expectEqual(5, mouse.buttons);
 }
