@@ -287,11 +287,11 @@ test "Acme middle-button command selection applies an addressed edit and saves U
     const h = try editorWindow(editor.id.?, "acme");
     const body_y = try acmeBodyY(h, editor.id.?, .top);
     // Sweep the first line with WM_MBUTTONDOWN, WM_MOUSEMOVE and
-    // WM_MBUTTONUP, then confirm the Edit prompt and save with Ctrl-S.
+    // WM_MBUTTONUP. Releasing B2 applies Edit immediately. Save with Ctrl-S.
     try t.expect(PostMessageW(h, 0x207, 16, 17 | body_y) != 0);
     try t.expect(PostMessageW(h, 0x200, 16, 280 | body_y) != 0);
     try t.expect(PostMessageW(h, 0x208, 0, 280 | body_y) != 0);
-    for ([_]u16{ 13, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, script ++ "λAlpha\r\n", "middle-button Edit");
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));

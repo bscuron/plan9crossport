@@ -1570,6 +1570,7 @@ const View = struct {
     focus: u32 = 1,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
+    header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, stamp: u64 } = null,
     selection_owner: ?u32 = null,
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
@@ -1960,6 +1961,14 @@ const View = struct {
                 tagstate.dot = .{ .start = @min(v.cursor, v.tag_anchor), .end = @max(v.cursor, v.tag_anchor) };
                 return;
             }
+            if (v.buttons & 2 != 0) {
+                if (v.header_sweep) |*sweep| {
+                    sweep.point = at;
+                } else {
+                    v.header_sweep = .{ .index = index, .id = w.id, .anchor = at, .point = at, .stamp = std.hash.Wyhash.hash(0, text) };
+                }
+                return;
+            }
             var lo = at;
             var hi = at;
             if (lo >= tagstate.dot.start and lo < tagstate.dot.end) {
@@ -1985,15 +1994,6 @@ const View = struct {
                 };
                 return;
             }
-            // Row and column tags have no owning window. In an empty
-            // column the layout owner may belong to another column.
-            const command = needle[0 .. std.mem.findAny(u8, needle, " \t") orelse needle.len];
-            if (eq(command, "Del") or eq(command, "Delete")) return;
-            if (eq(command, "Delcol")) {
-                if (index != 0) try v.deleteColumn(index - 1);
-                return;
-            }
-            return v.selectedCommand(w, needle);
         }
         if (index == 0 and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
         if (index == 0 and v.warning.len != 0 and !eq(v.warning, "Dirty")) {
@@ -2121,6 +2121,38 @@ const View = struct {
             i += 1;
         }
     }
+    fn execRune(text: Str) bool {
+        const rune = (@import("utf.zig").decode(text) orelse return false).value;
+        if (rune >= 128) return rune > 0xa0;
+        const c: u8 = @intCast(rune);
+        return word(c) or std.mem.findScalar(u8, ".-+/@<|>", c) != null;
+    }
+    fn executionRange(text: Str, selection: Range, where: Range) Range {
+        if (where.start != where.end) return where;
+        if (selection.start < selection.end and selection.start <= where.start and where.start <= selection.end) return selection;
+        var r = where;
+        while (r.start != 0) {
+            const prev = previous(text, r.start);
+            if (!execRune(text[prev..])) break;
+            r.start = prev;
+        }
+        while (r.end < text.len and execRune(text[r.end..])) r.end = advance(text, r.end, 1);
+        return r;
+    }
+    fn commandWord(text: Str) Str {
+        const line = std.mem.trimStart(u8, text, " \t\r\n");
+        return line[0 .. std.mem.findAny(u8, line, " \t\r\n") orelse line.len];
+    }
+    // Only local B2 gestures enter this path. Copy the selection before
+    // executing it, since Edit may change its own command text.
+    fn submitLocal(v: *View, w: *Window, prompt: Prompt, text: Str) !void {
+        try v.requestEntry(prompt, text);
+        defer v.prompt = .none;
+        v.warning = "";
+        v.submitEntry(w) catch |err| {
+            v.warning = @errorName(err);
+        };
+    }
     fn builtin(text: Str) bool {
         var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " Delete ID Incl Indent Tab Send Font Name Next Edit Run Open Put Get Undo Redo", ' ');
         while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
@@ -2168,13 +2200,14 @@ const View = struct {
             } else if (eq(arg, "on") or eq(arg, "off")) w.indent = eq(arg, "on") else v.warning = "Indent on, off, ON or OFF";
             return;
         }
-        if (eq(cmd, "Edit")) return v.requestEntry(.edit, arg);
-        if (eq(cmd, "Look")) return v.requestEntry(.look, arg);
+        if (eq(cmd, "Run")) return v.requestEntry(.run, arg);
+        if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
+        if (eq(cmd, "Look")) return v.submitLocal(w, .look, arg);
         if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
         if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
             v.warning = @errorName(err);
         };
-        return v.requestEntry(.run, text);
+        return v.submitLocal(w, .run, text);
     }
     fn sendSelection(v: *View, w: *Window) !void {
         // Acme Send pastes into the same window at EOF.
@@ -2525,7 +2558,11 @@ const View = struct {
         const selection = if (in_tag) w.tag_dot else w.dot;
         var lo = where.start;
         var hi = where.end;
-        if (lo == hi) {
+        if (!lookup) {
+            const r = executionRange(text, selection, where);
+            lo = r.start;
+            hi = r.end;
+        } else if (lo == hi) {
             if (selection.start <= lo and lo < selection.end) {
                 lo = selection.start;
                 hi = selection.end;
@@ -2549,7 +2586,7 @@ const View = struct {
             if (lookup) {
                 if (w.isdir and !in_tag) flags |= 4;
             } else {
-                if (builtin(needle)) flags |= 1;
+                if (builtin(commandWord(needle))) flags |= 1;
             }
             const expanded = lo != where.start or hi != where.end;
             const start = runes(text[0..where.start]);
@@ -2578,14 +2615,17 @@ const View = struct {
                     return v.selectedCommand(w, line.written());
                 }
                 try @import("flags.zig").quote(&line.writer, argtext);
-                return v.requestEntry(.run, line.written());
+                return v.submitLocal(w, .run, line.written());
             }
-            if (external and (eq(needle, "Run") or eq(needle, "Send"))) return;
-            if (!external and (where.start != where.end or (selection.start == lo and selection.end == hi))) {
-                const selected = std.mem.trimEnd(u8, needle, "\r\n");
-                if (std.mem.findAny(u8, selected, " \t") != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.selectedCommand(w, selected);
+            if (external) {
+                // A 9P client may replay a built-in, but may not launch
+                // jobs, inject arguments or synthesize an Edit submission.
+                if (!builtin(needle) or eq(needle, "Run") or eq(needle, "Send")) return;
+                return v.execute(w, needle);
             }
-            return v.execute(w, needle);
+            const selected = std.mem.trim(u8, needle, " \t\r\n");
+            if (selected.len == 0 or std.mem.findAny(u8, selected, "\r\n\x00") != null) return;
+            return v.selectedCommand(w, selected);
         }
         if (!w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>' and try v.openInclude(w, needle)) return;
         const h = v.host;
@@ -2817,8 +2857,8 @@ const View = struct {
                 if (arg.len != 0 and arg[0] == '<') return Command.start(h, w, arg, null, script[0]);
                 return v.editFiles(w, script[0], arg);
             }
-            // Only explicit confirmation in this GUI prompt can launch a
-            // filter. Event replies and the in-memory evaluator cannot.
+            // Local B2 selections and submitted GUI prompts can launch
+            // filters. Event replies and the in-memory evaluator cannot.
             var arena = std.heap.ArenaAllocator.init(h.a);
             defer arena.deinit();
             if (try @import("sam.zig").editorIO(arena.allocator(), h.a, w.doc.body.items, w.dot, v.entry.items)) |filter| {
@@ -3032,6 +3072,7 @@ const View = struct {
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
         v.sweep = null;
+        v.header_sweep = null;
         const w = try v.current();
         v.warning = "";
         if (v.prompt != .none or v.tagging) return v.editEntry(w, k);
@@ -3226,6 +3267,37 @@ const View = struct {
         while (hi < text.len and word(text[hi])) hi += 1;
         return .{ .start = lo, .end = hi };
     }
+    fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
+        const s = v.header_sweep.?;
+        const w = v.host.get(s.id);
+        const state = &v.host.headers[s.index];
+        const text = state.contents(s.index);
+        if (w == null or s.index > v.ncol or m.buttons & ~@as(u32, 2) != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
+            v.header_sweep = null;
+            v.chord = m.buttons != 0;
+            return;
+        }
+        if (m.buttons == 0) {
+            v.header_sweep = null;
+            const range = executionRange(text, state.dot, .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) });
+            const needle = std.mem.trim(u8, text[range.start..range.end], " \t\r\n");
+            if (needle.len == 0) return;
+            if (s.index != 0) v.selected = s.index - 1;
+            // Row and column tags have no owning window. In an empty
+            // column the layout owner may belong to another column.
+            const command = needle[0 .. std.mem.findAny(u8, needle, " \t") orelse needle.len];
+            if (eq(command, "Del") or eq(command, "Delete")) return;
+            if (eq(command, "Delcol")) {
+                if (s.index != 0) try v.deleteColumn(s.index - 1);
+                return;
+            }
+            return v.selectedCommand(w.?, needle);
+        }
+        const band: Band = if (s.index == 0) .row else .column;
+        const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
+        const rect = v.area(i, band, w.?);
+        return v.tag(i, band, w.?, draw.Pt(std.math.clamp(m.x, rect.min.x + gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+    }
     fn sweepMouse(v: *View, m: XWindow.Mouse) !void {
         const s = v.sweep.?;
         const w = v.host.get(s.id) orelse {
@@ -3268,6 +3340,7 @@ const View = struct {
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
         v.shift = m.shift;
+        if (v.header_sweep != null) return v.headerSweepMouse(m);
         if (v.sweep != null) return v.sweepMouse(m);
         if (pressed & 24 != 0) return v.wheel(m, pressed & 8 == 0);
         if (pressed != 0) {
@@ -3524,6 +3597,7 @@ test "Acme row and column tags, dirty square, resized split and focus" {
     try v.paint();
     try t.expectEqual(0x000099, v.target.pixel(draw.Pt(5, 2 * v.top + 5)));
     try v.mouse(.{ .buttons = 2, .x = 20, .y = 4, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 1 });
     try v.mouse(.{ .buttons = 0, .x = 20, .y = 4, .time = 2 });
     try t.expectEqual(2, v.ncol);
     try v.key('B');
@@ -3841,6 +3915,7 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     try t.expectEqual(1, dir.column);
     try t.expectEqual(0, v.stack(0).len);
     try v.mouse(.{ .buttons = 2, .x = 20, .y = v.top + 2, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = 20, .y = v.top + 2, .time = 1 });
     try t.expectEqual(1, v.stack(0).len);
     try t.expectEqual(0, (try v.current()).column);
     try t.expectEqual(1, v.stack(1).len);
@@ -3979,7 +4054,7 @@ test "Acme 9P show activates a hidden file and reveals its selected address" {
     try t.expectEqual(first, try v.current());
 }
 
-test "Acme command execution requires an explicit prompt submit and never follows 9P event replies" {
+test "Acme B2 submits local commands and never executes external 9P event replies" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -3996,7 +4071,8 @@ test "Acme command execution requires an explicit prompt submit and never follow
     try v.replay();
     try t.expectEqual(.none, v.prompt);
     try v.action(w, 'X', zero, false);
-    try t.expectEqual(.run, v.prompt);
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("NoCommandEnvironment", v.warning);
     try t.expectEqualStrings("echo hello", v.entry.items);
     try v.key(27);
     try t.expectEqual(0, h.active_commands);
@@ -4358,7 +4434,8 @@ test "Acme dragging across the file tag selects a command without executing on r
     try t.expectEqual(.none, v.prompt);
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 4 });
     try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 4 });
-    try t.expectEqual(.run, v.prompt);
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("NoCommandEnvironment", v.warning);
     try t.expectEqualStrings("echo λ", v.entry.items);
     try v.key(27);
     try t.expectEqual(0, h.active_commands);
@@ -4370,7 +4447,7 @@ test "Acme dragging across the file tag selects a command without executing on r
     try t.expectEqualStrings("λ" ++ View.file_text ++ "ψ", w.tag.items);
 }
 
-test "Acme row and column tag editing preserves body and prompts before running selections" {
+test "Acme row and column tag editing preserves body and runs on B2 release" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -4402,7 +4479,9 @@ test "Acme row and column tag editing preserves body and prompts before running 
     try v.key(1);
     try v.paint();
     try v.mouse(.{ .buttons = 2, .x = cx, .y = v.top + 2, .time = 7 });
-    try t.expectEqual(.run, v.prompt);
+    try v.mouse(.{ .buttons = 0, .x = cx, .y = v.top + 2, .time = 7 });
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("NoCommandEnvironment", v.warning);
     try t.expectEqualStrings("echo pending", v.entry.items);
     try t.expectEqual(0, h.active_commands);
     try v.key(27);
@@ -4559,8 +4638,8 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     try v.execute(w, "Tab");
     try t.expectEqualStrings("/mnt/acme/1/\n: Tab 3\n", h.get(h.error_window.?).?.doc.body.items);
     try v.selectedCommand(w, "Edit ,s/λ/x/");
-    try t.expectEqual(.edit, v.prompt);
-    try t.expectEqualStrings(",s/λ/x/", v.entry.items);
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("  x\r\n  ", w.doc.body.items);
     try t.expectEqual(0, h.active_commands);
 }
 
@@ -4702,7 +4781,8 @@ test "middle button sweeps command text and cancels on a right chord or a concur
         if (index == 2) try w.write(&h, .body, "!");
         try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 4 });
         if (index == 1) {
-            try t.expectEqual(.run, v.prompt);
+            try t.expectEqual(.none, v.prompt);
+            try t.expectEqualStrings("NoCommandEnvironment", v.warning);
             try t.expectEqualStrings("echo λ", v.entry.items);
             try v.key(27);
         }
@@ -4744,7 +4824,8 @@ test "middle-left Acme chord supplies a selection from another file and its rune
         try t.expectEqual(0, dst.events.items.len);
         try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 4 });
         if (index == 0) {
-            try t.expectEqual(.run, v.prompt);
+            try t.expectEqual(.none, v.prompt);
+            try t.expectEqualStrings("NoCommandEnvironment", v.warning);
             try t.expectEqualStrings("echo 'λ''s'", v.entry.items);
             try t.expectEqual(0, h.active_commands);
             try v.key(27);
