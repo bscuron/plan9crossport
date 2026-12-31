@@ -209,7 +209,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/netkey.c` | 1 | Pending |
 | `src/cmd/news.c` | 1 | Partial (Windows file owner display pending) |
 | `src/cmd/p.c` | 1 | Partial (console behavior, shell input and long records need native checks) |
-| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO and troff streams, reversal, resolution, native tr2post text and drawings, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode and DCTDecode in grayscale, X11 and Win32 pan, zoom and page navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and menus pending) |
+| `src/cmd/page` | 15 | Partial (native, PNM, PNG, GIF, BMP, JPEG, ICO and troff streams, reversal, resolution, native tr2post text and drawings, text2post text runs, tabs and offsets, unencrypted PDF text, paths, rotation, forms and sample images including FlateDecode and DCTDecode in grayscale, X11 and Win32 pan, zoom and page navigation. Embedded pictures, PostScript setup transforms, general PostScript, PDF clipping, advanced fonts, inline images and other filters, DVI, other formats and menus pending) |
 | `src/cmd/paint` | 3 | Partial (X11 and Win32 brush strokes, flood fill, expanding canvas, palette, zoom, pan, undo and file I/O. Command entry uses the window title. Pipeline commands, resizing and other displays pending) |
 | `src/cmd/pbd.c` | 1 | Partial. Current directory basename. |
 | `src/cmd/pic` | 20 | Partial (shared layout, basic expressions, anchors, paths, text, blocks, shapes, definitions, loops, conditionals and file copy. Copy thru handles simple fields. Complex arc geometry and advanced syntax pending) |
@@ -228,7 +228,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/rm.c` | 1 | Partial |
 | `src/cmd/sam` | 26 | Partial (sam graphical and -d interactive edits across named buffers, groups, file reads and writes, addressed loops, substitution and undo. Pipes and terminal protocol pending) |
 | `src/cmd/samterm` | 14 | Partial (in-process graphical command and editing panes, mouse selection, typing and scrolling. Separate wire protocol and menus pending) |
-| `src/cmd/scat` | 18 | Partial (astro, catalogue and name queries, patch decoding, flat, print, keep, drop gamma, expand and offscreen chart output. Chart details, DSS plates and validation with the optional full catalogue pending) |
+| `src/cmd/scat` | 18 | Partial (astro, catalogue and name queries, patch decoding, flat, print, keep, drop gamma, expand and offscreen or interactive chart output. Chart details, DSS plates and validation with the optional full catalogue pending) |
 | `src/cmd/sed.c` | 1 | Partial (file diagnostics, resource limits and escaped script line handling differ) |
 | `src/cmd/seq.c` | 1 | Partial (finite values, single floating conversion, precision up to 200, rounding and input parsing may differ) |
 | `src/cmd/sftpcache.c` | 1 | Pending |

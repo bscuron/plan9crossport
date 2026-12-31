@@ -159,3 +159,29 @@ test "dpost and ditroff render identical glyphs, escaped text, and vectors" {
     try document(a, .{ .ppi = 50 }, post.written(), "output", &from_ps.writer);
     try t.expectEqualSlices(u8, direct.written(), from_ps.written());
 }
+test "text2post tab, overstrike, escaping and form feed reach the preview" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var post = Io.Writer.Allocating.init(a);
+    _ = try @import("text2post.zig").convert(t.io, a, ".", null, &.{"-fCourier"}, "A\tB\x08C\n(Ω)\x0cZ\n", &post.writer);
+    var images = Io.Writer.Allocating.init(a);
+    try document(a, .{ .ppi = 72 }, post.written(), "text", &images.writer);
+    var reader = Io.Reader.fixed(images.written());
+    for (0..2) |i| {
+        var im = try mem.readmemimage(a, &reader);
+        defer im.deinit();
+        var first = false;
+        var far = false;
+        for (20..38) |y| for (18..82) |x| {
+            if (im.pixel(draw.Pt(@intCast(x), @intCast(y))) != 255) {
+                if (x < 38) first = true;
+                if (x >= 67) far = true;
+            }
+        };
+        try t.expect(first);
+        try t.expectEqual(i == 0, far);
+    }
+    try t.expectEqual(0, reader.bufferedLen());
+}

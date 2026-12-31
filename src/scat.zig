@@ -73,6 +73,7 @@ fn bayer(key: Str) ?[3]u8 {
 const Session = struct {
     io: Io,
     arena: std.mem.Allocator,
+    display_allocator: ?std.mem.Allocator = null,
     dir: Str,
     out: *Writer,
     files: std.StringHashMapUnmanaged(Str) = .empty,
@@ -313,7 +314,16 @@ const Session = struct {
         if (tail(s, "expand")) |arg| return self.expand(arg);
         if (tail(s, "plot")) |options| {
             try self.flat();
-            return chart.render(self.arena, self.out, self.list.items, options, self.sidereal, self.latitude);
+            const viewer = @import("imageview.zig");
+            const a = self.display_allocator orelse self.arena;
+            if (self.list.items.len > 0 and viewer.enabled(env)) {
+                var bytes = Writer.Allocating.init(a);
+                defer bytes.deinit();
+                try chart.render(a, &bytes.writer, self.list.items, options, self.sidereal, self.latitude);
+                _ = try viewer.display(self.io, a, env, "scat", bytes.written(), null);
+                return;
+            }
+            return chart.render(a, self.out, self.list.items, options, self.sidereal, self.latitude);
         }
         if (tail(s, "astro")) |flags| return self.astronomy(env, input, flags, false);
         if (tail(s, "gamma")) |rest| {
@@ -394,7 +404,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, env: *const Env, args: []const [:0]co
     defer arena.deinit();
     const alloc = arena.allocator();
     const dir = if (args.len > 0) args[0] else try std.fs.path.join(alloc, &.{ env.get("PLAN9") orelse ".", "sky" });
-    var self = Session{ .io = io, .arena = alloc, .dir = dir, .out = out };
+    var self = Session{ .io = io, .arena = alloc, .display_allocator = gpa, .dir = dir, .out = out };
     var buf: [8192]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     const input = &stdin.interface;
