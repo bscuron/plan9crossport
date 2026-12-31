@@ -42,6 +42,60 @@ with fixture["private_display"](root) as (screen, env, cwd):
         start("acme", "-c1", "-W", "800x600", "-f", "/mnt/font/Fixed/15/font", "file")
         for service in ("mail", "acme"):
             wait_for((Path(env["NAMESPACE"]) / service).is_socket, service)
+        if len(sys.argv) > 2 and sys.argv[2] == "plumb":
+            (cwd / "rules").write_text("plumb to seemail\nplumb to showmail\nplumb to sendmail\nplumb to image\n")
+            start("plumber", "-f", "-p", "rules")
+            wait_for((Path(env["NAMESPACE"]) / "plumb").is_socket, "private plumber")
+            env.pop("PLAN9_MAIL_MARSHAL", None)
+            mail = start("9", "Mail")
+            wait_for(lambda: "Mail/mbox/" in read("index"), "missing mailbox")
+            wait_for(lambda: read("2/body").startswith("2/"), "mailbox startup")
+            original = (cwd / "inbox").read_bytes()
+            mixed = (b"From joe Mon Jan 02 01:02:03 UTC 2006\n"
+                     b"From: New User <joe@example.invalid>\nTo: test@example.invalid\n"
+                     b"Subject: Demo 3\nContent-Type: multipart/mixed; boundary=m\n\n"
+                     b"--m\nContent-Type: text/plain\n\nHello\n\n"
+                     b"--m\nContent-Type: image/png; name=demo.png\n"
+                     b"Content-Transfer-Encoding: base64\n\nYWJj\n--m--\n")
+            with (cwd / "inbox").open("ab") as inbox:
+                inbox.write(mixed)
+
+            def plumb(port, data, attrs=""):
+                args = [bin_dir / "plumb", "-d", port]
+                if attrs:
+                    args.extend(["-a", attrs])
+                sp.run([*args, data], cwd=cwd, env=env, timeout=4, check=True)
+
+            import hashlib
+            digest = hashlib.sha1(mixed).hexdigest()
+            plumb("seemail", "Mail/mbox/3", "mailtype=new digest=" + digest)
+            wait_for(lambda: read("2/body").startswith("3/"), "seemail did not refresh menu")
+            plumb("showmail", "Mail/other/1")
+            plumb("showmail", "Mail/mbox/2", "digest=bogus")
+            plumb("showmail", "Mail/mbox/3", "digest=" + digest)
+            wait_for(lambda: "Mail/mbox/3/" in read("index"), "showmail did not open")
+            body = ("From: joe@example.invalid\nDate: Mon Jan 02 01:02:03 UTC 2006\n"
+                    "To: test@example.invalid\nSubject: Demo 3\n\n\nHello\n"
+                    "\n===> 2/ (image/png) []\n\t9p read mail/mbox/3/2/body > "
+                    f"{cwd}/demo.png\n")
+            wait_for(lambda: read("3/body") == body, "unexpected multipart rendering")
+            check(sp.check_output([bin_dir / "9p", "read", "mail/mbox/3/2/body"],
+                                  cwd=cwd, env=env, timeout=4) == b"abc", "attachment decoding")
+            check(not (cwd / "demo.png").exists(), "Mail wrote an attachment without interaction")
+            plumb("showmail", "Mail/mbox/3")
+            plumb("sendmail", "test@example.invalid", "Subject=Sample")
+            wait_for(lambda: "Mail/mbox/Mail1" in read("index"), "missing draft")
+            wait_for(lambda: read("4/body") == "test@example.invalid\nSubject: Sample\n\n\n",
+                     "incorrect unsent draft")
+            check(read("index").count("Mail/mbox/3/") == 1, "duplicate message window")
+            plumb("seemail", "Mail/mbox/2", "mailtype=delete digest=bogus")
+            plumb("seemail", "Mail/mbox/1", "mailtype=delete")
+            wait_for(lambda: "1/" not in read("2/body"), "seemail did not remove row")
+            check("2/" in read("2/body"), "stale digest removed message")
+            check((cwd / "inbox").read_bytes() == original + mixed, "plumber changed mailbox")
+            check(mail.poll() is None, "Mail exited")
+            print("Private Mail plumb notifications, multipart display and unsent draft passed")
+            sys.exit(0)
         # Only a local recording stub can run. Never use a system mailer.
         mode = sys.argv[2] if len(sys.argv) > 2 else "record"
         check(mode in ("record", "reject", "unconfigured"), "unknown recorder mode")

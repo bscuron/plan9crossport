@@ -120,3 +120,17 @@ private home expanded. No attachment was written. Run
 selection and extraction paths. The port confines suggested destinations
 to basenames under home and quotes rc arguments. It uses its own HTML text
 renderer for HTML-only messages.
+
+I also connected the installed Mail to a private plumber with three local
+ports. A `showmail` event for Mail/mbox/2 opened the same multipart message.
+A `seemail` event for Mail/mbox/1 with mailtype=delete removed only row 1.
+A `sendmail` event containing test@example.invalid and Subject=Sample opened
+Mail/mbox/Mail1 containing the address, the Subject header and two blank
+lines. No Post action or mail transport was involved.
+
+Run `python3 tests/acme-mail.py zig-out plumb` for an isolated integration
+check. It also appends a synthetic mixed message, checks its local upas/fs
+digest with a new-mail notification, reads the decoded attachment, rejects
+a stale digest and proves the delete notification leaves the file intact.
+Mail subscribes at startup if a local plumber exists. Restart Mail after
+restarting that plumber to re-establish subscriptions.
