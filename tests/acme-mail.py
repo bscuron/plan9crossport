@@ -45,6 +45,20 @@ with fixture["private_display"](root) as (screen, env, cwd):
         screen.click(3, 21, top + 6)
         wait_for(lambda: "Mail/mbox/2/" in read("index"), "message open")
         wait_for(lambda: "sample 2" in read("3/body"), "message body")
+        # Write appends rawunix and a newline to an existing mailbox.
+        stored = cwd / "stored"
+        stored.write_bytes(b"")
+        sp.run([bin_dir / "9p", "write", "acme/3/tag"], input=b" Write ",
+               env=env, cwd=cwd, check=True, timeout=4)
+        time.sleep(.25)
+        shot = screen.snapshot("write")
+        tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
+                and shot.color(775, y-1) != "eaffff"]
+        screen.click(2, 16 + (read("3/tag").index("Write") + 2)*9, tags[2]+7)
+        wait_for(lambda: "[wrote]" in read("2/body"), "Write did not mark the menu")
+        inbox = (cwd / "inbox").read_bytes()
+        check(stored.read_bytes() == inbox[inbox.index(b"From joe", 1):] + b"\n",
+              "incorrect Write content")
         pos = read("3/body").index("sample")
         for leaf, data in (("addr", f"#{pos},#{pos+6}".encode()), ("ctl", b"dot=addr\nshow\n")):
             sp.run([bin_dir / "9p", "write", "acme/3/" + leaf],
@@ -97,6 +111,11 @@ with fixture["private_display"](root) as (screen, env, cwd):
             ident = row.split()[0]
             wait_for(lambda: "Saved 2" in read(ident + "/body"), "wrong mailbox contents")
             check(subject(name) == b"Saved 1", "wrong alias")
+            if name == "reused":
+                # The retained root control belongs to the old store.
+                # Its cleanup must not close the new store with that name.
+                rootctl(b"close reused")
+                rootctl(b"open 'user''s mail' reused")
             shot = screen.snapshot("named-" + name)
             tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
                     and shot.color(775, y-1) != "eaffff"]
@@ -113,7 +132,10 @@ with fixture["private_display"](root) as (screen, env, cwd):
         mailbox("mbox-0", str(stored), "mbox")
         check(subject("mbox") == b"Demo 1", "Mail replaced existing name")
         check(not subject("mbox-0"), "Mail left collision alias open")
-        print("Mail named store, path, alias and name collision passed")
+        mailbox("reused", str(stored), "reused")
+        check(subject("reused") == b"Saved 1", "Mail closed replacement store")
+        rootctl(b"close reused")
+        print("Mail named store, path, alias, name collision and replacement passed")
 
     def test_watcher():
         (cwd / "rules").write_text("plumb to seemail\n")

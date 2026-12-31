@@ -257,3 +257,12 @@ With only "sample" selected in a synthetic message, the installed Mail
 put "> sample" in a new QReply1 window. A second Q appended the same
 line to QReply1 and left it dirty. The quote mode of tests/acme-mail.py
 checks the exact draft body after each Q, without posting anything.
+
+Installed Mail Write appended the unixheader, raw message and one newline
+to an existing private HOME/mail/stored, then appended [wrote] to the
+message's mailbox row. The Zig quote test verifies the same bytes and
+annotation. The local server handles Write with its checked atomic update
+and limits destinations to existing regular sibling mboxes. Unlike Save,
+it will not create a file. The named test also closes and reopens an
+alias externally before Mail exits. The server rejects the stale close
+with MailboxChanged and leaves the replacement open.

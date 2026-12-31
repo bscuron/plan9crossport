@@ -531,15 +531,16 @@ const App = struct {
         state.marked = enabled;
         app.warned = false;
     }
-    fn save(app: *App, a: Alloc, state: *State, target: Str) !void {
+    fn save(app: *App, a: Alloc, state: *State, target: Str, mode: enum { save, write }) !void {
         const dest = if (target.len == 0) "stored" else target;
         if (std.mem.findAny(u8, dest, "\r\n\t") != null) return error.BadMailboxName;
         const text = try app.boxText(a, "body");
         const id = state.message.remote_id.?;
         const r = row(text, id) orelse return error.MissingRow;
-        const note = if (target.len == 0) "\t[saved]" else try std.fmt.allocPrint(a, "\t[saved {s}]", .{target});
+        const label: Str = if (mode == .save) "saved" else "wrote";
+        const note = try std.fmt.allocPrint(a, "\t[{s}{s}{s}]", .{ label, if (target.len == 0) @as(Str, "") else " ", target });
         var cmd = Io.Writer.Allocating.init(a);
-        try cmd.writer.writeAll("save ");
+        try cmd.writer.print("{s} ", .{@tagName(mode)});
         try quote(&cmd.writer, dest);
         try cmd.writer.print(" {d}/", .{id});
         try app.control(cmd.written(), state.message);
@@ -583,12 +584,12 @@ const App = struct {
     }
     const Action = enum { handled, close, delegate };
     fn mailboxCommand(app: *App, a: Alloc, state: ?*State, text: Str, arg: Str) !Action {
-        var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+        var words = mailbox.Fields{ .rest = try a.dupe(u8, text) };
         const verb = words.next() orelse return .delegate;
         const target = words.next() orelse arg;
         if (state) |item| {
-            if (eq(verb, "Save")) {
-                try app.save(a, item, target);
+            if (eq(verb, "Save") or eq(verb, "Write")) {
+                try app.save(a, item, target, if (eq(verb, "Save")) .save else .write);
             } else if (eq(verb, "Delmesg")) {
                 try app.mark(a, item, true);
                 return .close;
@@ -601,7 +602,7 @@ const App = struct {
             while (lines.next()) |line| {
                 if (line.len == 0 or !std.ascii.isDigit(line[0])) continue;
                 const item = app.find(std.mem.sliceTo(line, '/')) orelse continue;
-                if (target.len != 0) try app.save(a, item, target);
+                if (target.len != 0) try app.save(a, item, target, .save);
                 try app.mark(a, item, true);
             }
         } else if (eq(verb, "Get")) {
@@ -892,8 +893,9 @@ const App = struct {
                 var scratch = std.heap.ArenaAllocator.init(app.allocator);
                 defer scratch.deinit();
                 const arg = std.mem.trim(u8, e.arg.bytes(), " \t\r\n");
-                if (eq(text, "Mail")) {
-                    try app.draft(scratch.allocator(), null, "Mail", arg, &.{}, "");
+                if (eq(text, "Mail") or std.mem.startsWith(u8, text, "Mail ")) {
+                    var recipient = mailbox.Fields{ .rest = try scratch.allocator().dupe(u8, text[4..]) };
+                    try app.draft(scratch.allocator(), null, "Mail", recipient.next() orelse arg, &.{}, "");
                     continue;
                 }
                 const q = eq(text, "Q") or eq(text, "Q Reply") or eq(text, "Q Reply all");
