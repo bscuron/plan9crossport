@@ -64,7 +64,34 @@ pub const ImageReader = struct {
     read: *const fn (*anyopaque, u64, []u8) anyerror!void,
 };
 pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64, reader: ?ImageReader = null };
+/// Run an administrative console alongside a posted server. The listener
+/// and all client sessions have stopped before the console owner returns.
+pub const Control = struct {
+    pub const State = struct {
+        mutex: *Io.Mutex,
+        next_path: *u64,
+        failed: *bool,
+    };
+    context: *anyopaque,
+    run: *const fn (*anyopaque, ?State) anyerror!void,
+
+    fn serve(c: Control, io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, name: Str, ctx: anytype, comptime session: anytype, state: ?State) !void {
+        const post = @import("post9p.zig");
+        const Worker = struct {
+            fn listen(service: *post.Service, task_io: Io, data: @TypeOf(ctx)) !void {
+                try service.run(task_io, data, session);
+            }
+        };
+        var service = try post.listen(io, a, user, env, name);
+        defer service.deinit(io);
+        var task = try io.concurrent(Worker.listen, .{ &service, io, ctx });
+        defer task.cancel(io) catch {};
+        try c.run(c.context, state);
+    }
+};
+
 pub const Image = struct {
+    control: ?Control = null,
     allocator: Alloc,
     debug: bool = false,
     name: Str = "9660srv",
@@ -78,6 +105,7 @@ pub const Image = struct {
 
     pub fn serve(image: *const Image, user: Str, env: *const std.process.Environ.Map, service: ?Str, out: *Io.Writer) !void {
         const io = image.disk.io;
+        if (image.control) |control| return control.serve(io, image.allocator, user, env, service orelse return error.MissingService, image, session, null);
         if (service) |name| return @import("post9p.zig").serve(io, image.allocator, user, env, name, image, session);
         var buf: [max_frame]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
@@ -102,6 +130,7 @@ pub const Image = struct {
 /// A persistent backend owns its nodes and must keep them live while serving.
 /// All sessions serialize mutations and their associated commits.
 pub const Persistence = struct {
+    control: ?Control = null,
     context: *anyopaque,
     commit: *const fn (*anyopaque, u64) anyerror!void,
     tick: ?*const fn (*anyopaque, u32) anyerror!u64 = null,
@@ -114,6 +143,11 @@ pub const Persistence = struct {
         var host = Host{ .owner = &owner, .io = io, .debug = debug };
         var timer = if (b.tick != null) try io.concurrent(Host.timer, .{&host}) else null;
         defer if (timer) |*task| task.cancel(io) catch {};
+        if (b.control) |control| return control.serve(io, a, b.user, env, service orelse return error.MissingService, &host, Host.session, .{
+            .mutex = &host.mutex,
+            .next_path = &owner.next_path,
+            .failed = &b.failed,
+        });
         if (service) |name| return @import("post9p.zig").serve(io, a, b.user, env, name, &host, Host.session);
         var buf: [max_frame]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);

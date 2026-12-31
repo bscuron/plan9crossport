@@ -399,8 +399,14 @@ Run `9 fossil/fossil -t` for a console on standard input and output.
 Use `fsys main config image` then `open -V`, or supply startup commands
 with `-c`. The console supports `stat`, `df`, `epoch`, `sync`, `check`,
 `vac`, edits, snapshots and `close`. Use `help` to list commands and
-`exit` to quit. A console takes the image lock for each command. Run
-9P service sessions separately. Console arguments are split on whitespace.
+`exit` to quit. Console arguments are split on whitespace.
+
+Run `srv store` in the console after opening an image, or pass
+`-c 'srv store'` with the startup commands, to serve the open filesystem
+while using the console. The service holds the image lock and serializes
+console commands with 9P requests and scheduled snapshots. Use `close`
+to stop the service and return to the prompt, or `quit` to stop both.
+Without a service, each console command takes its own image lock.
 
 For offline edits, open a local image with `fsys main open -V` and use
 `create path uid gid perm`, `remove path ...` or
