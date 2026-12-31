@@ -27,10 +27,15 @@ const Text = struct {
     scroll: usize = 0,
     escape: enum { none, esc, csi, osc, osc_end } = .none,
     cr: bool = false,
+    osc: std.ArrayList(u8) = .empty,
+    title: std.ArrayList(u8) = .empty,
+    relabel: bool = false,
     incomplete: [4]u8 = undefined,
     used: usize = 0,
     fn deinit(t: *Text) void {
         t.input.deinit(t.a);
+        t.osc.deinit(t.a);
+        t.title.deinit(t.a);
         t.output.deinit(t.a);
     }
     fn len(t: *Text) usize {
@@ -39,10 +44,121 @@ const Text = struct {
     fn rune(t: *Text, i: usize) u21 {
         return if (i < t.output.items.len) t.output.items[i] else t.input.items[i - t.output.items.len];
     }
+    fn label(t: *Text) !void {
+        const msg = t.osc.items;
+        if (msg.len == 0 or msg[0] != ';' or msg.len > 4096) return;
+        const title = msg[1..];
+        if (std.mem.eql(u8, title, "*9term-hold+")) {
+            t.hold = true;
+            return;
+        }
+        if (std.mem.indexOfScalar(u8, title, 0) != null or !std.unicode.utf8ValidateSlice(title)) return;
+        t.title.clearRetainingCapacity();
+        try t.title.appendSlice(t.a, title);
+        t.relabel = true;
+    }
+    fn directory(t: *Text) Str {
+        const title = t.title.items;
+        if (title.len == 0) return ".";
+        if (std.mem.lastIndexOfScalar(u8, title, '/')) |slash| {
+            if (slash + 1 < title.len and title[slash + 1] == '-') return title[0..@max(1, slash)];
+        }
+        return title;
+    }
+    fn word(c: u21) bool {
+        return c >= 128 or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+    }
+    fn doubleClick(t: *Text, at: usize) void {
+        t.anchor = at;
+        t.end = at;
+        const before = if (at == 0) '\n' else t.rune(at - 1);
+        const after = if (at == t.len()) '\n' else t.rune(at);
+        const opening = "({[<\n'\"\x60";
+        const right = ")}]>\n'\"\x60";
+        for (opening, right) |l, r| {
+            if (l == before) {
+                var depth: usize = 1;
+                for (at..t.len()) |i| {
+                    const c = t.rune(i);
+                    if (c == r) depth -= 1 else if (c == l) depth += 1;
+                    if (depth == 0) {
+                        t.end = i + @as(usize, @intFromBool(c == '\n'));
+                        return;
+                    }
+                }
+                if (l == '\n') t.end = t.len();
+                return;
+            }
+            if (r == after) {
+                var depth: usize = 1;
+                var i = at;
+                while (i != 0) {
+                    i -= 1;
+                    const c = t.rune(i);
+                    if (c == l) depth -= 1 else if (c == r) depth += 1;
+                    if (depth == 0) {
+                        t.anchor = i + 1;
+                        break;
+                    }
+                }
+                if (r == '\n') {
+                    if (depth != 0) t.anchor = 0;
+                    if (t.end < t.len()) t.end += 1;
+                }
+                return;
+            }
+        }
+        while (t.end < t.len() and word(t.rune(t.end))) t.end += 1;
+        while (t.anchor > 0 and word(t.rune(t.anchor - 1))) t.anchor -= 1;
+    }
+    fn complete(t: *Text, io: Io, base: Io.Dir) !void {
+        if (t.cursor < t.input.items.len and t.input.items[t.cursor] > ' ') return;
+        var first = t.cursor;
+        while (first > 0 and t.input.items[first - 1] > ' ') first -= 1;
+        const s = try t.encode(t.output.items.len + first, t.output.items.len + t.cursor);
+        defer t.a.free(s);
+        const slash = std.mem.lastIndexOfAny(u8, s, if (windows) "/\\" else "/");
+        const start = if (slash) |i| i + 1 else 0;
+        const path = s[0..start];
+        const root = if (std.fs.path.isAbsolute(path)) "" else t.directory();
+        const dir = try std.fs.path.join(t.a, &.{ root, path });
+        defer t.a.free(dir);
+        var result = try @import("complete.zig").complete(t.a, io, base, dir, s[start..]) orelse return;
+        defer result.deinit();
+        if (result.advance) {
+            var bytes = result.string orelse return;
+            while (utf.decode(bytes)) |r| {
+                try t.insert(r.value);
+                bytes = bytes[r.width..];
+            }
+        } else {
+            var candidates = Io.Writer.Allocating.init(t.a);
+            defer candidates.deinit();
+            const out = &candidates.writer;
+            try out.writeAll(if (result.nmatch == 0) "[no matches in " else "[");
+            if (result.filename.len > 32) try out.print("{d} files", .{result.filename.len}) else for (result.filename, 0..) |name, i| {
+                if (i != 0) try out.writeByte(' ');
+                try out.writeAll(name);
+            }
+            try out.writeAll("]\n");
+            const here = if (std.mem.lastIndexOfScalar(u21, t.output.items, '\n')) |j| j + 1 else 0;
+            var runes: Runes = .empty;
+            defer runes.deinit(t.a);
+            var bytes = candidates.written();
+            while (utf.decode(bytes)) |r| {
+                try runes.append(t.a, r.value);
+                bytes = bytes[r.width..];
+            }
+            try t.output.insertSlice(t.a, here, runes.items);
+        }
+        t.anchor = 0;
+        t.end = 0;
+    }
     fn receive(t: *Text, data: Str) !void {
         for (data) |byte| {
             switch (t.escape) {
                 .esc => {
+                    if (byte == ']') t.osc.clearRetainingCapacity();
                     t.escape = switch (byte) {
                         '[' => .csi,
                         ']' => .osc,
@@ -55,10 +171,14 @@ const Text = struct {
                     continue;
                 },
                 .osc => {
-                    if (byte == 7) t.escape = .none else if (byte == 27) t.escape = .osc_end;
+                    if (byte == 7) {
+                        try t.label();
+                        t.escape = .none;
+                    } else if (byte == 27) t.escape = .osc_end else if (t.osc.items.len <= 4096) try t.osc.append(t.a, byte);
                     continue;
                 },
                 .osc_end => {
+                    if (byte == 92) try t.label();
                     t.escape = if (byte == '\\') .none else .osc;
                     continue;
                 },
@@ -159,11 +279,11 @@ const Text = struct {
                 return;
             },
             0xf00e, 0xf00f => {
-                t.scroll +|= @max(1, rows / (if (k == 0xf00e) @as(usize, 3) else 2));
+                t.scroll +|= @max(1, rows * (if (k == 0xf00e) @as(usize, 1) else 2) / 3);
                 return;
             },
             0x80, 0xf013 => {
-                t.scroll -|= @max(1, rows / (if (k == 0x80) @as(usize, 3) else 2));
+                t.scroll -|= @max(1, rows * (if (k == 0x80) @as(usize, 1) else 2) / 3);
                 return;
             },
             0xf011 => {
@@ -199,10 +319,10 @@ const Text = struct {
             8 => if (t.cursor > 0) t.erase(t.cursor - 1, t.cursor),
             21, 23 => {
                 var start = t.cursor;
-                if (k == 23) while (start > 0 and t.input.items[start - 1] == ' ') {
+                if (k == 23) while (start > 0 and t.input.items[start - 1] != '\n' and !word(t.input.items[start - 1])) {
                     start -= 1;
                 };
-                while (start > 0 and t.input.items[start - 1] != '\n' and (k == 21 or t.input.items[start - 1] != ' ')) start -= 1;
+                while (start > 0 and t.input.items[start - 1] != '\n' and (k == 21 or word(t.input.items[start - 1]))) start -= 1;
                 t.erase(start, t.cursor);
             },
             10 => {
@@ -413,6 +533,8 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var session = try pty.Session.start(io, a, &env, self, "9term", args[i..], .{ .cols = cols, .rows = rows, .width = size.w, .height = size.h });
     defer session.deinit();
     var buttons: u32 = 0;
+    var previous_click: ?usize = null;
+    var click_time: u32 = 0;
     var dirty = true;
     while (true) {
         if (dirty) {
@@ -452,6 +574,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             const n = try session.read(&buf);
             if (n == 0) return 0;
             try text.receive(buf[0..n]);
+            if (text.relabel) {
+                try win.label(text.title.items);
+                text.relabel = false;
+            }
             dirty = true;
         }
         if (windows) {
@@ -485,7 +611,10 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             .close => return 0,
             .expose => try win.present(screen),
             .key => |k| {
-                try text.key(&session, k, cooked or session.cooked(), rows);
+                const editing = cooked or session.cooked();
+                if (editing and (k == 6 or k == 0xf014)) {
+                    text.complete(io, .cwd()) catch {};
+                } else try text.key(&session, k, editing, rows);
                 dirty = true;
             },
             .mouse => |m| {
@@ -499,7 +628,14 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     if (buttons & 1 != 0) text.scroll +|= n else if (buttons & 4 != 0) text.scroll -|= n else if (buttons & 2 != 0) text.scroll = grid.lines.items.len * (size.h - y) / size.h;
                 } else if (buttons & 1 != 0) {
                     text.end = grid.hit(&text, pos);
-                    if (pressed & 1 != 0) text.anchor = text.end;
+                    if (pressed & 1 != 0) {
+                        text.anchor = text.end;
+                        if (previous_click == text.end and m.time -% click_time < 500) {
+                            text.doubleClick(text.end);
+                            previous_click = null;
+                        } else previous_click = text.end;
+                        click_time = m.time;
+                    }
                     text.cursor = text.end -| text.output.items.len;
                 } else if (pressed & 2 != 0 and text.anchor != text.end) {
                     const selected = try text.encode(@min(text.anchor, text.end), @max(text.anchor, text.end));
@@ -572,4 +708,28 @@ test "queued 9term snapshots accept independently of the window pump" {
     var bytes: [32]u8 = undefined;
     var r = reader.reader(io, &bytes);
     try t.expectEqualStrings("next\nlast", try r.interface.take(9));
+}
+test "9term OSC directories and hold, completion and nested double clicks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/hello", .data = "" });
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    try text.receive("ab {cd {ef} gh}\nabc\n\x1b];wor");
+    try text.receive("k/-host\x07\x1b];*9term-hold+\x07");
+    try t.expectEqualStrings("work", text.directory());
+    try t.expect(text.hold);
+    text.doubleClick(4);
+    const inside = try text.encode(text.anchor, text.end);
+    defer t.allocator.free(inside);
+    try t.expectEqualStrings("cd {ef} gh", inside);
+    text.doubleClick(17);
+    try t.expectEqual(3, text.end - text.anchor);
+    try text.insert('h');
+    try text.complete(t.io, tmp.dir);
+    const input = try text.encode(text.output.items.len, text.len());
+    defer t.allocator.free(input);
+    try t.expectEqualStrings("hello ", input);
 }
