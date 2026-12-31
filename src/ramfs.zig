@@ -63,7 +63,11 @@ pub const ImageReader = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque, u64, []u8) anyerror!void,
 };
-pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64, reader: ?ImageReader = null };
+pub const ImageWriter = struct {
+    context: *anyopaque,
+    write: *const fn (*anyopaque, Str) anyerror!void,
+};
+pub const ImageEntry = struct { parent: usize, stat: p.Stat, offset: u64, reader: ?ImageReader = null, writer: ?ImageWriter = null };
 /// Run an administrative console alongside a posted server. The listener
 /// and all client sessions have stopped before the console owner returns.
 pub const Control = struct {
@@ -112,7 +116,7 @@ pub const Image = struct {
         try image.session(&input.interface, out);
     }
 
-    fn session(image: *const Image, in: *Io.Reader, out: *Io.Writer) !void {
+    pub fn session(image: *const Image, in: *Io.Reader, out: *Io.Writer) !void {
         var state = try ImageSession.init(image, max_frame);
         defer state.deinit();
         try serveLoop(image.disk.io, &state.server, in, out, image.debug);
@@ -328,8 +332,12 @@ const Server = struct {
         if (f.mode != null) return opened;
         if (s.image) |image| {
             const mode = t.mode & ~@as(u8, 32);
-            if (mode != 0 and mode != 3) return denied;
-            if (image.enforce_permissions and ((n.isDir() and mode != 0) or !n.permits(f.user, if (mode == 3) 1 else 4))) return denied;
+            if (image.entries[f.index].writer != null and (mode == 1 or mode == 17)) {
+                if (!n.permits(f.user, 2)) return denied;
+            } else {
+                if (mode != 0 and mode != 3) return denied;
+                if (image.enforce_permissions and ((n.isDir() and mode != 0) or !n.permits(f.user, if (mode == 3) 1 else 4))) return denied;
+            }
             r.qid = n.stat.qid;
             if (!image.preserve_qids) r.qid.version = 0 else r.iounit = s.limit - 24;
             f.mode = t.mode;
@@ -484,7 +492,17 @@ const Server = struct {
         }
         if (s.image != null and s.image.?.enforce_permissions and t.kind == .Tread and f.mode == null) return denied;
         if (s.image) |image| switch (t.kind) {
-            .Tcreate, .Twrite, .Twstat => return denied,
+            .Tcreate, .Twstat => return denied,
+            .Twrite => {
+                const writer = image.entries[f.index].writer orelse return denied;
+                if (((f.mode orelse return denied) & 3) != 1) return denied;
+                writer.write(writer.context, t.data) catch |err| return switch (err) {
+                    error.Canceled => error.Canceled,
+                    else => @errorName(err),
+                };
+                r.count = @intCast(t.data.len);
+                return null;
+            },
             .Tread => if (!n.isDir()) {
                 const count = @min(t.count, s.limit - 11, n.stat.length -| t.offset);
                 if (count == 0) return null;
