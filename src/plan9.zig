@@ -8,6 +8,7 @@ pub const regexp = @import("regexp.zig");
 pub const string = @import("string.zig");
 pub const memdraw = @import("memdraw.zig");
 pub const draw = @import("draw.zig");
+pub const font = @import("font.zig");
 pub const geometry = @import("geometry.zig");
 pub const Bin = @import("bin.zig");
 pub const avl = @import("avl.zig");
@@ -39,6 +40,7 @@ test {
     _ = Bin;
     _ = geometry;
     _ = draw;
+    _ = font;
     _ = memdraw;
     _ = string;
     _ = regexp;
