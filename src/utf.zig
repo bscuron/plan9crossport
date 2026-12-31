@@ -6,7 +6,7 @@ pub const max = 0x10ffff;
 const bad = Rune{ .value = 0xfffd, .width = 1 };
 
 // fullrune waits for this many bytes even for an invalid lead byte.
-fn required(first: u8) u3 {
+pub fn required(first: u8) u3 {
     return switch (first) {
         0...0x7f => 1,
         0x80...0xdf => 2,

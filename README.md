@@ -119,6 +119,7 @@ are separate processes and require an installation of their own.
 | `strings [file ...]` | Extract printable runs of at least six runes with byte offsets |
 | `namespace` | Print the service directory, creating a private display namespace when needed |
 | `plumb` | Send framed messages to the plumber over 9P |
+| `acmeevent` | Decode Acme event streams including expansions and chorded arguments |
 | `ramfs -i [-D]` | Serve an in-memory 9P2000 filesystem over standard I/O |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |

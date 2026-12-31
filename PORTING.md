@@ -128,7 +128,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/acid` | 14 | Pending |
 | `src/cmd/acidtypes` | 8 | Pending |
 | `src/cmd/acme` | 37 | Pending |
-| `src/cmd/acmeevent.c` | 1 | Pending |
+| `src/cmd/acmeevent.c` | 1 | Partial |
 | `src/cmd/ascii.c` | 1 | Partial (diagnostic prefix differs, native validation pending) |
 | `src/cmd/astro` | 32 | Pending |
 | `src/cmd/auth` | 67 | Pending |
@@ -273,7 +273,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/lib9p` | 15 | Pending |
 | `src/lib9pclient` | 20 | Partial |
 | `src/libString` | 19 | Partial |
-| `src/libacme` | 2 | Pending |
+| `src/libacme` | 2 | Partial (event streams and replies) |
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
 | `src/libavl` | 2 | Partial |
