@@ -4501,6 +4501,18 @@ const View = struct {
             }
         }
     }
+    // X11 devdraw always uses the small member of the cursor pair.
+    // The native cursor interface accepts a 32x32 mask, so pad the
+    // other pixels with transparent bits without scaling the hotspot.
+    const x_box_cursor: @import("cursor.zig").Cursor2 = blk: {
+        var shape: @import("cursor.zig").Cursor2 = .{ .offset = draw.Pt(-7, -7), .clr = @splat(0), .set = @splat(0) };
+        for (0..16) |y| {
+            const edge = @min(y, 15 - y);
+            std.mem.writeInt(u16, shape.clr[4 * y ..][0..2], if (edge < 5) 0xffff else 0xf81f, .big);
+            std.mem.writeInt(u16, shape.set[4 * y ..][0..2], if (edge < 1) 0 else if (edge < 4) 0x7ffe else 0x700e, .big);
+        }
+        break :blk shape;
+    };
     // The Plan 9 box cursor has a clear centre, a black six-pixel frame
     // and a two-pixel white outline. Both drag gestures use the same shape.
     const box_cursor: @import("cursor.zig").Cursor2 = blk: {
@@ -4559,7 +4571,8 @@ const View = struct {
             // with the column. Preserve window IDs and open 9P fids.
             const columns = v.columns;
             const headers = v.host.headers;
-            var mapping = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            var mapping: [Dump.max_columns]usize = undefined;
+            for (&mapping, 0..) |*mapped, i| mapped.* = i;
             for (order[0..n], 0..) |old, j| {
                 const new = v.columnAt(j);
                 mapping[old] = new;
@@ -5297,7 +5310,8 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             };
             if (box != (view.drag != null)) {
                 box = view.drag != null;
-                try x.setCursor(if (box) View.box_cursor else null);
+                const x11 = if (h.command_env) |env| eq(env.get("PLAN9_DISPLAY") orelse "", "x11") else false;
+                try x.setCursor(if (!box) null else if (x11) View.x_box_cursor else View.box_cursor);
             }
             if (view.closing) return;
             try view.showWarning();

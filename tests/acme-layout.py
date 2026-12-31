@@ -97,6 +97,46 @@ def main(prefix):
             entry = ninep("index").splitlines()[-1].split()
             assert entry[4:] == [b"1", b"+Errors", b"Del", b"Snarf", b"|", b"Look"], entry
 
+    with acme(prefix, ["-W", "800x600", "-c2"], ["one"], "Del\n") as (screen, wait, ninep):
+        screen.move(485, 22)
+        screen.button(1, True)
+        screen.move(577, 22)
+        try:
+            wait("dragging", lambda im: im.color(481, 24) == "8888cc")
+            for _ in range(20):
+                screen.pointer("box")
+                rows = (screen.output / "cursor-box.txt").read_text().splitlines()
+                if len(rows) == 220:
+                    break
+                time.sleep(.05)
+            pixels = {(int(x), int(y)): int(c, 16) & 0xffffffff
+                      for x, y, c in map(str.split, rows)}
+            expected = {}
+            for y in range(16):
+                for x in range(16):
+                    edge = min(x, y, 15-x, 15-y)
+                    if edge < 5:
+                        expected[x-7, y-7] = 0xffffffff if edge in (0, 4) else 0xff000000
+            assert pixels == expected, len(pixels)
+        finally:
+            screen.button(1, False)
+        wait("moved", lambda im: im.color(581, 24) == "8888cc"
+             and screen.pointer_state()[:2] == (585, 24))
+        screen.click(2, 23, 56)
+        wait("last-del", lambda im: im.color(40, 100) == "ffffff")
+        assert not ninep("index")
+
+    dump = ".\n/lib/font/bit/lucsans/unicode.8.font\n/lib/font/bit/lucm/unicode.9.font\n"
+    dump += " ".join(f"{n:11d}" for n in range(0, 100, 10)) + "\n"
+    with acme(prefix, ["-W", "1200x600", "-l", "two"], [], dump) as (screen, wait, _):
+        wait("ten-columns", lambda im: im.color(1081, 21) == "8888cc")
+        screen.move(1085, 22)
+        screen.button(1, True)
+        screen.move(65, 22)
+        screen.button(1, False)
+        wait("ten-reordered", lambda im: screen.pointer_state()[:2] == (71, 24)
+             and all(im.color(x+1, 21) == "8888cc" for x in (0, 65, *range(120, 961, 120))))
+
     with acme(prefix, ["-W", "800x600", "-c2"], []) as (screen, wait, _):
         wait("columns", lambda im: im.color(315, 210) == "ffffff"
              and im.color(478, 21) == im.color(479, 21) == "000000"
