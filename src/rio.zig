@@ -79,6 +79,7 @@ const Manager = struct {
     frame: Frame = .{},
     new_rect: ?X.Rect = null,
     restarting: bool = false,
+    tabcode: u8 = 0,
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
         if (button == 3) {
@@ -225,7 +226,13 @@ const Manager = struct {
                 try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, drag.cursor(m.w), 0 }, "");
                 try m.w.request(35, 0, &.{0}, "");
             } else {
-                if (button == 1) try m.activate(i);
+                if (target != m.focused and button >= 1 and button <= 3) {
+                    // The first click on an inactive client belongs to rio.
+                    // Release the synchronous grab without replaying it.
+                    try m.w.request(35, 0, &.{0}, "");
+                    if (button == 3) return m.popup(3, p);
+                    return m.activate(i);
+                }
                 try m.w.request(35, 2, &.{0}, "");
             }
         } else if (target == m.w.root) {
@@ -271,7 +278,26 @@ const Manager = struct {
             try m.property(m.atoms.active, 33, id);
         }
         if (raise and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
-        try m.w.request(42, 1, &.{ if (id == 0) 1 else id, 0 }, "");
+        try m.w.request(42, 1, &.{ if (id == 0) m.w.id + 32 else id, 0 }, "");
+    }
+    fn shuffle(m: *Manager, reverse: bool) !void {
+        // Clients are stored in increasing activation order. Shift-Alt-Tab
+        // lowers the top client without transferring keyboard focus.
+        const list = m.clients.items;
+        if (reverse) {
+            var i = list.len;
+            while (i > 0) {
+                i -= 1;
+                if (!list[i].visible(m.desktop)) continue;
+                const c = m.clients.orderedRemove(i);
+                m.clients.insertAssumeCapacity(0, c);
+                return m.w.request(12, 0, &.{ c.id, 64, 1 }, "");
+            }
+        } else {
+            for (list) |c| {
+                if (c.visible(m.desktop) and c.id != m.focused) return m.focus(c.id, true);
+            }
+        }
     }
     fn fallback(m: *Manager) !void {
         var i = m.clients.items.len;
@@ -347,7 +373,7 @@ const Manager = struct {
             return;
         }
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
-        try m.focus(id, !already);
+        if (!already) try m.focus(id, true);
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
         const i = m.find(id) orelse return;
@@ -417,6 +443,8 @@ const Manager = struct {
         const id = X.word(msg, 8);
         switch (msg[0] & 127) {
             1 => if (msg[1] != 0) try m.cancel(),
+            2 => if (m.tabcode != 0 and msg[1] == m.tabcode and X.half(msg, 28) & 8 != 0)
+                try m.shuffle(X.half(msg, 28) & 1 != 0),
             4, 5, 6, 7 => {
                 const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
                 switch (msg[0] & 127) {
@@ -488,6 +516,22 @@ const Manager = struct {
             try w.request(54, 0, &.{tile}, "");
         } else try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
         try w.request(61, 0, &.{ w.root, 0, 0 }, "");
+        // A mapped InputOnly focus sink keeps typing out of other clients
+        // while no window is active (PointerRoot would send it under the mouse).
+        try w.request(1, 0, &.{ w.id + 32, w.root, 0xffffffff, 0x10001, 2 << 16, 0, 1 << 9, 1 }, "");
+        try w.request(8, 0, &.{w.id + 32}, "");
+        try m.focus(0, false);
+        const first = w.min_keycode;
+        const count: u32 = @as(u32, w.max_keycode) - first + 1;
+        const map = try m.q.ask(101, &.{first | (count << 8)}, "");
+        const step = @as(usize, map.msg[1]) * 4;
+        if (step > 0 and map.data.len >= count * step) for (0..count) |offset| {
+            if (X.word(map.data, offset * step) != 0xff09) continue;
+            m.tabcode = first + @as(u8, @intCast(offset));
+            for ([_]u32{ 8, 9 }) |mask|
+                try w.request(33, 0, &.{ w.root, mask | (@as(u32, m.tabcode) << 16) | (1 << 24), 1 }, "");
+            break;
+        };
         try Drag.init(w);
         try Frame.init(w);
         if (m.screen == 0) try w.request(22, 0, &.{ w.id, m.atoms.running, 0 }, "");
@@ -573,7 +617,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, args: []co
                 "Right-click the gray desktop for the window menu. For New, drag with the right button.\n" ++
                 "On a border, drag with left or middle to resize, right to move.\n" ++
                 "Add -live to resize windows during border drags. Press Escape to cancel a drag.\n" ++
-                "Run 'rio restart' to switch to the first desktop and tile windows.\n" ++
+                "Run 'rio restart' to refresh management without retiling windows.\n" ++
                 "Run 'rio exit' or press Q with the desktop focused to restore windows and quit.\n", .{});
             return 0;
         }

@@ -193,6 +193,16 @@ pub fn main(init: std.process.Init) !void {
     var tiled: Rect = undefined;
     if (GetWindowRect(first, &tiled) == 0) return error.LostClient;
     try gestures(w, first);
+    var moved: Rect = undefined;
+    if (GetWindowRect(first, &moved) == 0) return error.LostClient;
+    try send(w, 8);
+    // Hide and restore serialize the restart request without a fixed sleep.
+    try send(w, 5);
+    try visible(first, second, 1);
+    try send(w, 6);
+    try visible(first, second, 2);
+    try expectFocus(first, "restart and restore");
+    try expectBox(first, moved);
     // Move can leave the windows disjoint. Wait for Tile to actually
     // restore the original geometry before posting Next.
     try send(w, 2);

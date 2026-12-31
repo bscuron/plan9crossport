@@ -1,0 +1,166 @@
+"""Observe rio gestures on disposable clients with and without WM_DELETE_WINDOW."""
+from pathlib import Path
+import ctypes as C
+import os
+import runpy
+import subprocess as sp
+import sys
+import time
+
+fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
+check = fixture["check"]
+client = r"""
+#include <X11/Xlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    Display *d = XOpenDisplay(NULL);
+    if (!d) return 1;
+    Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), atoi(argv[1]), 180, 300, 230, 1, 0, 0xeeeeee);
+    XStoreName(d, w, argv[1]);
+    XSelectInput(d,w,ButtonPressMask|StructureNotifyMask|FocusChangeMask);
+    Atom del = XInternAtom(d,"WM_DELETE_WINDOW",False);
+    Atom proto[] = {del, XInternAtom(d,"WM_TAKE_FOCUS",False)};
+    if (argc > 2) XSetWMProtocols(d,w,proto,2);
+    XMapWindow(d,w);
+    printf("0x%lx\n", w);
+    fflush(stdout);
+    for (;;) {
+        XEvent e;
+        XNextEvent(d,&e);
+        if (e.type == ButtonPress) printf("B%d\n",e.xbutton.button);
+        if (e.type == ClientMessage && e.xclient.data.l[0] == del) puts("close");
+        if (e.type == ClientMessage && e.xclient.data.l[0] == proto[1]) puts("takefocus");
+        if (e.type == DestroyNotify) puts("destroy");
+        fflush(stdout);
+    }
+}
+"""
+
+
+def exercise(manager, stop):
+    with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
+        src = cwd / "client.c"
+        src.write_text(client)
+        sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
+                "-o", str(cwd / "probe")], check=True)
+        s.xt.XTestGrabControl(s.display, 1)
+        s.x.XSync(s.display, 0)
+        procs = []
+        def run(*args, output=None):
+            p = sp.Popen(args, cwd=cwd, env=env, stdout=output, stderr=sp.DEVNULL)
+            procs.append(p)
+            time.sleep(.4)
+            return p
+
+        def state(w):
+            out = sp.check_output(["xwininfo", "-id", w], env=env, text=True)
+            return [int(line.split()[-1]) for line in out.splitlines()
+                    if "Absolute upper-left" in line or "Width:" in line or "Height:" in line] + ["IsViewable" in out]
+
+        def menu(offset):
+            s.move(900, 120)
+            s.button(3, True)
+            s.move(900, 120 + 16*offset)
+            s.button(3, False)
+
+        try:
+            a = run("./probe", "100", output=open(cwd/"a", "w"))
+            b = run("./probe", "500", "delete", output=open(cwd/"b", "w"))
+            wa, wb = [(cwd/file).read_text().splitlines()[0] for file in ("a", "b")]
+            rio = run(manager, "-virtuals", "2")
+            time.sleep(.5)
+            assert rio.poll() is None
+            initial = state(wa)
+            print("initial", initial, state(wb), flush=True)
+            if stop == "focus":
+                def focus():
+                    window, revert = C.c_ulong(), C.c_int()
+                    s.x.XGetInputFocus(s.display, C.byref(window), C.byref(revert))
+                    return hex(window.value)
+                def alt_tab(shift):
+                    keys = [0xffe9] + ([0xffe1] if shift else []) + [0xff09]
+                    for down, codes in ((1, keys), (0, reversed(keys))):
+                        for sym in codes:
+                            code = s.x.XKeysymToKeycode(s.display, C.c_ulong(sym))
+                            s.xt.XTestFakeKeyEvent(s.display, code, down, C.c_ulong(15))
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.25)
+                print("focus",wa,wb,focus(),flush=True)
+                s.click(1,170,310)
+                s.click(1,170,310)
+                check(focus() == wa and (cwd/"a").read_text().splitlines()[1:] == ["B1"],
+                      "Inactive B1 must focus and consume only the first click")
+                s.click(2,600,310)
+                check(focus() == wb and "B2" not in (cwd/"b").read_text(), "Inactive B2 focus")
+                alt_tab(False)
+                check(focus() == wa, "Alt-Tab focus")
+                alt_tab(True)
+                check(focus() == wa, "Shift-Alt-Tab changed focus")
+                s.click(1,600,310)
+                s.move(170,310)
+                s.button(3,True)
+                menu_image=s.snapshot("inactive")
+                check(menu_image.color(145,310) == "448844", "Inactive B3 menu")
+                s.move(400,400)
+                s.button(3,False)
+                return
+            if stop == "delete":
+                menu(3)
+                s.move(150, 215)
+                s.button(3, True)
+                check(a.poll() is None and state(wa)[-1], "Delete fired before release")
+                s.button(3, False)
+                time.sleep(.3)
+                check(a.poll() is not None, "Delete left the X connection alive")
+                menu(0)
+                s.click(3, 600, 310)
+                check(b.poll() is None and "close" in (cwd/"b").read_text(), "Missing WM_DELETE_WINDOW")
+                menu(0)
+                shift = s.x.XKeysymToKeycode(s.display, C.c_ulong(0xffe1))
+                s.xt.XTestFakeKeyEvent(s.display,shift,1,C.c_ulong(10))
+                s.click(3,600,310)
+                s.xt.XTestFakeKeyEvent(s.display,shift,0,C.c_ulong(10))
+                s.x.XSync(s.display,0)
+                check(b.poll() is not None, "Shift-Delete ignored")
+                return
+            s.click(1, 600, 310)
+            s.click(1, 170, 310)
+            s.click(1, 170, 310)
+            s.click(2, 600, 310)
+            print("events", (cwd/"a").read_text().splitlines()[1:], (cwd/"b").read_text().splitlines()[1:], flush=True)
+            s.click(1, 98, 280)
+            check(state(wa) == initial, "Click changed the border geometry")
+            s.click(5, 98, 280)
+            check(state(wa) == initial, "Wheel tick changed the border geometry")
+            menu(4)
+            s.move(150, 215)
+            s.button(3, True)
+            check(state(wa)[-1], "Hide fired before release")
+            s.move(940, 430)
+            s.button(3, False)
+            check(state(wa)[-1], "Release off target did not cancel Hide")
+            menu(0)
+            s.click(3, 150, 215)
+            check(not state(wa)[-1], "Hide on release failed")
+            if stop == "restart":
+                sp.run([manager, "restart"], env=env, cwd=cwd, check=True, timeout=5)
+                time.sleep(1)
+            elif stop == "kill":
+                rio.kill()
+                rio.wait(timeout=4)
+            else:
+                rio.terminate()
+                rio.wait(timeout=4)
+            check(state(wa)[-1] == (stop != "restart"), f"{stop} hidden window state")
+            check(state(wb)[-1], f"{stop} lost visible client")
+        finally:
+            for p in reversed(procs):
+                if p.poll() is None:
+                    p.terminate()
+                    p.wait(timeout=5)
+
+
+for action in sys.argv[2:] or ["focus", "delete", "restart", "term", "kill"]:
+    exercise(str(Path(sys.argv[1]).resolve()), action)
+    print(action, "passed", flush=True)
