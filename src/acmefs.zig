@@ -70,6 +70,7 @@ const Window = struct {
     origin: usize = 0,
     changes: std.ArrayList(Change) = .empty,
     revision: usize = 0,
+    generation: u64 = 0,
     saved_revision: ?usize = 0,
 
     const Change = struct {
@@ -163,6 +164,7 @@ const Window = struct {
         for (names.items) |name| try listing.appendSlice(h.a, name);
         w.resetHistory(h.a);
         w.body.deinit(h.a);
+        w.generation +%= 1;
         w.body = listing;
         w.crlf = false;
         w.stamp = null;
@@ -180,6 +182,7 @@ const Window = struct {
         if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
         w.resetHistory(h.a);
         w.body.deinit(h.a);
+        w.generation +%= 1;
         w.body = .fromOwnedSlice(contents);
         // Preserve raw 9P offsets. Only newly typed or pasted newlines
         // follow the file's first line ending.
@@ -286,6 +289,7 @@ const Window = struct {
         const q0 = if (w.readers == 0) 0 else runes(w.body.items[0..where.start]);
         if (w.readers != 0 and where.start != where.end) try w.notify(h, source, 'D', q0, q0 + runes(w.body.items[where.start..where.end]), "");
         try w.body.replaceRange(h.a, where.start, where.end - where.start, text);
+        w.generation +%= 1;
         if (text.len != 0) try w.notify(h, source, 'I', q0, q0 + runes(text), text);
         for ([_]*usize{ &w.dot.start, &w.dot.end, &w.addr.start, &w.addr.end }) |pos| {
             if (pos.* >= where.start) pos.* = where.start + text.len + (pos.* -| where.end);
@@ -569,6 +573,10 @@ const Command = struct {
     bin: Str = "",
     dir: Str = "",
     text: Str = "",
+    input: ?Str = null,
+    replace: bool = false,
+    generation: u64 = 0,
+    where: Range = zero,
     fn free(job: *Command) void {
         job.arena.deinit();
         std.heap.page_allocator.destroy(job);
@@ -589,34 +597,83 @@ const Command = struct {
         try job.env.put("acmeaddr", try std.fmt.allocPrint(a, "#{d},#{d}", .{ runes(w.body.items[0..w.dot.start]), runes(w.body.items[0..w.dot.end]) }));
         const cwd = try std.process.currentPathAlloc(h.io, a);
         job.dir = try std.fs.path.resolve(a, &.{ cwd, if (w.isdir) name else std.fs.path.dirname(name) orelse cwd });
-        job.text = try a.dupe(u8, script);
+        const mode = script[0];
+        const pipe = mode == '|' or mode == '<' or mode == '>';
+        const command = if (pipe) std.mem.trimStart(u8, script[1..], " \t") else script;
+        if (command.len == 0) return error.InvalidCommand;
+        job.generation = w.generation;
+        job.where = w.dot;
+        if (mode == '|' or mode == '>') job.input = try a.dupe(u8, w.body.items[w.dot.start..w.dot.end]);
+        job.replace = mode == '|' or mode == '<';
+        job.text = try a.dupe(u8, command);
         job.bin = try a.dupe(u8, h.command_bin);
         h.active_commands += 1;
         errdefer h.active_commands -= 1;
         try h.commands.concurrent(h.io, worker, .{job});
     }
-    fn capture(job: *Command) !Str {
+    const Result = struct { out: Str = "", diagnostics: Str = "", success: bool = false };
+    const cap = 4 * 1024 * 1024;
+    fn feed(io: Io, file: Io.File, data: Str) anyerror!void {
+        defer file.close(io);
+        file.writeStreamingAll(io, data) catch |err| if (err != error.BrokenPipe) return err;
+    }
+    fn capture(job: *Command) !Result {
         const a = job.arena.allocator();
-        const result = try std.process.run(a, job.host.io, .{
+        const io = job.host.io;
+        var child = try std.process.spawn(io, .{
             .argv = &.{ job.bin, "rc", "-c", job.text },
             .cwd = .{ .path = job.dir },
             .environ_map = &job.env,
-            .stdout_limit = .limited(4 * 1024 * 1024),
-            .stderr_limit = .limited(4 * 1024 * 1024),
+            .stdin = if (job.input == null) .ignore else .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .create_no_window = true,
         });
-        const status: Str = if (result.term.success()) "" else try std.fmt.allocPrint(a, "acme: {f}\n", .{result.term});
-        return std.mem.concat(a, u8, &.{ result.stdout, result.stderr, status });
+        // Drain both child streams while feeding stdin. Writing the
+        // entire selection first would deadlock on large filters.
+        var feeder: ?Io.Future(anyerror!void) = null;
+        defer if (feeder) |*f| f.cancel(io) catch {};
+        defer child.kill(io);
+        if (job.input) |data| {
+            feeder = try io.concurrent(feed, .{ io, child.stdin.?, data });
+            child.stdin = null;
+        }
+        var storage: Io.File.MultiReader.Buffer(2) = undefined;
+        var streams: Io.File.MultiReader = undefined;
+        streams.init(a, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer streams.deinit();
+        while (streams.fill(4096, .none)) |_| {
+            if (streams.reader(0).bufferedLen() > cap or streams.reader(1).bufferedLen() > cap) return error.StreamTooLong;
+        } else |err| if (err != error.EndOfStream) return err;
+        try streams.checkAnyError();
+        const term = try child.wait(io);
+        if (feeder) |*f| try f.await(io);
+        const status: Str = if (term.success()) "" else try std.fmt.allocPrint(a, "acme: {f}\n", .{term});
+        return .{ .out = try streams.toOwnedSlice(0), .diagnostics = try std.mem.concat(a, u8, &.{ streams.reader(1).buffered(), status }), .success = term.success() };
+    }
+    fn publish(job: *Command, result: Result) !void {
+        const h = job.host;
+        const w = h.get(job.id);
+        if (job.replace and result.success and w != null and w.?.generation == job.generation) {
+            const selected = std.meta.eql(w.?.dot, job.where);
+            try w.?.replace(h, job.where, result.out);
+            if (selected) w.?.dot = .{ .start = job.where.start, .end = job.where.start + result.out.len };
+            return h.output(job.id, result.diagnostics);
+        }
+        const warning: Str = if (job.replace and result.success) "acme: buffer changed, filter output follows\n" else "";
+        const data = try std.mem.concat(job.arena.allocator(), u8, &.{ warning, result.out, result.diagnostics });
+        try h.output(job.id, data);
     }
     fn worker(job: *Command) Io.Cancelable!void {
         defer job.free();
         const h = job.host;
         var buf: [256]u8 = undefined;
-        const bytes = job.capture() catch |err| if (err == error.Canceled) return error.Canceled else std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n";
+        const result = job.capture() catch |err| if (err == error.Canceled) return error.Canceled else Result{ .diagnostics = std.fmt.bufPrint(&buf, "acme: {s}\n", .{@errorName(err)}) catch "acme: command failed\n" };
         try h.mutex.lock(h.io);
         defer h.mutex.unlock(h.io);
         h.active_commands -= 1;
         h.changed = true;
-        h.output(job.id, bytes) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
+        job.publish(result) catch |err| std.debug.print("acme: {s}\n", .{@errorName(err)});
     }
 };
 
@@ -2325,4 +2382,31 @@ test "Acme command execution requires an explicit prompt submit and never follow
     try h.output(w.id, "third\n");
     try t.expect(h.error_window.? != output.id);
     try t.expectEqualStrings("manual hello\nagain\n", output.body.items);
+}
+
+test "Acme selection pipes log one undo step and avoid overwriting concurrent edits" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    try w.body.appendSlice(a, "first λ last");
+    w.dot = .{ .start = 6, .end = 8 };
+    var job = Command{ .host = &h, .id = w.id, .where = w.dot, .generation = w.generation, .replace = true };
+    defer job.arena.deinit();
+    try job.publish(.{ .out = "middle", .success = true });
+    try t.expectEqualStrings("first middle last", w.body.items);
+    try t.expectEqualStrings("middle", w.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqual(1, w.revision);
+    try w.history(&h, false);
+    try t.expectEqualStrings("first λ last", w.body.items);
+    job.generation = w.generation;
+    try w.replace(&h, zero, "!");
+    try job.publish(.{ .out = "delayed", .success = true });
+    try t.expectEqualStrings("!first λ last", w.body.items);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.body.items, "delayed"));
+    job.generation = w.generation;
+    try job.publish(.{ .out = "bad", .diagnostics = "failed" });
+    try t.expectEqualStrings("!first λ last", w.body.items);
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.body.items, "badfailed"));
 }
