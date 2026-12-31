@@ -1060,6 +1060,41 @@ const Terminal = struct {
     }
     const edits = [_]Str{ "cut", "paste", "snarf", "look", "undo", "redo" };
     const files = [_]Str{ "new", "close", "write" };
+    fn openLocation(t: *Terminal, location: Str) !void {
+        const m = t.menu;
+        var file = location;
+        var addr: Str = "";
+        if (std.mem.cutScalarLast(u8, location, ':')) |parts| {
+            if (parts[1].len != 0 and std.ascii.isDigit(parts[1][0])) {
+                file = parts[0];
+                addr = parts[1];
+            }
+        }
+        const cwd = try std.process.currentPathAlloc(m.io, m.scratch);
+        defer m.scratch.free(cwd);
+        const e = for (m.files.items) |candidate| {
+            if (candidate.name.len == 0) continue;
+            const absolute = try std.fs.path.resolve(m.scratch, &.{ cwd, candidate.name });
+            defer m.scratch.free(absolute);
+            if (std.mem.eql(u8, absolute, file)) break candidate;
+        } else try m.create(try m.a.dupe(u8, file));
+        if (m.current != e) t.origin = 0;
+        m.current = e;
+        m.load(e);
+        if (addr.len != 0) {
+            e.dot = resolveAddress(m.scratch, e.text, e.dot, addr) catch |err| blk: {
+                try m.message("?{s}\n", .{@errorName(err)});
+                break :blk e.dot;
+            };
+        }
+        t.command_focus = false;
+        t.typing = null;
+        t.popup = null;
+        t.anchor = null;
+        t.warned = false;
+        t.close_warning = null;
+        try t.reveal(e);
+    }
     fn openMenu(t: *Terminal, p: draw.Point, button: u32) !void {
         t.labels.clearRetainingCapacity();
         const a = t.menu.scratch;
@@ -1219,9 +1254,28 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
     t.clip.attach(io, env, &x);
     defer t.clip.deinit(gpa);
     defer t.labels.deinit(gpa);
+    const open = @import("samopen.zig");
+    var storage: [8]open.Request = undefined;
+    var inbox = open.Inbox{ .a = gpa, .io = io, .queue = .init(&storage) };
+    inbox.start(env);
+    defer inbox.deinit();
+    var repaint = true;
     while (true) {
-        try t.paint();
-        try x.present(t.image);
+        if (inbox.service != null) {
+            var req: [1]open.Request = undefined;
+            if (try inbox.queue.get(io, &req, 0) != 0) {
+                try t.openLocation(req[0].file());
+                try x.foreground();
+                repaint = true;
+            }
+        }
+        if (repaint) {
+            try t.paint();
+            try x.present(t.image);
+            repaint = false;
+        }
+        if (inbox.service != null and !try x.waitEvent(40)) continue;
+        repaint = true;
         switch (try x.event()) {
             .key => |k| if (!try t.key(k)) break,
             .mouse => |m| try t.mouse(m),

@@ -65,6 +65,18 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                     return 0;
                 }
             }
+            if(argc>1 && !strcmp(argv[1],"samwrite") && s && !strcmp(s,"sam")){
+                XEvent e={0};
+                e.xkey.type=KeyPress;
+                e.xkey.window=w;
+                for(const char *p="xs\033q\n";*p;p++){
+                    e.xkey.state=*p=='s'?ControlMask:0;
+                    e.xkey.keycode=XKeysymToKeycode(d,*p=='\n'?0xff0d:*p=='\033'?0xff1b:*p);
+                    XSendEvent(d,w,False,KeyPressMask,&e);
+                }
+                XSync(d,False);
+                return 0;
+            }
             if(argc>1 && !strcmp(argv[1],"sam") && s && !strcmp(s,"sam")){
                 XResizeWindow(d,w,530,420);
                 XSync(d,False);
@@ -134,7 +146,7 @@ cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -lXfixes -o "$tmp/
 kill -0 "$server"
 PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
 import subprocess,struct,sys,signal,os,tempfile,time
-signal.alarm(10)
+signal.alarm(20)
 p=subprocess.Popen([sys.argv[1],"devdraw"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
 def size(s):
     return struct.pack(">I",len(s))+s
@@ -268,6 +280,7 @@ with tempfile.TemporaryDirectory() as root:
         p.wait()
 
 with tempfile.TemporaryDirectory() as root:
+    os.environ["NAMESPACE"]=root
     path=root+"/sample"
     with open(path,"w") as f: f.write("before")
     p=subprocess.Popen([sys.argv[1],"sam",path])
@@ -278,5 +291,29 @@ with tempfile.TemporaryDirectory() as root:
     finally:
         if p.poll() is None: p.kill()
         p.wait()
+    other=root+"/Unicode λ"
+    with open(other,"w") as f: f.write("first\nsecond\nthird\n")
+    p=subprocess.Popen([sys.argv[1],"sam",path])
+    waiter=None
+    try:
+        for _ in range(100):
+            if os.path.exists(root+"/sam.open"): break
+            time.sleep(.02)
+        assert os.path.exists(root+"/sam.open")
+        subprocess.run([sys.argv[1],"B","+1",path],check=True)
+        waiter=subprocess.Popen([sys.argv[1],"E","+2",other],stdout=subprocess.PIPE)
+        assert waiter.stdout.readline().startswith(b"editing ")
+        time.sleep(.2)
+        subprocess.run([sys.argv[2],"samwrite"],check=True)
+        assert p.wait(timeout=5)==0
+        assert waiter.wait(timeout=3)==0
+        assert not os.path.exists(root+"/sam.open")
+        with open(path) as f: assert f.read()=="abc"
+        with open(other) as f: assert f.read()=="first\nxthird\n"
+    finally:
+        for child in (p,waiter):
+            if child is None: continue
+            if child.poll() is None: child.kill()
+            child.wait()
 PY
 sh "$(dirname "$0")/netfiles-acme.sh" "$(dirname "${NINE:-zig-out/bin/9}")" "$tmp/probe"
