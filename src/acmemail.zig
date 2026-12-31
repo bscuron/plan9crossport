@@ -89,6 +89,7 @@ fn headers(a: Alloc, out: *Io.Writer, m: *const Message) !void {
 const formats = [_]struct { mime: Str, port: Str, suffix: Str }{
     .{ .mime = "image/gif", .port = "image", .suffix = ".gif" },
     .{ .mime = "image/jpeg", .port = "image", .suffix = ".jpg" },
+    .{ .mime = "image/jpeg", .port = "image", .suffix = ".jpeg" },
     .{ .mime = "image/png", .port = "image", .suffix = ".png" },
     .{ .mime = "application/postscript", .port = "postscript", .suffix = ".ps" },
     .{ .mime = "application/pdf", .port = "postscript", .suffix = ".pdf" },
@@ -308,7 +309,12 @@ const App = struct {
             break :blk null;
         };
         if (port == .showmail) {
-            if (target) |state| try app.show(state);
+            if (target) |state| {
+                const already_open = state.opened;
+                try app.show(state);
+                const path = std.mem.trim(u8, event.data[app.name.len + component.len ..], "/");
+                if (already_open or path.len != 0) _ = try app.viewer(a, state.message, path);
+            }
             return;
         }
         const action = event.lookup("mailtype") orelse return;
@@ -323,6 +329,47 @@ const App = struct {
             state.marked = false;
             state.removed = true;
         }
+    }
+
+    // Construct the viewer request exclusively from a known message,
+    // numbered children and the viewer table. No external path is used.
+    fn viewer(app: *App, a: Alloc, m: *const Message, path: Str) !bool {
+        var node = m;
+        var name = Io.Writer.Allocating.init(a);
+        try name.writer.print("{s}{d}/", .{ app.name, m.remote_id.? });
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |piece| {
+            if ((eq(piece, "body") or std.mem.startsWith(u8, piece, "body.")) and parts.peek() == null) break;
+            const number = std.fmt.parseInt(usize, piece, 10) catch return false;
+            if (number == 0 or number > node.parts.items.len) return false;
+            node = &node.parts.items[number - 1];
+            try name.writer.print("{d}/", .{number});
+        }
+        const fallback = printable(node.mime) and !std.mem.startsWith(u8, node.mime, "text/");
+        for (formats) |f| {
+            if (!eq(node.mime, f.mime) and !(fallback and std.ascii.endsWithIgnoreCase(node.filename, f.suffix))) continue;
+            try name.writer.print("body{s}", .{f.suffix});
+            const msg = plumb.Message{ .src = "Mail", .dst = f.port, .data = name.written() };
+            var bytes = Io.Writer.Allocating.init(a);
+            try msg.pack(&bytes.writer);
+            var s: Session = undefined;
+            try s.connect(app.io, app.plumber, app.user, "", false);
+            defer s.close(app.io);
+            s.client.quiet = true;
+            try s.client.walk("send");
+            try s.client.open(1);
+            try s.client.write(0, bytes.written());
+            return true;
+        }
+        return false;
+    }
+
+    fn viewSelection(app: *App, a: Alloc, m: *const Message, text: Str) !bool {
+        const source = try std.fmt.allocPrint(a, "{s}/{s}/", .{ app.service, app.mailbox_name });
+        const path = if (std.mem.startsWith(u8, text, app.name)) text[app.name.len..] else if (std.mem.startsWith(u8, text, source)) text[source.len..] else text;
+        const id = std.mem.sliceTo(path, '/');
+        if ((std.fmt.parseInt(usize, id, 10) catch return false) != m.remote_id.?) return false;
+        return app.viewer(a, m, path[id.len..]);
     }
 
     fn show(app: *App, target: *State) !void {
@@ -658,14 +705,40 @@ const App = struct {
             try w.ctl("cleartag\n");
             try w.write("tag", "fmt Look Post Undo");
         }
-        while (try events.next()) |e| {
+        while (events.next() catch |err| {
+            // Io.Reader reports a canceled socket read as ReadFailed when
+            // closing the mailbox cancels its outstanding window readers.
+            if (w.session.input.err) |cause| {
+                if (err == error.ReadFailed and cause == error.Canceled) return error.Canceled;
+            }
+            return err;
+        }) |e| {
             if (e.original.origin != 'M') continue;
             if (!composing) try app.mutex.lock(app.io);
             defer if (!composing) app.mutex.unlock(app.io);
             const text = std.mem.trim(u8, e.target().text.bytes(), " \t\r\n");
             const op = e.original.op;
+            if (m != null and op == 'L') {
+                var scratch = std.heap.ArenaAllocator.init(app.allocator);
+                defer scratch.deinit();
+                if (app.viewSelection(scratch.allocator(), m.?, text) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => blk: {
+                        try w.write("errors", "Mail: could not plumb message part\n");
+                        break :blk true;
+                    },
+                }) continue;
+            }
             if (!composing and m == null and op == 'L') {
                 if (app.find(text)) |target| {
+                    if (target.opened) {
+                        var scratch = std.heap.ArenaAllocator.init(app.allocator);
+                        defer scratch.deinit();
+                        _ = app.viewer(scratch.allocator(), target.message, "") catch |err| switch (err) {
+                            error.Canceled => return error.Canceled,
+                            else => false,
+                        };
+                    }
                     try app.show(target);
                     continue;
                 }

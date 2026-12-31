@@ -134,3 +134,11 @@ digest with a new-mail notification, reads the decoded attachment, rejects
 a stale digest and proves the delete notification leaves the file intact.
 Mail subscribes at startup if a local plumber exists. Restart Mail after
 restarting that plumber to re-establish subscriptions.
+
+With the installed plumber and Mail on private Xvfb, I requested
+Mail/mbox/2/2 via showmail. The passive image reader received a text
+request from Mail containing only `Mail/mbox/2/2/body.png`, with an empty
+working directory and no attributes. The plumb integration test checks
+the exact frame for its own synthetic part, repeats the lookup with button
+3 on the selected extraction path, and closes Mail with active readers.
+It does not run an image viewer.
