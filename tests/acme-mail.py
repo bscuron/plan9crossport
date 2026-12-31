@@ -155,15 +155,29 @@ with fixture["private_display"](root) as (screen, env, cwd):
         check("2/" in read("2/body"), "stale digest removed message")
         check((cwd / "inbox").read_bytes() == original + mixed, "plumber changed mailbox")
         check(mail.poll() is None, "Mail exited")
-        # Removing a menu line leaves the index dirty, as in Mail.
-        sp.run([bin_dir / "9p", "write", "acme/2/ctl"], input=b"clean\n",
+        # Mail closes clean children first and leaves an unsaved draft
+        # open until Del is explicitly repeated.
+        sp.run([bin_dir / "9p", "write", "acme/4/body"], input=b"not sent\n",
                cwd=cwd, env=env, check=True, timeout=4)
+        draft = read("4/body")
         time.sleep(.2)
         shot = screen.snapshot("shutdown")
         tops = [y for y in range(22, 600) if shot.color(775, y) == "ffffea"
                 and shot.color(775, y-1) != "ffffea"]
         screen.click(2, 16 + (read("2/tag").index("Del") + 1) * 9, tops[1]-9)
+        wait_for(lambda: "+Errors" in read("index") and "Mail/mbox/3/" not in read("index"),
+                 "Del did not close the clean message or warn for the dirty draft")
+        check(mail.poll() is None and read("4/body") == draft, "Del discarded unsent draft")
+        sp.run([bin_dir / "9p", "write", "acme/2/ctl"], input=b"show\n",
+               cwd=cwd, env=env, check=True, timeout=4)
+        time.sleep(.25)
+        shot = screen.snapshot("warned")
+        # Acme can collapse the fixture to its tag when +Errors opens.
+        tags = [y for y in range(22, 600) if shot.color(775, y) == "eaffff"
+                and shot.color(775, y-1) != "eaffff"]
+        screen.click(2, 16 + (read("2/tag").index("Del") + 1) * 9, tags[1]+7)
         check(mail.wait(timeout=5) == 0, "Mail did not stop its plumber subscribers")
+        check("Mail/mbox/" not in read("index"), "Mail left windows open after repeated Del")
         print("Private Mail plumb notifications, multipart display and unsent draft passed")
 
     try:
