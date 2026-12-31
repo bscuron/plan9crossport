@@ -338,16 +338,19 @@ const Samples = struct {
 };
 pub const Options = struct { direct: bool = false, fields: bool = false, legacy: bool = false };
 pub fn read(a: Alloc, data: Str, opts: ppm.Options, options: Options) !mem.Image {
+    var src = data;
+    return next(a, &src, opts, options);
+}
+pub fn next(a: Alloc, src: *Str, opts: ppm.Options, options: Options) !mem.Image {
     const direct = options.direct;
     const fields = options.fields;
-    var src = data;
     var first: Frame = .{ .legacy = options.legacy };
     defer first.deinit(a);
-    try first.decode(a, &src);
+    try first.decode(a, src);
     var second: Frame = .{ .legacy = options.legacy };
     defer second.deinit(a);
     if (fields) {
-        try second.decode(a, &src);
+        try second.decode(a, src);
         if (first.w != second.w or first.h != second.h or first.n != second.n) return error.FieldMismatch;
     }
     const samples = Samples{ .first = &first, .second = if (fields) &second else null, .direct = direct, .chan = opts.chan };
@@ -381,6 +384,14 @@ test "one gray sample decodes in one sequential or two progressive scans" {
         defer image.deinit();
         try t.expectEqual(d.GREY8, image.chan);
         try t.expectEqual(128, image.pixel(d.Pt(0, 0)));
+        const pair = try std.mem.concat(t.allocator, u8, &.{ out.buffered(), out.buffered(), out.buffered() });
+        defer t.allocator.free(pair);
+        var source: Str = pair;
+        var frame = try next(t.allocator, &source, .{ .chan = d.GREY8 }, .{ .fields = true });
+        defer frame.deinit();
+        try t.expectEqual(2, d.Dy(frame.r));
+        try t.expectEqualSlices(u8, out.buffered(), source);
+        try t.expectError(error.Truncated, next(t.allocator, &source, .{ .chan = d.GREY8 }, .{ .fields = true }));
         for (0..out.buffered().len) |end| {
             if (read(t.allocator, out.buffered()[0..end], .{}, .{})) |unexpected| {
                 var im = unexpected;
