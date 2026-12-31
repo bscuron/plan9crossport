@@ -25,10 +25,13 @@ pub const Book = struct {
     special: Str = "S",
     debug: bool = false,
     pub fn open(io: Io, a: Alloc, dir: Str, debug: bool) !Book {
+        return openMap(io, a, dir, "MAP", debug);
+    }
+    pub fn openMap(io: Io, a: Alloc, dir: Str, map_name: Str, debug: bool) !Book {
         var b = Book{ .arena = std.heap.ArenaAllocator.init(a), .io = io, .root = dir, .debug = debug };
         errdefer b.deinit();
         const alloc = b.arena.allocator();
-        const path = try std.fs.path.join(alloc, &.{ dir, "MAP" });
+        const path = try std.fs.path.join(alloc, &.{ dir, map_name });
         const data = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(16 << 20));
         var lines = std.mem.splitScalar(u8, data, '\n');
         var group: ?*Group = null;

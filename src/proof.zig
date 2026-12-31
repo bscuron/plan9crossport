@@ -21,6 +21,7 @@ fn eq(a: Str, b: Str) bool {
 const Options = struct {
     ppi: ?i32 = null,
     font_dir: ?Str = null,
+    map_name: ?Str = null,
     debug: bool = false,
     views: i32 = 1,
     mag: f64 = 10.0 / 11.0,
@@ -31,6 +32,9 @@ const Options = struct {
             const arg = args[i];
             i += 1;
             if (eq(arg, "--")) break;
+            // The pinned X11 proof defines etimer as zero, so accepting
+            // -t does not start the legacy file-change exit timer.
+            if (eq(arg, "-t")) continue;
             if (eq(arg, "-d")) {
                 o.debug = !o.debug;
                 continue;
@@ -40,6 +44,10 @@ const Options = struct {
                 i += 1;
                 break :blk args[i - 1];
             };
+            if (arg[1] == 'M') {
+                o.map_name = value;
+                continue;
+            }
             if (arg[1] == 'F') {
                 o.font_dir = value;
                 continue;
@@ -71,6 +79,7 @@ pub const Preview = struct {
     seen: usize = 0,
     panel: draw.Rectangle = draw.ZR,
     faces: [33]Str = @splat("R"),
+    mounted: [33]?[]u8 = @splat(null),
     face: usize = 1,
     size: i64 = 10,
     resolution: i64 = 720,
@@ -88,6 +97,7 @@ pub const Preview = struct {
     pub fn deinit(d: *Preview) void {
         if (d.raster) |*r| r.deinit();
         if (d.sheet) |*s| s.deinit();
+        for (d.mounted) |entry| if (entry) |name| d.a.free(name);
     }
     pub fn control(d: *Preview, line: Str) !void {
         var fields = line;
@@ -100,7 +110,16 @@ pub const Preview = struct {
             },
             'f' => {
                 const n = try number(&fields);
-                if (n >= 0 and n < d.faces.len) d.faces[@intCast(n)] = word(&fields);
+                if (n >= 0 and n < d.faces.len and d.index == null) {
+                    // Font mounts outlive the current input batch.
+                    const i: usize = @intCast(n);
+                    const name = word(&fields);
+                    if (eq(name, d.faces[i])) return;
+                    const owned = try d.a.dupe(u8, name);
+                    if (d.mounted[i]) |old| d.a.free(old);
+                    d.mounted[i] = owned;
+                    d.faces[i] = owned;
+                }
             },
             else => {},
         }
@@ -256,30 +275,60 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: []cons
     const file = if (i == args.len or eq(args[i], "-")) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
     defer if (i != args.len and !eq(args[i], "-")) file.close(io);
     var reader = file.readerStreaming(io, &buf);
-    const data = try reader.interface.allocRemaining(gpa, .unlimited);
-    defer gpa.free(data);
-    return display(io, gpa, env, options, data, out);
+    return display(io, gpa, env, options, .{ .stream = &reader.interface }, out);
 }
 pub fn show(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, data: Str, out: *Io.Writer) !u8 {
-    return display(io, gpa, env, .{}, data, out);
+    return display(io, gpa, env, .{}, .{ .bytes = data }, out);
 }
-fn display(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, options: Options, data: Str, out: *Io.Writer) !u8 {
+
+const Source = union(enum) { bytes: Str, stream: *Io.Reader };
+
+/// Collect a complete record and any subsequent complete lines already
+/// available. A short pipe read may split even a single character command.
+fn batch(reader: *Io.Reader, out: *Io.Writer) !bool {
+    _ = try reader.streamDelimiterEnding(out, '\n');
+    const buffered = reader.buffered();
+    const end = (std.mem.findScalarLast(u8, buffered, '\n') orelse return false) + 1;
+    try out.writeAll(buffered[0..end]);
+    reader.toss(end);
+    return true;
+}
+fn sheets(preview: *Preview, reader: *Io.Reader) !void {
+    var lines = Io.Writer.Allocating.init(preview.a);
+    defer lines.deinit();
+    while (true) {
+        lines.clearRetainingCapacity();
+        const more = try batch(reader, &lines.writer);
+        try ditroff.records(preview, lines.written());
+        if (!more) break;
+        try preview.out.flush();
+    }
+    try preview.endPage();
+}
+
+fn display(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, options: Options, source: Source, out: *Io.Writer) !u8 {
     const bin = try std.process.executableDirPathAlloc(io, gpa);
     defer gpa.free(bin);
     const default = try std.fs.path.join(gpa, &.{ bin, "../font" });
     defer gpa.free(default);
-    var book: ?Book = Book.open(io, gpa, options.font_dir orelse default, options.debug) catch |err| if (err == error.FileNotFound and options.font_dir == null) null else return err;
+    var book: ?Book = Book.openMap(io, gpa, options.font_dir orelse default, options.map_name orelse "MAP", options.debug) catch |err| if (err == error.FileNotFound and options.font_dir == null and options.map_name == null) null else return err;
     defer if (book) |*b| b.deinit();
     var preview = Preview.init(gpa, options, out);
     if (book) |*b| preview.book = b;
     defer preview.deinit();
     if (@import("window.zig").enabled(env)) {
+        const owned = if (source == .stream) try source.stream.allocRemaining(gpa, .unlimited) else null;
+        defer if (owned) |buf| gpa.free(buf);
+        const data = owned orelse source.bytes;
         var pages: std.ArrayList(i64) = .empty;
         defer pages.deinit(gpa);
         preview.index = &pages;
         try ditroff.convert(&preview, data);
         if (pages.items.len > 0) try browse(io, gpa, env, &preview, pages.items, data);
-    } else try ditroff.convert(&preview, data);
+    } else switch (source) {
+        .stream => |reader| try sheets(&preview, reader),
+        .bytes => |data| try ditroff.convert(&preview, data),
+    }
     return 0;
 }
 test "split pages keep clipped line and text in distinct panels" {
@@ -301,7 +350,8 @@ test "split pages keep clipped line and text in distinct panels" {
 test "proof -F loads the requested font MAP in a ditroff stream" {
     const t = std.testing;
     var opt = Options{};
-    try t.expectEqual(3, try opt.parse(&.{ "-F", "src/font", "-d", "input" }));
+    try t.expectEqual(6, try opt.parse(&.{ "-F", "src/font", "-M", "MAP", "-d", "-t", "input" }));
+    try t.expectEqualStrings("MAP", opt.map_name.?);
     try t.expect(opt.debug);
     var book = try Book.open(t.io, t.allocator, opt.font_dir.?, false);
     defer book.deinit();
@@ -510,4 +560,23 @@ test "proof live commands honor page numbers, relative jumps and split panels" {
     try t.expectEqual(0, live.screen.pixel(draw.Pt(5, 10)) & 0xffffff);
     try t.expectEqual(0, live.screen.pixel(draw.Pt(55, 20)) & 0xffffff);
     try t.expectEqual(0xffffff, live.screen.pixel(draw.Pt(55, 10)) & 0xffffff);
+}
+
+test "proof streamed sheets preserve a split final command and earlier font mounts" {
+    const t = std.testing;
+    const source = "x res 720 1 1\nx font 1 BI\np1\ns24\nf1\nH80\nV160\ncA\np2\nH0\nV240\nDl 480 0";
+    var expected = Io.Writer.Allocating.init(t.allocator);
+    defer expected.deinit();
+    try render(t.allocator, source, 72, &expected.writer);
+    var actual = Io.Writer.Allocating.init(t.allocator);
+    defer actual.deinit();
+    var preview = Preview.init(t.allocator, .{ .ppi = 72 }, &actual.writer);
+    defer preview.deinit();
+    var reader = Io.Reader.fixed(source);
+    try sheets(&preview, &reader);
+    try t.expectEqualSlices(u8, expected.written(), actual.written());
+    var mount = [_]u8{ 'f', 'o', 'n', 't', ' ', '1', ' ', 'B' };
+    try preview.control(&mount);
+    mount[7] = 'R';
+    try t.expectEqualStrings("B", preview.faces[1]);
 }
