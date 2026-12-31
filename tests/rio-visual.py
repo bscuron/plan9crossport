@@ -353,6 +353,7 @@ def border_cursors(screen, x, y, w, h):
                          ("se", w-2, h-12), ("s", w//2, h-2), ("sw", 12, h-2),
                          ("w", 2, h//2), ("nw", 2, 12)):
         screen.move(x + dx, y + dy)
+        time.sleep(.08)
         screen.pointer("border-" + name)
     screen.move(x + 200, y + 180)
 

@@ -159,6 +159,10 @@ const Drag = struct {
     down: u32 = 0x201,
     last: ?Point = null,
 
+    fn pointer(d: Drag) void {
+        const b = d.base;
+        if (d.down == 0x204) ui.pointer(.box) else border_cursors.hover(d.anchor.x - b.x, d.anchor.y - b.y, b.w, b.h, corner);
+    }
     fn key(d: Drag) i32 {
         return switch (d.down) {
             0x201 => 1, // VK_LBUTTON
@@ -644,7 +648,7 @@ const Manager = struct {
             _ = SetCapture(host);
         }
         _ = SetTimer(host, 2, 16, null);
-        if (resize) border_cursors.hover(p.x - b.x, p.y - b.y, b.w, b.h, corner) else ui.pointer(.box);
+        m.drag.?.pointer();
         ui.preview(m.host.?, b.x, b.y, b.w, b.h);
     }
     // A background thread with capture may only receive mouse messages
@@ -658,6 +662,9 @@ const Manager = struct {
         var p: Point = .{};
         if (GetCursorPos(&p) == 0) return;
         if (m.drag) |d| {
+            // Crossing a foreign client can restore its class cursor.
+            // Keep rio's original grab cursor until the button comes up.
+            d.pointer();
             if (GetAsyncKeyState(27) < 0) return m.cancel();
             const pressed = GetAsyncKeyState(d.key()) < 0;
             _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p);
@@ -671,6 +678,15 @@ const Manager = struct {
             _ = MapWindowPoints(null, host, &p, 1);
             ui.updateSweep(host, pressed, p.x, p.y);
         }
+    }
+    fn hoverFrame(m: *Manager) void {
+        var pt: Point = undefined;
+        if (GetCursorPos(&pt) == 0) return;
+        const under = WindowFromPoint(pt) orelse return;
+        const c = m.client(under) orelse return;
+        if (under == c.hwnd) return;
+        const b = c.box;
+        border_cursors.hover(pt.x - b.x, pt.y - b.y, b.w, b.h, corner);
     }
     fn atPoint(m: *Manager, p: Point) ?*Client {
         const at = WindowFromPoint(p) orelse return null;
@@ -831,6 +847,16 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
     if (msg == 0x21) return 3; // MA_NOACTIVATE
+    if (msg == 0x20) {
+        if (m.drag) |drag| {
+            drag.pointer();
+            return 1;
+        }
+        if (m.select != null) {
+            ui.pointer(.target);
+            return 1;
+        }
+    }
     if (m.track(hwnd, msg, w, l)) return 0;
     if (msg == 0x204 or msg == 0x207) captureForeground(hwnd);
     if (msg == 0x204) {
@@ -850,6 +876,9 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
                 return 0;
             }
             m.refresh();
+            // Restacking can put a strip under a stationary pointer without
+            // delivering another mouse movement to it.
+            if (GetCapture() == null) m.hoverFrame();
             if (GetWindow(hwnd, 2) != null) _ = SetWindowPos(hwnd, bottom, 0, 0, 0, 0, 0x13);
         },
         0x1a, 0x7e => placeDesktop(hwnd),
