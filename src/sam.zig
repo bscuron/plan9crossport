@@ -17,6 +17,14 @@ fn runeCount(s: Str) usize {
     while (i < s.len) : (i = next(s, i)) n += 1;
     return n;
 }
+fn back(text: Str, pos: usize) usize {
+    var p = pos -| 1;
+    while (p > 0 and text[p] & 0xc0 == 0x80) p -= 1;
+    return p;
+}
+fn lineStart(text: Str, pos: usize) usize {
+    return if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
+}
 fn endLine(s: Str, i: usize) usize {
     return if (std.mem.indexOfScalar(u8, s[i..], '\n')) |n| i + n + 1 else s.len;
 }
@@ -101,6 +109,7 @@ const Editor = struct {
     dot: Range,
     mark: Range = span(0, 0),
     limit: ?Range = null,
+    acme_address: bool = false,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
     owner: ?*Menu = null,
@@ -214,10 +223,9 @@ const Editor = struct {
         var pos = start;
         if (n == 0) return span(pos, pos);
         for (1..n) |_| {
-            if (pos >= e.text.len) return error.Address;
-            pos = endLine(e.text, pos);
+            const nbytes = std.mem.findScalar(u8, e.text[pos..], '\n') orelse return error.Address;
+            pos += nbytes + 1;
         }
-        if (pos >= e.text.len) return error.Address;
         return span(pos, endLine(e.text, pos));
     }
     fn searchAddress(e: *Editor, p: *Parser, dot: Range, negative: bool) !Range {
@@ -227,7 +235,18 @@ const Editor = struct {
         defer r.deinit();
         const bounds = e.limit orelse span(0, e.text.len);
         const region = if (reverse) span(bounds.start, @min(dot.start, bounds.end)) else span(@max(bounds.start, dot.end), bounds.end);
-        if (try r.findWithin(e.text, region, reverse)) |m| return m.groups[0].?;
+        if (try r.findWithin(e.text, region, reverse)) |m| {
+            const match = m.groups[0].?;
+            const at = if (reverse) dot.start else dot.end;
+            // sam steps past an empty match at the current address.
+            // Advance a whole rune before trying the remaining interval.
+            if (e.acme_address or match.start != at or match.end != at) return match;
+            if (reverse and at != 0) {
+                if (try r.findWithin(e.text, span(0, back(e.text, at)), true)) |prev| return prev.groups[0].?;
+            } else if (!reverse and at < e.text.len) {
+                if (try r.findWithin(e.text, span(next(e.text, at), e.text.len), false)) |after| return after.groups[0].?;
+            }
+        }
         if (e.limit == null) {
             if (try r.findWithin(e.text, bounds, reverse)) |m| return m.groups[0].?;
         }
@@ -266,7 +285,7 @@ const Editor = struct {
             p.skip();
             const positive = switch (p.peek()) {
                 '+', '-' => p.take() == '+',
-                '/', '?' => true,
+                '/', '?', '#', '0'...'9' => true,
                 else => break,
             };
             if (p.peek() == '/' or p.peek() == '?') {
@@ -287,8 +306,10 @@ const Editor = struct {
                 d = span(pos, pos);
             } else {
                 const n = try p.num(1);
-                if (positive) {
-                    const from = if (d.end != 0 and e.text[d.end - 1] != '\n') endLine(e.text, d.end) else d.end;
+                if (n == 0) {
+                    d = if (positive) span(d.end, if (d.end == 0 or e.text[d.end - 1] == '\n') d.end else endLine(e.text, d.end)) else span(lineStart(e.text, d.start), d.start);
+                } else if (positive) {
+                    const from = if (d.end != 0 and e.text[d.end - 1] != '\n') d.end + (std.mem.findScalar(u8, e.text[d.end..], '\n') orelse return error.Address) + 1 else d.end;
                     d = try e.line(from, n);
                 } else {
                     const count = std.mem.countScalar(u8, e.text[0..d.start], '\n');
@@ -304,8 +325,9 @@ const Editor = struct {
         if (p.peek() != ',' and p.peek() != ';') return left;
         const lhs = left orelse span(0, 0);
         const relative = p.take() == ';';
+        if (relative) e.dot = lhs;
         const right = try e.simple(p, if (relative) lhs else dot) orelse span(e.text.len, e.text.len);
-        if (right.end < lhs.start) return error.Address;
+        if (right.end < lhs.start) return error.Order;
         return span(lhs.start, right.end);
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
@@ -343,7 +365,8 @@ const Editor = struct {
         p.skip();
         const d = addr orelse initial;
         const s = e.text[d.start..d.end];
-        e.dot = d;
+        if (addr != null and cmd == '!') return error.NoAddress;
+        if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!') e.dot = d;
         switch (cmd) {
             0, 'p' => try e.out.writeAll(s),
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
@@ -649,6 +672,8 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
             if (!stream) std.debug.print("?{s}\n", .{@as(Str, switch (err) {
                 error.Substitution => "substitution",
                 error.Address => "address range",
+                error.NoAddress => "command takes no address",
+                error.Order => "addresses out of order",
                 error.Search => "search",
                 error.NoFile => "no current file",
                 error.Changed => "changes to file",
@@ -695,7 +720,7 @@ pub fn resolveAddressWithin(gpa: Alloc, text: Str, dot: Range, expression: Str, 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var unused = Io.Writer.fixed(&.{});
-    var e = Editor{ .a = arena.allocator(), .scratch = gpa, .text = text, .dot = dot, .limit = limit, .out = &unused };
+    var e = Editor{ .a = arena.allocator(), .scratch = gpa, .text = text, .dot = dot, .limit = limit, .acme_address = true, .out = &unused };
     var p = Parser{ .s = std.mem.trim(u8, expression, " \t\r\n") };
     const result = try e.address(&p, dot) orelse return error.Address;
     p.skip();
@@ -739,11 +764,6 @@ const Terminal = struct {
     close_warning: ?*Editor = null,
     chord: bool = false,
 
-    fn back(text: Str, pos: usize) usize {
-        var p = pos -| 1;
-        while (p > 0 and text[p] & 0xc0 == 0x80) p -= 1;
-        return p;
-    }
     fn offset(text: Str, count: usize) usize {
         var p: usize = 0;
         for (0..count) |_| {
@@ -858,9 +878,6 @@ const Terminal = struct {
         }
         if (t.origin > d.start) t.origin = d.start;
         t.warned = false;
-    }
-    fn lineStart(text: Str, pos: usize) usize {
-        return if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
     }
     fn vertical(text: Str, pos: usize, down: bool) usize {
         const start = lineStart(text, pos);

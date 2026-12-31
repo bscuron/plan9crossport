@@ -867,6 +867,8 @@ compare samsave "$tmp/created" -f
 cmp "$tmp/input" "$tmp/created"
 
 printf 'ababa\nλababa\n' > "$tmp/lines"
+printf '3=#\n4=#\n$+=#\n$+0=#\n$-=#\n1-0=#\n2+0=#\n#2-0=#\n#2+0=#\n0/^/=#\n0/$/=#\n$?^?=#\n$?$?=#\n1#2=#\n#5+0,+=#\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
 printf '#6?aba?=#\n#6+?aba?=#\n#6-?aba?=#\n#6-/aba/=#\n#6+/aba/=#\n#6/aba/=#\nq\n' > "$tmp/input"
 compare sam -d "$tmp/lines"
 printf 'aa\nb\nabé\n' > "$tmp/lines"
