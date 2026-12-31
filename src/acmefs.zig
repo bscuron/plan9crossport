@@ -335,6 +335,12 @@ const Window = struct {
         w.edit_busy = false;
     }
 
+    fn movePrefix(w: *Window, old: usize, new: usize) void {
+        inline for (.{ "start", "end" }) |field| {
+            const pos = &@field(w.tag_dot, field);
+            pos.* = if (pos.* >= old) pos.* - old + new else 0;
+        }
+    }
     fn rename(w: *Window, a: Alloc, name: Str) !void {
         if (std.mem.indexOfAny(u8, name, "\x00\r\n") != null) return error.BadName;
         const changed = !eq(w.tag.items[0..w.name_len], name);
@@ -345,6 +351,7 @@ const Window = struct {
         for (w.doc.views.items) |view| {
             if (view.deleted) continue;
             view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
+            view.movePrefix(view.name_len, name.len);
             view.name_len = name.len;
             view.isdir = std.mem.endsWith(u8, name, "/");
         }
@@ -435,7 +442,9 @@ const Window = struct {
                 w.tag_dot = zero;
             } else if (eq(line, "menu") or eq(line, "nomenu")) {
                 const menu = if (eq(line, "menu")) View.menu else " Del Snarf |";
-                try w.tag.replaceRange(h.a, w.name_len, w.bar() - w.name_len, menu);
+                const old = w.bar();
+                try w.tag.replaceRange(h.a, w.name_len, old - w.name_len, menu);
+                w.movePrefix(old, w.name_len + menu.len);
             } else if (std.mem.startsWith(u8, line, "font ")) {
                 try w.setFont(h, line[5..]);
             } else if (std.mem.startsWith(u8, line, "dump ") or std.mem.startsWith(u8, line, "dumpdir ")) {
@@ -493,7 +502,29 @@ const Window = struct {
             if (hi != lo) try w.notify(h, source, 'd', q0, q0 + runes(w.tag.items[lo..hi]), "");
             if (insert.len != 0) try w.notify(h, source, 'i', q0, q0 + runes(insert), insert);
         }
+        // Keyboard edits may include the name and the generated menu. Keep
+        // the filename boundary independent of spaces in native paths.
+        const editing_name = source == 'K' and (lo < w.name_len or (lo == hi and lo == w.name_len));
+        const updated_len = if (editing_name) w.name_len - (@min(w.name_len, hi) - lo) + insert.len else w.name_len;
+        if (editing_name) {
+            for (w.doc.views.items) |view| if (view != w and !view.deleted)
+                try view.tag.ensureTotalCapacity(h.a, view.tag.items.len - view.name_len + updated_len);
+        }
         try w.tag.replaceRange(h.a, lo, hi - lo, insert);
+        if (editing_name) {
+            w.name_len = updated_len;
+            const name = w.tag.items[0..w.name_len];
+            w.isdir = std.mem.endsWith(u8, name, "/");
+            for (w.doc.views.items) |view| if (view != w and !view.deleted) {
+                view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
+                view.movePrefix(view.name_len, w.name_len);
+                view.name_len = w.name_len;
+                view.isdir = w.isdir;
+            };
+            w.doc.stamp = null;
+            w.doc.saved_revision = null;
+            w.doc.dirty = true;
+        }
         if (lo != hi) w.tag_dot = zero;
     }
     fn edit(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
@@ -662,7 +693,7 @@ const Host = struct {
         w.* = .{ .id = id, .number = number, .doc = doc };
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
-        const end = w.tag.items.len - w.bar();
+        const end = w.tag.items.len;
         w.tag_dot = .{ .start = end, .end = end };
         try h.order.ensureUnusedCapacity(h.a, 1);
         try h.windows.append(h.a, w);
@@ -680,6 +711,7 @@ const Host = struct {
             w.deinit(h.a);
         }
         try w.tag.replaceRange(h.a, w.name_len, w.tag.items.len - w.name_len, source.tag.items[source.name_len..]);
+        w.tag_dot = source.tag_dot;
         if (source.custom) |custom| try w.setFont(h, custom.name);
         w.fixed = source.fixed;
         w.indent = source.indent;
@@ -720,6 +752,7 @@ const Host = struct {
             };
             if (mark < record.tag.len) {
                 w.tag.shrinkRetainingCapacity(w.name_len);
+                w.tag_dot = zero;
                 for (record.tag[mark..]) |c| try w.tag.append(h.a, if (c == 0xff) '\n' else c);
             }
             if (record.body) |body| {
@@ -1445,7 +1478,7 @@ const View = struct {
         fn highlight(s: Sweep, w: *Window, in_tag: bool, f: *Frame, first: usize) ?u32 {
             if (w.id != s.id or in_tag != s.in_tag or s.stamp != version(w, in_tag)) return null;
             const text = if (in_tag) w.tag.items else w.doc.body.items;
-            const base = if (in_tag) w.name_len else w.origin;
+            const base = if (in_tag) 0 else w.origin;
             const r = s.range();
             f.select(first + runes(text[base..@max(base, r.start)]), first + runes(text[base..@max(base, r.end)]));
             return if (s.lookup) 0x006600ff else 0xaa0000ff;
@@ -1854,27 +1887,8 @@ const View = struct {
             return;
         }
         if (band != .file) return v.headerTag(if (band == .row) 0 else 1 + v.columnAt(i), w, &f, hit);
-        if (w.name_len != 0) {
-            var name: Str = w.tag.items[0..w.name_len];
-            const limit = draw.Dx(rect) - try v.font.stringWidth(file_text);
-            if (try v.font.stringWidth(name) > limit) name = std.fs.path.basename(name);
-            if (try v.font.stringWidth(name) > limit) {
-                var at = name.len;
-                var width = try v.font.stringWidth("...");
-                while (at != 0) {
-                    const offset = previous(name, at);
-                    width += try v.font.stringWidth(name[offset..at]);
-                    if (width > limit) break;
-                    at = offset;
-                }
-                try f.insert(0, "...");
-                name = name[at..];
-            }
-            try f.insert(f.count(), name);
-        }
-        const begin = f.count();
-        const commands = w.tag.items[w.name_len..];
-        try f.insert(begin, commands);
+        const commands = w.tag.items;
+        try f.insert(0, commands);
         if (hit == null) {
             const extra: usize = @intFromBool(std.mem.endsWith(u8, commands, "\n"));
             const rows = @max(1, @min(f.maxlines, f.nlines + extra));
@@ -1889,38 +1903,32 @@ const View = struct {
         if (hit) |point| {
             if (!draw.ptinrect(point, rect)) return;
             const offset = f.charOfPoint(point);
+            const at = advance(commands, 0, offset);
             if (v.buttons & 1 != 0) {
-                if (!v.tagging and offset < begin) return v.requestEntry(.name, w.tag.items[0..w.name_len]);
-                const at = w.name_len + advance(commands, 0, offset -| begin);
-                const base = w.bar();
-                if (at >= base or v.tagging) {
-                    v.cursor = at -| base;
-                    if (!v.tagging) v.tag_anchor = v.cursor;
-                    v.tagging = true;
-                    v.clampTag(w.tag.items[base..]);
-                    w.tag_dot = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
-                }
+                v.cursor = at;
+                if (!v.tagging) v.tag_anchor = at;
+                v.tagging = true;
+                v.clampTag(commands);
+                w.tag_dot = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
                 return;
             }
             if (v.sweep) |*sweep| {
-                sweep.point = w.name_len + advance(commands, 0, offset -| begin);
+                sweep.point = at;
                 return;
             }
-            if (offset < begin or offset >= f.count() or offset >= begin + commands.len) return;
-            const at = w.name_len + advance(commands, 0, offset - begin);
+            if (offset >= f.count()) return;
             v.sweep = Sweep.start(w, true, at, v.buttons, v.shift);
             return;
         }
-        const base = w.bar();
         const active = v.header == null and v.tagging and w.id == v.focus;
-        if (active) v.clampTag(w.tag.items[base..]);
+        if (active) v.clampTag(commands);
         const selection = w.tag_dot;
         const q0 = if (active and selection.start == selection.end) v.cursor else selection.start;
         const q1 = if (selection.start == selection.end) q0 else selection.end;
-        const start = begin + runes(w.tag.items[w.name_len..@min(w.tag.items.len, base + q0)]);
-        const end = begin + runes(w.tag.items[w.name_len..@min(w.tag.items.len, base + q1)]);
+        const start = runes(commands[0..@min(commands.len, q0)]);
+        const end = runes(commands[0..@min(commands.len, q1)]);
         f.select(start, end);
-        const sweeping = if (v.sweep) |s| s.highlight(w, true, &f, begin) else null;
+        const sweeping = if (v.sweep) |s| s.highlight(w, true, &f, 0) else null;
         try f.redraw(v.target, .{ .back = 0xeaffffff, .high = sweeping orelse 0x9eeeeeFF, .htext = if (sweeping != null) 0xffffffff else 0x000000ff }, sweeping == null and start <= f.count());
     }
     fn sortColumn(v: *View) !void {
@@ -2307,8 +2315,7 @@ const View = struct {
         const reverse = op == 'r' or op == 'R';
         const lookup = reverse or op == 'l' or op == 'L';
         const text = if (in_tag) w.tag.items else w.doc.body.items;
-        const base = if (in_tag) w.bar() else 0;
-        const selection = if (in_tag) Range{ .start = base + w.tag_dot.start, .end = base + w.tag_dot.end } else w.dot;
+        const selection = if (in_tag) w.tag_dot else w.dot;
         var lo = where.start;
         var hi = where.end;
         if (lo == hi) {
@@ -2467,15 +2474,14 @@ const View = struct {
             header.origin = 0;
             header.dot = zero;
         } else if (v.tagging) {
-            const base = w.bar();
-            try w.changeTag(h, base + lo, base + hi, insert, 'K');
+            try w.changeTag(h, lo, hi, insert, 'K');
             w.tag_dot = zero;
         } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
         v.cursor = lo + insert.len;
     }
     fn editEntry(v: *View, w: *Window, k: u32) !void {
         const dot = if (v.header) |index| &v.host.headers[index].dot else &w.tag_dot;
-        const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.tag.items[w.bar()..] else v.entry.items;
+        const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.tag.items else v.entry.items;
         var selection: Range = zero;
         // Text objects keep separate selections when typing focus moves.
         const editing_tag = v.tagging;
@@ -3938,7 +3944,7 @@ test "Acme dragging across the file tag selects a command without executing on r
     try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = 2 });
     try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 3 });
     try v.paint();
-    try t.expectEqualStrings("echo λ", w.tag.items[w.bar() + w.tag_dot.start .. w.bar() + w.tag_dot.end]);
+    try t.expectEqualStrings("echo λ", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
     try t.expectEqual(.none, v.prompt);
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 4 });
     try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 4 });
@@ -4590,4 +4596,36 @@ test "Acme displays tag and body carets at the same time through focus changes" 
     try v.paint();
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
+}
+
+test "Acme edits the full path and generated file menu directly with independent body selection" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try h.create("my λ file");
+    try w.doc.body.appendSlice(a, "body");
+    w.dot = .{ .start = 1, .end = 3 };
+    const copy = try h.zerox(w);
+    try v.paint();
+    const y = 2 * v.top + 2;
+    const x = View.gutter + try font.stringWidth("my λ file D") + 1;
+    try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 2 });
+    try v.key('x');
+    try t.expect(std.mem.startsWith(u8, w.tag.items, "my λ file Dxel"));
+    try t.expect(!w.doc.dirty);
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 3 });
+    try v.mouse(.{ .buttons = 0, .x = View.gutter, .y = y, .time = 4 });
+    try v.key('δ');
+    try t.expectEqual(.none, v.prompt);
+    try t.expectEqualStrings("δmy λ file", try copy.path());
+    try t.expectEqualStrings("δmy λ file", try w.path());
+    try t.expectEqualStrings("od", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expect(w.doc.dirty);
 }
