@@ -680,3 +680,12 @@ printf 'before\n.EQ\nx + y = 3\n.EN\nafter\n.EQ\nx over y\n.EN\n.EQ\nsqrt { x su
 compare eqn
 printf 'Inline $x+y$ and $alpha beta$.\n' > "$tmp/input"
 compare eqn '-d$$'
+printf 'Hello world.\nMore text!\n.br\nTest\n' > "$tmp/input"
+compare troff
+compare troff -a
+compare nroff
+printf '.nf\nabc  abc\nHello \\fBbold\\fP and \\fIit\\fP!\n.sp\n.in 2n\n12345\n' > "$tmp/input"
+compare troff
+compare nroff
+printf '.pl 5\n.de XX\nHello \\\\$1.\n..\n.XX reader\n.nr X 4\nValue \\nX\n.sp\nEnd\n' > "$tmp/input"
+compare troff -N

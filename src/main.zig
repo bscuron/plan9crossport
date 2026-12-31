@@ -161,6 +161,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"make.index" => return @import("bookindex.zig").run(io, alloc, args, out),
         .tbl => return @import("tbl.zig").run(io, alloc, args, out),
         .eqn => return @import("eqn.zig").run(io, alloc, args, out),
+        .troff, .nroff => return @import("troff.zig").run(io, alloc, env, args, out, cmd == .nroff),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .time => return @import("time.zig").run(io, alloc, args),
         .sleep => {

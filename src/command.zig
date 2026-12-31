@@ -72,6 +72,8 @@ pub const Command = enum {
     @"make.index",
     tbl,
     eqn,
+    troff,
+    nroff,
     grep,
     g,
     wc,
