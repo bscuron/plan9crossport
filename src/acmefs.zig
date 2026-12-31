@@ -2233,7 +2233,10 @@ fn previous(text: Str, pos: usize) usize {
     return i;
 }
 
+const Plumbing = @import("acmeplumb.zig");
 const View = struct {
+    plumbing: ?*Plumbing = null,
+    untitled: u32 = 0,
     host: *Host,
     font: *Font,
     alternate: *Font,
@@ -3455,8 +3458,11 @@ const View = struct {
             defer h.a.free(path);
             try v.openPath(path);
         }
+        return v.applyAddress(raw[sep + 1 ..]);
+    }
+    fn applyAddress(v: *View, expression: Str) !void {
+        const h = v.host;
         const target = try v.current();
-        const expression = raw[sep + 1 ..];
         // Acme accepts ?pattern/ for backward addresses. sam uses matching
         // delimiters, so normalize only the terminal slash in that case.
         const backward = if (expression.len > 1 and expression[0] == '?' and expression[expression.len - 1] == '/') try h.a.dupe(u8, expression) else null;
@@ -3552,6 +3558,49 @@ const View = struct {
             v.warning = @errorName(err);
         };
     }
+    fn sendLook(v: *View, w: ?*Window, text: Str, r: Range) bool {
+        const plumbing = v.plumbing orelse return false;
+        if (!plumbing.ready.load(.acquire)) return false;
+        const h = v.host;
+        const dir = if (w) |owner| v.editPath(owner, h.a, ".") catch return false else std.process.currentPathAlloc(h.io, h.a) catch return false;
+        defer h.a.free(dir);
+        return plumbing.send(dir, text, r.start, r.end) catch false;
+    }
+    fn receiveLook(v: *View, msg: Plumbing.Message) !bool {
+        if (!eq(msg.kind, "text")) return false;
+        const requested = msg.lookup("action") orelse "showfile";
+        const show = eq(requested, "showdata");
+        if (!show and !eq(requested, "showfile")) return false;
+        if (std.mem.findScalar(u8, msg.data, 0) != null or !std.unicode.utf8ValidateSlice(msg.data)) return false;
+        var buf: [32]u8 = undefined;
+        const name = if (show) msg.lookup("filename") orelse blk: {
+            v.untitled +%= 1;
+            break :blk try std.fmt.bufPrint(&buf, "Untitled-{d}", .{v.untitled});
+        } else msg.data;
+        if (name.len == 0 or name.len >= 32 * 1024 + 24 or std.mem.findAny(u8, name, "\x00\r\n") != null or
+            std.mem.findAny(u8, msg.wdir, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(name) or !std.unicode.utf8ValidateSlice(msg.wdir)) return false;
+        const h = v.host;
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        const path = try std.fs.path.resolve(h.a, &.{ cwd, msg.wdir, name });
+        defer h.a.free(path);
+        if (show) {
+            const w = try h.create(path);
+            try w.doc.body.appendSlice(h.a, msg.data);
+            v.placeFile(w, v.selected, null);
+        } else {
+            try v.openPathFrom(path, null, v.selected, true);
+            if (msg.lookup("addr")) |addr| if (addr.len != 0) try v.applyAddress(addr);
+            try v.placeLook(true);
+        }
+        return true;
+    }
+    fn receivePlumb(v: *View, plumbing: *Plumbing) !bool {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const msg = try plumbing.next(arena.allocator()) orelse return false;
+        return v.receiveLook(msg);
+    }
     fn actionWithArg(v: *View, w: *Window, op: u8, where: Range, external: bool, argument: ?Argument) !void {
         const in_tag = std.ascii.isLower(op);
         const reverse = op == 'r' or op == 'R';
@@ -3562,6 +3611,10 @@ const View = struct {
         var hi = where.end;
         var literal_word = false;
         const selected_click = lo == hi and selection.start < selection.end and selection.start <= lo and lo <= selection.end;
+        // Event readers receive first refusal. Never forward synthetic
+        // look requests over the 9P event interface to a command-capable
+        // plumber. Genuine mouse gestures may fall back to local search.
+        if (lookup and !external and w.readers == 0 and v.sendLook(w, text, if (selected_click) selection else where)) return;
         if (!lookup) {
             const r = executionRange(text, selection, where);
             lo = r.start;
@@ -4978,6 +5031,8 @@ const View = struct {
             if (s.lookup) {
                 var lo = @min(s.anchor, s.point);
                 var hi = @max(s.anchor, s.point);
+                const selected = lo == hi and state.dot.start < state.dot.end and state.dot.start <= lo and lo <= state.dot.end;
+                if (v.sendLook(null, text, if (selected) state.dot else .{ .start = lo, .end = hi })) return;
                 if (lo == hi) {
                     if (lo >= state.dot.start and lo < state.dot.end) {
                         lo = state.dot.start;
@@ -5277,6 +5332,14 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
     defer listener.deinit(io);
     var worker = try io.concurrent(service, .{ &listener, h });
     defer worker.cancel(io) catch {};
+    const ns = std.fs.path.dirname(listener.path) orelse ".";
+    const addr = try std.fmt.allocPrint(a, "unix!{s}/plumb", .{ns});
+    defer a.free(addr);
+    var slot: [1]Str = undefined;
+    var plumbing = Plumbing{ .io = io, .address = addr, .user = h.user, .queue = .init(&slot) };
+    var subscription = io.concurrent(Plumbing.run, .{&plumbing}) catch return editLoop(h, &view, &x);
+    defer plumbing.stop(&subscription);
+    view.plumbing = &plumbing;
     return editLoop(h, &view, &x);
 }
 fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
@@ -5292,6 +5355,15 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
             view.finishCollection() catch |err| {
                 view.warning = @errorName(err);
             };
+            if (view.plumbing) |plumbing| {
+                if (view.receivePlumb(plumbing) catch |err| blk: {
+                    view.warning = @errorName(err);
+                    break :blk true;
+                }) {
+                    try x.foreground();
+                    repaint = true;
+                }
+            }
             if (try view.showRequested()) {
                 try x.foreground();
                 repaint = true;

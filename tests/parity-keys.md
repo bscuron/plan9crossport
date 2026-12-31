@@ -110,3 +110,17 @@ window. Read `acme/1/body`, `tag` and `rdsel` with 9p to inspect results.
   now covered by a reversed-range unit case. Direct writes to `addr`
   still reject trailing junk and, for safe slicing, reversed ranges.
   Upstream accepted a direct write of `3,1`.
+- **MOUSE-14, KEY-21, KEY-22, FS-14** Used private Xvfb sessions and a
+  temporary namespace with two explicit rules. Messages from Acme went
+  to a capture reader, other text went to `edit`. No programs were
+  launched by the rules. Upstream, clicking the second rune in
+  `αb!c, xx` sent the six bytes of `αb!c,` with `click=1` and the file's
+  directory. A selected `b!c` had no click attribute. Sending a file
+  with `addr=2` selected its second line. Two `plumb -i` messages gave
+  clean windows named `show` (via `filename`) and `Untitled-1`. `B bee`
+  opened the local file. Before this change the port sent no message
+  and the plumber reported no reader. Both the upstream and Zig
+  plumbers now give the matching results with graphical Zig Acme.
+  Exiting the port with the reader still subscribed returned status 0.
+  Offscreen 9P-only Acme remains unsubscribed. Synthetic 9P look
+  replies stay local so they cannot invoke programs via plumbing.
