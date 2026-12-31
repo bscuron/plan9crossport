@@ -138,6 +138,7 @@ const Fault = struct {
     offset: usize = 0,
     message: Str = "syntax error",
     printed: ?f64 = null,
+    expanded_line: ?Str = null,
     newline_lookahead: bool = false,
 
     fn mark(fault: *Fault, rest: Str) void {
@@ -160,12 +161,13 @@ const Fault = struct {
         const at = first + line_count + @as(usize, @intFromBool(next));
         const tail = if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
         if (next) rest = rest[@min(tail.len + 1, rest.len)..];
-        var split = stop;
+        const text = fault.expanded_line orelse line[0..stop];
+        var split = text.len;
         if (!next or fault.newline_lookahead) while (split > 0) {
             split -= 1;
-            if (line[split] == ' ' or line[split] == '\t') break;
+            if (text[split] == ' ' or text[split] == '\t') break;
         };
-        std.debug.print("{s}: {s} near {s}:{d}\n context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ program, fault.message, file, at, line[0..split], line[split..stop], if (next and fault.newline_lookahead) "\n" else "", tail });
+        std.debug.print("{s}: {s} near {s}:{d}\n context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ program, fault.message, file, at, text[0..split], text[split..], if (next and fault.newline_lookahead) "\n" else "", tail });
         if (fault.printed) |value| std.debug.print("\t{f}\n", .{g(value)});
         return .{ .line = at, .rest = rest };
     }
@@ -616,7 +618,7 @@ const Graph = struct {
             if (try graph.expr.control(graph, l, l.peek(), depth, false)) continue;
             const start = l.rest;
             while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
-            if (depth == 0) graph.fault.mark(l.rest);
+            if (depth == 0) graph.fault.mark(std.mem.trimStart(u8, l.rest, " \t\r"));
             try graph.statement(trim(start[0 .. start.len - l.rest.len]));
         }
     }
@@ -843,7 +845,13 @@ const Context = struct {
                         var report_first = first;
                         var report_source = source;
                         var resume_outer: ?usize = null;
-                        if (c.trace.locate(&c.fault.offset)) |origin| {
+                        const expanded_offset = c.fault.offset;
+                        if (c.trace.locate(&c.fault.offset)) |change| {
+                            const origin = change.origin;
+                            if (change.replacement_end) |finish| {
+                                c.fault.expanded_line = try c.trace.context(c.alloc, c.fault.source, expanded_offset);
+                                if (expanded_offset < finish) c.fault.newline_lookahead = true;
+                            }
                             if (origin.resume_at) |pos| {
                                 report_file = origin.file;
                                 report_first = origin.first;

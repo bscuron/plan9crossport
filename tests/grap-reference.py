@@ -41,6 +41,17 @@ with tempfile.TemporaryDirectory() as cwd:
     for filename in ("absent", "missing", "values", "nested", "badlog", "good"):
         documents.append(f'before\n.G1\nprint 1\ncopy "{filename}"\nprint 4\n.G2\nafter\n')
     documents.append('before\n.G1\ncopy "good"\nprint 3/0\n.G2\nafter\n')
+    Path(cwd, "data").write_text("10\n20\n30\n")
+    for case in (
+        "define bad { print $1/0 }\nbad(4)",
+        "define bad {print 1/0}\ndefine outer {bad}\nouter\nprint 4",
+        "define row {print $1/0}\nrow(10); print 99\nprint 4",
+        "define bad {print $1/0}\ncopy thru bad\n10\n20\n30",
+        'define bad {print $1/0}\ncopy "data" thru bad\nprint 8',
+        "define x1 {1}\nprint x1/0\nprint 6",
+        "define trouble { print tan(5) }\ntrouble\nprint 4",
+    ):
+        documents.append(f"before\n.G1\n{case}\n.G2\nafter\n")
     for source in documents:
         expected = run(reference, [], source)
         for exe, prefix in ((tools / "grap", []), (tools / "9", ["grap"])):

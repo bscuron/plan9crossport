@@ -146,7 +146,10 @@ pub const Definitions = struct {
                 continue;
             }
             const word = l.take();
-            if (word.len == 0) break;
+            if (word.len == 0) {
+                if (self.grap and depth > 0) try result.appendSlice(a, before);
+                break;
+            }
             if (word[0] == ';') {
                 try result.appendSlice(a, before[0 .. before.len - l.rest.len]);
                 continue;
@@ -202,19 +205,23 @@ pub const Definitions = struct {
                     while (data.len != 0) {
                         const end = std.mem.findScalar(u8, data, '\n') orelse data.len;
                         const line = data[0..end];
+                        const after = data.len - end;
                         data = data[@min(end + 1, data.len)..];
                         var args: [32]Str = undefined;
                         const n = try thruFields(a, line, &args);
                         if (n == 0) continue;
                         if (until) |stop| if (std.mem.eql(u8, args[0], stop)) break;
                         const sub = try substitute(a, text, args[0..n]);
+                        const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
                         try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child));
+                        if (row) |event| self.trace.?.changes.items[event].replacement_end = base + result.items.len;
                         if (!std.mem.endsWith(u8, sub, "\n")) try result.append(a, '\n');
                         if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
                     }
                 }
                 if (file == null) {
                     l.rest = data;
+                    if (self.trace) |trace| if (origin) |loc| try trace.record(a, base + result.items.len, loc, input.len - data.len, null);
                 } else if (data.len != 0) {
                     // Whole-file expansion keeps multiline definitions together.
                     try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child));
@@ -232,7 +239,17 @@ pub const Definitions = struct {
                 var args: [32]Str = undefined;
                 const n = try arguments(&l, &args);
                 const sub = try substitute(a, text, args[0..n]);
-                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, origin));
+                const here = base + result.items.len;
+                var event: ?usize = null;
+                if (self.trace) |trace| {
+                    const offset = input.len - l.rest.len;
+                    try trace.calls.append(a, .{ .at = here, .name = input[input.len - before.len + ws .. offset] });
+                    if (origin) |loc| {
+                        if (loc.input.ptr == input.ptr) event = try trace.replace(a, here, loc, offset);
+                    }
+                }
+                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin));
+                if (event) |index| self.trace.?.changes.items[index].replacement_end = base + result.items.len;
             } else try result.appendSlice(a, word);
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
         }
