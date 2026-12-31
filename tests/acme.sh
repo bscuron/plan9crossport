@@ -33,3 +33,17 @@ for client in "$PLAN9/bin/9p" "$bin/9p"; do
     printf delete | "$client" write acme/"$id"/ctl
     if "$client" read acme/index | grep -q '/work '; then exit 1; fi
 done
+
+# Only the private namespace's scratch files are saved.
+printf put | "$bin/9p" write acme/1/ctl
+test "$(cat "$NAMESPACE/file")" = λabc
+printf 'external\n' >"$NAMESPACE/file"
+if printf put | "$bin/9p" write acme/1/ctl 2>/dev/null; then exit 1; fi
+test "$(cat "$NAMESPACE/file")" = external
+printf get | "$bin/9p" write acme/1/ctl
+test "$("$bin/9p" read acme/1/body)" = external
+printf 'name %s/new file\n' "$NAMESPACE" | "$bin/9p" write acme/1/ctl
+printf 'more\n' | "$bin/9p" write acme/1/body
+if printf get | "$bin/9p" write acme/1/ctl 2>/dev/null; then exit 1; fi
+printf put | "$bin/9p" write acme/1/ctl
+"$bin/9p" read acme/1/body | cmp - "$NAMESPACE/new file"

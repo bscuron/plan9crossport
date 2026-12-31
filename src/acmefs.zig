@@ -48,7 +48,10 @@ const Node = struct {
         }, .qid = n.qid(), .uid = h.user, .gid = h.user, .mode = if (n.directory()) 0x80000140 else if (n.kind == .index or n.kind == .rdsel) 0o400 else 0o600 };
     }
 };
+const Stamp = @import("metadata.zig").Stamp;
 const Window = struct {
+    name_len: usize = 0,
+    stamp: ?Stamp = null,
     id: u32,
     number: Str,
     body: Buffer = .empty,
@@ -70,10 +73,47 @@ const Window = struct {
     }
     fn rename(w: *Window, a: Alloc, name: Str) !void {
         if (std.mem.indexOfAny(u8, name, "\r\n") != null) return error.BadName;
+        try w.tag.ensureTotalCapacity(a, name.len + 32);
+        if (!eq(w.tag.items[0..w.name_len], name)) w.stamp = null;
+        w.name_len = name.len;
         w.tag.clearRetainingCapacity();
         try w.tag.appendSlice(a, name);
         try w.tag.appendSlice(a, " Del Snarf | Look Edit ");
         w.isdir = std.mem.endsWith(u8, name, "/");
+    }
+    fn path(w: *Window) !Str {
+        if (w.name_len == 0 or w.isdir) return error.NoFile;
+        return w.tag.items[0..w.name_len];
+    }
+    fn getFile(w: *Window, h: *Host) !void {
+        if (w.dirty) return error.Dirty;
+        const name = try w.path();
+        const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
+        const contents = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
+        errdefer h.a.free(contents);
+        if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
+        w.body.deinit(h.a);
+        w.body = .fromOwnedSlice(contents);
+        w.stamp = before;
+        w.addr = zero;
+        w.dot = zero;
+        w.origin = 0;
+    }
+    fn putFile(w: *Window, h: *Host) !void {
+        const name = try w.path();
+        const dir = Io.Dir.cwd();
+        const file = if (w.stamp != null) try dir.openFile(h.io, name, .{ .mode = .read_write }) else try dir.createFile(h.io, name, .{ .exclusive = true });
+        defer file.close(h.io);
+        if (w.stamp) |old| {
+            const info = try file.stat(h.io);
+            if (info.kind != .file or info.inode != old.inode or info.mtime.nanoseconds != old.mtime or info.size != old.size) return error.FileChanged;
+        }
+        try file.writeStreamingAll(h.io, w.body.items);
+        try file.setLength(h.io, w.body.items.len);
+        try file.sync(h.io);
+        const saved = try file.stat(h.io);
+        w.stamp = .{ .inode = saved.inode, .mtime = saved.mtime.nanoseconds, .size = saved.size };
+        w.dirty = false;
     }
     fn ctl(w: *Window, out: *Io.Writer, verbose: bool) !void {
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
@@ -82,7 +122,7 @@ const Window = struct {
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
-            if (eq(line, "clean")) w.dirty = false else if (eq(line, "dirty")) w.dirty = true else if (eq(line, "dot=addr")) w.dot = w.addr else if (eq(line, "addr=dot")) w.addr = w.dot else if (eq(line, "delete") or eq(line, "del")) {
+            if (eq(line, "get")) try w.getFile(h) else if (eq(line, "put")) try w.putFile(h) else if (eq(line, "clean")) w.dirty = false else if (eq(line, "dirty")) w.dirty = true else if (eq(line, "dot=addr")) w.dot = w.addr else if (eq(line, "addr=dot")) w.addr = w.dot else if (eq(line, "delete") or eq(line, "del")) {
                 if (eq(line, "del") and w.dirty) return error.Dirty;
                 w.deleted = true;
                 w.body.clearAndFree(h.a);
@@ -342,15 +382,20 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         if (arg.len > 0 and arg[0] == '-') return error.Usage;
         const path = try std.fs.path.resolve(a, &.{ cwd, arg });
         defer a.free(path);
-        const info = try Io.Dir.cwd().statFile(io, path, .{});
+        const info = Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                _ = try h.create(path);
+                continue;
+            },
+            else => return err,
+        };
         if (info.kind == .directory) {
             const name = try std.fmt.allocPrint(a, "{s}/", .{std.mem.trimEnd(u8, path, "/")});
             defer a.free(name);
             _ = try h.create(name);
         } else {
             const w = try h.create(path);
-            const contents = try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
-            w.body = .fromOwnedSlice(contents);
+            try w.getFile(&h);
         }
     }
     if (@import("builtin").os.tag != .windows and eq(env.get("PLAN9_DISPLAY") orelse "", "x11")) {
@@ -440,7 +485,7 @@ const View = struct {
         v.target.fill(0x888844ff);
         var tag = try Frame.init(v.host.a, v.font, draw.Rect(0, 0, 800, top));
         defer tag.deinit();
-        try tag.insert(0, if (w.dirty) "* Next New | " else "  Next New | ");
+        try tag.insert(0, if (w.dirty) "* Next New Put Get | " else "  Next New Put Get | ");
         try tag.insert(tag.count(), w.tag.items);
         try tag.redraw(v.target, .{ .back = 0xeaffffff }, false);
         var f = try v.bodyFrame(w);
@@ -459,6 +504,10 @@ const View = struct {
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
         switch (k) {
+            19 => {
+                w.putFile(v.host) catch |err| std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
+                return;
+            },
             14 => {
                 v.focus = (try v.host.create("")).id;
                 return;
@@ -507,7 +556,11 @@ const View = struct {
         const text = w.body.items;
         if (m.y < top) {
             if (pressed & 3 != 0) {
-                if (m.x >= 18 and m.x < 54) v.cycle() else if (m.x >= 63 and m.x < 90) v.focus = (try v.host.create("")).id;
+                if (m.x >= 18 and m.x < 54) v.cycle() else if (m.x >= 63 and m.x < 90) v.focus = (try v.host.create("")).id else if (pressed & 2 != 0 and m.x >= 99 and m.x < 126) {
+                    w.putFile(v.host) catch |err| std.debug.print("acme: Put: {s}\n", .{@errorName(err)});
+                } else if (pressed & 2 != 0 and m.x >= 135 and m.x < 162) {
+                    w.getFile(v.host) catch |err| std.debug.print("acme: Get: {s}\n", .{@errorName(err)});
+                }
             }
             return;
         }
