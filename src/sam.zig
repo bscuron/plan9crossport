@@ -18,6 +18,14 @@ fn runeCount(s: Str) usize {
     while (i < s.len) : (i = next(s, i)) n += 1;
     return n;
 }
+fn offset(text: Str, count: usize) usize {
+    var p: usize = 0;
+    for (0..count) |_| {
+        if (p == text.len) break;
+        p = next(text, p);
+    }
+    return p;
+}
 fn back(text: Str, pos: usize) usize {
     var p = pos -| 1;
     while (p > 0 and text[p] & 0xc0 == 0x80) p -= 1;
@@ -122,6 +130,7 @@ const Editor = struct {
     acme_address: bool = false,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
+    targets: std.ArrayList(struct { editor: *Editor, old: Range, output: Str = "" }) = .empty,
     owner: ?*Menu = null,
     history: std.ArrayList(Snapshot) = .empty,
     redo: std.ArrayList(Snapshot) = .empty,
@@ -141,7 +150,11 @@ const Editor = struct {
         return .{ .text = e.text, .name = e.name, .dot = dot, .mark = e.mark, .serial = serial };
     }
     fn checkpoint(e: *Editor, dot: Range) !void {
-        try e.history.append(e.a, e.snapshot(dot, if (e.owner) |menu| menu.serial else 0));
+        try e.history.ensureUnusedCapacity(e.a, 1);
+        e.checkpointReserved(dot);
+    }
+    fn checkpointReserved(e: *Editor, dot: Range) void {
+        e.history.appendAssumeCapacity(e.snapshot(dot, if (e.owner) |menu| menu.serial else 0));
         e.redo.clearRetainingCapacity();
         e.close_warned = false;
     }
@@ -364,10 +377,21 @@ const Editor = struct {
         return span(lhs.start, right.end);
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
-        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) return error.Order;
+        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) return error.Sequence;
         try e.changes.append(e.a, .{ .range = d, .text = s });
     }
-    fn apply(e: *Editor, old: Range) !void {
+    fn beginChanges(e: *Editor) void {
+        e.changes.clearRetainingCapacity();
+        e.substitution = null;
+        e.transfer_dot = null;
+    }
+    fn stageTarget(e: *Editor, target: *Editor) !void {
+        for (e.targets.items) |entry| if (entry.editor == target) return;
+        try e.targets.append(e.a, .{ .editor = target, .old = target.dot });
+        target.beginChanges();
+    }
+    fn prepare(e: *Editor) !Str {
+        try e.history.ensureUnusedCapacity(e.a, 1);
         var result = Io.Writer.Allocating.init(e.a);
         var pos: usize = 0;
         var substart: ?usize = null;
@@ -385,8 +409,11 @@ const Editor = struct {
             if (e.substitution.?.end >= pos) e.dot = span(start, result.written().len + (e.substitution.?.end - pos));
         }
         try result.writer.writeAll(e.text[pos..]);
-        try e.checkpoint(old);
-        e.text = result.written();
+        return result.written();
+    }
+    fn apply(e: *Editor, old: Range, output: Str) void {
+        e.checkpointReserved(old);
+        e.text = output;
         if (e.transfer_dot) |dot| e.selectTransferred(dot.at, dot.runes);
         e.mark = span(@min(e.text.len, e.mark.start), @min(e.text.len, e.mark.end));
     }
@@ -442,27 +469,27 @@ const Editor = struct {
             'm', 't' => {
                 const quoted = p.peek() == '"';
                 const target = if (quoted) blk: {
-                    if (depth != 0) return error.Command;
                     _ = p.take();
                     break :blk try (e.owner orelse return error.Command).fileAddress(&p);
                 } else e;
+                if (target != e) try e.stageTarget(target);
                 const dest = (try target.address(&p, target.dot)) orelse if (quoted) target.dot else return error.MissingAddress;
                 try p.finish();
                 const to = dest.end;
                 const moving = cmd == 'm';
-                if (moving and target == e and to > d.start and to < d.end) return error.Overlap;
+                // sam compares move addresses numerically even for different
+                // files. Convert the destination to the source's byte units.
+                const position = if (moving and target != e) offset(e.text, runeCount(target.text[0..to])) else to;
+                if (moving and position > d.start and position < d.end) return error.Overlap;
                 // sam sizes the post-command dot from the previous selection,
                 // independently of the explicit source address.
                 const n = runeCount(e.text[initial.start..initial.end]);
                 if (target != e) {
-                    target.changes.clearRetainingCapacity();
-                    target.substitution = null;
-                    target.transfer_dot = null;
+                    if (depth != 0) e.dot = initial;
                     try target.change(span(to, to), s);
                     if (moving) try e.change(d, "");
-                    try target.apply(target.dot);
-                    target.selectTransferred(to, n);
-                    if (moving) e.transfer_dot = .{ .at = if (to >= d.end) d.start else initial.start, .runes = n };
+                    if (target.transfer_dot) |*dot| dot.runes = n else target.transfer_dot = .{ .at = to, .runes = n };
+                    if (moving and e.transfer_dot == null) e.transfer_dot = .{ .at = if (position >= d.end) d.start else initial.start, .runes = n };
                 } else {
                     if (moving and to >= d.end) try e.change(d, "");
                     try e.change(span(to, to), s);
@@ -558,12 +585,18 @@ const Editor = struct {
     }
     fn command(e: *Editor, script: Str) !void {
         const old = e.dot;
-        errdefer e.dot = old;
-        e.changes.clearRetainingCapacity();
-        e.substitution = null;
-        e.transfer_dot = null;
+        defer e.targets.clearRetainingCapacity();
+        errdefer {
+            e.dot = old;
+            for (e.targets.items) |entry| entry.editor.dot = entry.old;
+        }
+        e.beginChanges();
         try e.execute(script, old, 0);
-        if (e.changes.items.len != 0) try e.apply(old);
+        // Loop and group addresses refer to the pre-command contents. Build
+        // each result and reserve every history slot before changing any file.
+        for (e.targets.items) |*entry| entry.output = try entry.editor.prepare();
+        if (e.changes.items.len != 0) e.apply(old, try e.prepare());
+        for (e.targets.items) |entry| entry.editor.apply(entry.old, entry.output);
     }
 };
 
@@ -861,6 +894,7 @@ fn commandError(err: anyerror) Str {
         error.Address => "address range",
         error.NoAddress => "command takes no address",
         error.Order => "addresses out of order",
+        error.Sequence => "changes not in sequence",
         error.Overlap => "addresses overlap",
         error.MissingAddress => "address",
         error.Search => "search",
@@ -1032,14 +1066,6 @@ const Terminal = struct {
     close_warning: ?*Editor = null,
     chord: bool = false,
 
-    fn offset(text: Str, count: usize) usize {
-        var p: usize = 0;
-        for (0..count) |_| {
-            if (p == text.len) break;
-            p = next(text, p);
-        }
-        return p;
-    }
     fn body(t: *Terminal, e: *Editor) !Frame {
         var f = try Frame.init(t.menu.scratch, t.font, draw.Rect(14, top, @max(14, t.image.r.max.x), @max(top, t.image.r.max.y)));
         errdefer f.deinit();
@@ -1612,7 +1638,7 @@ test "sam resize clips tiny panes and reveals a Unicode caret after long-line wr
     defer f.deinit();
     try t.expect(term.origin != 0 and term.origin % 2 == 0);
     try t.expect(f.p0 < f.count());
-    try t.expectEqual(e.dot.start, term.origin + Terminal.offset(e.text[term.origin..], f.p0));
+    try t.expectEqual(e.dot.start, term.origin + offset(e.text[term.origin..], f.p0));
 }
 
 test "sam keyboard editing and headless clipboard preserve Unicode and CRLF" {
@@ -1892,4 +1918,40 @@ test "sam command caret stays visible in wrapped output and moves over entire Un
     try t.expectEqual(0, term.caret);
     _ = try term.key(kb.Kend);
     try t.expectEqual(term.line.items.len, term.caret);
+}
+
+test "sam nested transfers stage multiple targets and discard the whole group on failure" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const source = try menu.add("src");
+    const left = try menu.add("left");
+    const right = try menu.add("right");
+    for (menu.files.items) |file| file.loaded = true;
+    source.text = "α\nβ\nγ\n";
+    left.text = "a\n";
+    right.text = "b\n";
+    menu.current = source;
+    var failed = Io.Reader.fixed("{\n1m\"left\"0\n2t\"right\"$\n3t\"left\"0x\n}\n");
+    try t.expectError(error.Newline, menu.command((try readCommand(a, &failed, 0)).?));
+    try t.expectEqualStrings("α\nβ\nγ\n", source.text);
+    try t.expectEqualStrings("a\n", left.text);
+    try t.expectEqualStrings("b\n", right.text);
+    for (menu.files.items) |file| try t.expectEqual(0, file.history.items.len);
+    var group = Io.Reader.fixed(",x {\nt\"left\"0\nm\"right\"$\n}\n");
+    try menu.command((try readCommand(a, &group, 0)).?);
+    try t.expectEqualStrings("", source.text);
+    try t.expectEqualStrings("α\nβ\nγ\na\n", left.text);
+    try t.expectEqualStrings("b\nα\nβ\nγ\n", right.text);
+    for (menu.files.items) |file| try t.expectEqual(1, file.history.items.len);
+    try menu.command("u");
+    try t.expectEqualStrings("α\nβ\nγ\n", source.text);
+    try t.expectEqualStrings("a\n", left.text);
+    try t.expectEqualStrings("b\n", right.text);
+    try menu.command("u-1");
+    try t.expectEqualStrings("b\nα\nβ\nγ\n", right.text);
 }
