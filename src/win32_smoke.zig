@@ -103,28 +103,58 @@ test "installed acme opens a visible window without a namespace or explicit disp
     // The suite runs from the install bin directory. Standalone zig test
     // remains usable when the installation is elsewhere.
     std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
-    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
     var editor = try std.process.spawn(io, .{ .argv = &.{".\\acme.exe"} });
     defer if (editor.id) |id| {
         _ = TerminateProcess(id, 1);
         _ = editor.wait(io) catch {};
     };
-    const pid = GetProcessId(editor.id.?);
+    const h = try acmeWindow(editor.id.?);
+    // Allow late namespace errors to surface before closing.
+    try t.expectEqual(258, WaitForSingleObject(editor.id.?, 500));
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 5000));
+    try t.expect((try editor.wait(io)).success());
+}
+
+fn acmeWindow(id: win.HANDLE) !win.HWND {
+    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+    const pid = GetProcessId(id);
     for (0..200) |_| {
-        if (WaitForSingleObject(editor.id.?, 50) == 0) return error.AcmeExitedBeforeOpening;
+        if (WaitForSingleObject(id, 50) == 0) return error.AcmeExitedBeforeOpening;
         var prev: ?win.HWND = null;
         while (FindWindowExW(null, prev, wide("Plan9ZigFramebuffer"), wide("acme"))) |h| {
             prev = h;
             var owner: u32 = 0;
             _ = GetWindowThreadProcessId(h, &owner);
             if (owner != pid or IsWindowVisible(h) == 0) continue;
-            // Allow late namespace errors to surface before closing.
-            try t.expectEqual(258, WaitForSingleObject(editor.id.?, 500));
-            try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
-            try t.expectEqual(0, WaitForSingleObject(editor.id.?, 5000));
-            try t.expect((try editor.wait(io)).success());
-            return;
+            return h;
         }
     }
     return error.AcmeWindowNotFound;
+}
+
+test "installed acme edits and saves a Windows path with spaces and Unicode" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "Acme test λ.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "old" });
+    const dir = try tmp.dir.realPathFileAlloc(io, file, t.allocator);
+    defer t.allocator.free(dir);
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", dir } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try acmeWindow(editor.id.?);
+    try t.expect(PostMessageW(h, 0x100, 0x23, 0) != 0); // End
+    for ([_]u16{ '!', 19, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+    try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
+    try t.expect((try editor.wait(io)).success());
+    const saved = try tmp.dir.readFileAlloc(io, file, t.allocator, .limited(100));
+    defer t.allocator.free(saved);
+    try t.expectEqualStrings("old! λ🚀", saved);
 }
