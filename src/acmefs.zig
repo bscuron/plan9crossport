@@ -1279,6 +1279,8 @@ const View = struct {
     target: Image,
     focus: u32 = 1,
     anchor: ?usize = null,
+    sweep: ?Sweep = null,
+
     last_click: ?struct { id: u32, pos: usize, time: u32 } = null,
     chord: bool = false,
     buttons: u32 = 0,
@@ -1299,6 +1301,31 @@ const View = struct {
     header: ?usize = null,
     tag_anchor: usize = 0,
 
+    const Sweep = struct {
+        id: u32,
+        in_tag: bool,
+        anchor: usize,
+        point: usize,
+        stamp: u64,
+
+        fn version(w: *Window, in_tag: bool) u64 {
+            return if (in_tag) std.hash.Wyhash.hash(0, w.tag.items) else w.doc.generation;
+        }
+        fn start(w: *Window, in_tag: bool, pos: usize) Sweep {
+            return .{ .id = w.id, .in_tag = in_tag, .anchor = pos, .point = pos, .stamp = version(w, in_tag) };
+        }
+        fn range(s: Sweep) Range {
+            return .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) };
+        }
+        fn highlight(s: Sweep, w: *Window, in_tag: bool, f: *Frame, first: usize) bool {
+            if (w.id != s.id or in_tag != s.in_tag or s.stamp != version(w, in_tag)) return false;
+            const text = if (in_tag) w.tag.items else w.doc.body.items;
+            const base = if (in_tag) w.name_len else w.origin;
+            const r = s.range();
+            f.select(first + runes(text[base..@max(base, r.start)]), first + runes(text[base..@max(base, r.end)]));
+            return true;
+        }
+    };
     const Prompt = enum { none, open, put, name, look, edit, run, dump };
     const row_text = "Newcol Putall Next Exit Open Look Edit Run Dump";
     const col_text = "New Cut Paste Snarf Sort Zerox Delcol Undo Redo";
@@ -1695,9 +1722,17 @@ const View = struct {
                 }
                 return;
             }
+            if (v.sweep) |*sweep| {
+                sweep.point = w.name_len + advance(commands, 0, offset -| begin);
+                return;
+            }
             if (offset < begin or offset >= f.count() or offset >= begin + commands.len) return;
             const at = w.name_len + advance(commands, 0, offset - begin);
-            v.action(w, if (v.buttons & 4 != 0) 'l' else 'x', .{ .start = at, .end = at }, false) catch |err| {
+            if (v.buttons & 2 != 0) {
+                v.sweep = Sweep.start(w, true, at);
+                return;
+            }
+            v.action(w, 'l', .{ .start = at, .end = at }, false) catch |err| {
                 v.warning = @errorName(err);
             };
             return;
@@ -1713,7 +1748,8 @@ const View = struct {
             const pos = begin + runes(w.tag.items[w.name_len .. base + v.cursor]);
             f.select(pos, pos);
         }
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF }, caret);
+        const sweeping = if (v.sweep) |s| s.highlight(w, true, &f, begin) else false;
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = if (sweeping) 0xffaaaaFF else 0x9eeeeeFF }, caret and !sweeping);
     }
     fn sortColumn(v: *View) !void {
         var list: std.ArrayList(*Window) = .empty;
@@ -1965,7 +2001,8 @@ const View = struct {
                 var f = try v.bodyFrame(w, body);
                 defer f.deinit();
                 const end = advance(w.doc.body.items, w.origin, f.count());
-                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff }, w == active and !v.tagging and w.dot.start >= w.origin and w.dot.start <= end);
+                const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false, &f, 0) else false;
+                try f.redraw(v.target, .{ .back = 0xffffeaff, .high = if (sweeping) 0xffaaaaff else 0xeeee9eff }, !sweeping and w == active and !v.tagging and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
                 const total = @max(1, w.doc.body.items.len);
@@ -2128,7 +2165,7 @@ const View = struct {
         }
         if (!lookup) {
             if (external and (eq(needle, "Run") or eq(needle, "Send"))) return;
-            if (!external and selection.start == lo and selection.end == hi) {
+            if (!external and (where.start != where.end or (selection.start == lo and selection.end == hi))) {
                 const selected = std.mem.trimEnd(u8, needle, "\r\n");
                 if (std.mem.findAny(u8, selected, " \t") != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.selectedCommand(w, selected);
             }
@@ -2360,6 +2397,7 @@ const View = struct {
     }
     fn key(v: *View, k: u32) !void {
         v.last_click = null;
+        v.sweep = null;
         const w = try v.current();
         v.warning = "";
         if (v.prompt != .none or v.tagging) return v.editEntry(w, k);
@@ -2438,6 +2476,7 @@ const View = struct {
         v.activate(id);
         v.last_click = null;
         v.drag = null;
+        v.sweep = null;
         try v.reveal(w);
         return true;
     }
@@ -2550,11 +2589,41 @@ const View = struct {
         while (hi < text.len and word(text[hi])) hi += 1;
         return .{ .start = lo, .end = hi };
     }
+    fn sweepMouse(v: *View, m: XWindow.Mouse) !void {
+        const s = v.sweep.?;
+        const w = v.host.get(s.id) orelse {
+            v.sweep = null;
+            v.chord = m.buttons != 0;
+            return;
+        };
+        if (m.buttons & 5 != 0 or v.focus != s.id or Sweep.version(w, s.in_tag) != s.stamp) {
+            v.sweep = null;
+            v.chord = m.buttons != 0;
+            return;
+        }
+        if (m.buttons & 2 == 0) {
+            v.sweep = null;
+            v.action(w, if (s.in_tag) 'x' else 'X', s.range(), false) catch |err| {
+                v.warning = @errorName(err);
+            };
+            return;
+        }
+        const i = @min(v.selected, v.visible() - 1);
+        if (s.in_tag) {
+            const rect = v.area(i, .file, w);
+            const x = @max(rect.min.x + gutter, @min(m.x, rect.max.x - 1));
+            return v.tag(i, .file, w, draw.Pt(x, rect.min.y));
+        }
+        var f = try v.bodyFrame(w, v.bodyArea(i, w));
+        defer f.deinit();
+        v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
+    }
     fn mouse(v: *View, event: XWindow.Mouse) !void {
         var m = event;
         if (m.buttons & 1 != 0 and m.primary != 1) m.buttons = (m.buttons & ~@as(u32, 1)) | m.primary;
         const pressed = m.buttons & ~v.buttons;
         v.buttons = m.buttons;
+        if (v.sweep != null) return v.sweepMouse(m);
         if (pressed != 0) {
             v.prompt = .none;
             v.tagging = false;
@@ -2632,7 +2701,10 @@ const View = struct {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
             const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
-            if (pressed & 2 != 0) return v.action(w, 'X', .{ .start = pos, .end = pos }, false);
+            if (pressed & 2 != 0) {
+                v.sweep = Sweep.start(w, false, pos);
+                return;
+            }
             if (pressed & 4 != 0) {
                 v.warning = "";
                 v.look(w, pos) catch |err| {
@@ -3055,6 +3127,7 @@ test "Acme mouse events expand Unicode commands and replay client replies only o
     try v.mouse(.{ .buttons = 0, .x = font_x, .y = v.top * 3 + 2, .time = 4 });
     const tag_x = View.gutter + try font.stringWidth(View.file_text) + 1;
     try v.mouse(.{ .buttons = 2, .x = tag_x, .y = v.top * 2 + 2, .time = 5 });
+    try v.mouse(.{ .buttons = 0, .x = tag_x, .y = v.top * 2 + 2, .time = 5 });
     try t.expect(!w.fixed);
     const Event = @import("acme.zig").Event;
     var r = Io.Reader.fixed(w.events.items);
@@ -3556,6 +3629,7 @@ test "Acme file tag accepts live Unicode edits, events and middle-clicks without
     for ("Font") |c| try v.key(c);
     try t.expectEqualStrings("λ" ++ View.file_text ++ "Font", w.tag.items);
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 3 });
+    try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 3 });
     try t.expect(!v.tagging and w.fixed and !w.doc.dirty);
     try t.expectEqualStrings("", w.doc.body.items);
 }
@@ -3637,6 +3711,7 @@ test "Acme dragging across the file tag selects a command without executing on r
     try t.expectEqualStrings("echo λ", w.tag.items[w.bar() + w.tag_dot.start .. w.bar() + w.tag_dot.end]);
     try t.expectEqual(.none, v.prompt);
     try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 4 });
+    try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 4 });
     try t.expectEqual(.run, v.prompt);
     try t.expectEqualStrings("echo λ", v.entry.items);
     try v.key(27);
@@ -3955,4 +4030,43 @@ test "Acme event text is included up to 256 runes" {
     try t.expectEqualStrings(bytes[0..512], (try Event.read(&input)).?.original.text.bytes());
     try t.expectEqualStrings("", (try Event.read(&input)).?.original.text.bytes());
     try t.expect(try Event.read(&input) == null);
+}
+
+test "middle button sweeps command text and cancels on a right chord or a concurrent edit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.write(&h, .body, "echo λ");
+    try w.write(&h, .tag, "Tab 7");
+    const x = View.gutter + 1;
+    const y = 3 * v.top + 2;
+    for (0..3) |index| {
+        try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
+        try v.mouse(.{ .buttons = 2, .x = 200, .y = y, .time = 2 });
+        try v.paint();
+        try t.expectEqual(.none, v.prompt);
+        if (index == 0) try v.mouse(.{ .buttons = 6, .x = 200, .y = y, .time = 3 });
+        if (index == 2) try w.write(&h, .body, "!");
+        try v.mouse(.{ .buttons = 0, .x = 200, .y = y, .time = 4 });
+        if (index == 1) {
+            try t.expectEqual(.run, v.prompt);
+            try t.expectEqualStrings("echo λ", v.entry.items);
+            try v.key(27);
+        }
+        try t.expectEqual(.none, v.prompt);
+        try t.expectEqual(0, h.active_commands);
+    }
+    const tx = x + try font.stringWidth(View.file_text);
+    try v.mouse(.{ .buttons = 2, .x = tx, .y = y - v.top, .time = 5 });
+    try v.mouse(.{ .buttons = 2, .x = 700, .y = y - v.top, .time = 6 });
+    try v.paint();
+    try v.mouse(.{ .buttons = 0, .x = 700, .y = y - v.top, .time = 7 });
+    try t.expectEqual(7, w.tabstop);
 }

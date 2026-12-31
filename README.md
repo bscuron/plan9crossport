@@ -343,9 +343,11 @@ automatic indentation. New lines follow the first LF or CRLF in each file.
 - **Tags.** Click in the top row, in a column tag or after the vertical bar
   in a file tag to edit its commands. Dump preserves these changes.
   Drag to select text, then type to replace it or middle-click a selected
-  command with arguments to review it in the Run prompt. Press Enter or
-  Escape while editing the tag to return to the body. Click the file name to
-  edit its path in the top row.
+  command. In a file tag or body, drag with the middle button to select
+  a command in red. Release to use it or press the right button while
+  dragging to cancel. External commands require confirmation in Run.
+  Press Enter or Escape while editing the tag to return to the body.
+  Click the file name to edit its path in the top row.
 - **Files.** Use Ctrl-O to open, Ctrl-N for a new buffer, Ctrl-W to cycle
   buffers and Ctrl-S to save. For an unnamed buffer, enter a path and
   press Enter or cancel with Escape. Middle-click `Put` or `Get` to save
