@@ -157,6 +157,7 @@ pub const Command = enum {
     bc,
     map,
     mapd,
+    mapdemo,
     route,
     dc,
     cal,

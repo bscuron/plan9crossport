@@ -26,6 +26,10 @@ const Display = struct {
         display.screen.deinit();
     }
     fn show(display: *Display, c: *Canvas, wait: bool) !void {
+        try display.showTimed(c, wait, null);
+    }
+    const Timer = struct { io: Io, start: Io.Timestamp, delay: i32 };
+    fn showTimed(display: *Display, c: *Canvas, wait: bool, timer: ?Timer) !void {
         const d = @import("draw.zig");
         var dirty = true;
         const win = &display.win;
@@ -36,7 +40,10 @@ const Display = struct {
                 try win.present(display.screen);
                 dirty = false;
             }
-            if (!wait and !try win.waitEvent(0)) return;
+            if (timer) |t| {
+                const elapsed = t.start.durationTo(Io.Timestamp.now(t.io, .awake)).toMilliseconds();
+                if (elapsed >= t.delay or !try win.waitEvent(@intCast(t.delay - elapsed))) return;
+            } else if (!wait and !try win.waitEvent(0)) return;
             switch (try win.event()) {
                 .close => return error.ClosedPlot,
                 .expose => try win.present(display.screen),
@@ -375,6 +382,34 @@ const Interpreter = struct {
         }
     }
 };
+/// Display a sequence of independent plot programs, one frame at a time.
+/// Offscreen consumers receive the compressed images without the timer.
+pub fn series(io: Io, a: std.mem.Allocator, env: *const Env, out: *Io.Writer, source: anytype, delay: i32) !void {
+    var c = try Canvas.init(a, 896, 768);
+    defer c.deinit();
+    try c.loadUnicode(io);
+    var display: Display = undefined;
+    const graphical = viewer.enabled(env);
+    if (graphical) try display.open(io, a, env, &c);
+    defer if (graphical) display.close();
+    while (true) {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var commands = Io.Writer.Allocating.init(arena.allocator());
+        if (!try source.next(&commands.writer)) return;
+        var interpreter = Interpreter{ .io = io, .arena = arena.allocator(), .c = &c };
+        try interpreter.process(commands.written(), 1, 0);
+        if (graphical) {
+            display.showTimed(&c, true, .{ .io = io, .start = Io.Timestamp.now(io, .awake), .delay = delay }) catch |err| {
+                if (err == error.ClosedPlot) return;
+                return err;
+            };
+        } else {
+            try mem.writememimage(c.image, out);
+            try out.flush();
+        }
+    }
+}
 fn dimensions(s: Str) ![2]i32 {
     var nums = std.mem.tokenizeAny(u8, s, "xX, ");
     var x: [4]i32 = undefined;
