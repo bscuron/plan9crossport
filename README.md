@@ -191,6 +191,7 @@ are separate processes and require an installation of their own.
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
 | `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/read`, `venti/write`, `venti/sync` | Fetch, store and sync Venti blocks |
+| `vac [-Vsv] [-b size] [-f scorefile] [-h host] [-i name] [file ...]` | Store files, directories or stdin in a VAC archive |
 | `unvac [-TVcdstv] [-h host] archive [file ...]` | List or restore files from a VAC score or score file |
 | `venti/writefile`, `venti/readfile` | Store stdin as a Venti file and retrieve it by its `file:` score |
 | `venti/root`, `venti/mkroot` | Inspect and create Venti root records |
@@ -230,6 +231,11 @@ padding in the fixed-width name and type fields.
 `plan9.venti.writeFile` streams blocks from a reader. `plan9.venti.File`
 supports random access and sequential copies, caching a single block per
 level of the pointer tree.
+
+`plan9.vac.Builder` builds directories with indexed metadata and publishes
+a VAC root. `vac` streams file contents and keeps directory metadata in
+memory. Select block sizes from 512 to 65535 bytes with `-b`. The default
+is 8192 bytes. Use `-i name` to include stdin and `-f` to write a score file.
 
 `plan9.vac.Iterator` reads VAC directories and metadata versions 7 to 9.
 Use `unvac -t` to list, `-tv` for details, `-c` to stream file data to
