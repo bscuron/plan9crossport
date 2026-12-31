@@ -96,6 +96,8 @@ const Window = struct {
     fixed: bool = false,
     custom: ?*CustomFont = null,
     frame_width: ?i32 = null,
+    indent: ?bool = null,
+    tabstop: ?u16 = null,
     id: u32,
     number: Str,
     tag: Buffer = .empty,
@@ -193,7 +195,9 @@ const Window = struct {
         return if (w.custom) |custom| custom.name else h.fonts[@intFromBool(w.fixed)];
     }
     fn tabWidth(w: *Window, h: *Host) i32 {
-        return if (w.custom) |custom| custom.tab else h.tabs[@intFromBool(w.fixed)];
+        const base = if (w.custom) |custom| custom.tab else h.tabs[@intFromBool(w.fixed)];
+        const width = w.tabstop orelse return base;
+        return @max(1, @divTrunc(base, @as(i32, if (h.tabstop == 0) 4 else h.tabstop))) *| @as(i32, width);
     }
     fn setFont(w: *Window, h: *Host, request: Str) !void {
         if (request.len == 0 or std.mem.indexOfAny(u8, request, "\x00\r\n") != null) return error.BadFont;
@@ -598,6 +602,8 @@ const Host = struct {
         try w.tag.replaceRange(h.a, w.name_len, w.tag.items.len - w.name_len, source.tag.items[source.name_len..]);
         if (source.custom) |custom| try w.setFont(h, custom.name);
         w.fixed = source.fixed;
+        w.indent = source.indent;
+        w.tabstop = source.tabstop;
         w.column = source.column;
         w.dot = source.dot;
         w.origin = source.origin;
@@ -1550,10 +1556,7 @@ const View = struct {
                 };
                 return;
             }
-            var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text, ' ');
-            while (commands.next()) |cmd| if (eq(cmd, needle) and !eq(needle, "|")) return v.execute(w, needle);
-            // A user click may prefill the Run prompt, never start a process.
-            return v.requestEntry(.run, needle);
+            return v.selectedCommand(w, needle);
         }
         if (index == 0 and v.host.active_commands != 0) try f.insert(f.count(), "  Running");
         if (index == 0 and v.warning.len != 0) {
@@ -1686,9 +1689,67 @@ const View = struct {
             i += 1;
         }
     }
+    fn builtin(text: Str) bool {
+        var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text ++ " ID Indent Tab Send", ' ');
+        while (commands.next()) |cmd| if (eq(cmd, text) and !eq(cmd, "|")) return true;
+        return false;
+    }
+    fn selectedCommand(v: *View, w: *Window, selected: Str) !void {
+        const text = std.mem.trim(u8, selected, " \t");
+        const end = std.mem.findAny(u8, text, " \t") orelse text.len;
+        const cmd = text[0..end];
+        const arg = std.mem.trimStart(u8, text[end..], " \t");
+        if (arg.len == 0 and builtin(cmd)) return v.execute(w, cmd);
+        if (eq(cmd, "Tab")) {
+            const n = std.fmt.parseInt(u16, arg, 10) catch 0;
+            if (n != 0) w.tabstop = n else v.warning = "Expected a positive tab width";
+            return;
+        }
+        if (eq(cmd, "Indent")) {
+            if (eq(arg, "ON") or eq(arg, "OFF")) {
+                v.host.autoindent = eq(arg, "ON");
+                for (v.host.windows.items) |view| view.indent = null;
+            } else if (eq(arg, "on") or eq(arg, "off")) w.indent = eq(arg, "on") else v.warning = "Indent on, off, ON or OFF";
+            return;
+        }
+        if (eq(cmd, "Edit")) return v.requestEntry(.edit, arg);
+        if (eq(cmd, "Look")) return v.requestEntry(.look, arg);
+        if (eq(cmd, "Open")) return v.requestEntry(.open, arg);
+        if (eq(cmd, "Font")) return w.setFont(v.host, arg) catch |err| {
+            v.warning = @errorName(err);
+        };
+        return v.requestEntry(.run, text);
+    }
+    fn sendSelection(v: *View, w: *Window) !void {
+        // Acme Send pastes into the same window at EOF.
+        const a = v.host.a;
+        const body = w.doc.body.items;
+        if (w.dot.start != w.dot.end) try v.clip.write(a, body[w.dot.start..w.dot.end]);
+        const text = try v.clip.read(a);
+        const append_newline = if (text.len == 0) !std.mem.endsWith(u8, body, "\n") else !std.mem.endsWith(u8, text, "\n");
+        const data = if (append_newline) try std.mem.concat(a, u8, &.{ text, "\n" }) else null;
+        defer if (data) |bytes| a.free(bytes);
+        try v.paste(w, .{ .start = body.len, .end = body.len }, data orelse text);
+        const end = w.doc.body.items.len;
+        w.dot = .{ .start = end, .end = end };
+        try v.reveal(w);
+    }
     fn execute(v: *View, w: *Window, cmd: Str) !void {
         const repeat_exit = eq(v.warning, "Unsaved changes, repeat Exit to discard");
         v.warning = "";
+        if (eq(cmd, "Tab") or eq(cmd, "ID")) {
+            const a = v.host.a;
+            const msg = if (eq(cmd, "ID")) try std.fmt.allocPrint(a, "/mnt/acme/{d}/\n", .{w.id}) else try std.fmt.allocPrint(a, "{s}: Tab {d}\n", .{ w.tag.items[0..w.name_len], w.tabstop orelse v.host.tabstop });
+            defer a.free(msg);
+            return v.host.output(w.id, msg);
+        }
+        if (eq(cmd, "Indent")) {
+            v.warning = if (w.indent orelse v.host.autoindent) "Indent on" else "Indent off";
+            return;
+        }
+        if (eq(cmd, "Send")) return v.sendSelection(w) catch |err| {
+            v.warning = @errorName(err);
+        };
         if (eq(cmd, "Open")) return v.key(15);
         if (eq(cmd, "Dump")) return v.requestEntry(.dump, "");
         if (eq(cmd, "Run")) return v.key(18);
@@ -1952,11 +2013,7 @@ const View = struct {
             if (lookup) {
                 if (w.isdir and !in_tag) flags |= 4;
             } else {
-                var commands = std.mem.tokenizeScalar(u8, row_text ++ " " ++ col_text ++ file_text, ' ');
-                while (commands.next()) |cmd| if (eq(cmd, needle) and !eq(cmd, "|")) {
-                    flags |= 1;
-                    break;
-                };
+                if (builtin(needle)) flags |= 1;
             }
             const expanded = lo != where.start or hi != where.end;
             const start = runes(text[0..where.start]);
@@ -1969,10 +2026,10 @@ const View = struct {
             return;
         }
         if (!lookup) {
-            if (external and eq(needle, "Run")) return;
+            if (external and (eq(needle, "Run") or eq(needle, "Send"))) return;
             if (!external and selection.start == lo and selection.end == hi) {
                 const selected = std.mem.trimEnd(u8, needle, "\r\n");
-                if (std.mem.findScalar(u8, selected, ' ') != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.requestEntry(.run, selected);
+                if (std.mem.findScalar(u8, selected, ' ') != null and std.mem.indexOfAny(u8, selected, "\r\n\x00") == null) return v.selectedCommand(w, selected);
             }
             return v.execute(w, needle);
         }
@@ -2151,7 +2208,7 @@ const View = struct {
     }
     fn insertBreak(v: *View, w: *Window, where: Range) !void {
         const linebreak: Str = if (w.doc.crlf) "\r\n" else "\n";
-        if (!v.host.autoindent) return w.replace(v.host, where, linebreak);
+        if (!(w.indent orelse v.host.autoindent)) return w.replace(v.host, where, linebreak);
         const before = w.doc.body.items[0..where.start];
         const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
         var end = start;
@@ -3610,4 +3667,43 @@ test "Acme restores a Zerox as a second view of a single unsaved document" {
     try t.expectEqualStrings(peer.tag.items, second.tag.items);
     try second.replace(&restored, second.dot, "new");
     try t.expectEqualStrings("αnew", first.doc.body.items);
+}
+
+test "Acme Tab, Indent, ID and Send act on the selected document and view" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    w.doc.crlf = true;
+    try w.replace(&h, zero, "  λ");
+    try v.selectedCommand(w, "Indent on");
+    try v.key(10);
+    try t.expectEqualStrings("  λ\r\n  ", w.doc.body.items);
+    try v.selectedCommand(w, "Tab 8");
+    const copy = try h.zerox(w);
+    try v.selectedCommand(w, "Tab 3");
+    try t.expectEqual(21, w.tabWidth(&h));
+    try t.expectEqual(56, copy.tabWidth(&h));
+    try v.selectedCommand(w, "Indent OFF");
+    try t.expect(copy.indent == null and w.indent == null and !h.autoindent);
+    w.dot = .{ .start = 2, .end = 4 };
+    try v.execute(w, "Send");
+    try t.expectEqualStrings("  λ\r\n  λ\r\n", w.doc.body.items);
+    try t.expectEqualStrings("λ", try v.clip.read(a));
+    try w.history(&h, false);
+    try t.expectEqualStrings("  λ\r\n  ", w.doc.body.items);
+    try v.execute(w, "ID");
+    try v.execute(w, "Tab");
+    try t.expectEqualStrings("/mnt/acme/1/\n: Tab 3\n", h.get(h.error_window.?).?.doc.body.items);
+    try v.selectedCommand(w, "Edit ,s/λ/x/");
+    try t.expectEqual(.edit, v.prompt);
+    try t.expectEqualStrings(",s/λ/x/", v.entry.items);
+    try t.expectEqual(0, h.active_commands);
 }
