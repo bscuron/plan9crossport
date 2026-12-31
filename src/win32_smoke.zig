@@ -439,7 +439,7 @@ test "Acme inline path editing, modified square and Put on Windows" {
     try t.expect(PostMessageW(h, 0x202, 0, 18 | (37 << 16)) != 0);
     try t.expect(PostMessageW(h, 0x102, 2, 0) != 0);
     for (units) |unit| try t.expect(PostMessageW(h, 0x102, unit, 0) != 0);
-    for ([_]u16{ 27, 'Z' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for ([_]u16{ 13, 'Z' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     for (0..100) |_| {
         if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
         const dc = GetDC(h) orelse return error.NoDeviceContext;
