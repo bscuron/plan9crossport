@@ -246,7 +246,11 @@ test "installed acme edits and saves a Windows path with spaces and Unicode" {
     try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
     try t.expect(PostMessageW(h, 0x102, 19, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old!", "first Put after close warning");
-    for ([_]u16{ 2, 'x', 26, 25, 26, 5, ' ', 0x03bb, 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    for ([_]u16{ 2, 'x', 26, 25, 26, 5, ' ' }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
+    // Tap Alt and compose lambda, then send a UTF-16 surrogate pair.
+    try t.expect(PostMessageW(h, 0x104, 0x12, 0) != 0);
+    try t.expect(PostMessageW(h, 0x105, 0x12, 0) != 0);
+    for ([_]u16{ 'X', '0', '3', 'b', 'b', 0xd83d, 0xde80, 19 }) |c| try t.expect(PostMessageW(h, 0x102, c, 0) != 0);
     try expectAcmeSave(editor.id.?, tmp.dir, file, "old! λ🚀", "second Put after undo and redo");
     const new_file = "new α.txt";
     const path = try std.fs.path.join(t.allocator, &.{ std.fs.path.dirname(dir).?, new_file });
