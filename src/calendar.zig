@@ -123,12 +123,16 @@ test "calendar skips eleven days at the change to Gregorian dates" {
 
 const weekdays = [_]Str{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 
-const Civil = struct {
+pub const Civil = struct {
     year: i64,
     month: usize,
     day: u8,
     weekday: usize,
     time: epoch.DaySeconds,
+
+    pub fn localTime(io: Io, path: ?Str, stamp: i64) Civil {
+        return fromSeconds(stamp, Zone.local(io, path, stamp));
+    }
 
     fn fromSeconds(utc: i64, zone: Zone) Civil {
         // Shift into one complete Gregorian cycle to handle negative timestamps.

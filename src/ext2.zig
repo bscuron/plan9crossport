@@ -90,6 +90,7 @@ pub const Driver = struct {
         try fs.disk.read(index * fs.block_size + skip, out);
     }
     pub fn readBlock(fs: Driver, index: u64, out: []u8) !void {
+        if (index < fs.first) return error.UnallocatedBlock;
         try fs.data(index, 0, out);
     }
 };
