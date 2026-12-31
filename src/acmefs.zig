@@ -3227,15 +3227,11 @@ const View = struct {
                         dot.* = zero;
                         return;
                     },
-                    0xf00d, 0xf018 => dot.* = zero,
+                    0xf00d, 0xf018 => return,
                     else => {},
                 }
             }
-            if (k == 27 or k == 10 or k == 13) {
-                v.tagging = false;
-                v.header = null;
-                return;
-            }
+            if (k == 27 or k == 0xf00d or k == 0xf018) return;
         }
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
@@ -3251,7 +3247,12 @@ const View = struct {
                 v.prompt = .none;
                 return;
             },
-            10, 13 => {
+            9 => if (editing_tag) "\t" else return,
+            10, 13 => blk: {
+                if (editing_tag) {
+                    if (w) |file| file.tag_expanded = true;
+                    break :blk "\n";
+                }
                 v.submitEntry(w orelse return) catch |err| {
                     v.warning = @errorName(err);
                     std.debug.print("acme: {s}: {s}\n", .{ @tagName(v.prompt), v.warning });
@@ -3300,9 +3301,16 @@ const View = struct {
             },
             else => return,
         };
-        if (std.mem.indexOfAny(u8, insert, "\x00\r\n") != null) return;
-        if (selection.start != selection.end) return v.changeEntry(w, selection.start, selection.end, insert);
-        try v.changeEntry(w, v.cursor, v.cursor, insert);
+        const lo = if (selection.start != selection.end) selection.start else v.cursor;
+        const hi = if (selection.start != selection.end) selection.end else v.cursor;
+        // Keep command prompts single-line and avoid introducing a newline
+        // into a native filename. The tag command area can span many lines.
+        if (std.mem.findScalar(u8, insert, 0) != null) return;
+        if (!editing_tag or (w != null and lo < w.?.name_len)) {
+            if (std.mem.indexOfAny(u8, insert, "\r\n") != null) return;
+        }
+        try v.changeEntry(w, lo, hi, insert);
+        if (editing_tag and (k == 22 or k == 0xf100 + 'v')) dot.* = .{ .start = lo, .end = v.cursor };
     }
     fn cursorLeft(text: Str, pos: usize) usize {
         return if (pos >= 2 and eq(text[pos - 2 .. pos], "\r\n")) pos - 2 else previous(text, pos);
@@ -5925,7 +5933,8 @@ test "Acme displays tag and body carets at the same time through focus changes" 
     const tx2 = View.gutter + try font.stringWidth(w.tag.items);
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
-    try v.key(10);
+    try v.mouse(.{ .buttons = 0, .x = bx, .y = v.bodyArea(0, w).min.y + 4, .time = 3 });
+    try v.typeKey(27);
     try v.paint();
     try t.expectEqual(0, v.target.pixel(draw.Pt(tx2, y + 5)));
     try t.expectEqual(0, v.target.pixel(draw.Pt(bx, y + v.top + 5)));
@@ -5964,8 +5973,8 @@ test "Acme edits the full path and generated file menu directly with independent
     try v.key('β');
     try v.key(27);
     try t.expectEqualStrings("δβ", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
-    try v.key(10);
-    try v.key(26);
+    try v.mouse(.{ .buttons = 0, .x = 50, .y = y + v.top, .time = 5 });
+    try v.typeKey(26);
     try t.expectEqualStrings("my λ file", try copy.path());
     try t.expect(!w.doc.dirty);
     try v.key(25);
@@ -6846,4 +6855,39 @@ test "Acme autoindent Put trims spaces and tabs as one undo group and keeps line
     try w.putFile(&h);
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings(original, try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Acme file and header tags accept tabs, line breaks and multiline paste" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    w.tag_expanded = false;
+    for ("file\tcmd\nabc") |c| try v.key(c);
+    try t.expect(w.tag_expanded);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "file\tcmd\nabc"));
+    try v.key(23);
+    try v.key(21);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "file\tcmd"));
+    try v.clip.write(a, "word abc\nsecon");
+    try v.key(22);
+    try t.expectEqualStrings("word abc\nsecon", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.key(0xf00d);
+    try v.key(0xf018);
+    try t.expectEqualStrings("word abc\nsecon", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    v.focusHeader(0);
+    try v.key(10);
+    try v.key(9);
+    try v.key('λ');
+    try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "\n\tλ"));
+    try t.expectEqualStrings("", w.doc.body.items);
 }
