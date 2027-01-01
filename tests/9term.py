@@ -527,6 +527,14 @@ def chords(screen, cwd):
     screen.move(44, 7)
     screen.button(1, True)
     screen.move(7, 7)
+    # A wheel tick locks the range but still permits cut and paste.
+    screen.button(5, True)
+    screen.button(5, False)
+    screen.move(125, 7)
+    im = screen.snapshot("wheel-held")
+    check([x for x in range(17, 220) if im.color(x, 1) == "cccccc"] == list(range(17, 44)),
+          "Wheel during selection did not freeze the range")
+    screen.move(7, 7)
     screen.button(2, True)
     screen.button(2, False)
     screen.button(1, False)
