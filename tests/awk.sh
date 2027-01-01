@@ -90,3 +90,17 @@ compare 'BEGIN{print length(ARGV);a[1]=3;a[7]=9;print length(a);delete a[1];prin
 compare 'function count(a){return length(a)} BEGIN{x["a"]=2;x["b"]=3;print count(x)}'
 compare 'BEGIN{print split("abc",a,""),length(a);split("foo",a);print length(a)}'
 compare 'BEGIN{print toupper("a",++i),i,utf(65,++j),j}'
+
+# Precision beyond 200 digits, including beyond the exact binary64
+# decimal expansion, with padding both before and after the exponent.
+compare 'BEGIN{printf "%.201f\n%.300e\n%.800f\n",1/3,1/7,0.1}'
+compare 'BEGIN{printf "[%+01120.1100f][%-1120.1100E]\n",-1/3,1e-214}'
+compare 'BEGIN{printf "[%#.1536g][%#.1536G][%.2048g]\n",1e-30,1/3,1/3}'
+compare 'BEGIN{printf "%.*f\n%.*e\n",2048,1/10,1200,3.14159}'
+compare 'BEGIN{printf "%.1074f\n%.1075f\n",5e-324,5e-324}'
+compare 'BEGIN{printf "%.1100f\n",1.7976931348623157e308}'
+
+# A numeric zero in printf emits a NUL. sprintf exposes only the
+# C-string prefix, while other values narrowing to zero keep left padding.
+compare 'BEGIN{printf "a%cb%cc\n",0,""; x=sprintf("a%cb",0);print length(x),x}'
+compare 'BEGIN{printf "[%4c][%-4c][%04c][%03c]\n","",256,65,0.5}'
