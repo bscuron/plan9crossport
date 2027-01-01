@@ -227,6 +227,9 @@ const number = @import("strtol.zig").atoi;
 
 /// libmemdraw reports its read phase as part of the Plan 9 error string.
 pub const ReadDiagnostic = struct {
+    // libdraw's display reader uses the display buffer for raw batches,
+    // and leaves %r untouched on short header and compressed block reads.
+    display: bool = false,
     buf: [128]u8 = undefined,
     len: usize = 0,
 
@@ -239,7 +242,7 @@ pub const ReadDiagnostic = struct {
     }
 
     pub fn message(d: *const ReadDiagnostic, err: anyerror) []const u8 {
-        if (d.len != 0) return d.buf[0..d.len];
+        if (d.len != 0 or (d.display and err == error.EndOfStream)) return d.buf[0..d.len];
         return switch (err) {
             error.OutOfMemory, error.Overflow => "Cannot allocate memory",
             else => @errorName(err),
@@ -263,13 +266,13 @@ pub fn readHeader(in: *Io.Reader, d: *ReadDiagnostic, mode: enum { auto, compres
     d.len = 0;
     var header: [60]u8 = undefined;
     if (mode == .auto) in.readSliceAll(header[0..11]) catch |err| {
-        d.set("readimage: short header", .{});
+        if (!d.display) d.set("readimage: short header", .{});
         return err;
     };
     const compressed = mode == .compressed or std.mem.eql(u8, header[0..11], "compressed\n");
     const prefix: []const u8 = if (compressed) "creadimage" else "readimage";
     in.readSliceAll(header[if (compressed) @as(usize, 0) else 11..]) catch |err| {
-        d.set("{s}: short header (2)", .{if (compressed) "readmemimage" else "readimage"});
+        if (!d.display) d.set("{s}: short header (2)", .{if (compressed) "readmemimage" else "readimage"});
         return err;
     };
     if (header[11] != ' ') {
@@ -304,7 +307,10 @@ pub fn readWithHeader(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, header: Imag
         } else if (err == error.InvalidRectangle) {
             d.rectangle(r);
         } else if (err == error.InvalidChannel) {
-            d.set("bad channel descriptor {x:0>8}", .{chan});
+            if (d.display)
+                d.set("allocimage: bad channel descriptor", .{})
+            else
+                d.set("bad channel descriptor {x:0>8}", .{chan});
         }
         return err;
     };
@@ -330,21 +336,43 @@ fn paddedRows(im: Image, stride: usize) !Image {
     return wire;
 }
 
-fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compressed: bool, legacy: bool) !void {
-    const r = im.r;
-    if (!compressed) {
-        const n = try in.readSliceShort(im.data);
-        if (n != im.data.len) {
-            // The original reads whole scanlines in chunks of at most 32 KiB,
-            // or one full line if it is wider.
-            const chunk = @max(1, 32768 / im.stride) * im.stride;
+fn readRaw(in: *Io.Reader, d: *ReadDiagnostic, im: Image) !void {
+    // Both readers batch whole lines. libdraw's readimage reserves 32
+    // bytes of the display buffer, but loadimage needs 64 after the read.
+    const display_buffer = 65500;
+    const limit: usize = if (d.display) display_buffer - 32 else 32768;
+    if (d.display and im.stride > limit) {
+        d.set("readimage: image too wide for buffer", .{});
+        return error.InvalidStride;
+    }
+    const chunk = @max(1, limit / im.stride) * im.stride;
+    const too_wide = d.display and im.stride > display_buffer - 64;
+    const data = if (too_wide) im.data[0..chunk] else im.data;
+    const n = try in.readSliceShort(data);
+    if (n != data.len) {
+        const got = n % chunk;
+        const want = @min(chunk, data.len - n + got);
+        if (d.display) {
+            d.set("readimage: read count {d} not {d}: ", .{ got, want });
+        } else {
             const reason = switch (@import("builtin").os.tag) {
                 .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
                 else => "Success",
             };
-            d.set("readmemimage: read count {d} not {d}: {s}", .{ n % chunk, @min(chunk, im.data.len - n + n % chunk), reason });
-            return error.EndOfStream;
+            d.set("readmemimage: read count {d} not {d}: {s}", .{ got, want, reason });
         }
+        return error.EndOfStream;
+    }
+    if (too_wide) {
+        d.set("loadimage: image too wide for buffer", .{});
+        return error.InvalidStride;
+    }
+}
+
+fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compressed: bool, legacy: bool) !void {
+    const r = im.r;
+    if (!compressed) {
+        try readRaw(in, d, im);
         if (legacy) for (im.data) |*p| {
             p.* = ~p.*;
         };
@@ -360,28 +388,29 @@ fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compresse
         }
         return;
     }
+    const prefix: []const u8 = if (d.display) "creadimage" else "readimage";
     const limit = @max(6000, draw.bytesperline(r, im.depth) * 2);
     var y = r.min.y;
     while (y < r.max.y) {
         var block: [24]u8 = undefined;
         in.readSliceAll(&block) catch |err| {
-            d.set("readmemimage: short read", .{});
+            if (!d.display) d.set("readmemimage: short read", .{});
             return err;
         };
         const end = number(block[0..12]);
         const count = number(block[12..24]);
         if (end <= y or end > r.max.y) {
-            d.set("readimage: bad maxy {d}", .{end});
+            d.set("{s}: bad maxy {d}", .{ prefix, end });
             return error.InvalidBlock;
         }
         if (count <= 0 or count > limit) {
-            d.set("readimage: bad count {d}", .{count});
+            d.set("{s}: bad count {d}", .{ prefix, count });
             return error.InvalidBlock;
         }
         const data = try a.alloc(u8, @intCast(count));
         defer a.free(data);
         in.readSliceAll(data) catch |err| {
-            d.set("readmemimage: short read", .{});
+            if (!d.display) d.set("readmemimage: short read", .{});
             return err;
         };
         // cread.c checks the file read but ignores cloadmemimage's

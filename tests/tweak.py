@@ -12,7 +12,7 @@ ported = Path(os.environ.get("NINE", "zig-out/bin/9")).resolve().with_name("twea
 original = Path("src/font/lucm/latin1.9").read_bytes()
 
 
-def exercise(exe, data, extra, sweep):
+def exercise(exe, data, extra, sweep, startup=False):
     with fixture["private_display"](plan9) as (screen, env, cwd):
         env.update(PLAN9_DISPLAY="x11", font="*default*")
         file = cwd / "test"
@@ -86,6 +86,8 @@ def exercise(exe, data, extra, sweep):
                     return frames, None
 
                 capture("initial")
+                if startup:
+                    return frames, None
                 if data == original:
                     screen.click(1, 590, 24)  # Open the 'A' glyph.
                     capture("glyph")
@@ -140,3 +142,24 @@ face = Path("src/face/48x48x2/u/unknown.1").read_bytes()
 compare(cursor, face=face, large=large, bad=b"0x00,0xff,0x00,")
 compare(face, small=b"0x0f0f, \n" * 16, bad=b"0x0123456789,")
 compare(face, sweep=True)
+
+# tget clears %r before reading a new bitmap. Compare the whole editor,
+# including the status line and the document successfully loaded before it.
+raw = b"         k8           0           0           4           1 "
+compressed = b"compressed\n" + raw
+for stage, payload in [
+    ("short-prefix", b""),
+    ("short-header", raw[:18]),
+    ("short-pixels", raw + b"x"),
+    ("batch-count", b"         k8           0           0        1000          70 " + bytes(65002)),
+    ("upload-width", b"         k8           0           0       65468           1 " + bytes(65468)),
+    ("read-width", b"         k8           0           0       65469           1 "),
+    ("bad-channel", raw.replace(b"k8", b"qq")),
+    ("bad-maxy", compressed + b"          2           1 "),
+    ("bad-count", compressed + b"          1           0 "),
+    ("short-block", compressed + b"          1           2 x"),
+    ("short-metrics", raw + b"abcd" + b"          1           1           1 x"),
+]:
+    args = (raw + b"abcd", {"bad": payload}, False)
+    expected = exercise(plan9 / "bin/tweak", *args, startup=True)
+    assert exercise(ported, *args, startup=True) == expected, stage
