@@ -78,3 +78,19 @@ test "devdraw preserves negative row padding and consumes one compressed transfe
     try t.expectEqualStrings("firsagai", image.data);
     try t.expectEqualStrings("tn", image.padding);
 }
+
+test "devdraw resize notification precedes the new screen attachment" {
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const exe = if (@import("builtin").os.tag == .windows) "zig-out/bin/9.exe" else "zig-out/bin/9";
+    var d = try Display.open(t.io, t.allocator, &.{ exe, "devdraw" }, &env, "32x24", "resize");
+    defer d.close();
+    try d.writeDraw("J");
+    try d.resize(draw.Rect(5, 7, 69, 55));
+    const event = try d.mouse();
+    try t.expect(event.resized);
+    try t.expectEqual(0x10000, event.time);
+    try d.writeDraw("f\x00\x00\x00\x00JI");
+    const info = try d.readDraw(144);
+    try t.expectEqualStrings("         64          48 ", info[72..96]);
+}
