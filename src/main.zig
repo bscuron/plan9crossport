@@ -291,7 +291,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .eqn => return @import("eqn.zig").run(io, alloc, env, if (direct != null) self else "eqn", args, out),
         .troff, .nroff => return @import("troff.zig").run(io, alloc, env, args, out, cmd == .nroff),
         .troff2html => return @import("troff2html.zig").run(io, alloc, if (direct != null) self else "troff2html", args, out),
-        .htmlroff => return @import("troff.zig").htmlRun(io, alloc, env, args, out),
+        .htmlroff => return @import("troff.zig").htmlRun(io, alloc, env, if (direct != null) self else "htmlroff", args, out),
         .lex => return @import("lex.zig").run(io, alloc, args, out),
         .yacc => return @import("yacc.zig").run(io, alloc, args, out),
         .unesc => return @import("mail.zig").unesc(io, alloc, out),

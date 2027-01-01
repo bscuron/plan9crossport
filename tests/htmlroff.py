@@ -14,7 +14,9 @@ def check(line, *files, environ=env):
         def run(*command):
             result = subprocess.run([*command, *options, *files], input=(line + "\n").encode(),
                                     env=environ, capture_output=True, timeout=20)
-            return result.returncode, result.stdout, result.stderr
+            warning = b": trtab too small"
+            stderr = result.stderr.replace(os.fsencode(command[-1]) + warning, b"htmlroff" + warning)
+            return result.returncode, result.stdout, stderr
 
         expected = run(plan9 / "bin/htmlroff")
         assert expected[0] == 0, expected
@@ -37,6 +39,12 @@ check("before\\(z\nafter")
 check("start\n.lf 40 book\nfoo\\(zz\n.lf 19\nlast\\(xz")
 check(".de XX\nhello\\(uv\n..\n.XX\nnext\\(zz")
 
+check(r"numbers \N'65' \N'65+8' \N'0' \N'233' \N'39' \N'34' \N'abc'")
+check("x\ty" + r"\N'9'\N'-1'\N'8242'\N'60'\N'96'")
+check(".nf\nx\ty" + r"\N'9'y\N'32'z")
+check(r"xy\N!66!z")
+check(r"abc\N'88c")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"
@@ -47,3 +55,7 @@ with tempfile.TemporaryDirectory() as tmp:
     custom.parent.mkdir(parents=True)
     custom.write_text("☃\tzz\tα\tzz\t!\tmi\n+\txy\nΩ\txx")
     check(r"test \(zz\(xy\(xx\(mi\(*a", environ=dict(env, PLAN9=tmp))
+    for n in (192, 193, 194):
+        custom.write_text("a\tzz\n" * n + "b\txx\n")
+        check(r"test \(xx\(zz\(zz", environ=dict(env, PLAN9=tmp))
+    check(r"test \(αβ", environ=dict(env, PLAN9=tmp))

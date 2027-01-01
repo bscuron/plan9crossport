@@ -379,7 +379,7 @@ const Formatter = struct {
             else => 1,
         };
     }
-    fn value(f: *Formatter, arg: Str, default: u8) i64 {
+    pub fn value(f: *Formatter, arg: Str, default: u8) i64 {
         var s = arg;
         return f.readValue(&s, default);
     }
@@ -1609,11 +1609,11 @@ test "terminal formatter macro arguments, register expansion and paragraph spaci
     try std.testing.expectEqualStrings("Hello reader.  Value 4\n\nEnd\n\n\n", out.written());
 }
 
-pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, program: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .out = out } };
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .out = out, .program = program } };
     var args = argv;
     var stdin = false;
     try f.init();
