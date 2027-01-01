@@ -997,7 +997,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             const palette_color = if (palette_source and !raw_copy) palette.next(src, source_point, boolean_copy) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
-                dst.put(p, if (live_copy and source_point.y == y) source.pixel(source_point) else src.pixel(source_point));
+                const same_row = source_point.y - src.r.min.y == y - dst.r.min.y;
+                dst.put(p, if (live_copy and same_row) source.pixel(source_point) else src.pixel(source_point));
                 continue;
             }
             // C buffers the current row before composing. Keep the
@@ -2901,4 +2902,29 @@ test "wrapped source and aliased mask scan order matches libmemdraw" {
     for (alpha.data, 0..) |*b, i| b.* = if (i % 4 == 0) 200 else @intCast((i * 51 + 137 + i / 17) % 197);
     try memimagedraw(alpha, area, grey, draw.Pt(-6, -3), alpha, draw.Pt(-10, -3), .SoverD);
     try std.testing.expectEqual(@as(u32, 0xf0ac03de), std.hash.Crc32.hash(alpha.data));
+}
+
+test "boolean copies compare storage rows across translated source views" {
+    const a = std.testing.allocator;
+    const area = draw.Rect(0, 0, 8, 3);
+    var mask = try Image.init(a, area, draw.GREY1);
+    defer mask.deinit();
+    mask.fill(0xffffffff);
+    for ([_]u32{ draw.GREY8, draw.RGB16, draw.RGB24, draw.XRGB32 }) |chan| {
+        var dst = try Image.init(a, area, chan);
+        defer dst.deinit();
+        const bytes = dst.depth / 8;
+        for ([_]i32{ -1, 1 }) |origin| {
+            var src = dst;
+            src.r = draw.Rect(0, origin, 8, origin + 3);
+            src.clipr = src.r;
+            // C boolcopy reads live pixels within one row. Moving down
+            // a row instead reads the old contents from bottom to top.
+            for ([_][]const u8{ "aaaaaaaaiiiiiiiiqqqqqqqq", "abcdefghiabcdefgqijklmno" }, 0..) |expected, dy| {
+                for (dst.data, 0..) |*b, i| b.* = @intCast('a' + i / bytes);
+                try memimagedraw(dst, draw.Rect(1, @intCast(dy), 8, 3), src, draw.Pt(0, origin), mask, draw.ZP, .SoverD);
+                for (dst.data, 0..) |b, i| try std.testing.expectEqual(expected[i / bytes], b);
+            }
+        }
+    }
 }
