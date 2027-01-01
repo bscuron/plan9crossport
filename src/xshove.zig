@@ -16,13 +16,25 @@ fn pair(s: Str) !Pair {
     return .{ try number(s[0..i]), try number(s[i + 1 ..]) };
 }
 pub fn geometry(original: Str, old: X.Rect) !X.Rect {
+    return parseGeometry(original, old);
+}
+
+// devdraw/winsize.c accepts the absolute geometry forms shared with
+// xshove, but requires a size and never interprets relative changes.
+pub fn windowSize(s: Str) !X.Rect {
+    return parseGeometry(s, null);
+}
+fn parseGeometry(original: Str, previous: ?X.Rect) !X.Rect {
     var s = original;
     const delta: i32 = if (s.len == 0) return error.BadSyntax else switch (s[0]) {
         '-' => -1,
         '+' => 1,
         else => 0,
     };
-    if (delta != 0) s = s[1..];
+    if (delta != 0) {
+        if (previous == null) return error.BadSyntax;
+        s = s[1..];
+    }
     var pos: ?Pair = null;
     var size: ?Pair = null;
     // strtol(..., 0) consumes the hexadecimal prefix before looking
@@ -48,6 +60,8 @@ pub fn geometry(original: Str, old: X.Rect) !X.Rect {
             size = .{ end[0] - pos.?[0], end[1] - pos.?[1] };
         }
     }
+    if (previous == null and size == null) return error.BadSyntax;
+    const old = previous orelse std.mem.zeroes(X.Rect);
     var result = old;
     if (pos) |v| {
         result.x = if (delta == 0) v[0] else old.x +| delta * v[0];

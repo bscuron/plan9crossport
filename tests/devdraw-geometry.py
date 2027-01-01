@@ -70,4 +70,14 @@ if __name__ == "__main__":
                     "-set", "SCREEN_RESOURCES", "*geometry: 123x145\n"], env=env, cwd=cwd, check=True)
             query(server, env, cwd, "geometryprobe.geometry: 202x133", (0, 0, 202, 133))
             query(server, env, cwd, "*geometry: 101x102", (0, 0, 123, 145))
+            for spec in (b"300x220@23,41", b"300x220@23 41", b"23,41,323,261", b"23 41 323 261",
+                         b"0x12cx0334@027,0x29"):
+                query(server, env, cwd, "", (23, 41, 300, 220), spec)
+            for spec in (b"21 22", b"210X130", b"300x200+5+6", b"010x08",
+                         b"100,200 250,350", b"300x200@-10,22"):
+                request = packet(1, 14, string(spec) + string(b"geometryprobe"))
+                result = sp.run([server], env=env, cwd=cwd, capture_output=True, timeout=5, input=request)
+                message = b"devdraw: bad syntax in window size '" + spec + b"'\n"
+                if result.returncode != 1 or result.stdout or not result.stderr.endswith(message):
+                    raise AssertionError((server, spec, result))
             print(server, "passed")
