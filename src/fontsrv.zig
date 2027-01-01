@@ -258,22 +258,17 @@ const Session = struct {
     fn end(s: *Session, _: *Server) void {
         s.reset();
     }
-    fn handle(s: *Session, _: *Server, req: *Server.Request, t: *const Msg) !?Msg {
+    fn handle(s: *Session, server: *Server, req: *Server.Request, t: *const Msg) !?Msg {
         // Faces are shared. Release their lock before writing the response.
         try s.h.mutex.lock(s.h.io);
         defer s.h.mutex.unlock(s.h.io);
+        s.limit = server.limit;
         return try s.dispatch(t, req);
     }
     fn dispatch(s: *Session, t: *const Msg, request: ?*Server.Request) !Msg {
         const a = s.h.a;
         const faces = s.h.faces;
         switch (t.kind) {
-            .Tversion => {
-                s.reset();
-                if (t.msize <= 24 or !std.mem.startsWith(u8, t.version, "9P2000")) return failure("unknown 9P version");
-                s.limit = @min(t.msize, lib.max_frame);
-                return .{ .kind = .Rversion, .msize = s.limit, .version = "9P2000" };
-            },
             .Tauth => return try lib.rejectAuth(&s.fids, request, t, "fontsrv"),
             .Tflush => return .{ .kind = .Rflush },
             .Tattach => return try lib.attachRoot(&s.fids, request, t, (Path{}).qid(), null),
