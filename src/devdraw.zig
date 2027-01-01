@@ -423,7 +423,7 @@ pub const Device = struct {
     // libmemlayer clips at each layer, wrapping source and mask
     // origins between clips. Keep final coordinates local to the original
     // images since the port draws into their private pixel storage.
-    fn clipLayerInputs(d: *Device, target: u32, source: u32, mask: Image, area: *Rect, sp: *Point, mp: *Point) !bool {
+    fn clipLayerInputs(d: *Device, target: u32, source: u32, mask: ?Image, area: *Rect, sp: *Point, mp: *Point) !bool {
         var dv = d.views.get(try d.resolve(target));
         var sv = d.views.get(try d.resolve(source));
         var dst = (try d.image(target)).*;
@@ -440,7 +440,7 @@ pub const Device = struct {
             if (!move_dst and !move_src and !split) return true;
             const r = draw.rectaddpt(area.*, delta);
             const clipped = mem.drawclip(dst, r, src, draw.addpt(sp.*, offset), mask, mp.*) orelse return false;
-            mp.* = draw.drawrepl(mask.r, draw.addpt(mp.*, draw.subpt(clipped.dst.min, r.min)));
+            if (mask) |m| mp.* = draw.drawrepl(m.r, draw.addpt(mp.*, draw.subpt(clipped.dst.min, r.min)));
             area.* = draw.rectsubpt(clipped.dst, delta);
             const origin = if (src.repl) draw.drawrepl(src.r, clipped.src.min) else clipped.src.min;
             sp.* = draw.subpt(origin, offset);
@@ -459,6 +459,20 @@ pub const Device = struct {
             }
         }
     }
+    const PolygonSpans = struct {
+        device: *Device,
+        target: u32,
+        source: u32,
+        dst: Image,
+
+        pub fn paint(s: PolygonSpans, rect: Rect, src: Image, origin: Point, op: mem.Op) !void {
+            var area = rect;
+            var sp = origin;
+            var mp = draw.ZP;
+            if (!try s.device.clipLayerInputs(s.target, s.source, null, &area, &sp, &mp)) return;
+            try mem.memimagedraw(s.dst, area, src, sp, null, draw.ZP, op);
+        }
+    };
     fn saveLayerSource(context: *anyopaque, id: StorageId, area: Rect) void {
         const d: *Device = @ptrCast(@alignCast(context));
         d.saveSource(d.views.get(id).?, area, false);
@@ -1033,7 +1047,8 @@ pub const Device = struct {
                     const right = try number(&r);
                     const radius = try r.takeInt(i32, .little);
                     if (cmd == 'p' and radius < 0) return error.NegativePolygonWidth;
-                    const src = try d.drawImage(try number(&r), if (cmd == 'P') .source else .line_source);
+                    const source = try number(&r);
+                    const src = try d.drawImage(source, if (cmd == 'P') .source else .line_source);
                     const sp = try point(&r);
                     const vertices = try d.a.alloc(Point, n);
                     defer d.a.free(vertices);
@@ -1044,7 +1059,12 @@ pub const Device = struct {
                     }
                     const op = d.op;
                     d.op = .SoverD;
-                    if (cmd == 'P') try mem.memfillpoly(dst, vertices, @bitCast(left), src, sp, op) else try mem.mempoly(dst, vertices, left, right, radius, src, sp, op);
+                    if (cmd == 'p') {
+                        try mem.mempoly(dst, vertices, left, right, radius, src, sp, op);
+                    } else if (src.repl and d.views.contains(try d.resolve(target))) {
+                        const spans = PolygonSpans{ .device = d, .target = target, .source = source, .dst = dst };
+                        try mem.fillPolygon((try d.image(target)).*, vertices, @bitCast(left), src, sp, op, spans);
+                    } else try mem.memfillpoly(dst, vertices, @bitCast(left), src, sp, op);
                 },
                 'e', 'E' => {
                     const target = try number(&r);

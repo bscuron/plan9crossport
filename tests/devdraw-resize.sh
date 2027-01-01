@@ -488,7 +488,7 @@ void packedcopy(void) {
     }
 }
 void layerinputs(int nested,int covered) {
-    for(int mode=0;mode<24;mode++){
+    for(int mode=0;mode<32;mode++){
         Image *base=allocimage(display,Rect(0,0,16,4),GREY1,0,DBlack);
         Screen *s=allocscreen(base,display->black,0);
         Image *win=_allocimage(nil,display,Rect(1,0,9,4),GREY1,0,DBlack,s->id,Refbackup);
@@ -523,7 +523,18 @@ void layerinputs(int nested,int covered) {
                 Image *plain=allocimage(display,base->r,GREY1,0,DWhite);
                 replclipr(tile,1,Rect(mode&2?5:0,0,12,1));
                 Image *stencil=mode<16?nil:mode<20?plain:mask;
-                gendraw(win,Rect(1,1,9,2),tile,Pt(5,0),stencil,Pt(1,0));
+                if(mode<24)gendraw(win,Rect(1,1,9,2),tile,Pt(5,0),stencil,Pt(1,0));
+                else{
+                    Point pts[]={{1,1},{9,1},{9,2},{1,2}};
+                    if(mode>=28){
+                        pts[0]=Pt(1,0);
+                        pts[1]=Pt(9,0);
+                        pts[2]=Pt(7,3);
+                        pts[3]=Pt(4,3);
+                        replclipr(tile,1,Rect(mode&2?5:0,0,12,4));
+                    }
+                    fillpoly(win,pts,4,1,tile,Pt(5,0));
+                }
                 freeimage(plain);
                 freeimage(tile);
             }

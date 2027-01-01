@@ -2017,11 +2017,17 @@ const Crossing = struct {
 /// Intersect each scanline at pixel centers, with half-open vertical edges.
 /// A winding mask of 1 chooses odd-even, -1 chooses nonzero winding.
 pub fn memfillpoly(dst: Image, points: []const P, wind: i32, src: Image, sp: P, op: Op) !void {
-    if (points.len < 3) return;
-    return fillScaled(dst, points, wind, src, wrappedSub(sp, points[0]), op, 1, .normal);
+    return fillPolygon(dst, points, wind, src, sp, op, null);
 }
 
-fn fillScaled(dst: Image, points: []const P, wind: i32, source: Image, offset: P, op: Op, comptime shift: u5, comptime mode: ScanMode) !void {
+/// Layered destinations may need to clip and wrap the source separately
+/// for each span, after scan conversion in the window's logical clip.
+pub fn fillPolygon(dst: Image, points: []const P, wind: i32, src: Image, sp: P, op: Op, spans: anytype) !void {
+    if (points.len < 3) return;
+    return fillScaled(dst, points, wind, src, wrappedSub(sp, points[0]), op, 1, .normal, spans);
+}
+
+fn fillScaled(dst: Image, points: []const P, wind: i32, source: Image, offset: P, op: Op, comptime shift: u5, comptime mode: ScanMode, spans: anytype) !void {
     const unit = 1 << shift;
     const half = unit >> 1;
     const factor: i32 = if (shift == 1) 2 else 1;
@@ -2129,7 +2135,11 @@ fn fillScaled(dst: Image, points: []const P, wind: i32, source: Image, offset: P
             const start = @max(clip.min.x, first.x);
             const stop = @min(clip.max.x, c.x);
             if (mode != .vertical and start < stop) {
-                try memimagedraw(dst, draw.Rect(start, y, stop, y + 1), src, draw.Pt(start +% offset.x, y +% offset.y), null, draw.ZP, op);
+                const rect = draw.Rect(start, y, stop, y + 1);
+                const sp = draw.Pt(start +% offset.x, y +% offset.y);
+                if (comptime @TypeOf(spans) == @TypeOf(null)) {
+                    try memimagedraw(dst, rect, src, sp, null, draw.ZP, op);
+                } else try spans.paint(rect, src, sp, op);
             } else if (mode != .normal and start == stop) {
                 // Preserve arrow tips narrower than a pixel on either axis.
                 const bump: i64 = @intFromBool(@as(i128, first.remainder) * c.denominator + @as(i128, c.remainder) * first.denominator > @as(i128, first.denominator) * c.denominator);
@@ -2245,10 +2255,10 @@ fn lineEnd(dst: Image, p: P, v: P, style: u32, radius: i32, src: Image, d: P, an
     // The far arrow subtracts its own first vertex before shifting.
     const origin = wrappedAdd(anchor orelse head[0], fixed(d));
     const offset = pixels(wrappedSub(origin, head[0]));
-    try fillScaled(dst, &head, -1, src, offset, op, 10, .arrow);
+    try fillScaled(dst, &head, -1, src, offset, op, 10, .arrow, null);
     var rotated = head;
     for (&rotated) |*point| std.mem.swap(i32, &point.x, &point.y);
-    try fillScaled(dst, &rotated, -1, src, offset, op, 10, .vertical);
+    try fillScaled(dst, &rotated, -1, src, offset, op, 10, .vertical, null);
     return .{ head[0], head[4] };
 }
 // A replicated image can have an effectively unbounded clip rectangle.
@@ -2287,7 +2297,7 @@ pub fn memline(destination: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i
     const v = icossin2(b.x -% a.x, b.y -% a.y);
     const start = try lineEnd(dst, a, draw.mulpt(v, -1), if (reverse) end1 else end0, radius, src, d, null, op);
     const finish = try lineEnd(dst, b, v, if (reverse) end0 else end1, radius, src, d, start[0], op);
-    try fillScaled(dst, &(start ++ finish), -1, src, pixels(fixed(d)), op, 10, .normal);
+    try fillScaled(dst, &(start ++ finish), -1, src, pixels(fixed(d)), op, 10, .normal, null);
 }
 pub fn mempoly(dst: Image, points: []const P, end0: u32, end1: u32, radius: i32, src: Image, sp: P, op: Op) !void {
     if (points.len < 2) return;
