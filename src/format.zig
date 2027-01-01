@@ -1,6 +1,7 @@
 // Plan 9 fmt conversions over a typed argument list.
 const std = @import("std");
 const utf = @import("utf.zig");
+const ninep = @import("ninep.zig");
 const quote = @import("quote.zig");
 const floatfmt = @import("floatfmt.zig");
 const Writer = std.Io.Writer;
@@ -10,6 +11,8 @@ pub const Arg = union(enum) {
     int: i64,
     uint: u64,
     float: f64,
+    message: *const ninep.Message,
+    dir: *const ninep.Stat,
     str: ?Str,
     runes: ?[]const u32,
 
@@ -31,6 +34,7 @@ fn next(args: *[]const Arg) !Arg {
 const Spec = struct {
     field: utf.StringFormat = .{},
     verb: u8 = 0,
+    rune: u21 = 0,
     zero: bool = false,
     sharp: bool = false,
     unsigned: bool = false,
@@ -45,6 +49,12 @@ const Spec = struct {
         var width = false;
         while (fmt.len > 0) {
             const ch = fmt.*[0];
+            if (ch >= 128) {
+                const r = utf.decode(fmt.*).?;
+                fmt.* = fmt.*[r.width..];
+                spec.rune = r.value;
+                return spec;
+            }
             fmt.* = fmt.*[1..];
             switch (ch) {
                 '-' => spec.field.left = true,
@@ -89,6 +99,7 @@ const Spec = struct {
                 },
                 else => {
                     spec.verb = ch;
+                    spec.rune = ch;
                     return spec;
                 },
             }
@@ -168,6 +179,22 @@ pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
         const q = quote.Format{ .field = s.field, .sharp = s.sharp };
         switch (s.verb) {
             'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args)),
+            'M' => {
+                const mode: u32 = @truncate(try (try next(&args)).bits());
+                try s.field.fmtstrcpy(out, &ninep.dirmodefmt(mode));
+            },
+            'F' => {
+                const a = try next(&args);
+                if (a != .message) return error.InvalidArgument;
+                var buf: [512]u8 = undefined;
+                try s.field.fmtstrcpy(out, ninep.fcallfmt(&buf, a.message));
+            },
+            'D' => {
+                const a = try next(&args);
+                if (a != .dir) return error.InvalidArgument;
+                var buf: [160]u8 = undefined;
+                try s.field.fmtstrcpy(out, ninep.dirfmt(&buf, a.dir.*));
+            },
             's', 'q' => {
                 const a = try next(&args);
                 if (a != .str) return error.InvalidArgument;
@@ -180,13 +207,17 @@ pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
             },
             'c', 'C', '%' => {
                 const value: u32 = if (s.verb == '%') '%' else @truncate(try (try next(&args)).bits());
-                const pad = s.field.width -| 1;
+                const emit = s.verb == 'c' or s.field.precision != 0;
+                const pad = s.field.width -| @as(usize, @intFromBool(emit));
                 if (!s.field.left) try out.splatByteAll(' ', pad);
-                if (s.field.precision != 0) {
+                if (emit) {
                     if (s.verb == 'C') {
                         var buf: [utf.UTFmax]u8 = undefined;
                         try out.writeAll(buf[0..utf.runetochar(&buf, value)]);
-                    } else try out.writeByte(@truncate(value));
+                    } else {
+                        const c: u8 = @truncate(value);
+                        if (c < 128) try out.writeByte(c) else try utf.writeFmtString(out, &.{c});
+                    }
                 }
                 if (s.field.left) try out.splatByteAll(' ', pad);
             },
@@ -205,7 +236,11 @@ pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
                 try out.writeAll(body);
                 if (f.left) try out.splatByteAll(' ', pad);
             },
-            else => try out.writeAll(&.{ '%', s.verb, '%' }),
+            else => {
+                try out.writeByte('%');
+                try utf.write(out, s.rune);
+                try out.writeByte('%');
+            },
         }
     }
     try out.writeAll(fmt);
@@ -216,4 +251,72 @@ test "lib9 mixed formatting" {
     var w = Writer.fixed(&buf);
     try fmtprint(&w, "%#08ux %,d %C %q %.*s %%", &.{ .{ .uint = 255 }, .{ .int = -12345 }, .{ .int = 'λ' }, .{ .str = "a b" }, .{ .int = 1 }, .{ .str = "λx" } });
     try std.testing.expectEqualStrings("0x0000ff -12,345 λ 'a b' λ %", w.buffered());
+}
+
+/// Called when formatted text exceeds the remaining output space.
+/// Leave a partial final rune for the next buffer, without touching
+/// any bytes past the last complete rune in the current one.
+pub fn fillRunes(w: *Writer, data: []const Str, splat: usize) usize {
+    const start = w.end;
+    for (data, 0..) |chunk, i| {
+        if (chunk.len == 0) continue;
+        for (0..if (i + 1 == data.len) splat else 1) |_| {
+            var n = @min(chunk.len, w.buffer.len - w.end);
+            if (n < chunk.len) {
+                var lead = n;
+                while (lead > 0 and n - lead < utf.UTFmax and chunk[lead] & 0xc0 == 0x80) lead -= 1;
+                if (!utf.fullrune(chunk[lead..n])) n = lead;
+            }
+            @memcpy(w.buffer[w.end..][0..n], chunk[0..n]);
+            w.end += n;
+            if (n < chunk.len) return w.end - start;
+        }
+    }
+    return w.end - start;
+}
+
+fn boundedDrain(w: *Writer, data: []const Str, splat: usize) Writer.Error!usize {
+    _ = fillRunes(w, data, splat);
+    return error.WriteFailed;
+}
+
+/// Bounded output keeps a complete UTF-8 prefix and reserves one byte for NUL.
+/// Like lib9, return the count actually stored, not the unbounded length.
+pub fn snprint(buf: []u8, format: Str, args: []const Arg) !usize {
+    if (buf.len == 0) return error.ShortBuffer;
+    var w = Writer{ .buffer = buf[0 .. buf.len - 1], .vtable = &.{ .drain = boundedDrain } };
+    fmtprint(&w, format, args) catch |err| switch (err) {
+        error.WriteFailed => {},
+        else => return err,
+    };
+    buf[w.end] = 0;
+    return w.end;
+}
+pub const vsnprint = snprint;
+
+pub fn seprint(buf: []u8, format: Str, args: []const Arg) !?[*]u8 {
+    if (buf.len == 0) return null;
+    return buf.ptr + try snprint(buf, format, args);
+}
+pub const vseprint = seprint;
+
+pub fn smprint(a: std.mem.Allocator, format: Str, args: []const Arg) ![:0]u8 {
+    var w = Writer.Allocating.init(a);
+    defer w.deinit();
+    try fmtprint(&w.writer, format, args);
+    return w.toOwnedSliceSentinel(0);
+}
+pub const vsmprint = smprint;
+
+test "bounded and allocated formats include 9P modes and tags" {
+    const t = std.testing;
+    const msg = ninep.Message{ .kind = .Rclunk, .tag = 42 };
+    const text = try smprint(t.allocator, "%M %F", &.{ .{ .uint = 0x800001ff }, .{ .message = &msg } });
+    defer t.allocator.free(text);
+    try t.expectEqualStrings("d-rwxrwxrwx Rclunk tag 42", text);
+    var buf: [5]u8 = undefined;
+    const end = (try seprint(&buf, "a%s", &.{.{ .str = "🐈" }})).?;
+    try t.expectEqual(1, @intFromPtr(end) - @intFromPtr(&buf));
+    try t.expectEqualStrings("a", std.mem.sliceTo(&buf, 0));
+    try t.expectEqual(null, try seprint(buf[0..0], "", &.{}));
 }

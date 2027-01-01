@@ -441,3 +441,15 @@ test "libbio Bprint boundaries, including split runes" {
         try t.expectEqualStrings(a[0..try original.readPositionalAll(t.io, &a, 0)], b[0..try port.readPositionalAll(t.io, &b, 0)]);
     }
 }
+
+test "lib9 bounded output retains whole runes and reports the stored length" {
+    const fmt = "🐈%5.2s%04d %C%%";
+    for (1..28) |limit| {
+        var want: [30]u8 = @splat(0xcc);
+        var got = want;
+        const n = snprint(&want, @intCast(limit), fmt, "αλx".ptr, @as(c_int, 123), @as(c_int, 'λ'));
+        const count = try p9.format.snprint(got[0..limit], fmt, &.{ .{ .str = "αλx" }, .{ .int = 123 }, .{ .int = 'λ' } });
+        try t.expectEqual(@as(usize, @intCast(n)), count);
+        try t.expectEqualSlices(u8, &want, &got);
+    }
+}

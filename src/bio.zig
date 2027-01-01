@@ -296,26 +296,10 @@ pub const Writer = struct {
         fn drain(out: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
             const adapter: *FormatWriter = @fieldParentPtr("out", out);
             const w = adapter.bio;
-            var written: usize = 0;
-            for (data, 0..) |chunk, i| {
-                const times = if (i == data.len - 1) splat else 1;
-                for (0..times) |_| {
-                    var n = @min(chunk.len, out.buffer.len - out.end);
-                    // A formatted rune is emitted as one unit. Bwrite, by
-                    // contrast, may split a multibyte sequence at the edge.
-                    while (n > 0 and n < chunk.len and chunk[n] & 0xc0 == 0x80) n -= 1;
-                    if (n == 0 and out.end == 0) n = @min(chunk.len, out.buffer.len);
-                    @memcpy(out.buffer[out.end..][0..n], chunk[0..n]);
-                    out.end += n;
-                    written += n;
-                    if (n < chunk.len) {
-                        w.used = out.end;
-                        w.flush() catch return error.WriteFailed;
-                        out.end = 0;
-                        return written;
-                    }
-                }
-            }
+            const written = @import("format.zig").fillRunes(out, data, splat);
+            w.used = out.end;
+            w.flush() catch return error.WriteFailed;
+            out.end = 0;
             return written;
         }
     };
