@@ -23,7 +23,6 @@ const Client = struct {
     hints: Drag.Hints = .{},
     outer: ?X.Rect = null,
     activation: u64 = 0,
-    lowered: bool = false,
     hold: bool = false,
     protocols: Protocols = .{},
     transient_for: u32 = 0,
@@ -98,6 +97,18 @@ const Focus = struct {
     owner: ?*Manager = null,
     sequence: u64 = 0,
     timestamp: u32 = 0,
+    // client.c keeps a single list across roots. Store the oldest
+    // entry first and reserve zero for rio's own unmapped windows.
+    order: std.ArrayList(u32) = .empty,
+
+    fn remove(f: *Focus, id: u32) bool {
+        const i = std.mem.indexOfScalar(u32, f.order.items, id) orelse return false;
+        _ = f.order.orderedRemove(i);
+        return true;
+    }
+    fn top(f: *Focus, id: u32) void {
+        if (f.remove(id)) f.order.appendAssumeCapacity(id);
+    }
 };
 // manage.c shares nwin and isNew across all screens. New may launch
 // a client on another root, where the actual sweep must take place.
@@ -482,8 +493,8 @@ const Manager = struct {
         try m.w.request(2, 0, &.{ id, 8, color }, "");
     }
     fn top(m: *Manager, i: usize) void {
-        var client = m.clients.orderedRemove(i);
-        client.lowered = false;
+        const client = m.clients.orderedRemove(i);
+        m.keyboard.top(client.id);
         m.clients.appendAssumeCapacity(client);
     }
     // client.c active() changes focus history. Only an explicit top()
@@ -524,21 +535,22 @@ const Manager = struct {
     fn shuffle(m: *Manager, reverse: bool) !void {
         // Shift-Alt-Tab rotates rio's client list. The original lowers
         // the child within its frame, leaving the frame itself in place.
-        const list = m.clients.items;
-        if (list.len == 0) return;
+        const order = &m.keyboard.order;
+        if (order.items.len < 2) return;
         if (reverse) {
-            // shuffle rotates the head regardless of client state.
-            var c = m.clients.orderedRemove(list.len - 1);
-            c.lowered = true;
-            m.clients.insertAssumeCapacity(0, c);
-        } else {
-            // The C loop stops before the last link. A reverse rotation
-            // places a client beyond the manager's own unmapped windows,
-            // at that excluded tail. The next eligible client may already
-            // have focus, but top() still moves it to the front.
-            for (list, 0..) |c, i| {
-                if (i == 0 and c.lowered) continue;
-                if (c.state == .mapped) return m.focus(c.id, .raise);
+            const id = order.pop().?;
+            order.insertAssumeCapacity(0, id);
+            return;
+        }
+        // Forward shuffle stops before the last link, even when that
+        // link is a mapped client found by scanwins at startup.
+        for (order.items[1..]) |id| {
+            if (id == 0) continue;
+            for (m.screens) |*screen| {
+                const peer = &screen.manager;
+                const i = peer.find(id) orelse continue;
+                if (peer.clients.items[i].state == .mapped) return peer.focus(id, .raise);
+                break;
             }
         }
     }
@@ -817,6 +829,7 @@ const Manager = struct {
             .frame_border = if (prior) |c| c.frame_border else false,
             .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
         });
+        if (prior == null) try m.keyboard.order.append(m.a, id) else m.keyboard.top(id);
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];
             hidden.state = .hidden;
@@ -872,7 +885,10 @@ const Manager = struct {
             }
             try m.w.request(12, 0, &.{ id, 19 | 64, @bitCast(c.origin.x), @bitCast(c.origin.y), 0, 0 }, "");
             try m.setState(id, 0);
-        } else _ = m.clients.orderedRemove(i);
+        } else {
+            _ = m.keyboard.remove(id);
+            _ = m.clients.orderedRemove(i);
+        }
         if (m.focused == id) try m.fallback(null);
     }
     fn configure(m: *Manager, msg: Str) !void {
@@ -1181,6 +1197,8 @@ const Manager = struct {
         try m.property(m.atoms.current, 6, 0);
         var ids = try m.q.children(w.root);
         while (ids.len >= 4) : (ids = ids[4..]) m.manage(X.word(ids, 0), true, null) catch |err| if (err != error.WindowGone) return err;
+        // scanwins includes this root's unmapped sweep window.
+        try m.keyboard.order.append(m.a, 0);
     }
 };
 
@@ -1378,6 +1396,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
         // b2menu and b3menu each remember one row across all X screens.
         var last_rows = [2]usize{ 0, 0 };
         var keyboard: Focus = .{};
+        defer keyboard.order.deinit(a);
         var placement_state: Placement = .{};
         var started: usize = 0;
         defer for (screens[0..started]) |*screen| screen.close();
@@ -1393,6 +1412,8 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
             try screen.manager.start(conn.root);
             started += 1;
         }
+        // CreateNotify registers the menu windows after all scans.
+        try keyboard.order.appendNTimes(a, 0, screens.len);
         if (try dispatch(screens, &arena) == .exit) {
             if (!stop_requested.load(.monotonic)) return 0;
             std.debug.print("rio: exiting on signal\n", .{});

@@ -11,7 +11,8 @@ fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
 
 
 def exercise(case):
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, env, cwd):
+    startup = case.startswith("startup-")
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=not startup or case == "startup-dual") as (s, env, cwd):
         x, d = s.x, s.display
         x.XRootWindow.restype = x.XCreateSimpleWindow.restype = C.c_ulong
         s.xt.XTestGrabControl(d, 1)
@@ -68,9 +69,32 @@ def exercise(case):
                                            C.byref(px), C.byref(py), C.byref(child))
             return px.value, py.value
 
+        if startup:
+            create("A")
+            create("B")
+            create("C", screen=int(case == "startup-dual"))
         rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
         try:
             time.sleep(.8)
+            if startup:
+                check("startup", "-", "ABC")
+                reverse = 0 if case == "startup-dual" else int(case[-1])
+                for _ in range(reverse):
+                    tab(True)
+                    check("reverse", "-", "ABC")
+                # scanwins leaves the first client at the list tail.
+                # Forward shuffle excludes that link. Rotating once
+                # or twice moves rio's own windows there instead.
+                cycle = ("BCBCBCDBCD", "ABCABCADBC", "ABCABCADBC", "ABABABDABD")[reverse]
+                for i, expected in enumerate(cycle):
+                    if i == 4:
+                        create("D")
+                        check("new client", "D", "ABCD")
+                    tab()
+                    check("forward", expected, "ABC" if i < 4 else "ABCD")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             a = create("A")
             b = create("B")
             check("start")
@@ -219,6 +243,7 @@ def exercise(case):
 
 
 for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
+                              "startup-0", "startup-1", "startup-2", "startup-3", "startup-dual",
                               "owner-remap-0", "owner-remap-1", "owner-remap-2", "owner-remap-3",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):
     exercise(case)
