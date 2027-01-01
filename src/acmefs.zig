@@ -5493,7 +5493,7 @@ const View = struct {
             w.origin = old_origin;
         }
         v.lookup_owner = w.id;
-        try v.showLook(jump);
+        try v.showLook(jump, v.bodyFont(w).height);
     }
     fn openUrl(v: *View, source: ?*Window, column: ?usize, url: Str, jump: bool) !void {
         // Without an event reader or accepting plumber, openfile creates
@@ -5526,9 +5526,11 @@ const View = struct {
     }
     fn placeLook(v: *View, jump: bool) !void {
         v.lookup_owner = (try v.current()).id;
-        try v.showLook(jump);
+        // openfile offsets the pointer by the default font height.
+        // A local search in look3 uses the matching frame's font.
+        try v.showLook(jump, v.font.height);
     }
-    fn showLook(v: *View, jump: bool) !void {
+    fn showLook(v: *View, jump: bool, pointer_height: i32) !void {
         const target = try v.current();
         try v.reveal(target);
         if (!jump) return;
@@ -5538,7 +5540,7 @@ const View = struct {
         defer f.deinit();
         const point = f.pointOfChar(f.p0);
         if (!draw.ptinrect(point, body)) return;
-        v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, f.font.height - 4)));
+        v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, pointer_height - 4)));
     }
     // edit.c and look.c both reserve space for two copies in RBUFSIZE.
     const buffer_runes = (32 * 1024 + 24) / @sizeOf(u32);
@@ -7232,32 +7234,35 @@ const View = struct {
             // the source window if it is close in size to the largest.
             if (source) |src| {
                 var largest = landing;
-                var blank = landing;
+                var blank_y: i32 = 0;
                 var capacity: i32 = 0;
                 var spare: i32 = 0;
                 for (members.windows[0..members.len]) |member| {
                     const rect = v.bodyArea(to, member);
                     const rows = @divTrunc(draw.Dy(rect), v.bodyFont(member).height);
-                    const free = rows - v.usedLines(member, rect);
+                    const used = v.usedLines(member, rect);
+                    const free = rows - used;
                     if (rows >= capacity) {
                         largest = member;
                         capacity = rows;
                     }
                     if (free >= spare) {
-                        blank = member;
+                        // makenewwindow counts body lines, then measures
+                        // their height with the default display font.
+                        blank_y = rect.min.y + used * v.font.height;
                         spare = free;
                     }
                 }
                 if (spare > 15 or (spare > 3 and spare > @divTrunc(capacity - 1, 2))) {
-                    landing = blank;
-                    y = v.bodyArea(to, blank).max.y;
+                    y = blank_y;
                 } else {
                     if (src.column == dest and draw.Dy(v.slot(to, src)) > @divTrunc(2 * draw.Dy(v.slot(to, largest)), 3)) largest = src;
-                    landing = largest;
-                    const rect = v.slot(to, landing);
+                    const rect = v.slot(to, largest);
                     y = rect.min.y + @divTrunc(draw.Dy(rect), 2);
                 }
-            } else if (y >= v.bodyTop(to)) {
+            }
+            // coladd resolves the resulting pixel coordinate in the column.
+            if (y >= v.bodyTop(to)) {
                 for (members.windows[0..members.len]) |member| {
                     if (y < v.slot(to, member).max.y) {
                         landing = member;
@@ -14495,6 +14500,32 @@ test "Acme Del reveals the wrapped Del in the next collapsed tag" {
     try v.wheel(.{ .x = 42, .y = 40, .buttons = 16, .time = 2 }, true);
     try v.paint();
     try t.expectEqual(3 * font.height + 1, lower.tag_height);
+}
+
+test "Acme Look uses the default font for blank space placement and file jumps" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var fixed = try Font.open(t.io, a, "src/font/fixed/unicode.10x20.font");
+    defer fixed.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &fixed, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const src = try v.newWindow();
+    try src.doc.body.appendSlice(a, "Font\nnext\n3\n4\n");
+    src.fixed = true;
+    // Acme -c1 -W 800x600 with a 15px default and 20px fixed body.
+    const dest = try h.create("next");
+    try dest.doc.body.appendSlice(a, "lines\n");
+    v.placeFile(dest, 0, src);
+    try v.placeLook(true);
+    try t.expectEqual(112, v.slot(0, dest).min.y);
+    try t.expectEqual(draw.Pt(20, 139), v.warp.?);
+    v.activate(src.id);
+    try v.placeLook(true);
+    try t.expectEqual(draw.Pt(20, 61), v.warp.?);
 }
 
 test "Acme cross-column drops stop at the last line of the landing pane" {
