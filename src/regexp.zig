@@ -823,51 +823,69 @@ pub const Matcher = struct {
     }
 
     pub fn matches(m: *Matcher, input: Str) !bool {
-        return try m.search(input, 0, true) != null;
+        return try m.search(input, 0, .first, true) != null;
     }
 
     /// Leftmost longest span, without storing captures on every thread.
     pub fn find(m: *Matcher, input: Str, offset: usize) !?Span {
-        return m.search(input, offset, false);
+        return m.search(input, offset, .longest, true);
     }
 
-    fn search(m: *Matcher, input: Str, offset: usize, comptime first: bool) !?Span {
+    /// grep consumes a start-of-file token and one newline per record,
+    /// even if the final record was unterminated. Keep states reached by
+    /// consuming the newline for the following line in the same file.
+    pub fn grepLine(m: *Matcher, input: Str, first_line: bool) !bool {
+        std.debug.assert(m.re.options.grep);
+        return try m.search(input, 0, .line, first_line) != null;
+    }
+
+    fn search(m: *Matcher, input: Str, offset: usize, comptime mode: enum { first, longest, line }, reset: bool) !?Span {
         if (offset > input.len) return null;
         const alloc = m.re.alloc;
         var best: ?Span = null;
         @memset(m.visited, std.math.maxInt(usize));
-        m.active.clearRetainingCapacity();
+        if (reset) m.active.clearRetainingCapacity();
         m.next.clearRetainingCapacity();
+        var begin = mode == .line and reset;
         var pos = offset;
         while (true) {
-            const rune = decode(input[pos..], m.re.options.grep);
+            const generation = if (begin) 0 else pos + 1;
+            const at_end = !begin and pos == input.len;
+            const rune: ?utf.Rune = if (begin) null else if (mode == .line and at_end)
+                .{ .value = '\n', .width = 1 }
+            else
+                decode(input[pos..], m.re.options.grep);
             const c = if (rune) |r| r.value else 0;
-            if (best == null) try m.active.append(alloc, .{ .pc = m.re.start, .start = pos });
+            if (mode == .line or best == null) try m.active.append(alloc, .{ .pc = m.re.start, .start = pos });
             // Earlier starts must visit each instruction before later ones.
-            if (!first) std.mem.reverse(State, m.active.items);
+            if (mode == .longest) std.mem.reverse(State, m.active.items);
             while (m.active.pop()) |start| {
                 if (start.skip != 0) {
                     try m.next.append(alloc, .{ .pc = start.pc, .start = start.start, .skip = start.skip - 1 });
                     continue;
                 }
                 var pc = start.pc;
-                while (m.visited[pc] != pos) {
-                    m.visited[pc] = pos;
+                while (m.visited[pc] != generation) {
+                    m.visited[pc] = generation;
                     const inst = m.re.code.items[pc];
                     switch (inst.op) {
                         .accept => {
                             const span: Span = .{ .start = start.start, .end = pos };
-                            if (first) return span;
+                            if (mode == .first) return span;
                             if (best == null or span.start <= best.?.start) best = span;
                             break;
                         },
                         .open, .close, .jump => {},
                         .split => |other| try m.active.append(alloc, .{ .pc = other, .start = start.start }),
-                        .bol => if (pos != 0 and input[pos - 1] != '\n') break,
-                        .eol => if (rune != null and c != '\n') break,
+                        .bol => if (mode == .line) {
+                            // grep.y treats ^ as a consuming transition.
+                            if (begin or at_end) try m.next.append(alloc, .{ .pc = inst.next, .start = start.start });
+                            break;
+                        } else if (pos != 0 and input[pos - 1] != '\n') break,
+                        .eol => if (begin or (rune != null and c != '\n')) break,
                         else => {
                             if (rune == null) break;
-                            const skip = m.re.consume(inst.op, input[pos], rune.?) orelse break;
+                            const skip = m.re.consume(inst.op, if (at_end) '\n' else input[pos], rune.?) orelse break;
                             try m.next.append(alloc, .{ .pc = inst.next, .start = start.start, .skip = skip });
                             break;
                         },
@@ -875,8 +893,13 @@ pub const Matcher = struct {
                     pc = inst.next;
                 }
             }
-            if (rune == null or (best != null and m.next.items.len == 0)) return best;
+            if (mode != .line and (at_end or (best != null and m.next.items.len == 0))) return best;
             std.mem.swap(std.ArrayList(State), &m.active, &m.next);
+            if (at_end) return best;
+            if (begin) {
+                begin = false;
+                continue;
+            }
             pos += if (m.re.options.grep) 1 else rune.?.width;
         }
     }
