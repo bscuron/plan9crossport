@@ -260,7 +260,15 @@ const Engine = struct {
         }
         const source = try e.gpa.dupe(u8, pat);
         errdefer e.gpa.free(source);
-        const matcher = try regexp.Matcher.init(e.gpa, try syntax.regexSource(e.scratch, pat), .{});
+        const translated = syntax.regexSource(e.scratch, pat) catch |err| switch (err) {
+            error.PatternTooLong => return e.runtimeErrorAt(e.last_line, "regular expression too big", .{}),
+            else => return err,
+        };
+        var message: Str = undefined;
+        const matcher = regexp.Matcher.initDiagnostic(e.gpa, translated, .{ .libregexp = true }, &message) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return e.runtimeErrorAt(e.last_line, "{s}", .{message});
+        };
         const slot = &e.patterns[e.evict];
         e.evict = (e.evict + 1) % e.patterns.len;
         if (slot.*) |*p| p.deinit(e.gpa);
@@ -661,7 +669,8 @@ const Engine = struct {
                 return pos;
             }
             try e.set("RSTART", Value.num(0));
-            try e.set("RLENGTH", Value.num(-1));
+            // countposn counts zero characters when pmatch sets patlen to -1.
+            try e.set("RLENGTH", Value.num(0));
             return Value.num(0);
         }
         const y = try e.eval(args[1]);

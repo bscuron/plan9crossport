@@ -430,9 +430,25 @@ test "safe validation rejects unreachable operations before execution" {
 /// Quoted octal and hexadecimal values stay literal even for metacharacters.
 pub fn regexSource(a: Allocator, input: Str) !Str {
     if (input.len == 0) return "[]*";
-    if (std.mem.findAny(u8, input, "[\\(") == null) return input;
-    var result = std.Io.Writer.Allocating.init(a);
-    const w = &result.writer;
+    // compre reserves the last byte of re[MAXRE] for NUL. Count
+    // bytes after translating awk escapes and empty expressions.
+    var buf: [511]u8 = undefined;
+    if (std.mem.findAny(u8, input, "[\\(") == null and std.mem.find(u8, input, "-]") == null) {
+        if (input.len > buf.len) return error.PatternTooLong;
+        return input;
+    }
+    var result = std.Io.Writer.fixed(&buf);
+    translateRegex(&result, input) catch return error.PatternTooLong;
+    return a.dupe(u8, result.buffered());
+}
+
+// quoted() silently drops ordinary escape bytes when the copy
+// buffer fills. Hex escapes and unquoted bytes report overflow.
+fn quotedByte(w: *std.Io.Writer, byte: u8) void {
+    if (w.end < w.buffer.len) w.writeByte(byte) catch unreachable;
+}
+
+fn translateRegex(w: *std.Io.Writer, input: Str) !void {
     var s = input;
     var class = false;
     var first = false;
@@ -444,11 +460,11 @@ pub fn regexSource(a: Allocator, input: Str) !Str {
             const escaped = s[0];
             s = s[1..];
             switch (escaped) {
-                't' => try w.writeByte('\t'),
-                'n' => try w.writeByte('\n'),
-                'r' => try w.writeByte('\r'),
-                'b' => try w.writeByte(8),
-                'f' => try w.writeByte(12),
+                't' => quotedByte(w, '\t'),
+                'n' => quotedByte(w, '\n'),
+                'r' => quotedByte(w, '\r'),
+                'b' => quotedByte(w, 8),
+                'f' => quotedByte(w, 12),
                 '0'...'7' => {
                     var n: u8 = escaped - '0';
                     for (0..2) |_| {
@@ -456,7 +472,8 @@ pub fn regexSource(a: Allocator, input: Str) !Str {
                         n = n *% 8 +% (s[0] - '0');
                         s = s[1..];
                     }
-                    try w.writeAll(&.{ '\\', n });
+                    quotedByte(w, '\\');
+                    quotedByte(w, n);
                 },
                 'x' => {
                     var n: u21 = 0;
@@ -469,7 +486,10 @@ pub fn regexSource(a: Allocator, input: Str) !Str {
                     try w.writeByte('\\');
                     try @import("utf.zig").write(w, n);
                 },
-                else => try w.writeAll(&.{ '\\', escaped }),
+                else => {
+                    quotedByte(w, '\\');
+                    quotedByte(w, escaped);
+                },
             }
         } else if (!class and (c == '(' or c == '[') and s.len > 0 and ((c == '(' and s[0] == ')') or (c == '[' and s[0] == ']'))) {
             try w.writeAll("[]*");
@@ -483,13 +503,12 @@ pub fn regexSource(a: Allocator, input: Str) !Str {
                 s = s[1..];
             }
         } else {
-            if (class and c == '-' and (first or (s.len > 0 and s[0] == ']'))) try w.writeByte('\\');
+            if (c == '-' and ((class and first) or (s.len > 0 and s[0] == ']'))) try w.writeByte('\\');
             if (c == ']') class = false;
             first = false;
             try w.writeByte(c);
         }
     }
-    return result.written();
 }
 
 test "awk command-line assignments use qstring escapes" {
@@ -502,4 +521,15 @@ test "awk command-line assignments use qstring escapes" {
     }
     try std.testing.expectEqualStrings("x41\tavA\x08", try argument(a, "\\x41\\t\\a\\v\\101\\8\\000tail"));
     try std.testing.expectEqualStrings("A\t\x07\x0b", try decode(a, "\\x41\\t\\a\\v"));
+}
+
+test "awk counts translated regexp bytes before the terminating NUL" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix: [511]u8 = @splat('a');
+    try std.testing.expectEqualStrings(&prefix, try regexSource(a, &prefix ++ "\\t"));
+    try std.testing.expectEqual(511, (try regexSource(a, prefix[0..508] ++ "()")).len);
+    try std.testing.expectError(error.PatternTooLong, regexSource(a, prefix[0..509] ++ "()"));
+    try std.testing.expectError(error.PatternTooLong, regexSource(a, prefix[0..510] ++ "\\x41"));
 }
