@@ -700,7 +700,9 @@ test "fmtfdflush counts bytes across flushes and rejects oversized runes" {
     try fmtprint(&f.out, "abc", &.{});
     try t.expectEqual(5, try fmtfdflush(&f));
     try t.expectError(error.WriteFailed, fmtprint(&f.out, "🐈", &.{}));
-    try t.expectEqual(5, (try file.stat(t.io)).size);
+    try t.expectEqual(5, try file.length(t.io));
+    var bytes: [6]u8 = undefined;
+    try t.expectEqualStrings("λabc", try tmp.dir.readFile(t.io, "out", &bytes));
 }
 
 test "locale separators cannot overrun the integer scratch buffer" {

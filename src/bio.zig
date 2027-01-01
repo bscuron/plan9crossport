@@ -11,7 +11,9 @@ fn target(file: Io.File, io: Io, pos: u64, delta: i64, base: Whence) !u64 {
     const origin: u64 = switch (base) {
         .start => 0,
         .current => pos,
-        .end => (try file.stat(io)).size,
+        // A borrowed Windows writer can query length without the read
+        // attributes permission required for a complete file stat.
+        .end => try file.length(io),
     };
     const dest = @as(i128, origin) + delta;
     if (dest < 0 or dest > std.math.maxInt(i64)) return error.InvalidOffset;
