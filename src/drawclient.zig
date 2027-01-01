@@ -20,6 +20,8 @@ image_id: u32 = 0,
 screen_id: u32 = 0,
 constants: [2]?Image = .{ null, null },
 quarter_mask: ?Image = null,
+dpi: i32 = 100,
+window: ?struct { base: Image, stack: Screen, image: Image } = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
     var d = Display{ .io = io, .a = a, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
@@ -334,72 +336,24 @@ pub fn setCursor(d: *Display, small: ?cursor.Cursor, large: ?cursor.Cursor2) !vo
 const sweep_cursor = cursor.Cursor{
     .offset = draw.Pt(-7, -7),
     .clr = .{
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF,
-        0xE0,
-        0x07,
-        0xE0,
-        0x07,
-        0xE0,
-        0x07,
-        0xE3,
-        0xF7,
-        0xE3,
-        0xF7,
-        0xE3,
-        0xE7,
-        0xE3,
-        0xF7,
-        0xE3,
-        0xFF,
-        0xE3,
-        0x7F,
-        0xE0,
-        0x3F,
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xE0, 0x07,
+        0xE0, 0x07, 0xE0, 0x07,
+        0xE3, 0xF7, 0xE3, 0xF7,
+        0xE3, 0xE7, 0xE3, 0xF7,
+        0xE3, 0xFF, 0xE3, 0x7F,
+        0xE0, 0x3F, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF,
     },
     .set = .{
-        0x00,
-        0x00,
-        0x7F,
-        0xFE,
-        0x40,
-        0x02,
-        0x40,
-        0x02,
-        0x40,
-        0x02,
-        0x40,
-        0x02,
-        0x40,
-        0x02,
-        0x41,
-        0xE2,
-        0x41,
-        0xC2,
-        0x41,
-        0xE2,
-        0x41,
-        0x72,
-        0x40,
-        0x38,
-        0x40,
-        0x1C,
-        0x40,
-        0x0E,
-        0x7F,
-        0xE6,
-        0x00,
-        0x00,
+        0x00, 0x00, 0x7F, 0xFE,
+        0x40, 0x02, 0x40, 0x02,
+        0x40, 0x02, 0x40, 0x02,
+        0x40, 0x02, 0x41, 0xE2,
+        0x41, 0xC2, 0x41, 0xE2,
+        0x41, 0x72, 0x40, 0x38,
+        0x40, 0x1C, 0x40, 0x0E,
+        0x7F, 0xE6, 0x00, 0x00,
     },
 };
 
@@ -993,9 +947,60 @@ pub fn namedImage(d: *Display, name: Str) !Image {
     errdefer d.release('f', d.image_id, false) catch {};
     return d.imageInfo(d.image_id);
 }
+// The returned image belongs to the display. Its address stays stable
+// across resizes. Callers managing their own image zero use screenImage
+// directly instead.
+pub fn getWindow(d: *Display, refresh: Refresh) !*Image {
+    const old = d.window;
+    d.window = null;
+    // As in libdraw, release image zero before J, but keep the old
+    // window alive until its replacement screen has been allocated.
+    if (old) |w| try w.base.free();
+    var release_stack = old != null;
+    var release_window = old != null;
+    errdefer {
+        if (release_stack) old.?.stack.free() catch {};
+        if (release_window) old.?.image.free() catch {};
+    }
+    const base = try d.screenImage();
+    errdefer base.free() catch {};
+    if (old) |w| {
+        try w.stack.free();
+        release_stack = false;
+    }
+    const white = try d.constant(true);
+    const stack = try d.allocScreen(base, white, false);
+    errdefer stack.free() catch {};
+    if (old) |w| {
+        try w.image.free();
+        release_window = false;
+    }
+    const im = try stack.allocWindow(base.r, refresh, 0xffffffff);
+    errdefer im.free() catch {};
+    if (old == null) {
+        try im.genDraw(im.r, white, draw.ZP, null, draw.ZP, .SoverD);
+        try d.flush();
+    }
+    d.window = .{ .base = base, .stack = stack, .image = im };
+    return &d.window.?.image;
+}
+
+fn queryDpi(d: *Display) !i32 {
+    try d.writeDraw("q\x01d");
+    const reply = try d.readDraw(12);
+    if (reply.len != 12) return error.BadReply;
+    return @import("strtol.zig").atoi(reply);
+}
+
 pub fn screenImage(d: *Display) !Image {
     try d.writeDraw("JI");
-    return d.imageInfo(0);
+    errdefer d.release('f', 0, false) catch {};
+    const base = try d.imageInfo(0);
+    d.dpi = d.queryDpi() catch |err| switch (err) {
+        error.ServerError, error.BadReply => 100,
+        else => return err,
+    };
+    return base;
 }
 fn imageInfo(d: *Display, id: u32) !Image {
     const reply = try d.readDraw(144);

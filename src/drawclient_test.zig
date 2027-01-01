@@ -356,7 +356,10 @@ test "input multiplexing on isolated X11" {
     const server = env.get("P9_TEST_INPUT_SERVER") orelse return error.SkipZigTest;
     var d = try Display.open(t.io, t.allocator, &.{server}, &env, "180x150", "multiplex");
     defer d.close();
-    const initial = try d.screenImage();
+    const screen = try d.getWindow(.none);
+    const old_id = screen.id;
+    try t.expectEqual(draw.Rect(0, 0, 180, 150), screen.r);
+    try t.expectEqual(@as(i32, 100), d.dpi);
     try d.top();
     try d.watch(.mouse);
     try d.watch(.key);
@@ -372,8 +375,10 @@ test "input multiplexing on isolated X11" {
     try d.flush();
     try t.expectEqual(@as(u32, 'z'), try d.key());
     try t.expect((try d.mouse()).resized);
-    try initial.free();
-    const screen = try d.screenImage();
+    try t.expect(screen == try d.getWindow(.backup));
+    try t.expect(old_id != screen.id);
+    try t.expectEqual(draw.Rect(0, 0, 210, 190), screen.r);
+    try t.expect(screen == try d.getWindow(.backup));
     try screen.genDraw(screen.r, null, draw.ZP, null, draw.ZP, .S);
     try d.flush();
     var current = Display.Mouse{ .xy = draw.ZP, .buttons = 0, .time = 0, .resized = false };
