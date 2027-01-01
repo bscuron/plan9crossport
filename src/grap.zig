@@ -130,6 +130,43 @@ const Coordinate = struct {
     marker: ?Str = null,
     started: bool = false,
 };
+// grap/input.c collects graph input across pictures in a 200-byte
+// buffer. At EOF fgets leaves that buffer intact for the error context.
+const History = struct {
+    data: [200]u8 = @splat(0),
+    pos: usize = 0,
+
+    fn add(h: *History, source: Str) void {
+        var rest = source;
+        while (rest.len > 0) {
+            if (h.pos == h.data.len) h.pos = 0;
+            const n = @min(rest.len, h.data.len - h.pos);
+            @memcpy(h.data[h.pos..][0..n], rest[0..n]);
+            h.pos += n;
+            rest = rest[n..];
+        }
+    }
+
+    fn context(h: *const History) void {
+        const prefix = h.data[0..h.pos];
+        const end = prefix.len - @as(usize, @intFromBool(std.mem.endsWith(u8, prefix, "\n")));
+        const start = if (std.mem.findScalarLast(u8, prefix[0..end], '\n')) |i| i + 1 else 0;
+        const line = prefix[start..];
+        const split = std.mem.findLastAny(u8, line, " \t\n") orelse 0;
+        var text: [200]u8 = undefined;
+        var n: usize = 0;
+        var mark: usize = 0;
+        for (line, 0..) |ch, i| {
+            if (i == split) mark = n;
+            if (std.ascii.isPrint(ch)) {
+                text[n] = ch;
+                n += 1;
+            }
+        }
+        std.debug.print(" context is\n\t{s} >>> {s} <<< {s}", .{ text[0..mark], text[mark..n], std.mem.sliceTo(&h.data, 0) });
+    }
+};
+
 // The parser consumes a lookahead token before reporting an error. A
 // newline advances the line number and puts the next physical line into
 // the diagnostic. Resume the surrounding roff input after that line.
@@ -146,7 +183,7 @@ const Fault = struct {
         const pos = @intFromPtr(rest.ptr) - @intFromPtr(fault.source.ptr);
         if (pos <= fault.source.len) fault.offset = pos;
     }
-    fn report(fault: Fault, program: Str, file: Str, first: usize, original: Str) struct { line: usize, rest: Str } {
+    fn report(fault: Fault, program: Str, file: Str, first: usize, original: Str, eof: ?*const History) struct { line: usize, rest: Str } {
         const prefix = fault.source[0..fault.offset];
         const line_count = std.mem.countScalar(u8, prefix, '\n');
         var input = original;
@@ -159,6 +196,7 @@ const Fault = struct {
         var rest = input[@min(line.len + 1, input.len)..];
         const next = stop == line.len;
         const at = first + line_count + @as(usize, @intFromBool(next));
+        const at_eof = next and rest.len == 0 and eof != null;
         const tail = if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
         if (next) rest = rest[@min(tail.len + 1, rest.len)..];
         const text = fault.expanded_line orelse line[0..stop];
@@ -167,7 +205,8 @@ const Fault = struct {
             split -= 1;
             if (text[split] == ' ' or text[split] == '\t') break;
         };
-        std.debug.print("{s}: {s} near {s}:{d}\n context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ program, fault.message, file, at, text[0..split], text[split..], if (next and fault.newline_lookahead) "\n" else "", tail });
+        std.debug.print("{s}: {s} near {s}:{d}\n", .{ program, fault.message, file, at });
+        if (at_eof) eof.?.context() else std.debug.print(" context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ text[0..split], text[split..], if (next and fault.newline_lookahead) "\n" else "", tail });
         if (fault.printed) |value| std.debug.print("\t{f}\n", .{g(value)});
         return .{ .line = at, .rest = rest };
     }
@@ -771,7 +810,8 @@ const Context = struct {
     program: Str = "grap",
     fault: Fault = .{},
     trace: @import("pic/trace.zig").Trace = .{},
-    end_missing: bool = false,
+    history: History = .{},
+    initialized: bool = false,
     io: Io,
     alloc: Alloc,
     out: *Writer,
@@ -779,7 +819,7 @@ const Context = struct {
     vars: pic.Variables = .{},
     quantum: pic.P = .{},
     defs: @import("pic/expand.zig").Definitions = .{ .grap = true },
-    fn picture(c: *Context, source: Str) !void {
+    fn picture(c: *Context, source: Str, complete: bool) !void {
         const a = c.alloc;
         var body = Writer.Allocating.init(a);
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
@@ -820,7 +860,7 @@ const Context = struct {
             c.fault.message = try std.fmt.allocPrint(a, "can't open file {s}???: {s}\n", .{ failure.path, @import("metadata.zig").errorText(failure.err) });
             return error.CopyFailed;
         }
-        if (!c.end_missing) try graph.render(c.out, body.written());
+        if (complete) try graph.render(c.out, body.written());
     }
     fn process(c: *Context, data: Str, path_name: Str) !void {
         var name = path_name;
@@ -829,15 +869,19 @@ const Context = struct {
         var n: usize = 0;
         var drawing: ?Str = null;
         var first: usize = 0;
-        while (rest.len != 0) {
+        while (rest.len != 0 or drawing != null) {
             const before = rest;
             const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
             const line = rest[0..end];
             rest = rest[@min(end + 1, rest.len)..];
             n += 1;
             if (drawing) |source| {
-                if (!std.mem.startsWith(u8, line, ".G2") or end == before.len) continue;
-                c.picture(source[0 .. source.len - before.len]) catch |err| switch (err) {
+                const eof = before.len == 0;
+                if (!eof and (!std.mem.startsWith(u8, line, ".G2") or end == before.len)) continue;
+                c.history.add(source[0 .. source.len - rest.len]);
+                // At EOF only statements terminated by a newline have been parsed.
+                const size = if (!eof) source.len - before.len else if (std.mem.findScalarLast(u8, source, '\n')) |idx| idx + 1 else 0;
+                c.picture(source[0..size], !eof) catch |err| switch (err) {
                     error.CopyFailed, error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
                         try c.trace.emit(c.out, c.fault.offset);
                         try c.out.flush();
@@ -860,7 +904,8 @@ const Context = struct {
                             }
                             c.fault.source = report_source;
                         }
-                        const resume_at = c.fault.report(c.program, report_file, report_first, report_source);
+                        const resume_at = c.fault.report(c.program, report_file, report_first, report_source, if (eof and resume_outer == null) &c.history else null);
+                        c.history = .{};
                         if (err == error.InvalidLogarithm or err == error.CopyFailed) return error.GraphFailed;
                         try c.out.print(".PE\n.lf {d}\n", .{resume_at.line});
                         n = resume_at.line - 1;
@@ -868,35 +913,43 @@ const Context = struct {
                         drawing = null;
                         continue;
                     },
-                    else => return err,
+                    error.OutOfMemory, error.Canceled, error.WriteFailed => return err,
+                    else => if (!eof) return err,
                 };
+                if (eof) {
+                    try c.out.flush();
+                    const physical_line = first + std.mem.countScalar(u8, source, '\n');
+                    std.debug.print("{s}: end of file inside .G1/.G2 near {s}:{d}\n", .{ c.program, name, physical_line });
+                    c.history.context();
+                    return error.GraphFailed;
+                }
                 try c.out.print(".PE\n.lf {d}\n", .{n + 1});
                 drawing = null;
             } else if (std.mem.startsWith(u8, line, ".G1")) {
-                try c.out.print(".PS{s}\nscale = 1\n.lf {d}\n", .{ line[3..], n + 1 });
+                try c.out.print(".PS{s}scale = 1\n.lf {d}\n", .{ before[3 .. before.len - rest.len], n + 1 });
                 if (c.lib) |lib| {
                     const source = Io.Dir.cwd().readFileAlloc(c.io, lib, c.alloc, .unlimited) catch @embedFile("data/grap.defines");
+                    c.history.add(try std.fmt.allocPrint(c.alloc, "copy \"{s}\"\n", .{lib}));
+                    c.history.add(source);
                     _ = try c.defs.expand(c.io, c.alloc, source, 0);
                     try c.out.print(".lf 1 {s}\n.lf {d} {s}\n", .{ lib, n, name });
                     c.lib = null;
+                }
+                if (!c.initialized) {
+                    const pid = switch (@import("builtin").os.tag) {
+                        .windows => std.os.windows.GetCurrentProcessId(),
+                        .linux => std.os.linux.getpid(),
+                        else => std.c.getpid(),
+                    };
+                    const definition = try std.fmt.allocPrint(c.alloc, "define pid /{d}/\n", .{pid});
+                    c.history.add(definition);
+                    _ = try c.defs.expand(c.io, c.alloc, definition, 0);
+                    c.initialized = true;
                 }
                 c.defs.source = .{ .out = c.out, .file = name, .line = n + 1 };
                 first = n + 1;
                 drawing = rest;
             } else if (!try @import("pic/expand.zig").lineDirective(line, &n, &name, c.out)) try c.out.writeAll(before[0 .. before.len - rest.len]);
-        }
-        if (drawing) |source| {
-            c.end_missing = true;
-            defer c.end_missing = false;
-            const complete = if (std.mem.findScalarLast(u8, source, '\n')) |idx| source[0 .. idx + 1] else "";
-            c.picture(complete) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.WriteFailed => return err,
-                else => {},
-            };
-            try c.out.flush();
-            const physical_line = first + std.mem.countScalar(u8, source, '\n');
-            std.debug.print("{s}: end of file inside .G1/.G2 near {s}:{d}\n", .{ c.program, name, physical_line });
-            return error.GraphFailed;
         }
     }
 };
@@ -957,7 +1010,7 @@ test "grap keeps series and coordinate names independent" {
         \\ticks bottom at A 10,100
         \\coord B
         \\50 60
-    );
+    , true);
     for ([_]Str{
         "define xy_B @ \t(($1)-(0))*0.03, (($2)-(0))*0.01 @",
         "define xy_A @ \t(($1)-(0))*1.5, (($2)-(0))*0.1 @",
@@ -982,7 +1035,7 @@ test "grap formats descending tick iterators and omits unlabelled mixed-list tic
         \\ticks right from 64 to 1 by / 2 "r=%g"
         \\ticks left at 5 "first", 10, 15 "X=%.2f"
         \\grid x ticks off dashed from 0 to 20 by 5
-    );
+    , true);
     const result = out.written();
     try std.testing.expectEqual(5, std.mem.count(u8, result, "box invis"));
     try std.testing.expectEqual(7, std.mem.count(u8, result, "r="));
@@ -1002,7 +1055,7 @@ test "grap label style inheritance, formatted values and tick shifts" {
         \\label top "a" above size + 2 "b" down 0.4
         \\plot sprintf("x=%.1f, y=%g",1.2,3) at 5,10
         \\ticks top left 0.4 up 0.1 from 0 to 2
-    );
+    , true);
     const result = out.written();
     try std.testing.expect(std.mem.find(u8, result, "\"\\s+2a\\s-2\" above \"\\s+2b\\s-2\" above") != null);
     try std.testing.expect(std.mem.find(u8, result, "\"x=1.2, y=3\" at xy_gg(5,10)") != null);
@@ -1020,7 +1073,7 @@ test "grap applies each tick or grid list with its active attributes" {
         \\coord x 0,100 y 0,100
         \\ticks bottom in .2 at 1,2 out .3 at 4,5
         \\grid left dotted at 2 "here" ticks off dashed from 4 to 6
-    );
+    , true);
     const result = out.written();
     try t.expectEqual(2, std.mem.count(u8, result, "Ticks_gg:"));
     try t.expectEqual(2, std.mem.count(u8, result, "Grid_gg:"));

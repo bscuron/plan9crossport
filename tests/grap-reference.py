@@ -21,18 +21,30 @@ cases = [
 
 
 def run(exe, prefix, source):
-    result = subprocess.run([exe, *prefix, "-l"], cwd=cwd, text=True, input=source,
-                            capture_output=True, timeout=5)
-    err = result.stderr.replace(str(exe) + ":", "grap:")
-    if not source.endswith("\n.G2\nafter\n"):
-        # EOF context includes the process-specific pid macro in C.
-        err = err.partition(" context is\n")[0]
-    return result.returncode, result.stdout, err
+    with subprocess.Popen([exe, *prefix, "-l"], cwd=cwd, text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            out, err = proc.communicate(source, timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise
+    err = err.replace(str(exe) + ":", "grap:")
+    # Verify the actual process ID before comparing the two invocations.
+    err = err.replace(f"define pid /{proc.pid}/", "define pid /PID/")
+    if source.startswith(".G1\nprint pid\n"):
+        assert err.startswith(f"\t{proc.pid:g}\n"), err
+        err = err.replace(f"\t{proc.pid:g}\n", "\tPID\n", 1)
+    return proc.returncode, out, err
 
 
 with tempfile.TemporaryDirectory() as cwd:
     documents = [f"before\n.G1\n{case}\n.G2\nafter\n" for case in cases]
-    documents.extend([".G1\nprint 2\n", ".G1\n2 2", ".G1\n1 1\n.G2"])
+    documents.extend([
+        ".G1", ".G1\n", ".G1\nprint 2\n", ".G1\n2 2", ".G1\n1 1\n.G2",
+        ".G1\n1\t2\n", ".G1\n1 2\n\n", ".G1\nprint 1\n.G2\n.G1\nprint 2\n",
+        ".G1\nprint 1/0\n", ".G1\nprint z\nprint 2\n", ".G1\ncoord log x\n0 1\n",
+        ".G1\nprint pid\n.G2\n", ".G1\ndefine pid /42/\n.G2\n.G1\nprint pid\n.G2\n",
+    ])
     Path(cwd, "values").write_text("print 1\nprint 1/0\nprint 8\n")
     Path(cwd, "nested").write_text('copy "values"\nprint 3\n')
     Path(cwd, "good").write_text("1 2\n2 4\n3 6\n")
