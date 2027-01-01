@@ -11,9 +11,15 @@ pub const Item = struct {
     attrs: Str = "",
     decoded: []const Attributes.Entry = &.{},
     self_closing: bool = false,
+    raw: bool = false,
 
     pub fn is(item: Item, name: Str) bool {
         return item.kind != .text and std.ascii.eqlIgnoreCase(item.text, name);
+    }
+
+    pub fn decodeText(item: Item, arena: std.mem.Allocator, terminated: bool) !Str {
+        if (item.raw) return item.text;
+        return decodeData(arena, item.text, terminated);
     }
 
     pub fn attributes(item: Item) Attributes {
@@ -115,39 +121,77 @@ fn nameChar(c: u8) bool {
 
 pub const Scanner = struct {
     rest: Str,
-    script: bool = false,
+    script: ?Str = null,
 
-    // getscriptdata ignores the rest of a line after <!. Return adjacent
-    // borrowed text slices when an omitted line splits the script.
-    fn scriptText(s: *Scanner) Item {
-        var input = s.rest;
+    // getscriptdata probes every possible tag, including nested markup.
+    // If a probe fails to emit a token, C's token rollback also drops the
+    // script opener. Limit this recovery to the opener, never earlier tags.
+    fn beginScript(s: *Scanner) bool {
+        const input = s.rest;
         var pos: usize = 0;
-        if (std.mem.startsWith(u8, input, "<!")) {
-            const eol = std.mem.findAny(u8, input, "\r\n") orelse input.len;
-            input = input[eol..];
-            if (std.mem.startsWith(u8, input, "\r")) input = input[1..];
-            if (std.mem.startsWith(u8, input, "\n")) input = input[1..];
-            // The lexer copies the first rune following the line break
-            // before it checks for another opening angle bracket.
-            pos = @min(1, input.len);
-        }
+        var complete = true;
         while (std.mem.findScalarPos(u8, input, pos, '<')) |i| {
             const tail = input[i..];
-            if (std.mem.startsWith(u8, tail, "<!")) {
-                s.rest = tail;
-                return .{ .kind = .text, .text = input[0..i] };
+            if (tail.len == 1) {
+                s.script = input[0..i];
+                s.rest = "";
+                return complete;
             }
-            const close = "</script";
-            if (tail.len > close.len and std.ascii.startsWithIgnoreCase(tail, close) and !nameChar(tail[close.len])) {
-                s.script = false;
-                s.rest = tail;
-                return .{ .kind = .text, .text = input[0..i] };
+            if (tail[1] == '!') {
+                // The first rune after the ignored line is copied literally.
+                const after = afterDeclaration(tail);
+                pos = input.len - after.len + @min(1, after.len);
+                continue;
+            }
+            const closing = tail[1] == '/';
+            const inside = tail[1 + @as(usize, @intFromBool(closing)) ..];
+            if (inside.len == 0) {
+                complete = false;
+            } else if (std.ascii.isAlphabetic(inside[0])) {
+                if (tagToken(inside, closing)) |tag| {
+                    if (closing and tag.is("script")) {
+                        s.script = input[0..i];
+                        s.rest = tail;
+                        return complete;
+                    }
+                } else complete = false;
             }
             pos = i + 1;
         }
-        s.script = false;
+        s.script = input;
         s.rest = "";
-        return .{ .kind = .text, .text = input };
+        return complete;
+    }
+
+    fn afterDeclaration(input: Str) Str {
+        const eol = std.mem.findAny(u8, input, "\r\n") orelse input.len;
+        var tail = input[eol..];
+        if (std.mem.startsWith(u8, tail, "\r")) tail = tail[1..];
+        if (std.mem.startsWith(u8, tail, "\n")) tail = tail[1..];
+        return tail;
+    }
+
+    // Omitted declarations and zero bytes can split borrowed script text.
+    fn scriptText(s: *Scanner) Item {
+        var input = s.script.?;
+        var pos: usize = 0;
+        while (input.len > 0) {
+            if (input[0] == 0) {
+                input = input[1..];
+            } else if (std.mem.startsWith(u8, input, "<!")) {
+                input = afterDeclaration(input);
+                if (input.len > 0 and input[0] != 0) {
+                    pos = 1;
+                    break;
+                }
+            } else break;
+        }
+        while (pos < input.len) : (pos += 1) {
+            if (input[pos] == 0 or std.mem.startsWith(u8, input[pos..], "<!")) break;
+        }
+        const remaining = std.mem.trimStart(u8, input[pos..], "\x00");
+        s.script = if (remaining.len > 0) remaining else null;
+        return .{ .kind = .text, .text = input[0..pos], .raw = true };
     }
 
     fn dataText(s: *Scanner) ?Item {
@@ -181,8 +225,8 @@ pub const Scanner = struct {
     }
 
     pub fn next(s: *Scanner) ?Item {
-        if (s.script) return s.scriptText();
-        tags: while (s.rest.len > 0) {
+        if (s.script != null) return s.scriptText();
+        while (s.rest.len > 0) {
             const input = s.rest;
             if (input[0] != '<') return s.dataText();
 
@@ -205,35 +249,40 @@ pub const Scanner = struct {
                 continue;
             }
             if (!std.ascii.isAlphabetic(inside[0])) return .{ .kind = .text, .text = input[0..1] };
-            var size: usize = 1;
-            while (size < inside.len and nameChar(inside[size])) size += 1;
-            var attrs = Attributes{ .rest = inside[size..] };
-            while (attrs.next()) |entry| {
-                // gettag treats exactly -1 from ampersand as end of
-                // input. Back up to after '<', even for unknown keys.
-                var value = entry.value;
-                while (std.mem.find(u8, value, "&#")) |start| {
-                    value = value[start + 1 ..];
-                    if (entity(value, true)) |e| {
-                        if (e.rune == -1) continue :tags;
-                        value = value[e.size..];
-                    }
-                }
-            }
-            if (attrs.rest.len == 0) continue;
+            const tag = tagToken(inside, closing) orelse continue;
             // A second '<' implicitly closes the tag and starts the next.
-            s.rest = attrs.rest[@intFromBool(attrs.rest[0] == '>')..];
-            const tail = inside[size .. inside.len - attrs.rest.len];
-            const tag = Item{
-                .kind = if (closing) .end else .start,
-                .text = inside[0..size],
-                .attrs = tail,
-                .self_closing = std.mem.endsWith(u8, std.mem.trimEnd(u8, tail, whitespace), "/"),
-            };
-            s.script = !closing and tag.is("script");
+            s.rest = inside[tag.text.len + tag.attrs.len ..];
+            if (s.rest[0] == '>') s.rest = s.rest[1..];
+            if (!closing and tag.is("script") and !s.beginScript()) return s.scriptText();
             return tag;
         }
         return null;
+    }
+
+    fn tagToken(inside: Str, closing: bool) ?Item {
+        var size: usize = 1;
+        while (size < inside.len and nameChar(inside[size])) size += 1;
+        var attrs = Attributes{ .rest = inside[size..] };
+        while (attrs.next()) |entry| {
+            // gettag treats exactly -1 from ampersand as end of
+            // input. Back up to after '<', even for unknown keys.
+            var value = entry.value;
+            while (std.mem.find(u8, value, "&#")) |start| {
+                value = value[start + 1 ..];
+                if (entity(value, true)) |e| {
+                    if (e.rune == -1) return null;
+                    value = value[e.size..];
+                }
+            }
+        }
+        if (attrs.rest.len == 0) return null;
+        const tail = inside[size .. inside.len - attrs.rest.len];
+        return Item{
+            .kind = if (closing) .end else .start,
+            .text = inside[0..size],
+            .attrs = tail,
+            .self_closing = std.mem.endsWith(u8, std.mem.trimEnd(u8, tail, whitespace), "/"),
+        };
     }
 };
 
@@ -915,4 +964,40 @@ test "libhtml gettag abandons a tag only for the signed minus-one entity sentine
         try t.expectEqualStrings(case[1], tag.attribute("alt").?);
         try t.expectEqualStrings("tail", scan.next().?.text);
     }
+}
+
+test "libhtml script probes use ordinary tag recovery and retain raw text" {
+    const t = std.testing;
+    for ([_]Str{ "x<foo", "x</", "z</script ", "z</script", "z</script bad='oops>shown", "x<y+z" }) |data| {
+        const markup = try std.mem.concat(t.allocator, u8, &.{ "<script>", data });
+        defer t.allocator.free(markup);
+        var scan = Scanner{ .rest = markup };
+        const tok = scan.next().?;
+        try t.expect(tok.raw);
+        try t.expectEqualStrings(data, tok.text);
+        try t.expect(scan.next() == null);
+    }
+    var doc = try parsehtml(t.allocator, "<script>x&amp;<foo title='unterminated</script>visible", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqualStrings("x&amp;<foo title='unterminated", doc.items.?.data.text.s);
+    try t.expectEqualStrings("visible", doc.items.?.next.?.data.text.s);
+    var scan = Scanner{ .rest = "<script>x<y+z</script>visible" };
+    try t.expect(scan.next().?.is("script"));
+    try t.expectEqualStrings("x<y+z", scan.next().?.text);
+    try t.expectEqual(.end, scan.next().?.kind);
+    try t.expectEqualStrings("visible", scan.next().?.text);
+}
+
+test "libhtml script data omits NUL and a final solitary angle bracket" {
+    const t = std.testing;
+    var scan = Scanner{ .rest = "<script>a\x00b\x01c\x00</script>tail" };
+    try t.expect(scan.next().?.is("script"));
+    try t.expectEqualStrings("a", scan.next().?.text);
+    try t.expectEqualStrings("b\x01c", scan.next().?.text);
+    try t.expectEqual(.end, scan.next().?.kind);
+    try t.expectEqualStrings("tail", scan.next().?.text);
+    scan = .{ .rest = "<script>z<" };
+    try t.expect(scan.next().?.is("script"));
+    try t.expectEqualStrings("z", scan.next().?.text);
+    try t.expect(scan.next() == null);
 }
