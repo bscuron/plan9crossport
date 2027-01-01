@@ -264,6 +264,20 @@ fn ppmUsage(format: Format) u8 {
 pub const Format = enum { ppm, png, bmp, gif, yuv, jpg };
 pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, argv: Args, out: *Io.Writer) !u8 {
     return show(format, io, a, env, name, argv, out) catch |err| {
+        // The PNG and BMP readers call sysfatal instead of skipping a file.
+        const fatal: ?Str = switch (format) {
+            .png => switch (err) {
+                error.BadSignature => "bad PNGmagic",
+                error.BadChecksum => "getchunk crc failed",
+                else => null,
+            },
+            .bmp => if (err == error.BadBitmapMagic) "bad magic number, not a BMP file" else null,
+            else => null,
+        };
+        if (fatal) |reason| {
+            std.debug.print("{s}: {s}\n", .{ name, reason });
+            return 1;
+        }
         if (err != error.BadWindowSize) return err;
         const newline: Str = switch (format) {
             .png, .jpg, .gif => "\n",
@@ -306,6 +320,46 @@ const Input = struct {
         return null;
     }
 
+    fn failed(self: *Input, reason: Str) void {
+        std.debug.print("{s}: decode {s} failed: {s}\n", .{ @tagName(self.format), self.path(), reason });
+        self.status = 1;
+    }
+
+    fn gifFailure(self: *Input, data: Str, err: anyerror) !void {
+        var buf: [80]u8 = undefined;
+        const reason: Str = switch (err) {
+            error.Truncated => if (data.len < 13) "ReadGIF: can't read header: " else return err,
+            error.BadSignature => try std.fmt.bufPrint(&buf, "ReadGIF: can't recognize format {s}", .{std.mem.sliceTo(data[0..6], 0)}),
+            error.NoImage => "ReadGIF: no picture in file",
+            error.ShortColorMap => "ReadGIF: short read on color map",
+            error.ShortDescriptor => "ReadGIF: can't read image descriptor: ",
+            else => return err,
+        };
+        self.failed(reason);
+    }
+
+    fn jpegFrame(self: *Input, sequence: *@import("jpeg.zig").Sequence) !?mem.Image {
+        var offset: usize = 1;
+        while (sequence.reader.peekByte()) |c| : (offset += 1) {
+            if (c == 0xff) break;
+            if (c != 0) {
+                var buf: [100]u8 = undefined;
+                self.failed(try std.fmt.bufPrint(&buf, "ReadJPG: expecting marker; found 0x{x} at offset {d}\n", .{ c, offset }));
+                return null;
+            }
+            std.debug.print("ReadJPG: skipping zero byte at offset {d}\n", .{offset});
+            sequence.reader.toss(1);
+        } else |err| if (err != error.EndOfStream) return err;
+        return sequence.frame() catch |err| {
+            self.failed(switch (err) {
+                error.Truncated => "ReadJPG: read error: ",
+                error.InvalidJPEG => "ReadJPG: unrecognized marker in header",
+                else => return err,
+            });
+            return null;
+        };
+    }
+
     fn decode(self: *Input, data: Str, sequence: *@import("jpeg.zig").Sequence) !?mem.Image {
         return switch (self.format) {
             .ppm => read(self.a, data, self.opt) catch |err| {
@@ -314,15 +368,21 @@ const Input = struct {
                     error.EndOfStream => "error reading file",
                     else => return err,
                 };
-                std.debug.print("ppm: decode {s} failed: {s}\n", .{ self.path(), reason });
-                self.status = 1;
+                self.failed(reason);
                 return null;
             },
             .png => try @import("png.zig").read(self.a, data, self.opt),
-            .jpg => try sequence.frame(),
-            .yuv => try @import("yuv.zig").read(self.a, data, self.opt),
+            .jpg => try self.jpegFrame(sequence),
+            .yuv => @import("yuv.zig").read(self.a, data, self.opt) catch |err| {
+                if (err != error.BadFrameSize) return err;
+                self.failed((mem.ReadDiagnostic{}).previous);
+                return null;
+            },
             .bmp => try @import("bmp.zig").read(self.a, data, self.opt),
-            .gif => try @import("gif.zig").read(self.a, data, self.opt, self.path()),
+            .gif => @import("gif.zig").read(self.a, data, self.opt, self.path()) catch |err| {
+                try self.gifFailure(data, err);
+                return null;
+            },
         };
     }
 
@@ -430,7 +490,10 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
             defer frames.deinit();
             var anim = gif.Animation{ .out = &frames.writer };
             defer anim.delays.deinit(a);
-            try gif.animate(a, data, opt, &anim);
+            gif.animate(a, data, opt, &anim) catch |err| {
+                try input.gifFailure(data, err);
+                continue;
+            };
             if (try viewer.play(io, a, env, "gif", frames.written(), size, anim.delays.items, anim.loops)) return 0;
             continue;
         }
