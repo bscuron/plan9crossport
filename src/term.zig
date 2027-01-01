@@ -454,11 +454,13 @@ const Text = struct {
         }
         switch (k) {
             0xf00e, 0xf00f => {
-                t.back_lines = @max(1, rows * (if (k == 0xf00e) @as(usize, 1) else 2) / 3);
+                // wind.c rounds keyboard motion down, even to zero in
+                // a short frame. back(0) can still unwrap a partial line.
+                t.back_lines = (if (k == 0xf00e) rows else 2 * rows) / 3;
                 return;
             },
             0x80, 0xf013 => {
-                t.top +|= @max(1, rows * (if (k == 0x80) @as(usize, 1) else 2) / 3);
+                t.top +|= (if (k == 0x80) rows else 2 * rows) / 3;
                 return;
             },
             1, 5, 0xf011, 0xf012 => {
@@ -1950,6 +1952,38 @@ test "9term counts logical lines upwards and frame rows downwards" {
     try text.receive(&@as([512]u8, @splat('b')));
     try t.expectEqual(text.len() - 128, text.back(text.len(), 1));
     try t.expectEqual(text.len() - 256, text.nextLine(text.len() - 512));
+}
+
+test "9term arrow and page keys round down in one and two row frames" {
+    const t = std.testing;
+    const key = @import("keyboard.zig");
+    const session = struct {
+        fn send(_: @This(), _: Str) !void {
+            return error.UnexpectedInput;
+        }
+        fn cooked(_: @This()) bool {
+            return true;
+        }
+    }{};
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    try text.receive("line1\nline2\nline3\nline4\nline5\nline6\n");
+    var grid = Grid{ .a = t.allocator, .rows = 2, .cols = 30, .tab = 4, .cw = 9, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try grid.layout(&text);
+    for ([_]u32{ key.Kdown, key.Kpgdown, key.Kup, key.Kpgup }, [_]usize{ 0, 6, 6, 0 }) |k, expected| {
+        try text.key(session, k, true, grid.rows);
+        try grid.layout(&text);
+        try t.expectEqual(expected, text.visible_start);
+    }
+    grid.rows = 1;
+    text.origin = 6;
+    try grid.layout(&text);
+    for ([_]u32{ key.Kpgdown, key.Kpgup }) |k| {
+        try text.key(session, k, true, grid.rows);
+        try grid.layout(&text);
+        try t.expectEqual(6, text.visible_start);
+    }
 }
 
 test "9term erase keys and drag scrolling respect a partial line at the top" {
