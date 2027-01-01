@@ -25,59 +25,64 @@ fn mask(font: *Font, alloc: std.mem.Allocator, text: Str, x: i32, y: i32, out: *
     try out.print("x X PS {d} {d} true [{d} 0 0 -{d} 0 {d}]\nx X PS {{<{x}>}}\nx X PS imagemask restore\n", .{ w, font.height, w, w, font.height - 2, bits.data });
 }
 
-fn token(s: *Str, delimiters: Str) Str {
-    const end = std.mem.findAny(u8, s.*, delimiters) orelse s.len;
-    const result = s.*[0..end];
-    s.* = s.*[end..];
-    return result;
+const Bio = @import("bio.zig").Biobuf;
+const utf = @import("utf.zig");
+const atoi = @import("strtol.zig").atoi;
+
+fn token(in: *Bio, tmp: *std.Io.Writer.Allocating, line: bool) !Str {
+    tmp.writer.end = 0;
+    while (try in.getc()) |c| {
+        if (!line and (c == ' ' or c == '\t' or c == '\n')) {
+            try in.ungetc();
+            break;
+        }
+        try tmp.writer.writeByte(c);
+        if (c == '\n') break;
+    }
+    return std.mem.sliceTo(tmp.written(), 0);
 }
 
-fn filter(font: *Font, alloc: std.mem.Allocator, input: Str, out: *Writer) !u8 {
+fn filter(font: *Font, alloc: std.mem.Allocator, in: *Bio, out: *Writer) !u8 {
+    var tmp = std.Io.Writer.Allocating.init(alloc);
+    defer tmp.deinit();
     var x: i32 = 0;
     var y: i32 = 0;
     var jp: i32 = -1;
     var current: i32 = 1;
-    var s = input;
-    while (s.len > 0) {
-        const c = s[0];
-        s = s[1..];
+    while (try in.getc()) |c| {
         switch (c) {
             ' ', '\n', 0, 'w' => try out.writeByte(c),
             '0'...'9' => {
-                if (s.len < 2 or !std.ascii.isDigit(s[0])) return error.InvalidMotion;
-                x +%= (c - '0') * 10 + (s[0] - '0');
+                const second = try in.getc() orelse return error.InvalidMotion;
+                const char = try in.getc() orelse return error.MissingRune;
+                x +%= @as(i32, c - '0') * 10 + second - '0';
                 try out.writeByte(c);
-                try out.writeAll(s[0..2]);
-                s = s[2..];
+                try utf.write(out, second);
+                try utf.write(out, char);
             },
             'c' => {
-                const rune = @import("utf.zig").decode(s) orelse return error.MissingRune;
-                if (rune.value == ' ') {
-                    s = s[1..];
-                } else if (current == jp) {
-                    try mask(font, alloc, token(&s, " \t\n"), x, y, out);
+                const rune = try in.getrune() orelse return error.MissingRune;
+                if (rune == ' ') continue;
+                if (current == jp) {
+                    try in.ungetrune();
+                    try mask(font, alloc, try token(in, &tmp, false), x, y, out);
                 } else {
                     try out.writeByte('c');
-                    try out.writeAll(s[0..rune.width]);
-                    s = s[rune.width..];
+                    try utf.write(out, rune);
                 }
             },
             'C', 'f' => {
-                const value = token(&s, " \t\n");
+                const value = try token(in, &tmp, false);
                 if (c == 'f') {
-                    current = std.fmt.parseInt(i32, value, 10) catch 0;
+                    current = atoi(value);
                     if (current < 0 or current > 20) current = 1;
                 }
-                try out.print("{c}{s}", .{ c, value });
+                try out.print("{c}{f}", .{ c, utf.fmtString(value) });
             },
             'N', 's', 'p', 'H', 'h', 'V', 'v' => {
-                s = std.mem.trimStart(u8, s, " \t");
-                var i: usize = if (s.len > 0 and (s[0] == '-' or s[0] == '+')) 1 else 0;
-                while (i < s.len and (std.ascii.isDigit(s[i]) or s[i] == '.')) i += 1;
-                const value = try std.fmt.parseFloat(f64, s[0..i]);
+                const value = try @import("charstod.zig").read(in.reader);
                 if (!(value >= std.math.minInt(i32) and value <= std.math.maxInt(i32))) return error.InvalidMotion;
                 const n: i32 = @intFromFloat(value);
-                s = s[i..];
                 try out.print("{c}{d}", .{ c, n });
                 switch (c) {
                     'H' => x = n,
@@ -88,13 +93,15 @@ fn filter(font: *Font, alloc: std.mem.Allocator, input: Str, out: *Writer) !u8 {
                 }
             },
             'x', 'D', 'n', '#' => {
-                const line = token(&s, "\n");
-                try out.print("{c}{s}", .{ c, line });
+                const line = try token(in, &tmp, true);
+                try out.print("{c}{f}", .{ c, utf.fmtString(line) });
                 if (c != 'x') continue;
-                var fields = std.mem.tokenizeAny(u8, line, " \t");
+                var fields = std.mem.tokenizeAny(u8, line, " \t\r\n");
                 const op = fields.next() orelse continue;
                 if (op[0] != 'f') continue;
-                const pos = std.fmt.parseInt(i32, fields.next() orelse continue, 10) catch continue;
+                const field = fields.next() orelse continue;
+                if (!std.ascii.isDigit(field[0])) continue;
+                const pos = atoi(field);
                 const name = fields.next() orelse continue;
                 if (std.mem.startsWith(u8, name, "Jp")) jp = pos else if (jp == pos) {
                     jp = -1;
@@ -118,5 +125,6 @@ pub fn run(io: std.Io, a: std.mem.Allocator, root: ?Str, out: *Writer) !u8 {
     defer font.deinit();
     var buf: [8192]u8 = undefined;
     var in = std.Io.File.stdin().readerStreaming(io, &buf);
-    return filter(&font, a, try in.interface.allocRemaining(tmp, .unlimited), out);
+    var bio = Bio{ .reader = &in.interface };
+    return filter(&font, a, &bio, out);
 }
