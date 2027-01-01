@@ -1392,6 +1392,12 @@ Run `sh tests/compare.sh` from the project root for optional output and exit sta
 It expects a built plan9port at `../plan9port` or the directory named by
 `PLAN9`. The Zig tests run independently and use an ephemeral loopback TCP socket.
 
+Run `python3 tests/byte-failures.py` after installing the commands. It checks
+launcher dispatch and runs bounded pipe, socket and descriptor tests where
+supported. Set `NINE` to the installed launcher for a custom prefix.
+On Unix, run `python3 tests/byte-tools.py`, `python3 tests/echo.py` and
+`python3 tests/tee.py` for additional comparisons with the built reference.
+
 Run `PLAN9=/path/to/plan9port sh tests/diagrams.sh` for byte-for-byte checks of graph, grap, pic, svgpic and tpic output.
 
 For larger text fixtures, run `sh tests/awk.sh`, `sh tests/editors.sh`,
