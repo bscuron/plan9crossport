@@ -27,7 +27,7 @@ pub const Tablerow = struct {
     background: Background,
     flags: u8 = TFparsing,
     height: usize = 0,
-    ascent: usize = 0,
+    ascent: i32 = 0,
 };
 
 pub const Tablecell = struct {
@@ -65,6 +65,8 @@ pub const Table = struct {
     background: Background,
     caption: ?*h.Item = null,
     caption_place: h.Align = .bottom,
+    totw: usize = 0,
+    toth: usize = 0,
     flags: u8 = 0,
 
     pub fn finish(table: *Table, a: std.mem.Allocator, rows: []Tablerow) !void {

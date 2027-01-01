@@ -249,6 +249,8 @@ pub const parseplain = items.parseplain;
 pub const parsehtmlWithTargets = items.parsehtmlWithTargets;
 pub const TargetMap = items.TargetMap;
 pub const Docinfo = items.Docinfo;
+pub const printitems = @import("htmlinspect.zig").printitems;
+pub const validitems = @import("htmlinspect.zig").validitems;
 pub const Dimen = items.Dimen;
 pub const dimenkind = items.dimenkind;
 pub const dimenspec = items.dimenspec;
@@ -295,4 +297,38 @@ test "libhtml plain text and HTML lexical encodings" {
     var ascii = try parseplain(t.allocator, "\x80\xff", "", .ascii);
     defer ascii.deinit();
     try t.expectEqualStrings("\xc2\x80ÿ", ascii.items.?.data.text.s);
+}
+
+test "libhtml printitems preserves the reference diagnostic format" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<b>Hi</b><hr size=4 width=20%>", "", .utf8);
+    defer doc.deinit();
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try printitems(&output.writer, doc.items, "items");
+    try t.expect(try validitems(&output.writer, doc.items));
+    try t.expectEqualStrings("items\n Text 'Hi', fnt=12, fg=0 w=0, h=0, a=0, anchor=0\n" ++
+        "brk(0)Rule size=4, al=center, wspec=20% w=0, h=0, a=0, anchor=0\n", output.writer.buffered());
+}
+
+test "libhtml validitems reports nested failures and rejects missing grid slots safely" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<table><tr><td><img src=x width=9999></table>", "", .utf8);
+    defer doc.deinit();
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try t.expect(try validitems(&output.writer, null));
+    try t.expect(try validitems(&output.writer, doc.items));
+    doc.images.?.imwidth = 10000;
+    try t.expect(!try validitems(&output.writer, doc.items));
+    try t.expect(std.mem.startsWith(u8, output.writer.buffered(), "invalid item: Image src=x"));
+    try t.expect(std.mem.find(u8, output.writer.buffered(), "\n\ninvalid item: brk(0)Table tableid=1") != null);
+    doc.images.?.imwidth = 1;
+    doc.tables.?.rows[0].ascent = -9999;
+    try t.expect(try validitems(&output.writer, doc.items));
+    doc.tables.?.rows[0].ascent = -10000;
+    try t.expect(!try validitems(&output.writer, doc.items));
+    doc.tables.?.rows[0].ascent = 0;
+    doc.tables.?.grid[0][0] = null;
+    try t.expect(!try validitems(&output.writer, doc.items));
 }
