@@ -2,6 +2,7 @@
 const std = @import("std");
 const ndb = @import("ndb.zig");
 const fmt = @import("format.zig");
+const utf = @import("utf.zig");
 const Io = std.Io;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
@@ -32,13 +33,13 @@ const Host = struct {
             const len: i32 = @intCast(std.mem.indexOfScalar(u8, current.?, '.').?);
             try fmt.fmtprint(out, "%-.*s%.*s\t", &.{ .{ .int = len }, .{ .str = current.? }, .{ .int = 15 - len }, .{ .str = "               " } });
             if (mx) {
-                try out.print("MX\t{d}\t{s}.\n", .{ weight, t.value });
+                try fmt.fmtprint(out, "MX\t%d\t%s.\n", &.{ .{ .int = @intCast(weight) }, .{ .str = t.value } });
                 weight += 1;
             } else if (first) |canonical| {
-                try out.print("IN CNAME\t{s}.\n", .{canonical});
+                try fmt.fmtprint(out, "IN CNAME\t%s.\n", &.{.{ .str = canonical }});
             } else {
                 first = t.value;
-                try out.print("IN A\t{s}\n", .{h.ip});
+                try fmt.fmtprint(out, "IN A\t%s\n", &.{.{ .str = h.ip }});
             }
         }
     }
@@ -47,10 +48,10 @@ const Host = struct {
         if (h.network) |net| {
             var ip = h.ip;
             while (std.mem.endsWith(u8, ip, ".0")) ip = ip[0 .. ip.len - 2];
-            try out.print("\nNET : {s} : ", .{ip});
+            try fmt.fmtprint(out, "\nNET : %s : ", &.{.{ .str = ip }});
             try uppercase(out, net);
         } else {
-            try out.print("HOST : {s} :", .{h.ip});
+            try fmt.fmtprint(out, "HOST : %s :", &.{.{ .str = h.ip }});
             var sep: Str = " ";
             for (h.entry.fields) |t| {
                 if (!eq(t.attr, "dom")) continue;
@@ -63,7 +64,15 @@ const Host = struct {
     }
 
     fn uppercase(out: *Io.Writer, value: Str) !void {
-        for (value) |c| try out.writeByte(std.ascii.toUpper(c));
+        // C applies toupper bytewise, then fprint decodes the string.
+        // Only ASCII letters change, even in multi-byte domain names.
+        var reader = Io.Reader.fixed(value);
+        while (utf.read(&reader) catch unreachable) |r| {
+            if (r.value < 128)
+                try out.writeByte(std.ascii.toUpper(@intCast(r.value)))
+            else
+                try utf.write(out, r.value);
+        }
     }
 };
 
@@ -92,7 +101,7 @@ fn writeListing(listing: Listing, hosts: []const Host, domain: Str, out: *Io.Wri
     for (hosts) |h| switch (listing) {
         .db => try h.records(domain, out),
         .equiv => for (h.entry.fields) |t| {
-            if (eq(t.attr, "dom")) try out.print("{s}\n", .{t.value});
+            if (eq(t.attr, "dom")) try fmt.fmtprint(out, "%s\n", &.{.{ .str = t.value }});
         },
         .txt => try h.text(out),
     };
@@ -108,8 +117,8 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, args: Args, out: *Io.Writer, director
         for (args[1..]) |path| try collect(a, &hosts, ndb.firstFile(io, a, path, out) catch return 1, domain);
     } else {
         const base = root orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
-        for ([_]Str{ "local", "friends" }) |name| {
-            const path = try std.fs.path.join(a, &.{ base, "ndb", name });
+        for ([_]Str{ "#9/ndb/local", "#9/ndb/friends" }) |name| {
+            const path = try @import("path.zig").unsharp(a, base, name);
             try collect(a, &hosts, ndb.firstFile(io, a, path, out) catch return 1, domain);
         }
     }
@@ -123,8 +132,13 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, args: Args, out: *Io.Writer, director
         defer file.close(io);
         var buf: [8192]u8 = undefined;
         var writer = file.writerStreaming(io, &buf);
-        try writeListing(listing, hosts.items, domain, &writer.interface);
-        try writer.interface.flush();
+        // ndbmkhosts checks create, but ignores fprint errors and moves
+        // on to the remaining output files.
+        writeListing(listing, hosts.items, domain, &writer.interface) catch |err| switch (err) {
+            error.WriteFailed => continue,
+            else => return err,
+        };
+        writer.interface.flush() catch continue;
     }
     return 0;
 }
