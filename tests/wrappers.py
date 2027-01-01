@@ -315,6 +315,20 @@ with tempfile.TemporaryDirectory() as home:
         del env["TYPESETTER"]
     else:
         env["TYPESETTER"] = previous
+    # Fatal diagnostics include the lexer lookahead and preserve troff
+    # requests that were emitted before the failing token.
+    for expression in (
+        "delim", "delim x", "delim x y", "delim +\t z", "delim \x01b",
+        "x sub i + delim", "delim " + "x" * 1000, "include", 'include ""',
+        'include "missing name', "define f /abc", "ifdef f /xy", "define",
+        "define f", "x + define f /" + "abc" * 10, "define f /$1/\nf(1,2",
+        "gfont " + "x" * 20, "gsize " + "9" * 30, "define f /" + "x" * 1000 + "/",
+        "x" * 1000, '"' + "x" * 1000 + '"', "x" * 998, "|" * 60,
+        "bold " * 10 + "x", "bold " * 9 + "bold\nx", "a + " + "font B " * 10 + "x",
+    ):
+        compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
+    compare("eqn", data=b".EQ\ndelim $$extra\n.EN\n$x$\n.EQ\ndelim of\n.EN\n$x$\n")
+    compare("eqn", data=(".EQ\n" + "bold " * 9 + "x\n.EN\n").encode())
     compare("eqn", "absent.eq", normalize_program=True)
     for expression in ('include absent.eq', 'include "missing name"', 'x include absent.eq y'):
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
