@@ -15,31 +15,47 @@ pub const Item = struct {
         return item.kind != .text and std.ascii.eqlIgnoreCase(item.text, name);
     }
 
+    pub fn attributes(item: Item) Attributes {
+        return .{ .rest = item.attrs };
+    }
+
     pub fn attribute(item: Item, name: Str) ?Str {
-        var rest = item.attrs;
-        while (true) {
-            rest = std.mem.trimStart(u8, rest, whitespace ++ "/");
-            if (rest.len == 0) return null;
-            const n = std.mem.findAny(u8, rest, whitespace ++ "=") orelse rest.len;
-            const key = rest[0..n];
-            rest = std.mem.trimStart(u8, rest[n..], whitespace);
-            var value: Str = "";
-            if (rest.len != 0 and rest[0] == '=') {
-                rest = std.mem.trimStart(u8, rest[1..], whitespace);
-                if (rest.len != 0 and (rest[0] == '"' or rest[0] == '\'')) {
-                    const q = rest[0];
-                    rest = rest[1..];
-                    const end = std.mem.findScalar(u8, rest, q) orelse rest.len;
-                    value = rest[0..end];
-                    rest = rest[@min(end + 1, rest.len)..];
-                } else {
-                    const end = std.mem.findAny(u8, rest, whitespace) orelse rest.len;
-                    value = rest[0..end];
-                    rest = rest[end..];
-                }
-            }
-            if (std.ascii.eqlIgnoreCase(name, key)) return value;
+        var attrs_it = item.attributes();
+        while (attrs_it.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(name, entry.key)) return entry.value;
         }
+        return null;
+    }
+};
+
+/// Iteration retains source order and repeated attributes.
+pub const Attributes = struct {
+    rest: Str,
+    pub const Entry = struct { key: Str, value: Str };
+
+    pub fn next(it: *Attributes) ?Entry {
+        var rest = std.mem.trimStart(u8, it.rest, whitespace ++ "/");
+        if (rest.len == 0) return null;
+        const n = std.mem.findAny(u8, rest, whitespace ++ "=") orelse rest.len;
+        const key = rest[0..n];
+        rest = std.mem.trimStart(u8, rest[n..], whitespace);
+        var value: Str = "";
+        if (rest.len != 0 and rest[0] == '=') {
+            rest = std.mem.trimStart(u8, rest[1..], whitespace);
+            if (rest.len != 0 and (rest[0] == '"' or rest[0] == '\'')) {
+                const q = rest[0];
+                rest = rest[1..];
+                const end = std.mem.findScalar(u8, rest, q) orelse rest.len;
+                value = rest[0..end];
+                rest = rest[@min(end + 1, rest.len)..];
+            } else {
+                const end = std.mem.findAny(u8, rest, whitespace) orelse rest.len;
+                value = rest[0..end];
+                rest = rest[end..];
+            }
+        }
+        it.rest = rest;
+        return .{ .key = key, .value = value };
     }
 };
 
