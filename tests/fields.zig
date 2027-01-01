@@ -396,8 +396,8 @@ test "lib9 format flags, width and precision over typed arguments" {
             try t.expectEqualStrings(want[0..@intCast(n)], w.buffered());
         }
     }
-    for ([_][:0]const u8{ "%.2f", "%+.3f", "%9.4g", "%#.6G", "%-12.5e", "%012.3E" }) |spec| {
-        for ([_]f64{ 0.0, -3.125, 1.0, 123456.789, 0.0000125 }) |value| {
+    for ([_][:0]const u8{ "%.2f", "%+.3f", "%9.4g", "%#.6G", "%-12.5e", "%012.3E", "%+010.2f", "%-010.2f", "%#.0g", "%#.3g", "%#.0e", "%#015.8g", "%.17g" }) |spec| {
+        for ([_]f64{ 0.0, -0.0, -3.125, 1.0, 123456.789, 0.0000125, 9.995, 999.5, 0.000099995, std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) }) |value| {
             const n = snprint(&want, want.len, spec, value);
             var w = std.Io.Writer.fixed(&got);
             try p9.format.fmtprint(&w, spec, &.{.{ .float = value }});

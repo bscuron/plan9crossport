@@ -375,8 +375,17 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
                 if (a != .float) return error.InvalidArgument;
                 const f = floatfmt.Format{ .verb = s.verb, .precision = s.field.precision orelse 6, .width = s.field.width, .alternate = s.sharp, .zero = s.zero, .sign = s.sign, .left = s.field.left };
                 var buf: [600]u8 = undefined;
-                const text = try f.render(&buf, a.float);
-                const sign: ?u8 = if (text[0] == '-') '-' else if (std.math.isFinite(a.float)) f.sign else null;
+                // xdtoa tests f < 0, so negative zero follows the
+                // positive sign flags. Leave printf-mode output alone.
+                const text = try f.render(&buf, if (a.float == 0) 0 else a.float);
+                if (!std.math.isFinite(a.float)) {
+                    // __efgfmt keeps only width and left alignment.
+                    var field = s.field;
+                    field.precision = null;
+                    try field.fmtstrcpy(out, text);
+                    continue;
+                }
+                const sign: ?u8 = if (text[0] == '-') '-' else f.sign;
                 const body = if (text[0] == '-') text[1..] else text;
                 const decimal_parts = std.mem.cutScalar(u8, body, '.');
                 const width = if (decimal_parts != null) body.len - 1 + utf.utflen(locale.decimal) else body.len;
