@@ -9,6 +9,13 @@ nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 commands = ((reference,), (nine, "yacc"), (nine.with_name("yacc"),))
 
 
+def report(path):
+    # The final table-packing and memory statistics are generator-specific.
+    data = path.read_bytes()
+    marker = b"conflicts reported\n"
+    return data[:data.index(marker) + len(marker)]
+
+
 def compare(grammar, args=("-d", "-S", "test.y"), execute=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -16,11 +23,13 @@ def compare(grammar, args=("-d", "-S", "test.y"), execute=False):
 
         def run(command):
             result = subprocess.run([*command, *args], cwd=root, capture_output=True, timeout=10)
-            header = output = debug = None
+            header = output = debug = verbose = None
             if result.returncode == 0:
                 header = (root / "y.tab.h").read_bytes()
                 if any(arg.startswith("-D") for arg in args):
                     debug = (root / "y.debug").read_bytes()
+                if "-v" in args:
+                    verbose = report(root / "y.output")
                 if execute:
                     subprocess.run(["cc", "-std=c99", "y.tab.c", "-o", "parser"], cwd=root,
                                    timeout=20, check=True)
@@ -29,9 +38,9 @@ def compare(grammar, args=("-d", "-S", "test.y"), execute=False):
                     output = parser.stdout, parser.stderr
             elif execute:
                 raise AssertionError((command, result.stderr))
-            for path in ("y.tab.c", "y.tab.h", "y.debug", "parser"):
+            for path in ("y.tab.c", "y.tab.h", "y.debug", "y.output", "parser"):
                 (root / path).unlink(missing_ok=True)
-            return result.returncode, result.stdout, result.stderr, header, debug, output
+            return result.returncode, result.stdout, result.stderr, header, debug, verbose, output
 
         expected = run(commands[0])
         for command in commands[1:]:
@@ -53,6 +62,16 @@ for grammar in (
     "%0 A\n%< '+'\n%> '*'\n%2 '~'\n%%\ns: A | s '+' s | '~' s %= '*' ;\n",
 ):
     compare(grammar)
+# Rules can be unreachable or lose every conflict after precedence.
+for grammar in (
+    "%%\nx: | 'a' x ;\ny: | 'c';\n",
+    "%token A B C\n%nonassoc '+'\n%%\nstart : X | Y | start '+' start | start B start ;\nX: A; Y: A; dead: C;\n",
+    "%%\ns: 'a' { ; } 'b' | error 'c';\n",
+    "%%\ns: 'a' | 'a' | 'a' ;\n",
+    "%%\ns: x 'b' | 'a' 'b'; x: 'a';\n",
+):
+    compare(grammar, ("-d", "-v", "-S", "test.y"))
+
 for args in ((), ("-k",), ("absent",)):
     compare("", args)
 
@@ -117,10 +136,11 @@ for name in ("eqn/eqn", "pic/picy", "tpic/picy", "lex/parser", "awk/awkgram", "g
     with tempfile.TemporaryDirectory() as tmp:
         debug = Path(tmp) / "sample.debug"
         for command in commands:
-            subprocess.run([*command, "-s", "sample", "-D4", path], cwd=tmp,
+            result = subprocess.run([*command, "-s", "sample", "-D4", "-v", path], cwd=tmp,
                            capture_output=True, check=True, timeout=15)
+            actual = debug.read_bytes(), report(Path(tmp) / "sample.output"), result.stdout
             if command == commands[0]:
-                expected = debug.read_bytes()
+                expected = actual
             else:
-                assert debug.read_bytes() == expected, (name, command)
+                assert actual == expected, (name, command)
             debug.unlink()

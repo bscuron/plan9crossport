@@ -155,7 +155,7 @@ const Lexer = struct {
 };
 const Assoc = enum { none, left, right, nonassoc };
 const Symbol = struct { name: Str, code: ?u32 = null, tag: Str = "", prec: usize = 0, assoc: Assoc = .none };
-const Rule = struct { lhs: usize, rhs: []const usize = &.{}, action: Str = "", line: usize = 1, prec: usize = 0 };
+const Rule = struct { reduced: bool = false, source: usize = 0, lhs: usize, rhs: []const usize = &.{}, action: Str = "", line: usize = 1, prec: usize = 0 };
 const Grammar = struct {
     a: Allocator,
     symbols: std.ArrayList(Symbol) = .empty,
@@ -393,7 +393,7 @@ const Grammar = struct {
                 if (g.start == null) g.start = lhs;
                 if (!eq(try l.next(), ":")) return error.MissingColon;
             }
-            var rule = Rule{ .lhs = lhs orelse return error.InvalidProduction, .line = l.line };
+            var rule = Rule{ .source = l.line, .lhs = lhs orelse return error.InvalidProduction, .line = l.line };
             var rhs: std.ArrayList(usize) = .empty;
             while (true) {
                 var look = l;
@@ -410,9 +410,10 @@ const Grammar = struct {
                 if (tok.len == 0 or has(";|%", tok[0]) or eq(try look.peek(), ":")) break;
                 if (rule.action.len != 0) {
                     const aux = try g.intern(try std.fmt.allocPrint(g.a, "$${d}", .{g.rules.items.len}));
-                    try g.rules.append(g.a, .{ .lhs = aux, .action = rule.action, .line = rule.line });
+                    try g.rules.append(g.a, .{ .lhs = aux, .source = rule.source, .action = rule.action, .line = rule.line });
                     try rhs.append(g.a, aux);
                     rule.action = "";
+                    rule.source = 0;
                 }
                 if (has("{=", tok[0])) {
                     rule.line = look.line - std.mem.countScalar(u8, tok, '\n');
@@ -499,6 +500,9 @@ const State = struct {
     items: []Item,
     table: []i32,
     look: []u64,
+    default_rule: usize = 0,
+    conflict_text: Str = "",
+    errors: std.ArrayList(usize) = .empty,
     fn bits(st: State, i: usize) []u64 {
         const width = st.look.len / st.items.len;
         return st.look[i * width ..][0..width];
@@ -518,6 +522,7 @@ const Machine = struct {
     g: *Grammar,
     states: std.ArrayList(State) = .empty,
     intern: std.StringHashMapUnmanaged(usize) = .empty,
+    verbose: bool = false,
     sr: usize = 0,
     rr: usize = 0,
     fn add(m: *Machine, kernel: []Item) !usize {
@@ -569,7 +574,7 @@ const Machine = struct {
         // assigning state numbers. Sort only for the later binary searches.
         for (m.states.items) |state| std.mem.sort(Item, state.items, {}, Item.less);
         try m.propagate();
-        m.actions();
+        try m.actions();
     }
     fn propagate(m: *Machine) !void {
         const g = m.g;
@@ -622,8 +627,11 @@ const Machine = struct {
             }
         }
     }
-    fn actions(m: *Machine) void {
-        for (m.states.items) |st| {
+    fn actions(m: *Machine) !void {
+        const counts = try m.g.a.alloc(usize, m.g.rules.items.len);
+        @memset(counts, 0);
+        for (m.states.items, 0..) |*st, index| {
+            var log = Io.Writer.Allocating.init(m.g.a);
             for (st.items, 0..) |it, i| {
                 if (it.after(m.g) != null) continue;
                 const rule = m.g.rules.items[it.rule];
@@ -641,20 +649,42 @@ const Machine = struct {
                     }
                     if (old == accept or old == std.math.minInt(i32)) continue;
                     if (old < 0) {
+                        if (m.verbose) try log.writer.print("\n{d}: reduce/reduce conflict (red'ns {d} and {d} ) on {s}", .{ index, -old, it.rule, debugName(sym.name) });
                         m.rr += 1;
                         st.table[id] = @max(old, reduce);
                         continue;
                     }
                     if (rule.prec == 0 or sym.prec == 0) {
+                        if (m.verbose) try log.writer.print("\n{d}: shift/reduce conflict (shift {d}({d}), red'n {d}({d})) on {s}", .{ index, old, sym.prec, it.rule, rule.prec, debugName(sym.name) });
                         m.sr += 1;
                         continue;
                     }
                     if (rule.prec > sym.prec or (rule.prec == sym.prec and sym.assoc == .left)) st.table[id] = reduce else if (rule.prec == sym.prec and sym.assoc == .nonassoc) st.table[id] = std.math.minInt(i32);
                 }
             }
-            for (st.table) |*entry| if (entry.* == std.math.minInt(i32)) {
-                entry.* = 0;
-            };
+            st.conflict_text = log.written();
+            // Count reductions only after resolving conflicts. Break ties
+            // by the first token, unless a shift on error forbids a default.
+            for (st.table, 0..) |*entry, id| {
+                if (entry.* == std.math.minInt(i32)) {
+                    if (m.verbose) try st.errors.append(m.g.a, id);
+                    entry.* = 0;
+                } else if (entry.* < 0) {
+                    const n: usize = @intCast(-entry.*);
+                    m.g.rules.items[n].reduced = true;
+                    counts[n] += 1;
+                }
+            }
+            var best: usize = 0;
+            for (st.table) |action| {
+                if (action >= 0) continue;
+                const n: usize = @intCast(-action);
+                if (counts[n] > best and st.table[1] <= 0) {
+                    best = counts[n];
+                    st.default_rule = n;
+                }
+                counts[n] = 0;
+            }
         }
     }
 };
@@ -727,24 +757,34 @@ fn declarations(g: *const Grammar, opts: Options, w: *Io.Writer) !void {
 fn report(m: *const Machine, w: *Io.Writer) !void {
     const g = m.g;
     for (m.states.items, 0..) |st, i| {
-        try w.print("\nstate {d}\n", .{i});
-        for (st.items) |it| {
-            const r = g.rules.items[it.rule];
-            try w.print("\t{s}:", .{g.symbols.items[r.lhs].name});
-            for (r.rhs, 0..) |sym, j| {
-                if (j == it.dot) try w.writeAll(" .");
-                try w.print(" {s}", .{g.symbols.items[sym].name});
-            }
-            if (it.dot == r.rhs.len) try w.print(" . ({d})", .{it.rule});
-            try w.writeByte('\n');
-        }
+        try w.print("{s}\nstate {d}\n", .{ st.conflict_text, i });
+        for (st.items) |it| if (it.rule == 0 or it.dot != 0) try writeItem(g, it, w, false);
+        for (st.items) |it| if (it.dot == 0 and g.rules.items[it.rule].rhs.len == 0) try writeItem(g, it, w, false);
+        try w.writeByte('\n');
         for (st.table, 0..) |entry, id| {
-            if (entry == 0) continue;
-            try w.print("\t{s}\t", .{g.symbols.items[id].name});
-            if (entry == accept) try w.writeAll("accept\n") else if (entry < 0) try w.print("reduce {d}\n", .{-entry}) else try w.print("{s} {d}\n", .{ if (g.symbols.items[id].code == null) @as(Str, "goto") else "shift", entry });
+            const sym = g.symbols.items[id];
+            if (sym.code == null or (entry == 0 and std.mem.indexOfScalar(usize, st.errors.items, id) == null)) continue;
+            if (entry < 0 and -entry == st.default_rule) continue;
+            try w.print("\t{s}  ", .{debugName(sym.name)});
+            if (entry == accept) try w.writeAll("accept\n") else if (entry > 0) try w.print("shift {d}\n", .{entry}) else try reduction(g, w, @intCast(-entry));
         }
+        try w.writeAll("\t.  ");
+        try reduction(g, w, st.default_rule);
+        try w.writeByte('\n');
+        for (st.table, 0..) |entry, id| if (entry != 0 and g.symbols.items[id].code == null) try w.print("\t{s}  goto {d}\n", .{ g.symbols.items[id].name, entry });
     }
-    try w.print("\n{d} rules, {d} states\n{d} shift/reduce, {d} reduce/reduce conflicts\n", .{ g.rules.items.len, m.states.items.len, m.sr, m.rr });
+    for (g.rules.items[1..], 1..) |rule, i| if (!rule.reduced) {
+        try w.writeAll("Rule not reduced:   ");
+        try writeItem(g, .{ .rule = i, .dot = std.math.maxInt(usize) }, w, false);
+    };
+    var terminals: usize = 3; // EOF, error, and unknown
+    for (g.symbols.items[3..]) |sym| terminals += @intFromBool(sym.code != null);
+    try w.print("\n{d}/511 terminals, {d}/600 nonterminals\n{d}/1600 grammar rules, {d}/2000 states\n{d} shift/reduce, {d} reduce/reduce conflicts reported\n", .{ terminals, g.symbols.items.len - terminals, g.rules.items.len, m.states.items.len, m.sr, m.rr });
+}
+
+fn reduction(g: *const Grammar, w: *Io.Writer, n: usize) !void {
+    if (n == 0) return w.writeAll("error\n");
+    try w.print("reduce {d} (src line {d})\n", .{ n, g.rules.items[n].source });
 }
 // The debug file indexes terminals independently of nonterminals.
 // The implicit unknown token occupies slot 2 after EOF and error.
@@ -752,7 +792,8 @@ fn debugName(name: Str) Str {
     return if (has("'\"", name[0])) name[1 .. name.len - 1] else name;
 }
 
-fn debugItem(g: *const Grammar, it: Item, out: *Io.Writer) !void {
+fn writeItem(g: *const Grammar, it: Item, out: *Io.Writer, debug: bool) !void {
+    if (!debug and it.dot != std.math.maxInt(usize)) try out.writeByte(9);
     const rule = g.rules.items[it.rule];
     try out.print("{s}: ", .{g.symbols.items[rule.lhs].name});
     for (rule.rhs, 0..) |id, i| {
@@ -765,7 +806,7 @@ fn debugItem(g: *const Grammar, it: Item, out: *Io.Writer) !void {
     } else if (it.dot == rule.rhs.len) {
         try out.print(".    ({d})", .{it.rule});
     } else try out.writeByte(' ');
-    try out.writeAll("\\n");
+    try out.writeAll(if (debug) "\\n" else "\n");
 }
 
 fn debugFile(m: *const Machine, out: *Io.Writer) !void {
@@ -777,21 +818,12 @@ fn debugFile(m: *const Machine, out: *Io.Writer) !void {
     }
     try out.writeAll("};\nstatic\tconst\tchar*\tyystates[] =\n{\n");
     for (m.states.items, 0..) |state, i| {
-        // wract omits strings for states with a default reduction.
-        // A shift on error suppresses that default.
-        var has_default = false;
-        if (state.table[1] <= 0) {
-            for (state.table) |action| if (action < 0) {
-                has_default = true;
-                break;
-            };
-        }
-        if (has_default) {
+        if (state.default_rule != 0) {
             try out.writeAll("\t0");
         } else {
             try out.writeAll("\t\"");
-            for (state.items) |it| if (it.rule == 0 or it.dot != 0) try debugItem(g, it, out);
-            for (state.items) |it| if (it.dot == 0 and g.rules.items[it.rule].rhs.len == 0) try debugItem(g, it, out);
+            for (state.items) |it| if (it.rule == 0 or it.dot != 0) try writeItem(g, it, out, true);
+            for (state.items) |it| if (it.dot == 0 and g.rules.items[it.rule].rhs.len == 0) try writeItem(g, it, out, true);
             try out.writeByte('"');
         }
         try out.print(", /*{d}*/\n", .{i});
@@ -1022,7 +1054,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         };
         return fatal(path_name, g.line, message);
     };
-    var m = Machine{ .g = &g };
+    var m = Machine{ .g = &g, .verbose = opts.verbose };
     try m.construct();
     var w = Io.Writer.Allocating.init(a);
     const fn1 = try std.mem.replaceOwned(u8, a, path_name, "\\", "\\\\");
@@ -1045,6 +1077,9 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         try debugFile(&m, &log.writer);
         try cwd.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ opts.stem, ".debug" }), .data = log.written() });
     }
+    var unused: usize = 0;
+    for (g.rules.items[1..]) |rule| unused += @intFromBool(!rule.reduced);
+    if (unused != 0) try out.print("{d} rules never reduced\n", .{unused});
     if (m.sr != 0 or m.rr != 0) {
         try out.writeAll("\nconflicts: ");
         if (m.sr != 0) try out.print("{d} shift/reduce", .{m.sr});
