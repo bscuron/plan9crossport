@@ -180,6 +180,9 @@ printf 'file %s/One\n1\n' "$tmp" | "$nine" split -x -e '^file (.*)' -s .txt
 test "$(cat "$tmp/One.txt")" = 1
 rm "$tmp/One.txt"
 "$ref/gzip" -c "$tmp/input" > "$tmp/created"
+compare gzip -vc "$tmp/input" "$tmp/lines" "$tmp/input"
+compare gzip -c "$tmp/absent" "$tmp/input" "$tmp/lines"
+compare gunzip -c "$tmp/created" "$tmp/created"
 compare gunzip -t "$tmp/created"
 compare gunzip -c "$tmp/created"
 "$nine" gzip -c "$tmp/input" > "$tmp/created"
@@ -209,6 +212,11 @@ for payload in '' abc 'hello world' mississippi abcdefabcdefabcdefabc; do
 done
 "$ref/gunzip" -c "$tmp/created" > "$tmp/got"
 cmp "$tmp/input" "$tmp/got"
+# A broken header following a valid member keeps the completed output.
+cat "$tmp/created" "$tmp/created" > "$tmp/lines"
+printf 'garbage' >> "$tmp/lines"
+compare gunzip -c "$tmp/lines"
+compare gunzip -t "$tmp/lines"
 # Distinguish deflate payload errors from truncated gzip metadata.
 for payload in '\003' '\007' '\001\003\000\374\377ab' '\003\002\000'; do
     printf '\037\213\010\000\000\000\000\000\000\000%b' "$payload" > "$tmp/created"

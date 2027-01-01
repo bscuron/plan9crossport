@@ -33,7 +33,14 @@ fn compressDebug(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, name
     try out.writeInt(u32, @truncate(stats.size), .little);
 }
 
-fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: Options, dest: Str, file: ?Io.File) !void {
+const Diagnostic = struct {
+    reader: ?*const Io.File.Reader = null,
+    completed: u64 = 0,
+    expected: u32 = 0,
+    observed: u32 = 0,
+};
+
+fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: Options, dest: Str, file: ?Io.File, diag: *Diagnostic) !void {
     while (true) {
         const first = in.takeByte() catch |err| if (err == error.EndOfStream) return else return err;
         if (first != 0x1f or try in.takeByte() != 0x8b) return error.BadMagic;
@@ -42,7 +49,8 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
         if (flags & 0xe0 != 0) std.debug.print("gunzip: reserved flags set, data may not be decompressed correctly\n", .{});
         const mtime = try in.takeInt(u32, .little);
         try in.discardAll(2);
-        if (flags & 4 != 0) try in.discardAll(try in.takeInt(u16, .little));
+        // gunzip.c reads a single byte for the extra field length.
+        if (flags & 4 != 0) try in.discardAll(try in.takeByte());
         var namebuf: std.ArrayList(u8) = .empty;
         defer namebuf.deinit(alloc);
         if (flags & 8 != 0) while (true) {
@@ -53,6 +61,8 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
         const name = if (flags & 8 != 0) namebuf.items else "<unnamed file>";
         if (flags & 16 != 0) _ = try in.discardDelimiterInclusive(0);
         if (flags & 2 != 0) try in.discardAll(2);
+        // Once a new header is accepted, failures belong to that member.
+        diag.completed = 0;
         if (opts.verbose and !opts.table) std.debug.print("extracting {s} to {s}\n", .{ name, dest });
         const stats = flate.inflate(alloc, in, if (opts.table) null else out) catch |err| return switch (err) {
             error.EndOfStream, error.ReadFailed => error.InflateInput,
@@ -63,7 +73,9 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
         };
         const count: u32 = @truncate(stats.size);
         if (try in.takeInt(u32, .little) != stats.crc) return error.BadCrc;
-        if (try in.takeInt(u32, .little) != count) return error.BadLength;
+        diag.expected = count;
+        diag.observed = try in.takeInt(u32, .little);
+        if (diag.observed != count) return error.BadLength;
         if (opts.table) {
             if (opts.verbose) {
                 try out.print("{s:<32} {d:>10} ", .{ name, count });
@@ -77,10 +89,11 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
                 f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, mtime) * std.time.ns_per_s } } }) catch {};
             }
         }
+        diag.completed = if (diag.reader) |reader| reader.logicalPos() else in.seek;
     }
 }
 
-fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io.Writer) !bool {
+fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io.Writer, stdout_closed: *bool) !bool {
     const cwd = Io.Dir.cwd();
     const cmd = if (opts.decode) "gunzip" else "gzip";
     const src = path orelse "<stdin>";
@@ -134,8 +147,33 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
     if (file) |f| writer = f.writerStreaming(io, &outbuf);
     const target = if (file != null) &writer.interface else out;
     if (!opts.decode and opts.verbose and path != null) std.debug.print("compressing {s} to {s}\n", .{ header_name.?, dest });
-    const result = if (opts.decode) decompress(io, alloc, in, target, opts, dest, file) else compressDebug(alloc, in, target, header_name, mtime, opts.level, opts.debug);
+    if (!opts.decode and opts.stdout and path != null) {
+        // gzipf closes descriptor 1 after its first named input. Model the
+        // next file's failed Bflush without closing the caller's writer.
+        // Bputc ignores failures in the eight-byte trailer, while a failed
+        // Bwrite during deflate also changes the command's exit status.
+        if (stdout_closed.*) {
+            var discard: [8192 + 8]u8 = undefined;
+            var closed = Io.Writer.fixed(&discard);
+            const ok = if (compressDebug(alloc, in, &closed, header_name, mtime, opts.level, opts.debug)) |_| true else |err| switch (err) {
+                error.WriteFailed => false,
+                else => return err,
+            };
+            if (!ok) std.debug.print("gzip: deflate failed: output error\n", .{});
+            std.debug.print("gzip: error writing <stdout>: Bad file descriptor\n", .{});
+            return ok;
+        }
+        stdout_closed.* = true;
+    }
+    var diag = Diagnostic{ .reader = &reader };
+    const result = if (opts.decode) decompress(io, alloc, in, target, opts, dest, file, &diag) else compressDebug(alloc, in, target, header_name, mtime, opts.level, opts.debug);
     result catch |err| {
+        if (diag.completed != 0) {
+            std.debug.print("gunzip: {s}: corrupted data after byte {d} ignored\n", .{ src, diag.completed });
+            try target.flush();
+            return false;
+        }
+        var msg: [96]u8 = undefined;
         const text = switch (err) {
             error.InflateInput => "inflate failed: input error",
             error.InflateOutput => "inflate failed: output error",
@@ -145,7 +183,7 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
             error.BadMagic => "bad gzip file magic",
             error.BadMethod => "unknown compression type",
             error.BadCrc => "crc mismatch",
-            error.BadLength => "bad output length",
+            error.BadLength => try std.fmt.bufPrint(&msg, "bad output length: expected {d} got {d}", .{ diag.expected, diag.observed }),
             error.EndOfStream => "unexpected eof reading file information",
             else => @errorName(err),
         };
@@ -191,8 +229,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, decode: bool, argv: Arg
         return 1;
     }
     var status: u8 = 0;
+    var stdout_closed = false;
     for (0..@max(args.len, 1)) |i| {
-        if (!try process(io, alloc, opts, if (args.len == 0) null else args[i], out)) status = 1;
+        if (!try process(io, alloc, opts, if (args.len == 0) null else args[i], out, &stdout_closed)) status = 1;
     }
     return status;
 }
@@ -207,9 +246,52 @@ test "gzip members concatenate and validate their CRC" {
     var input = Io.Reader.fixed(encoded.buffered());
     var buf: [32]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try decompress(std.testing.io, std.testing.allocator, &input, &out, .{ .decode = true }, "", null);
+    var diag = Diagnostic{};
+    try decompress(std.testing.io, std.testing.allocator, &input, &out, .{ .decode = true }, "", null, &diag);
     try std.testing.expectEqualStrings("abcdef", out.buffered());
     buffer[encoded.end - 8] ^= 1;
     input = Io.Reader.fixed(encoded.buffered());
-    try std.testing.expectError(error.BadCrc, decompress(std.testing.io, std.testing.allocator, &input, &out, .{ .decode = true }, "", null));
+    try std.testing.expectError(error.BadCrc, decompress(std.testing.io, std.testing.allocator, &input, &out, .{ .decode = true }, "", null, &diag));
+}
+
+test "gunzip reports the end of the last complete member only for header failures" {
+    const t = std.testing;
+    var bytes: [256]u8 = undefined;
+    var encoded = Io.Writer.fixed(&bytes);
+    var src = Io.Reader.fixed("abc");
+    try compress(t.allocator, &src, &encoded, null, 0, 6);
+    const n = encoded.end;
+    try encoded.writeAll(bytes[0..n]);
+    const end = encoded.end;
+    try encoded.writeAll("\x1f\x8b");
+    var in = Io.Reader.fixed(encoded.buffered());
+    var buf: [16]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var diag = Diagnostic{};
+    const opts = Options{ .decode = true };
+    try t.expectError(error.EndOfStream, decompress(t.io, t.allocator, &in, &out, opts, "", null, &diag));
+    try t.expectEqual(end, diag.completed);
+    try t.expectEqualStrings("abcabc", out.buffered());
+    in = Io.Reader.fixed(bytes[0 .. n + 10]);
+    out.end = 0;
+    try t.expectError(error.InflateInput, decompress(t.io, t.allocator, &in, &out, opts, "", null, &diag));
+    try t.expectEqual(0, diag.completed);
+    bytes[end - 4] = 42;
+    in = Io.Reader.fixed(bytes[0..end]);
+    out.end = 0;
+    try t.expectError(error.BadLength, decompress(t.io, t.allocator, &in, &out, opts, "", null, &diag));
+    try t.expectEqual(3, diag.expected);
+    try t.expectEqual(42, diag.observed);
+}
+
+test "gunzip uses the Plan 9 single-byte extra field length before name and comment" {
+    const header = "\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\x03";
+    const extra = "\x02xyname\x00comment\x00\x00\x00";
+    const empty = "\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    var in = Io.Reader.fixed(header ++ extra ++ empty);
+    var buf: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var diag = Diagnostic{};
+    try decompress(std.testing.io, std.testing.allocator, &in, &out, .{ .decode = true, .table = true }, "", null, &diag);
+    try std.testing.expectEqualStrings("name\n", out.buffered());
 }
