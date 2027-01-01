@@ -1025,6 +1025,22 @@ void curves(void) {
     if(!overlap || string(dst,Pt(25,1),display->black,ZP,overlap,"CCDEFGH").x!=77)
         sysfatal("overlap text: %r");
     freefont(overlap);
+    // The apostrophe disappears above the baseline-adjusted cache, but
+    // still advances. The descenders in the other font cross the bottom.
+    char *top=smprint("%s.top",getenv("P9_TEST_FONT"));
+    char *bottom=smprint("%s.bottom",getenv("P9_TEST_FONT"));
+    Font *raised=openfont(display,top), *lowered=openfont(display,bottom);
+    if(!raised || !lowered ||
+       string(dst,Pt(3,18),ink,ZP,raised,"'Agj").x!=39 ||
+       string(dst,Pt(74,14),ink,ZP,lowered,"'Agj").x!=110)
+        sysfatal("subfont ascent: %r");
+    loadhidpi(raised);
+    if(string(dst,Pt(3,40),ink,ZP,raised,"'Agj").x!=75)
+        sysfatal("scaled subfont ascent: %r");
+    freefont(raised);
+    freefont(lowered);
+    free(top);
+    free(bottom);
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
         sysfatal("read pixels: %r");
     freefont(font);
@@ -1191,6 +1207,10 @@ cat >"$P9_TEST_FONT" <<'FONT'
 FONT
 printf '%11s %11d %11d %11d %11d \000%11d %11d %11d ' k1 0 0 1 1 2 1 1 >"$tmp/blank"
 printf '\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\000\000' >>"$tmp/blank"
+printf '10 6\n0 255 high\n' >"$P9_TEST_FONT.top"
+printf '14 14\n0 255 low\n' >"$P9_TEST_FONT.bottom"
+cp src/font/lucm/latin1.9 "$tmp/high"
+cp src/font/lucm/latin1.9 "$tmp/low"
 cp src/font/fixed/4x6.0000 "$tmp/choices"
 cp src/font/fixed/5x7.0000 "$tmp/choices.0"
 cp src/font/fixed/6x10.0000 "$tmp/choices.1"

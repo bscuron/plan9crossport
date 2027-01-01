@@ -211,9 +211,12 @@ pub const Device = struct {
         const sp = try point(r);
         const left = try r.takeInt(i8, .little);
         const width = try r.takeByte();
-        if (!draw.rectinrect(area, dst.r) or draw.Dx(area) < 0 or draw.Dy(area) < 0) return error.BadCharacter;
+        // memdraw clips descenders outside the cache image. FChar
+        // retains the requested metrics, with byte-sized vertical bounds.
+        if (draw.Dx(area) < 0 or draw.Dy(area) < 0) return error.BadCharacter;
         try mem.memimagedraw(dst, area, src, sp, null, draw.ZP, .S);
-        ch.* = .{ .rect = area, .left = left, .width = width };
+        const metrics = draw.Rect(area.min.x, @mod(area.min.y, 256), area.max.x, @mod(area.max.y, 256));
+        ch.* = .{ .rect = metrics, .left = left, .width = width };
     }
     fn text(d: *Device, r: *Io.Reader, background: bool) !void {
         const target = try number(r);

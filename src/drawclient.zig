@@ -864,8 +864,13 @@ pub const FontCache = struct {
         if (bits.display != f.image.display) return error.DifferentDisplays;
         if (index >= f.widths.len or !draw.rectinrect(r, bits.r) or draw.Dx(r) > f.cell or draw.Dx(r) < 0 or draw.Dy(r) < 0) return error.BadCharacter;
         const x = @as(i32, index) * f.cell;
-        const area = draw.Rect(x, try std.math.add(i32, r.min.y, baseline), x + draw.Dx(r), try std.math.add(i32, r.max.y, baseline));
-        if (!draw.rectinrect(area, f.image.r)) return error.BadCharacter;
+        // loadchar shifts a subfont with excess ascent upward and
+        // clamps both metrics at zero. Shift the source instead of
+        // modifying the shared bitmap. Even empty glyphs advance.
+        const y0 = try std.math.add(i32, r.min.y, baseline);
+        const y1 = try std.math.add(i32, r.max.y, baseline);
+        const area = draw.Rect(x, @max(y0, 0), x + draw.Dx(r), @max(y1, 0));
+        const sy = if (y0 >= 0) r.min.y else if (y1 <= 0) r.max.y else -baseline;
         var buf: [37]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
         try w.writeByte('l');
@@ -874,7 +879,7 @@ pub const FontCache = struct {
         try w.writeInt(u16, index, .little);
         try writePoint(&w, area.min);
         try writePoint(&w, area.max);
-        try writePoint(&w, r.min);
+        try writePoint(&w, draw.Pt(r.min.x, sy));
         try w.writeByte(@bitCast(left));
         try w.writeByte(width);
         try f.image.display.writeDraw(w.buffered());
