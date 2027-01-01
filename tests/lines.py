@@ -57,6 +57,8 @@ with tempfile.TemporaryDirectory() as directory:
     for count in ("0", "-2", "2", "010", "09", "0x2", "2more", "4294967298"):
         check("read", "-n", count, data=records)
         check("read", "-n" + count, "numbers", "rows")
+    for count in ("-2147483648", "2147483648", "2147483649"):
+        check("read", "-n", count, "numbers", "rows")
     check("read", "-m", "rows", "numbers")
     check("read", "-n2", "empty", "numbers")
     check("read", "rows", "missing")
@@ -166,3 +168,46 @@ with tempfile.TemporaryDirectory() as directory:
             expected = live(commands[0])
             for cmd in commands[1:]:
                 assert live(cmd) == expected, cmd
+
+    if os.name == "posix":
+        import select
+
+        check("read", os.fsdecode(b"missing\xff"))
+        bad = os.fsdecode(b"dir\x80z")
+        Path(directory, bad).mkdir()
+        check("read", bad)
+
+        commands = ((reference / "read",), (nine, "read"), (nine.with_name("read"),))
+        for args in (("rows",), ("-m", "rows"), ("-n2", "rows", "numbers")):
+            expected = short_write(commands[0], args)
+            for cmd in commands[1:]:
+                assert short_write(cmd, args) == expected, (cmd, args)
+
+        for cmd in commands:
+            # An unfinished line larger than stdout's buffer stays private
+            # until the newline arrives, even while the pipe remains open.
+            with subprocess.Popen([*cmd, "-m"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+                try:
+                    block = b"x" * 9000
+                    p.stdin.write(block)
+                    p.stdin.flush()
+                    assert not select.select([p.stdout], [], [], 0.2)[0], cmd
+                    out, err = p.communicate(b"\ntail", timeout=10)
+                    assert (p.returncode, out, err) == (1, block + b"\ntail", b""), cmd
+                finally:
+                    p.kill()
+                    p.wait()
+
+            if Path("/dev/stdin").exists():
+                # A second invocation sharing the input must see line two.
+                r, w = os.pipe()
+                try:
+                    os.write(w, b"first\nsecond\n")
+                    p = subprocess.run([*cmd, "/dev/stdin"], stdin=r, capture_output=True,
+                                       timeout=10)
+                    assert (p.returncode, p.stdout, p.stderr) == (0, b"first\n", b""), cmd
+                    assert select.select([r], [], [], 1)[0] and os.read(r, 20) == b"second\n", cmd
+                finally:
+                    os.close(w)
+                    os.close(r)
