@@ -159,7 +159,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
 fn checkPrimitives(d: *Display) !void {
     const pt = draw.Pt;
     const r = draw.Rect(-12, -10, 120, 92);
-    const dst = try d.allocImage(r, draw.GREY8, false, 0xffffffff);
+    var dst = try d.allocImage(r, draw.GREY8, false, 0xffffffff);
     const ink = try d.allocImage(draw.Rect(0, 0, 1, 1), draw.GREY8, true, 0x000000ff);
     var brush = try mem.Image.init(t.allocator, ink.r, ink.chan);
     defer brush.deinit();
@@ -191,6 +191,32 @@ fn checkPrimitives(d: *Display) !void {
     try mem.mempoly(expected, &path, 1, 1, 2, brush, z, .SoverD);
     try d.unloadImage(dst.id, pixels);
     try t.expectEqualSlices(u8, expected.data, pixels.data);
+
+    var tile = try d.allocImage(draw.Rect(0, 0, 4, 2), draw.GREY8, false, 0);
+    var pattern = try mem.Image.init(t.allocator, tile.r, tile.chan);
+    defer pattern.deinit();
+    for (pattern.data, 0..) |*v, i| v.* = @intCast(i + 1);
+    try d.loadImage(tile.id, pattern);
+    try tile.replClipr(true, draw.Rect(-100, -100, 100, 100));
+    try t.expect(tile.repl);
+    const clip = draw.Rect(3, 1, 25, 19);
+    try dst.replClipr(false, clip);
+    try t.expectEqual(clip, dst.clipr);
+    const frame = draw.Rect(5, 4, 23, 17);
+    for ([_]i32{ -3, 2 }) |width| {
+        try dst.border(frame, width, tile, pt(1, 0), .S);
+        try d.unloadImage(dst.id, pixels);
+        const outer = draw.insetrect(frame, @min(0, width));
+        const inner = draw.insetrect(frame, @max(0, width));
+        for (0..21) |y| for (0..28) |x| {
+            const p = pt(@intCast(x), @intCast(y));
+            if (draw.ptinrect(p, clip) and draw.ptinrect(p, outer) and !draw.ptinrect(p, inner)) {
+                const sample = pt(@mod(p.x - 4, 4), @mod(p.y - 4, 2));
+                try t.expectEqual(pattern.pixel(sample), pixels.pixel(p));
+            } else if (!draw.ptinrect(p, clip)) try t.expectEqual(expected.pixel(p), pixels.pixel(p));
+        };
+    }
+    try tile.free();
     try ink.free();
     try dst.free();
 }

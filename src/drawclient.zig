@@ -198,6 +198,39 @@ pub const Image = struct {
     pub fn free(im: Image) !void {
         try im.display.release('f', im.id, im.window);
     }
+    pub fn replClipr(im: *Image, repl: bool, clipr: draw.Rectangle) !void {
+        var buf: [22]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try w.writeByte('c');
+        try w.writeInt(u32, im.id, .little);
+        try w.writeByte(@intFromBool(repl));
+        try writePoint(&w, clipr.min);
+        try writePoint(&w, clipr.max);
+        try im.display.writeDraw(w.buffered());
+        im.repl = repl;
+        im.clipr = clipr;
+    }
+
+    // Negative widths put the border outside the rectangle. Keep the
+    // pattern anchored to the original corner even when drawing outside.
+    pub fn border(im: Image, rect: draw.Rectangle, width: i32, src: ?Image, sp: draw.Point, op: mem.Op) !void {
+        if (width == std.math.minInt(i32)) return error.TooLarge;
+        const r = draw.insetrect(rect, @min(width, 0));
+        const n: i32 = @intCast(@abs(width));
+        const a = r.min;
+        const b = r.max;
+        const edges = [_]draw.Rectangle{
+            draw.Rect(a.x, a.y, b.x, a.y + n),
+            draw.Rect(a.x, b.y - n, b.x, b.y),
+            draw.Rect(a.x, a.y + n, a.x + n, b.y - n),
+            draw.Rect(b.x - n, a.y + n, b.x, b.y - n),
+        };
+        for (edges) |edge| {
+            const at = draw.addpt(sp, draw.subpt(edge.min, rect.min));
+            try im.genDraw(edge, src, at, null, at, op);
+        }
+    }
+
     pub fn origin(im: *Image, logical: draw.Point, physical: draw.Point) !void {
         var buf: [22]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
