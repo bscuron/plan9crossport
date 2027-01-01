@@ -51,3 +51,15 @@ with tempfile.TemporaryDirectory() as tmp:
     check(b"", ".")
     check(b"", "-ms")
     check(b"", "-mm")
+
+    for spec in ("s l", "^ l", "lS,s l", "l\ns", "l. bad", "", "lp42",
+                 "lf(abc)", "l?", "x l", "box;\n^ l", "center; s l",
+                 "CENTER,linesize(3),junk;\nl", "Box;\nl", "centre;\nl",
+                 "boxx;\nl", "l'", "box;\nl? r"):
+        check(b"prefix\n" + table(spec, b"x\ty"))
+    check(table("tab (;);\nl r", b"foo;bar"))
+    check(table("TAB (:), LINESIZE (3); l r", b"foo:bar"))
+    check(table("l r, l r", b"foo\tbar\n.T&\n? l.\nmore\ttext"))
+    check(b".TS\nl.\nT{\nalpha\nbeta\n.TE\n")
+    check(b".TS\nl.\nT{\nalpha\n")
+    check(b".TS\nl l.\na\tT{\nline\n")

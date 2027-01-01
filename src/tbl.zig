@@ -142,7 +142,16 @@ const Row = struct {
     }
 };
 const Column = struct { minimum: Str = "", even: bool = false, left: Str, mid: Str, right: Str, used: bool = false, left_used: bool = false, right_used: bool = false, doubled: bool = false, bar: bool = false, gap: usize };
+const Diagnostic = struct {
+    file: Str,
+    line: usize = 0,
+    message: Str = "",
+};
+
 const Table = struct {
+    diagnostic: ?*Diagnostic = null,
+    terminal_output: bool = false,
+    spec_count: usize = 0,
     a: Allocator,
     out: *Io.Writer,
     delim: Str = "",
@@ -162,34 +171,49 @@ const Table = struct {
     cols: []Column = &.{},
     rules: usize = 0,
     blocks: usize = 0,
-    warnings: std.ArrayList(u8) = .empty,
-    fn options(t: *Table, s: Str) void {
+    fn fail(t: *Table, message: Str) error{BadFormat} {
+        if (t.diagnostic) |d| d.message = message;
+        return error.BadFormat;
+    }
+    fn options(t: *Table, s: Str) !Str {
         var rest = s;
         while (rest.len != 0) {
-            rest = std.mem.trimStart(u8, rest, " ,\t");
-            if (rest.len == 0) break;
-            const end = std.mem.findAny(u8, rest, " ,\t(") orelse rest.len;
-            const name = rest[0..end];
-            rest = rest[end..];
+            if (rest[0] == ';') return rest[1..];
+            if (!std.ascii.isAlphabetic(rest[0])) {
+                rest = rest[1..];
+                continue;
+            }
+            const name = for ([_]Str{ "expand", "center", "box", "allbox", "doublebox", "frame", "doubleframe", "tab", "linesize", "delim" }) |option| {
+                if (rest.len < option.len) continue;
+                const candidate = rest[0..option.len];
+                if (!std.ascii.eqlIgnoreCase(candidate, option)) continue;
+                if (!eq(candidate, option)) for (candidate) |c| {
+                    if (!std.ascii.isUpper(c)) return t.fail("Illegal option");
+                };
+                break option;
+            } else return t.fail("Illegal option");
+            rest = rest[name.len..];
+            if (rest.len > 0 and std.ascii.isAlphabetic(rest[0])) return t.fail("Misspelled global option");
+            rest = std.mem.trimStart(u8, rest, " ");
             var arg: Str = "";
             if (starts(rest, "(")) {
-                const stop = std.mem.findScalar(u8, rest, ')') orelse break;
+                const stop = std.mem.findScalar(u8, rest, ')') orelse return t.fail("Illegal option");
                 arg = rest[1..stop];
                 rest = rest[stop + 1 ..];
             }
-            const matches = std.ascii.eqlIgnoreCase;
-            if (matches(name, "center") or matches(name, "centre")) t.center = true;
-            if (matches(name, "expand")) t.expand = true;
-            if (matches(name, "allbox")) t.all = true;
-            if (matches(name, "doublebox") or matches(name, "doubleframe")) {
-                t.doublebox = true;
-                t.box = true;
+            if (eq(name, "center")) t.center = true;
+            if (eq(name, "expand")) t.expand = true;
+            if (eq(name, "allbox")) t.all = true;
+            if (eq(name, "doublebox") or eq(name, "doubleframe")) t.doublebox = true;
+            if (eq(name, "box") or eq(name, "frame") or t.all or t.doublebox) t.box = true;
+            if (eq(name, "tab")) t.tab = if (arg.len != 0) arg[0] else 1;
+            if (eq(name, "delim")) t.delim = arg;
+            if (eq(name, "linesize")) {
+                t.linesize = arg;
+                if (!t.terminal_output) try t.out.print(".nr 33 {s}\n", .{arg});
             }
-            if (matches(name, "box") or matches(name, "frame") or t.all) t.box = true;
-            if (matches(name, "tab") and arg.len != 0) t.tab = arg[0];
-            if (matches(name, "delim")) t.delim = arg;
-            if (matches(name, "linesize")) t.linesize = arg;
         }
+        return t.fail("Illegal option");
     }
     fn format(t: *Table, s: Str) !void {
         var cols: std.ArrayList(Format) = .empty;
@@ -199,19 +223,30 @@ const Table = struct {
             const c = std.ascii.toLower(s[i]);
             if (any("lrcnas^_-=", c)) {
                 if (c == 's') {
-                    if (cols.items.len == 0) return error.BadFormat;
+                    if (cols.items.len == 0) return t.fail("first column can not be S-type");
                     const prev = &cols.items[cols.items.len - 1];
                     if (any("na", prev.kind)) {
-                        try t.warnings.append(t.a, prev.kind);
+                        if (!t.terminal_output) try t.out.print(".tm warning: can't span {c}-type cols, changed to {c}\n", .{ prev.kind, if (prev.kind == 'n') @as(u8, 'c') else 'l' });
                         prev.kind = if (prev.kind == 'n') 'c' else 'l';
                     }
                 }
+                if (c == '^' and t.spec_count == 0) return t.fail("first row can not contain vertical span");
                 try cols.append(t.a, .{ .kind = c, .bar = bar });
                 bar = false;
                 continue;
             }
             if (c == '|') {
                 bar = true;
+                continue;
+            }
+            if (c == '.') return t.fail("dot not last character on format line");
+            if (c == ' ' or c == t.tab) continue;
+            if (!any("tdbiefzupvw0123456789", c)) {
+                if (cols.items.len == 0) return t.fail(try std.fmt.allocPrint(t.a, "bad table specification character {c}", .{s[i]}));
+                if (t.diagnostic) |d| {
+                    const q: u8 = if (c == '\'') '"' else '\'';
+                    std.debug.print("\n{s}:{d}: warning: unrecognized column modifier character {c}{c}{c}\n", .{ d.file, d.line, q, s[i], q });
+                }
                 continue;
             }
             if (cols.items.len == 0) continue;
@@ -225,7 +260,8 @@ const Table = struct {
                 if (start < s.len and any("+-", s[start])) i += 1;
                 while (i + 1 < s.len and std.ascii.isDigit(s[i + 1])) i += 1;
                 const val = s[start .. i + 1];
-                if (val.len > 4) return error.BadFormat;
+                if (val.len > 4) return t.fail(if (c == 'p') "point size too large" else "vertical spacing value too large");
+                if (c == 'p' and @import("strtol.zig").atoi(val) > 36) return t.fail("point size unreasonable");
                 if (c == 'p') f.size = val else f.leading = val;
                 continue;
             }
@@ -245,7 +281,8 @@ const Table = struct {
             if (c == 'f' and i + 1 < s.len) {
                 i += 1;
                 if (s[i] == '(') {
-                    const end = std.mem.findScalar(u8, s[i..], ')') orelse return error.BadFormat;
+                    const end = std.mem.findScalar(u8, s[i..], ')') orelse return t.fail("Nonterminated font name");
+                    if (end > 3) return t.fail("Nonterminated font name");
                     f.font = s[i + 1 .. i + end];
                     i += end;
                 } else {
@@ -260,7 +297,12 @@ const Table = struct {
                 f.gap = try std.fmt.parseInt(u16, s[begin .. i + 1], 10);
             }
         }
-        if (cols.items.len == 0) return;
+        if (cols.items.len == 0) {
+            if (t.spec_count == 0) return t.fail("no specification");
+            return;
+        }
+        t.spec_count += 1;
+        if (t.spec_count >= 44) return t.fail("too many lines in specification");
         if (t.cols.len == 0) {
             // findcol reserves registers before parsing modifiers, including
             // a minus sign in a relative point size as a column.
@@ -308,7 +350,7 @@ const Table = struct {
         index.* += 1;
         const cells = try t.a.alloc(Cell, t.cols.len);
         var parts = std.mem.splitScalar(u8, s, t.tab);
-        for (cells, formats, t.cols) |*cell, f, *col| {
+        for (cells, formats, t.cols, 0..) |*cell, f, *col, i| {
             const part = if (f.kind == 's') "" else parts.next() orelse "";
             cell.* = .{ .text = part, .fmt = f };
             if (eq(part, "T{")) {
@@ -316,8 +358,15 @@ const Table = struct {
                 cell.block = diversions[t.blocks];
                 t.blocks += 1;
                 col.used = true;
+                if (t.diagnostic) |d| d.line = line.* + 1;
+                if (!t.terminal_output) {
+                    var span: usize = 1;
+                    while (i + span < formats.len and formats[i + span].kind == 's') span += 1;
+                    try t.startCapture(cell.*, i, span);
+                }
                 const start = lines.index orelse return error.UnclosedBlock;
                 while (lines.next()) |body| {
+                    if (lines.index == null) return error.UnclosedBlock;
                     line.* += 1;
                     if (eq(body, "T}") or (body.len >= 3 and starts(body, "T}") and body[2] == t.tab)) {
                         const end = (lines.index orelse lines.buffer.len + 1) - 1 - body.len;
@@ -325,7 +374,9 @@ const Table = struct {
                         parts = std.mem.splitScalar(u8, if (body.len > 2) body[3..] else "", t.tab);
                         break;
                     }
+                    if (!t.terminal_output) try t.out.print("{s}\n", .{body});
                 } else return error.UnclosedBlock;
+                if (!t.terminal_output) try t.endCapture(cell.*);
                 continue;
             }
             if (f.kind == 'n' or f.kind == 'a') {
@@ -490,35 +541,31 @@ const Table = struct {
         }
         try out.writeAll(".fi\n");
     }
-    fn capture(t: *Table) !void {
+    fn startCapture(t: *Table, cell: Cell, i: usize, span: usize) !void {
         const out = t.out;
-        try out.writeAll(".nr 34 \\n(.lu\n");
-        for (t.rows.items) |row| {
-            for (row.cells, 0..) |cell, i| {
-                if (cell.block == 0) continue;
-                const col = t.cols[i];
-                const name = cell.block;
-                try out.print(".eo\n.am {s}\n.br\n.di {c}+\n.35\n", .{ col.right, name });
-                if (cell.fmt.font.len > 0) try out.print(".nr 31 \\n(.f\n.ft {s}\n", .{cell.fmt.font});
-                try out.writeAll(".ft \\n(.f\n");
-                if (cell.fmt.size.len != 0 or cell.fmt.leading.len != 0) {
-                    try out.writeAll(".nr 39 \\n(.v\n");
-                    if (cell.fmt.size.len != 0) try out.print(".ps {s}\n", .{cell.fmt.size});
-                    try out.print(".vs {s}\n.if \\n(39u>\\n(.vu .sp \\n(39u-\\n(.vu\n", .{if (cell.fmt.leading.len != 0) cell.fmt.leading else "\\n(.s+2"});
-                }
-                var last = i;
-                while (row.continues(last)) last += 1;
-                if (col.minimum.len != 0) try out.print(".ll {s}n\n", .{col.minimum}) else try out.print(".ll \\n(34u*{d}u/{d}u\n", .{ last - i + 1, t.cols.len + 1 });
-                try out.print(".if \\n(.l<\\n({s} .ll \\n({s}u\n", .{ col.right, col.right });
-                if (cell.fmt.kind == 'a') try out.writeAll(".ll -2n\n");
-                try out.writeAll(".in 0\n");
-                try out.writeAll(cell.text);
-                if (cell.fmt.font.len > 0) try out.writeAll(".ft \\n(31\n");
-                if (cell.fmt.size.len != 0) try out.writeAll(".br\n.ps\n.vs\n");
-                try out.print(".br\n.di\n.nr {c}| \\n(dn\n.nr {c}- \\n(dl\n..\n.ec \\\n", .{ name, name });
-            }
+        if (t.blocks == 1) try out.writeAll(".nr 34 \\n(.lu\n");
+        const col = t.cols[i];
+        const name = cell.block;
+        try out.print(".eo\n.am {s}\n.br\n.di {c}+\n.35\n", .{ col.right, name });
+        if (cell.fmt.font.len > 0) try out.print(".nr 31 \\n(.f\n.ft {s}\n", .{cell.fmt.font});
+        try out.writeAll(".ft \\n(.f\n");
+        if (cell.fmt.size.len != 0 or cell.fmt.leading.len != 0) {
+            try out.writeAll(".nr 39 \\n(.v\n");
+            if (cell.fmt.size.len != 0) try out.print(".ps {s}\n", .{cell.fmt.size});
+            try out.print(".vs {s}\n.if \\n(39u>\\n(.vu .sp \\n(39u-\\n(.vu\n", .{if (cell.fmt.leading.len != 0) cell.fmt.leading else "\\n(.s+2"});
         }
-        try out.writeAll(untext);
+        if (col.minimum.len != 0) try out.print(".ll {s}n\n", .{col.minimum}) else try out.print(".ll \\n(34u*{d}u/{d}u\n", .{ span, t.cols.len + 1 });
+        try out.print(".if \\n(.l<\\n({s} .ll \\n({s}u\n", .{ col.right, col.right });
+        if (cell.fmt.kind == 'a') try out.writeAll(".ll -2n\n");
+        try out.writeAll(".in 0\n");
+    }
+
+    fn endCapture(t: *Table, cell: Cell) !void {
+        const out = t.out;
+        const name = cell.block;
+        if (cell.fmt.font.len > 0) try out.writeAll(".ft \\n(31\n");
+        if (cell.fmt.size.len != 0) try out.writeAll(".br\n.ps\n.vs\n");
+        try out.print(".br\n.di\n.nr {c}| \\n(dn\n.nr {c}- \\n(dl\n..\n.ec \\\n", .{ name, name });
     }
 
     fn placeBlocks(t: *Table, row: Row) !void {
@@ -574,13 +621,7 @@ const Table = struct {
 
     fn widths(t: *Table) !void {
         const out = t.out;
-        try out.writeAll(prologue);
-        if (t.linesize.len != 0) try out.print(".nr 33 {s}\n", .{t.linesize});
-        for (t.warnings.items) |kind| try out.print(".tm warning: can't span {c}-type cols, changed to {c}\n", .{ kind, if (kind == 'n') @as(u8, 'c') else 'l' });
-        try out.writeAll(".rm");
-        for (t.cols) |col| try out.print(" {s}", .{col.right});
-        try out.writeByte('\n');
-        if (t.blocks > 0) try t.capture();
+        if (t.blocks > 0) try out.writeAll(untext);
         try t.spans(false);
         try t.chooseFields();
         var sep: usize = 0;
@@ -858,28 +899,28 @@ pub fn terminalManual(a: Allocator, input: Str) !Str {
 const Config = struct {
     terminal: bool = false,
     whole_lines: bool = false,
-    error_line: ?*usize = null,
+    diagnostic: ?*Diagnostic = null,
 };
 
 fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) !void {
     const terminal = config.terminal;
     var lines = std.mem.splitScalar(u8, input, '\n');
     var line: usize = 0;
-    errdefer if (config.error_line) |n| {
-        n.* = line;
-    };
     while (lines.next()) |s| {
         if (s.len == 0 and lines.index == null) break;
         line += 1;
         if (!terminal or !starts(s, ".TS")) try out.print("{s}\n", .{s});
         if (!starts(s, ".TS")) continue;
         const start = line;
-        var t = Table{ .a = a, .out = out, .whole_lines = config.whole_lines };
+        if (!terminal) try out.writeAll(prologue);
+        var t = Table{ .a = a, .out = out, .whole_lines = config.whole_lines, .terminal_output = terminal, .diagnostic = config.diagnostic };
         var specs = true;
+        var first_spec = true;
         var row: usize = 0;
         while (lines.next()) |raw| {
             line += 1;
             var text = raw;
+            if (config.diagnostic) |d| d.line = line + 1;
             if (starts(text, ".TE")) {
                 if (terminal) try t.terminal() else try t.emit(file, start, line, text);
                 break;
@@ -892,10 +933,9 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                 continue;
             }
             if (specs) {
-                if (line == start + 1) if (std.mem.findScalar(u8, text, ';')) |semi| {
-                    t.options(text[0..semi]);
-                    text = text[semi + 1 ..];
-                };
+                if (line == start + 1 and any(text, ';')) text = try t.options(text);
+                // getcomm pushes the specification back, including its newline.
+                if (config.diagnostic) |d| d.line = line;
                 text = std.mem.trim(u8, text, " \t");
                 if (text.len == 0) continue;
                 if (text[text.len - 1] == '.') {
@@ -904,6 +944,12 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                 }
                 var forms = std.mem.splitScalar(u8, text, ',');
                 while (forms.next()) |f| try t.format(f);
+                if (!specs and first_spec and !terminal) {
+                    first_spec = false;
+                    try out.writeAll(".rm");
+                    for (t.cols) |col| try out.print(" {s}", .{col.right});
+                    try out.writeByte('\n');
+                }
             } else try t.add(text, &row, &lines, &line);
         } else return error.MissingTableEnd;
     }
@@ -932,13 +978,17 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             },
         };
         const file = if (argv.len == 0) "Input" else path;
-        var line: usize = 0;
-        format(a, input, file, out, .{ .whole_lines = whole_lines, .error_line = &line }) catch |err| switch (err) {
-            error.NoFieldCharacters => {
-                std.debug.print("\n{s}:{d}: couldn't find characters to use for delimiters\ntbl quits\n", .{ file, line + 1 });
-                return 1;
-            },
-            else => return err,
+        var diagnostic = Diagnostic{ .file = file };
+        format(a, input, file, out, .{ .whole_lines = whole_lines, .diagnostic = &diagnostic }) catch |err| {
+            const message = switch (err) {
+                error.UnclosedBlock => "missing closing T}",
+                error.TooManyBlocks => "Too many text block diversions",
+                error.NoFieldCharacters => "couldn't find characters to use for delimiters",
+                error.BadFormat => if (diagnostic.message.len != 0) diagnostic.message else return err,
+                else => return err,
+            };
+            std.debug.print("\n{s}:{d}: {s}\ntbl quits\n", .{ file, diagnostic.line, message });
+            return 1;
         };
     }
     return 0;
