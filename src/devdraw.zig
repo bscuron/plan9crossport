@@ -92,6 +92,7 @@ pub const Device = struct {
     info_id: ?u32 = 0,
     display: ?Display = null,
     dpi: i32 = 100,
+    placement: @import("xwindow.zig").Placement = .{},
 
     replacement: ?Image = null,
     flush: bool = false,
@@ -198,9 +199,13 @@ pub const Device = struct {
         d.snarf.deinit(d.a);
     }
     pub fn initScreen(d: *Device, size: Str) !void {
+        return d.initLabeledScreen(size, "");
+    }
+    fn initLabeledScreen(d: *Device, size: Str, title: Str) !void {
         if (d.images.contains(0)) return error.AlreadyInitialized;
         var width: i32 = 800;
         var height: i32 = 600;
+        if (size.len != 0) d.placement.mode = .explicit;
         var sizes = std.mem.tokenizeAny(u8, size, "xX, +-");
         if (sizes.next()) |s| width = std.fmt.parseInt(u16, s, 10) catch 800;
         if (sizes.next()) |s| height = std.fmt.parseInt(u16, s, 10) catch 600;
@@ -208,7 +213,8 @@ pub const Device = struct {
         if (size.len == 0 and @import("builtin").os.tag != .windows) {
             if (d.display) |host| {
                 if (std.mem.eql(u8, host.env.get("PLAN9_DISPLAY") orelse "", "x11")) {
-                    const defaults = try @import("window.zig").xDefaults(host.io, d.a, host.env);
+                    const defaults = try @import("window.zig").xDefaults(host.io, d.a, host.env, title);
+                    d.placement = defaults.placement;
                     width = defaults.size.w;
                     height = defaults.size.h;
                     d.dpi = defaults.dpi orelse 100;
@@ -745,8 +751,7 @@ pub const Device = struct {
         switch (kind) {
             14 => {
                 const size = try string(&r);
-                _ = try string(&r);
-                try d.initScreen(size);
+                try d.initLabeledScreen(size, try string(&r));
             },
             16 => try putString(out, try d.snarf.read(d.a)),
             18 => try d.snarf.write(d.a, try string(&r)),
@@ -964,7 +969,11 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 _ = try string(&fields);
                 const title = try string(&fields);
                 const r = (try device.image(0)).r;
-                try window.openResizable(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
+                if (@hasDecl(Window, "openDevdraw")) {
+                    try window.openDevdraw(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y), device.placement);
+                } else {
+                    try window.openResizable(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
+                }
                 active = true;
                 try window.enableDevdrawKeys();
                 device.snarf.attach(display.?.io, display.?.env, &window);

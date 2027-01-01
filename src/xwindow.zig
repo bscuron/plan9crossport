@@ -75,16 +75,24 @@ fn authorization(io: Io, a: Alloc, env: *const Env, display: Str) !Str {
     return "";
 }
 pub fn open(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16) !void {
-    return w.create(io, gpa, env, title, width, height, true, null);
+    return w.create(io, gpa, env, title, width, height, true, null, null);
 }
 pub const openResizable = open;
+pub const Placement = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    mode: enum { automatic, geometry, explicit } = .automatic,
+};
+pub fn openDevdraw(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, placement: Placement) !void {
+    return w.create(io, gpa, env, title, width, height, true, null, placement);
+}
 pub fn openHidden(w: *Window, io: Io, gpa: Alloc, env: *const Env) !void {
-    return w.create(io, gpa, env, "", 1, 1, false, null);
+    return w.create(io, gpa, env, "", 1, 1, false, null, null);
 }
 pub fn openScreen(w: *Window, io: Io, gpa: Alloc, env: *const Env, screen: u8) !void {
-    return w.create(io, gpa, env, "", 1, 1, false, screen);
+    return w.create(io, gpa, env, "", 1, 1, false, screen, null);
 }
-fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, visible: bool, requested: ?u8) !void {
+fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u16, height: u16, visible: bool, requested: ?u8, placement: ?Placement) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -203,7 +211,8 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     // reply cannot consume pending mouse or keyboard input.
     w.hold_atom = if (std.mem.eql(u8, title, "9term")) try (@import("xclient.zig").Query{ .w = w, .a = a }).intern("_9WM_HOLD_MODE") else 0;
     // Copy the root visual, select key, button, motion, expose and structure events.
-    try w.request(1, 0, &.{ w.id, u32le(root), 0, @as(u32, width) | (@as(u32, height) << 16), 1 << 16, 0, 1 << 11, 0x2804d }, "");
+    const position = if (placement) |p| (@as(u32, @bitCast(p.x)) & 0xffff) | (@as(u32, @bitCast(p.y)) << 16) else 0;
+    try w.request(1, 0, &.{ w.id, u32le(root), position, @as(u32, width) | (@as(u32, height) << 16), 1 << 16, 0, 1 << 11, 0x2804d }, "");
     try w.request(55, 0, &.{ w.id + 1, w.id, 0 }, "");
     // devdraw uses the initial label as argv[0] and both parts of
     // WM_CLASS. Later title changes leave these properties untouched.
@@ -212,6 +221,26 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     try w.request(18, 0, &.{ w.id, 34, 31, 8, @intCast(name.len + 1) }, class[0 .. name.len + 1]);
     try w.request(18, 0, &.{ w.id, 67, 31, 8, @intCast(class.len) }, class);
     try w.label(title);
+    if (placement) |p| {
+        // xattach only sets USPosition for a complete geometry resource.
+        var hints: [18]u32 = @splat(0);
+        hints[0] = 1 << 5; // PMaxSize
+        if (p.mode == .automatic) {
+            hints[0] |= 1 << 3; // PSize
+        } else {
+            hints[0] |= 2; // USSize
+            hints[3] = width;
+            hints[4] = height;
+            if (p.mode == .geometry) {
+                hints[0] |= 1; // USPosition
+                hints[1] = @bitCast(p.x);
+                hints[2] = @bitCast(p.y);
+            }
+        }
+        hints[7] = w.root_width;
+        hints[8] = w.root_height;
+        try w.request(18, 0, &([_]u32{ w.id, 40, 41, 32, hints.len } ++ hints), "");
+    }
     try w.request(8, 0, &.{w.id}, "");
     try out.flush();
 }

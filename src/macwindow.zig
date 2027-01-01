@@ -16,6 +16,11 @@ pub const Window = union(enum) {
     pub fn openResizable(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
         return w.create(io, a, env, title, width, height, true);
     }
+    pub fn openDevdraw(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16, placement: X.Placement) !void {
+        if (!std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11")) return w.openResizable(io, a, env, title, width, height);
+        w.* = .{ .x11 = undefined };
+        try w.x11.openDevdraw(io, a, env, title, width, height, placement);
+    }
     pub fn requestResize(w: *Window, width: u16, height: u16) !void {
         switch (w.*) {
             inline else => |*win| try win.requestResize(width, height),
