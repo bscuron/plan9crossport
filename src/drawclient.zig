@@ -1,4 +1,4 @@
-// Synchronous wsystype client over the devdraw stdin/stdout transport.
+// Tagged wsystype client over the devdraw stdin/stdout transport.
 // A reply remains borrowed until the next request on this connection.
 const std = @import("std");
 const draw = @import("draw.zig");
@@ -13,6 +13,9 @@ a: Alloc,
 child: std.process.Child,
 response: std.ArrayList(u8) = .empty,
 tag: u8 = 0,
+pending: std.EnumSet(Input) = .empty,
+ready: [2]Completion = undefined,
+ready_count: usize = 0,
 image_id: u32 = 0,
 screen_id: u32 = 0,
 constants: [2]?Image = .{ null, null },
@@ -37,26 +40,104 @@ fn putString(out: *Io.Writer, s: Str) !void {
     try out.writeInt(u32, std.math.cast(u32, s.len) orelse return error.TooLarge, .big);
     try out.writeAll(s);
 }
-pub fn request(d: *Display, kind: u8, body: Str) !Str {
+// One owner drives the connection. Mouse and keyboard reads can each be
+// outstanding while it issues draw requests. Reserve their tags so a
+// long-running read cannot collide with a wrapped request counter.
+pub const Input = enum(u8) {
+    mouse = 254,
+    key = 253,
+
+    fn kind(input: Input) u8 {
+        return switch (input) {
+            .mouse => 2,
+            .key => 32,
+        };
+    }
+};
+pub const Event = union(Input) { mouse: Mouse, key: u32 };
+const Completion = struct { input: Input, result: error{ServerError}!Event };
+
+fn send(d: *Display, tag: u8, kind: u8, body: Str) !void {
     if (body.len > 32 * 1024 * 1024 - 6) return error.TooLarge;
-    d.tag = if (d.tag == 254) 1 else d.tag + 1;
     var header: [6]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], @intCast(6 + body.len), .big);
-    header[4] = d.tag;
+    header[4] = tag;
     header[5] = kind;
     const input = d.child.stdin.?;
     try input.writeStreamingAll(d.io, &header);
     try input.writeStreamingAll(d.io, body);
-    var buf: [4096]u8 = undefined;
-    var output = d.child.stdout.?.readerStreaming(d.io, &buf);
+}
+
+// Consume exactly one frame. A buffered reader local to this function
+// could read ahead into the following reply and lose it on return.
+fn receive(d: *Display, waiting: ?u8) !bool {
+    var output = d.child.stdout.?.readerStreaming(d.io, &.{});
+    var header: [6]u8 = undefined;
     try output.interface.readSliceAll(&header);
     const len = std.mem.readInt(u32, header[0..4], .big);
-    if (len < 6 or len > 32 * 1024 * 1024 or header[4] != d.tag) return error.BadReply;
+    if (len < 6 or len > 32 * 1024 * 1024) return error.BadReply;
     try d.response.resize(d.a, len - 6);
-    try output.interface.readSliceAll(d.response.items);
-    if (header[5] == 1) return error.ServerError;
-    if (header[5] != kind +% 1) return error.BadReply;
+    const reply = d.response.items;
+    try output.interface.readSliceAll(reply);
+    const code = header[5];
+    if (waiting) |kind| {
+        if (header[4] == d.tag) {
+            if (code == 1) return error.ServerError;
+            if (code != kind +% 1) return error.BadReply;
+            return true;
+        }
+    }
+    const input: Input = switch (header[4]) {
+        @backingInt(Input.mouse) => .mouse,
+        @backingInt(Input.key) => .key,
+        else => return error.BadReply,
+    };
+    if (!d.pending.contains(input) or d.ready_count == d.ready.len) return error.BadReply;
+    if (code != 1 and code != input.kind() + 1) return error.BadReply;
+    const result: error{ServerError}!Event = if (code == 1) error.ServerError else switch (input) {
+        .mouse => .{ .mouse = try decodeMouse(reply) },
+        .key => .{ .key = try decodeKey(reply) },
+    };
+    d.pending.remove(input);
+    d.ready[d.ready_count] = .{ .input = input, .result = result };
+    d.ready_count += 1;
+    return false;
+}
+
+pub fn request(d: *Display, kind: u8, body: Str) !Str {
+    d.tag = if (d.tag == 252) 1 else d.tag + 1;
+    try d.send(d.tag, kind, body);
+    while (!try d.receive(kind)) {}
     return d.response.items;
+}
+
+// Idempotent until the reply is consumed, including replies already
+// received during another request.
+pub fn watch(d: *Display, input: Input) !void {
+    if (d.pending.contains(input)) return;
+    for (d.ready[0..d.ready_count]) |item| if (item.input == input) return;
+    try d.send(@backingInt(input), input.kind(), "");
+    d.pending.insert(input);
+}
+
+fn waitInput(d: *Display, wanted: ?Input) !Event {
+    while (true) {
+        for (d.ready[0..d.ready_count], 0..) |item, i| {
+            if (wanted != null and wanted.? != item.input) continue;
+            d.ready_count -= 1;
+            if (i < d.ready_count) d.ready[i] = d.ready[d.ready_count];
+            return item.result;
+        }
+        if (d.pending.count() == 0) return error.NoPendingInput;
+        _ = try d.receive(null);
+    }
+}
+
+// Read whichever device replies first, preserving wire order.
+pub fn nextEvent(d: *Display) !Event {
+    try d.watch(.mouse);
+    try d.watch(.key);
+    return d.waitInput(null);
 }
 fn sendData(d: *Display, kind: u8, s: Str) !Str {
     var buf = Io.Writer.Allocating.init(d.a);
@@ -123,7 +204,10 @@ pub fn unloadImage(d: *Display, id: u32, im: mem.Image) !void {
     try d.transfer(id, im, false);
 }
 pub fn key(d: *Display) !u32 {
-    const reply = try d.request(32, "");
+    try d.watch(.key);
+    return (try d.waitInput(.key)).key;
+}
+fn decodeKey(reply: Str) !u32 {
     if (reply.len != 4) return error.BadReply;
     return std.mem.readInt(u32, reply[0..4], .big);
 }
@@ -145,7 +229,8 @@ pub fn resize(d: *Display, rect: draw.Rectangle) !void {
 }
 pub const Mouse = struct { xy: draw.Point, buttons: u32, time: u32, resized: bool };
 pub fn mouse(d: *Display) !Mouse {
-    return decodeMouse(try d.request(2, ""));
+    try d.watch(.mouse);
+    return (try d.waitInput(.mouse)).mouse;
 }
 fn decodeMouse(reply: Str) !Mouse {
     if (reply.len != 17) return error.BadReply;

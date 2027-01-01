@@ -323,3 +323,51 @@ fn checkText(d: *Display) !void {
     try ink.free();
     try bg.free();
 }
+
+test "input multiplexing keeps device errors and resize replies across tag wrap" {
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const exe = if (@import("builtin").os.tag == .windows) "zig-out/bin/9.exe" else "zig-out/bin/9";
+    var d = try Display.open(t.io, t.allocator, &.{ exe, "devdraw" }, &env, "32x24", "tag wrap");
+    defer d.close();
+    try d.writeDraw("J");
+    try d.watch(.mouse);
+    try d.watch(.mouse);
+    // Headless devdraw has no keyboard. Its error belongs to the key
+    // reader even if a drawing request consumes the reply first.
+    try d.watch(.key);
+    for (0..255) |_| try d.flush();
+    try d.resize(draw.Rect(0, 0, 48, 32));
+    try d.flush();
+    try t.expect((try d.mouse()).resized);
+    try t.expectError(error.ServerError, d.key());
+    try d.watch(.key);
+    try d.resize(draw.Rect(0, 0, 50, 34));
+    try t.expectError(error.ServerError, d.nextEvent());
+    const event = try d.nextEvent();
+    try t.expect(event == .mouse and event.mouse.resized);
+}
+
+test "input multiplexing on isolated X11" {
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    const server = env.get("P9_TEST_INPUT_SERVER") orelse return error.SkipZigTest;
+    var d = try Display.open(t.io, t.allocator, &.{server}, &env, "180x150", "multiplex");
+    defer d.close();
+    _ = try d.screenImage();
+    try d.top();
+    try d.watch(.mouse);
+    try d.watch(.key);
+    try d.resize(draw.Rect(0, 0, 200, 180));
+    for (0..255) |_| try d.flush();
+    try t.expect((try d.mouse()).resized);
+    try d.watch(.mouse);
+    try std.Io.File.stdout().writeStreamingAll(t.io, "ready\n");
+    const e = try d.nextEvent();
+    try t.expect(e == .key);
+    try t.expectEqual(@as(u32, '🚀'), e.key);
+    try d.resize(draw.Rect(0, 0, 210, 190));
+    try d.flush();
+    try t.expectEqual(@as(u32, 'z'), try d.key());
+    try t.expect((try d.mouse()).resized);
+}
