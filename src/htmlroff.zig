@@ -10,9 +10,19 @@ fn inches(n: i64) f64 {
     return @as(f64, @floatFromInt(n)) / 720.0;
 }
 fn special(s: Str) u21 {
-    const codes = [_]Str{ "em", "en", "bu", "lq", "rq", "aa", "co", "mi", "pl", "eq", "ul", "mu", "di", "<-", "->", "<=", ">=", "*a", "*b", "*g", "*p", "*S", "*D" };
-    const chars = [_]u21{ '—', '–', '∙', '“', '”', '´', '©', '−', '+', '=', '_', '×', '÷', '←', '→', '≤', '≥', 'α', 'β', 'γ', 'π', 'Σ', 'Δ' };
-    for (codes, chars) |key, c| if (eq(key, s)) return c;
+    // htmlroff/char.c installs these before reading devutf. In
+    // particular mi is the minus sign, not the map's micro sign.
+    if (eq(s, "em")) return '—';
+    if (eq(s, "en")) return '–';
+    if (eq(s, "fm")) return '′';
+    if (eq(s, "mi")) return '−';
+    if (eq(s, "pl")) return '+';
+    if (eq(s, "eq")) return '=';
+    var fields = std.mem.tokenizeAny(u8, @embedFile("troff/font/devutf/utfmap"), "\n\t");
+    while (fields.next()) |glyph| {
+        const name = fields.next() orelse break;
+        if (eq(s, name)) return utf.decode(glyph).?.value;
+    }
     return 0xfffd;
 }
 pub const Renderer = struct {
@@ -37,9 +47,12 @@ pub const Renderer = struct {
     }
     fn style(r: *Renderer, f: anytype) !void {
         if (r.face == f.style.face and r.size == f.style.size) return;
+        try r.changeFont(f.style.face, f.style.size);
+    }
+    fn changeFont(r: *Renderer, face: usize, size: i64) !void {
         try r.closeSpan();
-        r.face = f.style.face;
-        r.size = f.style.size;
+        r.face = face;
+        r.size = size;
         r.span = true;
         r.styled = true;
         try r.out.print("<span style=\"font-size: {d}pt\">", .{r.size});
@@ -82,6 +95,14 @@ pub const Renderer = struct {
             '>' => return r.out.writeAll("&gt;"),
             else => {},
         }
+        if (c == '′') {
+            try r.out.writeAll("<sup>");
+            try r.encoded(c);
+            return r.out.writeAll("</sup>");
+        }
+        try r.encoded(c);
+    }
+    fn encoded(r: *Renderer, c: u21) !void {
         if (c < 128 or r.unicode) return utf.write(r.out, c);
         for (@import("tcsdata.zig").entities) |entity| if (entity[1] == c and entity[0][0] != '_') return r.out.print("&{s};", .{entity[0]});
         try r.out.print("&#{d};", .{c});
@@ -118,7 +139,13 @@ pub const Renderer = struct {
                     '(' => {
                         const n = @min(2, s.len);
                         try r.style(f);
-                        try r.put(special(s[0..n]));
+                        const name = s[0..n];
+                        const roman = eq(name, "pl") or eq(name, "eq") or eq(name, "mi");
+                        // inroman always emits both font changes, even if
+                        // the current font is already Roman.
+                        if (roman) try r.changeFont(1, r.size);
+                        try r.put(special(name));
+                        if (roman) try r.changeFont(f.style.face, f.style.size);
                         s = s[n..];
                     },
                     else => {
@@ -131,7 +158,11 @@ pub const Renderer = struct {
             try r.style(f);
             const c = utf.decode(s).?;
             s = s[c.width..];
-            if (!f.fill and c.value == ' ') try r.put(160) else if (c.value == '\t') {
+            if (c.value == 39) {
+                try r.out.writeAll("&rsquo;");
+            } else if (c.value == 96) {
+                try r.out.writeAll("&lsquo;");
+            } else if (!f.fill and c.value == ' ') try r.put(160) else if (c.value == '\t') {
                 for (0..3) |_| try r.put(160);
             } else try r.put(c.value);
         }
@@ -142,3 +173,12 @@ pub const Renderer = struct {
         try r.out.writeByte('\n');
     }
 };
+
+test "htmlroff devutf symbols and built-in overrides" {
+    const t = std.testing;
+    try t.expectEqual('−', special("mi"));
+    try t.expectEqual('≦', special("<="));
+    try t.expectEqual('Δ', special("*D"));
+    try t.expectEqual('⋯', special("el"));
+    try t.expectEqual(0xfffd, special("aa"));
+}
