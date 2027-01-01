@@ -76,8 +76,9 @@ extern "kernel32" fn DuplicateHandle(win.HANDLE, win.HANDLE, win.HANDLE, *win.HA
 extern "kernel32" fn CloseHandle(win.HANDLE) callconv(.winapi) i32;
 extern "kernel32" fn GetProcessTimes(win.HANDLE, *win.FILETIME, *win.FILETIME, *win.FILETIME, *win.FILETIME) callconv(.winapi) i32;
 
-fn cpuMillis(t: win.FILETIME) u64 {
-    return ((@as(u64, t.dwHighDateTime) << 32) | t.dwLowDateTime) / 10_000;
+fn cpuMillis(t: win.FILETIME, round: bool) u64 {
+    const ticks = (@as(u64, t.dwHighDateTime) << 32) | t.dwLowDateTime;
+    return ticks / 10_000 + @as(u64, @intFromBool(round and ticks % 10_000 >= 5000));
 }
 
 fn launch(io: Io, alloc: std.mem.Allocator, argv: []const []const u8) !std.process.Child {
@@ -121,8 +122,8 @@ pub fn waitUsage(io: Io, child: *std.process.Child, times: *[2]u64, round: bool)
             var kernel: win.FILETIME = undefined;
             var user: win.FILETIME = undefined;
             if (GetProcessTimes(process, &created, &exited, &kernel, &user) != 0) {
-                times[0] = cpuMillis(user);
-                times[1] = cpuMillis(kernel);
+                times[0] = cpuMillis(user, round);
+                times[1] = cpuMillis(kernel, round);
             }
         },
         else => {},
@@ -180,8 +181,10 @@ test "time status and argument truncation" {
 }
 
 test "Windows CPU counters include high word and truncate sub-millisecond ticks" {
-    try std.testing.expectEqual(429497, cpuMillis(.{ .dwHighDateTime = 1, .dwLowDateTime = 2704 }));
-    try std.testing.expectEqual(0, cpuMillis(.{ .dwHighDateTime = 0, .dwLowDateTime = 9999 }));
+    try std.testing.expectEqual(429497, cpuMillis(.{ .dwHighDateTime = 1, .dwLowDateTime = 2704 }, false));
+    try std.testing.expectEqual(0, cpuMillis(.{ .dwHighDateTime = 0, .dwLowDateTime = 9999 }, false));
+    try std.testing.expectEqual(0, cpuMillis(.{ .dwHighDateTime = 0, .dwLowDateTime = 4999 }, true));
+    try std.testing.expectEqual(1, cpuMillis(.{ .dwHighDateTime = 0, .dwLowDateTime = 5000 }, true));
 }
 
 test "time formats a child terminated by SIGPIPE like Plan 9 wait" {

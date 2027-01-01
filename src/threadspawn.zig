@@ -24,6 +24,22 @@ pub const Waitmsg = struct {
         return std.mem.sliceTo(&w.text, 0);
     }
 
+    /// Format the lib9 await record, including the trailing NUL in storage.
+    /// As in strecpy, a short buffer receives a terminated prefix.
+    pub fn awaitRecord(w: *const Waitmsg, buf: []u8) Str {
+        if (buf.len == 0) return buf;
+        var tmp: [192]u8 = undefined;
+        const text = w.msg();
+        const quote: Str = if (text.len == 0 or std.mem.startsWith(u8, text, "signal: ")) "'" else "";
+        const record = std.fmt.bufPrint(&tmp, "{d} {d} {d} {d} {s}{s}{s}", .{
+            w.pid, w.time[0], w.time[1], w.time[2], quote, text, quote,
+        }) catch unreachable;
+        const n = @min(buf.len - 1, record.len);
+        @memcpy(buf[0..n], record[0..n]);
+        buf[n] = 0;
+        return buf[0..n];
+    }
+
     fn status(w: *Waitmsg, term: std.process.Child.Term) void {
         switch (term) {
             .exited => |n| if (n != 0) {
@@ -297,4 +313,19 @@ test "threadspawn shares a duplex pipe across all standard streams and releases 
     var buf: [32]u8 = undefined;
     const n = try fileio.readn(t.io, ends[0], &buf);
     try t.expectEqualStrings(if (windows) "reply\r\n" else "reply\n", buf[0..n]);
+}
+
+test "threadspawn lib9 await records quote success and signal text only" {
+    var msg = Waitmsg{ .pid = 42, .time = .{ 12, 3, 15 } };
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("42 12 3 15 ''", msg.awaitRecord(&buf));
+    msg.status(.{ .exited = 7 });
+    try t.expectEqualStrings("42 12 3 15 7", msg.awaitRecord(&buf));
+    try t.expectEqualStrings("42 1", msg.awaitRecord(buf[0..5]));
+    try t.expectEqual(0, buf[4]);
+    try t.expectEqualStrings("", msg.awaitRecord(buf[0..0]));
+    if (!windows) {
+        msg.status(.{ .signal = .TERM });
+        try t.expectEqualStrings("42 12 3 15 'signal: kill'", msg.awaitRecord(&buf));
+    }
 }

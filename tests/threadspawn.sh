@@ -59,5 +59,50 @@ mkdir "$tmp/sub"
 printf local >"$tmp/sub/input"
 cc -I"$PLAN9/include" "$tmp/ref.c" -L"$PLAN9/lib" -lthread -l9 -lm -lpthread -o "$tmp/ref"
 (cd "$tmp" && timeout 15 ./ref)
+cat >"$tmp/await.c" <<'C'
+#include <signal.h>
+#include <u.h>
+#include <libc.h>
+
+static void
+check(char *command, char *expected)
+{
+    char record[128], *end;
+    int pid, n, i;
+    ulong field[4];
+
+    pid = fork();
+    assert(pid >= 0);
+    if(pid == 0){
+        if(command == nil){
+            signal(SIGTERM, SIG_DFL);
+            raise(SIGTERM);
+            _exit(127);
+        }
+        execl("/bin/sh", "sh", "-c", command, (char*)nil);
+        _exit(127);
+    }
+    n = awaitfor(pid, record, sizeof record);
+    assert(n > 0 && n == strlen(record));
+    end = record;
+    for(i = 0; i < 4; i++){
+        field[i] = strtoul(end, &end, 10);
+        assert(*end++ == ' ');
+    }
+    assert(field[0] == pid && field[1]+field[2] == field[3]);
+    if(strcmp(end, expected)) sysfatal("cmd=%s record=[%s] expected=[%s]", command, record, expected);
+}
+
+void
+main(void)
+{
+    check("exit 0", "''");
+    check("exit 7", "7");
+    check(nil, "'signal: kill'");
+    exits(nil);
+}
+C
+cc -I"$PLAN9/include" "$tmp/await.c" -L"$PLAN9/lib" -l9 -lm -lpthread -o "$tmp/await"
+timeout 15 "$tmp/await"
 zig test src/thread.zig -lc --test-filter threadspawn --test-no-exec -femit-bin="$tmp/port"
 timeout 25 "$tmp/port"
