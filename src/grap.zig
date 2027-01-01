@@ -194,6 +194,8 @@ const Fault = struct {
     newline_lookahead: bool = false,
     at_terminator: bool = false,
     quoted_lookahead: bool = false,
+    body_without_lookahead: bool = false,
+    from_file: bool = false,
 
     fn mark(fault: *Fault, rest: Str) void {
         if (@intFromPtr(rest.ptr) < @intFromPtr(fault.source.ptr)) return;
@@ -211,7 +213,7 @@ const Fault = struct {
         var stop = if (std.mem.findScalarLast(u8, prefix, '\n')) |i| prefix.len - i - 1 else prefix.len;
         stop = @min(line.len, stop);
         var rest = input[@min(line.len + 1, input.len)..];
-        const next = stop == line.len and !fault.quoted_lookahead;
+        const next = stop == line.len and !fault.quoted_lookahead and !fault.body_without_lookahead;
         const at = first + line_count + @as(usize, @intFromBool(next));
         const at_eof = next and rest.len == 0 and eof != null;
         const tail = if (fault.loop_context != null) "" else if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
@@ -225,7 +227,7 @@ const Fault = struct {
             (position -| 1) % History.capacity + 1;
         const text = fault.loop_context orelse fault.expanded_line orelse line[stop -| available..stop];
         var split = text.len;
-        if (!next or fault.newline_lookahead) while (split > 0) {
+        if ((!next or fault.newline_lookahead) and !fault.body_without_lookahead) while (split > 0) {
             split -= 1;
             if (text[split] == ' ' or text[split] == '\t') break;
         };
@@ -811,9 +813,29 @@ const Graph = struct {
             }
             try d.out.print("if {f} then <{s}> else <{s}>\n", .{ g(value), then_part, else_part });
         }
-        try graph.parseBody(if (value != 0) yes else no orelse return, depth, null);
+        graph.parseBody(if (value != 0) yes else no orelse return, depth, null) catch |err| {
+            // With no else, yacc has already pulled the following token to
+            // decide where the conditional ends.
+            graph.fault.body_without_lookahead = no != null;
+            return err;
+        };
     }
     pub fn parseBody(graph: *Graph, body: Str, depth: usize, iteration: ?usize) anyerror!void {
+        graph.runBody(body, depth, iteration) catch |err| {
+            const fault = graph.fault;
+            const first = @intFromPtr(body.ptr) -% @intFromPtr(fault.source.ptr);
+            if (first < fault.source.len and fault.loop_context == null) {
+                if (fault.expanded_line == null) {
+                    const end = if (fault.offset > first and fault.offset <= first + body.len) fault.offset else first + body.len;
+                    if (end < first + body.len) fault.newline_lookahead = true;
+                    fault.expanded_line = try graph.context.trace.contextFrom(graph.alloc, fault.source, first, end);
+                }
+                fault.body_without_lookahead = iteration != null;
+            }
+            return err;
+        };
+    }
+    fn runBody(graph: *Graph, body: Str, depth: usize, iteration: ?usize) anyerror!void {
         const saved_depth = graph.for_depth;
         if (iteration != null) graph.for_depth += 1;
         defer graph.for_depth = saved_depth;
@@ -877,6 +899,16 @@ const Graph = struct {
             }
             const control = l.rest;
             const handled = graph.expr.control(graph, l, l.peek(), depth, false) catch |err| {
+                if (graph.fault.expanded_line != null) {
+                    // Diagnostics show the pushed text, but recovery advances
+                    // in the caller after the closing delimiter.
+                    var after = std.mem.trimStart(u8, l.rest, " \t\r");
+                    if (!graph.fault.body_without_lookahead and std.mem.startsWith(u8, after, ";")) {
+                        after = after[1..];
+                        graph.fault.body_without_lookahead = true;
+                    }
+                    graph.fault.mark(after);
+                }
                 // The active loop runs from a pushed string. Its diagnostic
                 // stops at the body delimiter, before returning to the caller.
                 if (err == error.TooManyLoops and graph.fault.loop_context == null) {
@@ -889,7 +921,7 @@ const Graph = struct {
             if (handled) continue;
             const start = l.rest;
             while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
-            if (depth == 0) graph.fault.mark(std.mem.trimStart(u8, l.rest, " \t\r"));
+            graph.fault.mark(std.mem.trimStart(u8, l.rest, " \t\r"));
             if (graph.debug) |d| {
                 var copy = l.*;
                 _ = copy.accept(";");
@@ -1151,15 +1183,18 @@ const Context = struct {
             c.raw = saved_raw;
             c.defs.source = saved_source;
             const in_file = if (saved_source) |src| src.resume_at != null else false;
-            if (depth != 0 and !(failed and in_file)) {
+            const replaying_body = @intFromPtr(source.ptr) -% @intFromPtr(saved_raw.ptr) < saved_raw.len;
+            // Unwind a pushed body to its caller's physical line. Once an
+            // included file owns the diagnostic, preserve that file's trace
+            // through all enclosing bodies and files.
+            if (failed and in_file and !replaying_body) c.fault.from_file = true;
+            if (depth != 0 and !(failed and c.fault.from_file)) {
                 c.trace = saved_trace;
-                const nested = c.fault;
-                c.fault = saved_fault;
                 if (failed) {
-                    c.fault.message = nested.message;
-                    c.fault.loop_context = nested.loop_context;
+                    c.fault.source = saved_fault.source;
+                    c.fault.offset = saved_fault.offset;
                     c.fault.mark(saved_raw[saved_raw.len..]);
-                }
+                } else c.fault = saved_fault;
             }
         }
         errdefer failed = true;
@@ -1235,7 +1270,19 @@ const Context = struct {
                 c.defs.source = .{ .out = c.out, .file = child.file, .line = child.first, .resume_at = child.resume_at };
                 for (stream.rows) |row| {
                     c.defs.source.?.line = row.line;
-                    try c.runParts(graph, row.text, depth + 1, picture_state);
+                    c.runParts(graph, row.text, depth + 1, picture_state) catch |err| {
+                        // do_thru has already read the entire input row when
+                        // it pushes the template onto the scanner stack.
+                        c.trace = .{};
+                        try c.trace.record(a, 0, stream.row_source, row.offset, null);
+                        c.fault.offset = 0;
+                        c.fault.body_without_lookahead = false;
+                        if (c.fault.expanded_line == null) {
+                            const last = if (std.mem.findScalarLast(u8, row.text, '\n')) |i| i + 1 else 0;
+                            c.fault.expanded_line = row.text[last..];
+                        }
+                        return err;
+                    };
                 }
                 if (child.input.len != 0) {
                     c.defs.source.?.line = child.first;
@@ -1288,10 +1335,10 @@ const Context = struct {
                             c.fault.source = source;
                         } else if (c.trace.locate(&c.fault.offset)) |change| {
                             const origin = change.origin;
-                            if (change.replacement_end) |finish| {
+                            if (change.replacement_end) |finish| if (c.fault.expanded_line == null) {
                                 c.fault.expanded_line = try c.trace.context(c.alloc, c.fault.source, expanded_offset);
                                 if (expanded_offset < finish) c.fault.newline_lookahead = true;
-                            }
+                            };
                             if (origin.resume_at) |pos| {
                                 report_file = origin.file;
                                 report_first = origin.first;
