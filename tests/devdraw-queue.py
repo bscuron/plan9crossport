@@ -21,6 +21,12 @@ def string(data):
 def exercise(server, plan9, fullscreen=False):
     with private_display(plan9) as (screen, env, cwd):
         screen.move(900, 600)
+        if not fullscreen:
+            # Install Linefeed, hyphen, a Latin-1 letter and dead keys on this
+            # private display before the servers read their keyboard maps.
+            symbols = (C.c_ulong * 8)(0xff0a, 0xad, 0xe9, 0xfe50, 0xfe51, 0xfe52, 0xfe53, 0xfe57)
+            screen.x.XChangeKeyboardMapping(screen.display, 248, 1, symbols, len(symbols))
+            screen.x.XSync(screen.display, 0)
         env["PLAN9_DISPLAY"] = "x11"
         proc = sp.Popen([server], stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, cwd=cwd, env=env)
 
@@ -84,6 +90,27 @@ def exercise(server, plan9, fullscreen=False):
                 toggle((29, 31, 289, 221))
                 return
 
+            def modifier(symbol, down):
+                code = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+                screen.xt.XTestFakeKeyEvent(screen.display, code, down, C.c_ulong(10))
+                screen.x.XSync(screen.display, 0)
+
+            # _xtoplan9kbd ignores F1 through F10 and F12. Linefeed
+            # differs from Return, and Control masks the translated rune.
+            screen.type("\uffbe\uffc7\uffc9a")
+            for code in range(248, 248 + len(symbols)):
+                for down in (True, False):
+                    screen.xt.XTestFakeKeyEvent(screen.display, code, down, C.c_ulong(10))
+            modifier(0xffe3, True)
+            screen.type(" c\uff51\uffff")
+            for down in (True, False):
+                screen.xt.XTestFakeKeyEvent(screen.display, 250, down, C.c_ulong(10))
+            modifier(0xffe3, False)
+            screen.type("z")
+            for i, rune in enumerate("a\r-é`'^~\"\x03\x11\x1f\x89z"):
+                proc.stdin.write(packet(i, 32))
+                expect(i, 33, struct.pack(">I", ord(rune)))
+
             # An Alt tap starts Compose. Test a mnemonic, supplementary
             # Unicode, invalid input replay and a second tap cancelling.
             alt = "\uffe9"  # XK_Alt_L
@@ -125,11 +152,6 @@ def exercise(server, plan9, fullscreen=False):
 
             # Mouse reads from tag 2 onward remain queued. Generate one
             # gesture at a time and verify the server's logical button mask.
-            def modifier(symbol, down):
-                code = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
-                screen.xt.XTestFakeKeyEvent(screen.display, code, down, C.c_ulong(10))
-                screen.x.XSync(screen.display, 0)
-
             def move(x):
                 screen.x.XWarpPointer(screen.display, 0, focus, 0, 0, 0, 0, x, 50)
                 screen.x.XSync(screen.display, 0)

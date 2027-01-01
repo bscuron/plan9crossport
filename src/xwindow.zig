@@ -416,6 +416,24 @@ fn key(sym: u32, ctrl: bool) ?u32 {
         else => @import("xkeysym.zig").unicode(sym),
     };
 }
+// Unlike direct editor windows, x11-screen.c applies Control after
+// translating the keysym, including navigation keys and non-ASCII runes.
+fn devdrawKey(sym: u32, ctrl: bool) ?u32 {
+    const rune: u32 = switch (sym) {
+        0xffbe...0xffc9 => return null, // F11 is handled by the window.
+        0xff0a => '\r', // XK_Linefeed
+        // _p9keysym2ucs maps these dead keys to spacing characters.
+        0xfe50 => '`',
+        0xfe51 => '\'',
+        0xfe52 => '^',
+        0xfe53 => '~',
+        0xfe57 => '"',
+        else => key(sym, false) orelse return null,
+    };
+    const translated = if (rune == 0xad) @as(u32, '-') else rune; // XK_hyphen
+    const result = if (ctrl) translated & 0x9f else translated;
+    return if (result == 0) null else result;
+}
 fn symbol(map: [6]u32, shift: bool, caps_lock: bool, num_lock: bool, level3: bool) u32 {
     // XKB core mappings duplicate the base pair for a second group
     // before the third and fourth levels of the first group.
@@ -531,7 +549,9 @@ pub fn event(w: *Window) !Event {
                 w.fullscreen = !w.fullscreen;
                 return .ignored;
             }
-            return .{ .key = key(sym, state & 4 != 0) orelse return .ignored };
+            const ctrl = state & 4 != 0;
+            const rune = if (w.devdraw != null) devdrawKey(sym, ctrl) else key(sym, ctrl);
+            return .{ .key = rune orelse return .ignored };
         },
         10 => {
             w.alt_down = false;
@@ -649,4 +669,17 @@ test "direct editor windows still deliver F11" {
     w.input.interface = .fixed(&msg);
     const ev = try w.event();
     try std.testing.expectEqual(@as(u32, 0xf00b), ev.key);
+}
+
+test "devdraw translates keysyms before applying Control, direct editors retain their mappings" {
+    const t = std.testing;
+    for (0xffbe..0xffca) |sym| {
+        try t.expectEqual(@as(?u32, null), devdrawKey(@intCast(sym), false));
+        try t.expectEqual(@as(?u32, @intCast(keyboard.KF + sym - 0xffbe + 1)), key(@intCast(sym), false));
+    }
+    try t.expectEqual(@as(?u32, null), devdrawKey(' ', true));
+    try t.expectEqual(@as(?u32, 0x11), devdrawKey(0xff51, true));
+    try t.expectEqual(@as(?u32, keyboard.Kleft), key(0xff51, true));
+    try t.expectEqual(@as(?u32, 0x89), devdrawKey(0xe9, true));
+    try t.expectEqual(@as(?u32, 0xe9), key(0xe9, true));
 }
