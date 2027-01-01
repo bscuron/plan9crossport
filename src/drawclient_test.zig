@@ -94,3 +94,60 @@ test "devdraw resize notification precedes the new screen attachment" {
     const info = try d.readDraw(144);
     try t.expectEqualStrings("         64          48 ", info[72..96]);
 }
+
+test "libdraw named attachment, public screen, stacking and window origins" {
+    // Only the layer test can opt in to the reference X11 server. Keep
+    // the other process tests (particularly the clipboard) headless.
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    var empty = std.process.Environ.Map.init(t.allocator);
+    defer empty.deinit();
+    const exe = if (@import("builtin").os.tag == .windows) "zig-out/bin/9.exe" else "zig-out/bin/9";
+    var d = if (env.get("P9_TEST_DEVDRAW")) |server|
+        try Display.open(t.io, t.allocator, &.{server}, &env, "180x150", "layers")
+    else
+        try Display.open(t.io, t.allocator, &.{ exe, "devdraw" }, &empty, "180x150", "layers");
+    defer d.close();
+    const screen = try d.screenImage();
+    try t.expectEqual(draw.Rect(0, 0, 180, 150), screen.r);
+    const tile = try d.allocImage(draw.Rect(-3, 2, -2, 3), screen.chan, true, 0xffffffff);
+    try t.expectError(error.NameTooLong, tile.nameImage(&@as([256]u8, @splat(97)), true));
+    const name = "tile λ";
+    try tile.nameImage(name, true);
+    const shared = try d.namedImage(name);
+    try t.expect(shared.repl);
+    try t.expectEqual(tile.r, shared.r);
+    try t.expectEqual(tile.clipr, shared.clipr);
+    try t.expectEqual(tile.chan, shared.chan);
+    try tile.free();
+    const stack = try d.allocScreen(screen, shared, true);
+    const second = try d.publicScreen(stack.id, screen.chan);
+    try stack.free();
+    const black = try second.allocWindow(draw.Rect(0, 0, 90, 90), .backup, 0x000000ff);
+    var white = try second.allocWindow(draw.Rect(10, 10, 80, 80), .backup, 0xffffffff);
+    var pixels = try mem.Image.init(t.allocator, draw.Rect(20, 20, 21, 21), screen.chan);
+    defer pixels.deinit();
+    try d.unloadImage(0, pixels);
+    const light = pixels.pixel(draw.Pt(20, 20));
+    try d.stackWindows(&.{white}, false);
+    try d.unloadImage(0, pixels);
+    const dark = pixels.pixel(draw.Pt(20, 20));
+    try t.expect(light != dark);
+    try d.stackWindows(&.{white}, true);
+    try d.unloadImage(0, pixels);
+    try t.expectEqual(light, pixels.pixel(draw.Pt(20, 20)));
+    try white.origin(draw.Pt(-10, 5), draw.Pt(60, 60));
+    try t.expectEqual(draw.Rect(-10, 5, 60, 75), white.r);
+    try t.expectEqual(white.r, white.clipr);
+    try d.unloadImage(0, pixels);
+    try t.expectEqual(dark, pixels.pixel(draw.Pt(20, 20)));
+    try white.free();
+    try black.free();
+    try second.free();
+    try shared.free();
+    const owner = try d.allocImage(screen.r, draw.GREY8, false, 0);
+    try owner.nameImage("other", true);
+    try owner.nameImage("other", false);
+    try t.expectError(error.ServerError, d.namedImage("other"));
+    try owner.free();
+}
