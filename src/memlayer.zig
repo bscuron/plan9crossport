@@ -165,32 +165,43 @@ pub const Screen = struct {
         s.uncovered(0, i, r);
         s.expose(r);
     }
-    fn restack(s: *Screen, l: *Layer, front: bool) void {
+    fn restack(s: *Screen, l: *Layer, front: bool, anchor: ?*Layer) void {
         const i = s.index(l) orelse return;
+        var target: usize = if (front) s.layers.items.len - 1 else 0;
+        if (anchor) |previous| {
+            const j = s.index(previous) orelse return;
+            if (front) {
+                if (i >= j) return;
+                target = j - 1;
+            } else {
+                if (i <= j) return;
+                target = j + 1;
+            }
+        }
+        if (i == target) return;
         s.beforeUncover(l.screenr);
         if (front and l.refresh != null) {
             // Only the topmost previously obscuring layer contributes each pixel.
-            for (s.layers.items[i + 1 ..], i + 1..) |other, j| {
+            for (s.layers.items[i + 1 .. target + 1], i + 1..) |other, j| {
                 s.refreshVisible(l, other.screenr, s.layers.items[j + 1 ..]);
             }
         }
         _ = s.layers.orderedRemove(i);
-        if (front) {
-            s.layers.appendAssumeCapacity(l);
-        } else {
-            s.layers.insertAssumeCapacity(0, l);
-            s.uncovered(1, i + 1, l.screenr);
-        }
+        s.layers.insertAssumeCapacity(target, l);
+        if (!front) s.uncovered(target + 1, i + 1, l.screenr);
+    }
+    // memltofrontn and memltorearn stop at the preceding group member.
+    // Moving each layer to the extreme can spuriously uncover refresh windows.
+    pub fn stackNext(s: *Screen, l: *Layer, front: bool, anchor: ?*Layer) void {
+        s.restack(l, front, anchor);
+        s.updateClear();
+        s.expose(l.screenr);
     }
     pub fn toFront(s: *Screen, l: *Layer) void {
-        s.restack(l, true);
-        s.updateClear();
-        s.expose(l.screenr);
+        s.stackNext(l, true, null);
     }
     pub fn toRear(s: *Screen, l: *Layer) void {
-        s.restack(l, false);
-        s.updateClear();
-        s.expose(l.screenr);
+        s.stackNext(l, false, null);
     }
     pub fn origin(s: *Screen, l: *Layer, logical: P, physical: P) !bool {
         if (s.index(l) == null) return error.UnknownLayer;
@@ -201,7 +212,7 @@ pub const Screen = struct {
             try Image.init(s.a, draw.Rpt(logical, draw.addpt(logical, size)), l.image.chan)
         else
             null;
-        s.restack(l, true);
+        s.restack(l, true, null);
         s.beforeUncover(old);
         if (replacement) |*moved| {
             moved.clipr = draw.rectaddpt(l.image.clipr, draw.subpt(logical, l.image.r.min));
