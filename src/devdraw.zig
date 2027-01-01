@@ -873,6 +873,7 @@ pub const Device = struct {
                     var stacks = d.screens.valueIterator();
                     while (stacks.next()) |s| {
                         if (s.state.image.data.ptr != im.data.ptr) continue;
+                        s.state.beforeClipChange(clip);
                         s.state.image = im.*;
                         d.syncStack(s, .capture);
                     }
