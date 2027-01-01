@@ -112,3 +112,13 @@ compare 'BEGIN{x=1/3;CONVFMT="%.2f";print x; y=x;CONVFMT="%.4f"; print x,y,x+0; 
 compare 'BEGIN{a[0]=1/3; x=2/3; y=4/3; CONVFMT="%.2f";print a[i++],x "",length(y);CONVFMT="%.4f"; print a[0],x,y,i}'
 compare 'BEGIN{CONVFMT="%.1f";print .12345;CONVFMT="%.3f";print .12345,0.12345,.123450,1.2345e-1; x=.12345;print x}'
 compare 'BEGIN{x=1/7;CONVFMT="%.3f";printf "%s\n",x;CONVFMT="%.1f";print x; x+=0; print x}'
+
+# A field write invalidates the record, but NF by itself does not.
+printf 'a   b c\nd e f\n' >"$tmp/inputs"
+compare '{$1="x"; OFS=":"; print NF,$0; OFS="-"; print $0}'
+compare '{NF=1;print NF,$0,$2; NF=4;print NF,$0,$2}'
+compare '{$2="x";NF=1;OFS=":";print NF,$0,$2}'
+compare '{NF=1;$3="z";print $0,$2,NF}'
+compare '{$1=1/3;CONVFMT="%.2f";print $1;CONVFMT="%.4f";print $0}'
+compare '{$1=1/3;CONVFMT="%.2f";print $0;CONVFMT="%.3f";print $1,$0}'
+compare '{$1=$1; OFS=":"; if (/a:b/ || length()==5) print; $0="hello there";print NF,$0}'
