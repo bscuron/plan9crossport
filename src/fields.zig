@@ -30,7 +30,7 @@ pub fn getfields(input: []u8, fields: []Str, multi: bool, delimiters: Str) usize
 
 // The quote scanners in tokenize.c test separators one byte at a time.
 fn separator(set: Str, c: u8) bool {
-    return c < 128 and std.mem.findScalar(u8, set, c) != null;
+    return std.mem.findScalar(u8, set, c) != null;
 }
 
 fn tokens(input: []u8, fields: []Str, set: Str, comptime unquote: bool) usize {
