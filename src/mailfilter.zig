@@ -149,6 +149,85 @@ fn destination(a: Alloc, m: *const Envelope, args: []const [:0]const u8, header:
     }
     return args[1];
 }
+const calendar = @import("calendar.zig");
+
+const Headers = struct {
+    date: bool = false,
+    from: bool = false,
+    mime: bool = false,
+
+    fn scan(text: Str) Headers {
+        var headers = Headers{};
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var last: ?*bool = null;
+        while (lines.next()) |line| {
+            if (line.len == 0 or std.mem.eql(u8, line, "\r")) break;
+            if (line[0] != ' ' and line[0] != '\t') {
+                const pair = std.mem.cutScalar(u8, line, ':') orelse break;
+                last = if (std.ascii.eqlIgnoreCase(pair[0], "from"))
+                    &headers.from
+                else if (std.ascii.eqlIgnoreCase(pair[0], "date"))
+                    &headers.date
+                else if (std.ascii.eqlIgnoreCase(pair[0], "mime-version"))
+                    &headers.mime
+                else
+                    null;
+                if (std.mem.trim(u8, pair[1], " \t\r").len == 0) continue;
+            }
+            if (last) |present| present.* = true;
+        }
+        return headers;
+    }
+};
+
+fn writeDateHeader(date: Str, zone: calendar.Zone, out: *Io.Writer) !void {
+    // m_print only emits an RFC date for six-field Unix timestamps.
+    var tokens = std.mem.tokenizeAny(u8, date, " \t");
+    var fields: [5]Str = undefined;
+    for (&fields) |*field| field.* = tokens.next() orelse return;
+    const year = tokens.rest();
+    if (year.len == 0) return;
+    try out.print("Date: {s}, {s} {s} {s} {s} ", .{ fields[0], fields[2], fields[1], year, fields[3] });
+    if (std.mem.eql(u8, fields[4], std.mem.sliceTo(&zone.name, 0))) {
+        const minutes = @abs(zone.offset) / 60;
+        try out.print("{c}{d:0>2}{d:0>2}\n", .{ @as(u8, if (zone.offset < 0) '-' else '+'), minutes / 60, minutes % 60 });
+    } else try out.print("{s}\n", .{fields[4]});
+}
+
+fn displayName(db: Str, sender: Str) ?Str {
+    var lines = std.mem.tokenizeScalar(u8, db, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        if (!std.mem.eql(u8, fields.next().?, sender)) continue;
+        for (0..3) |_| _ = fields.next();
+        return fields.next();
+    }
+    return null;
+}
+
+fn writeHeaders(a: Alloc, message: Envelope, date: Str, zone: calendar.Zone, passwd: Str, out: *Io.Writer) !void {
+    const unescape = @import("aliasmail.zig").unescapeSpecial;
+    const sender = unescape(try a.dupe(u8, message.sender));
+    try out.print("From {s} {s}\n", .{ sender, date });
+    const text = std.mem.sliceTo(message.raw, 0);
+    const headers = Headers.scan(text);
+    if (!headers.date) try writeDateHeader(date, zone, out);
+    if (!headers.mime) {
+        for (text) |c| {
+            if (c < 0x80) continue;
+            try out.writeAll("MIME-Version: 1.0\nContent-Type: text/plain; charset=\"UTF-8\"\nContent-Transfer-Encoding: 8bit\n");
+            break;
+        }
+    }
+    if (!headers.from) {
+        if (std.mem.eql(u8, message.sender, "/dev/null")) {
+            try out.writeAll("From: Postmaster\n");
+        } else if (displayName(passwd, message.sender)) |name| {
+            try out.print("From: \"{s}\" <{s}>\n", .{ unescape(try a.dupe(u8, name)), sender });
+        } else try out.print("From: {s}\n", .{sender});
+    }
+}
+
 pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]const u8) !u8 {
     var args = argv;
     var header = false;
@@ -181,12 +260,12 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
     const message = try Envelope.parse(a, bytes, if (upasname.len > 0) upasname else user);
     const path = try destination(a, &message, args, header, body);
     var data = Io.Writer.Allocating.init(a);
-    try data.writer.print("From {s} ", .{message.sender});
-    if (message.date) |date| {
-        try data.writer.print("{s}\n", .{date});
-    } else {
-        try @import("calendar.zig").writeDate(io, null, Io.Timestamp.now(io, .real).toSeconds(), &data.writer);
-    }
+    const now = Io.Timestamp.now(io, .real).toSeconds();
+    const zone = calendar.Zone.local(io, null, now);
+    var stamp: [30]u8 = undefined;
+    const date = message.date orelse std.mem.trimEnd(u8, calendar.asctime(&stamp, calendar.Tm.fromSeconds(now, zone)), "\n");
+    const passwd = if (@import("builtin").os.tag == .windows or std.mem.findAny(u8, message.sender, "!@/") != null) "" else Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", a, .limited(4 * 1024 * 1024)) catch "";
+    try writeHeaders(a, message, date, zone, passwd, &data.writer);
     var raw = message.raw;
     while (std.mem.findScalar(u8, raw, '\n')) |end| {
         if (std.mem.startsWith(u8, raw, "From ")) try data.writer.writeByte(' ');
@@ -237,4 +316,24 @@ test "filter uses the login sender for bare messages and ends header matching at
     try std.testing.expectEqualStrings("body", try destination(a, &m, rules, true, true));
     const empty = try Envelope.parse(a, "\nplain text\n", "login");
     try std.testing.expectEqualStrings("default", try destination(a, &empty, rules, true, false));
+}
+
+test "filter generates Date, MIME and From in m_print order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    const stamp = "Fri Jan  1 12:34:56 NST 2027";
+    const zone = calendar.Zone{ .name = "NST".*, .offset = -12600 };
+    const message = Envelope{ .sender = "me", .date = stamp, .raw = "Subject: café\n\nFrom: ignored\n" };
+    try writeHeaders(a, message, stamp, zone, "me:x:42:42:Example User:/home/me:/bin/sh\n", &w.writer);
+    try std.testing.expectEqualStrings("From me Fri Jan  1 12:34:56 NST 2027\nDate: Fri, 1 Jan 2027 12:34:56 -0330\nMIME-Version: 1.0\nContent-Type: text/plain; charset=\"UTF-8\"\nContent-Transfer-Encoding: 8bit\nFrom: \"Example User\" <me>\n", w.written());
+    w.clearRetainingCapacity();
+    const existing = Envelope{ .sender = "Abc%%21X", .date = stamp, .raw = "DATE: Fri\nFrom: other\nMime-Version: 1.0\n\ncafé\n" };
+    try writeHeaders(a, existing, stamp, zone, "", &w.writer);
+    try std.testing.expectEqualStrings("From Abc!X Fri Jan  1 12:34:56 NST 2027\n", w.written());
+    w.clearRetainingCapacity();
+    const bulk = Envelope{ .sender = "/dev/null", .date = stamp, .raw = "Subject: test\n\nhi\n" };
+    try writeHeaders(a, bulk, stamp, .{}, "", &w.writer);
+    try std.testing.expectEqualStrings("From /dev/null Fri Jan  1 12:34:56 NST 2027\nDate: Fri, 1 Jan 2027 12:34:56 NST\nFrom: Postmaster\n", w.written());
 }

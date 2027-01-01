@@ -9,22 +9,25 @@ const String = @import("string.zig").String;
 const InputStack = @import("string.zig").InputStack;
 
 fn unescape(a: Alloc, name: Str) !Str {
-    const lower = try std.ascii.allocLowerString(a, name);
+    return unescapeSpecial(try std.ascii.allocLowerString(a, name));
+}
+
+pub fn unescapeSpecial(bytes: []u8) Str {
     var i: usize = 0;
     var n: usize = 0;
-    while (i < lower.len) : (i += 1) {
-        if (i + 4 <= lower.len and std.mem.startsWith(u8, lower[i..], "%%")) {
+    while (i < bytes.len) : (i += 1) {
+        if (i + 4 <= bytes.len and std.mem.startsWith(u8, bytes[i..], "%%")) {
             // hex2uint returns -512 for an invalid digit. Its low byte
             // is zero when unescapespecial stores the result in a char.
-            const hi = std.fmt.charToDigit(lower[i + 2], 16) catch 0;
-            const lo = std.fmt.charToDigit(lower[i + 3], 16) catch 0;
-            lower[n] = (hi << 4) | lo;
+            const hi = std.fmt.charToDigit(bytes[i + 2], 16) catch 0;
+            const lo = std.fmt.charToDigit(bytes[i + 3], 16) catch 0;
+            bytes[n] = (hi << 4) | lo;
             i += 3;
-        } else lower[n] = lower[i];
-        if (lower[n] == 0) break;
+        } else bytes[n] = bytes[i];
+        if (bytes[n] == 0) break;
         n += 1;
     }
-    return lower[0..n];
+    return bytes[0..n];
 }
 
 const Files = struct {
