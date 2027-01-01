@@ -67,8 +67,33 @@ fn print(a: Alloc, m: *const Message, out: *Io.Writer) !void {
         try out.writeAll(try mailbox.words(a, m.header));
         try out.writeByte('\n');
     }
+    if (!try printBody(a, m, out) and (!std.mem.endsWith(u8, m.body, "\n") or m.parts.items.len != 0)) try out.writeByte('\n');
+}
+
+// Return true when printhtml has already emitted its terminating marker.
+fn printBody(a: Alloc, m: *const Message, out: *Io.Writer) anyerror!bool {
+    if (eq(m.mime, "text/html")) {
+        try out.writeAll("!htmlfmt\n");
+        try @import("htmlfmt.zig").renderUtf8(a, m.body, 40, out);
+        try out.writeAll("!\n");
+        return true;
+    }
+    if (m.parts.items.len != 0 and std.mem.startsWith(u8, m.mime, "multipart/")) {
+        if (eq(m.mime, "multipart/alternative") or eq(m.mime, "multipart/related")) {
+            for (m.parts.items) |*part| if (eq(part.mime, "text/plain")) return printBody(a, part, out);
+            if (eq(m.mime, "multipart/alternative")) {
+                for (m.parts.items) |*part| if (displayable(part)) return printBody(a, part, out);
+            }
+        }
+        var formatted = false;
+        for (m.parts.items, 0..) |*part, i| {
+            if (i > 0) try out.writeByte('\n');
+            formatted = try printBody(a, part, out);
+        }
+        return formatted;
+    }
     try m.text(out);
-    if (!std.mem.endsWith(u8, m.body, "\n") or m.parts.items.len != 0) try out.writeByte('\n');
+    return false;
 }
 fn append(io: Io, path: Str, data: Str) !void {
     const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
@@ -413,4 +438,40 @@ test "nedmail addresses traverse MIME sibling lists without crossing parents" {
     try t.expect(try reader.command(""));
     try t.expectEqualStrings("2", try reader.cur.label(a));
     try t.expectError(error.Address, reader.command(""));
+}
+
+test "nedmail p formats HTML at 40 columns while P preserves the MIME source" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = "Content-Type: text/html; charset=utf-8\n\n" ++
+        "<title>omit</title><p>Café &amp; tea with one two three four five six seven eight nine.</p>" ++
+        "<script>hidden</script><p>After<br>break</p>";
+    const messages = try mailbox.mbox(a, raw);
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1p"));
+    try t.expectEqualStrings("Content-Type: text/html; charset=utf-8\n\n!htmlfmt\n" ++
+        "Café & tea with one two three four five\nsix seven eight nine.\n\nAfter\nbreak\n!\n", out.written());
+    out.writer.end = 0;
+    try t.expect(try reader.command("1P"));
+    try t.expectEqualStrings(raw, out.written());
+}
+
+test "nedmail prefers plain alternatives and renders a selected HTML part" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try mailbox.mbox(a, "Content-Type: multipart/alternative; boundary=b\n\n" ++
+        "--b\nContent-Type: text/html\n\n<p>tea &amp; toast</p>\n" ++
+        "--b\nContent-Type: text/plain\n\nplain version\n--b--\n");
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1p"));
+    try t.expectEqualStrings("Content-Type: multipart/alternative; boundary=b\n\nplain version\n", out.written());
+    out.writer.end = 0;
+    try t.expect(try reader.command("1.1p"));
+    try t.expectEqualStrings("!htmlfmt\ntea & toast\n!\n", out.written());
 }

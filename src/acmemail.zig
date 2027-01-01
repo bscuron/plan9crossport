@@ -93,6 +93,12 @@ fn printable(mime: Str) bool {
     return false;
 }
 
+// acme/mail/html.c formats the decoded body for both display and reply.
+fn readBody(a: Alloc, m: *const Message, out: *Io.Writer) !void {
+    if (eq(m.mime, "text/html")) return @import("htmlfmt.zig").renderUtf8(a, m.body, null, out);
+    try out.writeAll(m.body);
+}
+
 const Display = struct {
     a: Alloc,
     out: *Io.Writer,
@@ -125,7 +131,7 @@ const Display = struct {
         if (!eq(m.mime, "message/rfc822")) try headers(d.a, d.out, m);
         if (m.parts.items.len == 0) {
             if (!text or (file and path.len == 0)) try d.attachment(m, path);
-            if (eq(m.mime, "text")) try d.out.writeAll(m.body) else if (text) try m.text(d.out);
+            if (text) try readBody(d.a, m, d.out);
             return;
         }
         const alternative = eq(m.mime, "multipart/alternative");
@@ -661,7 +667,7 @@ const App = struct {
             var part = msg;
             while (part.parts.items.len > 0) part = &part.parts.items[0];
             if (!std.mem.startsWith(u8, part.mime, "text/")) return "";
-            try part.text(&content.writer);
+            try readBody(a, part, &content.writer);
             body = content.written();
         }
         body = std.mem.trim(u8, body, "\n");
@@ -1092,4 +1098,20 @@ test "Mail displays mixed MIME as text and selectable attachment extraction comm
     try std.testing.expectEqualStrings("From: joe@example.invalid\nDate: Mon Jan 02 01:02:03 UTC 2006\n" ++
         "To: test@example.invalid\nSubject: Demo 2\n\n\nHello\n\n===> 2/ (application/octet-stream) []\n" ++
         "\t9p read mail/mbox/2/2/body > /test/demo.bin\n", content.written());
+}
+
+test "Mail renders and quotes UTF-8 HTML using htmlfmt line breaks" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msg = try Message.parse(a, "Content-Type: text/html; charset=utf-8\n\n" ++
+        "<title>omit</title><p>Café &amp; tea with one two three four five six seven eight nine.</p>" ++
+        "<script>hidden</script><p>After<br>break</p>", 0);
+    var content = Io.Writer.Allocating.init(a);
+    const display = Display{ .a = a, .out = &content.writer, .root = "mail/mbox/1/", .home = "/test" };
+    try display.render(&msg, "");
+    try t.expectEqualStrings("\nCafé & tea with one two three four five six seven eight nine.\n\nAfter\nbreak\n", content.written());
+    try t.expectEqualStrings("> Café & tea with one two three four five six seven eight nine.\n> \n> After\n> break\n", try App.quoted(a, &msg, ""));
+    try t.expectEqualStrings("> selected &amp;\n", try App.quoted(a, &msg, "selected &amp;"));
 }

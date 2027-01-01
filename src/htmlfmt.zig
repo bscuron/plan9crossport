@@ -150,6 +150,15 @@ const Render = struct {
     }
 };
 
+/// Render an already decoded UTF-8 body, as htmlfmt -cutf-8 does.
+/// A null width selects the command's normal line length.
+pub fn renderUtf8(a: Allocator, data: Str, width: ?usize, out: *Io.Writer) !void {
+    var opts = Options{ .encoding = .utf8 };
+    if (width) |n| opts.width = n;
+    var r = Render{ .a = a, .out = out, .opts = opts };
+    try r.render(data);
+}
+
 fn usage() u8 {
     std.debug.print("usage: htmlfmt [-c charset] [-u URL] [-a] [-l length] [file ...]\n", .{});
     return 1;
