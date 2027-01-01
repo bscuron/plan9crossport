@@ -4786,6 +4786,13 @@ const View = struct {
     fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
         if (v.host.selfMount(path)) return false;
+        // A selection can fit in a path but exceed NAME_MAX in just one
+        // component. Zig's Linux stat backend treats that errno as a bug.
+        // Keep such text available to Look and chord arguments.
+        if (@import("builtin").os.tag == .linux) {
+            var parts = std.mem.tokenizeScalar(u8, path, '/');
+            while (parts.next()) |part| if (part.len > Io.Dir.max_name_bytes) return false;
+        }
         _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.NameTooLong => return false,
             else => return err,
