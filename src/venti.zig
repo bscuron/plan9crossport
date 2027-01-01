@@ -22,6 +22,107 @@ pub fn vtscorefmt(f: *@import("format.zig").Fmt) !c_int {
     return 0;
 }
 
+/// Borrowed fields for Venti RPC diagnostics. Slices carry the lengths of
+/// codec lists and other binary fields, including any embedded zero bytes.
+pub const VtFcall = struct {
+    pub const Type = enum(u8) {
+        Rerror = 1,
+        Tping,
+        Rping,
+        Thello,
+        Rhello,
+        Tgoodbye,
+        Rgoodbye,
+        Tauth0,
+        Rauth0,
+        Tauth1,
+        Rauth1,
+        Tread,
+        Rread,
+        Twrite,
+        Rwrite,
+        Tsync,
+        Rsync,
+        _,
+    };
+
+    msgtype: Type,
+    tag: u8 = 0,
+    @"error": ?Str = null,
+    version: ?Str = null,
+    uid: ?Str = null,
+    strength: u8 = 0,
+    crypto: ?Str = null,
+    codec: ?Str = null,
+    sid: ?Str = null,
+    rcrypto: u8 = 0,
+    rcodec: u8 = 0,
+    auth: ?Str = null,
+    score: Score = @splat(0),
+    blocktype: u8 = 0,
+    count: u32 = 0,
+    data: ?*const Packet = null,
+
+    fn length(bytes: ?Str) i64 {
+        return if (bytes) |b| @intCast(b.len) else 0;
+    }
+};
+
+/// Install as %F alongside vtscorefmt (%V) and encodefmt (%H).
+pub fn vtfcallfmt(f: *@import("format.zig").Fmt) !c_int {
+    const arg = try f.nextArg();
+    if (arg != .vtfcall) return error.InvalidArgument;
+    const t = arg.vtfcall orelse {
+        try f.fmtprint("<nil fcall>", &.{});
+        return 0;
+    };
+    const Arg = @import("format.zig").Arg;
+    const tag = Arg{ .uint = t.tag };
+    switch (t.msgtype) {
+        .Rerror => try f.fmtprint("Rerror tag %ud error %s", &.{ tag, .{ .str = t.@"error" } }),
+        inline .Tping, .Rping, .Tgoodbye, .Rgoodbye, .Tsync, .Rsync => |kind| try f.fmtprint(@tagName(kind) ++ " tag %ud", &.{tag}),
+        .Thello => {
+            const ncrypto = Arg{ .int = VtFcall.length(t.crypto) };
+            const ncodec = Arg{ .int = VtFcall.length(t.codec) };
+            try f.fmtprint("Thello tag %ud vers %s uid %s strength %d crypto %d:%.*H codec %d:%.*H", &.{
+                tag,
+                .{ .str = t.version },
+                .{ .str = t.uid },
+                .{ .int = t.strength },
+                ncrypto,
+                ncrypto,
+                .{ .str = t.crypto },
+                ncodec,
+                ncodec,
+                .{ .str = t.codec },
+            });
+        },
+        .Rhello => try f.fmtprint("Rhello tag %ud sid %s rcrypto %d rcodec %d", &.{
+            tag, .{ .str = t.sid }, .{ .int = t.rcrypto }, .{ .int = t.rcodec },
+        }),
+        inline .Tauth0, .Rauth0, .Tauth1, .Rauth1 => |kind| try f.fmtprint(@tagName(kind) ++ " tag %ud auth %.*H", &.{
+            tag, .{ .int = VtFcall.length(t.auth) }, .{ .str = t.auth },
+        }),
+        .Tread => try f.fmtprint("Tread tag %ud score %V blocktype %d count %d", &.{
+            tag, .{ .score = &t.score }, .{ .int = t.blocktype }, .{ .uint = t.count },
+        }),
+        .Rread, .Twrite => {
+            const data = t.data orelse return error.InvalidArgument;
+            const n = Arg{ .uint = data.len };
+            if (t.msgtype == .Rread)
+                try f.fmtprint("Rread tag %ud count %d", &.{ tag, n })
+            else
+                try f.fmtprint("Twrite tag %ud blocktype %d count %d", &.{ tag, .{ .int = t.blocktype }, n });
+        },
+        .Rwrite => try f.fmtprint("Rwrite tag %ud score %V", &.{ tag, .{ .score = &t.score } }),
+        else => {
+            const code = @backingInt(t.msgtype);
+            try f.fmtprint("%c%d tag %ud", &.{ .{ .int = "TR"[code & 1] }, .{ .int = code >> 1 }, tag });
+        },
+    }
+    return 0;
+}
+
 pub fn score(bytes: Str) Score {
     var result: Score = undefined;
     std.crypto.hash.Sha1.hash(bytes, &result, .{});
@@ -861,4 +962,19 @@ test "packet read allocation and score failures preserve the next frame" {
     try t.expectError(error.OutOfMemory, c.readPacket(std.testing.failing_allocator, link, 0, 3));
     try t.expectError(error.ScoreMismatch, c.readPacket(t.allocator, link, 0, 3));
     try c.ping();
+}
+
+test "Venti RPC diagnostics preserve binary lengths and reject missing packets" {
+    const fmt = @import("format.zig");
+    var reg: fmt.Registry = .{};
+    try reg.installHandler('F', vtfcallfmt);
+    try reg.fmtinstall('H', fmt.encodefmt);
+    var buf: [128]u8 = undefined;
+    var call = VtFcall{ .msgtype = .Tauth1, .tag = 255, .auth = "\x00\x0a\xff" };
+    const args = [_]fmt.Arg{.{ .vtfcall = &call }};
+    const n = try reg.printBounded(&buf, "%4.2F", &args);
+    try std.testing.expectEqualStrings("Tauth1 tag 255 auth 000AFF", buf[0..n]);
+    call.msgtype = .Twrite;
+    try std.testing.expectError(error.InvalidArgument, reg.printBounded(&buf, "%F", &args));
+    try std.testing.expectError(error.InvalidArgument, reg.printBounded(&buf, "%F", &.{.{ .int = 1 }}));
 }

@@ -22,6 +22,7 @@ pub const Arg = union(enum) {
     rectangle: @import("draw.zig").Rectangle,
     attrs: []const @import("auth.zig").Attr,
     score: ?*const @import("venti.zig").Score,
+    vtfcall: ?*const @import("venti.zig").VtFcall,
     str: ?Str,
     runes: ?[]const u32,
 
