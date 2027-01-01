@@ -61,3 +61,81 @@ test "mapped addresses, masks, ethernet and odd-length protocol sum" {
     try std.testing.expectEqual(try parseether("aabbccddeeff"), try parseether("aa:bb:cc:dd:ee:ff"));
     try std.testing.expectEqual(0x0402, ptclbsum("\x01\x02\x03"));
 }
+
+const fmt = @import("format.zig");
+
+/// Format the first longest run of zero words with ::, even a single
+/// word. Plan 9 prints mapped IPv4 addresses in dotted notation.
+pub fn formatAddress(buf: *[40]u8, ip: Address) Str {
+    if (isv4(ip)) return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ ip[12], ip[13], ip[14], ip[15] }) catch unreachable;
+    var start: usize = ip.len;
+    var longest: usize = 0;
+    var zeros: usize = 0;
+    for (0..8) |i| {
+        const pos = i * 2;
+        zeros = if (ip[pos] == 0 and ip[pos + 1] == 0) zeros + 2 else 0;
+        if (zeros > longest) {
+            start = pos + 2 - zeros;
+            longest = zeros;
+        }
+    }
+    var out = std.Io.Writer.fixed(buf);
+    var pos: usize = 0;
+    while (pos < 16) : (pos += 2) {
+        if (pos == start) {
+            out.writeAll("::") catch unreachable;
+            pos += longest;
+            if (pos == 16) break;
+        } else if (pos > 0) out.writeByte(':') catch unreachable;
+        out.print("{x}", .{std.mem.readInt(u16, ip[pos..][0..2], .big)}) catch unreachable;
+    }
+    return out.buffered();
+}
+
+/// Pass raw address bytes as a .str argument. For %i the input holds
+/// four native unsigned longs, each contributing its low 32 bits.
+pub fn eipfmt(out: *std.Io.Writer, spec: fmt.Spec, args: *[]const fmt.Arg) !void {
+    const arg = try fmt.next(args);
+    if (arg != .str) return error.InvalidArgument;
+    const data = arg.str orelse return error.InvalidArgument;
+    var buf: [40]u8 = undefined;
+    const text: Str = switch (spec.verb) {
+        'E' => blk: {
+            if (data.len < 6) return error.InvalidArgument;
+            var w = std.Io.Writer.fixed(&buf);
+            for (data[0..6], 0..) |b, i| {
+                if (spec.sharp and i != 0) try w.writeByte(':');
+                try w.print("{x:0>2}", .{b});
+            }
+            break :blk w.buffered();
+        },
+        'V' => if (data.len >= 4) formatAddress(&buf, v4prefix ++ data[0..4].*) else return error.InvalidArgument,
+        'i' => blk: {
+            const size = @sizeOf(c_ulong);
+            if (data.len < 4 * size) return error.InvalidArgument;
+            var ip: Address = undefined;
+            for (0..4) |i| {
+                const word = std.mem.readInt(c_ulong, data[i * size ..][0..size], @import("builtin").cpu.arch.endian());
+                std.mem.writeInt(u32, ip[i * 4 ..][0..4], @truncate(word), .big);
+            }
+            break :blk formatAddress(&buf, ip);
+        },
+        'I', 'M' => blk: {
+            if (data.len < 16) return error.InvalidArgument;
+            if (spec.verb == 'M') {
+                const n = @clz(~std.mem.readInt(u128, data[0..16], .big));
+                if (std.mem.eql(u8, data[0..16], &mask(n))) break :blk try std.fmt.bufPrint(&buf, "/{d}", .{n});
+            }
+            break :blk formatAddress(&buf, data[0..16].*);
+        },
+        else => "(eipfmt)",
+    };
+    try spec.field.fmtstrcpy(out, text);
+}
+
+test "IP formatting retains first longest zero run" {
+    var buf: [40]u8 = undefined;
+    for ([_]Str{ "::", "::1", "2001:db8::", "192.0.2.1", "1::2:0:3:4:5:6", "1:2:3:4:5:6:7:8" }) |text| {
+        try std.testing.expectEqualStrings(text, formatAddress(&buf, try parseip(text)));
+    }
+}

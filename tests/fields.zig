@@ -663,3 +663,30 @@ test "lib9 error context, swap and read truncation" {
         try t.expectEqualStrings(std.mem.sliceTo(&swapped, 0), b[0..reg.rerrstr(&b)]);
     }
 }
+
+extern fn eipfmt(*anyopaque) c_int;
+test "libip eipfmt addresses, masks, words, ethernet and field padding" {
+    var registry = p9.format.Registry{};
+    for ("EIiVM") |verb| {
+        try t.expectEqual(0, fmtinstall(verb, eipfmt));
+        try registry.fmtinstall(verb, p9.ip.eipfmt);
+    }
+    const compare = struct {
+        fn run(reg: *const p9.format.Registry, format: Cstr, bytes: []const u8) !void {
+            var a: [128]u8 = undefined;
+            var b: [128]u8 = undefined;
+            var w = std.Io.Writer.fixed(&b);
+            const n = snprint(&a, a.len, format, bytes.ptr);
+            try reg.print(&w, std.mem.span(format), &.{.{ .str = bytes }});
+            try t.expectEqualStrings(a[0..@intCast(n)], w.buffered());
+        }
+    }.run;
+    for (0..129) |bits| try compare(&registry, "%8M", &p9.ip.mask(@intCast(bits)));
+    const words = [_]c_ulong{ 0x20010db8, 0, 0, 1 };
+    try compare(&registry, "%i", std.mem.asBytes(&words));
+    for ([_]Cstr{ "%E", "%#E", "%V", "%M", "%I", "%19.8I", "%-25I" }) |pattern| {
+        for ([_][]const u8{ "::", "::1", "1::2:0:3:4:5:6", "2001:db8::", "192.0.2.1", "::ffff:192.0.2.1", "aaaa:bbbb:cccc:dddd:eeee:ffff:1234:5678" }) |value| {
+            try compare(&registry, pattern, &try p9.ip.parseip(value));
+        }
+    }
+}
