@@ -64,8 +64,10 @@ def exercise(screen, editor, cwd):
     screen.button(2, True)
     middle = wait_thumb("middle", lambda y: y > body + (end-body)//3)
     screen.move(bar, body + (end-body)*3//4)
-    screen.button(2, False)
     check(wait_thumb("drag", lambda y: y > middle) > middle > body + (end-body)//3, "No B2 drag")
+    # Continue the B2 drag outside the client twice, as in the rio test.
+    screen.acme_scroll_stop(bar, end)
+    screen.button(2, False)
     screen.click(2, bar, body+1)
     check(wait_thumb("reset", lambda y: y == body) == body, "B2 did not return to top")
     # Search twice without moving the mouse. The second click must wrap.

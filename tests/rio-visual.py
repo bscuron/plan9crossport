@@ -227,6 +227,20 @@ class Screen:
         self.button(button, True)
         self.button(button, False)
 
+    def acme_scroll_stop(self, bar, end):
+        # Wine can omit captured motion outside the client. Repeating the
+        # same bottom stop also catches a suppressed second cursor warp.
+        for dy in (80, 40):
+            self.move(bar+240, end+dy)
+            for _ in range(40):
+                if self.pointer_state()[:2] == (bar, end-1):
+                    shot = self.snapshot(f"acme-outside-{dy}")
+                    if shot.color(bar, end-1) == "ffffea" and shot.color(bar, end-5) == "99994c":
+                        break
+                time.sleep(.05)
+            else:
+                raise RuntimeError(f"Acme missed bottom scroll stop at {(bar, end-1)}, pointer {self.pointer_state()[:2]}")
+
     def terminal_button_three(self, before):
         # A plain press in 9term text must leave the terminal unobscured.
         self.move(320, 310)
@@ -503,7 +517,8 @@ def acme_chord(screen, rio, env, wine):
     # messages. Check disk contents as well as recording the selection.
     cwd = Path(env["WINEPREFIX"]) / "drive_c"
     file = cwd / "chord.txt"
-    file.write_bytes("abcdeλ\nsecond\n".encode())
+    tail = b"123456789\n" * 500
+    file.write_bytes("abcdeλ\nsecond\n".encode() + tail)
     manager = sp.Popen([wine, str(rio)], cwd=cwd, env=env)
     time.sleep(1)
     editor = sp.Popen([wine, str(rio.with_name("acme.exe")), "-c1", "-W", "1000x600",
@@ -513,14 +528,31 @@ def acme_chord(screen, rio, env, wine):
             time.sleep(.4)
             shot = screen.snapshot("acme-original")
             top = next((y for y in range(800) if shot.color(600, y) == "eaffff"), None)
-            if top is None:
+            # rio replaces the Wine title bar and resizes the client.
+            # Wait for Acme to paint all the way to both frame edges.
+            if not top or shot.color(600, top-1) != "55aaaa":
                 continue
             row = next((y for y in range(top, 700) if shot.color(600, y) == "ffffea"), None)
-            if row is not None:
+            if row is None:
+                continue
+            end = next((y for y in range(row, 800) if shot.color(600, y) != "ffffea"), None)
+            if end and shot.color(600, end) == "55aaaa":
                 break
         else:
-            raise RuntimeError("Acme did not paint its first body")
-        left = next(x for x in range(1280) if shot.color(x, row + 90) == "ffffea")
+            raise RuntimeError("Acme did not fill the rio frame")
+        left = next(x for x in range(1280) if shot.color(x, row + 3) == "ffffea")
+        bar = left + 6
+        screen.move(bar, row + 2)
+        screen.button(2, True)
+        screen.acme_scroll_stop(bar, end)
+        screen.move(bar + 120, row)
+        for _ in range(40):
+            if screen.pointer_state()[:2] == (bar, row + 1) and screen.snapshot("acme-top").color(bar, row) == "ffffea":
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError("Acme did not return to the top of its scrollbar")
+        screen.button(2, False)
         screen.move(left + 17, row + 3)
         screen.button(1, True)
         screen.move(left + 62, row + 3)
@@ -531,11 +563,11 @@ def acme_chord(screen, rio, env, wine):
         screen.button(1, False)
         screen.click(2, left + 142, top + 7)  # Putall
         for _ in range(50):
-            if file.read_bytes() == "λ\nsecond\n".encode():
+            if file.read_bytes() == "λ\nsecond\n".encode() + tail:
                 break
             time.sleep(.05)
         else:
-            raise RuntimeError(("B1-B2 cut did not save the expected text", file.read_bytes()))
+            raise RuntimeError(("B1-B2 cut did not save the expected text", file.read_bytes()[:40]))
         print("Acme B1-B2 cut under Windows rio passed")
     finally:
         for proc in (editor, manager):
