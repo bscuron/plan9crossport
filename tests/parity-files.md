@@ -1033,3 +1033,11 @@ Run C fsinit against a private socket pair and return 9P2000.u at msize
 9P-exte followed by a NUL in the buffer. Reuse the buffer at msize 1024
 and return Rerror. The buffer remains unchanged. Each version request
 uses NOTAG, then fsattach and fsclose both use tag zero.
+
+### lib9pclient final walk qid
+
+Mount the C client on a private socket pair. Reply to Tattach with path
+42, Twalk with paths starting at 10, and Topen with path 99. Opening
+a/b reports path 11 through fsqid. A walk of 16 components followed by
+a slash and dot sends a second Twalk with no names and reports 42.
+Ending with just the slash sends one Twalk and reports 25.

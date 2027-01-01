@@ -262,6 +262,7 @@ pub const Client = struct {
     tag: u16 = 0,
     root_fid: u32 = 1,
     root_qid: p.Qid = .{},
+    walked: ?struct { fid: u32, qid: p.Qid } = null,
     fid: u32 = 2,
     debug: bool = false,
     quiet: bool = false,
@@ -348,9 +349,8 @@ pub const Client = struct {
     pub fn openAndUnmount(c: *Client, path: Str, mode: u8) !File {
         if (c.root_fid == p.nofid) return error.NoRoot;
         defer c.unmount();
-        const qid = try c.walkQid(path);
+        try c.walk(path);
         var f = c.file();
-        f.qid = qid;
         errdefer f.close();
         try f.open(mode);
         return f;
@@ -368,22 +368,30 @@ pub const Client = struct {
         _ = try c.walkQid(path);
     }
     fn walkQid(c: *Client, path: Str) !p.Qid {
-        var it = std.mem.tokenizeScalar(u8, path, '/');
+        if (c.root_fid == p.nofid) return error.NoRoot;
+        var rest = std.mem.sliceTo(path, 0);
         var t = Msg{ .kind = .Twalk, .fid = c.root_fid, .newfid = c.fid };
         errdefer if (t.fid != c.root_fid) c.file().close();
-        while (it.next()) |part| {
-            if (eq(part, ".")) continue;
-            if (t.nwalk == p.max_walk) {
-                if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
-                t.fid = c.fid;
-                t.nwalk = 0;
+        while (true) {
+            // fswalk collects a batch before skipping any following dots
+            // or empty elements. They may form a final zero-name walk.
+            t.nwalk = 0;
+            while (rest.len != 0 and t.nwalk < p.max_walk) {
+                const parts = std.mem.cutScalar(u8, rest, '/') orelse .{ rest, "" };
+                rest = parts[1];
+                if (parts[0].len == 0 or eq(parts[0], ".")) continue;
+                t.names[t.nwalk] = parts[0];
+                t.nwalk += 1;
             }
-            t.names[t.nwalk] = part;
-            t.nwalk += 1;
+            const reply = try c.call(t);
+            if (reply.nwalk != t.nwalk) return error.PartialWalk;
+            if (rest.len == 0) {
+                const qid = if (reply.nwalk == 0) c.root_qid else reply.qids[reply.nwalk - 1];
+                c.walked = .{ .fid = c.fid, .qid = qid };
+                return qid;
+            }
+            t.fid = c.fid;
         }
-        const reply = try c.call(t);
-        if (reply.nwalk != t.nwalk) return error.PartialWalk;
-        return if (reply.nwalk == 0) c.root_qid else reply.qids[reply.nwalk - 1];
     }
     /// Path operations walk from root_fid and require c.fid to be unused.
     /// The returned strings borrow storage and survive further RPCs.
@@ -438,8 +446,10 @@ pub const Client = struct {
         if (r.count == 0 and data.len != 0) return error.ShortWrite;
         return r.count;
     }
+    /// fsqid reports the result of the walk even after open or create.
     pub fn file(c: *Client) File {
-        return .{ .client = c, .fid = c.fid };
+        const qid = if (c.walked) |w| if (w.fid == c.fid) w.qid else p.Qid{} else p.Qid{};
+        return .{ .client = c, .fid = c.fid, .qid = qid };
     }
     pub fn stat(c: *Client) !p.Stat {
         return c.file().stat();
@@ -459,6 +469,9 @@ pub const File = struct {
     mode: ?u8 = null,
 
     fn release(f: File) void {
+        if (f.client.walked) |w| {
+            if (w.fid == f.fid) f.client.walked = null;
+        }
         if (!f.managed) return;
         const m = f.client.shared.?;
         m.putFid(f.fid);
@@ -1169,6 +1182,7 @@ fn netWalk(c: *Client, path: Str) !bool {
     }
     if (reply.nwalk != 1) return error.PartialWalk;
     c.fid += 1;
+    c.walked = .{ .fid = c.fid, .qid = reply.qids[0] };
     return true;
 }
 
@@ -1948,6 +1962,46 @@ test "lib9pclient fsversion bounds replies and restores ordinary tags after a fa
         const msg = try receive(&wire, &frame);
         try t.expectEqual(kind, msg.kind);
         try t.expectEqual(0, msg.tag);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient fsqid follows the final walk batch and survives open" {
+    const t = std.testing;
+    var replies: [1024]u8 = undefined;
+    var len: usize = 0;
+    var batch = Msg{ .kind = .Rwalk, .nwalk = p.max_walk };
+    for (&batch.qids, 0..) |*qid, i| qid.path = 10 + i;
+    var pair = batch;
+    pair.nwalk = 2;
+    for ([_]Msg{
+        pair,  .{ .kind = .Ropen, .qid = .{ .path = 99 } }, .{ .kind = .Rclunk },
+        batch, .{ .kind = .Rwalk },                         .{ .kind = .Rclunk },
+        batch, .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .root_fid = 0, .root_qid = .{ .path = 42 }, .fid = 1 };
+    try c.walk("a/b\x00/ignored");
+    try c.open(0);
+    try t.expectEqual(11, c.file().qid.path);
+    c.file().close();
+    try t.expectEqual(0, c.file().qid.path);
+    const path = "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/";
+    try c.walk(path ++ ".");
+    try t.expectEqual(42, c.file().qid.path);
+    c.file().close();
+    try c.walk(path);
+    try t.expectEqual(25, c.file().qid.path);
+    c.file().close();
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [128]u8 = undefined;
+    for ([_]p.Kind{ .Twalk, .Topen, .Tclunk, .Twalk, .Twalk, .Tclunk, .Twalk, .Tclunk }, [_]u16{ 2, 0, 0, 16, 0, 0, 16, 0 }) |kind, count| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(kind, msg.kind);
+        try t.expectEqual(count, msg.nwalk);
+        if (kind == .Twalk) try t.expectEqual(@intFromBool(count == 0), msg.fid);
     }
     try t.expectEqual(0, wire.bufferedLen());
 }
