@@ -92,13 +92,17 @@ const Decimal = struct {
         return d.digits[@intCast(i)];
     }
 };
-pub fn render(f: Format, buf: *[600]u8, value: f64) !Str {
+// Even the smallest subnormal binary64 has an exact fixed-point
+// representation with 1074 fractional digits.
+pub const max_precision = 1074;
+
+pub fn render(f: Format, buf: []u8, value: f64) !Str {
     if (!std.math.isFinite(value)) {
         const upper = std.ascii.isUpper(f.verb);
         if (std.math.isNan(value)) return if (upper) "NAN" else "nan";
         return if (upper) "INF" else "inf";
     }
-    if (f.precision > 200) return error.InvalidFormat;
+    if (f.precision > max_precision) return error.InvalidFormat;
     return renderDigits(f, buf, try Decimal.from(value), false);
 }
 
@@ -175,7 +179,7 @@ pub fn renderPlan9(f: Format, buf: *[600]u8, value: f64) !Str {
     return renderDigits(f, buf, try plan9(value), true);
 }
 
-fn renderDigits(f: Format, buf: *[600]u8, initial: Decimal, half_up: bool) !Str {
+fn renderDigits(f: Format, buf: []u8, initial: Decimal, half_up: bool) !Str {
     var d = initial;
     const verb = std.ascii.toLower(f.verb);
     const precision: i32 = @intCast(if (verb == 'g') @max(1, f.precision) else f.precision);

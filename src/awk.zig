@@ -507,7 +507,7 @@ const Engine = struct {
             return if (flow == .returned) e.returned else .{ .text = "" };
         }
         if (syntax.recordBuiltin(name)) return e.recordBuiltin(name, args);
-        if (eq(name, "sprintf")) return Value.string(try e.format(args));
+        if (eq(name, "sprintf")) return Value.string(std.mem.sliceTo(try e.format(args), 0));
         if (args.len == 0) return error.MissingArgument;
         if (eq(name, "sub") or eq(name, "gsub")) return e.substitute(args, eq(name, "gsub"));
         const x = try e.eval(args[0]);
@@ -597,11 +597,16 @@ const Engine = struct {
         return w.written();
     }
     fn fieldText(out: *Io.Writer, f: Format, prefix: Str, digits: Str, zeros: usize) !void {
-        const padding = f.width -| (prefix.len + digits.len + zeros);
+        try fieldParts(out, f, prefix, zeros, digits, 0, "");
+    }
+    fn fieldParts(out: *Io.Writer, f: Format, prefix: Str, zeros: usize, digits: Str, trailing: usize, exponent: Str) !void {
+        const padding = f.width -| (prefix.len + zeros + digits.len + trailing + exponent.len);
         if (!f.left and !f.zero) try out.splatByteAll(' ', padding);
         try out.writeAll(prefix);
         try out.splatByteAll('0', zeros + if (f.zero and !f.left) padding else 0);
         try out.writeAll(digits);
+        try out.splatByteAll('0', trailing);
+        try out.writeAll(exponent);
         if (f.left) try out.splatByteAll(' ', padding);
     }
     fn sign(f: Format, negative: bool) Str {
@@ -613,14 +618,22 @@ const Engine = struct {
         };
     }
     fn floatField(out: *Io.Writer, f: Format, num: f64) !void {
-        if (f.precision > 200) return error.InvalidFormat;
-        var buf: [600]u8 = undefined;
-        const digits = try awkfloat.render(f, &buf, @abs(num));
-        try fieldText(out, f, sign(f, std.math.signbit(num)), digits, 0);
+        // Higher precisions add only zeroes. Stream those before the
+        // exponent without allocating a second precision-sized buffer.
+        var limited = f;
+        limited.precision = @min(f.precision, awkfloat.max_precision);
+        var buf: [awkfloat.max_precision + 320]u8 = undefined;
+        const digits = try awkfloat.render(limited, &buf, @abs(num));
+        const prefix = sign(f, std.math.signbit(num));
+        if (f.precision == limited.precision or !std.math.isFinite(num) or
+            (std.ascii.toLower(f.verb) == 'g' and !f.alternate))
+            return fieldText(out, f, prefix, digits, 0);
+        const end = std.mem.findAny(u8, digits, "eE") orelse digits.len;
+        try fieldParts(out, f, prefix, 0, digits[0..end], f.precision - limited.precision, digits[end..]);
     }
     fn formatNumber(e: *Engine, fmt: Str, i: *usize, args: []const *Node, j: *usize) anyerror!i32 {
         if (i.* < fmt.len and fmt[i.*] == '*') {
-            if (j.* >= args.len) return error.MissingArgument;
+            if (j.* >= args.len) return e.runtimeErrorAt(e.last_line, "not enough args in printf({s})", .{fmt});
             i.* += 1;
             const n = integer((try e.eval(args[j.*])).number);
             j.* += 1;
@@ -659,13 +672,15 @@ const Engine = struct {
                 '#' => f.alternate = true,
                 else => break,
             };
+            const width_pos = i;
             const width = try e.formatNumber(fmt, &i, args, &j);
             if (width < 0) f.left = true;
             f.width = @abs(width);
             var explicit = false;
+            var prec: i32 = 0;
             if (i < fmt.len and fmt[i] == '.') {
                 i += 1;
-                const prec = try e.formatNumber(fmt, &i, args, &j);
+                prec = try e.formatNumber(fmt, &i, args, &j);
                 if (prec >= 0) {
                     explicit = true;
                     f.precision = @intCast(prec);
@@ -673,9 +688,23 @@ const Engine = struct {
             }
             var long = false;
             while (i < fmt.len and std.mem.findScalar(u8, "hlL", fmt[i]) != null) : (i += 1) long = fmt[i] == 'l';
-            if (i >= fmt.len or j >= args.len) return error.InvalidFormat;
+            if (i >= fmt.len) return error.InvalidFormat;
             f.verb = fmt[i];
             i += 1;
+            if (std.mem.findScalar(u8, "scdiouxXfgGeE", f.verb) == null) {
+                // format() substitutes star arguments before issuing the
+                // warning, then copies the conversion and argument as text.
+                var item = Io.Writer.Allocating.init(e.scratch);
+                for (fmt[next..i], next..) |c, position| {
+                    if (c == '*') {
+                        try item.writer.print("{d}", .{if (position == width_pos) width else prec});
+                    } else try item.writer.writeByte(c);
+                }
+                try e.out.flush();
+                e.diagnostic(e.last_line, "weird printf conversion {s}", .{item.written()});
+                try out.writeAll(item.written());
+            }
+            if (j >= args.len) return e.runtimeErrorAt(e.last_line, "not enough args in printf({s})", .{fmt});
             const v = try e.eval(args[j]);
             j += 1;
             switch (f.verb) {
@@ -687,7 +716,13 @@ const Engine = struct {
                     // The reference passes a single byte to C printf, even
                     // for the first byte of a multibyte string.
                     const byte: u8 = if (v.numeric) @truncate(@as(u64, @bitCast(integer(v.number)))) else if (v.text.?.len == 0) 0 else v.text.?[0];
-                    if (v.numeric and v.number == 0) try out.writeByte(0) else try fieldText(out, f, "", &.{byte}, 0);
+                    if (v.numeric and v.number == 0) {
+                        try out.writeByte(0);
+                    } else if (byte == 0) {
+                        // C sprintf produced a NUL and strlen advances only
+                        // past the left padding, if any.
+                        if (!f.left) try out.splatByteAll(if (f.zero) '0' else ' ', f.width -| 1);
+                    } else try fieldText(out, f, "", &.{byte}, 0);
                 },
                 'd', 'i', 'o', 'u', 'x', 'X' => {
                     const signed = f.verb == 'd' or f.verb == 'i';
@@ -711,7 +746,7 @@ const Engine = struct {
                     try fieldText(out, f, prefix, digits, zeros);
                 },
                 'f', 'g', 'G', 'e', 'E' => try floatField(out, f, v.number),
-                else => return error.InvalidFormat,
+                else => try out.writeAll(try e.convert(v)),
             }
         }
         for (args[j..]) |n| _ = try e.eval(n);

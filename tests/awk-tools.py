@@ -122,6 +122,11 @@ with TemporaryDirectory() as path:
         ("-vx=42", "BEGIN{print x}"), ("-v", "bad", "BEGIN{print 1}"),
         ("-Z", "-unknown", "BEGIN{print 2}"), ("-mx1", "BEGIN{print 1}"),
         ("-mr256", "-mf", "64", "BEGIN{print 3}"),
+        ('BEGIN{printf "%q %08z %+11F",42,7,1/3}',),
+        ('BEGIN{printf "%*.*q",2,3,42}',),
+        ('BEGIN{printf "%q"}',),
+        ('BEGIN{printf "%d %d",1}',),
+        ('{print sprintf("%d %d",NR)}',),
         # Check warning context, return values and side effects together.
         ('BEGIN{print atan2(),atan2(5)}',),
         ('{print atan2(1),length("abc",++i),i}',),
