@@ -24,6 +24,7 @@ const Client = struct {
     activation: u64 = 0,
     hidden: bool = false,
     hold: bool = false,
+    accepts_delete: bool = false,
     unmaps: usize = 0,
     fn visible(c: Client, desktop: u8) bool {
         return !c.hidden and c.desktop == desktop;
@@ -126,14 +127,23 @@ const Manager = struct {
         }
         m.awaiting_class = true;
     }
-    fn closeClient(m: *Manager, id: u32, force: bool) !void {
-        var protocols: Str = if (force) "" else try m.q.property(id, m.atoms.protocols);
+    fn acceptsDelete(m: *Manager, id: u32) !bool {
+        // manage.c:getproto snapshots up to 20 XA_ATOM entries. A
+        // property of another type is not a list of client protocols.
+        const reply = try m.q.ask(20, &.{ id, m.atoms.protocols, 4, 0, 20 }, "");
+        if (reply.msg[1] != 32 or X.word(&reply.msg, 8) != 4) return false;
+        var protocols = reply.data;
         while (protocols.len >= 4) : (protocols = protocols[4..]) {
-            if (X.word(protocols, 0) == m.atoms.delete) {
-                try m.w.request(25, 0, &.{ id, 0, 33 | (32 << 8), id, m.atoms.protocols, m.atoms.delete, 0, 0, 0, 0 }, "");
-                return;
-            }
+            if (X.word(protocols, 0) == m.atoms.delete) return true;
         }
+        return false;
+    }
+    fn closeClient(m: *Manager, c: Client, force: bool, timestamp: u32) !void {
+        if (force or !c.accepts_delete) return m.killClient(c.id);
+        // grab.c:ungrab sets curtime from the selecting ButtonRelease.
+        try m.w.request(25, 0, &.{ c.id, 0, 33 | (32 << 8), c.id, m.atoms.protocols, m.atoms.delete, timestamp, 0, 0, 0 }, "");
+    }
+    fn killClient(m: *Manager, id: u32) !void {
         // XKillClient closes the connection that owns this managed
         // window. DestroyWindow alone leaves the application running.
         try m.w.request(113, 0, &.{id}, "");
@@ -145,7 +155,7 @@ const Manager = struct {
         m.drag = null;
         m.target = 0;
     }
-    fn release(m: *Manager, button: u8, p: Point, child: u32, state: u16) !void {
+    fn release(m: *Manager, button: u8, p: Point, child: u32, state: u16, timestamp: u32) !void {
         const shift = state & 1 != 0;
         if (m.menu.n != 0) {
             if (button != m.menu.button) return;
@@ -185,13 +195,13 @@ const Manager = struct {
                 return;
             }
             try m.cancel();
-            if (action == .delete) try m.closeClient(id, shift);
+            if (action == .delete) try m.closeClient(m.clients.items[i], shift, timestamp);
             if (action == .hide) try m.hide(i);
             return;
         };
         try m.cancel();
         if (button != drag.button) {
-            if (action == .new) try m.closeClient(id, true);
+            if (action == .new) try m.killClient(id);
             return;
         }
         if (drag.original != null and p.x == drag.from.x and p.y == drag.from.y) return m.focus(id, true);
@@ -202,7 +212,7 @@ const Manager = struct {
         r.height -= 2 * border;
         const invalid = r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535;
         if (action == .new) {
-            if (invalid or r.width < m.terminal_min.x or r.height < m.terminal_min.y) return m.closeClient(id, true);
+            if (invalid or r.width < m.terminal_min.x or r.height < m.terminal_min.y) return m.killClient(id);
             try m.manage(id, false, r);
         } else if (!invalid and m.find(id) != null) {
             try r.configure(m.w, id);
@@ -213,7 +223,7 @@ const Manager = struct {
         if (m.menu.n != 0) return;
         if (m.pending) |action| {
             if (button != 3 or m.drag != null) {
-                if (action == .new) try m.closeClient(m.target, true);
+                if (action == .new) try m.killClient(m.target);
                 return m.cancel();
             }
             if (action == .new or (action == .reshape and m.target != 0)) {
@@ -412,6 +422,7 @@ const Manager = struct {
             break :blk hints.len >= 12 and X.word(hints, 8) == 3;
         };
         if (already and attr[26] != 2 and !iconic) return;
+        const accepts_delete = try m.acceptsDelete(id);
         const transient_hint = try m.q.property(id, 68); // WM_TRANSIENT_FOR
         const parent = if (transient_hint.len >= 4) X.word(transient_hint, 0) else 0;
         const normal = try m.q.property(id, 40); // WM_NORMAL_HINTS
@@ -461,7 +472,15 @@ const Manager = struct {
         // Enter and pointer motion reveal a crossing onto the native border.
         try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | (1 << 21) | 0x50 }, "");
         for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
-        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hints = Drag.Hints.parse(normal), .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
+        try m.clients.append(m.a, .{
+            .id = id,
+            .desktop = m.desktop,
+            .border = border,
+            .hints = Drag.Hints.parse(normal),
+            .outer = if (thickness != 0) outer else null,
+            .hold = try m.holdMode(id),
+            .accepts_delete = accepts_delete,
+        });
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];
             hidden.hidden = true;
@@ -576,7 +595,7 @@ const Manager = struct {
                 }
                 switch (msg[0] & 127) {
                     4 => try m.press(msg[1], m.frame.owner(m.w, X.word(msg, 12)), m.frame.owner(m.w, X.word(msg, 16)), p, X.half(msg, 28)),
-                    5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28)),
+                    5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28), X.word(msg, 4)),
                     else => {
                         const target = X.word(msg, 12);
                         if (m.menu.n != 0) {
