@@ -111,6 +111,8 @@ with tempfile.TemporaryDirectory() as d:
                      ("sys", "one", "tag", "ipmask"),
                      ("sys", "six", "ip", "tag", "ipmask"),
                      ("ip", "192.0.2.19", "ip", "ipmask", "tag"),
+                     ("ip", "10.2.3.4", "ip", "@ipmask"),
+                     ("ip", "10.2.3.4", "ipmask", "ipmask"),
                      ("sys", "missing", "ip")):
             params = ("ndbipquery", "-f", hosts, *args)
             expected = run(False, *params)

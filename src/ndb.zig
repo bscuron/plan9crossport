@@ -340,9 +340,11 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
         return 1;
     };
     if (ip) {
-        var data = Io.Writer.Allocating.init(a);
-        try ipQuery(.{ .io = io, .a = a, .files = files, .log = out }, args, &data.writer);
-        try out.writeAll(data.written());
+        const db = Lookup{ .a = a, .indexed = .{ .io = io, .files = files, .log = out } };
+        if (try ipInfo(db, args[0], args[1], args[2..])) |entry| {
+            for (entry.fields) |field| try field.print(out);
+        }
+        try out.writeByte('\n');
     } else {
         const count = if (args.len == 4) @max(0, @import("strtol.zig").atoi(args[3])) else 1;
         if (count == 0) return 0;
@@ -392,15 +394,18 @@ pub fn ipattr(name: Str) Str {
 }
 
 const Lookup = struct {
-    io: Io,
     a: Alloc,
-    files: []Source,
-    log: *Io.Writer,
+    entries: []const Entry = &.{},
+    indexed: ?struct { io: Io, files: []Source, log: *Io.Writer } = null,
 
     fn find(db: Lookup, key: Str, value: Str, first_ip: bool) ![]const Entry {
         var matches: std.ArrayList(Entry) = .empty;
-        for (db.files) |*file| {
-            const entries = try file.candidates(db.io, db.a, key, value, db.log);
+        const count = if (db.indexed) |src| src.files.len else 1;
+        for (0..count) |n| {
+            const entries = if (db.indexed) |src|
+                try src.files[n].candidates(src.io, db.a, key, value, src.log)
+            else
+                db.entries;
             for (entries) |e| {
                 const i = e.match(key, value) orelse continue;
                 if (first_ip and e.lookup(i, "ip") == null) continue;
@@ -413,51 +418,72 @@ const Lookup = struct {
 };
 
 const Selection = struct {
-    requested: Args,
+    requested: []const Str,
     found: []bool,
     db: Lookup,
-    out: *Io.Writer,
-    fn emit(s: Selection, t: Tuple, ignore: []const bool) !void {
-        for (s.requested, 0..) |request, i| {
-            const expand = std.mem.startsWith(u8, request, "@");
-            if (ignore[i] or !eq(if (expand) request[1..] else request, t.attr)) continue;
-            s.found[i] = true;
-            if (expand) {
-                const key = ipattr(t.value);
-                if (!eq(key, "ip")) {
-                    for (try s.db.find(key, t.value, true)) |e| {
-                        for (e.fields) |field| if (eq(field.attr, "ip")) try s.out.print("{s}={s} ", .{ t.attr, field.value });
-                    }
-                    return;
+    fields: std.ArrayList(Tuple) = .empty,
+    line: usize = 0,
+
+    fn append(s: *Selection, attr: Str, value: Str) !void {
+        try s.fields.append(s.db.a, .{ .attr = attr, .value = value, .line = s.line });
+    }
+
+    fn attribute(request: Str) Str {
+        const name = if (std.mem.startsWith(u8, request, "@")) request[1..] else request;
+        return name[0..@min(name.len, 31)];
+    }
+
+    fn filter(s: *Selection, fields: []const Tuple, ignore: []const bool) !void {
+        var prev: ?usize = null;
+        for (fields) |t| {
+            for (s.requested, 0..) |request, i| {
+                if (ignore[i] or !eq(attribute(request), t.attr)) continue;
+                if (prev != t.line) {
+                    s.line += 1;
+                    prev = t.line;
                 }
+                s.found[i] = true;
+                if (std.mem.startsWith(u8, request, "@") and !eq(ipattr(t.value), "ip")) {
+                    for (try s.db.find(ipattr(t.value), t.value, true)) |e| {
+                        for (e.fields) |field| if (eq(field.attr, "ip")) try s.append(t.attr, field.value);
+                    }
+                } else try s.append(t.attr, t.value);
+                break;
             }
-            try t.print(s.out);
-            return;
         }
     }
+
+    fn result(s: Selection) ?Entry {
+        if (s.fields.items.len == 0) return null;
+        return .{ .fields = s.fields.items, .offset = 0 };
+    }
 };
-fn ipQuery(db: Lookup, args: Args, out: *Io.Writer) !void {
+
+/// Collect host attributes, then inherit missing ones from enclosing networks.
+/// Prefix a requested attribute with @ to expand names to their IP addresses.
+/// Allocate in an arena and retain the database and input strings for the result.
+pub fn ndbipinfo(a: Alloc, entries: []const Entry, key: Str, val: Str, requested: []const Str) !?Entry {
+    return ipInfo(.{ .a = a, .entries = entries }, key, val, requested);
+}
+
+fn ipInfo(db: Lookup, key: Str, val: Str, requested: []const Str) !?Entry {
     const a = db.a;
-    const found = try a.alloc(bool, args.len - 2);
+    const found = try a.alloc(bool, requested.len);
     @memset(found, false);
     const ignore = try a.dupe(bool, found);
-    const sel = Selection{ .requested = args[2..], .found = found, .out = out, .db = db };
+    var sel = Selection{ .requested = requested, .found = found, .db = db };
     var ip: ?Str = null;
-    for (try db.find(args[0], args[1], false)) |e| {
-        const i = e.match(args[0], args[1]) orelse continue;
+    for (try db.find(key, val, false)) |e| {
+        const i = e.match(key, val) orelse continue;
         if (ip == null) ip = e.lookup(i, "ip") orelse continue;
-        var first = i;
-        var end = i + 1;
-        while (first > 0 and e.fields[first - 1].line == e.fields[i].line) first -= 1;
-        while (end < e.fields.len and e.fields[end].line == e.fields[i].line) end += 1;
-        for ([_][]const Tuple{ e.fields[i..end], e.fields[first..i], e.fields[end..], e.fields[0..first] }) |part| for (part) |t| try sel.emit(t, ignore);
+        try sel.filter((try ndbreorder(a, e, i)).fields, ignore);
     }
-    if (ip == null and eq(args[0], "ip")) {
-        ip = args[1];
-        try sel.emit(.{ .attr = "ip", .value = args[1], .line = 0 }, ignore);
+    if (ip == null and eq(key, "ip")) {
+        ip = val;
+        try sel.filter(&.{.{ .attr = "ip", .value = val, .line = 0 }}, ignore);
     }
     if (ip) |value| {
-        const address = net.parseip(value) catch return out.writeByte('\n');
+        const address = net.parseip(value) catch return sel.result();
         var bits: usize = if (net.isv4(address)) 128 else 65;
         const min: usize = if (net.isv4(address)) 100 else 2;
         while (bits > min) : (bits -= 1) {
@@ -471,12 +497,19 @@ fn ipQuery(db: Lookup, args: Args, out: *Io.Writer) !void {
                 const m = if (e.lookup(0, "ipmask")) |s| net.parseipmask(s) catch continue else net.mask(net.defmask(subnet));
                 if (!std.mem.eql(u8, &net.maskip(m, net.mask(prefix)), &m)) continue;
                 @memcpy(ignore, found);
-                for (e.fields) |t| try sel.emit(t, ignore);
+                try sel.filter(e.fields, ignore);
             }
         }
-        for (sel.requested, found) |key, done| if (!done and eq(key, "ipmask")) try out.print("ipmask=/{d} ", .{net.defmask(address)});
+        for (requested, found) |request, done| {
+            if (!eq(Selection.attribute(request), "ipmask")) continue;
+            if (!done) {
+                sel.line += 1;
+                try sel.append("ipmask", try std.fmt.allocPrint(a, "/{d}", .{net.defmask(address)}));
+            }
+            break;
+        }
     }
-    try out.writeByte('\n');
+    return sel.result();
 }
 
 const chain = 1 << 23;
@@ -766,4 +799,28 @@ test "ndbgetipaddr keeps all addresses from the first qualifying entry" {
         const literal = (try ndbgetipaddr(a, &.{}, ip)).?;
         try t.expectEqualStrings(ip, literal.fields[0].value);
     }
+}
+
+test "ndbipinfo keeps host lines ahead of inherited network attributes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const db = try parse(a, "sys=one tag=skipped\ntag=other\n gw=r sys=one ip=192.0.2.13 tag=host\n" ++
+        "sys=one tag=again\nsys=r ip=192.0.2.1 ip=192.0.2.2\n" ++
+        "ipnet=site ip=192.0.2.0 ipmask=255.255.255.0 tag=site dns=r\n");
+    const attrs = &.{ "@gw", "tag", "ip", "@dns", "ipnet" };
+    const info = (try ndbipinfo(a, db, "sys", "one", attrs)).?;
+    const values = [_]Str{ "192.0.2.13", "host", "192.0.2.1", "192.0.2.2", "other", "again", "site", "192.0.2.1", "192.0.2.2" };
+    const lines = [_]usize{ 1, 1, 1, 1, 2, 3, 4, 4, 4 };
+    for (info.fields, values, lines) |field, value, line| {
+        try t.expectEqualStrings(value, field.value);
+        try t.expectEqual(line, field.line);
+    }
+    try t.expectEqualStrings("gw", info.fields[2].attr);
+    try t.expectEqualStrings("dns", info.fields[8].attr);
+    try t.expect(try ndbipinfo(a, db, "sys", "absent", attrs) == null);
+    const fallback = (try ndbipinfo(a, db, "ip", "10.2.3.4", &.{ "ip", "@ipmask", "ipmask" })).?;
+    try t.expectEqual(2, fallback.fields.len);
+    try t.expectEqualStrings("/104", fallback.lookup(0, "ipmask").?);
 }
