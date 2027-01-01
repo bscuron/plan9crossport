@@ -486,6 +486,42 @@ fn listNumber(tok: Token, key: Str, default: i64) i64 {
     return if (value.len == 0) default else signedDecimal(value);
 }
 
+// The formatter and structured parser both follow build.c's unusual
+// rule that closing a list pops one counter, not the entire list scope.
+pub const ListState = struct {
+    types: ListStack(ListType) = .{},
+    counts: ListStack(i64) = .{},
+
+    pub fn enter(l: *ListState, tok: Token) void {
+        l.types.push(ListType.fromToken(tok, if (tok.is("ol")) .decimal else .disc));
+        l.counts.push(listNumber(tok, "start", 1));
+    }
+
+    pub fn leave(l: *ListState) bool {
+        if (l.types.len == 0) return false;
+        l.types.pop();
+        l.counts.pop();
+        return true;
+    }
+
+    const Marker = struct { text: Str, hang: i32 };
+
+    pub fn next(l: *ListState, a: std.mem.Allocator, tok: Token) !?Marker {
+        const previous = l.types.top() orelse return null;
+        const kind = ListType.fromToken(tok, previous);
+        if (kind != previous) l.types.push(kind);
+        const n = listNumber(tok, "value", l.counts.top() orelse 1);
+        l.counts.push(n + 1);
+        return .{
+            .text = try kind.marker(a, n),
+            .hang = switch (kind) {
+                .disc, .square, .circle => 7,
+                else => 9,
+            },
+        };
+    }
+};
+
 const Shared = struct {
     current_map: ?*Map = null,
     current_form: ?*Form = null,
@@ -508,8 +544,7 @@ const Builder = struct {
     anchor: usize = 0,
 
     state: u32 = IFwrap,
-    list_types: ListStack(ListType) = .{},
-    list_counts: ListStack(i64) = .{},
+    lists: ListState = .{},
     definitions: ListStack(bool) = .{},
     skip_white: bool = false,
     skipping: bool = false,
@@ -591,11 +626,8 @@ const Builder = struct {
         b.block(true);
         if (tok.kind == .start) {
             b.indent(1);
-            b.list_types.push(ListType.fromToken(tok, if (tok.is("ol")) .decimal else .disc));
-            b.list_counts.push(listNumber(tok, "start", 1));
-        } else if (b.list_types.len > 0) {
-            b.list_types.pop();
-            b.list_counts.pop();
+            b.lists.enter(tok);
+        } else if (b.lists.leave()) {
             b.indent(-1);
         }
     }
@@ -603,18 +635,10 @@ const Builder = struct {
     fn listItem(b: *Builder, tok: Token) !void {
         b.block(false);
         if (tok.kind == .end) return;
-        const previous = b.list_types.top() orelse return;
-        const kind = ListType.fromToken(tok, previous);
-        if (kind != previous) b.list_types.push(kind);
-        const n = listNumber(tok, "value", b.list_counts.top() orelse 1);
-        const offset: i32 = switch (kind) {
-            .disc, .square, .circle => 7,
-            else => 9,
-        };
-        b.hang(offset);
-        try b.textItem(try kind.marker(b.a, n));
-        b.list_counts.push(n + 1);
-        b.hang(-offset);
+        const marker = try b.lists.next(b.a, tok) orelse return;
+        b.hang(marker.hang);
+        try b.textItem(marker.text);
+        b.hang(-marker.hang);
         b.skip_white = true;
     }
 

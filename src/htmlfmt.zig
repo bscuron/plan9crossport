@@ -34,46 +34,6 @@ fn baseUrl(url: Str) ?Str {
     return url[0..@max(end, slash)];
 }
 
-const List = struct {
-    style: Str,
-    count: i64,
-
-    fn typeOf(item: html.Item, default: Str) Str {
-        const value = item.attribute("type") orelse return default;
-        if (value.len == 1 and std.mem.findScalar(u8, "aAiI1", value[0]) != null) return value;
-        for ([_]Str{ "circle", "square", "disc" }) |kind| if (std.ascii.eqlIgnoreCase(value, kind)) return kind;
-        return default;
-    }
-
-    fn counter(item: html.Item, attr: Str, default: i64) i64 {
-        return std.fmt.parseInt(i64, item.attribute(attr) orelse return default, 10) catch default;
-    }
-
-    fn marker(list: *List, a: Allocator, item: html.Item) !Str {
-        list.style = typeOf(item, list.style);
-        const n = counter(item, "value", list.count);
-        list.count = n +| 1;
-        switch (list.style[0]) {
-            '1' => return std.fmt.allocPrint(a, "{d}.", .{n}),
-            'i', 'I' => {
-                const roman = [_]Str{ "I.", "II.", "III.", "IV.", "V.", "VI.", "VII.", "VIII.", "IX.", "X.", "XI.", "XII.", "XIII.", "XIV.", "XV." };
-                const value = roman[@intCast(std.math.clamp(n, 1, roman.len) - 1)];
-                return if (list.style[0] == 'I') value else try std.ascii.allocLowerString(a, value);
-            },
-            'a', 'A' => {
-                // libhtml listmark tests the sum as its condition instead
-                // of adding the index to the character after the test.
-                const lower = list.style[0] == 'a';
-                if (n <= 26) return if (lower or n > 1) "a." else "A.";
-                return if (lower or @mod(n - 1, 26) != 0) "aa." else "Aa.";
-            },
-            's' => return "∎",
-            'c' => return "∘",
-            else => return "•",
-        }
-    }
-};
-
 fn validInput(item: html.Item) bool {
     const kind = item.attribute("type") orelse return true;
     if (std.ascii.eqlIgnoreCase(kind, "checkbox")) return item.attribute("name") != null;
@@ -142,7 +102,7 @@ const Render = struct {
     pre: bool = false,
     leading_break: bool = false,
     anchor: ?Str = null,
-    lists: std.ArrayList(List) = .empty,
+    lists: @import("htmlitems.zig").ListState = .{},
 
     fn newline(r: *Render, n: usize) void {
         r.breaks = @max(n, r.breaks);
@@ -288,16 +248,15 @@ const Render = struct {
                     r.newline(2);
                 }
             } else if (item.is("ol") or item.is("ul") or item.is("dir") or item.is("menu")) {
-                if (end) _ = r.lists.pop() else try r.lists.append(r.a, .{
-                    .style = List.typeOf(item, if (item.is("ol")) "1" else "disc"),
-                    .count = List.counter(item, "start", 1),
-                });
+                if (end) _ = r.lists.leave() else r.lists.enter(item);
                 r.newline(2);
             } else if (item.is("li")) {
                 r.newline(1);
-                if (!end and r.lists.items.len != 0) {
-                    const list = &r.lists.items[r.lists.items.len - 1];
-                    try r.word(try list.marker(r.a, item));
+                if (!end) {
+                    if (try r.lists.next(r.a, item)) |marker| {
+                        try r.word(marker.text);
+                        try r.link();
+                    }
                 }
             } else if (item.is("pre")) {
                 r.pre = !end;
