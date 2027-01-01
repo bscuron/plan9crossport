@@ -240,6 +240,12 @@ reference was plan9port at `5eb5c9fa`.
   257 in Zig. Both now use the logical client origin at x=380 even
   though xwininfo reports 381. Native window moves in Zig can still
   produce a separate server ConfigureNotify.
+* The `dynamic-grid` case updates the maximum and increments on a
+  mapped client. A horizontal pull initially clips the height to
+  136 pixels. C rounds it to 120 on motion, while Zig kept 136.
+  Both now carry the previous outline size into the next calculation,
+  round the width on vertical pulls and drop the limits and increments
+  when the application deletes WM_NORMAL_HINTS.
 * The `remap-hints` case changes WM_NORMAL_HINTS while a window is
   withdrawn. On remap, C retained the original minimum and used the
   new increments and maximum. Corner pulls produced 100×60, 220×132

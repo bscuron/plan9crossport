@@ -127,6 +127,15 @@ pub fn rect(d: Drag, p: Point) Rect {
         d.hints.apply(&sweep, p.x < d.from.x, p.y < d.from.y, 2 * d.border);
         return sweep;
     };
+    // pullcalc updates the client rectangle on every motion. An edge
+    // pull carries forward the other dimension, which can snap again
+    // if a new maximum clipped the initial outline between increments.
+    if (d.button != 3 and (p.x != d.from.x or p.y != d.from.y or d.pulled)) {
+        if (d.last) |last| {
+            if (!d.left and !d.right) r.width = last.width;
+            if (!d.top and !d.bottom) r.height = last.height;
+        }
+    }
     if (d.stationary(p)) {
         // pullcalc compensates the press offset before enforcing hints.
         // Off-grid clients still snap on a click, but moves keep their size.
@@ -287,6 +296,19 @@ test "terminal sweeps snap toward the base even below the minimum" {
     h.terminal = false;
     h.apply(&r, true, true, 8);
     try std.testing.expectEqual(Rect{ .x = -17, .y = -3, .width = 82, .height = 53 }, r);
+}
+
+test "edge motion snaps the untouched size after the maximum clips it" {
+    var d = Drag{
+        .button = 1,
+        .from = .{ .x = 462, .y = 215 },
+        .original = .{ .x = 216, .y = 166, .width = 248, .height = 158 },
+        .right = true,
+        .hints = .{ .min = .{ .x = 100, .y = 60 }, .max = .{ .x = 325, .y = 136 }, .step = .{ .x = 30, .y = 20 } },
+    };
+    d.last = d.rect(d.from);
+    try std.testing.expectEqual(144, d.rect(d.from).height);
+    try std.testing.expectEqual(128, d.rect(.{ .x = 587, .y = 215 }).height);
 }
 
 test "stationary pulls snap off-grid clients while moves retain their size" {
