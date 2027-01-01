@@ -262,7 +262,7 @@ cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -lXtst -o "$tmp/pr
 watch=$!
 sleep 1
 kill -0 "$watch"
-listing 0 'winwatch .*Plan9'
+listing 0 'winwatch .*winwatch'
 "$tmp/probe"
 wait "$watch"
 watch=
