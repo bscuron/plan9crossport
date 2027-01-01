@@ -4,6 +4,9 @@ const Io = std.Io;
 const p = @import("ninep.zig");
 const Msg = p.Message;
 pub const max_frame = 8192 + 24;
+pub const Tree = @import("9ptree.zig").Tree;
+pub const File = @import("9ptree.zig").File;
+pub const Readdir = @import("9ptree.zig").Readdir;
 
 pub const Options = struct {
     debug_name: ?[]const u8 = null,
@@ -823,4 +826,71 @@ test "lib9p command errors bound quotes within ERRMAX" {
     defer cb.deinit();
     const reply = try cb.respondcmderror("failed", &.{});
     try std.testing.expectEqualStrings("failed: \"hi '" ++ words ++ words ++ "lon'\"", reply.ename);
+}
+
+test "lib9p synthetic tree reuses directory slots and retains removed files" {
+    const t = std.testing;
+    const Monitor = struct {
+        var log: [5]u8 = undefined;
+        var n: usize = 0;
+        fn drop(f: *File) void {
+            log[n] = f.dir.name[0];
+            n += 1;
+        }
+    };
+    Monitor.n = 0;
+    const tree = try Tree.init(t.io, t.allocator, "ann", "staff", 0o755, Monitor.drop);
+    const root = tree.root;
+    try t.expectError(error.CannotRemoveRoot, root.retain().removefile());
+    const a = try root.createfile("a", null, 0x80000000 | 0o755, null);
+    try t.expectEqualStrings("ann", a.dir.uid);
+    try t.expectEqualStrings("unknown", a.dir.muid);
+    try t.expectEqual(0, a.dir.qid.path);
+    const b = try a.createfile("b", "staff", 0x60000000 | 0o421, null);
+    try t.expectEqual(1, b.dir.qid.path);
+    try t.expectEqual(0x60, b.dir.qid.kind);
+    try t.expect(b.hasperm("staff", 7));
+    try t.expect(!b.hasperm("ann", 7));
+    try t.expectError(error.FileAlreadyExists, a.createfile("b", null, 0, null));
+    try t.expectError(error.CreateInNonDirectory, b.createfile("bad", null, 0, null));
+    try t.expect(b.opendirfile() == null);
+    try t.expect(root.retain().walkfile("/a") == null);
+    const walked = root.retain().walkfile("a/b/../").?;
+    try t.expect(walked == a);
+    try t.expectError(error.HasChildren, walked.removefile());
+    const c = try root.createfile("c", null, 0, null);
+    var reader = root.opendirfile().?;
+    try c.removefile();
+    const d = try root.createfile("d", null, 0, null);
+    try t.expectEqual(3, d.dir.qid.path);
+    var buf: [512]u8 = undefined;
+    try t.expectEqual(0, try reader.readdirfile(buf[0..2]));
+    const n = try reader.readdirfile(&buf);
+    const split = d.dir.sizeD2M();
+    try t.expectEqualStrings("d", (try p.Stat.decode(buf[0..split])).name);
+    try t.expectEqualStrings("a", (try p.Stat.decode(buf[split..n])).name);
+    reader.closedirfile();
+    const hold = b.retain();
+    try b.removefile();
+    try t.expect(root.retain().walkfile("a/b") == null);
+    try t.expectEqualStrings("c", Monitor.log[0..Monitor.n]);
+    try t.expectError(error.NoParent, hold.removefile());
+    try a.removefile();
+    try d.removefile();
+    tree.deinit();
+    try t.expectEqualStrings("cbad/", &Monitor.log);
+}
+
+test "lib9p tree frees linked descendants and partially allocated file metadata" {
+    const t = std.testing;
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const tree = try Tree.init(t.io, allocator, "owner", null, 0o755, null);
+            defer tree.deinit();
+            const dir = try tree.root.createfile("d", null, 0x80000000, null);
+            defer dir.closefile();
+            (try dir.createfile("f", "other", 0o600, null)).closefile();
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Case.run, .{});
 }
