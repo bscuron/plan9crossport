@@ -84,3 +84,22 @@ blocks += [bytes(rng.choices(alphabet, k=rng.randrange(120))) for _ in range(256
 script = b"".join(b"[" + block + b"]pfPc\n" for block in blocks)
 assert result(reference, script) == result(candidate, script)
 print(f"dc matched {len(blocks)} signed string blocks")
+
+# Successful comparisons execute the same block returned by l. Missing
+# functions install a recovery macro on the stack, other slots yield zero.
+macros = [
+    b"4l<1>xf 4 1 1=<22>f c 7 1 1=ap",
+    b"1 2=<1> 7p 1 2!=<1>p",
+    b"2l<1>Pf l<22>P l<23>P",
+    b"[l<3>x7p]x f [1 1=<4>]x f",
+    b"[3p]s<1>l<1>x [4p]S<1>l<1>xL<1>x l<1>x",
+    b"7s<a>l1p 8s<353>lap 9s<>l<0>p",
+    b"3 50xf c _1x _100x 1234x 0x 50sa 1 1=af",
+    b"4950xf 5152sa laxf",
+    "é[é]x".encode() + b"[\xff]x\xff",
+]
+for key in range(25):
+    macros.append(f"7 1 1=<{key}>f l<{key}>xf".encode())
+for script in macros:
+    assert result(reference, script + b"\n") == result(candidate, script + b"\n"), script
+print(f"dc matched {len(macros)} register and macro scripts")

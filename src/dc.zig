@@ -300,6 +300,16 @@ pub const Machine = struct {
         try m.push(.{ .text = s.items });
     }
 
+    // Both l and a successful comparison call load in dc.c. The first
+    // 23 registers are reserved for bc functions. The fallback macro
+    // clears the arguments, returns zero and unwinds one call.
+    fn load(m: *Machine, a: Allocator, key: u8) !void {
+        if (m.registers[key].getLastOrNull()) |v| return m.duplicate(v);
+        if (key > 0o26) return m.integer(a, 0);
+        try m.out.print("function {c} undefined\n", .{key + ('a' - 1)});
+        try m.push(.{ .text = "c0 1Q" });
+    }
+
     fn register(m: *Machine, a: Allocator, cmd: u8, in: *const Input) !void {
         // Validate operands before consuming the register name. On failure
         // the next input byte remains a command.
@@ -312,7 +322,8 @@ pub const Machine = struct {
             if (index >= 2048) return m.out.writeAll("index too big\n");
             slot = @intCast(index);
         }
-        const r = &m.registers[try registerKey(in)];
+        const key = try registerKey(in);
+        const r = &m.registers[key];
         switch (cmd) {
             's', 'S' => {
                 if (cmd == 's') if (r.pop()) |v| {
@@ -322,9 +333,7 @@ pub const Machine = struct {
                 try m.reserve(r);
                 r.appendAssumeCapacity(m.stack.pop().?);
             },
-            'l' => {
-                if (r.getLastOrNull()) |v| try m.duplicate(v) else try m.integer(a, 0);
-            },
+            'l' => try m.load(a, key),
             'L' => {
                 try m.reserve(&m.stack);
                 m.stack.appendAssumeCapacity(r.pop() orelse return m.out.writeAll("L?\n"));
@@ -363,22 +372,28 @@ pub const Machine = struct {
         while (true) {
             const d = try in.takeByte();
             if (d == '>') return n;
-            if (!std.ascii.isDigit(d)) return error.ExpectedNumber;
-            n = n *% 10 +% (d - '0');
+            // getstk accumulates every byte up to '>'; register callers
+            // mask the result to eight bits.
+            n = n *% 10 +% d -% '0';
         }
     }
 
-    fn macro(m: *Machine, value: Value, caller: *const Input, tail: bool) anyerror!void {
+    fn executeTop(m: *Machine, a: Allocator, in: *const Input) !void {
+        // x reads the whole block, including a number's scale byte.
+        const v = try m.pop(a);
+        try m.macro(try valueBlock(a, v), in, true);
+    }
+
+    fn macro(m: *Machine, block: Str, caller: *const Input, tail: bool) anyerror!void {
         const depth = caller.depth;
-        if (value != .text) return;
         // A final conditional call is dc's loop instruction. Reuse its frame
         // so a bc while loop can run for more than the maximum nesting depth.
         if (tail and depth != 0 and caller.reader.bufferedLen() == 0) {
-            m.tail_call = try m.gpa.dupe(u8, value.text);
+            m.tail_call = try m.gpa.dupe(u8, block);
             return;
         }
         if (depth >= 100) return m.out.writeAll("nesting depth\n");
-        var source = value.text;
+        var source = block;
         var owned: ?[]u8 = null;
         defer if (owned) |s| m.gpa.free(s);
         while (true) {
@@ -445,7 +460,7 @@ pub const Machine = struct {
             try line.append(a, c);
             if (c == '\\') try line.append(a, try m.stdin.takeByte());
         }
-        try m.macro(.{ .text = line.items }, in, false);
+        try m.macro(line.items, in, false);
     }
 
     fn command(m: *Machine, a: Allocator, in: *const Input, cmd: u8) anyerror!void {
@@ -516,7 +531,7 @@ pub const Machine = struct {
             },
             's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, in),
             '[' => try m.string(a, in),
-            'x' => try m.macro(try m.pop(a), in, true),
+            'x' => try m.executeTop(a, in),
             '?' => try m.question(a, in),
             'q' => m.quit = 2,
             'Q' => {
@@ -559,11 +574,16 @@ pub const Machine = struct {
                     else => order == .eq,
                 };
                 if (pass != (cmd == '!')) {
-                    const v = m.registers[key].getLastOrNull() orelse return;
-                    try m.macro(try v.clone(a), in, true);
+                    try m.load(a, key);
+                    try m.executeTop(a, in);
                 }
             },
-            else => try m.out.print("{o} is unimplemented\n", .{cmd}),
+            else => {
+                // sgetc reads signed char from macros. Bgetc reads unsigned
+                // bytes from files. The command switch ignores -1.
+                const code: i16 = if (in.depth == 0) cmd else @as(i8, @bitCast(cmd));
+                if (code != -1) try m.out.print("{o} is unimplemented\n", .{code});
+            },
         }
     }
 
@@ -724,4 +744,17 @@ test "dc p and f use signed bytes while P formats a whole string" {
     defer m.deinit();
     try m.execute(&in, null);
     try std.testing.expectEqualStrings("--10-950./\n--10-950./\néhllo\nhéllod\n��d000\n", out.written());
+}
+
+test "dc loads undefined functions and executes signed macro bytes" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("4l<1>xf 4 1 1=<22>f c 7 1 1=ap c 3 50xf c _1x é[é]x[\xff]x\xff\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, null);
+    try std.testing.expectEqualStrings("function a undefined\n0\nfunction v undefined\n0\n0 is unimplemented\n7\n" ++
+        "0 is unimplemented\n2\n3\n0 is unimplemented\n303 is unimplemented\n251 is unimplemented\n" ++
+        "-75 is unimplemented\n-127 is unimplemented\n377 is unimplemented\n", out.written());
 }
