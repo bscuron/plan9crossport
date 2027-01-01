@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
 
 def exercise(manager, kind=None):
     size = "160x96" if kind == "small" else "1280x800"
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("multinew", "multigrab"), size=size) as (s, env, cwd):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("multinew", "multigrab", "multipull"), size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -259,12 +259,16 @@ def exercise(manager, kind=None):
                     s.xt.XTestFakeKeyEvent(s.display, code, 1, C.c_ulong(10))
                 assert menu(2, 60, 40) == (0, 40, -483, 32, 643, 16)
                 return
-            if kind in ("multinew", "multigrab"):
+            if kind in ("multinew", "multigrab", "multipull"):
                 s.x.XRootWindow.restype = C.c_ulong
                 roots = [s.x.XRootWindow(s.display, i) for i in range(2)]
                 command = ('echo "$DISPLAY" >where; read kind dest <next; '
                            'if test -n "$dest"; then export DISPLAY="$dest"; fi; '
                            'exec ./probe "$kind" 0 0 >started')
+                if kind == "multipull":
+                    s.x.XSetWindowBackground(s.display, roots[1], 0x335566)
+                    s.x.XClearWindow(s.display, roots[1])
+                    s.x.XSync(s.display, 0)
                 rio = run(manager, "-term", command)
                 time.sleep(.8)
                 def warp(screen, x, y):
@@ -348,6 +352,41 @@ def exercise(manager, kind=None):
                     cross("released", confined=False)
                     return
                 b = launch(0, "App")
+                if kind == "multipull":
+                    x, d = s.x, s.display
+                    atom = x.XInternAtom(d, b"_9WM_HOLD_MODE", 0)
+
+                    def color(screen, px, py):
+                        x.XGetImage.restype = C.c_void_p
+                        image = C.c_void_p(x.XGetImage(d, roots[screen], px, py, 1, 1, C.c_ulong(-1), 2))
+                        assert image
+                        value = x.XGetPixel(image, 0, 0)
+                        x.XDestroyImage(image)
+                        return value
+
+                    assert color(0, 22, 80) == 0x55aaaa
+                    assert color(1, 246, 80) == 0x9eeeee
+                    assert color(1, 358, 80) == 0x335566
+                    for first, last, hold in ((1, 2, 1), (2, 1, 0)):
+                        warp(1, 246, 80)
+                        s.button(1, True)
+                        warp(1, 360, 90)
+                        assert color(1, 358, 80) == 0xdd0000
+                        s.button(2, True)
+                        s.button(first, False)
+                        # Canceling erases the outline immediately, but
+                        # hold changes on screen 0 wait for the last release.
+                        x.XChangeProperty(d, int(b, 0), atom, 19, 32, 0, C.byref(C.c_ulong(hold)), 1)
+                        x.XSync(d, 0)
+                        time.sleep(.3)
+                        assert color(1, 358, 80) == 0x335566
+                        assert color(0, 22, 80) == (0x55aaaa if hold else 0x000099)
+                        s.button(last, False)
+                        time.sleep(.3)
+                        assert color(0, 22, 80) == (0x000099 if hold else 0x55aaaa)
+                        assert dimensions(a) == ([4, 4, 240, 150], True)
+                        assert focus() == b
+                    return
                 c = launch(1, "App")
                 for w, pos in [(a, 4), (b, 24), (c, 44)]:
                     assert dimensions(w) == ([pos, pos, 240, 150], True), dimensions(w)
@@ -1001,5 +1040,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
