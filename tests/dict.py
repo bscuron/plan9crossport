@@ -213,3 +213,20 @@ with tempfile.TemporaryDirectory() as tmp:
     exercise_tagged("slang")
     check_index("slang", f"0\tfirst \n{len(first)}\tsecond continued \n{len(first)+len(second)}\tlast\n".encode())
     compare("slang", "-D", "-c", "#0p")
+
+    # Roget joins words across bracketed annotations, including suffixes
+    # immediately after a closing bracket. Numeric xrefs are suppressed.
+    first = (b"1. Red [archaic note]eye {label} Cat -- N. Red ,red; tea &c (blue bird) 45.\n"
+             b"   more ;a\nAdj. red &c see 23. More &c (small bird)\t12!\n")
+    second = ("2.\tGreen words 12 *note café -- Green .tea\n\n  wrapped\tline\n"
+              "Verb. " + "é" * 29 + " same\n").encode()
+    third = b"3. End -- x\n"
+    (root / "roget").write_bytes(first + second + third)
+    (root / "rogetindex").write_text(f"green\t{len(first)}\nred\t0\n")
+    # The original mkindex emits concatenated offset/headword pairs here.
+    exercise("roget", f"0\tRedeyeCat{len(first)}\tGreenwordscafé{len(first)+len(second)}\tEnd".encode())
+    compare("roget", "-c", "#0+r")
+    compare("roget", "-c", "#0++++a")
+    (root / "roget").write_bytes(b"1. head -- entry\n2. incomplete -- last")
+    for cmd in ("#0p", "#0+a", "#0++a"):
+        compare("roget", "-c", cmd)

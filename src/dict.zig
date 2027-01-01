@@ -6,6 +6,7 @@ const utf = @import("utf.zig");
 const data = @import("dictdata.zig");
 const ahd = @import("dictahd.zig");
 const oed = @import("dictoed.zig");
+const roget = @import("dictroget.zig");
 const robert = @import("dictrobert.zig");
 const collins = @import("dictcollins.zig");
 const world = @import("dictworld.zig");
@@ -24,6 +25,7 @@ fn simpleEnd(book: Str, start: usize) ?usize {
 }
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
+    if (format == .roget) return roget.next(book, start);
     if (format == .simple) return simpleEnd(book, start) orelse book.len;
     if (format == .ahd) return ahd.next(book, start) orelse book.len;
     if (format == .oed) return oed.next(book, start);
@@ -49,7 +51,6 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
             .thesaurus => starts(line, "*L") and pos + line.len < book.len,
             .slang => starts(line, "me ") and pos + line.len < book.len,
             .movie => starts(line, "$$") and pos + line.len < book.len,
-            .roget => line.len > 0 and std.ascii.isDigit(line[0]) and std.mem.find(u8, line, " -- ") != null,
             else => false,
         }) return pos;
     }
@@ -132,63 +133,6 @@ const Printer = struct {
         }
         if (cmd == 'h') try p.nl(0);
     }
-    fn roget(p: *Printer, entry: Str, cmd: u8) !void {
-        const first = std.mem.findScalar(u8, entry, ' ') orelse return;
-        var text = std.mem.trimStart(u8, entry[first..], " \t");
-        if (cmd == 'h') {
-            const end = std.mem.find(u8, text, " -- ") orelse text.len;
-            var tokens = std.mem.tokenizeAny(u8, text[0..end], " \t\n");
-            var close: u8 = 0;
-            while (tokens.next()) |item| {
-                if (item[0] == '[' or item[0] == '{') close = if (item[0] == '[') ']' else '}';
-                if (close != 0) {
-                    if (item[item.len - 1] == close) close = 0;
-                    continue;
-                }
-                if (std.ascii.isAlphabetic(item[0])) try p.put(item);
-            }
-            return;
-        }
-        var space = false;
-        while (text.len > 0) {
-            if (starts(text, " -- ")) {
-                try p.nl(2);
-                text = text[4..];
-                space = false;
-                continue;
-            }
-            if (starts(text, "&c (")) {
-                if (std.mem.findScalar(u8, text, ')')) |end| {
-                    if (space) try p.put(" ");
-                    try p.put("/");
-                    try p.put(text[4..end]);
-                    try p.put("/");
-                    text = std.mem.trimStart(u8, text[end + 1 ..], " 0123456789");
-                    continue;
-                }
-            }
-            if (starts(text, "&c ")) {
-                while (text.len > 0 and !std.ascii.isDigit(text[0])) text = text[1..];
-                text = std.mem.trimStart(u8, text, "0123456789");
-                continue;
-            }
-            const c = text[0];
-            text = text[1..];
-            if (c == '\n' and text.len > 0 and !std.ascii.isWhitespace(text[0])) {
-                try p.nl(2);
-                space = false;
-                continue;
-            }
-            if (std.ascii.isWhitespace(c)) {
-                space = true;
-                continue;
-            }
-            if (space and c != ';' and c != ',' and c != '.') try p.put(" ");
-            space = false;
-            try p.put(&.{c});
-        }
-        try p.nl(0);
-    }
     fn thesaurus(p: *Printer, entry: Str, cmd: u8) !void {
         var text = entry;
         while (text.len != 0) {
@@ -252,7 +196,7 @@ const Printer = struct {
             .robertv => try robert.flex(p, entry, cmd),
             .world => try world.print(p, entry, cmd),
             .thesaurus => try p.thesaurus(entry, cmd),
-            .roget => try p.roget(entry, cmd),
+            .roget => try roget.print(p, entry, cmd),
             .slang => try @import("dicttagged.zig").slang(p, entry, cmd),
             .movie => try @import("dicttagged.zig").movie(p, entry, cmd),
             .ahd => try ahd.print(p, entry, cmd),
@@ -277,9 +221,9 @@ const Session = struct {
         try s.offsets.append(s.a, pos);
     }
     fn entryEnd(s: *Session, pos: usize) ?usize {
-        // oednextoff returns the current seek position on EOF. A read
+        // OED and Roget return the current seek position on EOF. A read
         // past the last entry therefore yields an empty record.
-        if (s.format == .oed and pos >= s.book.len) return pos +| 1;
+        if ((s.format == .oed or s.format == .roget) and pos >= s.book.len) return pos +| 1;
         if (pos >= s.book.len) return null;
         if (s.format == .simple) return simpleEnd(s.book, pos);
         if (s.format == .ahd) return ahd.next(s.book, pos);
@@ -484,7 +428,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
             var p = Printer{ .out = out, .offset = pos, .robert_files = &files, .col = 4, .limit = 2000 };
             if (debug != 0) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
-            try p.nl(0);
+            if (info.format != .roget) try p.nl(0);
             pos = end;
         }
         return 0;
@@ -623,4 +567,20 @@ test "movie and slang lookup require a complete following header" {
     try std.testing.expect(s.entryEnd(0) == null);
     s.book = "me one\nme two\n";
     try std.testing.expectEqual(7, s.entryEnd(0).?);
+}
+
+test "Roget headwords, punctuation, cross-references and incomplete boundaries" {
+    const entry = "1.\tRed [old form]eye {label} Cat -- red ,red; &c (bird) 45.\n  more ;text\n";
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var p = Printer{ .out = &out };
+    try p.print(.roget, entry, 'h');
+    try std.testing.expectEqualStrings("RedeyeCat", out.buffered());
+    out.end = 0;
+    p.col = 0;
+    try p.print(.roget, entry, 'p');
+    try std.testing.expectEqualStrings("Red [old form]eye {label} Cat\n\n  red, red; /bird/. more; text\n", out.buffered());
+    const book = entry ++ "2. incomplete -- last";
+    try std.testing.expectEqual(entry.len, nextEntry(.roget, book, 0));
+    try std.testing.expectEqual(entry.len + 1, nextEntry(.roget, book, entry.len));
 }
