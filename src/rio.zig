@@ -328,7 +328,6 @@ const Manager = struct {
         if (action == .new) {
             if (invalid) return m.killClient(id);
             try m.manage(id, false, r);
-            try m.sendConfig(id, r, drag.border);
         } else if (!invalid) {
             const i = m.find(id) orelse return;
             // Resizes already generate ConfigureNotify on the client in
@@ -653,16 +652,17 @@ const Manager = struct {
         const class = if (prior == null) try m.stringProperty(id, 67) else "";
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
-        var is_terminal = placement != null;
+        var resize = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal);
         if (prior == null and !already and placement == null and m.placement_state.awaiting_class) {
             if (std.mem.cutScalar(u8, class, 0)) |pair| {
                 m.placement_state.awaiting_class = false;
                 const name = std.mem.sliceTo(pair[1], 0);
-                is_terminal = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
-                if (is_terminal and place and m.pending == null) {
-                    m.terminal_hints = Drag.Hints.parse(normal);
-                    m.terminal_hints.terminal = true;
-                    if (flags & (16 | 256) == 0) m.terminal_hints.min = .{ .x = 100, .y = 50 };
+                resize.terminal = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
+                // USPosition can skip the sweep without changing the
+                // terminal's minimum size or later resize behavior.
+                if (resize.terminal and flags & (16 | 256) == 0) resize.min = .{ .x = 100, .y = 50 };
+                if (resize.terminal and place and m.pending == null) {
+                    m.terminal_hints = resize;
                     m.pending = .new;
                     m.target = id;
                     try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 13, 0 }, "");
@@ -706,10 +706,10 @@ const Manager = struct {
             .id = id,
             .desktop = if (prior) |c| c.desktop else initial.desktop,
             .border = if (prior) |c| c.border else initial.border orelse border,
-            .hints = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal),
+            .hints = resize,
             .outer = if (thickness != 0) outer else null,
             // Only a terminal started via New inherits hold at startup.
-            .hold = if (prior) |c| c.hold else is_terminal and try m.holdMode(id),
+            .hold = if (prior) |c| c.hold else resize.terminal and try m.holdMode(id),
             .protocols = protocols,
             .client_offset = offset,
             .origin = .{ .x = x - offset, .y = y - offset },
@@ -720,18 +720,22 @@ const Manager = struct {
             const hidden = &m.clients.items[m.clients.items.len - 1];
             hidden.state = .hidden;
             if (attr[26] == 2) try m.show(hidden, false) else try m.setState(id, 3);
-            return;
-        }
-        try m.show(&m.clients.items[m.clients.items.len - 1], true);
-        // current is global in rio, including across X screens.
-        const owner_current = if (m.keyboard.owner) |owner| parent != 0 and parent == owner.focused else false;
-        if ((prior == null and (m.frame.thickness == 3 or place)) or owner_current) {
-            try m.focus(id, true);
-        } else if (prior == null) {
-            try m.focusProtocol(id, false);
         } else {
-            // MapRaised in mapreq does not activate ordinary remaps.
-            try m.w.request(12, 0, &.{ id, 64, 0 }, "");
+            try m.show(&m.clients.items[m.clients.items.len - 1], true);
+            // current is global in rio, including across X screens.
+            const owner_current = if (m.keyboard.owner) |owner| parent != 0 and parent == owner.focused else false;
+            if ((prior == null and (m.frame.thickness == 3 or place)) or owner_current) {
+                try m.focus(id, true);
+            } else if (prior == null) {
+                try m.focusProtocol(id, false);
+            } else {
+                // MapRaised in mapreq does not activate ordinary remaps.
+                try m.w.request(12, 0, &.{ id, 64, 0 }, "");
+            }
+        }
+        if (resize.terminal) {
+            const rect = placement orelse X.Rect{ .x = x - frame, .y = y - frame, .width = X.half(&g, 16), .height = X.half(&g, 18) };
+            try m.sendConfig(id, rect, if (placement != null) m.frame.thickness else frame);
         }
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
