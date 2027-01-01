@@ -125,6 +125,16 @@ pub fn key(d: *Display) !u32 {
     if (reply.len != 4) return error.BadReply;
     return std.mem.readInt(u32, reply[0..4], .big);
 }
+pub fn moveTo(d: *Display, p: draw.Point) !void {
+    var body: [8]u8 = undefined;
+    std.mem.writeInt(i32, body[0..4], p.x, .big);
+    std.mem.writeInt(i32, body[4..8], p.y, .big);
+    if ((try d.request(4, &body)).len != 0) return error.BadReply;
+    try d.flush();
+}
+pub fn top(d: *Display) !void {
+    if ((try d.request(24, "")).len != 0) return error.BadReply;
+}
 pub fn resize(d: *Display, rect: draw.Rectangle) !void {
     var body: [16]u8 = undefined;
     var out = Io.Writer.fixed(&body);

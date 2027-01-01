@@ -11,6 +11,9 @@ test "devdraw process round trips text and a multi-packet screen" {
     var d = try Display.open(t.io, t.allocator, &.{ exe, "devdraw" }, &env, "800x600", "integration");
     defer d.close();
     try d.label("new title");
+    try d.top();
+    try d.moveTo(draw.Pt(-9, 245));
+    try t.expectError(error.ServerError, d.request(4, "short"));
     try d.setCursor(.{ .offset = draw.Pt(-2, -1), .clr = @splat(255), .set = @splat(3) }, null);
     try d.setCursor(null, null);
     try d.writeSnarf("α🚀\n");
