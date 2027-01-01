@@ -8787,6 +8787,20 @@ test "Acme Edit substitutions use whole rune delimiters and diagnose trailing fl
     try t.expectEqualStrings("αλB α!B\n", w.doc.body.items);
 }
 
+test "Acme Edit gives the first queued capture priority with escaped delimiters" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "αλβ ααλβ");
+    try v.editCommand(w, ",sλ(α*)(α*)\\λ(β)λ\\1:\\2:\\3\\λ\\&λg");
+    try t.expectEqualStrings("α::βλ& αα::βλ&", w.doc.body.items);
+    try w.history(&h, false);
+    try v.editCommand(w, ",s//\\2-\\1-\\3/g");
+    try t.expectEqualStrings("-α-β -αα-β", w.doc.body.items);
+}
+
 test "Acme Edit regexp survives failed matches and addressed filters" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };

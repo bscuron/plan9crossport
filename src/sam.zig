@@ -949,7 +949,7 @@ const Editor = struct {
                 // the prefix for ^, but hide any following newline from $.
                 const input = if (e.acme_edit) e.text[0..d.end] else e.text;
                 if (cmd == 'g' or cmd == 'v') {
-                    if ((try r.findSam(input, d) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
+                    if ((try r.findText(input, d, if (e.acme_edit) .acme_edit else .sam) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
                     return;
                 }
                 const replacement = if (cmd == 's') try p.field(e.a, delim, .replace) else "";
@@ -966,7 +966,7 @@ const Editor = struct {
                 var prev = d.start;
                 var n: usize = 0;
                 while (pos <= d.end) {
-                    const m = try r.findSam(input, span(pos, d.end)) orelse break;
+                    const m = try r.findText(input, span(pos, d.end), if (e.acme_edit) .acme_edit else .sam) orelse break;
                     const hit = m.groups[0].?;
                     pos = if (hit.start == hit.end) next(input, hit.end) else hit.end;
                     // Acme looper starts y with a previous match at the range start.
