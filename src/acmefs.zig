@@ -4181,11 +4181,14 @@ const View = struct {
     }
     fn selectedWithArgument(v: *View, owner: ?*Window, selected: Str, argument: ?Argument.Value) !void {
         const chord: ?Str = if (argument) |src| src.text else null;
-        const text = std.mem.trim(u8, selected, " \t\r\n");
-        if (text.len == 0) return;
-        const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
-        const cmd = text[0..end];
-        const inline_arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
+        const line = std.mem.trimStart(u8, selected, " \t\r\n");
+        if (line.len == 0) return;
+        const cmd = commandWord(line);
+        const text = std.mem.trimEnd(u8, line, " \t\r\n");
+        // exec.c's look passes everything after the separator to search,
+        // including spaces and newlines swept up with the command.
+        const input = if (eq(cmd, "Look")) line else text;
+        const inline_arg = std.mem.trimStart(u8, input[cmd.len..], " \t\r\n");
         // exec.c passes the B2-B1 argument separately. Each builtin decides
         // which source takes precedence, even when both were supplied.
         const arg = if (inline_arg.len != 0 and (eq(cmd, "Look") or eq(cmd, "Dump") or eq(cmd, "Load")))
@@ -5157,9 +5160,8 @@ const View = struct {
                 if (!v.builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
-            const selected = std.mem.trim(u8, needle, " \t\r\n");
-            if (selected.len == 0 or std.mem.findScalar(u8, selected, 0) != null) return;
-            return v.selectedCommand(w, selected);
+            if (std.mem.findScalar(u8, needle, 0) != null) return;
+            return v.selectedCommand(w, needle);
         }
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
@@ -11123,6 +11125,13 @@ test "Acme builtin arguments follow exec.c precedence" {
     w.dot = zero;
     try v.executeArgument(w, "Look two", .{ .text = "one", .location = "" });
     try t.expectEqualStrings("two", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.executeArgument(w, "Look two ", .{ .text = "one", .location = "" });
+    try t.expectEqualStrings("two ", w.doc.body.items[w.dot.start..w.dot.end]);
+    const sweep = "Look two  \n";
+    try w.replace(&h, zero, sweep);
+    w.dot = zero;
+    try v.action(w, 'X', .{ .start = 0, .end = sweep.len }, false);
+    try t.expectEqualStrings("two  \n", w.doc.body.items[w.dot.start..w.dot.end]);
     try v.executeArgument(w, "Tab 3", .{ .text = "6", .location = "" });
     try t.expectEqual(6, w.tabstop.?);
     for ([_]Str{ "Tab 6extra", "Tab 010", "Tab 5 junk", "Tab 0x7" }, [_]u31{ 6, 8, 5, 7 }) |cmd, n| {
