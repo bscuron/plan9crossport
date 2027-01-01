@@ -1,5 +1,4 @@
-// Cost estimates for plan9port's DEFLATE diagnostics. Only -D needs these
-// tables, so the compressor can continue emitting directly to the writer.
+// Plan 9 length-limited Huffman trees, header runs and block costs.
 const std = @import("std");
 
 const Leaf = struct {
@@ -15,7 +14,7 @@ const Leaf = struct {
 // Length-limited package merge. At each level keep the leaf count of each
 // prefix, enough to walk the selected packages back down without a tree.
 // Plan 9 selects a leaf before an equal-weight package.
-fn lengths(comptime n: usize, frequencies: *const [n]u32, comptime depth: usize) [n]u8 {
+pub fn lengths(comptime n: usize, frequencies: *const [n]u32, comptime depth: usize) [n]u8 {
     var bits: [n]u8 = @splat(0);
     var leaves: [n]Leaf = undefined;
     var used: usize = 0;
@@ -75,7 +74,23 @@ fn cost(counts: []const u32, bits: []const u8) u64 {
 
 pub const order = [_]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
 
-fn headerCost(widths: []const u8) u64 {
+pub const Header = struct {
+    symbols: [316]u8 = undefined,
+    aux: [316]u8 = undefined,
+    n: usize = 0,
+    bits: [19]u8 = undefined,
+    nc: usize = undefined,
+    size: u64 = undefined,
+
+    fn put(h: *Header, symbol: u8, value: usize) void {
+        h.symbols[h.n] = symbol;
+        h.aux[h.n] = @intCast(value);
+        h.n += 1;
+    }
+};
+
+pub fn header(widths: []const u8) Header {
+    var h = Header{};
     var codes: [19]u32 = @splat(0);
     var extra: u32 = 0;
     var at: usize = 0;
@@ -86,20 +101,24 @@ fn headerCost(widths: []const u8) u64 {
         var run = at - start;
         if (width == 0) {
             while (run >= 11) {
+                h.put(18, @min(run, 138) - 11);
                 run -= @min(run, 138);
                 codes[18] += 1;
                 extra += 7;
             }
             if (run >= 3) {
+                h.put(17, run - 3);
                 codes[17] += 1;
                 extra += 3;
                 run = 0;
             }
         }
         while (run != 0) {
+            h.put(width, 0);
             codes[width] += 1;
             run -= 1;
             while (run >= 3) {
+                h.put(16, @min(run, 6) - 3);
                 run -= @min(run, 6);
                 codes[16] += 1;
                 // huffcodes in libflate budgets three bits here.
@@ -110,7 +129,10 @@ fn headerCost(widths: []const u8) u64 {
     const bits = lengths(19, &codes, 7);
     var nc: usize = order.len;
     while (nc > 4 and bits[order[nc - 1]] == 0) nc -= 1;
-    return 14 + 3 * nc + extra + cost(&codes, &bits);
+    h.bits = bits;
+    h.nc = nc;
+    h.size = 14 + 3 * nc + extra + cost(&codes, &bits);
+    return h;
 }
 
 pub fn estimate(lit: *const [286]u32, dist: *const [30]u32, extra: u32) u64 {
@@ -121,7 +143,7 @@ pub fn estimate(lit: *const [286]u32, dist: *const [30]u32, extra: u32) u64 {
     const nd = @max(1, std.mem.trimEnd(u8, &distbits, "\x00").len);
     @memcpy(widths[0..nl], litbits[0..nl]);
     @memcpy(widths[nl..][0..nd], distbits[0..nd]);
-    return headerCost(widths[0 .. nl + nd]) + cost(lit, &litbits) + cost(dist, &distbits) + extra;
+    return header(widths[0 .. nl + nd]).size + cost(lit, &litbits) + cost(dist, &distbits) + extra;
 }
 
 test "libflate Huffman costs include trees, extra bits and end of block" {

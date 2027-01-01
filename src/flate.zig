@@ -46,26 +46,10 @@ pub fn flateerr(code: i32) Str {
 pub const Stats = struct { size: u64, crc: u32 };
 
 pub fn deflate(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: usize) !Stats {
-    const levels = [_]flate.Compress.Options{ .level_1, .level_2, .level_3, .level_4, .level_5, .level_6, .level_7, .level_8, .level_9 };
     if (level < 1 or level > 9) return error.InvalidLevel;
-    if (out.buffer.len <= 8) return error.WriteFailed;
-    const window = try alloc.alloc(u8, flate.max_window_len);
-    defer alloc.free(window);
-    const encoder = try alloc.create(flate.Compress);
+    const encoder = try alloc.create(@import("deflate.zig"));
     defer alloc.destroy(encoder);
-    encoder.* = try .init(out, window, .raw, levels[level - 1]);
-    var crc: std.hash.Crc32 = .init();
-    var size: u64 = 0;
-    var buf: [8192]u8 = undefined;
-    while (true) {
-        const n = try in.readSliceShort(&buf);
-        crc.update(buf[0..n]);
-        size += n;
-        try encoder.writer.writeAll(buf[0..n]);
-        if (n < buf.len) break;
-    }
-    try encoder.finish();
-    return .{ .size = size, .crc = crc.final() };
+    return encoder.run(in, out, level);
 }
 
 fn decode(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer, format: flate.Container) !Stats {
@@ -140,7 +124,7 @@ fn block(alloc: Allocator, dst: []u8, src: Str, level: ?usize, debug: usize, for
     var out = Io.Writer.fixed(dst);
     if (level) |n| {
         const encode = if (format == .zlib) &deflatezlibDebug else &deflateDebug;
-        // DEFLATE needs bit writer space in addition to the encoded length.
+        // Stage small block outputs before copying into the caller’s buffer.
         var buf: [8192]u8 = undefined;
         if (dst.len < buf.len) {
             var scratch = Io.Writer.fixed(&buf);
@@ -219,4 +203,37 @@ test "inflatezlib consumes one member including its trailer" {
     try t.expectError(error.EndOfStream, inflatezlibblock(t.allocator, &dst, "short"));
     var truncated = Io.Reader.fixed("\x78\x01" ++ body[0 .. body.len - 1]);
     try t.expectError(error.EndOfStream, inflatezlib(t.allocator, &truncated, null));
+}
+
+test "plan9port deflate block boundaries across stored and dynamic blocks" {
+    const t = std.testing;
+    const src = try t.allocator.alloc(u8, 200000);
+    defer t.allocator.free(src);
+    const dst = try t.allocator.alloc(u8, src.len + 20);
+    defer t.allocator.free(dst);
+    const restored = try t.allocator.alloc(u8, src.len);
+    defer t.allocator.free(restored);
+    // Size and CRC of the complete raw streams from libflate deflateblock.
+    for ([_]struct { u32, usize, u32 }{
+        .{ 256, 200020, 0x66dcb134 },
+        .{ 4, 56230, 0x6ce33633 },
+        .{ 35, 129680, 0x89e437da },
+    }) |case| {
+        var state: u32 = 17;
+        for (src) |*b| {
+            state = 1664525 *% state +% 1013904223;
+            b.* = @intCast((state >> 24) % case[0]);
+        }
+        const n = try deflateblock(t.allocator, dst, src, 6);
+        try t.expectEqual(case[1], n);
+        try t.expectEqual(case[2], std.hash.Crc32.hash(dst[0..n]));
+        try t.expectEqual(src.len, try inflateblock(t.allocator, restored, dst[0..n]));
+        try t.expectEqualSlices(u8, src, restored);
+    }
+    // Exactly seven 8 KiB reads. The first block ends after 57,277
+    // bytes and the remaining 67 bytes form a final fixed block.
+    @memset(src, 'X');
+    const n = try deflateblock(t.allocator, dst, src[0..57344], 6);
+    try t.expectEqual(74, n);
+    try t.expectEqual(0xad4fb1e9, std.hash.Crc32.hash(dst[0..n]));
 }
