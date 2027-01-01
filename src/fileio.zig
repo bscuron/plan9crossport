@@ -118,10 +118,11 @@ fn openPosix(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32, tempo
     return file;
 }
 
-/// Request only the access needed for a read-only temporary file or an
-/// append handle. APPEND_DATA without WRITE_DATA leaves positioning to
-/// the kernel on every write, including writes from independent handles.
-fn openSpecialWindows(dir: Io.Dir, name: []const u8, mode: u32, create: bool) !Io.File {
+/// GENERIC_WRITE lacks READ_ATTRIBUTES, which Windows needs for a full
+/// file.stat even though OWRITE permits querying metadata. Keep READ_DATA
+/// separate. APPEND_DATA without WRITE_DATA makes the kernel position
+/// each append, including writes from independent handles.
+fn openSpecialWindows(dir: Io.Dir, name: []const u8, mode: u32, create: bool, append: bool) !Io.File {
     const w = std.os.windows;
     const wide = try Io.Threaded.sliceToPrefixedFileW(dir.handle, name, .{});
     const path = wide.span();
@@ -129,11 +130,12 @@ fn openSpecialWindows(dir: Io.Dir, name: []const u8, mode: u32, create: bool) !I
     var result: w.IO_STATUS_BLOCK = undefined;
     const disposition: w.FILE.CREATE_DISPOSITION = if (create)
         (if (mode & OEXCL != 0) .CREATE else .OVERWRITE_IF)
-    else if (mode & OTRUNC != 0) .OVERWRITE else .OPEN;
+    else if (append and mode & OTRUNC != 0) .OVERWRITE else .OPEN;
     switch (w.ntdll.NtCreateFile(
         &handle,
         .{
-            .SPECIFIC = .{ .FILE = .{ .READ_DATA = mode & 3 != OWRITE, .APPEND_DATA = mode & 3 != OREAD, .READ_ATTRIBUTES = true } },
+            .GENERIC = .{ .WRITE = mode & 3 == OWRITE and !append },
+            .SPECIFIC = .{ .FILE = .{ .READ_DATA = mode & 3 != OWRITE, .APPEND_DATA = append, .READ_ATTRIBUTES = true } },
             .STANDARD = .{ .SYNCHRONIZE = true },
         },
         &.{
@@ -193,7 +195,9 @@ fn openWindows(io: Io, dir: Io.Dir, name: []const u8, mode: u32, create: bool, t
     if ((!create or temporary) and mode & OTRUNC != 0 and access == .read_only) return error.AccessDenied;
     // Match the status flags left by lib9 after its OCEXEC handling.
     const append = access != .read_only and mode & (OAPPEND | OCEXEC) == OAPPEND;
-    const file = if (append or (temporary and access == .read_only)) try openSpecialWindows(dir, name, mode, create) else if (create) blk: {
+    const file = if (access == .write_only or append or (temporary and access == .read_only))
+        try openSpecialWindows(dir, name, mode, create, append)
+    else if (create) blk: {
         const created = try dir.createFile(io, name, .{ .read = access == .read_write, .exclusive = mode & OEXCL != 0 });
         if (access != .read_only) break :blk created;
         defer created.close(io);
@@ -252,8 +256,12 @@ pub fn p9seek(file: Io.File, offset: i64, whence: Whence) !i64 {
     };
     if (windows) {
         const api = struct {
+            extern "kernel32" fn GetFileType(std.os.windows.HANDLE) callconv(.winapi) u32;
             extern "kernel32" fn SetFilePointerEx(std.os.windows.HANDLE, i64, *i64, u32) callconv(.winapi) i32;
         };
+        // SetFilePointerEx has undefined results for non-seekable handles.
+        const file_type_pipe = 3;
+        if (api.GetFileType(file.handle) == file_type_pipe) return error.Unseekable;
         var position: i64 = undefined;
         if (api.SetFilePointerEx(file.handle, offset, &position, origin) == 0) return error.Unseekable;
         return position;
@@ -1193,4 +1201,25 @@ test "descriptor read9pmsg stops at record boundaries and tolerates truncated he
     }
     try t.expectEqual(0, try read9pmsg(t.io, pipe[1], &buf));
     if (!windows) try t.expectError(error.BadDescriptor, p9close(.{ .handle = -1, .flags = .{ .nonblocking = false } }));
+}
+
+test "Windows OWRITE permits full file metadata without granting data reads" {
+    if (!windows) return error.SkipZigTest;
+    const t = std.testing;
+    const w = std.os.windows;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u32{ OWRITE, OWRITE | OTRUNC, OWRITE | OAPPEND }, 0..) |mode, i| {
+        const f = if (i == 0) try p9create(t.io, tmp.dir, "out", mode, 0o600) else try p9open(t.io, tmp.dir, "out", mode);
+        defer f.close(t.io);
+        var info: w.FILE.ACCESS_INFORMATION = undefined;
+        var status: w.IO_STATUS_BLOCK = undefined;
+        try t.expectEqual(.SUCCESS, w.ntdll.NtQueryInformationFile(f.handle, &status, &info, @sizeOf(w.FILE.ACCESS_INFORMATION), .Access));
+        const granted = info.AccessFlags.SPECIFIC.FILE;
+        try t.expect(granted.READ_ATTRIBUTES);
+        try t.expect(!granted.READ_DATA);
+        try t.expectEqual(mode & OAPPEND == 0, granted.WRITE_DATA);
+        try f.writeStreamingAll(t.io, "x");
+        try t.expectEqual(@as(u64, if (i == 2) 2 else 1), (try f.stat(t.io)).size);
+    }
 }
