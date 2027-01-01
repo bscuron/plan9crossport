@@ -89,6 +89,26 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         checks += 1
         return result
 
+    (cwd / "addresses").write_bytes(b"User@Sub.Ex.Org user@ex.org\n")
+    rules = cwd / "address-rules"
+    rules.write_bytes(b"!=blocked\n")
+    run(nine, ["upas/list", "check", rules.name, "addresses"], status=1)
+    run(nine, ["upas/list", "add", rules.name, "addresses"])
+    if rules.read_bytes() != b"!=blocked\n~user@(.*\\.)?ex\\.org\tuser@sub.ex.org\n":
+        raise RuntimeError("upas/list did not preserve existing rules and collapse domains")
+    run(nine, ["upas/list", "check", rules.name, "addresses"])
+    daily = run(nine, ["upas/token", "sample"], output=None).stdout
+    if len(daily) != 5:
+        raise RuntimeError("expected five-byte Upas token")
+    (cwd / "token-msg").write_bytes(b"Subject: " + daily + b"\n")
+    run(nine, ["upas/token", "sample", "token-msg"])
+    box = cwd / "test-mbox"
+    box.write_bytes(b"existing\n")
+    run(nine, ["upas/deliver", "local", "addresses", box.name], b"sample\n")
+    message = box.read_bytes()
+    if not message.startswith(b"existing\nFrom User@Sub.Ex.Org ") or not message.endswith(b"\nsample\n\n"):
+        raise RuntimeError(f"unexpected mbox append {message!r}")
+
     # Match the rc code printed by getflags and the usage line assembled
     # from the same environment. Keep these variables local to the probes.
     flags = dict(env, flagfmt="a,λ,o name,r from to", args="file...")
