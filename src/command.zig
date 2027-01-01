@@ -380,27 +380,76 @@ pub const aliases = [_][]const u8{
     "fs/zipfs",
 };
 
+const std = @import("std");
+const fold_names = switch (@import("builtin").os.tag) {
+    .windows, .macos => true,
+    else => false,
+};
+
 pub fn lookup(name: []const u8) ?Command {
-    const std = @import("std");
+    return lookupName(name, fold_names);
+}
+
+fn lookupName(name: []const u8, fold: bool) ?Command {
+    if (std.meta.stringToEnum(Command, name)) |cmd| return cmd;
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
         for (aliases) |path| {
-            if (std.mem.eql(u8, path, name)) return std.meta.stringToEnum(Command, std.fs.path.basename(name));
+            if (std.mem.eql(u8, path, name) or (fold and std.ascii.eqlIgnoreCase(path, name)))
+                return std.meta.stringToEnum(Command, std.fs.path.basename(path));
         }
     }
-    return std.meta.stringToEnum(Command, name);
+    if (!fold) return null;
+    // Mail and mail are different commands. Never pick one by enum order.
+    var match: ?Command = null;
+    for (std.meta.fieldNames(Command), std.meta.tags(Command)) |key, cmd| {
+        if (!std.ascii.eqlIgnoreCase(key, name)) continue;
+        if (match != null) return null;
+        match = cmd;
+    }
+    return match;
 }
 
 /// A nested executable can have the same basename as a top-level command.
 pub fn lookupExecutable(path: []const u8, name: []const u8) ?Command {
-    const std = @import("std");
+    return lookupPath(path, name, fold_names);
+}
+
+fn lookupPath(path: []const u8, name: []const u8, fold: bool) ?Command {
     if (std.fs.path.dirname(path)) |dir| {
         const parent = std.fs.path.basename(dir);
-        for (std.meta.fieldNames(Command)) |key| {
+        var match: ?Command = null;
+        for (std.meta.fieldNames(Command), std.meta.tags(Command)) |key, cmd| {
             const parts = std.mem.cutScalar(u8, key, '/') orelse continue;
-            if (std.mem.eql(u8, parts[0], parent) and std.mem.eql(u8, parts[1], name)) return lookup(key);
+            if (std.mem.eql(u8, parts[0], parent) and std.mem.eql(u8, parts[1], name)) return cmd;
+            if (fold and std.ascii.eqlIgnoreCase(parts[0], parent) and std.ascii.eqlIgnoreCase(parts[1], name)) {
+                if (match != null) return null;
+                match = cmd;
+            }
         }
+        if (match != null) return match;
     }
-    return lookup(name);
+    return lookupName(name, fold);
+}
+
+test "command lookup folds only unique spellings on Windows and macOS" {
+    const t = std.testing;
+    for (std.meta.fieldNames(Command), std.meta.tags(Command)) |name, cmd|
+        try t.expectEqual(cmd, lookupName(name, true).?);
+    try t.expectEqual(Command.cat, lookupName("CAT", true).?);
+    try t.expectEqual(Command.basename, lookupPath("bin/BaSeNaMe", "BaSeNaMe", true).?);
+    try t.expectEqual(Command.Getdir, lookupName("getdir", true).?);
+    try t.expectEqual(Command.mkfs, lookupName("DISK/Mkfs", true).?);
+    try t.expectEqual(Command.@"venti/read", lookupPath("bin/VENTI/READ", "READ", true).?);
+    try t.expectEqual(Command.@"venti/read", lookupPath("bin/VENTI/read", "read", true).?);
+    try t.expectEqual(Command.read, lookupPath("bin/READ", "READ", true).?);
+    try t.expectEqual(Command.Mail, lookupPath("bin/Mail", "Mail", true).?);
+    try t.expectEqual(Command.mail, lookupPath("bin/mail", "mail", true).?);
+    try t.expectEqual(null, lookupPath("bin/MAIL", "MAIL", true));
+    try t.expectEqual(null, lookupName("mAiL", true));
+    try t.expectEqual(null, lookupName("CAT", false));
+    try t.expectEqual(null, lookupName("DISK/MKFS", false));
+    try t.expectEqual(null, lookupPath("bin/VENTI/READ", "READ", false));
+    try t.expectEqual(if (fold_names) Command.cat else null, lookup("CAT"));
 }
 
 test "nested Venti command does not shadow read" {
