@@ -12,6 +12,7 @@ test "devdraw process round trips text and a multi-packet screen" {
     defer d.close();
     try d.label("new title");
     try d.top();
+    try d.bounceMouse(.{ .xy = draw.Pt(-5, 12), .buttons = 4, .time = 123, .resized = false });
     try d.moveTo(draw.Pt(-9, 245));
     try t.expectError(error.ServerError, d.request(4, "short"));
     try d.setCursor(.{ .offset = draw.Pt(-2, -1), .clr = @splat(255), .set = @splat(3) }, null);
@@ -361,6 +362,7 @@ test "input multiplexing on isolated X11" {
     try t.expectEqual(draw.Rect(0, 0, 180, 150), screen.r);
     try t.expectEqual(@as(i32, 100), d.dpi);
     try d.top();
+    try d.bounceMouse(.{ .xy = draw.Pt(-5, 12), .buttons = 4, .time = 123, .resized = false });
     try d.watch(.mouse);
     try d.watch(.key);
     try d.resize(draw.Rect(0, 0, 200, 180));

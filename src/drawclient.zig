@@ -285,6 +285,14 @@ pub fn moveTo(d: *Display, p: draw.Point) !void {
     if ((try d.request(4, &body)).len != 0) return error.BadReply;
     try d.flush();
 }
+/// Forward a mouse press to the window manager in display coordinates.
+pub fn bounceMouse(d: *Display, m: Mouse) !void {
+    var body: [12]u8 = undefined;
+    std.mem.writeInt(i32, body[0..4], m.xy.x, .big);
+    std.mem.writeInt(i32, body[4..8], m.xy.y, .big);
+    std.mem.writeInt(u32, body[8..12], m.buttons, .big);
+    if ((try d.request(8, &body)).len != 0) return error.BadReply;
+}
 pub fn top(d: *Display) !void {
     if ((try d.request(24, "")).len != 0) return error.BadReply;
 }

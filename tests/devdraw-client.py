@@ -19,13 +19,20 @@ with tempfile.TemporaryDirectory() as tmp:
     for server in (plan9 / "bin/devdraw", ported):
         with private_display(plan9) as (screen, env, cwd):
             screen.move(900, 600)
+            x, display = screen.x, screen.display
+            x.XDefaultRootWindow.restype = C.c_ulong
+            root = C.c_ulong(x.XDefaultRootWindow(display))
+            x.XSelectInput(display, root, 4)  # ButtonPressMask
+            x.XSync(display, 0)
             env.update(PLAN9_DISPLAY="x11", P9_TEST_INPUT_SERVER=str(server))
             with sp.Popen([client], stdout=sp.PIPE, cwd=cwd, env=env) as proc:
                 try:
                     if not select.select([proc.stdout], [], [], 10)[0] or proc.stdout.readline() != b"ready\n":
                         raise RuntimeError(f"{server} did not finish initial resize")
                     screen.type("\uffe9XX1F680z")  # Alt, Unicode compose, trailing key
-                    x, display = screen.x, screen.display
+                    event = (C.c_long * 24)()
+                    if not x.XCheckTypedWindowEvent(display, root, 4, C.byref(event)):
+                        raise RuntimeError(f"{server} did not forward the mouse press")
                     focus, revert = C.c_ulong(), C.c_int()
                     x.XGetInputFocus(display, C.byref(focus), C.byref(revert))
                     x.XGetImage.restype = C.c_void_p
