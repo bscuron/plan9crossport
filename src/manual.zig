@@ -275,7 +275,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const Env, search: bool, argv: Args, 
             const mode: @import("troff.zig").Mode = if (view == .terminal) .terminal else .device;
             const source = try Io.Dir.cwd().readFileAlloc(io, page, pa, .unlimited);
             const equations = try @import("eqn.zig").manual(io, pa, source);
-            const prepared = if (mode == .terminal) try @import("tbl.zig").terminalManual(pa, equations) else equations;
+            const prepared = if (mode == .terminal) try @import("tbl.zig").terminalManual(io, pa, root, equations) else equations;
             if (mode == .device) try typeset(io, pa, root, prepared, out) else try @import("troff.zig").formatManual(io, pa, root, prepared, out, mode, true);
         }
     }

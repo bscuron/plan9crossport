@@ -1553,6 +1553,24 @@ const Formatter = struct {
         try f.d.pageEnd(true);
     }
 };
+// Render a tbl diversion without the manual's page offset or decorations.
+// The resulting lines are inserted into a no-fill table and parsed again.
+pub fn formatTableBlock(io: Io, tmp: Allocator, root: Str, input: Str, width: usize, fill: bool) !Str {
+    const page = try @import("manmacros.zig").Page.parseTableBlock(tmp, input);
+    var body = Io.Writer.Allocating.init(tmp);
+    var f = Formatter{ .io = io, .root = root, .d = .{ .a = tmp, .out = &body.writer, .mode = .terminal } };
+    try f.init();
+    try f.strings.put(tmp, "9", root);
+    for (&f.tabs, 1..) |*tab, i| tab.* = @intCast(i * 5);
+    f.d.page_len = 1000000;
+    f.length = @intCast(width);
+    f.fill = fill;
+    try f.process(page.body, 0);
+    try f.appendWord();
+    try f.flush(false);
+    return body.written();
+}
+
 pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer, mode: Mode, compact: bool) !void {
     const terminal = mode == .terminal;
     // Resolve the installation root before measuring manual labels and tabs.
