@@ -146,3 +146,16 @@ with tempfile.TemporaryDirectory() as tmp:
         b"<" + tag + b">" + symbols + b"</" + tag + b">"
         for tag in (b"hw", b"ph", b"gk", b"in", b"su")) + b"</e>")
     compare("oed", "-c", "#0p")
+
+    # AHD uses absolute byte positions, and NL followed by a 2 tag
+    # marks a record boundary. A final NL alone is the fallback.
+    folder = root / "ahd"
+    folder.mkdir()
+    first = (b"%@2@%caf\x82%@EH@% 50% off\n\x85\x89\x8a\xa4\xf8\xf9\n"
+             b"%@a@b@%" + b"word " * 110 + b"%@NL@%\n")
+    second = b"%@2@%tea%@EH@% leaves%@" + b"x" * 80 + b"@%end"
+    book = first + second + b"%@NL@%"
+    (folder / "DICT.DB").write_bytes(bytes(c ^ ((i >> 1) & 255) for i, c in enumerate(book)))
+    (folder / "index").write_text(f"cafe\t0\ntea\t{len(first)}\n")
+    exercise("ahd", f"0\tcafé\n{len(first)}\ttea\n{len(first)+len(second)}\t\n".encode())
+    compare("ahd", "-D", "-c", "#0+r")
