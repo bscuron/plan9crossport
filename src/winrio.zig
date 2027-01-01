@@ -1039,7 +1039,11 @@ const Manager = struct {
     // over its own windows. Follow the gesture across client windows until
     // its button comes up, including after Move changes selection to drag.
     fn checkSelection(m: *Manager, host: HWND) void {
-        if (GetCapture() != host or (m.select == null and m.drag == null and !ui.sweeping())) {
+        // During Reshape, keep the outline tracking the desktop cursor
+        // even if Windows granted only a background grab.
+        if ((m.reshape_hook == null and GetCapture() != host) or
+            (m.select == null and m.drag == null and !ui.sweeping()))
+        {
             _ = KillTimer(host, 2);
             return;
         }

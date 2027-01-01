@@ -396,3 +396,27 @@ hidden-window restoration passed on both managers.
   returned the primary rectangle twice and a zero-width secondary
   work area. The controller therefore skipped secondary discovery.
   A physical two-monitor Windows system remains unverified.
+
+### Windows Reshape across applications
+
+In plan9port, `menu.c` calls `selectwin(1, 0, s)` before starting the
+button 3 sweep. Press and release button 3 over the same window to pick
+it. The next button 3 drag sets the outer rectangle, even if it starts
+inside a different client. Releasing the pick over a different client
+cancels the operation.
+
+On Windows, foreground applications can receive the pick while rio has
+background capture. The 16 ms timer can also miss a complete click.
+During Reshape only, rio takes the right-button transitions directly
+and tracks the desktop pointer until the sweep finishes or is canceled.
+The timer keeps updating the red outline even without native capture.
+
+* `tests/rio-visual.py` checks every edge of a cross-window sweep,
+  restores the selected window and verifies the other frame is unchanged.
+  Run with and without `RIO_TEST_LIVE=1` on private Xvfb and Wine.
+* On a disposable Windows desktop, run `rio-test.exe --reshape rio.exe`
+  with the installed manager path. The helper puts a foreign application
+  in the foreground and uses real mouse input over two child buttons.
+  It checks for leaked clicks, red edges before release and both final
+  rectangles. Before the fix the first child received the pick. Capturing
+  just the clicks still left the outline at the last desktop position.
