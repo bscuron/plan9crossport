@@ -353,3 +353,17 @@ keeps Redo available. Redo produces `abcλΩ`. Undo, mark and append `x`
 to start a different history branch. Redo now leaves `abcΩx` intact.
 The port retains its existing guard against stale byte offsets for
 unmarked replacements away from the end of the buffer.
+
+### Zerox selections at data write boundaries
+
+Open a disposable file containing `Zerox\nabcλdef\n` and execute Zerox.
+Write `#6,#8` to each window's `addr` and send `dot=addr` to each
+`ctl`. Write `#6` to the first window's `addr` and `Ω` to its `data`.
+The first window's `rdsel` returns `ab`, the second returns `Ωab`.
+Sending `addr=dot` in each window and reading `xdata` gives the same
+two strings.
+
+Set both selections to `#6,#8` again and insert `Ω` at `#8` in the
+second window. The first window now selects `Ωa` and the second
+selects `ΩaΩ`. Only the writer advances an endpoint exactly at the
+insertion, including endpoints brought there by a deletion.

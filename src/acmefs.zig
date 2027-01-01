@@ -1250,7 +1250,7 @@ const Window = struct {
             if (view != w) view.join_next = false;
             view.menu_origin = if (text.len != 0) insert else remove;
             view.dirty = true;
-            view.rebase(where, text);
+            view.rebase(where, text, view == w);
         }
         doc.dirty = true;
     }
@@ -1287,9 +1287,15 @@ const Window = struct {
         w.addr = where;
         w.addr_runes = null;
     }
-    fn rebase(w: *Window, where: Range, text: Str) void {
+    fn rebase(w: *Window, where: Range, text: Str, writer: bool) void {
+        // textdelete collapses endpoints in the removed range to its
+        // start. textinsert leaves them there in other Zerox views.
+        // QWdata advances only the writing view past the insertion.
         for ([_]*usize{ &w.dot.start, &w.dot.end }) |pos| {
-            if (pos.* >= where.start) pos.* = where.start + text.len + (pos.* -| where.end);
+            if (pos.* < where.start) continue;
+            const offset = pos.* -| where.end;
+            pos.* = where.start + offset;
+            if (writer or offset != 0) pos.* += text.len;
         }
         if (w.search_limit) |*limit| {
             if (limit.start > where.start) limit.start = where.start + (if (limit.start >= where.end) text.len + (limit.start - where.end) else 0);
@@ -14525,6 +14531,40 @@ test "Acme 9P xdata rejects writes and stale data addresses survive errors" {
     try t.expectEqualStrings("abcλ", w.doc.body.items);
     try w.write(&h, .body, "def");
     try t.expectEqualStrings("f", (try s.dispatch(&.{ .kind = .Tread, .fid = 2, .count = 16 }, h.io)).data);
+}
+
+test "Acme Zerox addr=dot follows each view across data writes" {
+    const t = std.testing;
+    for ([_]struct { edit: Str, writer: Str, peer: Str }{
+        .{ .edit = "#1", .writer = "bc", .peer = "Ωbc" },
+        .{ .edit = "#3", .writer = "bcΩ", .peer = "bc" },
+        .{ .edit = "#2", .writer = "bΩc", .peer = "bΩc" },
+        .{ .edit = "#0,#2", .writer = "c", .peer = "Ωc" },
+        .{ .edit = "#2,#4", .writer = "bΩ", .peer = "b" },
+        .{ .edit = "#1,#3", .writer = "", .peer = "" },
+    }) |case| {
+        var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+        defer h.deinit();
+        const w = try h.create("file");
+        try w.write(&h, .body, "abcλdef");
+        const peer = try h.zerox(w);
+        const views = [_]*Window{ w, peer };
+        for (views) |view| {
+            try view.write(&h, .addr, "#1,#3");
+            try view.control(&h, "dot=addr");
+        }
+        try w.write(&h, .addr, case.edit);
+        try w.write(&h, .data, "Ω");
+        var s = Session{ .h = &h };
+        defer s.reset();
+        for (views, [_]Str{ case.writer, case.peer }) |view, expected| {
+            try t.expectEqualStrings(expected, view.doc.body.items[view.dot.start..view.dot.end]);
+            try view.control(&h, "addr=dot");
+            if (expected.len == 0) try t.expectEqual(@as(usize, if (view == w) 3 else 1), view.address().start);
+            var fid = Fid{ .node = .{ .kind = .xdata, .id = view.id } };
+            try t.expectEqualStrings(expected, try s.read(&fid, &.{ .kind = .Tread, .count = 256 }));
+        }
+    }
 }
 
 test "Acme address stays at rune numbers across body edits and advances on data writes" {
