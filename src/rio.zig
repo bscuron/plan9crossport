@@ -725,13 +725,13 @@ const Manager = struct {
         }
         const attr = try m.q.attributes(id);
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
+        // scanwins only manages viewable clients. Even an existing
+        // IconicState waits for the application's first MapRequest.
+        if (already and attr[26] != 2) return m.register(id);
         const prior = if (m.findAny(id)) |i| m.clients.orderedRemove(i) else null;
         const net = m.atoms.net_state;
         const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
         const state = if (legacy.msg[1] == 32 and legacy.data.len >= 4) legacy.data else try m.q.property(id, m.atoms.state);
-        // scanwins defers unread initial hints until MapRequest. A
-        // hidden client retained across rio restart already has state.
-        if (already and attr[26] != 2 and (state.len < 4 or X.word(state, 0) != 3)) return m.register(id);
         // manage.c decides whether to hide before it waits for the New
         // sweep. Later WM_HINTS changes do not affect initial visibility.
         const iconic = blk: {
@@ -979,8 +979,13 @@ const Manager = struct {
                     const dx = @as(i32, X.half(&g, 20)) - c.client_offset;
                     try m.w.request(12, 0, &.{ c.id, 19 | 64, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), c.border, 0 }, "");
                 }
-                if (!keep_hidden) try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
-                try m.w.request(6, 1, &.{c.id}, "");
+                // On restart the reference leaves hidden clients in
+                // the save set. X maps them on disconnect so scanwins
+                // can adopt them again with their saved IconicState.
+                if (!keep_hidden) {
+                    try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
+                    try m.w.request(6, 1, &.{c.id}, "");
+                }
             }
         }
         try m.w.request(2, 0, &.{ m.w.root, 1 << 14, 0 }, "");
