@@ -16,6 +16,7 @@ const Context = struct {
     pen: i32 = 9,
     variables: layout.Variables = .{},
     previous: layout.Previous = .{},
+    format_args: [5]f64 = @splat(0),
     macros: @import("pic/expand.zig").Definitions = .{},
     fn report(c: *Context, pushed_newline: bool, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
         try c.out.flush();
@@ -87,7 +88,8 @@ const Context = struct {
             const expanded = try c.macros.expand(c.io, c.a, body[0..count], 0);
             var l = layout.Lexer{ .rest = expanded };
             const directives = !c.svg and !c.tex;
-            var drawing = layout.Layout{ .tex = c.tex, .previous = c.previous, .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
+            var drawing = layout.Layout{ .tex = c.tex, .format_args = c.format_args, .previous = c.previous, .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
+            defer c.format_args = drawing.format_args;
             while (true) {
                 drawing.parse(&l, 0) catch |err| {
                     // A warning can discard a closing parenthesis or the

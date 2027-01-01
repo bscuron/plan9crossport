@@ -73,7 +73,28 @@ components = [
     "A: box\nx=A.rad\n.PE\n.PS\nprint x", "A: box\nbox at A.rad,2",
     "A: box\nprint (A.rad)", "print Here.wid", "print Here.rad",
 ]
+# sprintgen clears its argument index but retains five numeric slots.
+# New calls overwrite only the supplied arguments, even across pictures.
+formats = [
+    'print sprintf("%g")', 'print sprintf("%g %g",1)',
+    'print sprintf("%g",1,2)\nprint sprintf("%g %g",3)',
+    'print sprintf("x",1,2,3,4,5,6)\nprint sprintf("%g %g %g %g %g")',
+    'print sprintf("%%",1,2)\nprint sprintf("%g %g")',
+    'print sprintf("%%g",2)\nprint sprintf(sprintf("%%g"),42)',
+    'print sprintf(sprintf("x=%%.1f"))',
+    'print sprintf(sprintf("x=%g y=%%.1f",2),3.5)',
+    'print sprintf(sprintf(sprintf("%%%%g")),42)',
+    'print sprintf("%g",3)\n.PE\n.PS\nprint sprintf("%g")',
+    'box sprintf("x",3)\nbox sprintf("%g")',
+    '[print sprintf("%g",4,5);box]\nprint sprintf("%g %g",2)',
+    'print sprintf("%.2lf",1.25)', 'print sprintf("%F",2.5)',
+    'print sprintf("%g %g %g",sqrt(-1),log(0),exp(500))',
+    'print sprintf("%+08G %08f %-8F",exp(500),log(0),sqrt(-1))',
+    'print sprintf("a",1,2,3,4,5,foo=7)\nprint foo',
+    'print sprintf("%g",1/0)',
+]
 documents = [
+    *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in formats),
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in components),
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in expression_warnings),
     ".PS\nprint sqrt(-1)\nprint log(0)\nprint exp(500)\nprint -4%2\n.PE\n",
@@ -228,7 +249,8 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "bad_eof").write_text('copy "missing"\n')
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
     for name in ("pic", "svgpic", "tpic"):
-        extra = [] if name == "tpic" else [
+        # Only tpic bounds the result of sprintgen with snprintf.
+        extra = ['.PS\nprint sprintf("%1000g",2)\n.PE\n'] if name == "tpic" else [
             ".PS\nbox noedge\n.PE\n", ".PS\ncircle noedge fill .3\n.PE\n",
             ".PS\nA: circle rad .25\nline right 1 chop A\n.PE\n",
         ]
