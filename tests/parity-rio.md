@@ -195,6 +195,11 @@ reference was plan9port at `5eb5c9fa`.
   NotifyNonlinearVirtual FocusIn. The reference promoted its owner
   and repainted the frame from 9eeeee to 55aaaa. The old port left
   the child focused and its owner inactive.
+* The `grabs` action in `tests/rio-clients.py` also checks RIO-19.
+  The reference promoted the owner when its child grabbed the pointer
+  or keyboard. Zig missed the pointer case. Direct grabs on the
+  top-level window and ordinary pointer entry already left the previous
+  client focused on both managers.
 * RIO-20. XFixes reported an arrow of 201 visible pixels with hotspot
   (0,0) over the reference desktop and the default X cursor with 176
   visible pixels and hotspot (7,7) in the old port.
