@@ -162,3 +162,16 @@ with tempfile.TemporaryDirectory() as tmp:
     for spec in ("l l", "box; l l", "allbox; l l"):
         check(spec, "T{\n.in 2n\none\n.sp\ntwo\nT}\tend\nx\ty", block=False)
         check(spec, "x\tT{\n.ce 2\none\ntwo\nT}\na\tb", block=False)
+
+    # .ll changes the next line's width while a partially filled line
+    # keeps its original space for wrapping and adjustment.
+    for text in (".ll 6n\nplain\nlonger\n.ll 12n\nnew line",
+                 "one\n.ll 5n\ntwo three four five six",
+                 ".ll 6n\none\n.ll +6n\ntwo three four five",
+                 ".ll 8n\none\n.ll 12n\n.ll 5n\ntwo three four five",
+                 ".ll 6n\none\n.ll\ntwo three four five",
+                 ".ad r\none\n.ll 5n\ntwo three four five six",
+                 ".in 2n\none\n.ll -4n\ntwo three four five six",
+                 "one\n.ll 6n\n.br\ntwo three four five"):
+        check("lw(12)", text)
+        check("box; lw(12) l", f"T{{\n{text}\nT}}\tend\nx\ty", block=False)

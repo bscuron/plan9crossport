@@ -312,6 +312,8 @@ const Formatter = struct {
     margin_state: enum { fresh, used, once } = .fresh,
     margin_gap: i64 = 100,
     length: i64 = 4680,
+    prior_length: i64 = 4680,
+    line_length: i64 = 4680,
     title_length: i64 = 4680,
     justify_from_end: bool = false,
     indent: i64 = 0,
@@ -356,6 +358,7 @@ const Formatter = struct {
             f.spacing = 1;
             f.margin_gap = 2;
             f.length = 65;
+            f.prior_length = 65;
             f.title_length = 65;
         }
         for (&f.tabs, 1..) |*tab, i| tab.* = @as(i64, @intCast(i)) * (if (f.terminal()) @as(i64, 8) else 360);
@@ -669,6 +672,7 @@ const Formatter = struct {
             // Traps can interrupt a line while its last word is still being
             // measured. Keep those buffers alive until the macro returns.
             const line = f.line;
+            const line_length = f.line_length;
             const word = f.word;
             const pending = f.pending;
             const position = f.position;
@@ -683,6 +687,7 @@ const Formatter = struct {
             try f.appendWord();
             try f.flush(false);
             f.line = line;
+            f.line_length = line_length;
             f.word = word;
             f.pending = pending;
             f.position = position;
@@ -775,7 +780,7 @@ const Formatter = struct {
             return;
         }
         var left = f.temp orelse f.indent;
-        const extra = @max(0, f.length - left - f.position);
+        const extra = @max(0, f.line_length - left - f.position);
         f.justify_from_end = justify and !f.justify_from_end;
         if (f.center > 0 or f.adjust == .center) left += @divTrunc(extra, 2) else if (f.adjust == .right) left += extra else if (justify and f.adjust == .both) {
             var count: i64 = 0;
@@ -865,6 +870,10 @@ const Formatter = struct {
     }
 
     fn putWord(f: *Formatter, word: []Glyph) !void {
+        // setnel in n7.c takes the current .ll only when starting a line.
+        // A subsequent .ll changes the register immediately but leaves
+        // the space available for this line and its adjustment unchanged.
+        if (f.line.items.len == 0) f.line_length = f.length;
         word[0].word = (f.position > 0 or (word[0].control and f.line.items.len != 0)) and f.pending != 0;
         // Preserve word boundaries preceding a device control, even for
         // successive zero-width words separated by narrow spaces.
@@ -883,7 +892,8 @@ const Formatter = struct {
         if (f.fill and f.center == 0) {
             var width: i64 = 0;
             for (f.word.items) |g| width += g.width + g.gap;
-            const left = f.length - (f.temp orelse f.indent) - f.position;
+            const length = if (f.line.items.len == 0) f.length else f.line_length;
+            const left = length - (f.temp orelse f.indent) - f.position;
             if (width + f.pending > left) {
                 const space = try f.d.width(f.style, " ", false);
                 const cut = if (left > 3 * space or f.position == 0) try f.hyphenate(left - f.pending) else 0;
@@ -1385,7 +1395,9 @@ const Formatter = struct {
             return;
         }
         if (eq(cmd, "ll")) {
-            f.length = std.math.clamp(f.relative(arg, 'm', f.length), 1, 1000000);
+            const old = f.length;
+            f.length = if (arg.len == 0) f.prior_length else std.math.clamp(f.relative(arg, 'm', old), 1, 1000000);
+            f.prior_length = old;
             return;
         }
         if (eq(cmd, "na")) {
