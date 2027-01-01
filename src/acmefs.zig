@@ -4641,11 +4641,13 @@ const View = struct {
         if (i + 1 == raw.len or std.mem.findScalar(u8, address_chars, raw[i + 1]) == null) return null;
         return i;
     }
-    fn openReference(v: *View, raw: Str, base: Str, literal: bool) !void {
+    const ReferenceMode = enum { prompt, lookup, literal };
+    fn openReference(v: *View, raw: Str, base: Str, mode: ReferenceMode) !void {
         const h = v.host;
-        const separator = if (literal) null else addressSeparator(raw);
-        // On POSIX, a literal file name containing ':' has priority.
-        if (separator == null or @import("builtin").os.tag != .windows) {
+        const separator = if (mode == .literal) null else addressSeparator(raw);
+        // Only the Open prompt tries a literal POSIX name before an
+        // address. B3 has already expanded the filename in expandfile.
+        if (separator == null or (mode == .prompt and @import("builtin").os.tag != .windows)) {
             const path = try std.fs.path.resolve(h.a, &.{ base, raw });
             defer h.a.free(path);
             if (v.openPath(path)) |_| return else |err| {
@@ -4895,12 +4897,15 @@ const View = struct {
                 while (cell.start > 0 and text[cell.start - 1] != '\n' and text[cell.start - 1] != '\t') cell.start -= 1;
                 while (cell.end < text.len and text[cell.end] != '\n' and text[cell.end] != '\t') cell.end += 1;
             }
-            if (try v.resolvedPath(w, text[cell.start..cell.end], false)) |path| {
-                v.host.a.free(path);
-                directory_entry = true;
-                literal_word = false;
-                lo = cell.start;
-                hi = cell.end;
+            const entry = text[cell.start..cell.end];
+            if (addressSeparator(entry) == null) {
+                if (try v.resolvedPath(w, entry, false)) |path| {
+                    v.host.a.free(path);
+                    directory_entry = true;
+                    literal_word = false;
+                    lo = cell.start;
+                    hi = cell.end;
+                }
             }
         }
         if (literal_word) {
@@ -5009,10 +5014,10 @@ const View = struct {
             if (reverse and std.mem.startsWith(u8, needle, ":/")) {
                 const address = try std.mem.concat(h.a, u8, &.{ ":-", needle[1..] });
                 defer h.a.free(address);
-                try v.openReference(address, dir, false);
+                try v.openReference(address, dir, .lookup);
                 return v.placeLook(jump);
             }
-            if (v.openReference(needle, if (bracketed) cwd else dir, directory_entry)) |_| return v.placeLook(jump) else |err| {
+            if (v.openReference(needle, if (bracketed) cwd else dir, if (directory_entry) .literal else .lookup)) |_| return v.placeLook(jump) else |err| {
                 if (err != error.FileNotFound and err != error.NotDir) return err;
             }
         }
@@ -5499,7 +5504,7 @@ const View = struct {
         if (v.entry.items.len == 0) return error.BadName;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
         defer h.a.free(cwd);
-        if (v.prompt == .open) return v.openReference(v.entry.items, cwd, false);
+        if (v.prompt == .open) return v.openReference(v.entry.items, cwd, .prompt);
         const path = try std.fs.path.resolve(h.a, &.{ cwd, v.entry.items });
         defer h.a.free(path);
         switch (v.prompt) {
@@ -7754,6 +7759,50 @@ test "Acme directory B3 prefers a matching filename under the pointer inside a s
     }
 }
 
+test "Acme directory B3 recognizes addresses even when a literal colon name exists" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Str{ "alpha", "alpha:2", "beta:2" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "first\nsecond\n" });
+    try tmp.dir.createDir(t.io, "more", .default_dir);
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(path);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 420, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    try v.openPath(path);
+    const dir = try v.current();
+    try t.expectEqualStrings("alpha\nalpha:2\nbeta:2\nmore/\n", dir.doc.body.items);
+    dir.readers = 1;
+    try v.look(dir, 15);
+    try t.expectEqualStrings("ML15 15 2 0 \nML14 18 0 4 beta\n", dir.events.items);
+    dir.events.clearRetainingCapacity();
+    try v.look(dir, 25);
+    var events = Io.Reader.fixed(dir.events.items);
+    const e = (try @import("acme.zig").Event.read(&events)).?;
+    try t.expectEqual(26, e.expanded.q1);
+    try t.expect(std.mem.endsWith(u8, e.expanded.text.bytes(), "/more"));
+    dir.readers = 0;
+    for ([_]Range{ zero, .{ .start = 6, .end = 13 } }) |selection| {
+        v.activate(dir.id);
+        dir.dot = selection;
+        try v.look(dir, 7);
+        const file = try v.current();
+        try t.expect(std.mem.endsWith(u8, try file.path(), "/alpha"));
+        try t.expectEqualStrings("second\n", file.doc.body.items[file.dot.start..file.dot.end]);
+    }
+    try v.openReference("alpha:2", path, .prompt);
+    try t.expect(std.mem.endsWith(u8, try (try v.current()).path(), "/alpha:2"));
+}
+
 test "Acme directory B3 falls back to a word after the listed file disappears" {
     const t = std.testing;
     const a = t.allocator;
@@ -8853,17 +8902,17 @@ test "Acme source references distinguish Windows volumes and select sam addresse
     try v.look(log, 2);
     try t.expectEqual(target.id, v.focus);
     try t.expectEqualStrings("γδ\n", target.doc.body.items[target.dot.start..target.dot.end]);
-    try v.openReference(":#1,#2", cwd, false);
+    try v.openReference(":#1,#2", cwd, .lookup);
     try t.expectEqualStrings("β", target.doc.body.items[target.dot.start..target.dot.end]);
-    try v.openReference("source.zig:/δ/", cwd, false);
+    try v.openReference("source.zig:/δ/", cwd, .lookup);
     try t.expectEqualStrings("δ", target.doc.body.items[target.dot.start..target.dot.end]);
     try t.expect(target.doc.dirty);
-    try v.openReference(":1oops", cwd, false);
+    try v.openReference(":1oops", cwd, .lookup);
     try t.expectEqualStrings("αβ\n", target.doc.body.items[target.dot.start..target.dot.end]);
     const before = target.dot;
     var buf: [256]u8 = undefined;
     for ([_]Str{ ":99", ":2,0", "://", ":/missing/" }, [_]Str{ "address out of range", "addresses out of order", "no previous regular expression", "no match for regexp" }) |addr, message| {
-        if (v.openReference(addr, cwd, false)) |_| return error.ExpectedInvalidAddress else |err| {
+        if (v.openReference(addr, cwd, .lookup)) |_| return error.ExpectedInvalidAddress else |err| {
             try t.expectEqualStrings(message, Host.reason(@errorName(err), &buf));
             try t.expectEqual(before, target.dot);
         }
