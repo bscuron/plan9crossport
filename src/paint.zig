@@ -206,7 +206,9 @@ const Editor = struct {
             } else {
                 defer patch.deinit();
                 try e.expand(patch.r);
-                try mem.memimagedraw(e.canvas.?, patch.r, patch, patch.r.min, null, d.ZP, .S);
+                // restore draws a patch onto the existing same-channel
+                // canvas. Transparent samples leave newer pixels intact.
+                try mem.memimagedraw(e.canvas.?, patch.r, patch, patch.r.min, null, d.ZP, .SoverD);
             }
         }
     }
@@ -1167,4 +1169,23 @@ test "paint finite canvas scanline conversion matches native and zoomed C displa
         try t.expectEqual(case[3], screen.pixel(corner));
         try t.expectEqual(case[1], im.pixel(pt));
     }
+}
+
+test "paint restore blends saved alpha over same-channel pixels" {
+    // From paint.c restore(16) with canvas and undo[1] populated via
+    // loadimage. No bytes from a DNofill allocation enter this fixture.
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    const r = d.Rect(-1, 4, 2, 5);
+    e.canvas = try Image.init(t.allocator, r, d.RGBA32);
+    const im = e.canvas.?;
+    im.put(Pt(-1, 4), 0x32280a80);
+    im.put(Pt(0, 4), 0);
+    im.put(Pt(1, 4), 0x323c46ff);
+    try e.save(r, true);
+    im.fill(0x504030ff);
+    try e.undo();
+    try t.expectEqualSlices(u8, "\xff\x22\x48\x5a\xff\x30\x40\x50\xff\x46\x3c\x32", im.data);
+    try t.expectEqual(0, e.nundo);
 }
